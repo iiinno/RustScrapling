@@ -69,7 +69,10 @@ fn text(result: &rmcp::model::CallToolResult) -> String {
 fn error_kind(result: &rmcp::model::CallToolResult) -> String {
     assert_eq!(result.is_error, Some(true), "{result:?}");
     let parsed: Value = serde_json::from_str(&text(result)).expect("typed error JSON");
-    parsed["error"]["kind"].as_str().unwrap_or_default().to_owned()
+    parsed["error"]["kind"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Launch the browser under test and hand its CDP endpoint to the MCP server,
@@ -143,7 +146,10 @@ async fn session_open_fetch_extract_and_screenshot() {
     assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
     let fetched = fetched.structured_content.unwrap();
     assert_eq!(fetched["status"], json!(200), "{fetched}");
-    let content = fetched["content"][0].as_str().unwrap_or_default().to_owned();
+    let content = fetched["content"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     assert!(content.contains("rendered-by-js"), "{content}");
 
     // The ARIA snapshot is the upstream `extract` default and runs in the
