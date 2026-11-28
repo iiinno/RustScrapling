@@ -67,7 +67,7 @@
         "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_post_and_put_keep_falsy_json_bodies",
         "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
       ],
-      "notes": "`-j/--json` は `{}`/`[]`/`0`/`false` のような偽値でも本文へ載せ、`-j` を渡さなければ本文を送らない（本家 tests/cli/test_cli.py の偽値JSON検査を移植）。`-d/--data` との組み合わせも本家採取値と一致。"
+      "notes": "`-j/--json` は `{}`/`[]`/`0`/`false` のような偽値でも本文へ載せ、`-j` を渡さなければ本文を送らない（本家 tests/cli/test_cli.py の偽値JSON検査を移植）。固定した MCP `make_request` スキーマは `json` を object|array|null に限るため、スカラー値は直列化して `data` と `Content-Type: application/json` で送り、本家と同じリクエストになるようにしている。`-d/--data` との組み合わせも本家採取値と一致。"
     },
     {
       "kind": "module_function",
@@ -78,7 +78,7 @@
         "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_post_and_put_keep_falsy_json_bodies",
         "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
       ],
-      "notes": "post と同じ `-j/--json`・`-d/--data` と共通HTTPオプションを受け付け、JSON本文は値のまま送る（本家 put と同じ）。"
+      "notes": "post と同じ `-j/--json`・`-d/--data` と共通HTTPオプションを受け付け、JSON本文は値のまま送る（本家 put と同じ）。スカラーの `-j` は post と同じく直列化した `data` として送る。"
     },
     {
       "kind": "module_function",

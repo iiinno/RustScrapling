@@ -245,7 +245,10 @@ fn serve_mcp(extra: &[&str]) -> (std::process::Child, String) {
             .split_whitespace()
             .find(|word| word.starts_with("http://"))
         {
-            let address = url.trim_end_matches("/mcp").to_owned();
+            let address = url
+                .trim_start_matches("http://")
+                .trim_end_matches("/mcp")
+                .to_owned();
             // Keep the pipe open and drained: a closed stderr would make the
             // server's own progress lines fail.
             std::thread::spawn(move || {
