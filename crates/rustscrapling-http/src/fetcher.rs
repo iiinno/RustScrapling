@@ -106,7 +106,7 @@ impl From<Vec<String>> for FormValue {
 
 impl From<Vec<i64>> for FormValue {
     fn from(value: Vec<i64>) -> Self {
-        Self::List(value.into_iter().map(|item| item.to_string()).collect())
+        Self::List(value.iter().map(ToString::to_string).collect())
     }
 }
 

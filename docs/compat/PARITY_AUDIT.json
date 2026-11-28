@@ -293,7 +293,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 260,
+          "line": 261,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -312,7 +312,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 220,
+          "line": 221,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -808,7 +808,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 260,
+          "line": 261,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -827,7 +827,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 220,
+          "line": 221,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -2160,7 +2160,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 260,
+          "line": 261,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -2179,7 +2179,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 220,
+          "line": 221,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -3584,7 +3584,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 220,
+          "line": 221,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
@@ -3601,7 +3601,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-http",
-          "line": 260,
+          "line": 261,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/fetcher.rs"
         }
