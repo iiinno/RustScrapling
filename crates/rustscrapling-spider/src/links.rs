@@ -20,8 +20,8 @@ pub const IGNORED_EXTENSIONS: &[&str] = &[
     "mng", "pct", "bmp", "gif", "jpg", "jpeg", "png", "pst", "psp", "tif", "tiff", "ai", "drw",
     "dxf", "eps", "ps", "svg", "cdr", "ico", "webp", // audio
     "mp3", "wma", "ogg", "wav", "ra", "aac", "mid", "au", "aiff", // video
-    "3gp", "asf", "asx", "avi", "mov", "mp4", "mpg", "qt", "rm", "swf", "wmv", "m4a", "m4v",
-    "flv", "webm", // office suites
+    "3gp", "asf", "asx", "avi", "mov", "mp4", "mpg", "qt", "rm", "swf", "wmv", "m4a", "m4v", "flv",
+    "webm", // office suites
     "xls", "xlsm", "xlsx", "xltm", "xltx", "potm", "potx", "ppt", "pptm", "pptx", "pps", "doc",
     "docb", "docm", "docx", "dotm", "dotx", "odt", "ods", "odg", "odp", // other
     "css", "pdf", "exe", "bin", "rss", "dmg", "iso", "apk", "jar", "sh", "rb", "js", "hta", "bat",
@@ -259,7 +259,9 @@ impl LinkExtractor {
         F: FnMut(&str) -> bool,
     {
         if !self.restrict.is_empty() {
-            return Err(SpiderFetchError::Unsupported("restrict_css or restrict_xpath scoping"));
+            return Err(SpiderFetchError::Unsupported(
+                "restrict_css or restrict_xpath scoping",
+            ));
         }
         if limit == 0 {
             return Ok(Vec::new());
@@ -341,7 +343,9 @@ impl LinkExtractor {
         }
         let extensions = url_extensions(url);
         if !self.deny_extensions.is_empty()
-            && extensions.iter().any(|ext| self.deny_extensions.contains(ext))
+            && extensions
+                .iter()
+                .any(|ext| self.deny_extensions.contains(ext))
         {
             return false;
         }
@@ -356,10 +360,16 @@ impl LinkExtractor {
         }
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
         if !self.allow_domains.is_empty()
-            && !self.allow_domains.iter().any(|domain| host_matches(&host, domain))
+            && !self
+                .allow_domains
+                .iter()
+                .any(|domain| host_matches(&host, domain))
         {
             return false;
         }
-        !self.deny_domains.iter().any(|domain| host_matches(&host, domain))
+        !self
+            .deny_domains
+            .iter()
+            .any(|domain| host_matches(&host, domain))
     }
 }

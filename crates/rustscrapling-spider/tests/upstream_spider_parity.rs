@@ -7,11 +7,11 @@
 
 use rustscrapling_spider::{
     blocked_status, canonical_url, crawl, crawl_collected, crawl_collected_with_control,
-    crawl_with_control, crawl_with_parser, CrawlControl, CrawlItem,
-    CrawlSpec, CrawlStrategy, FetchFuture, FetchPage, Fetcher, FingerprintOptions, HookFuture,
-    LinkExtractor, LinkExtractorConfig, ParseFuture, QueuedEntry, RequestFetchFuture, Scheduler,
-    SchedulerConfig, SpiderEvent, SpiderFetchError, SpiderOutput, SpiderParser, SpiderRequest,
-    BLOCKED_CODES, IGNORED_EXTENSIONS,
+    crawl_with_control, crawl_with_parser, CrawlControl, CrawlItem, CrawlSpec, CrawlStrategy,
+    FetchFuture, FetchPage, Fetcher, FingerprintOptions, HookFuture, LinkExtractor,
+    LinkExtractorConfig, ParseFuture, QueuedEntry, RequestFetchFuture, Scheduler, SchedulerConfig,
+    SpiderEvent, SpiderFetchError, SpiderOutput, SpiderParser, SpiderRequest, BLOCKED_CODES,
+    IGNORED_EXTENSIONS,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -393,7 +393,9 @@ fn request_copy_is_independent_and_keeps_retry_state() {
     copied
         .meta
         .insert("key".to_string(), serde_json::json!("modified"));
-    copied.meta.insert("new".to_string(), serde_json::json!(true));
+    copied
+        .meta
+        .insert("new".to_string(), serde_json::json!(true));
     assert_eq!(original.meta["key"], serde_json::json!("original"));
     assert!(!original.meta.contains_key("new"));
 }
@@ -568,10 +570,7 @@ fn link_extractor_applies_allow_deny_and_domains() {
     let extracted = allow.extract("https://example.com/page", HTML_BASIC);
     assert_eq!(
         extracted.unwrap(),
-        [
-            "https://example.com/posts/1",
-            "https://example.com/posts/2"
-        ]
+        ["https://example.com/posts/1", "https://example.com/posts/2"]
     );
 
     let deny = LinkExtractor::new(LinkExtractorConfig {
@@ -952,7 +951,9 @@ impl SpiderParser for ErrorParser {
             if page.url.ends_with("/bad-parse") {
                 return Err("parse failed".to_string());
             }
-            Ok(vec![SpiderOutput::Item(serde_json::json!({"page": page.url}))])
+            Ok(vec![SpiderOutput::Item(
+                serde_json::json!({"page": page.url}),
+            )])
         })
     }
 
@@ -990,7 +991,9 @@ async fn on_error_receives_fetch_and_parse_failures() {
         .unwrap();
     let errors = parser.errors.lock().unwrap().clone();
     assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(errors.iter().any(|error| error.contains("connection refused")));
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("connection refused")));
     assert!(errors.iter().any(|error| error == "parse failed"));
     assert_eq!(summary.parse_errors, 1);
     assert_eq!(summary.failed, 1);
@@ -1202,10 +1205,9 @@ async fn paused_crawl_reports_incomplete_result() {
     let control = CrawlControl::new();
     control.request_pause();
     let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
-    let result =
-        crawl_collected_with_control(&spec, fetcher.clone(), &ItemParser, &control)
-            .await
-            .unwrap();
+    let result = crawl_collected_with_control(&spec, fetcher.clone(), &ItemParser, &control)
+        .await
+        .unwrap();
     assert!(!result.completed());
     assert!(result.paused);
     assert!(result.is_empty());
@@ -1253,10 +1255,7 @@ async fn start_urls_seed_depth_zero_requests() {
         .map(|request| request.url)
         .collect();
     urls.sort();
-    assert_eq!(
-        urls,
-        ["https://example.com/1", "https://example.com/2"]
-    );
+    assert_eq!(urls, ["https://example.com/1", "https://example.com/2"]);
 }
 
 #[tokio::test]
@@ -1309,7 +1308,9 @@ async fn engine_initialization_applies_spec_settings() {
     assert_eq!(summary.visited, 2);
     let calls = fetcher.calls();
     assert_eq!(calls.len(), 2);
-    assert!(calls.iter().any(|request| request.url.ends_with("/robots.txt")));
+    assert!(calls
+        .iter()
+        .any(|request| request.url.ends_with("/robots.txt")));
     assert!(!calls
         .iter()
         .any(|request| request.url.contains("outside.example")));

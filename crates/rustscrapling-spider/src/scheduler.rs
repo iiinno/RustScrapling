@@ -152,10 +152,7 @@ impl Scheduler {
             ticket,
         };
         self.heap.push(key.clone());
-        let stored = Entry {
-            key,
-            queued: entry,
-        };
+        let stored = Entry { key, queued: entry };
         self.pending.insert(ticket, stored);
         true
     }
@@ -164,8 +161,10 @@ impl Scheduler {
     pub fn dequeue(&mut self) -> Option<ScheduledRequest> {
         let key = self.heap.pop()?;
         let entry = self.pending.remove(&key.ticket)?;
-        let request = entry.queued.request;
         let depth = entry.queued.depth;
+        // Keep the entry intact for snapshotting, so an in-flight request is
+        // still part of a checkpoint.
+        let request = entry.queued.request.clone();
         self.inflight.insert(key.ticket, entry);
         Some(ScheduledRequest {
             ticket: key.ticket,

@@ -472,8 +472,8 @@ impl SpiderRequest {
     /// `kwargs` is the Rust analogue of upstream `_session_kwargs`: cookies and
     /// metadata are the only per-request extras the crawler keeps.
     pub fn update_fingerprint(&self, options: FingerprintOptions) -> String {
-        let url = canonical_url(&self.url, options.keep_fragments)
-            .unwrap_or_else(|| self.url.clone());
+        let url =
+            canonical_url(&self.url, options.keep_fragments).unwrap_or_else(|| self.url.clone());
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"rustscrapling-spider-fingerprint-v1\0");
         let mut field = |value: &[u8]| {
@@ -1526,8 +1526,8 @@ fn enqueue_spider_request(
         .ensure_checkpoint_privacy(spec)
         .map_err(|err| err.to_string())?;
     let fingerprint = frontier.scheduler.fingerprint(&request);
-    let known = frontier.visited.contains(&fingerprint)
-        || frontier.scheduler.has_seen(&fingerprint);
+    let known =
+        frontier.visited.contains(&fingerprint) || frontier.scheduler.has_seen(&fingerprint);
     if !request.dont_filter && known {
         return Ok(EnqueueOutcome::Filtered);
     }
@@ -1963,7 +1963,10 @@ where
                             }
                             reserve_request_bytes(&mut reserved_payload_bytes, &retry)?;
                             summary.retries += 1;
-                            scheduler.enqueue(QueuedEntry { request: retry, depth });
+                            scheduler.enqueue(QueuedEntry {
+                                request: retry,
+                                depth,
+                            });
                             continue;
                         }
                     }
@@ -1973,9 +1976,8 @@ where
                         .max_pages
                         .saturating_sub(visited.len())
                         .saturating_sub(scheduler.len());
-                    let eligible = |candidate: &str| {
-                        eligible_link(spec, &visited, &scheduler, candidate)
-                    };
+                    let eligible =
+                        |candidate: &str| eligible_link(spec, &visited, &scheduler, candidate);
                     let links = if parser.is_none()
                         && !blocked
                         && spec.template.follows_links()
@@ -2059,7 +2061,10 @@ where
                 // fetches go to `on_error`, and a failing `parse` does too.
                 let outputs = if blocked {
                     Vec::new()
-                } else if item.status.is_some_and(|status| (200..300).contains(&status)) {
+                } else if item
+                    .status
+                    .is_some_and(|status| (200..300).contains(&status))
+                {
                     // Upstream: an exception in a callback goes to
                     // `on_error(request, error)` and the crawl continues.
                     match parser.parse(&item).await {
