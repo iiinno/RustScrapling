@@ -22,7 +22,7 @@ pub use scheduler::{
     CrawlStrategy, FingerprintOptions, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
     SchedulerSnapshot,
 };
-pub use templates::CrawlTemplate;
+pub use templates::*;
 
 pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<FetchPage, String>> + Send + 'a>>;
 
