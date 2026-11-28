@@ -263,6 +263,7 @@ async fn each_redirect_hop_is_resolved_exactly_once() {
     let location = format!("http://{SECOND_HOST}:{second_port}/ok");
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = first.accept().await {
+            let location = location.clone();
             tokio::spawn(async move {
                 let mut buffer = [0u8; 4096];
                 if socket.read(&mut buffer).await.is_err() {
