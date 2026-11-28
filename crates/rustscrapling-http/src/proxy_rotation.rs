@@ -10,6 +10,10 @@
 //!   strategy: it wraps the index modulo the list length and returns the proxy
 //!   with the next index.
 //!
+//! This crate's own transport errors are redacted, so
+//! [`crate::HttpError::is_proxy_error`] answers the same question from the typed
+//! [`crate::ErrorKind::Proxy`] instead of the message text.
+//!
 //! Python's `ProxyType` is `str | Dict[str, str]`; the Rust helper is generic
 //! over the element type so both a proxy URL string and a Playwright-style
 //! profile value can be rotated. An empty list raises `ZeroDivisionError`

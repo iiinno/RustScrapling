@@ -115,6 +115,18 @@ impl HttpError {
         )
     }
 
+    /// The upstream `is_proxy_error(str(error))` verdict for this client's own
+    /// errors.
+    ///
+    /// The transport message is deliberately redacted (it never echoes the
+    /// proxy URL or its credentials), so the type separates a proxy failure
+    /// from a timeout or a TLS error instead of the message text. Raw library
+    /// and browser messages still go through
+    /// [`crate::proxy_rotation::is_proxy_error`].
+    pub fn is_proxy_error(&self) -> bool {
+        self.kind == ErrorKind::Proxy
+    }
+
     /// Recovery guidance for machine-readable `error.hint` output.
     pub fn hint(&self) -> &'static str {
         match self.kind {

@@ -194,7 +194,7 @@ async fn rotation_selects_each_local_proxy() {
 }
 
 #[tokio::test]
-async fn a_refused_proxy_is_recognised_as_a_proxy_error() {
+async fn a_refused_proxy_is_classified_as_a_proxy_error() {
     // Reserve a free port, then close it so the proxy connection is refused.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -206,8 +206,13 @@ async fn a_refused_proxy_is_recognised_as_a_proxy_error() {
         .get("http://example.invalid/proxy")
         .await
         .expect_err("a closed proxy port must fail");
+    // The transport message is redacted, so the client reports upstream's
+    // verdict from the typed kind rather than from the message text.
     assert_eq!(error.kind, ErrorKind::Proxy);
-    assert!(is_proxy_error(&error), "{error}");
+    assert!(error.is_proxy_error(), "{error}");
+    assert!(!is_proxy_error(&error), "{error}");
+    // Neither the proxy host nor its credentials may leak into the message.
+    assert!(!error.to_string().contains("127.0.0.1"), "{error}");
 }
 
 #[tokio::test]
