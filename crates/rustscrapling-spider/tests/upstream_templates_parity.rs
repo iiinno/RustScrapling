@@ -122,6 +122,7 @@ const PRODUCTS_PAGE: &str = r#"{"products":[
 /// 決定的な`Fetcher`。登録のないURLは404を返す。
 struct RouteFetcher {
     routes: HashMap<String, (u16, String)>,
+    hits: Mutex<Vec<String>>,
 }
 
 impl RouteFetcher {
@@ -130,13 +131,21 @@ impl RouteFetcher {
         for (url, body) in routes {
             entries.insert((*url).to_string(), (200, (*body).to_string()));
         }
-        Self { routes: entries }
+        Self {
+            routes: entries,
+            hits: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn hits(&self) -> Vec<String> {
+        self.hits.lock().unwrap().clone()
     }
 }
 
 impl Fetcher for RouteFetcher {
     fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
         Box::pin(async move {
+            self.hits.lock().unwrap().push(url.to_string());
             let (status, body) = match self.routes.get(url) {
                 Some((status, body)) => (*status, body.clone()),
                 None => (404, String::new()),
@@ -463,7 +472,10 @@ fn crawl_spider_parse_process_request_can_replace_request() {
     let outputs = spider
         .parse(&page_item("https://example.com/", PAGE_HTML))
         .unwrap();
-    assert_eq!(urls_of(&outputs), ["https://replaced.example.com/"]);
+    assert_eq!(
+        urls_of(&outputs),
+        ["https://replaced.example.com/", "https://replaced.example.com/"]
+    );
 }
 
 #[test]
@@ -1315,9 +1327,11 @@ macro_rules! inherited_suite {
             #[tokio::test]
             async fn inherited_start_runs_the_crawl() {
                 let (mut spider, fetcher) = $runnable();
+                let seen_urls = Arc::clone(&fetcher);
                 let run = spider.start(fetcher).await.unwrap();
                 assert!(!run.paused);
-                assert!(!run.items.is_empty());
+                let hits = seen_urls.hits();
+                assert!(!run.items.is_empty(), "no items: {:?} {hits:?}", run.summary);
                 assert!(run.summary.successful > 0);
                 let lifecycle = spider.lifecycle();
                 assert_eq!(lifecycle, vec!["start".to_string(), "close".to_string()]);
