@@ -1836,8 +1836,10 @@ impl BrowserPage {
 
     /// Preserve the existing take-and-clear contract for BrowserClient and MCP.
     /// The bounded ring can evict the navigation's Document response under a
-    /// burst of subresources, but MCP derives the HTTP status from this list;
-    /// append the separately held Document records after the ring.
+    /// burst of subresources, but MCP derives the HTTP status from this list.
+    /// Put the separately held documents first (the caller's default filters
+    /// start after them), with the oldest navigation document last so the
+    /// reverse status scan sees it before later iframe documents.
     pub async fn take_network(&self) -> Vec<NetworkRecord> {
         let (mut records, documents) = self.take_network_and_documents().await;
         let document_ids: HashSet<String> = documents
@@ -1850,8 +1852,9 @@ impl BrowserPage {
                 .as_deref()
                 .is_none_or(|id| !document_ids.contains(id))
         });
-        records.extend(documents);
-        records
+        let mut merged: Vec<NetworkRecord> = documents.into_iter().rev().collect();
+        merged.extend(records);
+        merged
     }
 
     /// Take the bounded ring together with the navigation's document responses,
