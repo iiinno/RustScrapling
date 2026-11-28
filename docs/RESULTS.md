@@ -259,3 +259,16 @@ html5ever 解析の未達について（Explain the Number）: 同じページ�
 | `find_similar`（同上） | 9.38 / 6.12 / 6.65 | ≤3 | 未達 |
 
 最終実装は `relocate` を追加実測3回とも50ms以下に収めた。ただし、共有ホストの負荷変動があるため、管理された専用環境での Criterion 計測による確認が残る。`find_by_text` は3回中2回、`find_similar` は3回とも段階2の目標未達。特に類似検索は `str_ratio` の小配列用インデックスと属性値の計算結果メモ化後でも目標と差がある。対象選択クレートの速度改善は段階2担当範囲外であり、この結果を未達として記録する。
+
+### G-09 fuzz再実行（2026-11-29、統合SHA `a3d74dc`）
+
+GitHub Actions `ubuntu-24.04`、`.github/workflows/g09-fuzz.yml`（cargo-fuzz、nightly、libFuzzer＋AddressSanitizer、`-max_total_time=3600 -timeout=30 -rss_limit_mb=2048`）、run 46166098216。
+
+| target | 実行回数 | 秒 | クラッシュ/メモリ違反/timeout |
+| --- | --- | --- | --- |
+| html_parse | 1,412,112 | 3601 | 0 |
+| selectors | 5,745,763 | 3620 | 0 |
+| adaptive | 1,203,474 | 3601 | 0 |
+| markdown | 344,875 | 3601 | 0 |
+
+このSHA以降に入った変更（extract・partials・CLI・session等）は対象外。GA判定前に最終SHAで再実行する。
