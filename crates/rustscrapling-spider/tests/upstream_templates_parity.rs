@@ -337,10 +337,13 @@ impl CsvFeedHandler for CsvRequests {
     }
 }
 
+/// `MarkdownConverter`が受け取った`css_selector`と`main_content_only`の記録。
+type MarkdownCalls = Arc<Mutex<Vec<(Option<String>, bool)>>>;
+
 /// Markdown変換を差し替え、呼ばれた引数も記録する。
 struct MarkdownStub {
     markdown: String,
-    calls: Arc<Mutex<Vec<(Option<String>, bool)>>>,
+    calls: MarkdownCalls,
 }
 
 impl MarkdownStub {
