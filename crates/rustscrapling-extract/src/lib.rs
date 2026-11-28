@@ -117,7 +117,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
         stats[id as usize] = current;
     }
     let mut best: Option<(NodeId, f64)> = None;
-    for id in order {
+    for &id in &order {
         let node = dom.node(id);
         if !node.is_element() || sanitize::has_excluded_ancestor(dom, id, dom.root) {
             continue;
@@ -166,6 +166,35 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
             + if named_content { 260.0 } else { 0.0 };
         if best.is_none_or(|(_, prev)| score > prev) {
             best = Some((id, score));
+        }
+    }
+    // A page whose body is almost all links and holds almost no prose paragraph
+    // is a directory or a portal: the best-scoring prose block is a footer or a
+    // single sidebar item, and narrowing to it throws the page away. Keep the
+    // largest <main>, or <body> when the page has none (docs/DECISIONS.md D-018).
+    if let (Some((best_id, _)), Some(body_id)) = (
+        best,
+        order.iter().copied().find(|&id| dom.node(id).tag == "body"),
+    ) {
+        let body_stats = stats[body_id as usize];
+        let density = body_stats.link_chars as f64 / body_stats.chars.max(1) as f64;
+        if body_stats.paragraphs < 8 && density >= 0.40 {
+            let region = order
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let node = dom.node(id);
+                    stats[id as usize].chars * 2 >= body_stats.chars
+                        && (node.tag == "main" || dom.attr(id, "role") == Some("main"))
+                        && !sanitize::has_excluded_ancestor(dom, id, dom.root)
+                })
+                .max_by_key(|&id| stats[id as usize].chars)
+                .unwrap_or(body_id);
+            let best_chars = stats[best_id as usize].chars as f64;
+            let region_chars = stats[region as usize].chars as f64;
+            if best_chars < region_chars * 0.85 {
+                return Some(region);
+            }
         }
     }
     best.map(|(id, _)| id).or_else(|| {
