@@ -1591,6 +1591,8 @@ impl BrowserPage {
                 .await?;
             self.raw("DOM.scrollIntoViewIfNeeded", json!({ "objectId": object }))
                 .await?;
+            // Playwright waits for webfonts before every capture.
+            self.wait_for_fonts(&mut waiter).await;
             let rect = self
                 .element_call(&object, "pageRect", &[])
                 .await
@@ -1603,239 +1605,70 @@ impl BrowserPage {
             let [x, y, width, height] = values[..] else {
                 return Err(BrowserError::Protocol("element box unavailable".into()));
             };
-            if !(width >= 1.0 && height >= 1.0 && width <= 8192.0 && height <= 8192.0)
-                || !x.is_finite()
-                || !y.is_finite()
+            // Playwright rounds the element box outward to whole CSS pixels
+            // and only captures beyond the viewport for a box larger than it.
+            let left = x.floor();
+            let top = y.floor();
+            let clip_width = (x + width).ceil() - left;
+            let clip_height = (y + height).ceil() - top;
+            let oversized = clip_width > 8192.0 || clip_height > 8192.0;
+            if oversized
+                || !(clip_width >= 1.0 && clip_height >= 1.0)
+                || !left.is_finite()
+                || !top.is_finite()
             {
                 return Err(BrowserError::InvalidArgument(
                     "element screenshot must be 1-8192 CSS pixels per axis".into(),
                 ));
             }
+            let beyond = self
+                .box_exceeds_viewport(width, height)
+                .await
+                .map_err(attempt_error)?;
             let mut args = json!({"format": image_type, "fromSurface": true,
-                "captureBeyondViewport": true,
-                "clip": {"x": x, "y": y, "width": width, "height": height, "scale": 1}});
+                "captureBeyondViewport": beyond,
+                "clip": {"x": left, "y": top, "width": clip_width,
+                    "height": clip_height, "scale": 1}});
             if let Some(quality) = quality {
                 args["quality"] = json!(quality.min(100));
             }
-            if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
-                eprintln!("element screenshot clip={x},{y} {width}x{height}");
-            }
-            // TEMPORARY (D-017): how stale is the last animation frame?
-            // Recorded only to explain a stalled capture.
-            let frames = self.probe_timeline().await;
-            match waiter
+            waiter
                 .bound(
                     "capturing element screenshot",
-                    self.capture_screenshot(args.clone()),
+                    self.capture_screenshot(args),
                 )
                 .await
-            {
-                Ok(encoded) => Ok(encoded),
-                Err(error) => {
-                    // TEMPORARY (D-017): name which CDP side stalled before
-                    // the root cause is fixed. Removed with the fix.
-                    let report = self.diagnose_stalled_screenshot(&args, &frames).await;
-                    eprintln!("stalled element screenshot: {report}");
-                    Err(match error {
-                        BrowserError::Timeout(message) => {
-                            BrowserError::Timeout(format!("{message}; {report}"))
-                        }
-                        other => other,
-                    })
-                }
-            }
         }
         .await;
         self.release_objects().await;
         result
     }
 
-    /// TEMPORARY (D-017): run one CDP probe with a short bound and report
-    /// whether it answered, so a stalled screenshot names the side that stopped.
-    async fn probe_cdp(&self, method: &str, params: Value) -> (String, Value) {
-        let limit = Duration::from_secs(3);
-        match tokio::time::timeout(limit, self.raw(method, params)).await {
-            Ok(Ok(value)) => ("ok".into(), value),
-            Ok(Err(error)) => (format!("error({})", action_message(error)), Value::Null),
-            Err(_) => ("stalled".into(), Value::Null),
-        }
-    }
-
-    /// TEMPORARY (D-017): how long ago did the document last reach an
-    /// animation frame? Read without scheduling one, so the capture path is
-    /// not disturbed; a stale value means the compositor had already stopped.
-    async fn probe_timeline(&self) -> String {
-        let function = "function() { return performance.now() - document.timeline.currentTime; }";
-        match self.world_call(function, &[], true).await {
-            Ok(value) => match value.get("value").and_then(Value::as_f64) {
-                Some(since) => format!("since_frame={}ms", since.round()),
-                None => "since_frame=unknown".into(),
-            },
-            Err(Attempt::Fail(error)) => format!("since_frame=error({})", action_message(error)),
-            Err(Attempt::Retry(reason)) => format!("since_frame=retry({reason})"),
-        }
-    }
-
-    /// TEMPORARY (D-017): do two animation frames run at all? A page that
-    /// never reaches a new frame cannot satisfy a surface copy either.
-    async fn probe_frames(&self) -> String {
-        let function = "function() { return new Promise((done) => { setTimeout(() => done('no-frame'), 5000); requestAnimationFrame(() => requestAnimationFrame(() => done('frame'))); }); }";
-        let limit = Duration::from_secs(6);
-        match tokio::time::timeout(limit, self.world_call(function, &[], true)).await {
-            Ok(Ok(value)) => value
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned(),
-            Ok(Err(Attempt::Fail(error))) => format!("error({})", action_message(error)),
-            Ok(Err(Attempt::Retry(reason))) => format!("retry({reason})"),
-            Err(_) => "stalled".into(),
-        }
-    }
-
-    /// TEMPORARY (D-017): after a stalled capture, report what releases it:
-    /// a forced frame (screencast), a window resize, clearing emulation, a
-    /// fresh tab in the same browser, or a forced paint. Removed with the fix.
-    async fn diagnose_stalled_screenshot(&self, args: &Value, frames: &str) -> String {
-        const GET_WINDOW: &str = "Browser.getWindowForTarget";
-        let clip = args.get("clip").map(Value::to_string).unwrap_or_default();
-        let mut report = vec![format!("pre_capture={frames} clip={clip}")];
-        let (browser, _) = self.probe_cdp("Target.getTargets", json!({})).await;
-        report.push(format!("browser_process={browser}"));
-        let (renderer, metrics) = self.probe_cdp("Page.getLayoutMetrics", json!({})).await;
-        let width = metrics
-            .pointer("/cssLayoutViewport/clientWidth")
-            .and_then(Value::as_f64);
-        let height = metrics
-            .pointer("/cssLayoutViewport/clientHeight")
-            .and_then(Value::as_f64);
-        report.push(match (width, height) {
-            (Some(width), Some(height)) => format!("renderer={renderer} view={width}x{height}"),
-            _ => format!("renderer={renderer}"),
-        });
-        let visibility = "function() { return [document.visibilityState, document.hasFocus()]; }";
-        match self.world_call(visibility, &[], true).await {
-            Ok(value) => report.push(format!(
-                "page={}",
-                value.get("value").cloned().unwrap_or_default()
-            )),
-            Err(_) => report.push("page=unavailable".into()),
-        }
-        report.push(format!("post_stall_raf={}", self.probe_frames().await));
-        let params = json!({ "targetId": self.target_id });
-        let (state, window) = self.probe_cdp(GET_WINDOW, params).await;
-        let window_id = window.get("windowId").and_then(Value::as_u64);
-        let bounds = window.get("bounds").cloned().unwrap_or_default();
-        report.push(format!("window={state} bounds={bounds}"));
-        report.push(format!("after_screencast={}", self.probe_screencast(args).await));
-        if let Some(window_id) = window_id {
-            let bounds = json!({ "windowId": window_id,
-                "bounds": { "width": 1920, "height": 1080 } });
-            let resized = self.raw("Browser.setWindowBounds", bounds).await;
-            report.push(match resized {
-                Ok(_) => self.probe_capture("after_window_resize", args).await,
-                Err(error) => format!("after_window_resize=error({})", action_message(error)),
-            });
-        } else {
-            report.push("after_window_resize=no_window".into());
-        }
-        let clear = self
-            .raw("Emulation.clearDeviceMetricsOverride", json!({}))
-            .await;
-        report.push(match clear {
-            Ok(_) => self.probe_capture("after_clear_emulation", args).await,
-            Err(error) => format!("after_clear_emulation=error({})", action_message(error)),
-        });
-        report.push(format!("fresh_tab={}", self.probe_fresh_tab().await));
-        let paint = "function() { document.body.dataset.rsxShot = String(performance.now()); document.body.style.outlineColor = '#123456'; return true; }";
-        let _ = self.world_call(paint, &[], true).await;
-        let _ = self.probe_frames().await;
-        report.push(self.probe_capture("after_paint", args).await);
-        report.join(" ")
-    }
-
-    /// TEMPORARY (D-017): force frame production with a tiny screencast and
-    /// report whether a frame arrives and whether a capture then works.
-    async fn probe_screencast(&self, args: &Value) -> String {
-        let mut events = self.events.lock().await.resubscribe();
-        let params = json!({"format": "jpeg", "quality": 10, "maxWidth": 32, "maxHeight": 32});
-        if self.raw("Page.startScreencast", params).await.is_err() {
-            return "start_failed".into();
-        }
-        let limit = Duration::from_secs(3);
-        let frame = tokio::time::timeout(limit, async {
-            loop {
-                match events.recv().await {
-                    Ok(event) if event.method == "Page.screencastFrame" => return "frame",
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return "closed",
-                }
-            }
-        })
-        .await;
-        let stopped = self.raw("Page.stopScreencast", json!({})).await.is_ok();
-        let frame = frame.unwrap_or("no_frame");
-        let capture = self.probe_capture("then_capture", args).await;
-        format!("{frame} stopped={stopped} {capture}")
-    }
-
-    /// TEMPORARY (D-017): capture a fresh tab of the same browser, to tell a
-    /// dead tab widget from a dead browser compositor.
-    async fn probe_fresh_tab(&self) -> String {
-        let created = self
-            .connection
-            .send("Target.createTarget", json!({"url": "about:blank"}), None)
-            .await;
-        let Ok(created) = created else {
-            return "create_failed".into();
+    /// Playwright's `screenshotElement` compares the element box with the
+    /// utility world's `window.innerWidth`/`innerHeight` before choosing
+    /// whether the capture has to go beyond the viewport.
+    async fn box_exceeds_viewport(&self, width: f64, height: f64) -> Result<bool, Attempt> {
+        let function = "function() { return [window.innerWidth, window.innerHeight]; }";
+        let value = self.world_call(function, &[], true).await?;
+        let values: Vec<f64> = value
+            .get("value")
+            .and_then(Value::as_array)
+            .map(|values| values.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default();
+        let [viewport_width, viewport_height] = values[..] else {
+            return Err(Attempt::Fail(BrowserError::Protocol(
+                "viewport size unavailable".into(),
+            )));
         };
-        let Some(target) = created.get("targetId").and_then(Value::as_str) else {
-            return "no_target".into();
-        };
-        let attached = self
-            .connection
-            .send(
-                "Target.attachToTarget",
-                json!({"targetId": target, "flatten": true}),
-                None,
-            )
-            .await;
-        let Ok(attached) = attached else {
-            return "attach_failed".into();
-        };
-        let session = attached.get("sessionId").and_then(Value::as_str);
-        let Some(session) = session else {
-            return "no_session".into();
-        };
-        let params = json!({"format": "png", "fromSurface": true});
-        let limit = Duration::from_secs(10);
-        let outcome = tokio::time::timeout(
-            limit,
-            self.connection
-                .send_with_timeout("Page.captureScreenshot", params, Some(session), limit),
-        )
-        .await;
-        match outcome {
-            Ok(Ok(_)) => "ok".into(),
-            Ok(Err(error)) => format!("error({})", action_message(error)),
-            Err(_) => "stalled".into(),
-        }
+        Ok(width > viewport_width || height > viewport_height)
     }
 
-    /// TEMPORARY (D-017): one bounded capture attempt inside a diagnostic.
-    async fn probe_capture(&self, label: &str, args: &Value) -> String {
-        let mut probe = args.clone();
-        probe["captureBeyondViewport"] = json!(false);
-        let started = Instant::now();
-        let limit = Duration::from_secs(10);
-        let outcome = tokio::time::timeout(limit, self.capture_screenshot(probe)).await;
-        let elapsed = started.elapsed().as_millis();
-        match outcome {
-            Ok(Ok(encoded)) => format!("{label}=ok({elapsed}ms,{}b)", encoded.len()),
-            Ok(Err(error)) => format!("{label}=error({})", action_message(error)),
-            Err(_) => format!("{label}=stalled({elapsed}ms)"),
-        }
+    /// Playwright waits for `document.fonts.ready` before a screenshot; a
+    /// failure or timeout only means the fonts are still loading.
+    async fn wait_for_fonts(&self, waiter: &mut Waiter) {
+        let function = "function() { return document.fonts.ready.then(() => true); }";
+        let fonts = self.world_call(function, &[], true);
+        let _ = waiter.bound("waiting for fonts", attempt_result(fonts)).await;
     }
 
     /// Resolve a Playwright-style selector or `aria-ref` to exactly one
