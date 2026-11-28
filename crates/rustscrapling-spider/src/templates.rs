@@ -279,101 +279,19 @@ const PRODUCT_URL: &str = "https://{website}/collections/{handle}/products/{prod
 
 /// 本家`LinkExtractor`の既定の除外拡張子(links.pyの`IGNORED_EXTENSIONS`)。
 const IGNORED_EXTENSIONS: [&str; 91] = [
-    "7z",
-    "7zip",
-    "bz2",
-    "rar",
-    "tar",
-    "tar.gz",
-    "xz",
-    "zip",
-    "mng",
-    "pct",
-    "bmp",
-    "gif",
-    "jpg",
-    "jpeg",
-    "png",
-    "pst",
-    "psp",
-    "tif",
-    "tiff",
-    "ai",
-    "drw",
-    "dxf",
-    "eps",
-    "ps",
-    "svg",
-    "cdr",
-    "ico",
-    "webp",
-    "mp3",
-    "wma",
-    "ogg",
-    "wav",
-    "ra",
-    "aac",
-    "mid",
-    "au",
-    "aiff",
-    "3gp",
-    "asf",
-    "asx",
-    "avi",
-    "mov",
-    "mp4",
-    "mpg",
-    "qt",
-    "rm",
-    "swf",
-    "wmv",
-    "m4a",
-    "m4v",
-    "flv",
-    "webm",
-    "xls",
-    "xlsm",
-    "xlsx",
-    "xltm",
-    "xltx",
-    "potm",
-    "potx",
-    "ppt",
-    "pptm",
-    "pptx",
-    "pps",
-    "doc",
-    "docb",
-    "docm",
-    "docx",
-    "dotm",
-    "dotx",
-    "odt",
-    "ods",
-    "odg",
-    "odp",
-    "css",
-    "pdf",
-    "exe",
-    "bin",
-    "rss",
-    "dmg",
-    "iso",
-    "apk",
-    "jar",
-    "sh",
-    "rb",
-    "js",
-    "hta",
-    "bat",
-    "cpl",
-    "msi",
-    "msp",
-    "py",
+    "7z", "7zip", "bz2", "rar", "tar", "tar.gz", "xz", "zip", "mng", "pct", "bmp", "gif", "jpg",
+    "jpeg", "png", "pst", "psp", "tif", "tiff", "ai", "drw", "dxf", "eps", "ps", "svg", "cdr",
+    "ico", "webp", "mp3", "wma", "ogg", "wav", "ra", "aac", "mid", "au", "aiff", "3gp", "asf",
+    "asx", "avi", "mov", "mp4", "mpg", "qt", "rm", "swf", "wmv", "m4a", "m4v", "flv", "webm",
+    "xls", "xlsm", "xlsx", "xltm", "xltx", "potm", "potx", "ppt", "pptm", "pptx", "pps", "doc",
+    "docb", "docm", "docx", "dotm", "dotx", "odt", "ods", "odg", "odp", "css", "pdf", "exe", "bin",
+    "rss", "dmg", "iso", "apk", "jar", "sh", "rb", "js", "hta", "bat", "cpl", "msi", "msp", "py",
 ];
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 本家`CrawlSpider.crawl_strategy`。共有スケジューラは幅優先のみなので、
@@ -404,11 +322,19 @@ pub struct TemplateRun {
 
 impl TemplateRun {
     fn summary_only(summary: CrawlSummary) -> Self {
-        Self { summary, items: Vec::new(), paused: false }
+        Self {
+            summary,
+            items: Vec::new(),
+            paused: false,
+        }
     }
 
     fn paused_run() -> Self {
-        Self { summary: CrawlSummary::default(), items: Vec::new(), paused: true }
+        Self {
+            summary: CrawlSummary::default(),
+            items: Vec::new(),
+            paused: true,
+        }
     }
 }
 
@@ -576,11 +502,16 @@ impl TemplateBase {
     }
 
     pub fn stats_handle(&self) -> StatsHandle {
-        StatsHandle { stats: Arc::clone(&self.stats), running: Arc::clone(&self.running) }
+        StatsHandle {
+            stats: Arc::clone(&self.stats),
+            running: Arc::clone(&self.running),
+        }
     }
 
     pub fn pause_handle(&self) -> PauseHandle {
-        PauseHandle { flag: Arc::clone(&self.pause) }
+        PauseHandle {
+            flag: Arc::clone(&self.pause),
+        }
     }
 
     /// 本家`Spider.stats`。実行中以外は本家と同じくエラーにする。
@@ -606,7 +537,11 @@ impl TemplateBase {
             let message = "Spider has no starting point; set `start_urls` or override it.";
             return Err(message.into());
         }
-        let requests = self.spec.start_urls.iter().map(|url| SpiderRequest::new(url.clone()));
+        let requests = self
+            .spec
+            .start_urls
+            .iter()
+            .map(|url| SpiderRequest::new(url.clone()));
         Ok(requests.collect())
     }
 
@@ -619,7 +554,9 @@ impl TemplateBase {
         priority: Option<i32>,
     ) -> SpiderRequest {
         let target = target.trim();
-        let joined = valid_url(&page.url).ok().and_then(|base| base.join(target).ok());
+        let joined = valid_url(&page.url)
+            .ok()
+            .and_then(|base| base.join(target).ok());
         let url = match joined {
             Some(mut resolved) => {
                 resolved.set_fragment(None);
@@ -689,7 +626,11 @@ impl TemplateBase {
 
     /// これから走る実行がチェックポイントからの再開になるか。
     pub fn resuming(&self) -> bool {
-        let state = self.spec.crawldir.as_ref().map(|dir| dir.join("crawl-state.json"));
+        let state = self
+            .spec
+            .crawldir
+            .as_ref()
+            .map(|dir| dir.join("crawl-state.json"));
         state.is_some_and(|path| path.is_file())
     }
 
@@ -867,7 +808,11 @@ impl TemplateLinkExtractor {
         if self.deny_extensions.is_empty() {
             return false;
         }
-        let last = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+        let last = path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if !last.contains('.') {
             return false;
         }
@@ -879,11 +824,17 @@ impl TemplateLinkExtractor {
 
     fn domain_passes(&self, host: &str) -> bool {
         let allowed = self.allow_domains.is_empty()
-            || self.allow_domains.iter().any(|domain| domain_matches(host, domain));
+            || self
+                .allow_domains
+                .iter()
+                .any(|domain| domain_matches(host, domain));
         if !allowed {
             return false;
         }
-        !self.deny_domains.iter().any(|domain| domain_matches(host, domain))
+        !self
+            .deny_domains
+            .iter()
+            .any(|domain| domain_matches(host, domain))
     }
 
     /// 本家`LinkExtractor.extract`。`<a>`/`<area>`のリンクを相対解決して絞り込む。
@@ -910,7 +861,12 @@ impl CrawlRule {
         let callback = None;
         let priority = None;
         let process_request = None;
-        Self { link_extractor, callback, priority, process_request }
+        Self {
+            link_extractor,
+            callback,
+            priority,
+            process_request,
+        }
     }
 
     pub fn callback(mut self, name: impl Into<String>) -> Self {
@@ -970,7 +926,11 @@ pub struct CrawlSpider {
 impl CrawlSpider {
     pub fn new(name: impl Into<String>, spec: CrawlSpec) -> Result<Self, String> {
         let base = TemplateBase::new(name, spec)?;
-        Ok(Self { base, rules: Vec::new(), crawl_strategy: CrawlStrategy::Bfs })
+        Ok(Self {
+            base,
+            rules: Vec::new(),
+            crawl_strategy: CrawlStrategy::Bfs,
+        })
     }
 
     pub fn with_rules(mut self, rules: Vec<CrawlRule>) -> Self {
@@ -1048,7 +1008,12 @@ impl FeedNode {
             .filter(|child| child.is_element())
             .map(|child| Self::from_document(&child))
             .collect();
-        Self { name, text, attributes, children }
+        Self {
+            name,
+            text,
+            attributes,
+            children,
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -1093,7 +1058,12 @@ impl XmlFeedSpider {
     pub fn new(name: impl Into<String>, spec: CrawlSpec) -> Result<Self, String> {
         let base = TemplateBase::new(name, spec)?;
         let itertag = "item".to_string();
-        Ok(Self { base, itertag, namespaces: Vec::new(), handler: None })
+        Ok(Self {
+            base,
+            itertag,
+            namespaces: Vec::new(),
+            handler: None,
+        })
     }
 
     pub fn with_handler(mut self, handler: Arc<dyn XmlFeedHandler>) -> Self {
@@ -1157,9 +1127,9 @@ impl XmlFeedSpider {
             return Ok((None, self.itertag.clone()));
         };
         let namespace = self.namespaces.iter().find(|(key, _)| key == prefix);
-        let namespace = namespace.map(|(_, uri)| uri.clone()).ok_or_else(|| {
-            format!("`itertag` prefix {prefix:?} is not defined in `namespaces`")
-        })?;
+        let namespace = namespace
+            .map(|(_, uri)| uri.clone())
+            .ok_or_else(|| format!("`itertag` prefix {prefix:?} is not defined in `namespaces`"))?;
         Ok((Some(namespace), name.to_string()))
     }
 }
@@ -1206,7 +1176,13 @@ impl CsvFeedSpider {
         let base = TemplateBase::new(name, spec)?;
         let delimiter = b',';
         let quotechar = b'"';
-        Ok(Self { base, delimiter, quotechar, headers: None, handler: None })
+        Ok(Self {
+            base,
+            delimiter,
+            quotechar,
+            headers: None,
+            handler: None,
+        })
     }
 
     pub fn with_handler(mut self, handler: Arc<dyn CsvFeedHandler>) -> Self {
@@ -1321,7 +1297,13 @@ impl SitemapSpider {
         let sitemap_follow = None;
         let sitemap_alternate_links = false;
         let rules = Vec::new();
-        Ok(Self { base, sitemap_urls, sitemap_follow, sitemap_alternate_links, rules })
+        Ok(Self {
+            base,
+            sitemap_urls,
+            sitemap_follow,
+            sitemap_alternate_links,
+            rules,
+        })
     }
 
     pub fn with_sitemap_urls(mut self, urls: Vec<String>) -> Self {
@@ -1392,7 +1374,9 @@ impl SitemapSpider {
                 continue;
             }
             let callback = Some("parse_sitemap".to_string());
-            outputs.push(SpiderOutput::Request(self.base.follow(page, &child, callback, None)));
+            outputs.push(SpiderOutput::Request(
+                self.base.follow(page, &child, callback, None),
+            ));
         }
         let rules = self.rules();
         for url in parsed.urls {
@@ -1448,19 +1432,27 @@ impl SitemapSpider {
         let document = match roxmltree::Document::parse(body) {
             Ok(document) => document,
             Err(err) => {
-                self.base.warn(format!("Failed to parse sitemap XML: {err}"));
+                self.base
+                    .warn(format!("Failed to parse sitemap XML: {err}"));
                 return SitemapResult::default();
             }
         };
         let root = document.root_element();
         match root.tag_name().name() {
-            "sitemapindex" => SitemapResult { urls: Vec::new(), sitemaps: index_locations(&root) },
+            "sitemapindex" => SitemapResult {
+                urls: Vec::new(),
+                sitemaps: index_locations(&root),
+            },
             "urlset" => {
                 let urls = urlset_locations(&root, self.sitemap_alternate_links);
-                SitemapResult { urls, sitemaps: Vec::new() }
+                SitemapResult {
+                    urls,
+                    sitemaps: Vec::new(),
+                }
             }
             other => {
-                self.base.warn(format!("Unknown sitemap root element: {other:?}"));
+                self.base
+                    .warn(format!("Unknown sitemap root element: {other:?}"));
                 SitemapResult::default()
             }
         }
@@ -1706,8 +1698,10 @@ impl ShopifySpider {
         let handle = match handle {
             Some(handle) => handle.to_string(),
             None => {
-                let message =
-                    format!("Shopify collection request is missing its handle: {}", page.url);
+                let message = format!(
+                    "Shopify collection request is missing its handle: {}",
+                    page.url
+                );
                 return Err(message);
             }
         };
@@ -1717,8 +1711,10 @@ impl ShopifySpider {
         let products = match products {
             Some(products) => products,
             None => {
-                let message =
-                    format!("Shopify products response is missing a products array: {}", page.url);
+                let message = format!(
+                    "Shopify products response is missing a products array: {}",
+                    page.url
+                );
                 return Err(message);
             }
         };
@@ -1729,10 +1725,13 @@ impl ShopifySpider {
             }
         }
         if products.is_empty() {
-            self.base.warn(format!("Extracted all products from collection {handle}"));
+            self.base
+                .warn(format!("Extracted all products from collection {handle}"));
             return Ok(outputs);
         }
-        outputs.push(SpiderOutput::Request(self.products_request(&handle, current + 1)));
+        outputs.push(SpiderOutput::Request(
+            self.products_request(&handle, current + 1),
+        ));
         Ok(outputs)
     }
 
@@ -1743,10 +1742,22 @@ impl ShopifySpider {
         let Some(variants) = variants else {
             return items;
         };
-        let title = product.get("title").and_then(Value::as_str).unwrap_or_default();
-        let vendor = product.get("vendor").and_then(Value::as_str).unwrap_or_default();
-        let product_handle = product.get("handle").and_then(Value::as_str).unwrap_or_default();
-        let body_html = product.get("body_html").and_then(Value::as_str).unwrap_or_default();
+        let title = product
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let vendor = product
+            .get("vendor")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let product_handle = product
+            .get("handle")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let body_html = product
+            .get("body_html")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let image_url = product
             .get("images")
             .and_then(Value::as_array)
@@ -1772,7 +1783,10 @@ impl ShopifySpider {
             if !lock(&self.collected_ids).insert(identifier) {
                 continue;
             }
-            let variant_title = variant.get("title").and_then(Value::as_str).unwrap_or_default();
+            let variant_title = variant
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let name = if variant_title == "Default Title" {
                 title.to_string()
             } else {
@@ -1783,11 +1797,28 @@ impl ShopifySpider {
             let compare_at = variant.get("compare_at_price").and_then(Value::as_str);
             let compare_at = compare_at.unwrap_or_default();
             let discounted = compare_at.parse::<f64>().is_ok_and(|price| price != 0.0);
-            let old_price = if discounted { compare_at.to_string() } else { String::new() };
-            let sku = variant.get("sku").and_then(Value::as_str).unwrap_or_default();
-            let barcode = variant.get("barcode").and_then(Value::as_str).unwrap_or_default();
-            let price = variant.get("price").and_then(Value::as_str).unwrap_or_default();
-            let stock = if available { Value::Null } else { Value::from(0) };
+            let old_price = if discounted {
+                compare_at.to_string()
+            } else {
+                String::new()
+            };
+            let sku = variant
+                .get("sku")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let barcode = variant
+                .get("barcode")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let price = variant
+                .get("price")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let stock = if available {
+                Value::Null
+            } else {
+                Value::from(0)
+            };
             items.push(serde_json::json!({
                 "name": name,
                 "price": price,
@@ -1828,7 +1859,9 @@ impl ShopifySpider {
         ];
         let url = fill_template(&self.products_url, &pairs);
         let request = SpiderRequest::new(url).callback("parse_collection");
-        request.meta("handle", Value::from(handle)).meta("page", Value::from(page))
+        request
+            .meta("handle", Value::from(handle))
+            .meta("page", Value::from(page))
     }
 }
 
@@ -1956,7 +1989,9 @@ impl ContentSpider {
         let body = page.body.as_deref().unwrap_or_default();
         let title = html_title(body);
         let selector = self.css_selector.as_deref();
-        let markdown = self.converter.convert(body, selector, self.main_content_only)?;
+        let markdown = self
+            .converter
+            .convert(body, selector, self.main_content_only)?;
         let item = serde_json::json!({
             "url": page.url.clone(),
             "title": title,
@@ -1979,7 +2014,10 @@ impl ContentSpider {
             Some(url) => url,
             None => return Err("markdown item is missing its url".to_string()),
         };
-        let markdown = item.get("markdown").and_then(Value::as_str).unwrap_or_default();
+        let markdown = item
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let name = self.file_name_for(url);
         let path = output_dir.join(format!("{name}.md"));
         let parent = output_dir.display();
@@ -2010,7 +2048,11 @@ impl ContentSpider {
                 previous_dash = true;
             }
         }
-        let mut name: String = slug.trim_matches('-').chars().take(MAX_FILENAME_CHARS).collect();
+        let mut name: String = slug
+            .trim_matches('-')
+            .chars()
+            .take(MAX_FILENAME_CHARS)
+            .collect();
         if name.is_empty() {
             name = "index".to_string();
         }
@@ -2133,7 +2175,9 @@ macro_rules! template_inherited_api {
                 fetcher: Arc<dyn Fetcher>,
             ) -> Result<TemplateRun, String> {
                 let mut items = Vec::new();
-                let run = self.stream(fetcher, |item| items.push(item.clone())).await?;
+                let run = self
+                    .stream(fetcher, |item| items.push(item.clone()))
+                    .await?;
                 Ok(TemplateRun { items, ..run })
             }
 

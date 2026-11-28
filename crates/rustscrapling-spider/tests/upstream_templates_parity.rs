@@ -232,7 +232,10 @@ fn items_of(outputs: &[SpiderOutput]) -> Vec<&Value> {
 }
 
 fn urls_of(outputs: &[SpiderOutput]) -> Vec<String> {
-    requests_of(outputs).into_iter().map(|r| r.url.clone()).collect()
+    requests_of(outputs)
+        .into_iter()
+        .map(|r| r.url.clone())
+        .collect()
 }
 
 /// コールバック名ごとに1件の項目を返す。
@@ -268,7 +271,9 @@ impl TemplateCallbacks for HookSpy {
     }
 
     fn retry_blocked_request(&self, mut request: SpiderRequest, _status: u16) -> SpiderRequest {
-        request.headers.insert("x-retry".to_string(), "1".to_string());
+        request
+            .headers
+            .insert("x-retry".to_string(), "1".to_string());
         request
     }
 
@@ -332,7 +337,10 @@ struct MarkdownStub {
 impl MarkdownStub {
     fn new(markdown: &str) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        Self { markdown: markdown.to_string(), calls }
+        Self {
+            markdown: markdown.to_string(),
+            calls,
+        }
     }
 }
 
@@ -344,7 +352,10 @@ impl MarkdownConverter for MarkdownStub {
         main_content_only: bool,
     ) -> Result<String, String> {
         let selector = css_selector.map(str::to_string);
-        self.calls.lock().unwrap().push((selector, main_content_only));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((selector, main_content_only));
         Ok(self.markdown.clone())
     }
 }
@@ -379,8 +390,13 @@ fn crawl_spider_parse_empty_rules_yields_nothing() {
 fn crawl_spider_parse_single_rule_matches_links() {
     let extractor = TemplateLinkExtractor::new().with_allow("/posts/").unwrap();
     let spider = crawl_sample().with_rules(vec![CrawlRule::new(extractor)]);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
-    assert_eq!(urls_of(&outputs), ["https://example.com/posts/1", "https://example.com/posts/2"]);
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
+    assert_eq!(
+        urls_of(&outputs),
+        ["https://example.com/posts/1", "https://example.com/posts/2"]
+    );
 }
 
 #[test]
@@ -389,7 +405,9 @@ fn crawl_spider_parse_multiple_rules_all_applied() {
     let about = TemplateLinkExtractor::new().with_allow("/about").unwrap();
     let rules = vec![CrawlRule::new(posts), CrawlRule::new(about)];
     let spider = crawl_sample().with_rules(rules);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
     let urls = urls_of(&outputs);
     assert_eq!(urls.len(), 3);
     assert!(urls.contains(&"https://example.com/about".to_string()));
@@ -400,7 +418,9 @@ fn crawl_spider_parse_rule_callback_is_set() {
     let extractor = TemplateLinkExtractor::new().with_allow("/posts/").unwrap();
     let rule = CrawlRule::new(extractor).callback("parse_post");
     let spider = crawl_sample().with_rules(vec![rule]);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
     for request in requests_of(&outputs) {
         assert_eq!(request.callback.as_deref(), Some("parse_post"));
     }
@@ -410,7 +430,9 @@ fn crawl_spider_parse_rule_callback_is_set() {
 fn crawl_spider_parse_rule_without_callback_inherits_none() {
     let extractor = TemplateLinkExtractor::new().with_allow("/posts/").unwrap();
     let spider = crawl_sample().with_rules(vec![CrawlRule::new(extractor)]);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
     for request in requests_of(&outputs) {
         assert!(request.callback.is_none());
     }
@@ -424,7 +446,9 @@ fn crawl_spider_parse_process_request_can_change_priority() {
         request
     });
     let spider = crawl_sample().with_rules(vec![rule]);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
     for request in requests_of(&outputs) {
         assert_eq!(request.priority, 99);
     }
@@ -436,7 +460,9 @@ fn crawl_spider_parse_process_request_can_replace_request() {
     let replacement = SpiderRequest::new("https://replaced.example.com/");
     let rule = CrawlRule::new(extractor).process_request(move |_, _| replacement.clone());
     let spider = crawl_sample().with_rules(vec![rule]);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
     assert_eq!(urls_of(&outputs), ["https://replaced.example.com/"]);
 }
 
@@ -444,7 +470,9 @@ fn crawl_spider_parse_process_request_can_replace_request() {
 fn crawl_spider_parse_sets_referer() {
     let extractor = TemplateLinkExtractor::new().with_allow("/posts/").unwrap();
     let spider = crawl_sample().with_rules(vec![CrawlRule::new(extractor)]);
-    let outputs = spider.parse(&page_item("https://example.com/", PAGE_HTML)).unwrap();
+    let outputs = spider
+        .parse(&page_item("https://example.com/", PAGE_HTML))
+        .unwrap();
     let expected = "https://example.com/".to_string();
     for request in requests_of(&outputs) {
         assert_eq!(request.headers.get("Referer"), Some(&expected));
@@ -530,7 +558,10 @@ impl XmlFeedHandler for ThumbUrls {
 
 #[test]
 fn xml_feed_parse_prefixed_itertag_matches_by_namespace() {
-    let media = ("media".to_string(), "http://search.yahoo.com/mrss/".to_string());
+    let media = (
+        "media".to_string(),
+        "http://search.yahoo.com/mrss/".to_string(),
+    );
     let spider = xml_sample()
         .with_itertag("media:thumbnail")
         .with_namespaces(vec![media])
@@ -557,7 +588,9 @@ fn xml_feed_parse_malformed_xml_warns_and_yields_nothing() {
     let outputs = spider.parse(&page).unwrap();
     assert!(outputs.is_empty());
     let warnings = spider.warnings();
-    let warned = warnings.iter().any(|message| message.contains("Failed to parse XML feed"));
+    let warned = warnings
+        .iter()
+        .any(|message| message.contains("Failed to parse XML feed"));
     assert!(warned, "{warnings:?}");
 }
 
@@ -683,7 +716,10 @@ fn sitemap_name(name: &str) -> Result<SitemapSpider, String> {
 fn sitemap_spider_rules_default_is_empty() {
     let spider = sitemap_sample();
     assert!(spider.rules().is_empty());
-    assert_eq!(spider.sitemap_urls(), ["https://example.com/sitemap.xml".to_string()]);
+    assert_eq!(
+        spider.sitemap_urls(),
+        ["https://example.com/sitemap.xml".to_string()]
+    );
 }
 
 #[test]
@@ -737,7 +773,9 @@ fn sitemap_spider_index_descends_into_children() {
 
 #[test]
 fn sitemap_spider_follow_filters_child_sitemaps() {
-    let filter = TemplateLinkExtractor::new().with_allow("posts-sitemap").unwrap();
+    let filter = TemplateLinkExtractor::new()
+        .with_allow("posts-sitemap")
+        .unwrap();
     let spider = sitemap_sample().with_sitemap_follow(filter);
     let page = page_item("https://example.com/sitemap.xml", INDEX_XML);
     let outputs = spider.parse_sitemap(&page).unwrap();
@@ -783,12 +821,17 @@ fn sitemap_spider_robots_without_directives_warns() {
     let outputs = spider.parse_sitemap(&page).unwrap();
     assert!(outputs.is_empty());
     let warnings = spider.warnings();
-    assert!(warnings.iter().any(|message| message.contains("No Sitemaps")));
+    assert!(warnings
+        .iter()
+        .any(|message| message.contains("No Sitemaps")));
 }
 
 #[test]
 fn sitemap_spider_start_requests_uses_sitemap_urls() {
-    let urls = vec!["https://a.com/s.xml".to_string(), "https://b.com/s.xml".to_string()];
+    let urls = vec![
+        "https://a.com/s.xml".to_string(),
+        "https://b.com/s.xml".to_string(),
+    ];
     let spider = sitemap_sample().with_sitemap_urls(urls);
     let requests = spider.start_requests().unwrap();
     assert_eq!(requests.len(), 2);
@@ -834,7 +877,9 @@ fn shopify_spider_init_from_target_website() {
 #[test]
 fn shopify_spider_init_normalizes_target_website() {
     let spider = shopify_sample();
-    let spider = spider.with_target_website("https://example.org/collections/all").unwrap();
+    let spider = spider
+        .with_target_website("https://example.org/collections/all")
+        .unwrap();
     assert_eq!(spider.target_website(), "example.org");
 }
 
@@ -861,7 +906,10 @@ fn shopify_spider_start_requests_lists_collections() {
     let spider = shopify_sample();
     let requests = spider.start_requests().unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].url, "https://example.com/collections.json?page=1&limit=250");
+    assert_eq!(
+        requests[0].url,
+        "https://example.com/collections.json?page=1&limit=250"
+    );
     assert_eq!(requests[0].meta.get("page"), Some(&json!(1)));
 }
 
@@ -878,7 +926,10 @@ fn shopify_spider_parse_dispatches_collections_and_next_page() {
     assert_eq!(requests[0].callback.as_deref(), Some("parse_collection"));
     assert_eq!(requests[0].meta.get("handle"), Some(&json!("lipsticks")));
     assert_eq!(requests[0].meta.get("page"), Some(&json!(1)));
-    assert_eq!(requests[1].url, "https://example.com/collections.json?page=2&limit=250");
+    assert_eq!(
+        requests[1].url,
+        "https://example.com/collections.json?page=2&limit=250"
+    );
     assert_eq!(requests[1].meta.get("page"), Some(&json!(2)));
 }
 
@@ -910,7 +961,11 @@ fn shopify_spider_parse_collection_yields_items_and_next_page() {
 fn shopify_spider_parse_collection_stops_on_empty_page() {
     let spider = shopify_sample();
     let url = "https://example.com/collections/lipsticks/products.json?page=2&limit=250";
-    let page = with_meta(page_item(url, r#"{"products":[]}"#), "handle", json!("lipsticks"));
+    let page = with_meta(
+        page_item(url, r#"{"products":[]}"#),
+        "handle",
+        json!("lipsticks"),
+    );
     let page = with_meta(page, "page", json!(2));
     let outputs = spider.parse_collection(&page).unwrap();
     assert!(outputs.is_empty());
@@ -930,7 +985,10 @@ fn shopify_spider_product_fields_and_variant_expansion() {
     assert_eq!(items[0]["identifier"], json!(11));
     assert_eq!(items[0]["sku"], json!("LIP-RED"));
     assert_eq!(items[0]["stock"], Value::Null);
-    assert_eq!(items[0]["image_url"], json!("https://cdn.shopify.com/lipstick.jpg"));
+    assert_eq!(
+        items[0]["image_url"],
+        json!("https://cdn.shopify.com/lipstick.jpg")
+    );
     assert_eq!(items[0]["description"], json!("A matte lipstick"));
     assert_eq!(items[0]["old_price"], json!("12.00"));
     assert_eq!(items[0]["barcode"], json!(""));
@@ -989,8 +1047,12 @@ fn content_spider_rules_default_follows_all_links() {
     let spider = content_sample(Arc::new(MarkdownStub::new("body")));
     let rules = spider.rules();
     assert_eq!(rules.len(), 1);
-    assert!(rules[0].link_extractor.matches("https://example.com/posts/1"));
-    assert!(!rules[0].link_extractor.matches("https://example.com/file.pdf"));
+    assert!(rules[0]
+        .link_extractor
+        .matches("https://example.com/posts/1"));
+    assert!(!rules[0]
+        .link_extractor
+        .matches("https://example.com/file.pdf"));
 }
 
 #[test]
@@ -1042,14 +1104,19 @@ fn content_spider_rules_override_drops_url_patterns() {
     spider.set_rules(vec![CrawlRule::new(extractor)]);
     let page = page_item("https://example.com/", PAGE_HTML);
     let outputs = spider.parse(&page).unwrap();
-    assert_eq!(urls_of(&outputs), ["https://example.com/posts/1", "https://example.com/posts/2"]);
+    assert_eq!(
+        urls_of(&outputs),
+        ["https://example.com/posts/1", "https://example.com/posts/2"]
+    );
 }
 
 #[test]
 fn content_spider_parse_passes_css_selector_and_main_content_only() {
     let converter = Arc::new(MarkdownStub::new("body"));
     let spider = content_sample(converter.clone());
-    let spider = spider.with_css_selector(".content").with_main_content_only(false);
+    let spider = spider
+        .with_css_selector(".content")
+        .with_main_content_only(false);
     let page = page_item("https://example.com/", PAGE_HTML);
     spider.parse(&page).unwrap();
     let calls = converter.calls.lock().unwrap().clone();
@@ -1113,7 +1180,10 @@ fn assert_named<T>(result: Result<T, String>) {
 
 /// `CrawlSpider`の実行用小道具。
 fn crawl_runnable() -> (CrawlSpider, Arc<RouteFetcher>) {
-    let routes = [("https://example.com/", PAGE_HTML), ("https://example.com/posts/1", PAGE_HTML)];
+    let routes = [
+        ("https://example.com/", PAGE_HTML),
+        ("https://example.com/posts/1", PAGE_HTML),
+    ];
     let fetcher = Arc::new(RouteFetcher::new(&routes));
     let extractor = TemplateLinkExtractor::new().with_allow("/posts/1").unwrap();
     let rule = CrawlRule::new(extractor).callback("collect");
@@ -1140,7 +1210,10 @@ fn sitemap_runnable() -> (SitemapSpider, Arc<RouteFetcher>) {
         ("https://example.com/about", PAGE_HTML),
     ];
     let fetcher = Arc::new(RouteFetcher::new(&routes));
-    (sitemap_sample().with_user_callbacks(Arc::new(ItemPerCallback)), fetcher)
+    (
+        sitemap_sample().with_user_callbacks(Arc::new(ItemPerCallback)),
+        fetcher,
+    )
 }
 
 fn shopify_runnable() -> (ShopifySpider, Arc<RouteFetcher>) {
@@ -1148,7 +1221,10 @@ fn shopify_runnable() -> (ShopifySpider, Arc<RouteFetcher>) {
     let products = "https://example.com/collections/lipsticks/products.json?page=1&limit=250";
     let routes = [(collections, COLLECTIONS_PAGE), (products, PRODUCTS_PAGE)];
     let fetcher = Arc::new(RouteFetcher::new(&routes));
-    (shopify_sample().with_user_callbacks(Arc::new(ItemPerCallback)), fetcher)
+    (
+        shopify_sample().with_user_callbacks(Arc::new(ItemPerCallback)),
+        fetcher,
+    )
 }
 
 fn content_builder() -> ContentSpider {
