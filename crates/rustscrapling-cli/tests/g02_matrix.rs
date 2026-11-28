@@ -895,10 +895,7 @@ fn exercise_all_tools<C: Tools>(
     }
     // With a browser the state round-trips through a private file (D-022);
     // without one nothing may be written.
-    assert_eq!(
-        state_dir.join("g02-state.json").exists(),
-        obscura.is_some()
-    );
+    assert_eq!(state_dir.join("g02-state.json").exists(), obscura.is_some());
 }
 
 // ---------------------------------------------------------------------------
