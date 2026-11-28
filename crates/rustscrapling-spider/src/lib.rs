@@ -3969,16 +3969,21 @@ mod tests {
             SpiderRequest::new("https://example.org/").method("m-search");
         valid_extension_method.validate_fields().unwrap();
         assert_eq!(valid_extension_method.method, "M-SEARCH");
-        let left = SpiderRequest::new("https://example.org/x?token=not-for-logs")
+        let mut left = SpiderRequest::new("https://example.org/x?token=not-for-logs")
             .method("post")
             .header("X-Z", "private-value")
             .header("x-a", "another-private-value")
             .body(b"private-body".to_vec());
-        let right = SpiderRequest::new("https://example.org/x?token=not-for-logs")
+        let mut right = SpiderRequest::new("https://example.org/x?token=not-for-logs")
             .method("POST")
             .header("x-z", "private-value")
             .header("X-A", "another-private-value")
             .body(b"private-body".to_vec());
+        // Upstream hashes the raw `method` argument, so the crawler's transport
+        // normalization (uppercase, before any fingerprint is taken) is what
+        // makes the two spellings the same request.
+        left.validate_fields().unwrap();
+        right.validate_fields().unwrap();
         let options = FingerprintOptions {
             include_headers: true,
             ..FingerprintOptions::default()
