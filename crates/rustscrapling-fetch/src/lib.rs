@@ -19,6 +19,10 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod response;
+
+pub use response::{Response, ResponseError, ResponseInit, Selected};
+
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a>;

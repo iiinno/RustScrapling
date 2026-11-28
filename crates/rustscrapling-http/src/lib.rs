@@ -20,6 +20,13 @@ use wreq_util::{Emulation, Profile};
 
 mod quic;
 
+pub mod fetcher;
+
+pub use fetcher::{
+    encode_form, Fetcher, FetcherConfig, FetcherSession, FollowRedirects, FormData, FormValue,
+    ParserConfig, RequestArgs,
+};
+
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Explicit protocol policy. `Http3Preferred` may use a verified HTTP/2 or HTTP/1.1
@@ -844,15 +851,8 @@ fn proxy_from_url(raw: &str, scope: ProxyScope) -> Result<Proxy, HttpError> {
 /// Returns the decoded text and the name of the encoding that produced it, so
 /// callers can report which path fired instead of silently mojibake-ing.
 pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (String, &'static str) {
-    let from_header = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .and_then(|(_, value)| {
-            value.split(';').find_map(|part| {
-                let label = part.trim().strip_prefix("charset=")?;
-                Encoding::for_label(label.trim().trim_matches('"').as_bytes())
-            })
-        });
+    let from_header = charset_from_headers(headers)
+        .and_then(|label| Encoding::for_label(label.trim().trim_matches('"').as_bytes()));
     let from_meta = || {
         let head = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
         let start = head.find("charset=")?;
@@ -876,6 +876,29 @@ pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (Str
         });
     let (text, _, _) = encoding.decode(body);
     (text.into_owned(), encoding.name())
+}
+
+/// The `charset` parameter of the `Content-Type` header, if any. Upstream
+/// `ResponseFactory._extract_encoding` reads the same parameter.
+pub fn charset_from_headers(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, value)| {
+            value.split(';').find_map(|part| {
+                part.trim()
+                    .strip_prefix("charset=")
+                    .map(|label| label.trim().to_owned())
+            })
+        })
+}
+
+/// Decode `body` with an explicit encoding label, which is how upstream
+/// `Response(encoding=...)` hands its charset to the parser. Returns `None` for
+/// an unknown label so the caller can fall back to charset detection.
+pub fn decode_with_label(label: &str, body: &[u8]) -> Option<String> {
+    let encoding = Encoding::for_label(label.trim().trim_matches('"').as_bytes())?;
+    Some(encoding.decode(body).0.into_owned())
 }
 
 /// The top-level-domain label of the URL's host, used as a chardetng hint.

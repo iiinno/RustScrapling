@@ -2536,8 +2536,12 @@ dependencies = [
 name = "rustscrapling-fetch"
 version = "0.1.0"
 dependencies = [
+ "regex",
+ "rustscrapling-dom",
  "rustscrapling-http",
+ "rustscrapling-select",
  "serde",
+ "serde_json",
  "tokio",
  "url",
 ]
@@ -2558,6 +2562,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",

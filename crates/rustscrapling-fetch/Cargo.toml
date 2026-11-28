@@ -5,7 +5,11 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [dependencies]
+regex = { workspace = true }
+rustscrapling-dom = { path = "../rustscrapling-dom" }
 rustscrapling-http = { path = "../rustscrapling-http" }
-tokio = { version = "1", features = ["sync", "macros", "rt"] }
+rustscrapling-select = { path = "../rustscrapling-select" }
 serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["sync", "macros", "rt", "net", "io-util"] }
 url = { workspace = true }
