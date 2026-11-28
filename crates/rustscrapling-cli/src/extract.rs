@@ -15,6 +15,7 @@ use rustscrapling_mcp::RustScraplingMcp;
 use serde_json::{json, Map, Value};
 
 use crate::curl::{parse_cookie_string, parse_header_lines, upsert};
+use crate::logging;
 
 /// Resolve upstream's `--x/--no-x` flag pairs: the later one wins (clap
 /// `overrides_with`), otherwise the default.
@@ -465,6 +466,11 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
         "{}",
         json!({"schema_version":1,"saved_to":path.to_string_lossy(),"format":format,
             "chars":text.chars().count(),"status":document["status"],"url":document["url"]})
+    );
+    // Upstream `__Request_and_Save`: log.info(f"Content successfully saved to '{output_path}'")
+    logging::log(
+        logging::Level::Info,
+        format!("Content successfully saved to '{}'", path.display()),
     );
     Ok(())
 }
