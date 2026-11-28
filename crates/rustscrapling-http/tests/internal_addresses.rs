@@ -37,10 +37,16 @@ fn ipv4_internal_ranges_are_refused() {
         "240.0.0.1",
         "255.255.255.255",
     ] {
-        assert!(is_internal_address(ip(address)), "{address} must be internal");
+        assert!(
+            is_internal_address(ip(address)),
+            "{address} must be internal"
+        );
     }
     for address in ["93.184.216.34", "8.8.8.8", "1.1.1.1", "198.20.0.1"] {
-        assert!(!is_internal_address(ip(address)), "{address} must be public");
+        assert!(
+            !is_internal_address(ip(address)),
+            "{address} must be public"
+        );
     }
 }
 
@@ -69,7 +75,10 @@ fn ipv6_internal_ranges_are_refused() {
         "fe80::1",
         "ff02::1",
     ] {
-        assert!(is_internal_address(ip(address)), "{address} must be internal");
+        assert!(
+            is_internal_address(ip(address)),
+            "{address} must be internal"
+        );
     }
     for address in [
         "2606:4700:4700::1111",
@@ -78,6 +87,9 @@ fn ipv6_internal_ranges_are_refused() {
         "64:ff9b::808:808",
         "2002:808:808::",
     ] {
-        assert!(!is_internal_address(ip(address)), "{address} must be public");
+        assert!(
+            !is_internal_address(ip(address)),
+            "{address} must be public"
+        );
     }
 }

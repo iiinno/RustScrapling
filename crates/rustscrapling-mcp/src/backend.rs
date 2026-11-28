@@ -2635,14 +2635,20 @@ mod destination_policy_tests {
     fn exposed_calls_have_server_side_time_limits() {
         let limits = CallLimits::default();
         assert!(limits.max_timeout <= Duration::from_secs(120), "{limits:?}");
-        assert!(limits.max_duration <= Duration::from_secs(300), "{limits:?}");
+        assert!(
+            limits.max_duration <= Duration::from_secs(300),
+            "{limits:?}"
+        );
         assert!(limits.max_timeout <= limits.max_duration, "{limits:?}");
 
         let exposed = RuntimeBackend::with_policy(NetworkPolicy {
             block_private: true,
             allowed_internal_hosts: Vec::new(),
         });
-        assert_eq!(exposed.hop_timeout(86_400.0), limits.max_timeout.as_secs_f64());
+        assert_eq!(
+            exposed.hop_timeout(86_400.0),
+            limits.max_timeout.as_secs_f64()
+        );
         assert_eq!(exposed.hop_timeout(5.0), 5.0);
         // The default policy keeps the upstream `null` value.
         assert_eq!(RuntimeBackend::new().hop_timeout(86_400.0), 86_400.0);

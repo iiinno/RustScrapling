@@ -351,8 +351,7 @@ pub fn is_internal_address(address: std::net::IpAddr) -> bool {
             {
                 return true;
             }
-            if segments[0] == 0x2002
-                && is_internal_address(embedded_ipv4(segments[1], segments[2]))
+            if segments[0] == 0x2002 && is_internal_address(embedded_ipv4(segments[1], segments[2]))
             {
                 return true;
             }
