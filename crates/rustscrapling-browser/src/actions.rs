@@ -1693,9 +1693,9 @@ impl BrowserPage {
         }
     }
 
-    /// TEMPORARY (D-017): after a stalled capture, report whether the page
-    /// still renders and whether clearing emulation, resizing the window or
-    /// forcing a paint lets a capture through. Removed with the fix.
+    /// TEMPORARY (D-017): after a stalled capture, report what releases it:
+    /// a forced frame (screencast), a window resize, clearing emulation, a
+    /// fresh tab in the same browser, or a forced paint. Removed with the fix.
     async fn diagnose_stalled_screenshot(&self, args: &Value, frames: &str) -> String {
         const GET_WINDOW: &str = "Browser.getWindowForTarget";
         let clip = args.get("clip").map(Value::to_string).unwrap_or_default();
@@ -1713,7 +1713,7 @@ impl BrowserPage {
             (Some(width), Some(height)) => format!("renderer={renderer} view={width}x{height}"),
             _ => format!("renderer={renderer}"),
         });
-        let visibility = "function() { return [document.visibilityState, document.hasFocus(), String(performance.now())]; }";
+        let visibility = "function() { return [document.visibilityState, document.hasFocus()]; }";
         match self.world_call(visibility, &[], true).await {
             Ok(value) => report.push(format!(
                 "page={}",
@@ -1727,22 +1727,7 @@ impl BrowserPage {
         let window_id = window.get("windowId").and_then(Value::as_u64);
         let bounds = window.get("bounds").cloned().unwrap_or_default();
         report.push(format!("window={state} bounds={bounds}"));
-        let clear = self
-            .raw("Emulation.clearDeviceMetricsOverride", json!({}))
-            .await;
-        report.push(match clear {
-            Ok(_) => self.probe_capture("after_clear_emulation", args).await,
-            Err(error) => format!("after_clear_emulation=error({})", action_message(error)),
-        });
-        let emulation = json!({"width": 1920, "height": 1080, "deviceScaleFactor": 1,
-            "mobile": false, "screenWidth": 1920, "screenHeight": 1080});
-        let reapply = self
-            .raw("Emulation.setDeviceMetricsOverride", emulation)
-            .await;
-        report.push(match reapply {
-            Ok(_) => self.probe_capture("after_reapply_emulation", args).await,
-            Err(error) => format!("after_reapply_emulation=error({})", action_message(error)),
-        });
+        report.push(format!("after_screencast={}", self.probe_screencast(args).await));
         if let Some(window_id) = window_id {
             let bounds = json!({ "windowId": window_id,
                 "bounds": { "width": 1920, "height": 1080 } });
@@ -1754,19 +1739,88 @@ impl BrowserPage {
         } else {
             report.push("after_window_resize=no_window".into());
         }
-        let fixed = json!({"width": 1920, "height": 1080, "deviceScaleFactor": 1,
-            "mobile": false, "screenWidth": 1920, "screenHeight": 1080,
-            "dontSetVisibleSize": true});
-        let fixed_override = self.raw("Emulation.setDeviceMetricsOverride", fixed).await;
-        report.push(match fixed_override {
-            Ok(_) => self.probe_capture("after_dont_set_visible_size", args).await,
-            Err(error) => format!("after_dont_set_visible_size=error({})", action_message(error)),
+        let clear = self
+            .raw("Emulation.clearDeviceMetricsOverride", json!({}))
+            .await;
+        report.push(match clear {
+            Ok(_) => self.probe_capture("after_clear_emulation", args).await,
+            Err(error) => format!("after_clear_emulation=error({})", action_message(error)),
         });
+        report.push(format!("fresh_tab={}", self.probe_fresh_tab().await));
         let paint = "function() { document.body.dataset.rsxShot = String(performance.now()); document.body.style.outlineColor = '#123456'; return true; }";
         let _ = self.world_call(paint, &[], true).await;
         let _ = self.probe_frames().await;
         report.push(self.probe_capture("after_paint", args).await);
         report.join(" ")
+    }
+
+    /// TEMPORARY (D-017): force frame production with a tiny screencast and
+    /// report whether a frame arrives and whether a capture then works.
+    async fn probe_screencast(&self, args: &Value) -> String {
+        let mut events = self.events.lock().await.resubscribe();
+        let params = json!({"format": "jpeg", "quality": 10, "maxWidth": 32, "maxHeight": 32});
+        if self.raw("Page.startScreencast", params).await.is_err() {
+            return "start_failed".into();
+        }
+        let limit = Duration::from_secs(3);
+        let frame = tokio::time::timeout(limit, async {
+            loop {
+                match events.recv().await {
+                    Ok(event) if event.method == "Page.screencastFrame" => return "frame",
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return "closed",
+                }
+            }
+        })
+        .await;
+        let stopped = self.raw("Page.stopScreencast", json!({})).await.is_ok();
+        let frame = frame.unwrap_or("no_frame");
+        let capture = self.probe_capture("then_capture", args).await;
+        format!("{frame} stopped={stopped} {capture}")
+    }
+
+    /// TEMPORARY (D-017): capture a fresh tab of the same browser, to tell a
+    /// dead tab widget from a dead browser compositor.
+    async fn probe_fresh_tab(&self) -> String {
+        let created = self
+            .connection
+            .send("Target.createTarget", json!({"url": "about:blank"}), None)
+            .await;
+        let Ok(created) = created else {
+            return "create_failed".into();
+        };
+        let Some(target) = created.get("targetId").and_then(Value::as_str) else {
+            return "no_target".into();
+        };
+        let attached = self
+            .connection
+            .send(
+                "Target.attachToTarget",
+                json!({"targetId": target, "flatten": true}),
+                None,
+            )
+            .await;
+        let Ok(attached) = attached else {
+            return "attach_failed".into();
+        };
+        let session = attached.get("sessionId").and_then(Value::as_str);
+        let Some(session) = session else {
+            return "no_session".into();
+        };
+        let params = json!({"format": "png", "fromSurface": true});
+        let limit = Duration::from_secs(10);
+        let outcome = tokio::time::timeout(
+            limit,
+            self.connection
+                .send_with_timeout("Page.captureScreenshot", params, Some(session), limit),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(_)) => "ok".into(),
+            Ok(Err(error)) => format!("error({})", action_message(error)),
+            Err(_) => "stalled".into(),
+        }
     }
 
     /// TEMPORARY (D-017): one bounded capture attempt inside a diagnostic.

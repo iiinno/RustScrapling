@@ -108,8 +108,6 @@ jobs:
       # Repeat it so one run shows the stall and its diagnostic report.
       - name: Repeat the element-screenshot E2E (temporary diagnosis)
         if: always()
-        env:
-          RUSTSCRAPLING_TRACE_CDP_METHODS: "1"
         run: |
           failures=0
           for round in $(seq 1 12); do
