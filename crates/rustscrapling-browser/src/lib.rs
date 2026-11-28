@@ -141,6 +141,11 @@ struct NetworkCapture {
     /// Document responses, oldest first. Cleared at the start of every
     /// navigation like `records`, but never evicted by sub-resource traffic.
     documents: VecDeque<NetworkRecord>,
+    /// Redacted URL of the navigation in progress. Chrome normally types the
+    /// top-level response as "Document"; when it arrives under another type
+    /// (some service-worker/early-hints navigations), matching the URL keeps
+    /// the status for the caller.
+    navigation_url: Option<String>,
     /// Request methods by CDP request id, bounded like the record list.
     methods: VecDeque<(String, String)>,
     finished: HashSet<String>,
@@ -152,6 +157,7 @@ impl NetworkCapture {
     fn clear(&mut self) {
         self.records.clear();
         self.documents.clear();
+        self.navigation_url = None;
         self.methods.clear();
         self.finished.clear();
         self.sensitive.clear();
@@ -176,6 +182,29 @@ impl NetworkCapture {
                         self.methods.pop_front();
                     }
                     self.methods.push_back((id.to_owned(), method.to_owned()));
+                }
+                // A redirect names the next navigation URL before its
+                // response arrives.
+                if event.params.get("redirectResponse").is_some() {
+                    if let Some(url) = event
+                        .params
+                        .pointer("/request/url")
+                        .and_then(Value::as_str)
+                    {
+                        self.navigation_url = Some(redact_network_url(url));
+                    }
+                }
+            }
+            "Page.frameNavigated" => {
+                if event.params.pointer("/frame/parentId").is_none() {
+                    if let Some(url) = event
+                        .params
+                        .pointer("/frame/url")
+                        .and_then(Value::as_str)
+                        .filter(|url| *url != "about:blank")
+                    {
+                        self.navigation_url = Some(redact_network_url(url));
+                    }
                 }
             }
             "Network.responseReceived" => {
@@ -224,11 +253,20 @@ impl NetworkCapture {
                         .find(|(request, _)| request == id)
                         .map(|(_, method)| method.clone())
                 });
-                if record.resource_type.as_deref() == Some("Document") {
+                let navigation_response = record.resource_type.as_deref() == Some("Document")
+                    || self
+                        .navigation_url
+                        .as_deref()
+                        .is_some_and(|url| record.url == url);
+                if navigation_response {
                     if self.documents.len() == MAX_DOCUMENT_RECORDS {
                         self.documents.pop_front();
                     }
-                    self.documents.push_back(record.clone());
+                    let mut document = record.clone();
+                    // The caller's status lookup selects Document records; this
+                    // is the navigation's own response whatever type CDP used.
+                    document.resource_type = Some("Document".into());
+                    self.documents.push_back(document);
                 }
                 self.records.push_back(record);
             }
@@ -1188,7 +1226,11 @@ impl BrowserPage {
         let deadline = tokio::time::Instant::now()
             .checked_add(navigation_timeout)
             .ok_or_else(|| BrowserError::InvalidArgument("navigation timeout too large".into()))?;
-        self.network.lock().await.clear();
+        {
+            let mut capture = self.network.lock().await;
+            capture.clear();
+            capture.navigation_url = Some(redact_network_url(url));
+        }
         let mut receiver = self.events.lock().await;
         while receiver.try_recv().is_ok() {} // discard prior-page events
         let result = tokio::time::timeout_at(deadline, {
@@ -1304,10 +1346,7 @@ impl BrowserPage {
         let mut attempt = 0;
         loop {
             match self.outer_html_once(include_shadow).await {
-                Ok(html) => {
-                    self.remember_navigation_status().await;
-                    return Ok(html);
-                }
+                Ok(html) => return Ok(html),
                 Err(BrowserError::Protocol(message))
                     if attempt < 2 && is_stale_node_error(&message) =>
                 {
@@ -1317,69 +1356,6 @@ impl BrowserPage {
                 Err(error) => return Err(error),
             }
         }
-    }
-
-    /// Fill in the navigation status when the Network domain delivered no
-    /// Document response for it. A navigation served by a service worker is
-    /// reported on the worker's target/session, which is not attached here, so
-    /// the page's own Navigation Timing entry is the remaining source of the
-    /// real HTTP status. Read-only; `Runtime.enable` stays off.
-    async fn remember_navigation_status(&self) {
-        if !self.network_enabled {
-            return;
-        }
-        if !self.network.lock().await.documents.is_empty() {
-            return;
-        }
-        let Some((url, status)) = self.navigation_status().await else {
-            return;
-        };
-        let mut state = self.network.lock().await;
-        if state
-            .documents
-            .iter()
-            .any(|record| record.url == url && record.status == Some(status))
-        {
-            return;
-        }
-        if state.documents.len() == MAX_DOCUMENT_RECORDS {
-            state.documents.pop_front();
-        }
-        state.documents.push_back(NetworkRecord {
-            url,
-            method: None,
-            status: Some(status),
-            resource_type: Some("Document".into()),
-            headers: BTreeMap::new(),
-            failed: None,
-            request_id: None,
-            mime_type: None,
-            body: None,
-        });
-    }
-
-    async fn navigation_status(&self) -> Option<(String, u16)> {
-        let response = self
-            .raw(
-                "Runtime.evaluate",
-                json!({
-                    "expression": "(() => { const entry = performance.getEntriesByType('navigation')[0]; return entry ? {status: entry.responseStatus, url: entry.name} : null; })()",
-                    "returnByValue": true,
-                    "awaitPromise": false
-                }),
-            )
-            .await
-            .ok()?;
-        if response.get("exceptionDetails").is_some() {
-            return None;
-        }
-        let value = response.pointer("/result/value")?;
-        let status = u16::try_from(value.get("status")?.as_u64()?).ok()?;
-        if !(100..=599).contains(&status) {
-            return None;
-        }
-        let url = value.get("url")?.as_str()?;
-        Some((redact_network_url(url), status))
     }
 
     async fn outer_html_once(&self, include_shadow: bool) -> Result<String, BrowserError> {
@@ -2815,11 +2791,13 @@ mod tests {
              <article><p>{prose}</p></article></body></html>"
         );
         assert_eq!(detect_block(&body, Some(403), &BTreeMap::new()), None);
-        assert!(visible_text_chars(&format!(
-            "<style>{}</style><script>{}</script><p>ab cd</p>",
-            "x".repeat(1000),
-            "y".repeat(1000)
-        )) == 4);
+        assert!(
+            visible_text_chars(&format!(
+                "<style>{}</style><script>{}</script><p>ab cd</p>",
+                "x".repeat(1000),
+                "y".repeat(1000)
+            )) == 4
+        );
     }
 
     #[test]
