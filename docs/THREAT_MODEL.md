@@ -18,9 +18,12 @@
 | 脅威 | 対策 | 回帰テスト |
 |---|---|---|
 | 資格情報付きURL・protocol-relative・backslash authority・制御文字 | URL受理を明示schemeに限定し拒否、エラーに秘密値を出さない | `http/tests/http_local.rs::embedded_url_credentials_are_rejected_without_leaking_secret_values`、`spider/src/lib.rs::rejects_unsafe_urls_and_dedupes_fragments` |
-| 資格情報付きLocation・内部アドレスへのredirect（SSRF） | redirectを手動処理、資格情報付きLocationは接続前に拒否。`safe`モードは全hopを名前解決しloopback/private/link-local/CGNAT等を拒否、cross-originでAuthorization/Cookieを落とす | `http_local.rs::redirects_with_embedded_credentials_never_contact_destination`、`mcp/tests/http_options.rs::http_tools_honour_upstream_arguments`（follow_redirects=safe） |
+| 資格情報付きLocation・内部アドレスへのredirect（SSRF） | redirectを手動処理、資格情報付きLocationは接続前に拒否。`safe`モードは全hopを名前解決しloopback/private/link-local/CGNAT等を拒否、検査に通ったアドレスを固定して接続（D-023）、cross-originでAuthorization/Cookieを落とす | `http_local.rs::redirects_with_embedded_credentials_never_contact_destination`、`dns_rebinding.rs::redirects_to_rebound_names_are_refused_before_connecting`、`mcp/tests/http_options.rs::http_tools_honour_upstream_arguments`（follow_redirects=safe） |
+| DNSリバインディング（検査時と接続時の名前解決が異なる） | 宛先は1回だけ解決して判定し、通ったアドレスを固定表に入れる。接続側のリゾルバはその固定表だけを見るため再解決しない。HTTP/3も固定済みアドレスへ接続。許可ホストも固定し判定だけ免除（D-014、D-023） | `dns_rebinding.rs::checked_addresses_are_the_dialled_addresses`、`::a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one`、`::internal_answers_are_refused_before_any_connection`、`::clients_without_the_policy_do_not_pin_or_check`、`mcp/src/backend.rs::destination_policy_tests::the_destination_policy_reaches_the_http_client` |
 | TLS検証の無効化 | 既定で検証、無効化は明示opt-in（本家`verify`）、独自CAは`--ca-bundle` | `http/tests/tls_local.rs::tls_rejects_untrusted_cert_and_accepts_explicit_ca_bundle` |
 | 巨大本文・無限再試行 | 本文上限（既定32MiB）、再試行回数の上限、Retry-Afterの上限 | `http_local.rs::limits_work_with_content_length_and_streamed_body`、`::excessive_retry_count_is_rejected_before_requests`、`spider/src/lib.rs::retry_after_seconds_and_http_date_are_bounded` |
+| 巨大ヘッダ・無制限リダイレクト・圧縮爆弾（gzip/brotli/zstd）・不正chunked・遅延応答（slowloris） | ヘッダ読込はHTTPスタックの上限で打ち切り、リダイレクトはhop上限（既定10、最大100）、本文上限は展開後のバイト数で判定、読込・接続・総所要時間に期限。すべて型付きエラー（D-023） | `hostile_inputs.rs::oversized_response_headers_are_typed_errors`、`::redirect_chain_length_is_capped_with_a_typed_error`、`::compression_bombs_are_stopped_by_the_body_limit`、`::malformed_chunked_bodies_are_typed_errors`、`::stalled_and_trickling_servers_time_out_within_the_budget`、`mcp/tests/security_redaction.rs::hostile_servers_end_in_typed_errors_within_the_budget` |
+| プロキシ資格情報・Cookie・Authorization・URL userinfo・トークン風queryの露出 | エラーは種別ごとの定型文だけを返し、リクエストURL・ヘッダ・プロキシURLを連結しない。プロキシは資格情報をURLから外して`basic_auth`へ渡す。セッション設定にも載せない（D-023） | `secret_redaction.rs::proxy_credentials_in_the_proxy_url_are_never_echoed`、`::upstream_proxy_auth_credentials_are_never_echoed`、`::request_credentials_in_headers_are_never_echoed`、`::url_credentials_and_tokens_are_never_echoed`、`mcp/tests/security_redaction.rs::proxy_and_request_credentials_never_appear_in_tool_output`、`::url_userinfo_and_token_queries_never_appear_in_tool_output`、`mcp/src/backend.rs::destination_policy_tests::cdp_sessions_report_no_settings_and_never_echo_the_endpoint` |
 | クロールの無制限拡大 | frontier/リンク抽出/ペイロード予算を上限化、危険な正規表現を事前拒否 | `spider/src/lib.rs::large_link_pages_do_not_grow_queue_beyond_max_pages`、`::frontier_payload_budget_is_bounded_and_preserves_state_on_failure`、`::unsafe_link_regex_is_rejected_before_fetch` |
 
 ## (c) CDP・ブラウザ状態
@@ -43,8 +46,9 @@
 | 未実装機能の偽成功 | `unsupported` typed error（認証付きブラウザproxy、`additional_args`等） | `mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect`（opt-in Chrome） |
 
 | MCP streamable-HTTPの無認証公開 | `mcp --http`はtoken（`--auth-token`/`SCRAPLING_MCP_AUTH_TOKEN`）が無ければ本家同文で起動拒否、`--no-auth`で明示解除。Bearer tokenを定数時間比較、`/mcp`以外は404 | `cli/tests/mcp_command.rs::mcp_streamable_http_requires_token_and_checks_hosts`、`mcp/src/http_transport.rs::tests` |
-| 外部公開MCP経由のSSRF（内部ネットワーク読み取り） | 非loopbackの`--host`では既定で`NetworkPolicy.block_private`：URLのホストがloopback/private/link-local/CGNAT等（名前解決後）なら`blocked_by_policy`、明示許可は`--allow-internal-host`/`--allow-private-network`。HTTPリダイレクトは常に`safe`扱い、per-callの`cdp_url`/`executable_path`は拒否（D-014、本家は無制限） | `mcp/tests/network_policy.rs::exposed_servers_refuse_internal_destinations` |
-| DNSリバインディング | loopback bind時はloopback Hostのみ受理、`--allowed-host`指定時はHostとOriginを許可リストで検査（本家`TransportSecuritySettings`相当） | 同上（`Host: evil.example`→403） |
+| 外部公開MCP経由のSSRF（内部ネットワーク読み取り） | 非loopbackの`--host`では既定で`NetworkPolicy.block_private`：URLのホストがloopback/private/link-local/CGNAT等（名前解決後）なら`blocked_by_policy`、明示許可は`--allow-internal-host`/`--allow-private-network`。HTTPリダイレクトは常に`safe`扱い、per-callの`cdp_url`/`executable_path`は拒否（D-014、本家は無制限）。HTTP層は検査済みアドレスを固定して接続するため再解決では回避できない（D-023） | `mcp/tests/network_policy.rs::exposed_servers_refuse_internal_destinations`、`dns_rebinding.rs::checked_addresses_are_the_dialled_addresses` |
+| DNSリバインディング | loopback bind時はloopback Hostのみ受理、`--allowed-host`指定時はHostとOriginを許可リストで検査（本家`TransportSecuritySettings`相当）。加えて取得先は接続時点で固定済みアドレスに限定（D-023） | 同上（`Host: evil.example`→403）、`dns_rebinding.rs::checked_addresses_are_the_dialled_addresses` |
+| セッション一覧からのCDP endpoint・資格情報の漏えい | 本家`_session_settings`どおりCDPセッションは`settings`を空で返す。HTTPセッションの設定にプロキシ資格情報を載せない（D-023） | `mcp/src/backend.rs::destination_policy_tests::cdp_sessions_report_no_settings_and_never_echo_the_endpoint`、`mcp/tests/security_redaction.rs::proxy_and_request_credentials_never_appear_in_tool_output` |
 
 ## (e) daemon IPCとstate file
 
@@ -69,8 +73,8 @@
 
 ## 既知の残余リスク（G-11をPASSにしない理由）
 
-- 外部公開（非loopback bind）のMCP HTTPでは内部宛先を拒否するが（D-014）、ブラウザ取得では**初回URLのみ**検査し、ページ内サブリソース・JSによる遷移・ブラウザ内リダイレクト先の内部アドレスは未検査（HTTP取得のリダイレクトは全hop検査）。DNS再解決（TOCTOU）にも未対応。
-- ネットワーク秘匿はヒューリスティック（URL query・既知キー名）であり、アプリ固有の秘密を完全には伏せない。
+- 外部公開（非loopback bind）のMCP HTTPでは内部宛先を拒否する（D-014）。HTTP取得は初回要求も全リダイレクトhopも、検査したアドレスを固定して接続するためDNS再解決（TOCTOU）では回避できない（D-023）。**未対策はブラウザ取得**：初回URLのみ検査し、ページ内サブリソース・JSによる遷移・ブラウザ内リダイレクト先の内部アドレスは未検査（別作業）。
+- ネットワーク秘匿はヒューリスティック（URL query・既知キー名）であり、アプリ固有の秘密を完全には伏せない（ブラウザのネットワーク履歴）。HTTP層の秘匿範囲は「エラー・ログ・セッション設定に資格情報を出さない」で、成功応答の`url`は本家どおり要求URLを返す（呼び出し元自身の入力。D-023）。
 - 認証付きブラウザproxyは`unsupported`（資格情報をCDP経由で扱う設計が未完）。
 - Chrome サンドボックス：root実行環境ではChromeが`--no-sandbox`無しで起動しない。テスト用ラッパーのみで付与し、本番起動では付与しない（Playwright/本家は既定で`--no-sandbox`）。
 - 24時間連続稼働での資源回収（G-10）は未実施。

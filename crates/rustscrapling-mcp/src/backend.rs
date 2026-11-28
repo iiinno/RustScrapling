@@ -202,6 +202,15 @@ impl RuntimeBackend {
         BackendError::new("blocked_by_policy", message.into())
     }
 
+    /// Hand the destination policy to the HTTP client, which enforces it at
+    /// connect time (D-014, D-023). Checking here as well keeps the error
+    /// message and hint, but the authoritative check is the one that also pins
+    /// the addresses, so DNS rebinding cannot separate them.
+    fn guard_options(&self, options: &mut HttpOptions) {
+        options.block_internal_destinations = self.policy.block_private;
+        options.allowed_internal_hosts = self.policy.allowed_internal_hosts.clone();
+    }
+
     /// Refuse internal destinations when the policy asks for it.
     async fn check_destination(&self, raw: &str) -> Result<(), BackendError> {
         if !self.policy.block_private {
@@ -638,7 +647,7 @@ impl RuntimeBackend {
                 BackendError::new("invalid_arguments", "retry_delay must be nonnegative")
             })?,
         };
-        let options = HttpOptions {
+        let mut options = HttpOptions {
             impersonate: impersonate_profile(&impersonate)?,
             stealthy_headers: stealthy,
             proxy,
@@ -661,6 +670,7 @@ impl RuntimeBackend {
             cookie_jar: session.map(|session| Arc::clone(&session.jar)),
             ..HttpOptions::default()
         };
+        self.guard_options(&mut options);
         let client = HttpClient::new(options)?;
         let response = client.request(req).await?;
         render_http(response, args)
@@ -770,22 +780,7 @@ impl RuntimeBackend {
                 return Err(error);
             }
         };
-        let mut settings = Map::new();
-        for key in [
-            "headless",
-            "real_chrome",
-            "timezone_id",
-            "locale",
-            "useragent",
-            "cdp_url",
-            "hide_canvas",
-            "block_webrtc",
-            "allow_webgl",
-        ] {
-            if let Some(value) = args.get(key).filter(|v| !v.is_object() && !v.is_array()) {
-                settings.insert(key.to_owned(), value.clone());
-            }
-        }
+        let settings = browser_session_settings(args)?;
         self.add_session(
             args,
             Engine::Browser {
@@ -794,7 +789,7 @@ impl RuntimeBackend {
                 last_url: None,
                 network: NetworkHistory::default(),
             },
-            Value::Object(settings),
+            settings,
             "stealthy",
         )
         .await
@@ -1898,6 +1893,31 @@ fn structured(value: Value) -> CallToolResult {
 fn text(value: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(value)])
 }
+
+/// Upstream `_session_settings` for a browser session: a session that connected
+/// over CDP reports no settings at all, so the endpoint — which may carry a
+/// token in its query — is never echoed back through `list_sessions`.
+fn browser_session_settings(args: &Map<String, Value>) -> Result<Value, BackendError> {
+    let mut settings = Map::new();
+    if opt_str(args, "cdp_url")?.is_none() {
+        for key in [
+            "headless",
+            "real_chrome",
+            "timezone_id",
+            "locale",
+            "useragent",
+            "hide_canvas",
+            "block_webrtc",
+            "allow_webgl",
+        ] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_object() && !v.is_array()) {
+                settings.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
 fn render_http(response: HttpResponse, args: &Map<String, Value>) -> Outcome {
     let (body, _charset) = decode_body(&response.headers, &response.body, &response.final_url);
     let content = render_args(&body, args)?;
@@ -2336,5 +2356,54 @@ mod network_tests {
             assert!(network_integer(args.as_object().unwrap(), "limit", Some(50), 1, 200).is_err());
         }
         assert!(network_integer(&Map::new(), "request_id", None, 1, MAX_SAFE_NETWORK_ID).is_err());
+    }
+}
+
+#[cfg(test)]
+mod destination_policy_tests {
+    use super::{browser_session_settings, NetworkPolicy, RuntimeBackend};
+    use rustscrapling_http::HttpOptions;
+    use serde_json::json;
+
+    /// The policy has to reach the HTTP client, which is what enforces it at
+    /// connect time and pins the checked addresses (D-014, D-023).
+    #[test]
+    fn the_destination_policy_reaches_the_http_client() {
+        let mut options = HttpOptions::default();
+        RuntimeBackend::new().guard_options(&mut options);
+        assert!(!options.block_internal_destinations);
+        assert!(options.allowed_internal_hosts.is_empty());
+
+        let exposed = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: vec!["internal.example".into()],
+        });
+        let mut options = HttpOptions::default();
+        exposed.guard_options(&mut options);
+        assert!(options.block_internal_destinations);
+        assert_eq!(
+            options.allowed_internal_hosts,
+            vec!["internal.example".to_owned()]
+        );
+    }
+
+    /// Upstream `_session_settings`: a CDP session reports no settings, so a
+    /// token in the endpoint query is never echoed by `list_sessions`.
+    #[test]
+    fn cdp_sessions_report_no_settings_and_never_echo_the_endpoint() {
+        let cdp = json!({
+            "session_id": "s",
+            "cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc?token=TOKEN",
+            "locale": "de-DE"
+        });
+        let args = cdp.as_object().unwrap();
+        assert_eq!(browser_session_settings(args).unwrap(), json!({}));
+
+        let local = json!({"session_id": "s", "locale": "de-DE", "headless": false});
+        let args = local.as_object().unwrap();
+        let settings = browser_session_settings(args).unwrap();
+        assert_eq!(settings["locale"], json!("de-DE"));
+        assert_eq!(settings["headless"], json!(false));
+        assert!(settings.get("cdp_url").is_none());
     }
 }
