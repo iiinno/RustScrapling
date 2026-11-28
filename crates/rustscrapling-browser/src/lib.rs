@@ -1405,6 +1405,20 @@ impl BrowserPage {
                                 };
                                 if same_loader && frame == Some(self.main_frame.as_str()) {
                                     saw_lifecycle = true;
+                                    // Some CDP servers report the navigation's
+                                    // loader id on the lifecycle stream but a
+                                    // different one on `frameNavigated`
+                                    // (Obscura on a Cloudflare challenge page).
+                                    // The loader-matched main-frame `commit`
+                                    // is the commit just as much as the frame
+                                    // event; without it the whole wait hung
+                                    // until the deadline on such pages.
+                                    if matches!(name, "commit" | "DOMContentLoaded") {
+                                        committed = true;
+                                        ready_poll.get_or_insert_with(|| {
+                                            tokio::time::Instant::now() + READY_LOAD_GRACE
+                                        });
+                                    }
                                     if committed && name == "load" {
                                         return Ok(());
                                     }

@@ -136,3 +136,81 @@ async fn a_document_stuck_in_loading_still_times_out() {
         started.elapsed()
     );
 }
+
+/// Obscura reports the navigation's loader id on the lifecycle stream but a
+/// different one on `frameNavigated` for a challenged document (observed on
+/// datatracker.ietf.org: the load events were all there, but the frame event
+/// never matched, so the wait ran to the deadline).
+#[tokio::test]
+async fn a_main_frame_commit_lifecycle_commits_without_a_matching_frame_event() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Target.createTarget" => json!({"targetId":TARGET}),
+                "Target.attachToTarget" => json!({"sessionId":SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled"
+                | "Page.stopLoading" => json!({}),
+                "Page.navigate" => json!({"frameId":TARGET,"loaderId":"nav-loader"}),
+                "DOM.getDocument" => json!({"root":{
+                    "nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document",
+                    "localName":"","nodeValue":""
+                }}),
+                "DOM.getOuterHTML" => {
+                    json!({"outerHTML":"<html><body>challenged document</body></html>"})
+                }
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            ws.send(Message::Text(
+                json!({"id":request["id"],"result":result})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            if method != "Page.navigate" {
+                continue;
+            }
+            for event in [
+                json!({"method":"Page.lifecycleEvent","sessionId":SESSION,
+                    "params":{"frameId":TARGET,"loaderId":"nav-loader","name":"init"}}),
+                // The frame event names the about:blank loader, not this one.
+                json!({"method":"Page.frameNavigated","sessionId":SESSION,
+                    "params":{"frame":{"id":TARGET,"loaderId":"blank-loader",
+                        "url":"http://example.test/blocked"}}}),
+                json!({"method":"Page.lifecycleEvent","sessionId":SESSION,
+                    "params":{"frameId":TARGET,"loaderId":"nav-loader","name":"commit"}}),
+                json!({"method":"Page.lifecycleEvent","sessionId":SESSION,
+                    "params":{"frameId":TARGET,"loaderId":"nav-loader",
+                        "name":"DOMContentLoaded"}}),
+                json!({"method":"Page.lifecycleEvent","sessionId":SESSION,
+                    "params":{"frameId":TARGET,"loaderId":"nav-loader","name":"load"}}),
+                json!({"method":"Page.loadEventFired","sessionId":SESSION,
+                    "params":{"timestamp":1.0}}),
+            ] {
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(false).await.unwrap();
+    let started = Instant::now();
+    page.navigate("http://example.test/blocked", Duration::from_secs(5))
+        .await
+        .expect("the loader-matched commit lifecycle is the commit");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the load event must end the wait immediately ({:?})",
+        started.elapsed()
+    );
+    assert!(page.source().await.unwrap().contains("challenged document"));
+}
