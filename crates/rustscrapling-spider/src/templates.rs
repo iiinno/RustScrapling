@@ -381,7 +381,10 @@ pub trait TemplateCallbacks: Send + Sync {
 pub struct TemplateBase {
     name: String,
     spec: CrawlSpec,
-    sessions: SessionManager<SessionSpec>,
+    /// 本家`SessionManager`の登録内容。`configure_sessions`は`&self`で
+    /// 呼べる必要がある(本家も`Spider.__init__`から同名メソッドを呼ぶだけ)ため、
+    /// 内部可変性を持たせる。
+    sessions: Arc<Mutex<SessionManager<SessionSpec>>>,
     callbacks: Option<Arc<dyn TemplateCallbacks>>,
     stats: CrawlStats,
     warnings: Arc<Mutex<Vec<String>>>,
@@ -401,7 +404,7 @@ impl TemplateBase {
         let mut base = Self {
             name,
             spec,
-            sessions: SessionManager::new(),
+            sessions: Arc::new(Mutex::new(SessionManager::new())),
             callbacks: None,
             stats: CrawlStats::default(),
             warnings: Arc::new(Mutex::new(Vec::new())),
@@ -436,7 +439,7 @@ impl TemplateBase {
 
     /// 本家`configure_sessions`。既定実装は`default`セッションを1つ登録する。
     /// セッションを1つも登録しない上書きは、本家と同じ文言で失敗する。
-    pub fn configure_sessions(&mut self) -> Result<(), String> {
+    pub fn configure_sessions(&self) -> Result<(), String> {
         let mut sessions = SessionManager::new();
         self.session_declarations(&mut sessions)?;
         if sessions.is_empty() {
@@ -446,7 +449,7 @@ impl TemplateBase {
             );
             return Err(message);
         }
-        self.sessions = sessions;
+        *lock(&self.sessions) = sessions;
         Ok(())
     }
 
@@ -466,8 +469,8 @@ impl TemplateBase {
         Ok(())
     }
 
-    pub fn add_session(&mut self, session_id: impl Into<String>) {
-        let _ = self.sessions.add(
+    pub fn add_session(&self, session_id: impl Into<String>) {
+        let _ = lock(&self.sessions).add(
             session_id.into(),
             SessionSpec::static_session(),
             AddOptions::new(),
@@ -475,19 +478,20 @@ impl TemplateBase {
     }
 
     pub fn sessions(&self) -> Vec<String> {
-        self.sessions.session_ids()
+        lock(&self.sessions).session_ids()
     }
 
-    pub fn default_session_id(&self) -> &str {
-        self.sessions
+    pub fn default_session_id(&self) -> String {
+        lock(&self.sessions)
             .default_session_id()
             .unwrap_or(super::DEFAULT_SESSION)
+            .to_owned()
     }
 
     /// 本家`SessionManager.fetch`の振り分け先。空の`sid`は既定セッション。
     pub fn request_session(&self, request: &SpiderRequest) -> Option<String> {
         Some(if request.sid.is_empty() {
-            self.default_session_id().to_owned()
+            self.default_session_id()
         } else {
             request.sid.clone()
         })
@@ -2326,7 +2330,7 @@ macro_rules! template_inherited_api {
                 self
             }
 
-            pub fn configure_sessions(&mut self) -> Result<(), String> {
+            pub fn configure_sessions(&self) -> Result<(), String> {
                 self.base.configure_sessions()
             }
 
