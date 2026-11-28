@@ -2,8 +2,8 @@
 //! `Scheduler`, `CrawlerEngine`, `Request`, `CrawlResult` and
 //! `LinkExtractor`, expressed against the rustscrapling-spider entry points.
 //!
-//! Every fetcher here is deterministic and in-process; no test touches the
-//! network.
+//! Every fetcher here is deterministic. The force-stop test uses a loopback
+//! HTTP server on 127.0.0.1 with a fixed delay; no test reaches another host.
 
 use rustscrapling_spider::{
     blocked_status, canonical_url, crawl, crawl_collected, crawl_collected_with_control,
@@ -1448,4 +1448,224 @@ fn pause_requests_are_graceful_before_they_force() {
     // A third call is a no-op.
     control.request_pause();
     assert!(control.force_stop());
+}
+
+// ---------------------------------------------------------------------------
+// Force-stop checkpoint preservation
+// (upstream tests/spiders/test_force_stop_checkpoint.py)
+// ---------------------------------------------------------------------------
+
+type DelayFn = Arc<dyn Fn(&str) -> std::time::Duration + Send + Sync>;
+
+/// Loopback HTTP/1.1 server. Every request path is recorded before the
+/// configured delay, so a client cancelled mid-flight is still visible, and the
+/// delay itself is what keeps a request in flight when the crawl is stopped.
+struct Loopback {
+    base: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    fn start(delays: DelayFn) -> Self {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let seen = Arc::clone(&seen);
+            let stop = Arc::clone(&stop);
+            let delays = Arc::clone(&delays);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let seen = Arc::clone(&seen);
+                            let delays = Arc::clone(&delays);
+                            std::thread::spawn(move || serve(stream, seen, delays));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        Self {
+            base: format!("http://{addr}"),
+            seen,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|request| request.as_str() == path).count()
+    }
+
+    /// Wait until `path` was requested at least `count` times.
+    fn wait_for(&self, path: &str, count: usize) -> usize {
+        for _ in 0..400 {
+            let hits = self.hits(path);
+            if hits >= count {
+                return hits;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.hits(path)
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve(mut stream: std::net::TcpStream, seen: Arc<Mutex<Vec<String>>>, delays: DelayFn) {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    loop {
+        let mut header = String::new();
+        match reader.read_line(&mut header) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if header == "\r\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    seen.lock().unwrap().push(path.clone());
+    std::thread::sleep(delays(&path));
+    let body = "<html><body>ok</body></html>";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Blocking loopback client, run on the blocking pool so the crawl stays async.
+struct LoopbackFetcher;
+
+impl Fetcher for LoopbackFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            let url = url.to_string();
+            tokio::task::spawn_blocking(move || loopback_get(&url))
+                .await
+                .map_err(|error| error.to_string())?
+        })
+    }
+}
+
+fn loopback_get(url: &str) -> Result<FetchPage, String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("the loopback fetcher only speaks http")?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(authority).map_err(|error| error.to_string())?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| error.to_string())?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("malformed loopback response")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("malformed loopback status line")?;
+    Ok(FetchPage {
+        status,
+        url: url.to_string(),
+        content_type: "text/html".to_string(),
+        body: body.to_string(),
+        headers: BTreeMap::new(),
+    })
+}
+
+/// Upstream regression: a forced stop must keep every dispatched request in
+/// the checkpoint. The old frontier also wrote them into `visited`, so the next
+/// run dropped them and the page was lost.
+#[tokio::test]
+async fn forced_stop_keeps_inflight_requests_for_the_next_run() {
+    let delays: DelayFn = Arc::new(|path| {
+        if path == "/slow" {
+            std::time::Duration::from_millis(300)
+        } else {
+            std::time::Duration::ZERO
+        }
+    });
+    let server = Loopback::start(delays);
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec![
+            format!("{}/slow", server.base),
+            format!("{}/fast", server.base),
+        ],
+        max_depth: 0,
+        concurrency: 2,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let fetcher: Arc<dyn Fetcher> = Arc::new(LoopbackFetcher);
+    let control = CrawlControl::new();
+    let summary = crawl_with_control(&spec, Arc::clone(&fetcher), &control, |item| {
+        if item.url.ends_with("/fast") {
+            // Two Ctrl+C presses: the second one forces an immediate stop while
+            // `/slow` is still in flight.
+            control.request_pause();
+            control.request_pause();
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(control.force_stop());
+    assert_eq!(server.wait_for("/slow", 1), 1);
+    assert_eq!(server.wait_for("/fast", 1), 1);
+    assert_eq!(summary.successful, 1);
+
+    let resumed = crawl(&spec, Arc::clone(&fetcher), |_| Ok(())).await.unwrap();
+    assert_eq!(
+        server.wait_for("/slow", 2),
+        2,
+        "an in-flight request is fetched again instead of being lost"
+    );
+    assert_eq!(resumed.successful, 1);
+    assert_eq!(server.hits("/fast"), 1);
+    assert_eq!(summary.remaining, 1, "the frontier still holds /slow");
+    assert!(summary.paused);
 }
