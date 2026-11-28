@@ -157,6 +157,32 @@ HIDDEN_ONLY = [
 ]
 # D-013: the Convertor port additionally drops the HTML `hidden` attribute.
 HIDDEN_ATTRIBUTE = ["[hidden]", "[inert]"]
+# Content a reader cannot see or read, without navigation names. Used to decide
+# whether "hidden" text is nevertheless visible somewhere on the page (the
+# category links of a wiki page, the footer, ...) and therefore not a leak.
+INVISIBLE_ONLY = [
+    "script",
+    "style",
+    "noscript",
+    "template",
+    "iframe",
+    "object",
+    "embed",
+    "svg",
+    "canvas",
+    "[hidden]",
+    "[inert]",
+    '[aria-hidden="true"]',
+    '[style*="display:none"]',
+    '[style*="display: none"]',
+    '[style*="visibility:hidden"]',
+    '[style*="visibility: hidden"]',
+    ".hidden",
+    ".sr-only",
+    ".visually-hidden",
+    ".visuallyhidden",
+    ".screen-reader-text",
+]
 GENERIC_BODY = ["article", "main", '[role="main"]', "#content", ".content", "body"]
 # Per-site profile: the article body of that site family, and the site chrome
 # that no readable-article extractor is expected to keep.
@@ -354,7 +380,7 @@ def body_elements(root, selectors: list[str]) -> list:
     return css(root, "body")
 
 
-def visible_text(nodes: list, chrome: list[str]) -> str:
+def visible_text(nodes: list, chrome: list[str], by_name: bool = True) -> str:
     """Body text with site chrome, invisible elements and script content removed."""
     parts = []
     for node in nodes:
@@ -369,7 +395,7 @@ def visible_text(nodes: list, chrome: list[str]) -> str:
             # not reader-visible text; the extractor drops it as well (D-018).
             if element.tag == "details" and element.get("open") is None:
                 unwanted.add(element)
-            elif chrome_by_name(element):
+            elif by_name and chrome_by_name(element):
                 unwanted.add(element)
         for element in unwanted:
             parent = element.getparent()
@@ -424,10 +450,13 @@ def reference_sets(source: str, entry: dict) -> dict:
     strip_comments(root)
     profile = profile_of(entry)
     text = visible_text(body_elements(root, profile["body"]), profile["chrome"])
+    # Everything a reader can see, navigation included: hidden text that also
+    # appears here (wiki category links, a footer, the page menu) is not a leak.
+    readable = visible_text(body_elements(root, ["body"]), INVISIBLE_ONLY, by_name=False)
     return {
         "eval_set": content_tokens(text),
-        "hidden_shingles": leak_shingles(root, HIDDEN_ONLY, text),
-        "hidden_attribute_shingles": leak_shingles(root, HIDDEN_ATTRIBUTE, text),
+        "hidden_shingles": leak_shingles(root, HIDDEN_ONLY, readable),
+        "hidden_attribute_shingles": leak_shingles(root, HIDDEN_ATTRIBUTE, readable),
         "body_chars": len(text.strip()),
     }
 
@@ -568,9 +597,9 @@ def evaluate_real(args: argparse.Namespace) -> dict:
             ),
             "leak_rule": (
                 "no 6-token shingle of script/style/template/invisible text may reappear in "
-                "an output unless at least half of its words are also visible on the page "
-                "(inline config and JSON-LD repeat visible words); the Convertor port is "
-                "additionally checked on the HTML hidden attribute (D-013)"
+                "an output unless it also occurs in the text a reader can see (navigation "
+                "included) or at least half of its words are visible there; the Convertor "
+                "port is additionally checked on the HTML hidden attribute (D-013)"
             ),
             "collapsed_disclosure": (
                 "a closed <details> shows only its summary, so neither the reference text "
