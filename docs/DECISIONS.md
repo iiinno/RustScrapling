@@ -126,7 +126,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
 
-## D-017 スクリーンショットが返らない停止の原因（合成フラグと要素撮影の本家一致）（2026-11-28）
+## D-020 スクリーンショットが返らない停止の原因（合成フラグと要素撮影の本家一致）（2026-11-28）
 
 - 問題：CIの実Chromeジョブ（「Real Chrome E2E / localhost only」「Chrome for Testing 155/156 matrix」）で `browser_screenshot` が断続的に失敗した。要素指定では `CDP operation timed out: Timeout 30000ms exceeded; capturing element screenshot`、`ref` 無しのページ撮影でも `Timeout 30000ms exceeded.`（`runtime.rs` の `browser_get_and_session_if_chrome_is_available`）。再現率は同一テストの連続12ラウンドで2〜3回（約25%）。
 - 調査（一時計測。失敗時のみ動くプローブで、タイムアウト値もテストも変えていない）：

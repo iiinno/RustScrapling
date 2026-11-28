@@ -13,7 +13,7 @@ use crate::{BrowserError, BrowserPage};
 /// pinned commit), used for every browser RustScrapling launches itself. All
 /// launches use a fresh throwaway profile, so `--password-store=basic` never
 /// weakens a persistent user profile. The one deliberate omission is
-/// `--run-all-compositor-stages-before-draw`; D-017 records why it wedges
+/// `--run-all-compositor-stages-before-draw`; D-020 records why it wedges
 /// `Page.captureScreenshot` on Chrome 155/156.
 pub const UPSTREAM_LAUNCH_ARGS: &[&str] = &[
     "--no-pings",
@@ -74,7 +74,7 @@ pub const UPSTREAM_LAUNCH_ARGS: &[&str] = &[
     // it makes the compositor defer drawing until every pipeline stage is
     // ready, and on a loaded CI host a stage can stay incomplete forever, so
     // no frame is ever presented. `Page.captureScreenshot` then waits for a
-    // presented surface and never returns (D-017).
+    // presented surface and never returns (D-020).
     "--disable-client-side-phishing-detection",
     "--disable-backgrounding-occluded-windows",
     "--disable-layer-tree-host-memory-pressure",
