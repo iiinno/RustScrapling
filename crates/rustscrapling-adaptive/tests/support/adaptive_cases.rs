@@ -136,8 +136,8 @@ pub fn run_case(payload: &Value) -> Result<Value, String> {
         let node = element_node(&dom_a, root_a, selector)
             .map_err(|error| format!("{case_id}: {error}"))?;
         let fingerprint = element_to_dict(&dom_a, node);
-        let fingerprint_json: Value = serde_json::from_str(&fingerprint.to_json())
-            .map_err(|error| error.to_string())?;
+        let fingerprint_json: Value =
+            serde_json::from_str(&fingerprint.to_json()).map_err(|error| error.to_string())?;
 
         let mut scores = Vec::with_capacity(b_elements.len());
         for &candidate in &b_elements {
