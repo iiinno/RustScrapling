@@ -640,6 +640,7 @@ impl TemplateBase {
     pub async fn run<F>(
         &self,
         parser: &dyn SpiderParser,
+        seeds: Vec<String>,
         fetcher: Arc<dyn Fetcher>,
         mut emit: F,
     ) -> Result<TemplateRun, String>
@@ -650,7 +651,7 @@ impl TemplateBase {
             let message = format!("spider `{}` is already running", self.name);
             return Err(message);
         }
-        let spec = match self.run_spec() {
+        let spec = match self.run_spec(seeds) {
             Ok(spec) => spec,
             Err(err) => {
                 self.running.store(false, Ordering::SeqCst);
@@ -692,11 +693,10 @@ impl TemplateBase {
         }
     }
 
-    fn run_spec(&self) -> Result<CrawlSpec, String> {
-        let requests = self.start_requests()?;
+    fn run_spec(&self, seeds: Vec<String>) -> Result<CrawlSpec, String> {
         let mut spec = self.spec.clone();
         spec.template = CrawlTemplate::Crawl;
-        spec.start_urls = requests.into_iter().map(|request| request.url).collect();
+        spec.start_urls = seeds;
         spec.validate()?;
         Ok(spec)
     }
@@ -2206,8 +2206,16 @@ macro_rules! template_inherited_api {
             {
                 let resuming = self.base.resuming();
                 self.base.on_start(resuming);
+                let requests = match self.start_requests() {
+                    Ok(requests) => requests,
+                    Err(err) => {
+                        self.base.on_close();
+                        return Err(err);
+                    }
+                };
+                let seeds = requests.into_iter().map(|request| request.url).collect();
                 let parser: &dyn SpiderParser = &*self;
-                let run = self.base.run(parser, fetcher, emit);
+                let run = self.base.run(parser, seeds, fetcher, emit);
                 let result = run.await;
                 self.base.on_close();
                 result
