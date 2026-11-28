@@ -7,11 +7,14 @@ pub mod css;
 pub mod generate;
 pub mod public_selector;
 pub mod text_search;
+pub mod translator;
 pub mod xpath;
 
 pub use public_selector::{
-    FindFilter, PublicSelectorError, RegexOptions, RegexPattern, Selector, TextOptions,
+    Attributes, FindFilter, PublicSelectorError, RegexOptions, RegexPattern, Selector,
+    Selectors, TextOptions,
 };
+pub use translator::css_to_xpath;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelectionNode {

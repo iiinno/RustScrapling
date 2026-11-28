@@ -1,0 +1,604 @@
+{
+  "entries": [
+    {
+      "kind": "method",
+      "id": "SelectorsGeneration.generate_css_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_css_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。"
+    },
+    {
+      "kind": "method",
+      "id": "SelectorsGeneration.generate_full_css_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_full_css_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。"
+    },
+    {
+      "kind": "method",
+      "id": "SelectorsGeneration.generate_xpath_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_xpath_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。"
+    },
+    {
+      "kind": "method",
+      "id": "SelectorsGeneration.generate_full_xpath_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_full_xpath_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "Selector.generate_css_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_css_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "Selector.generate_full_css_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_full_css_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "Selector.generate_xpath_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_xpath_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "Selector.generate_full_xpath_selector",
+      "level": "verified",
+      "rust": "rustscrapling_select::generate::generate_full_xpath_selector",
+      "tests": [
+        "crates/rustscrapling-select/src/generate.rs::generation_cases_from_scrapling_tests",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts"
+      ],
+      "notes": "SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.__init__",
+      "level": "partial",
+      "rust": "rustscrapling_dom::libxml_backend::parse_html + rustscrapling_select::public_selector::Selector::new",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::initialization_parses_content_and_keeps_comments"
+      ],
+      "notes": "content(str)/keep_comments/root(document) を確認。url/encoding/huge_tree/adaptive/storage 引数は未対応。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.__getitem__",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::getitem",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::getitem_and_contains_read_attributes"
+      ],
+      "notes": "テキスト選択では TypeError 相当の型付きエラー。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.__contains__",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::contains",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::getitem_and_contains_read_attributes"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.tag",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::tag",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::tag_and_text_follow_lxml"
+      ],
+      "notes": "テキスト・属性結果は lxml と同じ `#text`。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.text",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::text",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::tag_and_text_follow_lxml"
+      ],
+      "notes": "lxml の `.text`（最初のテキスト子）を返す。TextHandler 自体は別項目。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.get_all_text",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::get_all_text",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::get_all_text_keeps_interleaved_text_nodes",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::get_all_text_keeps_text_after_comment",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::get_all_text_honours_separator_ignore_tags_and_valid_values"
+      ],
+      "notes": "separator/strip/ignore_tags/valid_values と、コメント後ろの tail テキストを確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.urljoin",
+      "level": "partial",
+      "rust": "rustscrapling_select::public_selector::urljoin",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::urljoin_resolves_relative_urls"
+      ],
+      "notes": "http(s) の相対解決（ドットセグメント除去）のみ。IDN・既定ポート正規化・query/fragment の全組み合わせは未確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.attrib",
+      "level": "partial",
+      "rust": "rustscrapling_select::public_selector::Attributes",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::attrib_reads_attributes_in_document_order"
+      ],
+      "notes": "読み取り専用ビュー（get/contains/iter/len）。AttributesHandler の更新・search_values・json は別項目。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.html_content",
+      "level": "verified",
+      "rust": "rustscrapling_dom::serialize::outer_html",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::html_content_serialises_like_lxml"
+      ],
+      "notes": "lxml tostring(method=\"html\", with_tail=False) 相当。テキスト/属性エスケープ、void要素、script/style の生テキストを確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.body",
+      "level": "partial",
+      "rust": "rustscrapling_select::public_selector::Selector::body",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::body_returns_the_attached_raw_body"
+      ],
+      "notes": "str の raw body を `with_body` で保持する形のみ。bytes body は未対応。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.prettify",
+      "level": "unsupported",
+      "rust": "rustscrapling_select::public_selector::Selector::prettify",
+      "notes": "lxml の pretty_print=True 相当の整形出力が未実装。呼ぶと PublicSelectorError::Unsupported を返し、成功を装わない。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.has_class",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::has_class",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::has_class_checks_class_tokens"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.parent",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::parent",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::parent_children_and_siblings_navigation"
+      ],
+      "notes": "テキスト選択は lxml smart string と同じく直前ノード/コンテナを親にする。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.below_elements",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::below_elements",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::below_elements_lists_descendants"
+      ],
+      "notes": "XPath `.//*` 相当（自身を含まない）。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.children",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::children",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::parent_children_and_siblings_navigation"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.siblings",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::siblings",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::parent_children_and_siblings_navigation"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.iterancestors",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::iterancestors",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::iterancestors_matches_upstream_cases"
+      ],
+      "notes": "上流 tests/parser/test_ancestor_navigation.py のアサーションを移植。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_ancestor",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::find_ancestor",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_ancestor_matches_upstream_cases"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.path",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::path",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::path_lists_ancestors_nearest_first"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.next",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::next",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::next_and_previous_walk_element_siblings"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.previous",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::previous",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::next_and_previous_walk_element_siblings"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.get",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::get",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::get_and_getall_serialise_the_node"
+      ],
+      "notes": "要素は outer HTML、テキスト結果は文字列。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.getall",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::getall",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::get_and_getall_serialise_the_node"
+      ],
+      "notes": "1要素の Vec を返す。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.relocate@overload:513",
+      "level": "partial",
+      "rust": "rustscrapling_adaptive::scoring::relocate",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates",
+        "crates/rustscrapling-cli/tests/stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle"
+      ],
+      "notes": "overload の戻り値型（Selectors / HtmlElement list）の区別は select クレートに無く、適応エンジンと CLI 経由で確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.relocate@overload:518",
+      "level": "partial",
+      "rust": "rustscrapling_adaptive::scoring::relocate",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates",
+        "crates/rustscrapling-cli/tests/stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle"
+      ],
+      "notes": "overload の戻り値型（Selectors / HtmlElement list）の区別は select クレートに無く、適応エンジンと CLI 経由で確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_all",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::find_all",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_all_matches_class_tokens",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_all_keeps_filtering_on_a_blank_class",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_all_matches_values_needing_css_escapes",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_all_without_arguments_is_a_type_error"
+      ],
+      "notes": "class の複数トークン・空 class・CSS エスケープを要する属性値を上流テストどおり確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::find",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_all_matches_class_tokens",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_all_matches_values_needing_css_escapes"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.save",
+      "level": "unsupported",
+      "rust": "rustscrapling_adaptive::storage::SqliteStorage::save_element",
+      "notes": "適応ストレージへの保存APIはあるが、Selector 単位の適応エントリ（storage 注入）が select クレートに無く、専用テストも無いため未対応として扱う。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.retrieve",
+      "level": "partial",
+      "rust": "rustscrapling_adaptive::storage::SqliteStorage::retrieve",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates"
+      ],
+      "notes": "identifier による取得と relocate まで確認。Selector からの適応エントリは未提供。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.json",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::json",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::json_parses_text_and_body"
+      ],
+      "notes": "テキスト選択・raw body の双方を確認。不正 JSON は型付きエラー。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.re",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::re",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::re_and_re_first_match_upstream_examples"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.re_first",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::re_first",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::re_and_re_first_match_upstream_examples"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_by_text@overload:1084",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::find_by_text",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_by_text_first_and_all"
+      ],
+      "notes": "first_match=true（単一結果）を確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_by_text@overload:1094",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::find_by_text",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_by_text_first_and_all"
+      ],
+      "notes": "first_match=false（全件）を確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_by_regex@overload:1152",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::find_by_regex",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_by_regex_first_and_all"
+      ],
+      "notes": "first_match=true を確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_by_regex@overload:1161",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::find_by_regex",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::find_by_regex_first_and_all"
+      ],
+      "notes": "first_match=false を確認。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.__getitem__@overload:1217",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::getitem",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_index_slice_and_properties"
+      ],
+      "notes": "整数インデックス（負値含む）。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.__getitem__@overload:1221",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::getitem_slice",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_index_slice_and_properties"
+      ],
+      "notes": "スライス。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.__getitem__",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::getitem",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_index_slice_and_properties"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.xpath",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::xpath",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_css_and_xpath_flatten"
+      ],
+      "notes": "各要素の結果を平坦化。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.css",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::css",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_css_and_xpath_flatten"
+      ],
+      "notes": "各要素の結果を平坦化。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.re",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::re",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_re_and_re_first_flatten"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.re_first",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::re_first",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_re_and_re_first_flatten"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.search",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::search",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_search_and_filter"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.filter",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::filter",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_search_and_filter"
+      ],
+      "notes": "上流 tests/parser/test_selectors_filter.py のアサーションを移植。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.get@overload:1348",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::get",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_get_and_getall"
+      ],
+      "notes": "引数無し（None を返し得る）。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.get@overload:1351",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::get_or",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_get_and_getall"
+      ],
+      "notes": "既定値付き（現状は &str 既定値のみ）。"
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.get",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::get",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_get_and_getall"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.getall",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::getall",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_get_and_getall"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.first",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::first",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_index_slice_and_properties"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.last",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::last",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_index_slice_and_properties"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selectors.length",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::length",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_index_slice_and_properties"
+      ]
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.translator.css_to_xpath",
+      "level": "partial",
+      "rust": "rustscrapling_select::translator::css_to_xpath",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output"
+      ],
+      "notes": "型/universal/#id/.class/属性の存在・=・*=・4結合子・::text/::attr・カンマ結合を cssselect 形式で出力。擬似クラスや ^=/$=/~=/|= は型付きエラー。"
+    }
+  ]
+}

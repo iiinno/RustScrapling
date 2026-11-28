@@ -411,3 +411,4 @@ mod tests {
 
 pub mod html5_backend;
 pub mod libxml_backend;
+pub mod serialize;
