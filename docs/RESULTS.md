@@ -344,3 +344,51 @@ GitHub Actions `ubuntu-24.04`、`.github/workflows/g09-fuzz.yml`（cargo-fuzz、
 | markdown | 344,875 | 3601 | 0 |
 
 このSHA以降に入った変更（extract・partials・CLI・session等）は対象外。GA判定前に最終SHAで再実行する。
+
+## 2026-11-29 G-05 / G-08 実ネットワーク150URL・並列8の本家比較（`agent/g05`）
+
+G-05「同一150URL・同一並列数8・同一取得条件の完了時間が本家以下」とG-08「150ページ並列8のRust本体の最大RSS≤256MiB」を、localhostではなく実ネットワークで測った。ジョブは`.github/workflows/g05-real-crawl.yml`（`workflow_dispatch`と`agent/g05`・`integration/20261128`の関連パス変更で起動）、計測は`bench/compare_real_crawl.py`（標準ライブラリのみ）。ページ取得・本家の実行・Rustの実行をすべて同一runner・同一時間帯に行い、このPCからはページを取得していない。
+
+### 150URLの選定規則（`bench/g05_urls.txt`、115ホスト）
+
+1. `bench/corpus.toml`で`allowed_for_testing = true`の**141件すべて**を使う。`allowed_for_testing = false`（商用サイト等）の59件は使わない。
+2. corpusが許すのは141件で150に足りないため、**corpus順で最初の「許可済みホストのうち静的エントリを1件だけ持つホスト」9件**について、そのサイトルート`https://<ホスト>/`を追加して150件にする。追加URLは既に許可済みのホストに1リクエスト増やすだけで、新しいホストは増えない。
+3. 並びはホスト単位のラウンドロビン（残り件数の多いホストから、直前と同じホストを避けて選ぶ決定的な貪欲法）。**隣接する同一ホストは0組**で、同時8並列でも同じホストへの同時接続は最大1〜2本に収まる。
+4. 一覧は`python3 -B bench/compare_real_crawl.py --select --out bench/g05_urls.txt`で再生成でき、CIは実行前に`diff`で「一覧が選定規則どおり」であることを確かめる。**結果を見てURLを差し替えない**。
+
+負荷対策として、Rustの`delay_ms`と本家の`download_delay`をどちらも1000msにして**同一ホストへの開始間隔を1秒以上**あけ、robots.txtは最初の診断だけ遵守させた（gate計測は双方の既定である`obey_robots=false`／`robots_txt_obey=False`。既定を揃えるため）。1回の実行は150リクエスト、ジョブ全体で約20実行（約3,000リクエスト）に留まる。
+
+### 計測方法
+
+- 同一runner（GitHub Actions `ubuntu-24.04`、4 vCPU）で、本家Scrapling v0.5（固定SHA `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`、隔離venvに`pip install ./upstream-scrapling[fetchers]`）の`Spider.start()`（`FetcherSession`、1URL 3試行）と、Rustの`rustscrapling crawl <spec>`（`max_depth=0`で150シード、`max_pages=150`、`concurrency=8`、HttpClientの既定で1URL 3試行）を**交互に5回ずつ**実行する。
+- 記録するのは、プロセス全体の実時間、プロセスツリーの`VmRSS`最大値（/procを10ms間隔で集計）、2xxで返ったURL数、**失敗したURLと理由の全一覧**。失敗した回は比較から除外せず、そのまま記録する。
+- 判定は「Rustのp50 ≤ 本家のp50」かつ「Rustの成功数中央値が本家の成功数中央値−許容差（本家自身のrun間ばらつき、最小2URL）以上」。URL単位の差分は常に出力する。速く見せるために失敗URLを落とすことはできない。
+
+### 結果（commit `5d0b812`、run `46190589313`、2026-11-28T21:14Z開始・24分）
+
+| 構成 | Rust p50 / p95 | 本家 p50 / p95 | Rust 最大RSS | 本家 最大RSS | Rust 成功 | 本家 成功 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **gate計測**（per-host 1000ms、robots off、5回交互） | **34.494s** / 37.016s | **30.980s** / 31.509s | **48.4MiB** | 95.8MiB | 139（5回とも） | 140〜141 |
+| pacingなし（2回交互、診断） | 43.706s / — | 21.218s / — | 48.6MiB | 100.4MiB | 137〜139 | 140〜141 |
+| 本家1試行（3回交互、診断） | 55.313s / — | 31.466s / — | 49.0MiB | 97.3MiB | 138〜139 | 140〜141 |
+| robots遵守（各1回、診断） | 92.236s | 66.165s | 50.2MiB | 105.0MiB | 137 | 140 |
+
+生データは`bench/results/g05_real_5d0b812.json`（gate）、`g05_real_5d0b812_no_pacing.json`、`g05_real_5d0b812_upstream_1attempt.json`、`g05_real_5d0b812_robots_on.json`。
+
+**G-05: FAIL（実ネットワーク）。** 同一150URL・同一並列8・同一間隔で、Rustのp50は34.494s、本家は30.980sで**Rustが11%遅い**。成功数は139対140〜141で、差は許容内（同一のbot対策10件は双方失敗）。5回とも同じ139件で、URL単位の差は`https://www.w3.org/`と`https://www.w3.org/TR/html52/`の2件（Rustは403、本家は200）。localhost計測（`29ae0df`、150URL×8、遅延0ms）ではRust 0.105s・本家0.687sだったので、差はプロセス内の処理ではなく**実ネットワークのトランスポート層**にある。
+
+**G-08: PASS（実ネットワーク）。** Rustのプロセスツリー最大RSSは全4構成・全実行で**46.6〜50.5MiB**（本家92.3〜105.0MiB）で、上限256MiBに対して十分小さい。localhost（18.0MiB）と合わせて条件を満たす。
+
+### 遅さの内訳（計測で分かったこと）
+
+- 150URL/8並列は18.75ラウンドなので、1ラウンドあたりRust 1.84s・本家1.65s（gate計測）。pacingを切るとRust 1.68s・本家1.13sで、**1リクエストあたりRustが約0.5〜0.55s遅い**。
+- 本家の`download_delay`は「リクエストごとに1秒sleep」なので、150リクエスト/8並列で最低約18.75sを必ず払う。Rustの`delay_ms`はホスト別の開始間隔なので、115ホストを巡回するこの150URLではほとんど待たない。そのためpacingを入れると本家だけが約18.75sを上乗せし、差は10.3s（pacingなし）から3.5s（gate計測）に縮む。politenessの条件を揃えた上でRustが遅いのは、待ち方の差し引き後も残る1リクエスト約0.5sの分。
+- robots.txtを遵守させるとRustは+57.7s（34.5→92.2s）、本家は+35.2s（31.0→66.2s）。本家は開始時にホスト分のrobots.txtを並列に先読みするが、Rustは取得ループの中でホストごとに逐次`robots_allowed`をawaitするため、115ホスト分の往復が直列に乗る（`crates/rustscrapling-spider/src/lib.rs`のバッチ組み立て。spiderは別担当のため本ブランチでは変更していない）。
+- 到達不能ホストを含む時間帯の計測（run `46186833303`、commit `7866345`、`bench/results/g05_real_7866345_unreachable_host.json`）ではRust 92.712s・本家111.592sでRustが速い。ただしこれは`https://www.gnu.org/`と`https://www.gnu.org/software/bash/manual/bash.html`が接続タイムアウト（30秒×3試行）し、双方とも約90秒の床に張り付いた状態で、本家はさらに1リクエスト1秒のsleepを上乗せしただけ。**速度差の証拠には使わない**（同じSHAでも時間帯で結果が変わることを示す記録として残す）。
+- 上記のとおり、遅さの原因は`crates/rustscrapling-http`の実ネットワーク経路（1リクエストあたりのDNS解決・接続確立・TLS/HTTP2ネゴシエーションのどこか）にあり、CLI・daemonの側ではない。httpクレートは別担当が変更中なので、本ブランチでは製品コードを変更せず、原因の候補と次に取る計測を`docs/GA_GATES.md`と担当レポートに記した。
+
+### 限界
+
+- 実サイトの応答は時間帯で変わる。gate計測と同じSHAでも、到達不能ホストが1つあるだけでp50が約3倍になる（上の`7866345`の記録）。だから1回の窓だけで「本家より速い/遅い」を一般化しない。
+- Rustの403（`www.w3.org`2件）はヘッダ・指紋レベルの差で、G-05の時間比較とは別の論点。http層の担当が確認する。
+- 計測はHTTPのみ（ブラウザ・JSなし）。bot対策ページ10件は双方403/503/522で失敗し、その分は双方の時間に含まれる（落としていない）。
