@@ -289,8 +289,8 @@ fn navigation_matches_the_upstream_tests() {
     let next = first.next().expect("a next sibling");
     assert_eq!(next.attribute("data-id"), Some("2"));
     assert_eq!(
-        next.previous().map(|previous| Response::tag(&previous)),
-        Some("article")
+        next.previous().map(|previous| previous.tag().to_owned()),
+        Some("article".to_string())
     );
 
     // test_ancestor_finding
