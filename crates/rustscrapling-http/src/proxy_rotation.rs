@@ -93,14 +93,20 @@ mod tests {
 
     #[test]
     fn rotation_wraps_like_the_upstream_strategy() {
-        let proxies = vec![
-            "http://p1:8080".to_string(),
-            "http://p2:8080".to_string(),
-        ];
-        assert_eq!(cyclic_rotation(&proxies, 0).unwrap(), (proxies[0].clone(), 1));
-        assert_eq!(cyclic_rotation(&proxies, 1).unwrap(), (proxies[1].clone(), 0));
+        let proxies = vec!["http://p1:8080".to_string(), "http://p2:8080".to_string()];
+        assert_eq!(
+            cyclic_rotation(&proxies, 0).unwrap(),
+            (proxies[0].clone(), 1)
+        );
+        assert_eq!(
+            cyclic_rotation(&proxies, 1).unwrap(),
+            (proxies[1].clone(), 0)
+        );
         // An index past the end wraps, as upstream's `current_index % len`.
-        assert_eq!(cyclic_rotation(&proxies, 5).unwrap(), (proxies[1].clone(), 0));
+        assert_eq!(
+            cyclic_rotation(&proxies, 5).unwrap(),
+            (proxies[1].clone(), 0)
+        );
         // Upstream divides by the length; here it is a typed error.
         let empty: Vec<String> = Vec::new();
         assert_eq!(

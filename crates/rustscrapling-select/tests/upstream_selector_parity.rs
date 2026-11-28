@@ -204,7 +204,11 @@ fn urljoin_matches_python_urllib_urljoin() {
             "//cdn.example.com/y",
             "https://cdn.example.com/y",
         ),
-        ("https://example.com/a/b?q=1", "", "https://example.com/a/b?q=1"),
+        (
+            "https://example.com/a/b?q=1",
+            "",
+            "https://example.com/a/b?q=1",
+        ),
         (
             "https://example.com/a/b?q=1",
             "#frag",
@@ -220,7 +224,11 @@ fn urljoin_matches_python_urllib_urljoin() {
             "../up/./here",
             "https://example.com/up/here",
         ),
-        ("https://example.com/a/b/", "../../x/../y", "https://example.com/y"),
+        (
+            "https://example.com/a/b/",
+            "../../x/../y",
+            "https://example.com/y",
+        ),
         ("https://example.com", "rel", "https://example.com/rel"),
         (
             "https://example.com/a/b",
@@ -238,7 +246,11 @@ fn urljoin_matches_python_urllib_urljoin() {
             "http://EXAMPLE.com/Up",
             "http://EXAMPLE.com/Up",
         ),
-        ("https://example.com/a/b", "//other.test", "https://other.test"),
+        (
+            "https://example.com/a/b",
+            "//other.test",
+            "https://other.test",
+        ),
         ("https://example.com/a/b", ".", "https://example.com/a/"),
         ("https://example.com/a/b", "..", "https://example.com/"),
         ("https://example.com/a/b", "x/", "https://example.com/a/x/"),
@@ -248,7 +260,11 @@ fn urljoin_matches_python_urllib_urljoin() {
             "  spaced  ",
             "https://example.com/a/spaced  ",
         ),
-        ("https://example.com/a/b", "\tspaced\n", "https://example.com/a/spaced"),
+        (
+            "https://example.com/a/b",
+            "\tspaced\n",
+            "https://example.com/a/spaced",
+        ),
     ] {
         let joined = page(&dom).with_url(base).urljoin(relative);
         assert_eq!(joined, expected, "{base} + {relative}");

@@ -74,20 +74,29 @@ fn cyclic_rotation_cycles_through_proxies() {
         "http://p2:8080".to_string(),
         "http://p3:8080".to_string(),
     ];
-    assert_eq!(cyclic_rotation(&proxies, 0).unwrap(), (proxies[0].clone(), 1));
-    assert_eq!(cyclic_rotation(&proxies, 1).unwrap(), (proxies[1].clone(), 2));
+    assert_eq!(
+        cyclic_rotation(&proxies, 0).unwrap(),
+        (proxies[0].clone(), 1)
+    );
+    assert_eq!(
+        cyclic_rotation(&proxies, 1).unwrap(),
+        (proxies[1].clone(), 2)
+    );
     // Wraps around after the last proxy.
-    assert_eq!(cyclic_rotation(&proxies, 2).unwrap(), (proxies[2].clone(), 0));
+    assert_eq!(
+        cyclic_rotation(&proxies, 2).unwrap(),
+        (proxies[2].clone(), 0)
+    );
 }
 
 #[test]
 fn cyclic_rotation_wraps_index() {
-    let proxies = [
-        "http://p1:8080".to_string(),
-        "http://p2:8080".to_string(),
-    ];
+    let proxies = ["http://p1:8080".to_string(), "http://p2:8080".to_string()];
     // 5 % 2 = 1, so the second proxy and the index after it.
-    assert_eq!(cyclic_rotation(&proxies, 5).unwrap(), (proxies[1].clone(), 0));
+    assert_eq!(
+        cyclic_rotation(&proxies, 5).unwrap(),
+        (proxies[1].clone(), 0)
+    );
     // Upstream divides by the length; the Rust helper returns a typed error.
     let empty: Vec<String> = Vec::new();
     assert_eq!(

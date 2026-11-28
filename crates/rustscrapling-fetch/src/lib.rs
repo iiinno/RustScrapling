@@ -22,8 +22,7 @@ pub type BrowserFuture<'a> =
 pub mod response;
 
 pub use response::{
-    AdaptiveConfig, RelocateTarget, Response, ResponseError, ResponseInit, Selected,
-    SimilarOptions,
+    AdaptiveConfig, RelocateTarget, Response, ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 
 /// A CDP backend can implement this without owning the fetch policy.

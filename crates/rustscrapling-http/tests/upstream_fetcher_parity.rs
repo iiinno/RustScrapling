@@ -376,7 +376,10 @@ fn legacy_constructor_message_matches_upstream() {
     // The constructor leaves the parser configuration untouched.
     let config = ParserConfig::default();
     let _ = legacy_init_warning("Fetcher", &positional, &keywords);
-    assert_eq!(config.display_config(), ParserConfig::default().display_config());
+    assert_eq!(
+        config.display_config(),
+        ParserConfig::default().display_config()
+    );
 }
 
 #[test]

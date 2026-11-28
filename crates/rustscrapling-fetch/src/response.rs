@@ -583,8 +583,13 @@ impl Response {
         css_selector: Option<&str>,
         main_content_only: bool,
     ) -> Result<String, ResponseError> {
-        response_markdown(self.dom.as_ref(), self.root, css_selector, main_content_only)
-            .map_err(ResponseError::Markdown)
+        response_markdown(
+            self.dom.as_ref(),
+            self.root,
+            css_selector,
+            main_content_only,
+        )
+        .map_err(ResponseError::Markdown)
     }
 
     fn adaptive_storage(&self) -> Result<SqliteStorage, ResponseError> {
