@@ -1572,8 +1572,11 @@ async fn pause_with_a_crawldir_saves_a_resumable_checkpoint() {
     let mut spec = spec(&["https://example.com/"], &["example.com"]);
     spec.crawldir = Some(directory.path().to_path_buf());
     // Followed requests carry a `Referer` header, so a checkpointed template
-    // crawl needs the explicit plaintext-header opt-in.
+    // crawl needs the explicit plaintext-header opt-in. Header-based identity is
+    // off like upstream, or each rediscovery under a new Referer would be a new
+    // request instead of a duplicate.
     spec.persist_sensitive_requests = true;
+    spec.fp_include_headers = false;
     let routes = [
         ("https://example.com/", PAGE_HTML),
         ("https://example.com/posts/1", PAGE_HTML),

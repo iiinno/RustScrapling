@@ -148,7 +148,9 @@ like upstream while a crawl runs:
   request a template returns is the one that is fetched again.
 * A `crawldir` crawl of these classes needs `persist_sensitive_requests = true`:
   followed requests carry a `Referer` header, and a checkpoint refuses to store
-  request headers without that explicit opt-in.
+  request headers without that explicit opt-in. Set `fp_include_headers = false`
+  (upstream's default) for upstream's URL-level deduplication: with header-based
+  identity the same URL found under a different `Referer` is a new request.
 
 Deliberate differences from the Python classes, kept visible in
 `docs/compat/EVIDENCE.md`:
