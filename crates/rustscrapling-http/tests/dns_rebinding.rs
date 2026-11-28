@@ -155,7 +155,8 @@ async fn a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one() {
     // The second answer a re-resolution would have returned is loopback; the
     // pinned address stays the checked one, so it can never be dialled.
     let rebound = dns.resolve(HOST, 80).await.unwrap();
-    assert_eq!(rebound, socket("127.0.0.1", 80));
+    assert_eq!(rebound.len(), 1);
+    assert!(rebound[0].ip().is_loopback());
     assert_ne!(
         client.pinned_addresses(HOST),
         Some(vec!["127.0.0.1".parse().unwrap()])
