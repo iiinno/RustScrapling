@@ -11,7 +11,9 @@
 //! addresses, so the port cannot mask which address was dialled. (Linux treats
 //! all of `127.0.0.0/8` as local, which is the platform this suite runs on.)
 
-use rustscrapling_http::{DestinationResolver, ErrorKind, HttpClient, HttpOptions, Resolving};
+use rustscrapling_http::{
+    DestinationResolver, ErrorKind, HttpClient, HttpOptions, ProxyRotator, Resolving,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const HOST: &str = "rebind.test";
+const SECOND_HOST: &str = "second.test";
 
 /// A DNS server that rebinds: query *n* gets answer *n*, and every query after
 /// the list ends gets the last answer.
@@ -138,10 +141,10 @@ async fn checked_addresses_are_the_dialled_addresses() {
 
 #[tokio::test]
 async fn a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one() {
-    // The literal DNS-rebinding sequence: 198.18.0.1 (public, benchmarking
-    // range) first, then loopback. No request is sent, so no packet leaves the
+    // The literal DNS-rebinding sequence: 93.184.216.34 (a public address)
+    // first, then loopback. No request is sent, so no packet leaves the
     // machine: the pin the connection would use is asserted directly.
-    let dns = RebindingDns::new(vec![socket("198.18.0.1", 443), socket("127.0.0.1", 443)]);
+    let dns = RebindingDns::new(vec![socket("93.184.216.34", 443), socket("127.0.0.1", 443)]);
     let settings = options(Arc::clone(&dns), &[]);
     let client = HttpClient::new(settings).unwrap();
     client
@@ -150,7 +153,7 @@ async fn a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one() {
         .expect("a public answer passes the check");
     assert_eq!(
         client.pinned_addresses(HOST),
-        Some(vec!["198.18.0.1".parse().unwrap()])
+        Some(vec!["93.184.216.34".parse().unwrap()])
     );
     // The second answer a re-resolution would have returned is loopback; the
     // pinned address stays the checked one, so it can never be dialled.
@@ -248,4 +251,91 @@ async fn clients_without_the_policy_do_not_pin_or_check() {
     let kind = error.kind;
     assert!(matches!(kind, ErrorKind::Dns | ErrorKind::Transport));
     assert_eq!(dns.queries(), 0);
+}
+
+#[tokio::test]
+async fn each_redirect_hop_is_resolved_exactly_once() {
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_port = first.local_addr().unwrap().port();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_port = second.local_addr().unwrap().port();
+    let second_hits = serve(second, "second hop").await;
+    let location = format!("http://{SECOND_HOST}:{second_port}/ok");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = first.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                if socket.read(&mut buffer).await.is_err() {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    // Both names pass the check (loopback is allowed explicitly here). One
+    // resolution per hop means two queries: the first URL and the redirect
+    // target. The walker used to check the target and then `request_hop`
+    // resolved it again (D-024).
+    let dns = RebindingDns::new(vec![socket("127.0.0.1", 80)]);
+    let mut settings = options(Arc::clone(&dns), &[HOST, SECOND_HOST]);
+    settings.follow_redirects = true;
+    let client = HttpClient::new(settings).unwrap();
+    let response = client
+        .get(format!("http://{HOST}:{first_port}/from"))
+        .await
+        .expect("both hops are allowed");
+    assert_eq!(response.body, b"second hop");
+    assert_eq!(
+        dns.queries(),
+        2,
+        "one resolution per hop: the redirect target is not resolved twice"
+    );
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+}
+
+/// D-024: a proxy would resolve the destination at the proxy, so the checked
+/// addresses would not be the dialled ones. The combination is refused; the
+/// same proxy stays usable when the policy is off.
+#[test]
+fn the_policy_refuses_clients_with_a_proxy() {
+    let base = HttpOptions {
+        impersonate: None,
+        direct: false,
+        block_internal_destinations: true,
+        ..HttpOptions::default()
+    };
+    let proxy = "http://127.0.0.1:9".to_owned();
+    let configurations = [
+        HttpOptions {
+            proxy: Some(proxy.clone()),
+            ..base.clone()
+        },
+        HttpOptions {
+            proxies: [("http".to_owned(), proxy.clone())].into(),
+            ..base.clone()
+        },
+        HttpOptions {
+            proxy_rotator: Some(ProxyRotator::new(vec![proxy.clone()]).unwrap()),
+            ..base.clone()
+        },
+    ];
+    for settings in configurations {
+        let error = HttpClient::new(settings)
+            .err()
+            .expect("a proxy cannot be combined with the destination policy");
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.message.contains("proxy"), "{error}");
+        assert!(
+            !error.message.contains("127.0.0.1"),
+            "the refusal must not echo the proxy URL: {error}"
+        );
+    }
+    assert!(HttpClient::new(HttpOptions {
+        proxy: Some(proxy),
+        ..HttpOptions::default()
+    })
+    .is_ok());
 }

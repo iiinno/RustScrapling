@@ -19,7 +19,7 @@ mod backend;
 mod browser_state;
 pub mod http_transport;
 pub mod session_manager;
-pub use backend::{BackendError, NetworkPolicy, RuntimeBackend};
+pub use backend::{BackendError, CallLimits, NetworkPolicy, RuntimeBackend};
 pub use session_manager::{AddOptions, SessionManager, SessionManagerError, StartReport};
 
 /// Tool definitions: the pinned upstream server's live `tools/list` catalog
