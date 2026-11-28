@@ -752,7 +752,8 @@ struct Progress {
 enum StoredRequest {
     Legacy((String, usize)),
     Rich {
-        request: SpiderRequest,
+        /// Boxed so a queue entry stays close to the legacy pair in size.
+        request: Box<SpiderRequest>,
         depth: usize,
     },
 }
@@ -770,7 +771,10 @@ impl From<StoredRequest> for QueuedRequest {
                 request: SpiderRequest::new(url),
                 depth,
             },
-            StoredRequest::Rich { request, depth } => Self { request, depth },
+            StoredRequest::Rich { request, depth } => Self {
+                request: *request,
+                depth,
+            },
         }
     }
 }
@@ -781,7 +785,7 @@ impl From<QueuedRequest> for StoredRequest {
             StoredRequest::Legacy((value.request.url, value.depth))
         } else {
             StoredRequest::Rich {
-                request: value.request,
+                request: Box::new(value.request),
                 depth: value.depth,
             }
         }
@@ -3430,7 +3434,7 @@ mod tests {
                 queue: vec![
                     StoredRequest::Legacy(("https://example.org/seed".into(), 0)),
                     StoredRequest::Rich {
-                        request: rich.clone(),
+                        request: Box::new(rich.clone()),
                         depth: 1,
                     },
                 ],
