@@ -433,21 +433,24 @@ fn split_authority(authority: &str) -> Option<(String, u16)> {
     if authority.is_empty() {
         return None;
     }
-    if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, rest) = rest.split_once(']')?;
         let port = match rest.strip_prefix(':') {
             Some(port) => port.parse().ok()?,
             None => 443,
         };
-        return Some((normalize_host(host), port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => {
-            let port = port.parse().ok()?;
-            Some((normalize_host(host), port))
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (authority, 443),
         }
-        None => Some((normalize_host(authority), 443)),
+    };
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return None;
     }
+    Some((host, port))
 }
 
 fn parse_request_line(head: &[u8]) -> Option<(String, String, String)> {
