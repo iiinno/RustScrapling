@@ -294,14 +294,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 本家`CrawlSpider.crawl_strategy`。共有スケジューラは幅優先のみなので、
-/// `Dfs`は構築時に型付きのエラーで拒否する。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CrawlStrategy {
-    #[default]
-    Bfs,
-    Dfs,
-}
+/// 本家`CrawlSpider.crawl_strategy`。型はSpider本体の`scheduler::CrawlStrategy`を共有する。
+/// テンプレート層の共有frontierは幅優先のみなので、`Dfs`は構築時に型付きのエラーで拒否する。
+pub use crate::scheduler::CrawlStrategy;
 
 /// 本家`CrawlStats`のうち、テンプレート層が数えられる項目。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
