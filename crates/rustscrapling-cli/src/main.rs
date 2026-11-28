@@ -8,6 +8,7 @@ mod curl;
 mod daemon;
 mod extract;
 mod install;
+mod logging;
 mod network;
 mod sessions;
 mod shell;
@@ -15,7 +16,7 @@ mod shell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rustscrapling_adaptive::{find_similar, relocate, SqliteStorage};
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::libxml_backend::{parse_html as parse_libxml, CompatOptions};
@@ -783,6 +784,26 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Upstream `scrapling` and `scrapling extract` are click groups: invoking one
+/// without its subcommand prints the group's help and exits 0. clap exits 2
+/// with a usage error instead, so both bare invocations are answered here
+/// before parsing.
+fn print_help_for_bare_invocation() -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut command = Cli::command();
+    let printed = match args.as_slice() {
+        [] => command.print_help().is_ok(),
+        [name] if name.to_str() == Some("extract") => command
+            .find_subcommand_mut("extract")
+            .is_some_and(|extract| extract.print_help().is_ok()),
+        _ => false,
+    };
+    if printed {
+        println!();
+    }
+    printed
+}
+
 fn error_details(message: &str) -> (&'static str, &'static str) {
     if message.starts_with("reading ") || message.starts_with("writing ") {
         (
@@ -825,6 +846,9 @@ fn main() -> ExitCode {
     // Chrome profile leaves it behind; reclaiming at startup keeps repeated
     // command runs from accumulating them.
     rustscrapling_daemon::sweep_stale_profiles();
+    if print_help_for_bare_invocation() {
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

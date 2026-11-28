@@ -7698,7 +7698,14 @@
       "id": "scrapling.core.utils._utils.setup_logger",
       "line": 20,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-cli",
+          "line": 109,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-cli/src/logging.rs"
+        }
+      ],
       "source": "scrapling/core/utils/_utils.py",
       "status": "unverified",
       "test_ids": []
@@ -7708,7 +7715,14 @@
       "id": "scrapling.core.utils._utils.set_logger",
       "line": 51,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-cli",
+          "line": 146,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-cli/src/logging.rs"
+        }
+      ],
       "source": "scrapling/core/utils/_utils.py",
       "status": "unverified",
       "test_ids": []
@@ -7718,7 +7732,14 @@
       "id": "scrapling.core.utils._utils.reset_logger",
       "line": 56,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-cli",
+          "line": 154,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-cli/src/logging.rs"
+        }
+      ],
       "source": "scrapling/core/utils/_utils.py",
       "status": "unverified",
       "test_ids": []
