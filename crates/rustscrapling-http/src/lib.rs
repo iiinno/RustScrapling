@@ -660,8 +660,8 @@ impl HttpClient {
             None => serde_json::Value::Null,
         };
         summary["stealthy_headers"] = serde_json::Value::Bool(self.options.stealthy_headers);
-        summary["protocol"] = serde_json::to_value(self.options.protocol)
-            .unwrap_or(serde_json::Value::Null);
+        summary["protocol"] =
+            serde_json::to_value(self.options.protocol).unwrap_or(serde_json::Value::Null);
         Some(summary)
     }
 
@@ -910,15 +910,22 @@ impl HttpClient {
         let mut last_error = None;
         // Trace-only values. They are prepared once and are unused when tracing
         // is off (`RUSTSCRAPLING_HTTP_TRACE`).
-        let host = url.host_str().map(guard::normalize_host).unwrap_or_default();
+        let host = url
+            .host_str()
+            .map(guard::normalize_host)
+            .unwrap_or_default();
         let port = url.port_or_known_default().unwrap_or(443);
-        let sent_headers = self.trace.as_ref().filter(|trace| trace.with_headers()).map(|_| {
-            request
-                .headers
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect::<Vec<_>>()
-        });
+        let sent_headers = self
+            .trace
+            .as_ref()
+            .filter(|trace| trace.with_headers())
+            .map(|_| {
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            });
         for attempt in 1..=max_attempts {
             let index = self
                 .options

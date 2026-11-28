@@ -1617,10 +1617,7 @@ async fn robots_policy(robots: &str, fetcher: &Arc<dyn Fetcher>) -> Option<Robot
 ///
 /// RFC 9309 matches the request target, including any query component.
 /// Checking only `url.path()` can accidentally bypass a query-specific rule.
-fn robots_permitted_by(
-    cache: &HashMap<String, Option<RobotsPolicy>>,
-    url: &Url,
-) -> bool {
+fn robots_permitted_by(cache: &HashMap<String, Option<RobotsPolicy>>, url: &Url) -> bool {
     let mut path = url.path().to_owned();
     if let Some(query) = url.query() {
         path.push('?');
@@ -2441,9 +2438,8 @@ where
                     break;
                 };
                 let fetcher = Arc::clone(fetcher);
-                in_flight.push(
-                    async move { (origin, robots_policy(robots.as_str(), &fetcher).await) },
-                );
+                in_flight
+                    .push(async move { (origin, robots_policy(robots.as_str(), &fetcher).await) });
             }
             let Some((origin, policy)) = in_flight.next().await else {
                 break;

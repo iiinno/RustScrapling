@@ -234,10 +234,7 @@ impl Tracer {
             addresses,
         };
         let mut sink = self.lock();
-        sink.dns
-            .entry(host.to_owned())
-            .or_default()
-            .push(event);
+        sink.dns.entry(host.to_owned()).or_default().push(event);
     }
 
     /// Structured facts about a request, written as one NDJSON line.
@@ -251,7 +248,9 @@ impl Tracer {
             .started
             .saturating_duration_since(self.inner.started);
         let ttfb = attempt.headers_at.saturating_duration_since(attempt.sent);
-        let body = attempt.finished.saturating_duration_since(attempt.headers_at);
+        let body = attempt
+            .finished
+            .saturating_duration_since(attempt.headers_at);
         let total = attempt.finished.saturating_duration_since(attempt.started);
         let mut sink = self.lock();
         // Only resolutions that happened after this request started can belong
@@ -441,11 +440,7 @@ fn probe_config() -> Option<Arc<rustls::ClientConfig>> {
 }
 
 /// Blocking TCP connect followed by a TLS handshake, both timed separately.
-fn probe_blocking(
-    config: &Arc<rustls::ClientConfig>,
-    host: &str,
-    port: u16,
-) -> Option<(f64, f64)> {
+fn probe_blocking(config: &Arc<rustls::ClientConfig>, host: &str, port: u16) -> Option<(f64, f64)> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
     let address = addrs
         .iter()
@@ -456,7 +451,9 @@ fn probe_blocking(
     let tcp_ms = started.elapsed().as_secs_f64() * 1000.0;
     socket.set_nodelay(true).ok()?;
     socket.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    socket.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .ok()?;
     let name = rustls::pki_types::ServerName::try_from(host.to_owned()).ok()?;
     let mut connection = rustls::ClientConnection::new(Arc::clone(config), name).ok()?;
     let started = Instant::now();
@@ -479,10 +476,8 @@ mod tests {
     use super::*;
 
     fn tracer(name: &str) -> (Tracer, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "http-trace-{name}-{}.ndjson",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("http-trace-{name}-{}.ndjson", std::process::id()));
         let _ = std::fs::remove_file(&path);
         (Tracer::open(&path, false, true).unwrap(), path)
     }
@@ -560,7 +555,9 @@ mod tests {
         assert_eq!(lines[0]["dns_ms"], 12.0);
         assert_eq!(lines[0]["protocol"], "HTTP/2.0");
         assert_eq!(lines[0]["url"], "https://example.org/page");
-        assert!(lines[0]["explicit_request_headers"].get("authorization").is_none());
+        assert!(lines[0]["explicit_request_headers"]
+            .get("authorization")
+            .is_none());
         assert_eq!(lines[0]["explicit_request_headers"]["user-agent"], "chrome");
         assert_eq!(lines[1]["new_connection"], false);
         assert_eq!(lines[1]["reused_connection"], true);
