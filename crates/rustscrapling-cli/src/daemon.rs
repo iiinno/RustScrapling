@@ -188,7 +188,7 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     };
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
-    if let Some(browser) = CdpBackend::new(None, None, None) {
+    if let Some(browser) = CdpBackend::new(None, None, None, None) {
         fetcher = fetcher.with_browser(browser);
     }
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call

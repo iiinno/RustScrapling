@@ -4,15 +4,25 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rustscrapling_browser::{BrowserClient, BrowserGetOptions, LaunchOptions};
+use rustscrapling_browser::{BrowserClient, BrowserGetOptions, LaunchOptions, ObscuraOptions};
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, FetchError, FetchErrorKind, FetchResponse, FetchTier,
 };
 use tokio::sync::Mutex;
 
+/// Where the CDP browser comes from.
+#[derive(Debug, Clone)]
+enum BrowserSource {
+    /// An externally managed browser; the caller owns its lifetime.
+    Endpoint(String),
+    /// `obscura serve`, launched and stopped by this process.
+    Obscura(PathBuf),
+    /// Chrome/Chromium with a private temporary profile.
+    Chrome(PathBuf),
+}
+
 pub struct CdpBackend {
-    chrome_path: Option<PathBuf>,
-    endpoint: Option<String>,
+    source: BrowserSource,
     proxy: Option<String>,
     headless: Mutex<Option<BrowserClient>>,
     headed: Mutex<Option<BrowserClient>>,
@@ -30,18 +40,29 @@ impl CdpBackend {
         }
     }
 
+    /// Explicit choices win in the order `--cdp-url`, `--obscura-path`,
+    /// `--chrome-path`. Without one, Obscura (`RUSTSCRAPLING_OBSCURA_PATH` or
+    /// `PATH`) is preferred over a discovered Chrome/Chromium, which stays as
+    /// the fallback browser.
     pub fn new(
         chrome_path: Option<PathBuf>,
+        obscura_path: Option<PathBuf>,
         endpoint: Option<String>,
         proxy: Option<String>,
     ) -> Option<Arc<Self>> {
-        let chrome_path = chrome_path.or_else(chrome_executable);
-        if endpoint.is_none() && chrome_path.is_none() {
-            return None;
-        }
+        let source = if let Some(url) = endpoint {
+            BrowserSource::Endpoint(url)
+        } else if let Some(path) = obscura_path {
+            BrowserSource::Obscura(path)
+        } else if let Some(path) = chrome_path {
+            BrowserSource::Chrome(path)
+        } else if let Some(path) = obscura_executable() {
+            BrowserSource::Obscura(path)
+        } else {
+            BrowserSource::Chrome(chrome_executable()?)
+        };
         Some(Arc::new(Self {
-            chrome_path,
-            endpoint,
+            source,
             proxy,
             headless: Mutex::new(None),
             headed: Mutex::new(None),
@@ -55,18 +76,25 @@ impl CdpBackend {
         let slot = if headed { &self.headed } else { &self.headless };
         let mut guard = slot.lock().await;
         if guard.is_none() {
-            let client = if let Some(url) = &self.endpoint {
-                BrowserClient::connect(url).await
-            } else {
-                let path = self
-                    .chrome_path
-                    .as_ref()
-                    .ok_or_else(|| failed("Chrome executable not configured"))?;
-                let mut launch = LaunchOptions::new(path);
-                launch.headless = !headed;
-                launch.proxy = self.proxy.clone();
-                launch.extra_args = rustscrapling_browser::upstream_launch_args(!headed);
-                BrowserClient::launch(launch).await
+            let client = match &self.source {
+                BrowserSource::Endpoint(url) => BrowserClient::connect(url).await,
+                BrowserSource::Obscura(path) => {
+                    if headed {
+                        // Obscura has no visible window; a second launch would
+                        // only repeat the headless attempt.
+                        return Err(failed("Obscura has no headed mode"));
+                    }
+                    let mut launch = ObscuraOptions::new(path);
+                    launch.proxy = self.proxy.clone();
+                    BrowserClient::launch_obscura(launch).await
+                }
+                BrowserSource::Chrome(path) => {
+                    let mut launch = LaunchOptions::new(path);
+                    launch.headless = !headed;
+                    launch.proxy = self.proxy.clone();
+                    launch.extra_args = rustscrapling_browser::upstream_launch_args(!headed);
+                    BrowserClient::launch(launch).await
+                }
             }
             .map_err(|e| failed(&format!("Could not initialize CDP browser: {e}")))?;
             *guard = Some(client);
@@ -79,7 +107,8 @@ fn failed(message: &str) -> FetchError {
     FetchError {
         kind: FetchErrorKind::Browser,
         message: message.into(),
-        hint: "Check --chrome-path, --cdp-url, proxy, and browser permissions".into(),
+        hint: "Check --obscura-path, --chrome-path, --cdp-url, proxy, and browser permissions"
+            .into(),
         status: None,
     }
 }
@@ -89,17 +118,20 @@ impl CdpBackend {
     /// and — for browsers launched here (not attached via CDP) — the
     /// headless UA fix and a 1920x1080 viewport.
     fn get_options(&self, headed: bool) -> BrowserGetOptions {
-        BrowserGetOptions {
-            navigation_timeout: std::time::Duration::from_secs(30),
-            capture_network: true,
-            settings: self
-                .endpoint
-                .is_none()
-                .then(|| rustscrapling_browser::PageSettings {
+        let settings = match self.source {
+            BrowserSource::Endpoint(_) => None,
+            BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
+                Some(rustscrapling_browser::PageSettings {
                     headless: !headed,
                     viewport: Some((1920, 1080)),
                     ..Default::default()
-                }),
+                })
+            }
+        };
+        BrowserGetOptions {
+            navigation_timeout: std::time::Duration::from_secs(30),
+            capture_network: true,
+            settings,
             referrer: Some("https://www.google.com/".into()),
         }
     }
@@ -189,6 +221,25 @@ impl BrowserBackend for CdpBackend {
             })
         })
     }
+}
+
+fn obscura_executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {
+        let executable = PathBuf::from(path);
+        if executable.is_file() {
+            return Some(executable);
+        }
+    }
+    let name = if cfg!(windows) {
+        "obscura.exe"
+    } else {
+        "obscura"
+    };
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
 }
 
 fn chrome_executable() -> Option<PathBuf> {

@@ -28,6 +28,7 @@ rustscrapling relocate changed.html --id product --compat --url https://example.
 rustscrapling get https://example.com --format json
 rustscrapling md page.html --format md
 rustscrapling auto https://example.com --format md
+rustscrapling fetch https://example.com --obscura-path /path/to/obscura
 rustscrapling fetch https://example.com --chrome-path /path/to/chrome
 rustscrapling crawl examples/crawl.toml --out pages.jsonl
 rustscrapling install --dry-run            # Chrome for Testing, pinned SHA-256
@@ -42,7 +43,9 @@ rustscrapling daemon start && rustscrapling session open --session-id s1
 
 `--out FILE` saves the full output and prints a compact JSON receipt; `--max-chars N` limits the standard output without cutting JSON in the middle of a token. Network commands use `wreq` with certificate verification enabled. If HTTP/3 fails or is unsupported behind a proxy, the negotiated `protocol` records the actual HTTP/2 or HTTP/1.x outcome.
 
-The browser path uses a low-level Chrome DevTools Protocol transport. It does **not** automatically send `Runtime.enable` when reading the DOM (decision D-007), but this alone does not guarantee resistance to bot detection. Browser sessions are separate from a user's normal Chrome profile. Unsupported authentication/DoH and Cloudflare-solver features must not be assumed to work.
+The browser path uses a low-level Chrome DevTools Protocol transport. It does **not** automatically send `Runtime.enable` when reading the DOM (decision D-007), but this alone does not guarantee resistance to bot detection. Browser sessions are separate from a user's normal Chrome profile.
+
+The browser can be Obscura, Chrome/Chromium, or any CDP server. `--obscura-path` starts `obscura --stealth --allow-private-network serve` on a loopback port chosen by the kernel, with a temporary storage directory, and stops it when the command ends. `--chrome-path` does the same with Chrome and a temporary profile; `--cdp-url` attaches to a browser you manage yourself. Without any of these, the CLI looks for Obscura in `RUSTSCRAPLING_OBSCURA_PATH` and `PATH` first, then for Chrome in `RUSTSCRAPLING_CHROME_PATH` and the usual install locations. Obscura has no headed mode, so a `--headed` tier is reported as an error instead of launching a second browser. Its CDP server also implements no `DOMStorage` domain and returns no storage key from `Storage.getStorageKeyForFrame`, so browser state files keep cookies but cannot save or restore `localStorage`; `Emulation.setTimezoneOverride` is accepted without effect. These unsupported operations return typed errors rather than reporting success. Unsupported authentication/DoH and Cloudflare-solver features must not be assumed to work.
 
 ## Crawler specification
 
