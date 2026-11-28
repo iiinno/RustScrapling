@@ -186,10 +186,7 @@ impl NetworkCapture {
                 // A redirect names the next navigation URL before its
                 // response arrives.
                 if event.params.get("redirectResponse").is_some() {
-                    if let Some(url) = event
-                        .params
-                        .pointer("/request/url")
-                        .and_then(Value::as_str)
+                    if let Some(url) = event.params.pointer("/request/url").and_then(Value::as_str)
                     {
                         self.navigation_url = Some(redact_network_url(url));
                     }

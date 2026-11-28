@@ -266,7 +266,9 @@ async fn a_top_level_response_with_an_unexpected_type_keeps_its_status() {
                     "nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document",
                     "localName":"","nodeValue":""
                 }}),
-                "DOM.getOuterHTML" => json!({"outerHTML":"<html><body>typed document</body></html>"}),
+                "DOM.getOuterHTML" => {
+                    json!({"outerHTML":"<html><body>typed document</body></html>"})
+                }
                 other => panic!("unexpected CDP command: {other}"),
             };
             ws.send(Message::Text(
