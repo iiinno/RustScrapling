@@ -416,10 +416,21 @@ fn needs_browser(response: &FetchResponse) -> bool {
 fn is_challenge(body: &[u8]) -> bool {
     let prefix = &body[..body.len().min(16384)];
     let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-    page.contains("cf-chl-")
-        || page.contains("/cdn-cgi/challenge-platform/")
-        || (page.contains("<title>just a moment") && page.contains("cloudflare"))
+    // `/cdn-cgi/challenge-platform/` and `cf-chl-` appear in ordinary pages of
+    // Cloudflare-protected sites (Bot Fight Mode's jsd/main.js, an embedded
+    // Turnstile form). Only the interstitial's own markers are evidence; the
+    // status-based 403/429 check in `blocked()` still covers real refusals.
+    (page.contains("<title>just a moment") && page.contains("cloudflare"))
         || (page.contains("<title>attention required") && page.contains("cloudflare"))
+        || page.contains("checking your browser before accessing")
+        || page.contains("_cf_chl_opt")
+        || [
+            "ctype: 'non-interactive'",
+            "ctype: 'managed'",
+            "ctype: 'interactive'",
+        ]
+        .iter()
+        .any(|needle| page.contains(needle))
 }
 
 #[cfg(test)]
@@ -488,6 +499,17 @@ mod tests {
     fn block_detector_does_not_confuse_articles_with_challenges() {
         assert!(is_challenge(b"<title>Just a moment</title> Cloudflare"));
         assert!(!is_challenge(b"<article>How CAPTCHA works</article>"));
+        // Bot Fight Mode's script and a Turnstile form live on normal pages.
+        assert!(!is_challenge(
+            b"<html><body><article>Research news</article>\
+              <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script>\
+              <script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script>\
+              </body></html>"
+        ));
+        assert!(is_challenge(
+            b"<html><head><title>Just a moment...</title></head><body>\
+              <script>window._cf_chl_opt={};</script></body></html>"
+        ));
     }
     #[tokio::test]
     async fn explicit_browser_and_learned_auto() {

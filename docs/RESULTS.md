@@ -72,6 +72,32 @@ G-06の残項目「fixture外入力でのスコア一致」を、seed付きで�
 - 生成HTMLは、libxml2のバージョン差で再解釈されうる構文（`<p>`内のブロック要素、`table`直下のテキスト、値なし属性、Processing Instruction）を意図的に避けている。これらはG-06（adaptiveスコア）ではなくパーサ互換（G-01/G-02）の論点として切り分けるため。
 - 分布はこのスクリプトが作る範囲に限る。実サイト規模（約1万要素）の性能と正確性は付録Aのベンチ（`0e30c70`）で別途計測済み。
 
+## 2026-11-28 G-04 200URL同日比較: Chrome 123/123・static 118/117（`agent/g04-browser`）
+
+環境はGitHub Actions `ubuntu-24.04`、直接通信（`proxy_env=false`）、Google Chrome 158.0.8127.36、Obscura v0.2.7。対象は`16cd942`（workflow run [46190858132](https://github.com/iiinno/RustScrapling/actions/runs/46190858132)）。`bench/corpus.toml`の200件から`allowed_for_testing=false`の59件（ToS制限、所有者判断待ち）を除く141件を、両実装に同じ機械的成功条件（許可status・`expected_text`・`min_text_chars`）で適用した。生データとカテゴリ別は`bench/results/g04_16cd942.json`。
+
+| カテゴリ | static Rust/本家 | browser (Chrome) Rust/本家 | browser (Obscura) Rust/本家 |
+| --- | --- | --- | --- |
+| docs | 24/24 | 25/25 | 22/24 |
+| academic | 17/17 | 18/18 | 19/18 |
+| government | 23/23 | 22/23 | 22/23 |
+| news | 17/16 | 17/17 | 17/17 |
+| commerce | 7/7 | 7/7 | 6/7 |
+| js-rendered | 10/10 | 12/12 | 11/12 |
+| bot-challenge | 6/6 | 7/6 | 7/6 |
+| other | 14/14 | 15/15 | 14/14 |
+| **合計** | **118/117** | **123/123** | **118/121** |
+
+Chromeのbrowser経路はRust 110→123（本計測は本家123と同数）へ回復した。主な修正はD-021のとおり。
+
+- 9件のCloudflare誤判定（openalex.org、biorxiv.org、nih.gov、census.gov、nist.gov、noaa.gov、techcrunch.com、wired.comほか）は、通常ページに注入される`/cdn-cgi/challenge-platform/scripts/jsd/main.js`をチャレンジと見なしていた。本文の可視文字が500字以上ならチャレンジ扱いせず、本家と同じくページを返す。
+- asahi.comの`Page.loadEventFired`待ちは、document commit後のload timeoutを同一タブで1回再遷移する（本家のretry相当）ことで解消した。
+- theverge.com/github.comのstatus 0は、128件のリングからDocument応答が退去していたため。`take_network()`が別保持のDocumentを先頭に合流し、`Page.navigate`の応答待ち中もイベントを消費するようにした。
+- crates.io/quotes.toscrape.com/scrollの本文不足は、load後に50ms静穏（最大500ms）待ってからDOMを読むことで解消した（crates.ioの本文は32→847字）。
+- ocw.mit.eduの`Could not find node with given id`は、DOM再解決の再試行で解消した。
+
+カテゴリ差として残るのはgovernmentのnih.gov 1件（Rustは`Page.loadEventFired` 61秒でtimeout、本家は32.6秒で成功）。直前の計測`ff731cf`ではgovernment 23/23・合計119/124で、同じURLが通っており、低速ページの再試行差でカテゴリ差は再現しない。個別にはasahi.comのstatus 0も残るが、newsは本家のHacker News 503で同数になった。Obscuraは118/121で、w3.org/datatrackerのCloudflare 403（stealth差）、scrapingcourseのJS描画差、Obscuraの`Page.navigate`固定20秒timeoutとloadイベント差が残る。詳細と戻し方はD-021。
+
 ## 2026-11-28 G-07 実在ページ45件での本文抽出評価（`agent/extract`）
 
 環境：GitHub Actions `ubuntu-24.04`、Rust 1.100.1、本家Scrapling v0.5（固定SHA `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`、`pip install`で隔離venv）。取得・本家出力・Rust出力・評価をすべて同一ジョブ（`.github/workflows/g07-extraction.yml`）で行う。このPCからはページを取得していない。

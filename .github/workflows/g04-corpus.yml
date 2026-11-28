@@ -14,16 +14,20 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "static, browser or both"
+        description: "static, browser (Chrome), browser-obscura, both=static+browser, all=all three, none=diagnose only"
         required: true
-        default: both
+        default: all
         type: choice
-        options: [static, browser, both]
+        options: [static, browser, browser-obscura, both, all, none]
       include_restricted:
         description: "Also fetch entries with allowed_for_testing = false (owner decision)"
         required: true
         default: false
         type: boolean
+      diagnose:
+        description: "Comma-separated URLs for one browser-fetch diagnosis (empty = skip)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -59,8 +63,30 @@ jobs:
           uname -a; nproc; free -m
           /usr/bin/google-chrome --version
           "$RUNNER_TEMP/upstream-venv/bin/pip" freeze | grep -iE "scrapling|curl.cffi|patchright|playwright"
+      - name: Install Obscura headless browser (pinned release)
+        if: inputs.mode == 'browser-obscura' || inputs.mode == 'all'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OBSCURA_VERSION: v0.2.7
+        run: |
+          mkdir -p "$RUNNER_TEMP/obscura"
+          gh release download "$OBSCURA_VERSION" -R h4ckf0r0day/obscura \
+            -p 'obscura-x86_64-linux-stealth.tar.gz' -D "$RUNNER_TEMP/obscura"
+          tar -xzf "$RUNNER_TEMP/obscura/obscura-x86_64-linux-stealth.tar.gz" \
+            -C "$RUNNER_TEMP/obscura"
+          bin="$(find "$RUNNER_TEMP/obscura" -type f -name obscura -perm -u+x | head -n1)"
+          test -n "$bin"
+          "$bin" --version
+          echo "RUSTSCRAPLING_OBSCURA_PATH=$bin" >> "$GITHUB_ENV"
+      - name: Diagnose browser navigation
+        if: inputs.diagnose != ''
+        run: >
+          python3 bench/diagnose_browser.py
+          --rust target/release/rustscrapling
+          --chrome /usr/bin/google-chrome
+          --urls "${{ inputs.diagnose }}"
       - name: Static mode
-        if: github.event_name == 'push' || inputs.mode != 'browser'
+        if: github.event_name == 'push' || (inputs.mode != 'browser' && inputs.mode != 'browser-obscura' && inputs.mode != 'none')
         run: >
           python3 bench/compare_corpus.py --mode static
           --rust target/release/rustscrapling --upstream upstream-scrapling
@@ -68,8 +94,8 @@ jobs:
           --out corpus-static.jsonl
           ${{ inputs.include_restricted && '--include-restricted' || '' }}
           | tee corpus-static-summary.json
-      - name: Browser mode
-        if: github.event_name == 'push' || inputs.mode != 'static'
+      - name: Browser mode (Chrome)
+        if: github.event_name == 'push' || inputs.mode == 'browser' || inputs.mode == 'both' || inputs.mode == 'all'
         run: >
           python3 bench/compare_corpus.py --mode browser --chrome /usr/bin/google-chrome
           --rust target/release/rustscrapling --upstream upstream-scrapling
@@ -77,6 +103,16 @@ jobs:
           --out corpus-browser.jsonl
           ${{ inputs.include_restricted && '--include-restricted' || '' }}
           | tee corpus-browser-summary.json
+      - name: Browser mode (Obscura, the default Rust browser)
+        if: inputs.mode == 'browser-obscura' || inputs.mode == 'all'
+        run: >
+          python3 bench/compare_corpus.py --mode browser-obscura
+          --obscura "$RUSTSCRAPLING_OBSCURA_PATH"
+          --rust target/release/rustscrapling --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --out corpus-browser-obscura.jsonl
+          ${{ inputs.include_restricted && '--include-restricted' || '' }}
+          | tee corpus-browser-obscura-summary.json
       - name: Upload raw outcomes
         if: always()
         uses: actions/upload-artifact@v4

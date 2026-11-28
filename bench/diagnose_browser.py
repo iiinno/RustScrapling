@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""One-off browser navigation diagnostics for G-04 investigations.
+
+Fetches one or more URLs through the same MCP executor the corpus benchmark
+uses and prints the navigation result, Navigation Timing's own view and the
+captured network records. No page body or cookie is printed: only status,
+resource type and the redacted URL.
+
+  python3 bench/diagnose_browser.py --rust target/release/rustscrapling \\
+      --chrome /usr/bin/google-chrome --urls https://github.com/...
+
+Use --obscura PATH (or RUSTSCRAPLING_OBSCURA_PATH) to diagnose Obscura.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from compare_corpus import McpProcess, ObscuraServer  # noqa: E402
+
+NAVIGATION_TIMING = (
+    "(() => { const entry = performance.getEntriesByType('navigation')[0];"
+    " return entry ? {status: entry.responseStatus, url: entry.name,"
+    " type: entry.type} : null; })()"
+)
+
+
+def diagnose(binary: str, open_args: dict, url: str, timeout: float) -> dict:
+    result: dict = {"url": url}
+    with McpProcess(binary, timeout + 30) as mcp:
+        mcp.initialize()
+        opened = mcp.call("browser_open", {"session_id": "diag", **open_args}, timeout=60)
+        if (opened.get("result") or {}).get("isError"):
+            result["open_error"] = (opened.get("result") or {}).get("content")
+            return result
+        fetched = mcp.call("browser_fetch", {
+            "session_id": "diag", "url": url, "extraction_type": "text",
+            "main_content_only": False, "timeout": int(timeout * 1000),
+        }, timeout=timeout + 60)
+        fetched_result = fetched.get("result") or {}
+        structured = fetched_result.get("structuredContent") or {}
+        result["is_error"] = bool(fetched_result.get("isError"))
+        result["status"] = structured.get("status")
+        result["final_url"] = structured.get("url")
+        result["text_chars"] = sum(
+            len(chunk) for chunk in structured.get("content") or [] if isinstance(chunk, str))
+        if result["is_error"]:
+            result["error"] = fetched_result.get("content")
+        timing = mcp.call("browser_evaluate", {
+            "session_id": "diag", "expression": NAVIGATION_TIMING}, timeout=30)
+        timing_result = timing.get("result") or {}
+        blocks = timing_result.get("content") or []
+        timing_text = blocks[0].get("text") if blocks and isinstance(blocks[0], dict) else None
+        try:
+            result["navigation_timing"] = json.loads(timing_text)
+        except (TypeError, ValueError):
+            result["navigation_timing"] = timing_text
+        network = mcp.call("browser_network_requests", {
+            "session_id": "diag", "include_static": True, "limit": 200}, timeout=30)
+        requests = ((network.get("result") or {}).get("structuredContent") or {}).get("requests")
+        if requests:
+            interesting = [
+                {"type": item.get("resource_type"), "status": item.get("status"),
+                 "url": (item.get("url") or "")[:160]}
+                for item in requests
+                if item.get("resource_type") in {"document", "fetch", "xhr"}
+                or (item.get("status") or 0) >= 400
+            ]
+            result["requests"] = interesting[:60]
+            result["request_count"] = len(requests)
+        else:
+            result["network_error"] = (network.get("result") or {}).get("content")
+        try:
+            mcp.call("close_session", {"session_id": "diag"}, timeout=10)
+        except TimeoutError:
+            pass
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rust", required=True)
+    parser.add_argument("--urls", required=True, help="comma-separated URLs")
+    parser.add_argument("--chrome", default="/usr/bin/google-chrome")
+    parser.add_argument("--obscura", default=os.environ.get("RUSTSCRAPLING_OBSCURA_PATH"))
+    parser.add_argument("--timeout", type=float, default=30.0)
+    args = parser.parse_args()
+    urls = [url.strip() for url in args.urls.split(",") if url.strip()]
+    if args.obscura:
+        for url in urls:
+            with ObscuraServer(args.obscura) as server:
+                print(json.dumps(diagnose(args.rust,
+                                          {"cdp_url": server.endpoint}, url, args.timeout),
+                                 ensure_ascii=False))
+    else:
+        for url in urls:
+            print(json.dumps(diagnose(args.rust,
+                                      {"executable_path": args.chrome}, url, args.timeout),
+                             ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

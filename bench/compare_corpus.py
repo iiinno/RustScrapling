@@ -15,8 +15,12 @@ RustScrapling's port (`extract ... out.txt`), so extraction differences
 cannot bias the comparison.
 
 Modes:
-  static  - upstream `Fetcher.get`            vs `rustscrapling extract get`
-  browser - upstream `StealthyFetcher.fetch`  vs `rustscrapling extract fetch`
+  static          - upstream `Fetcher.get`            vs `rustscrapling extract get`
+  browser         - upstream `StealthyFetcher.fetch`  vs `rustscrapling extract fetch`
+  browser-obscura - upstream `StealthyFetcher.fetch`  vs the same MCP executor attached
+                    to a fresh `obscura serve` (the default Rust browser). The
+                    Obscura executable comes from --obscura or
+                    RUSTSCRAPLING_OBSCURA_PATH.
 
 The order of implementations alternates per entry. Every attempt is written to
 --out (JSONL raw outcomes) and a per-category summary is printed. Exclusions
@@ -36,9 +40,12 @@ import json
 import os
 import pathlib
 import platform
+import queue
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -64,10 +71,17 @@ except Exception as error:
 '''
 
 
-def rust_attempt(binary: str, mode: str, url: str, timeout: float, chrome: str | None) -> dict:
+def rust_attempt(binary: str, mode: str, url: str, timeout: float, chrome: str | None,
+                 obscura: str | None) -> dict:
     """`rustscrapling extract get|fetch URL out.txt`: the upstream-equivalent
     path (MCP make_request / browser_fetch); out.txt is the whole-page
-    Convertor text, like upstream's write_content_to_file(..., '.txt')."""
+    Convertor text, like upstream's write_content_to_file(..., '.txt').
+
+    browser-obscura runs the same MCP executor against a fresh `obscura serve`
+    attached with cdp_url, so only the browser process differs from the Chrome
+    mode (the conversion stays byte-compatible)."""
+    if mode == "browser-obscura":
+        return obscura_attempt(binary, obscura, url, timeout)
     with tempfile.TemporaryDirectory(prefix="rs-corpus-") as directory:
         out = pathlib.Path(directory) / "page.txt"
         if mode == "static":
@@ -87,6 +101,206 @@ def rust_attempt(binary: str, mode: str, url: str, timeout: float, chrome: str |
         receipt = json.loads(result.stdout.strip().splitlines()[-1])
         return {"status": receipt.get("status"), "final_url": receipt.get("url"),
                 "text": out.read_text(encoding="utf-8") if out.exists() else ""}
+
+
+class ObscuraServer:
+    """`obscura serve` on a loopback port, mirroring BrowserClient::launch_obscura
+    (private storage directory, kernel-assigned port, ready file)."""
+
+    def __init__(self, executable: str):
+        self.executable = executable
+        self.directory = tempfile.mkdtemp(prefix="rs-obscura-")
+        self.process: subprocess.Popen | None = None
+        self.endpoint: str | None = None
+        self.version = ""
+
+    def __enter__(self) -> "ObscuraServer":
+        storage = pathlib.Path(self.directory) / "storage"
+        storage.mkdir()
+        ready = pathlib.Path(self.directory) / "ready.json"
+        argv = [self.executable, "--stealth", "--allow-private-network", "serve",
+                "--host", "127.0.0.1", "--port", "0", "--quiet",
+                "--storage-dir", str(storage), "--ready-file", str(ready)]
+        try:
+            described = subprocess.run([self.executable, "--version"], capture_output=True,
+                                       text=True, timeout=30)
+            self.version = (described.stdout or described.stderr).strip()[:120]
+        except (OSError, subprocess.SubprocessError):
+            self.version = ""
+        self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                payload = json.loads(ready.read_text(encoding="utf-8"))
+                port = int(payload["port"])
+                path = payload.get("websocket_path", "/devtools/browser")
+                if port and path.startswith("/devtools/browser"):
+                    self.endpoint = f"ws://127.0.0.1:{port}{path}"
+                    return self
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.__exit__(None, None, None)
+        raise RuntimeError(f"Obscura did not publish a ready file (version {self.version!r})")
+
+    def __exit__(self, *_: object) -> None:
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=10)
+        self.process = None
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+class McpProcess:
+    """A newline-delimited stdio MCP client. Requests are sent one at a time and
+    each response is awaited, because rmcp dispatches buffered requests
+    concurrently: piping browser_open/browser_fetch/close_session at once can
+    run the fetch before the open has registered its session."""
+
+    def __init__(self, binary: str, timeout: float):
+        self.timeout = timeout
+        self.process = subprocess.Popen(
+            [binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.messages: queue.Queue[dict] = queue.Queue()
+        self.errors: list[str] = []
+        self.next_id = 1
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stdout(self) -> None:
+        for line in self.process.stdout:
+            try:
+                self.messages.put(json.loads(line))
+            except ValueError:
+                continue
+
+    def _read_stderr(self) -> None:
+        for line in self.process.stderr:
+            self.errors.append(line.rstrip())
+            if len(self.errors) > 50:
+                self.errors.pop(0)
+
+    def _send(self, message: dict) -> None:
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def _await(self, request_id: int, timeout: float | None = None) -> dict:
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"MCP request {request_id} timed out")
+            try:
+                message = self.messages.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"MCP request {request_id} timed out") from None
+            if message.get("id") == request_id:
+                return message
+
+    def initialize(self) -> dict:
+        request_id = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "g04-corpus", "version": "1"}}})
+        reply = self._await(request_id)
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        return reply
+
+    def call(self, name: str, arguments: dict, timeout: float | None = None) -> dict:
+        request_id = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
+            "name": name, "arguments": arguments}})
+        return self._await(request_id, timeout)
+
+    def close(self) -> None:
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+
+    def __enter__(self) -> "McpProcess":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def _mcp_error(reply: dict) -> dict | None:
+    """Translate an rmcp tools/call error result into the attempt error form."""
+    if reply.get("error") is not None:
+        return {"error": "mcp", "message": str(reply["error"])[:300]}
+    result = reply.get("result") or {}
+    if not result.get("isError"):
+        return None
+    text = ""
+    for block in result.get("content") or []:
+        if block.get("type") == "text":
+            text = block.get("text") or ""
+    try:
+        parsed = json.loads(text)["error"]
+        return {"error": parsed.get("kind"), "message": str(parsed.get("message", ""))[:300]}
+    except (ValueError, KeyError, TypeError):
+        return {"error": "mcp", "message": text[:300]}
+
+
+def obscura_attempt(binary: str, obscura: str | None, url: str, timeout: float) -> dict:
+    """One fetch through `rustscrapling mcp` attached to a fresh Obscura, with
+    the same browser_open/browser_fetch/close_session sequence as `extract
+    fetch` (and therefore the same Convertor preview text)."""
+    if not obscura or not pathlib.Path(obscura).is_file():
+        return {"error": "obscura_unavailable",
+                "message": "set RUSTSCRAPLING_OBSCURA_PATH or --obscura to the Obscura executable"}
+    try:
+        with ObscuraServer(obscura) as server, McpProcess(binary, timeout + 15) as mcp:
+            mcp.initialize()
+            opened = mcp.call("browser_open", {
+                "session_id": "g04",
+                "cdp_url": server.endpoint,
+                "headless": True,
+            }, timeout=60)
+            failure = _mcp_error(opened)
+            if failure:
+                return failure
+            reply = mcp.call("browser_fetch", {
+                "session_id": "g04",
+                "url": url,
+                "extraction_type": "text",
+                "main_content_only": False,
+                "timeout": int(timeout * 1000),
+            }, timeout=timeout + 60)
+            failure = _mcp_error(reply)
+            if failure:
+                return failure
+            structured = (reply.get("result") or {}).get("structuredContent") or {}
+            chunks = structured.get("content") or []
+            text = "".join(chunk for chunk in chunks if isinstance(chunk, str))
+            try:
+                mcp.call("close_session", {"session_id": "g04"}, timeout=10)
+            except TimeoutError:
+                pass
+            return {"status": structured.get("status"), "final_url": structured.get("url"),
+                    "text": text}
+    except TimeoutError:
+        return {"error": "timeout", "message": "harness timeout"}
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout", "message": "harness timeout"}
+    except (OSError, RuntimeError) as error:
+        return {"error": "obscura", "message": str(error)[:300]}
 
 
 def upstream_attempt(python: str, upstream: str, mode: str, url: str, timeout: float) -> dict:
@@ -114,7 +328,10 @@ def judge(entry: dict, outcome: dict) -> tuple[bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--corpus", type=pathlib.Path, default=ROOT / "bench/corpus.toml")
-    parser.add_argument("--mode", choices=["static", "browser"], required=True)
+    parser.add_argument("--mode", choices=["static", "browser", "browser-obscura"], required=True)
+    parser.add_argument("--obscura", default=os.environ.get("RUSTSCRAPLING_OBSCURA_PATH"),
+                        help="Obscura executable for --mode browser-obscura "
+                             "(default: RUSTSCRAPLING_OBSCURA_PATH)")
     parser.add_argument("--rust", required=True)
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--upstream-python", required=True)
@@ -134,8 +351,18 @@ def main() -> int:
         "upstream_sha": subprocess.run(["git", "rev-parse", "HEAD"], cwd=upstream, capture_output=True, text=True).stdout.strip(),
         "platform": platform.platform(), "mode": args.mode, "corpus": str(args.corpus),
         "corpus_entries": len(entries),
+        "browser": {"static": None, "browser": "chrome",
+                    "browser-obscura": "obscura"}[args.mode],
         "proxy_env": any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")),
     }
+    if args.mode == "browser-obscura":
+        executable = str(args.obscura or "obscura")
+        try:
+            version = subprocess.run([executable, "--version"], capture_output=True,
+                                     text=True, timeout=30)
+            meta["obscura_version"] = (version.stdout or version.stderr).strip()[:120]
+        except (OSError, subprocess.SubprocessError):
+            meta["obscura_version"] = "unavailable"
     out = args.out.open("w")
     out.write(json.dumps(meta) + "\n")
     stats: dict[str, dict[str, dict[str, int]]] = {}
@@ -153,7 +380,8 @@ def main() -> int:
             started = time.perf_counter()
             try:
                 if implementation == "rust":
-                    outcome = rust_attempt(rust, args.mode, entry["url"], timeout, args.chrome)
+                    outcome = rust_attempt(rust, args.mode, entry["url"], timeout,
+                                           args.chrome, args.obscura)
                 else:
                     outcome = upstream_attempt(args.upstream_python, upstream, args.mode, entry["url"], timeout)
             except subprocess.TimeoutExpired:

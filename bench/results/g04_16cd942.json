@@ -1,0 +1,618 @@
+{
+ "schema_version": 1,
+ "gate": "G-04",
+ "measured_sha": "16cd942803dafa78e51409465c13b8fe7f7f0c3b",
+ "workflow_run": "https://github.com/iiinno/RustScrapling/actions/runs/46190858132",
+ "datetime_utc": "2026-11-28T21:27:10.349239+00:00",
+ "environment": {
+  "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+  "proxy_env": false,
+  "corpus_entries": 200
+ },
+ "restricted_entries_excluded": 59,
+ "modes": {
+  "static": {
+   "browser": null,
+   "by_category": {
+    "docs": {
+     "rust": {
+      "attempted": 25,
+      "success": 24,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 25,
+      "success": 24,
+      "timeout": 0
+     }
+    },
+    "academic": {
+     "upstream": {
+      "attempted": 22,
+      "success": 17,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 22,
+      "success": 17,
+      "timeout": 0
+     }
+    },
+    "government": {
+     "rust": {
+      "attempted": 25,
+      "success": 23,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 25,
+      "success": 23,
+      "timeout": 0
+     }
+    },
+    "news": {
+     "upstream": {
+      "attempted": 20,
+      "success": 16,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 20,
+      "success": 17,
+      "timeout": 0
+     }
+    },
+    "commerce": {
+     "rust": {
+      "attempted": 7,
+      "success": 7,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 7,
+      "success": 7,
+      "timeout": 0
+     }
+    },
+    "js-rendered": {
+     "upstream": {
+      "attempted": 14,
+      "success": 10,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 14,
+      "success": 10,
+      "timeout": 0
+     }
+    },
+    "bot-challenge": {
+     "rust": {
+      "attempted": 10,
+      "success": 6,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 10,
+      "success": 6,
+      "timeout": 0
+     }
+    },
+    "other": {
+     "upstream": {
+      "attempted": 18,
+      "success": 14,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 18,
+      "success": 14,
+      "timeout": 0
+     }
+    }
+   },
+   "total": {
+    "rust": {
+     "attempted": 141,
+     "success": 118
+    },
+    "upstream": {
+     "attempted": 141,
+     "success": 117
+    }
+   },
+   "success_rate": {
+    "rust": 0.8369,
+    "upstream": 0.8298
+   },
+   "disagreements": [
+    {
+     "id": "news-17",
+     "url": "https://news.ycombinator.com/",
+     "rust": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 3811,
+      "message": null
+     },
+     "upstream": {
+      "success": false,
+      "reason": "status:503",
+      "status": 503,
+      "text_chars": 90,
+      "message": null
+     }
+    }
+   ]
+  },
+  "browser": {
+   "browser": "chrome",
+   "by_category": {
+    "docs": {
+     "rust": {
+      "attempted": 25,
+      "success": 25,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 25,
+      "success": 25,
+      "timeout": 0
+     }
+    },
+    "academic": {
+     "upstream": {
+      "attempted": 22,
+      "success": 18,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 22,
+      "success": 18,
+      "timeout": 0
+     }
+    },
+    "government": {
+     "rust": {
+      "attempted": 25,
+      "success": 22,
+      "timeout": 1
+     },
+     "upstream": {
+      "attempted": 25,
+      "success": 23,
+      "timeout": 0
+     }
+    },
+    "news": {
+     "upstream": {
+      "attempted": 20,
+      "success": 17,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 20,
+      "success": 17,
+      "timeout": 0
+     }
+    },
+    "commerce": {
+     "rust": {
+      "attempted": 7,
+      "success": 7,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 7,
+      "success": 7,
+      "timeout": 0
+     }
+    },
+    "js-rendered": {
+     "upstream": {
+      "attempted": 14,
+      "success": 12,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 14,
+      "success": 12,
+      "timeout": 0
+     }
+    },
+    "bot-challenge": {
+     "rust": {
+      "attempted": 10,
+      "success": 7,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 10,
+      "success": 6,
+      "timeout": 0
+     }
+    },
+    "other": {
+     "upstream": {
+      "attempted": 18,
+      "success": 15,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 18,
+      "success": 15,
+      "timeout": 0
+     }
+    }
+   },
+   "total": {
+    "rust": {
+     "attempted": 141,
+     "success": 123
+    },
+    "upstream": {
+     "attempted": 141,
+     "success": 123
+    }
+   },
+   "success_rate": {
+    "rust": 0.8723,
+    "upstream": 0.8723
+   },
+   "disagreements": [
+    {
+     "id": "government-05",
+     "url": "https://www.nih.gov/",
+     "rust": {
+      "success": false,
+      "reason": "error:timeout",
+      "status": null,
+      "text_chars": 0,
+      "message": "CDP operation timed out: Page.loadEventFired"
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 3839,
+      "message": null
+     }
+    },
+    {
+     "id": "news-11",
+     "url": "https://www.asahi.com/",
+     "rust": {
+      "success": false,
+      "reason": "status:0",
+      "status": 0,
+      "text_chars": 11800,
+      "message": null
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 11858,
+      "message": null
+     }
+    },
+    {
+     "id": "news-17",
+     "url": "https://news.ycombinator.com/",
+     "rust": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 3821,
+      "message": null
+     },
+     "upstream": {
+      "success": false,
+      "reason": "status:503",
+      "status": 503,
+      "text_chars": 90,
+      "message": null
+     }
+    },
+    {
+     "id": "bot-challenge-08",
+     "url": "https://pixelscan.net/",
+     "rust": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 2736,
+      "message": null
+     },
+     "upstream": {
+      "success": false,
+      "reason": "too_short",
+      "status": 200,
+      "text_chars": 57,
+      "message": null
+     }
+    }
+   ]
+  },
+  "browser-obscura": {
+   "browser": "obscura",
+   "by_category": {
+    "docs": {
+     "rust": {
+      "attempted": 25,
+      "success": 22,
+      "timeout": 1
+     },
+     "upstream": {
+      "attempted": 25,
+      "success": 24,
+      "timeout": 0
+     }
+    },
+    "academic": {
+     "upstream": {
+      "attempted": 22,
+      "success": 18,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 22,
+      "success": 19,
+      "timeout": 0
+     }
+    },
+    "government": {
+     "rust": {
+      "attempted": 25,
+      "success": 22,
+      "timeout": 1
+     },
+     "upstream": {
+      "attempted": 25,
+      "success": 23,
+      "timeout": 0
+     }
+    },
+    "news": {
+     "upstream": {
+      "attempted": 20,
+      "success": 17,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 20,
+      "success": 17,
+      "timeout": 1
+     }
+    },
+    "commerce": {
+     "rust": {
+      "attempted": 7,
+      "success": 6,
+      "timeout": 1
+     },
+     "upstream": {
+      "attempted": 7,
+      "success": 7,
+      "timeout": 0
+     }
+    },
+    "js-rendered": {
+     "upstream": {
+      "attempted": 14,
+      "success": 12,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 14,
+      "success": 11,
+      "timeout": 0
+     }
+    },
+    "bot-challenge": {
+     "rust": {
+      "attempted": 10,
+      "success": 7,
+      "timeout": 0
+     },
+     "upstream": {
+      "attempted": 10,
+      "success": 6,
+      "timeout": 0
+     }
+    },
+    "other": {
+     "upstream": {
+      "attempted": 18,
+      "success": 14,
+      "timeout": 0
+     },
+     "rust": {
+      "attempted": 18,
+      "success": 14,
+      "timeout": 0
+     }
+    }
+   },
+   "total": {
+    "rust": {
+     "attempted": 141,
+     "success": 118
+    },
+    "upstream": {
+     "attempted": 141,
+     "success": 121
+    }
+   },
+   "success_rate": {
+    "rust": 0.8369,
+    "upstream": 0.8582
+   },
+   "disagreements": [
+    {
+     "id": "docs-23",
+     "url": "https://www.w3.org/TR/html52/",
+     "rust": {
+      "success": false,
+      "reason": "error:blocked",
+      "status": null,
+      "text_chars": 0,
+      "message": "Browser encountered a challenge: CloudflareChallenge"
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 42316,
+      "message": null
+     }
+    },
+    {
+     "id": "docs-24",
+     "url": "https://datatracker.ietf.org/doc/html/rfc9110",
+     "rust": {
+      "success": false,
+      "reason": "error:blocked",
+      "status": null,
+      "text_chars": 0,
+      "message": "Browser encountered a challenge: CloudflareChallenge"
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 467707,
+      "message": null
+     }
+    },
+    {
+     "id": "academic-17",
+     "url": "https://www.khanacademy.org/",
+     "rust": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 1702,
+      "message": null
+     },
+     "upstream": {
+      "success": false,
+      "reason": "expected_text_missing",
+      "status": 200,
+      "text_chars": 229,
+      "message": null
+     }
+    },
+    {
+     "id": "government-05",
+     "url": "https://www.nih.gov/",
+     "rust": {
+      "success": false,
+      "reason": "error:timeout",
+      "status": null,
+      "text_chars": 0,
+      "message": "CDP operation timed out: Page.navigate"
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 3839,
+      "message": null
+     }
+    },
+    {
+     "id": "commerce-04",
+     "url": "https://webscraper.io/test-sites/e-commerce/allinone",
+     "rust": {
+      "success": false,
+      "reason": "error:timeout",
+      "status": null,
+      "text_chars": 0,
+      "message": "CDP operation timed out: Page.loadEventFired"
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 1826,
+      "message": null
+     }
+    },
+    {
+     "id": "js-rendered-06",
+     "url": "https://www.scrapingcourse.com/javascript-rendering",
+     "rust": {
+      "success": false,
+      "reason": "expected_text_missing",
+      "status": 200,
+      "text_chars": 138,
+      "message": null
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 448,
+      "message": null
+     }
+    },
+    {
+     "id": "bot-challenge-08",
+     "url": "https://pixelscan.net/",
+     "rust": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 2736,
+      "message": null
+     },
+     "upstream": {
+      "success": false,
+      "reason": "too_short",
+      "status": 200,
+      "text_chars": 57,
+      "message": null
+     }
+    },
+    {
+     "id": "other-04",
+     "url": "https://www.w3.org/",
+     "rust": {
+      "success": false,
+      "reason": "error:blocked",
+      "status": null,
+      "text_chars": 0,
+      "message": "Browser encountered a challenge: CloudflareChallenge"
+     },
+     "upstream": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 4901,
+      "message": null
+     }
+    },
+    {
+     "id": "other-10",
+     "url": "https://crates.io/",
+     "rust": {
+      "success": true,
+      "reason": "ok",
+      "status": 200,
+      "text_chars": 847,
+      "message": null
+     },
+     "upstream": {
+      "success": false,
+      "reason": "too_short",
+      "status": 200,
+      "text_chars": 33,
+      "message": null
+     }
+    }
+   ]
+  }
+ }
+}
