@@ -125,3 +125,11 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定：脆弱性4件は修正版へ更新する（rusqliteを0.43へ上げてlibsqlite3-sys ≥0.39を得る、他はsemver互換の`cargo update`）。chronoの通知は脆弱性ではないため `--ignore RUSTSEC-2026-0543` で一時的に除外し、`jiff` か `time` への置き換えを別作業で行う。
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
+
+## D-017 `timezone_id`は適用結果を読み戻して確認する（2026-11-28、agent/session）
+
+- 問題：ブラウザ層の既定はObscura v0.2.7。`obscura-cdp`の`emulation`ドメインは`setTimezoneOverride`を`Ok({})`で返して何もしないため、`timezone_id`指定が成功したように見えていた（同じく`setFocusEmulationEnabled`もno-op）。
+- 決定：`PageSettings::apply_settings`は`Emulation.setTimezoneOverride`の後に`Runtime.evaluate`で`Intl.DateTimeFormat().resolvedOptions().timeZone`を読み、要求値と一致しなければ別のtimezoneでプローブして、上書き自体が効くかを確かめる。効かない場合は`BrowserError::Protocol`（MCPでは`browser_protocol`）で失敗させる。Chromeが`Etc/UTC`を`UTC`に正規化する差は薄い別名比較で吸収する。JSシムで`Intl`/`Date`を差し替える案は、IANA全ゾーンの履歴とDSTを自前で持つ必要があり、誤った時刻を返す危険の方が大きいので採らない。
+- 互換影響：Obscuraで`timezone_id`を渡すと、以前は無言で無視されたが今後はtyped error。Chromeでは従来どおり適用される。`Runtime.enable`は送らない。
+- 証拠：`crates/rustscrapling-browser/tests/upstream_session_parity.rs`（Obscura/Chromeで読み戻し、Obscuraのtyped error）、`crates/rustscrapling-mcp/tests/upstream_session_parity.rs`（`browser_open`の`browser_protocol`）。
+- 戻し方：`verify_timezone`呼び出しと`resolved_timezone`を外す。

@@ -369,6 +369,7 @@ impl BrowserPage {
             .map_err(|error| {
                 BrowserError::InvalidArgument(format!("Invalid timezone ID '{timezone}': {error}"))
             })?;
+            self.verify_timezone(timezone).await?;
         }
         if let Some(locale) = &settings.locale {
             self.raw("Emulation.setLocaleOverride", json!({ "locale": locale }))
@@ -413,6 +414,74 @@ impl BrowserPage {
             self.set_cookies(&settings.cookies).await?;
         }
         Ok(())
+    }
+
+    /// The timezone the page's own JavaScript engine reports. `Runtime.evaluate`
+    /// works with `Runtime.enable` still off, so the stealth path keeps its
+    /// promise not to turn Runtime on here. `None` means the browser has no JS
+    /// realm yet (Obscura only creates one on navigation) or returned nothing.
+    async fn resolved_timezone(&self) -> Result<Option<String>, BrowserError> {
+        let value = self
+            .raw(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "Intl.DateTimeFormat().resolvedOptions().timeZone",
+                    "returnByValue": true,
+                    "awaitPromise": false
+                }),
+            )
+            .await?;
+        if let Some(details) = value.get("exceptionDetails") {
+            return Err(BrowserError::Protocol(details.to_string()));
+        }
+        Ok(value
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .filter(|zone| !zone.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// Obscura v0.2.7 accepts `Emulation.setTimezoneOverride` and does nothing
+    /// (`obscura-cdp`'s `emulation` domain falls through to `Ok({})`). Never
+    /// report success for an override the page does not observe: read the value
+    /// back and, when the names differ, prove the browser honours overrides at
+    /// all before treating the difference as an alias (Chrome reports `UTC` for
+    /// `Etc/UTC`).
+    async fn verify_timezone(&self, requested: &str) -> Result<(), BrowserError> {
+        let actual = self.resolved_timezone().await?;
+        if actual.as_deref().is_some_and(|zone| timezone_names_agree(requested, zone)) {
+            return Ok(());
+        }
+        let reported = actual.clone().unwrap_or_else(|| "<unavailable>".into());
+        // The requested name was canonicalised (or ignored). A probe zone that
+        // matches neither name separates "alias" from "no emulation".
+        let probe = ["Pacific/Kiritimati", "America/Adak", "Asia/Kathmandu"]
+            .into_iter()
+            .find(|probe| {
+                !timezone_names_agree(probe, requested)
+                    && !actual
+                        .as_deref()
+                        .is_some_and(|zone| timezone_names_agree(probe, zone))
+            })
+            .expect("three unrelated probe zones leave one free");
+        let set = |zone: &str| {
+            self.raw("Emulation.setTimezoneOverride", json!({ "timezoneId": zone }))
+        };
+        set(probe).await.map_err(|error| {
+            BrowserError::InvalidArgument(format!("Invalid timezone ID '{requested}': {error}"))
+        })?;
+        let probed = self.resolved_timezone().await?;
+        let honoured = probed.as_deref().is_some_and(|zone| timezone_names_agree(probe, zone));
+        // Do not leave the probe zone behind on a browser that accepts it.
+        set(requested).await.map_err(|error| {
+            BrowserError::InvalidArgument(format!("Invalid timezone ID '{requested}': {error}"))
+        })?;
+        if honoured {
+            return Ok(());
+        }
+        Err(BrowserError::Protocol(format!(
+            "Emulation.setTimezoneOverride was accepted but not honoured: requested '{requested}', the page reports '{reported}'. Obscura v0.2.7 accepts the command and ignores it, so timezone_id cannot be applied"
+        )))
     }
 
     /// Add cookies given as Playwright cookie dictionaries.
@@ -531,6 +600,48 @@ impl BrowserPage {
             self.raw("Fetch.disable", json!({})).await?;
         }
         Ok(())
+    }
+}
+
+/// Chrome/ICU canonicalises some IANA names (`Etc/UTC` → `UTC`), so exact
+/// string equality would reject a working override. The comparison stays
+/// case-insensitive because CDP timezone IDs are IANA names.
+fn timezone_names_agree(left: &str, right: &str) -> bool {
+    const UTC: [&str; 8] = [
+        "utc",
+        "etc/utc",
+        "gmt",
+        "etc/gmt",
+        "etc/universal",
+        "universal",
+        "zulu",
+        "etc/zulu",
+    ];
+    let (left, right) = (left.trim(), right.trim());
+    if left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    let is_utc = |name: &str| UTC.iter().any(|alias| name.eq_ignore_ascii_case(alias));
+    is_utc(left) && is_utc(right)
+}
+
+/// The probe/restore commands need no extra helper; this module only compares
+/// timezone names.
+#[cfg(test)]
+mod timezone_override_tests {
+    use super::timezone_names_agree;
+
+    /// Chrome/ICU canonicalises `Etc/UTC` to `UTC`; the read-back check must
+    /// not mistake that for an ignored override.
+    #[test]
+    fn timezone_names_compare_canonically() {
+        assert!(timezone_names_agree("Asia/Tokyo", "asia/tokyo"));
+        assert!(timezone_names_agree(" Etc/UTC ", "UTC"));
+        assert!(timezone_names_agree("GMT", "Etc/UTC"));
+        assert!(timezone_names_agree("America/New_York", "America/New_York"));
+        assert!(!timezone_names_agree("Asia/Tokyo", "UTC"));
+        assert!(!timezone_names_agree("America/New_York", "America/Chicago"));
+        assert!(!timezone_names_agree("Etc/UTC", "Etc/GMT+5"));
     }
 }
 
