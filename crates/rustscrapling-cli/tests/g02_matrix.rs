@@ -660,12 +660,6 @@ fn browser_slot() -> std::sync::MutexGuard<'static, ()> {
 
 /// Obscura cannot read or write CDP storage state; the tool must refuse with a
 /// typed browser error and must not create the file.
-fn assert_state_refused(result: &Value) {
-    let kind = mcp_error_kind(result);
-    let typed = kind == "browser_protocol" || kind == "browser_io";
-    assert!(typed, "unexpected state error: {kind}");
-}
-
 /// The browser tools refuse a state directory that is not private (0700).
 fn private_state_dir(root: &Path) -> PathBuf {
     let dir = root.join("states");
@@ -868,13 +862,19 @@ fn exercise_browser_tools<C: Tools>(client: &mut C, origin: &Origin, obscura: &O
     let images = blocks.iter().filter(|b| b["type"] == "image").count();
     assert_eq!(images, 1, "{shot}");
 
-    // Obscura has no storage-key domain: a typed refusal, and no state file.
+    // Obscura has no DOMStorage domain; save/load go through
+    // `Runtime.evaluate` for localStorage (D-022) and round-trip.
     let save = json!({"session_id": "g02-browser", "path": "g02-state.json"});
     let saved = client.call_tool("browser_save_state", save);
-    assert_state_refused(&saved);
+    assert_eq!(saved["isError"], false, "{saved}");
+    assert_eq!(saved["structuredContent"]["saved"], true, "{saved}");
+    assert_eq!(
+        saved["structuredContent"]["local_storage_via"], "runtime_evaluate",
+        "{saved}"
+    );
     let load = json!({"session_id": "g02-browser", "path": "g02-state.json"});
     let loaded = client.call_tool("browser_load_state", load);
-    assert_state_refused(&loaded);
+    assert_eq!(loaded["isError"], false, "{loaded}");
 
     let closed = json!({"session_id": "g02-browser"});
     let closed = client.call_tool("close_session", closed);
@@ -1329,9 +1329,11 @@ fn daemon_hosts_browser_session_tools() {
     let shot = json_ok(&run_tool(&state, "browser_screenshot", extract_args));
     assert_eq!(shot["result"][0]["type"], "image", "{shot}");
 
-    // Obscura has no storage key: saving state is a typed refusal.
-    let save = run_cli(&["session", "save-state", "tab", "g02.json"], &state);
-    assert_eq!(error_kind(&save), "browser_protocol");
+    // Obscura has no DOMStorage domain; the save falls back to
+    // `Runtime.evaluate` for localStorage (D-022) and says so.
+    let save = json_ok(&run_cli(&["session", "save-state", "tab", "g02.json"], &state));
+    assert_eq!(save["result"]["saved"], true, "{save}");
+    assert_eq!(save["result"]["local_storage_via"], "runtime_evaluate", "{save}");
 
     json_ok(&run_cli(&["session", "close", "tab"], &state));
     let closed = json_ok(&run_cli(&["session", "list"], &state));
