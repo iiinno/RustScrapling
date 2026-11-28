@@ -1230,15 +1230,32 @@ impl BrowserPage {
         }
         let mut receiver = self.events.lock().await;
         while receiver.try_recv().is_ok() {} // discard prior-page events
-        let result = tokio::time::timeout_at(deadline, {
-            let mut params = json!({ "url": url });
-            if let Some(referrer) = referrer {
-                // As Playwright does, send the referrer verbatim even on
-                // HTTPS -> HTTP navigations.
-                params["referrer"] = referrer.into();
-                params["referrerPolicy"] = "unsafeUrl".into();
+        let mut params = json!({ "url": url });
+        if let Some(referrer) = referrer {
+            // As Playwright does, send the referrer verbatim even on
+            // HTTPS -> HTTP navigations.
+            params["referrer"] = referrer.into();
+            params["referrerPolicy"] = "unsafeUrl".into();
+        }
+        let navigate = self.raw("Page.navigate", params);
+        tokio::pin!(navigate);
+        // A slow navigation acknowledgment must not stop event consumption:
+        // an ad-heavy page can emit more events than the broadcast buffer
+        // holds while the command is pending, and the oldest one is the
+        // navigation's own Document response.
+        let result = tokio::time::timeout_at(deadline, async {
+            loop {
+                tokio::select! {
+                    response = &mut navigate => break response,
+                    event = receiver.recv() => match event {
+                        Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
+                            self.observe_network(&event).await;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Err(BrowserError::Disconnected),
+                    },
+                }
             }
-            self.raw("Page.navigate", params)
         })
         .await
         .map_err(|_| BrowserError::Timeout("Page.navigate".into()))??;
