@@ -183,7 +183,7 @@ impl NetGuard {
         if host.is_empty() {
             return Err("the request has no destination host".to_owned());
         }
-        let allowed = self.allowed_hosts.iter().any(|entry| *entry == host);
+        let allowed = self.allowed_hosts.contains(&host);
         let addresses = match host.parse::<IpAddr>() {
             Ok(address) => vec![SocketAddr::new(address, port)],
             Err(_) => {
