@@ -2,7 +2,7 @@
 
 Plan 3.1に従い各G項目を `PASS / FAIL / NOT_RUN / BLOCKED / PARTIAL` で記録する。`PARTIAL`は「一部の証跡はあるが合格条件の全体は未充足」を意味し、PASSではない。**現時点でGA（G-01〜G-13すべてPASS）は未達**。
 
-最終更新：2026-11-29、ブランチ`agent/g13` HEAD `748dcc8`（GitHub Actions ubuntu-24.04 / windows-2022）。各行の証跡SHAは`docs/RESULTS.md`参照。
+最終更新：2026-11-29、ブランチ`agent/g13`（GitHub Actions ubuntu-24.04 / windows-2022）。コード確定SHAは`748dcc8`（run `46185031509`・`46185031544`）、その後のドキュメントのみの変更を含む`4b5f7dc`でも同じ成果物で緑（run `46186990277`・`46186990455`）。HEADは`git log -1`を参照。各行の証跡SHAは`docs/RESULTS.md`参照。
 
 | ID | 状態 | 現在の証跡 | 不足（PASSに必要なもの） |
 | --- | --- | --- | --- |

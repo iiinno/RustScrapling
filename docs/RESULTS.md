@@ -2,7 +2,7 @@
 
 ## 2026-11-29 G-13 再現ビルド（ビット同一）と新規環境での導入手順（`agent/g13`）
 
-環境：GitHub Actions `ubuntu-24.04`（`ImageOS: ubuntu24`）、Rust 1.100.1（commit-hash `20ddd0171`、両ビルドのmanifestに記録）。対象コミット`748dcc8`。ワークフローは`.github/workflows/g13-reproducible.yml`（run `46185031509`、6ジョブすべてsuccess）と`.github/workflows/windows-build.yml`（run `46185031544`、success）。手順は[docs/REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)にまとめた。
+環境：GitHub Actions `ubuntu-24.04`（`ImageOS: ubuntu24`）、Rust 1.100.1（commit-hash `20ddd0171`、両ビルドのmanifestに記録）。コード確定コミットは`748dcc8`。ワークフローは`.github/workflows/g13-reproducible.yml`（run `46185031509`、6ジョブすべてsuccess）と`.github/workflows/windows-build.yml`（run `46185031544`、success）。その後の変更は`README.md`と`docs/`だけで、ドキュメントを含む`4b5f7dc`でも同じreleaseバイナリ`555ff9eb…`が一致し、run `46186990277`（G-13）と`46186990455`（Windows）が緑だった。手順は[docs/REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)にまとめた。
 
 ### 再現ビルド（2ジョブ・2ランナー・2ディレクトリ）
 
