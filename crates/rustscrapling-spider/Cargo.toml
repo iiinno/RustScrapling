@@ -8,6 +8,7 @@ license = "BSD-3-Clause"
 rustscrapling-dom = { path = "../rustscrapling-dom" }
 rustscrapling-fetch = { path = "../rustscrapling-fetch" }
 rustscrapling-http = { path = "../rustscrapling-http" }
+rustscrapling-select = { path = "../rustscrapling-select" }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

@@ -757,28 +757,32 @@ fn link_extractor_custom_tags_attrs_and_extension_set() {
 }
 
 #[test]
-fn link_extractor_restrict_selectors_are_unsupported() {
+fn link_extractor_restrict_selectors_scope_the_document() {
     let css = LinkExtractor::new(LinkExtractorConfig {
         restrict_css: vec!["main".to_string()],
         ..LinkExtractorConfig::default()
     })
     .unwrap();
-    let error = css
+    let urls = css
         .extract(
             "https://example.com/page",
-            "<main><a href='/x'>x</a></main>",
+            "<nav><a href='/nav'>n</a></nav><main><a href='/x'>x</a></main>",
         )
-        .unwrap_err();
-    assert!(matches!(error, SpiderFetchError::Unsupported(_)));
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/x"]);
 
     let xpath = LinkExtractor::new(LinkExtractorConfig {
         restrict_xpath: vec!["//div".to_string()],
         ..LinkExtractorConfig::default()
     })
     .unwrap();
-    assert!(xpath
-        .extract("https://example.com/page", "<div><a href='/x'>x</a></div>")
-        .is_err());
+    let urls = xpath
+        .extract(
+            "https://example.com/page",
+            "<div><a href='/x'>x</a></div><aside><a href='/y'>y</a></aside>",
+        )
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/x"]);
 
     let invalid = LinkExtractor::new(LinkExtractorConfig {
         allow: vec!["(".to_string()],
@@ -1672,4 +1676,228 @@ async fn forced_stop_keeps_inflight_requests_for_the_next_run() {
     assert_eq!(server.hits("/fast"), 1);
     assert_eq!(summary.remaining, 1, "the frontier still holds /slow");
     assert!(summary.paused);
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint migration and validation
+// ---------------------------------------------------------------------------
+
+/// A `crawl-state.json` written before request fingerprints used URL-only
+/// hashes and had no format marker. Resuming it must not refetch its pages.
+#[tokio::test]
+async fn legacy_checkpoint_hashes_still_deduplicate_after_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/two".into()],
+        max_depth: 1,
+        concurrency: 1,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let legacy_hash = rustscrapling_spider::legacy_checkpoint_hash("https://example.com/one");
+    let state = serde_json::json!({
+        "visited_hashes": [legacy_hash.clone()],
+        "queue": [["https://example.com/two", 0]],
+    });
+    let state_path = temp.path().join("crawl-state.json");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<a href='/one'>one</a>")));
+    let backend: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let summary = crawl(&spec, backend, |_| Ok(())).await.unwrap();
+    assert_eq!(summary.successful, 1);
+    let requested: Vec<String> = fetcher
+        .calls()
+        .into_iter()
+        .map(|request| request.url)
+        .collect();
+    assert_eq!(requested, ["https://example.com/two"]);
+
+    // The rewritten checkpoint marks the new format and keeps the legacy hash
+    // so those URLs stay filtered on later resumes.
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(rewritten["fingerprint_format"], "request-v1");
+    assert_eq!(
+        rewritten["legacy_visited_hashes"],
+        serde_json::json!([legacy_hash])
+    );
+
+    let backend: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let repeated = crawl(&spec, backend, |_| panic!("must not refetch"))
+        .await
+        .unwrap();
+    assert_eq!(repeated.successful, 0);
+}
+
+/// Write `raw` as the checkpoint and return the error the crawl reports.
+async fn checkpoint_error(spec: &CrawlSpec, state: &std::path::Path, raw: &str) -> String {
+    std::fs::write(state, raw.as_bytes()).unwrap();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "")));
+    let backend: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let error = crawl(spec, backend, |_| Ok(())).await.unwrap_err();
+    assert!(fetcher.calls().is_empty());
+    error
+}
+
+/// Malformed or hostile checkpoints are reported, never silently restarted.
+#[tokio::test]
+async fn corrupt_checkpoints_fail_with_explicit_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let state = temp.path().join("crawl-state.json");
+
+    let malformed_hash = r#"{"visited_hashes": ["not-a-hash"], "queue": []}"#;
+    let error = checkpoint_error(&spec, &state, malformed_hash).await;
+    assert!(error.contains("malformed visited hash"), "{error}");
+
+    let bad_url = r#"{"visited_hashes": [], "queue": [["not a url", 0]]}"#;
+    let error = checkpoint_error(&spec, &state, bad_url).await;
+    assert!(error.contains("invalid URL"), "{error}");
+
+    let too_deep = r#"{"visited_hashes": [], "queue": [["https://example.com/one", 9]]}"#;
+    let error = checkpoint_error(&spec, &state, too_deep).await;
+    assert!(error.contains("deeper than max_depth"), "{error}");
+
+    let unknown_format = r#"{"fingerprint_format": "v9", "visited_hashes": [], "queue": []}"#;
+    let error = checkpoint_error(&spec, &state, unknown_format).await;
+    let message = "unsupported crawl state fingerprint format";
+    assert!(error.contains(message), "{error}");
+
+    let missing_queue = r#"{"visited_hashes": []}"#;
+    let error = checkpoint_error(&spec, &state, missing_queue).await;
+    assert!(error.contains("invalid crawl state"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// LinkExtractor.restrict_css / restrict_xpath (upstream tests/spiders/test_links.py)
+// ---------------------------------------------------------------------------
+
+fn restricted(css: &[&str], xpath: &[&str]) -> LinkExtractor {
+    LinkExtractor::new(LinkExtractorConfig {
+        restrict_css: css.iter().map(|value| (*value).to_string()).collect(),
+        restrict_xpath: xpath.iter().map(|value| (*value).to_string()).collect(),
+        ..LinkExtractorConfig::upstream_defaults()
+    })
+    .unwrap()
+}
+
+#[test]
+fn link_extractor_restrict_css_scopes_extraction() {
+    let html = r#"
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        "#;
+    let urls = restricted(&["main"], &[])
+        .extract("https://example.com/", html)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/main-link"]);
+}
+
+#[test]
+fn link_extractor_restrict_xpath_scopes_extraction() {
+    let html = r#"
+        <html><body>
+            <div id="header"><a href="/h">h</a></div>
+            <div id="content"><a href="/c">c</a></div>
+        </body></html>
+        "#;
+    let urls = restricted(&[], &["//div[@id=\"content\"]"])
+        .extract("https://example.com/", html)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/c"]);
+}
+
+#[test]
+fn link_extractor_restrict_matches_the_link_itself() {
+    let html = r#"
+        <html><body>
+            <div id="nav"><a class="next" href="/next">next</a></div>
+            <a class="other" href="/other">other</a>
+        </body></html>
+        "#;
+    assert_eq!(
+        restricted(&["a.next"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/next"]
+    );
+    assert_eq!(
+        restricted(&[], &["//a[@class=\"next\"]"])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/next"]
+    );
+}
+
+#[test]
+fn link_extractor_restrict_container_and_link_keep_order_without_duplicates() {
+    let html = r#"
+        <html><body>
+            <div id="nav"><a href="/first">first</a><a class="next" href="/next">next</a></div>
+            <a href="/outer"><area href="/inner"></a>
+        </body></html>
+        "#;
+    assert_eq!(
+        restricted(&["#nav"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/first", "https://example.com/next"]
+    );
+    // The matched <a> contributes its own link, then the links inside it.
+    assert_eq!(
+        restricted(&["a[href='/outer']"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/outer", "https://example.com/inner"]
+    );
+    // A container and the links inside it are both matched; each link once.
+    assert_eq!(
+        restricted(&["#nav, #nav a"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/first", "https://example.com/next"]
+    );
+}
+
+#[test]
+fn link_extractor_restrict_matching_nothing_extracts_nothing() {
+    let html = r#"
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        "#;
+    assert!(restricted(&[".pagination"], &[])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+    assert!(restricted(&[], &["//div[@class=\"pagination\"]"])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+    assert!(restricted(&[".pagination"], &["//aside"])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn link_extractor_restrict_rejects_invalid_expressions() {
+    assert!(matches!(
+        restricted(&["["], &[]).extract("https://example.com/", "<html></html>"),
+        Err(SpiderFetchError::InvalidRequest("invalid restrict_css selector"))
+    ));
+    assert!(matches!(
+        restricted(&[], &["//["]).extract("https://example.com/", "<html></html>"),
+        Err(SpiderFetchError::InvalidRequest(
+            "invalid restrict_xpath expression"
+        ))
+    ));
 }

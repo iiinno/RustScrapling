@@ -250,9 +250,11 @@ pub(super) async fn resolve_seeds(
 // テンプレート固有の挙動だけを各`parse`系メソッドに置く。
 // ---------------------------------------------------------------------------
 
-use super::crawl_with_parser;
+use super::crawl_with_parser_and_control;
 use super::page_links;
+use super::CrawlControl;
 use super::CrawlItem;
+use super::CrawlStats;
 use super::CrawlSummary;
 use super::ParseFuture;
 use super::SpiderEvent;
@@ -270,7 +272,6 @@ use std::sync::{Mutex, MutexGuard};
 /// 本家`Spider.BLOCKED_CODES`。既定の`is_blocked`判定に使う。
 const BLOCKED_CODES: [u16; 9] = [401, 403, 407, 429, 444, 500, 502, 503, 504];
 const DEFAULT_SESSION: &str = "default";
-const PAUSE_SENTINEL: &str = "__rustscrapling_template_paused__";
 const MAX_FILENAME_CHARS: usize = 150;
 const COLLECTIONS_URL: &str = "https://{website}/collections.json?page={page}&limit=250";
 const PRODUCTS_URL: &str =
@@ -295,17 +296,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 本家`CrawlSpider.crawl_strategy`。型はSpider本体の`scheduler::CrawlStrategy`を共有する。
-/// テンプレート層の共有frontierは幅優先のみなので、`Dfs`は構築時に型付きのエラーで拒否する。
 pub use crate::scheduler::CrawlStrategy;
 
-/// 本家`CrawlStats`のうち、テンプレート層が数えられる項目。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemplateStats {
-    pub items_scraped: usize,
-    pub responses: usize,
-    pub failed: usize,
-    pub paused: bool,
-}
+/// 本家`CrawlStats`。エンジンが共有カウンタを更新するので、`stream`の実行中も
+/// 同じ値を読める。名前は本家に合わせて残す。
+pub type TemplateStats = CrawlSummary;
 
 /// `start`の戻り値。本家`CrawlResult`に相当する。
 #[derive(Clone, Debug, Default)]
@@ -315,29 +310,11 @@ pub struct TemplateRun {
     pub paused: bool,
 }
 
-impl TemplateRun {
-    fn summary_only(summary: CrawlSummary) -> Self {
-        Self {
-            summary,
-            items: Vec::new(),
-            paused: false,
-        }
-    }
-
-    fn paused_run() -> Self {
-        Self {
-            summary: CrawlSummary::default(),
-            items: Vec::new(),
-            paused: true,
-        }
-    }
-}
-
 /// 実行中でも読める統計ハンドル。`stream`のようにスパイダーを借用している
 /// 場所から本家`spider.stats`相当の値を読むために使う。
 #[derive(Clone)]
 pub struct StatsHandle {
-    stats: Arc<Mutex<TemplateStats>>,
+    stats: CrawlStats,
     running: Arc<AtomicBool>,
 }
 
@@ -346,23 +323,28 @@ impl StatsHandle {
         if !self.running.load(Ordering::SeqCst) {
             return Err("No active crawl. Use this inside `stream()`.".into());
         }
-        Ok(lock(&self.stats).clone())
+        Ok(self.stats.snapshot())
     }
 }
 
-/// `pause`を実行中の`stream`へ伝えるハンドル。
+/// `pause`を実行中の`stream`へ伝えるハンドル。本家`Spider.pause`と同じく、
+/// 実行中のエンジンへ graceful pause を要求する。
 #[derive(Clone)]
 pub struct PauseHandle {
-    flag: Arc<AtomicBool>,
+    control: Arc<Mutex<Option<CrawlControl>>>,
 }
 
 impl PauseHandle {
     pub fn pause(&self) {
-        self.flag.store(true, Ordering::SeqCst);
+        if let Some(control) = lock(&self.control).as_ref() {
+            control.request_pause();
+        }
     }
 
     pub fn paused(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
+        lock(&self.control)
+            .as_ref()
+            .is_some_and(CrawlControl::pause_requested)
     }
 }
 
@@ -399,10 +381,10 @@ pub struct TemplateBase {
     spec: CrawlSpec,
     sessions: Vec<String>,
     callbacks: Option<Arc<dyn TemplateCallbacks>>,
-    stats: Arc<Mutex<TemplateStats>>,
+    stats: CrawlStats,
     warnings: Arc<Mutex<Vec<String>>>,
     lifecycle: Arc<Mutex<Vec<String>>>,
-    pause: Arc<AtomicBool>,
+    control: Arc<Mutex<Option<CrawlControl>>>,
     running: Arc<AtomicBool>,
 }
 
@@ -418,10 +400,10 @@ impl TemplateBase {
             spec,
             sessions: Vec::new(),
             callbacks: None,
-            stats: Arc::new(Mutex::new(TemplateStats::default())),
+            stats: CrawlStats::default(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(Vec::new())),
-            pause: Arc::new(AtomicBool::new(false)),
+            control: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
         };
         base.configure_sessions()?;
@@ -498,14 +480,19 @@ impl TemplateBase {
 
     pub fn stats_handle(&self) -> StatsHandle {
         StatsHandle {
-            stats: Arc::clone(&self.stats),
+            stats: self.stats.clone(),
             running: Arc::clone(&self.running),
         }
     }
 
+    /// エンジンへ渡す共有統計。`SpiderParser::live_stats`から返す。
+    pub fn live_stats(&self) -> CrawlStats {
+        self.stats.clone()
+    }
+
     pub fn pause_handle(&self) -> PauseHandle {
         PauseHandle {
-            flag: Arc::clone(&self.pause),
+            control: Arc::clone(&self.control),
         }
     }
 
@@ -514,16 +501,20 @@ impl TemplateBase {
         if !self.running.load(Ordering::SeqCst) {
             return Err("No active crawl. Use this inside `stream()`.".into());
         }
-        Ok(lock(&self.stats).clone())
+        Ok(self.stats.snapshot())
     }
 
-    /// 本家`Spider.pause`。実行中の停止要求だけを受け付ける。
+    /// 本家`Spider.pause`。実行中のエンジンへ graceful pause を要求する。
+    /// 本家と同じく、チェックポイント(`crawldir`)が無い実行では停止だけして
+    /// `paused`にはならない。
     pub fn pause(&self) -> Result<(), String> {
-        if !self.running.load(Ordering::SeqCst) {
-            return Err("No active crawl to stop".into());
+        match lock(&self.control).as_ref() {
+            Some(control) => {
+                control.request_pause();
+                Ok(())
+            }
+            None => Err("No active crawl to stop".into()),
         }
-        self.pause.store(true, Ordering::SeqCst);
-        Ok(())
     }
 
     /// 本家`Spider.start_requests`。`start_urls`を既定セッションで順に返す。
@@ -653,39 +644,24 @@ impl TemplateBase {
                 return Err(err);
             }
         };
-        self.pause.store(false, Ordering::SeqCst);
-        *lock(&self.stats) = TemplateStats::default();
-        let stats = Arc::clone(&self.stats);
-        let pause = Arc::clone(&self.pause);
-        let result = crawl_with_parser(&spec, fetcher, parser, move |event| {
-            match event {
-                SpiderEvent::Page(page) => {
-                    let mut counters = lock(&stats);
-                    counters.responses += 1;
-                    if page.error.is_some() {
-                        counters.failed += 1;
-                    }
-                }
-                SpiderEvent::Item(item) => {
-                    lock(&stats).items_scraped += 1;
-                    emit(item);
-                }
-            }
-            if pause.load(Ordering::SeqCst) {
-                return Err(PAUSE_SENTINEL.to_string());
+        // `pause()` reaches the running engine through this slot, and the
+        // engine reports `paused`/statistics through the shared counters.
+        let control = CrawlControl::new();
+        *lock(&self.control) = Some(control.clone());
+        let result = crawl_with_parser_and_control(&spec, fetcher, parser, &control, |event| {
+            if let SpiderEvent::Item(item) = event {
+                emit(item);
             }
             Ok(())
         })
         .await;
-        let paused = matches!(&result, Err(err) if err.as_str() == PAUSE_SENTINEL);
-        lock(&self.stats).paused = paused;
-        self.pause.store(false, Ordering::SeqCst);
+        *lock(&self.control) = None;
         self.running.store(false, Ordering::SeqCst);
-        match result {
-            Ok(summary) => Ok(TemplateRun::summary_only(summary)),
-            Err(err) if err.as_str() == PAUSE_SENTINEL => Ok(TemplateRun::paused_run()),
-            Err(err) => Err(err),
-        }
+        result.map(|summary| TemplateRun {
+            paused: summary.paused,
+            summary,
+            items: Vec::new(),
+        })
     }
 
     fn run_spec(&self, seeds: Vec<String>) -> Result<CrawlSpec, String> {
@@ -933,12 +909,10 @@ impl CrawlSpider {
         self
     }
 
+    /// 本家`CrawlSpider.crawl_strategy`。幅優先と深さ優先の両方をスケジューラが扱う。
     pub fn with_strategy(mut self, strategy: CrawlStrategy) -> Result<Self, String> {
-        if strategy == CrawlStrategy::Dfs {
-            let message = "unsupported crawl_strategy: dfs (the scheduler is breadth-first)";
-            return Err(message.into());
-        }
         self.crawl_strategy = strategy;
+        self.base.spec_mut().crawl_strategy = strategy;
         Ok(self)
     }
 
@@ -974,6 +948,14 @@ impl SpiderParser for CrawlSpider {
                 Some(name) => self.base.dispatch(name, page).await,
             }
         })
+    }
+
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.base.retry_blocked_request(request, status)
+    }
+
+    fn live_stats(&self) -> Option<CrawlStats> {
+        Some(self.base.live_stats())
     }
 
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
@@ -1149,6 +1131,14 @@ impl SpiderParser for XmlFeedSpider {
         })
     }
 
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.base.retry_blocked_request(request, status)
+    }
+
+    fn live_stats(&self) -> Option<CrawlStats> {
+        Some(self.base.live_stats())
+    }
+
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
         self.base.on_error(page)
     }
@@ -1273,6 +1263,14 @@ impl SpiderParser for CsvFeedSpider {
                 Some(name) => self.base.dispatch(name, page).await,
             }
         })
+    }
+
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.base.retry_blocked_request(request, status)
+    }
+
+    fn live_stats(&self) -> Option<CrawlStats> {
+        Some(self.base.live_stats())
     }
 
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
@@ -1536,6 +1534,14 @@ impl SpiderParser for SitemapSpider {
                 None => self.base.dispatch("parse", page).await,
             }
         })
+    }
+
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.base.retry_blocked_request(request, status)
+    }
+
+    fn live_stats(&self) -> Option<CrawlStats> {
+        Some(self.base.live_stats())
     }
 
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
@@ -1886,6 +1892,14 @@ impl SpiderParser for ShopifySpider {
         })
     }
 
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.base.retry_blocked_request(request, status)
+    }
+
+    fn live_stats(&self) -> Option<CrawlStats> {
+        Some(self.base.live_stats())
+    }
+
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
         self.base.on_error(page)
     }
@@ -2085,6 +2099,14 @@ impl SpiderParser for ContentSpider {
                 Some(name) => self.base.dispatch(name, page).await,
             }
         })
+    }
+
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.base.retry_blocked_request(request, status)
+    }
+
+    fn live_stats(&self) -> Option<CrawlStats> {
+        Some(self.base.live_stats())
     }
 
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
