@@ -11,6 +11,11 @@
 //! [`DestinationPins`], which is the resolver every connection of the client
 //! uses. The connector therefore dials exactly the addresses that passed the
 //! check; it never re-resolves a checked name.
+//!
+//! A poisoned pin lock is recovered rather than skipped (D-024): skipping the
+//! write would leave the name unpinned, and the connector would fall back to an
+//! unchecked system lookup. Reads recover the same way, so an existing pin is
+//! never replaced by a fresh, unchecked answer.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -52,11 +57,15 @@ impl DestinationResolver for SystemResolver {
 }
 
 /// `host` without IPv6 brackets, trailing dot or uppercase.
-pub(crate) fn normalize_host(host: &str) -> String {
-    host.trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+///
+/// The pin table, the destination check and the MCP allowlist all compare
+/// hosts through this function, so `[::1].` and `INTERNAL.example.` address the
+/// same entry as `::1` and `internal.example` (D-024).
+pub fn normalize_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    let host = host.strip_prefix('[').unwrap_or(host);
+    let host = host.strip_suffix(']').unwrap_or(host);
+    host.to_ascii_lowercase()
 }
 
 /// Checked addresses of one client, shared with the connection machinery.
@@ -71,18 +80,27 @@ pub(crate) struct DestinationPins {
 impl DestinationPins {
     /// Record the addresses `host` was checked as. Ports are cleared because
     /// the request's URI decides the port (`resolve` overrides them).
+    ///
+    /// A poisoned lock is recovered instead of dropping the pin: a skipped
+    /// write would let the connector re-resolve the name unchecked (D-024).
     pub(crate) fn pin(&self, host: &str, addresses: &[SocketAddr]) {
         let mut addresses = addresses.to_vec();
         for address in &mut addresses {
             address.set_port(0);
         }
-        if let Ok(mut pins) = self.pins.write() {
-            pins.insert(normalize_host(host), Arc::new(addresses));
-        }
+        let mut pins = self
+            .pins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pins.insert(normalize_host(host), Arc::new(addresses));
     }
 
     pub(crate) fn pinned(&self, host: &str) -> Option<Arc<Vec<SocketAddr>>> {
-        self.pins.read().ok()?.get(&normalize_host(host)).cloned()
+        let pins = self
+            .pins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pins.get(&normalize_host(host)).cloned()
     }
 
     /// The checked addresses of `host`, without ports.
@@ -99,8 +117,9 @@ impl wreq::dns::Resolve for DestinationPins {
             return Box::pin(std::future::ready(Ok(addresses)));
         }
         // No checked address for this name: resolve it now. Callers that
-        // require a guard always pin first, so this path only serves names
-        // the policy does not cover (proxies) and unchecked clients.
+        // require a guard always pin first, so this path only serves names the
+        // policy does not cover (a proxy configured by the operator's
+        // environment) and unchecked clients.
         type BoxError = Box<dyn std::error::Error + Send + Sync>;
         let host = name.as_str().to_owned();
         Box::pin(async move {
@@ -111,5 +130,48 @@ impl wreq::dns::Resolve for DestinationPins {
             let addresses: wreq::dns::Addrs = Box::new(addresses.into_iter());
             Ok(addresses)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn host_normalization_strips_brackets_dots_and_case() {
+        assert_eq!(normalize_host("[::1]"), "::1");
+        assert_eq!(normalize_host("[::1]."), "::1");
+        assert_eq!(normalize_host("EXAMPLE.com."), "example.com");
+        assert_eq!(normalize_host("example.com"), "example.com");
+        assert_eq!(normalize_host("  example.com  "), "example.com");
+    }
+
+    /// D-024: a poisoned pin lock must not silently drop the pin, because the
+    /// connector would then re-resolve the name without the destination check.
+    #[tokio::test]
+    async fn a_poisoned_pin_table_still_pins_and_resolves() {
+        let pins = DestinationPins::default();
+        assert!(!pins.pins.is_poisoned(), "the lock starts clean");
+        let poisoner = pins.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poisoner
+                .pins
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("poison the pin table on purpose");
+        }));
+        assert!(pins.pins.is_poisoned(), "the test has to poison the lock");
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        pins.pin("rebind.test", &[address]);
+        assert_eq!(pins.pinned_ips("rebind.test"), Some(vec![address.ip()]));
+        // The connector's resolver reads the same recovered table.
+        let resolved = wreq::dns::Resolve::resolve(&pins, wreq::dns::Name::from("rebind.test"))
+            .await
+            .expect("the pinned name resolves");
+        assert_eq!(
+            resolved.map(|addr| addr.ip()).collect::<Vec<_>>(),
+            vec![address.ip()]
+        );
     }
 }
