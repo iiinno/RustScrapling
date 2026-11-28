@@ -19,7 +19,13 @@ const COOKIE_VALUE: &str = "session-value-88b2";
 const QUERY_TOKEN: &str = "query-value-58ae";
 
 /// Every value an error message must never contain.
-const FORBIDDEN: [&str; 5] = [PROXY_USER, PROXY_CREDENTIAL, AUTH_TOKEN, COOKIE_VALUE, QUERY_TOKEN];
+const FORBIDDEN: [&str; 5] = [
+    PROXY_USER,
+    PROXY_CREDENTIAL,
+    AUTH_TOKEN,
+    COOKIE_VALUE,
+    QUERY_TOKEN,
+];
 
 fn assert_redacted(error: &HttpError) {
     let text = format!("{error} {:?} {}", error.hint(), error.status);

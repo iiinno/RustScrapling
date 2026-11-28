@@ -19,7 +19,13 @@ const AUTH_TOKEN: &str = "bearer-value-9c1d";
 const COOKIE_VALUE: &str = "session-value-88b2";
 const QUERY_TOKEN: &str = "query-value-58ae";
 
-const FORBIDDEN: [&str; 5] = [PROXY_USER, PROXY_CREDENTIAL, AUTH_TOKEN, COOKIE_VALUE, QUERY_TOKEN];
+const FORBIDDEN: [&str; 5] = [
+    PROXY_USER,
+    PROXY_CREDENTIAL,
+    AUTH_TOKEN,
+    COOKIE_VALUE,
+    QUERY_TOKEN,
+];
 
 async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> rmcp::model::CallToolResult {
     let arguments = args.as_object().unwrap().clone();
@@ -153,8 +159,7 @@ async fn proxy_and_request_credentials_never_appear_in_tool_output() {
 async fn url_userinfo_and_token_queries_never_appear_in_tool_output() {
     let handler = RustScraplingMcp::default();
     let port = closed_port().await;
-    let credential_url =
-        format!("http://{PROXY_USER}:{PROXY_CREDENTIAL}@127.0.0.1:{port}/private");
+    let credential_url = format!("http://{PROXY_USER}:{PROXY_CREDENTIAL}@127.0.0.1:{port}/private");
     let result = call(
         &handler,
         "make_request",

@@ -627,7 +627,11 @@ impl HttpClient {
             let message = format!("could not resolve {host}");
             return Err(HttpError::new(ErrorKind::Dns, message));
         }
-        if !allowed && addresses.iter().any(|address| is_internal_address(address.ip())) {
+        if !allowed
+            && addresses
+                .iter()
+                .any(|address| is_internal_address(address.ip()))
+        {
             return Err(refusal());
         }
         self.pins.pin(&host, &addresses);

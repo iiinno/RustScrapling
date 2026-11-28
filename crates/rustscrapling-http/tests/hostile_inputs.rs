@@ -69,7 +69,11 @@ const GZIP_BOMB: &[u8] = include_bytes!("data/gzip_bomb.bin");
 const BROTLI_BOMB: &[u8] = include_bytes!("data/brotli_bomb.bin");
 const ZSTD_BOMB: &[u8] = include_bytes!("data/zstd_bomb.bin");
 
-const BOMBS: [(&str, &[u8]); 3] = [("gzip", GZIP_BOMB), ("br", BROTLI_BOMB), ("zstd", ZSTD_BOMB)];
+const BOMBS: [(&str, &[u8]); 3] = [
+    ("gzip", GZIP_BOMB),
+    ("br", BROTLI_BOMB),
+    ("zstd", ZSTD_BOMB),
+];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_response_headers_are_typed_errors() {
