@@ -1,0 +1,189 @@
+name: G-06 adaptive oracle (random cases)
+
+# Plan G-06: "adaptive-compatible scores and re-identification match the
+# oracle 100%". The Stage 2 fixtures pin a handful of hand-written pages;
+# this job checks the same claim on freshly generated input.
+#
+# `oracle/gen_adaptive_random.py generate` renders thousands of seeded page
+# pairs (structural edits, attribute churn, sibling insert/delete/reorder,
+# tag swaps, text jitter, deep nesting, Japanese/emoji/NBSP whitespace) with
+# the standard library only. The upstream Scrapling v0.5 pinned at
+# 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0 is installed here, never on a
+# development machine, and records the reference observations: element
+# fingerprints, the full similarity-score vector, relocate results at
+# several percentages and find_similar results. The Rust driver reproduces
+# them from the same HTML; any difference fails the job, and the offending
+# case is greedily minimized into an artifact that can be committed as a
+# fixture.
+#
+# The committed `fixtures/adaptive_random_*.json` files (the sampled corpus
+# and the minimized mismatch cases) are verified by the regular
+# "RustScrapling verification" suite through
+# `crates/rustscrapling-adaptive/tests/adaptive_random_fixtures.rs`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Number of generated cases (minimum 5000)"
+        type: number
+        default: 5000
+      seed:
+        description: "Generator seed"
+        type: number
+        default: 20261130
+      enforce:
+        description: "Fail the run when any observation differs from upstream"
+        type: boolean
+        default: true
+  push:
+    branches:
+      - agent/adaptive-oracle
+      - integration/20261128
+    paths:
+      - crates/rustscrapling-adaptive/**
+      - oracle/gen_adaptive_random.py
+      - fixtures/adaptive_random_*.json
+      - docs/RESULTS.md
+      - docs/GA_GATES.md
+      - .github/workflows/g06-adaptive-oracle.yml
+
+permissions:
+  contents: read
+
+jobs:
+  adaptive-oracle:
+    name: Randomised adaptive parity with upstream Scrapling v0.5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+      CASES: ${{ inputs.count || 5000 }}
+      SEED: ${{ inputs.seed || 20261130 }}
+      ENFORCE: ${{ github.event_name != 'workflow_dispatch' || inputs.enforce }}
+    steps:
+      - name: Checkout RustScrapling
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact upstream Scrapling v0.5 source
+        uses: actions/checkout@v4
+        with:
+          repository: D4Vinci/Scrapling
+          ref: 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0
+          path: upstream-scrapling
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libxml2-dev clang pkg-config
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build the Rust side of the comparison
+        run: cargo +stable build --locked -p rustscrapling-adaptive --example adaptive_oracle
+      - name: Install the pinned upstream into an isolated venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upstream-venv"
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet --upgrade pip
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet ./upstream-scrapling
+          "$RUNNER_TEMP/upstream-venv/bin/pip" freeze | grep -iE "scrapling|lxml|cssselect|orjson"
+      - name: Record the environment
+        run: |
+          uname -a; nproc; free -m; python3 --version
+          git -C upstream-scrapling rev-parse HEAD
+      - name: Validate the generator (standard library only)
+        run: python3 -B oracle/gen_adaptive_random.py check --count 300 --seed "$SEED"
+      - name: Generate the seeded page pairs
+        run: |
+          python3 -B oracle/gen_adaptive_random.py generate \
+            --count "$CASES" --seed "$SEED" --out "$RUNNER_TEMP/cases.json"
+      - name: Collect the upstream oracle observations
+        run: |
+          "$RUNNER_TEMP/upstream-venv/bin/python" -B oracle/gen_adaptive_random.py oracle \
+            --cases "$RUNNER_TEMP/cases.json" \
+            --out "$RUNNER_TEMP/oracle.json" \
+            --sample "$RUNNER_TEMP/adaptive_sample.json" \
+            --sample-every 25
+      - name: Reproduce the observations with RustScrapling
+        run: |
+          target/debug/examples/adaptive_oracle \
+            "$RUNNER_TEMP/cases.json" "$RUNNER_TEMP/rust.json"
+      - name: Compare and minimize any mismatch
+        id: compare
+        run: |
+          set +e
+          "$RUNNER_TEMP/upstream-venv/bin/python" -B oracle/gen_adaptive_random.py compare \
+            --cases "$RUNNER_TEMP/cases.json" \
+            --oracle "$RUNNER_TEMP/oracle.json" \
+            --rust-driver target/debug/examples/adaptive_oracle \
+            --fixture-dir "$RUNNER_TEMP/adaptive-mismatches" \
+            --report "$RUNNER_TEMP/report.json" \
+            --max-cases 8
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Summarize the comparison
+        if: always()
+        run: |
+          CASES="$CASES" python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          path = pathlib.Path(os.environ["RUNNER_TEMP"] + "/report.json")
+          print("### G-06 randomised adaptive oracle\n")
+          if not path.exists():
+              print("no report was produced; see the job log")
+              raise SystemExit(0)
+          data = json.loads(path.read_text(encoding="utf-8"))
+          print(f"- cases: **{data['cases']}** (seed {data.get('seed')})")
+          print(f"- matched: **{data['matched']}**")
+          print(f"- mismatched: **{data['mismatched']}**")
+          if data.get("categories"):
+              print(f"- categories: {data['categories']}")
+          if data.get("mismatch_ids"):
+              print(f"- first ids: {', '.join(data['mismatch_ids'][:20])}")
+          fixtures = sorted(pathlib.Path(os.environ["RUNNER_TEMP"], "adaptive-mismatches").glob("*.json"))
+          if fixtures:
+              print("\nMinimized mismatch fixtures:")
+              for item in fixtures:
+                  print(f"- `{item.name}` ({item.stat().st_size} bytes)")
+          PY
+      - name: Upload the case corpus, observations and mismatches
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g06-adaptive-oracle
+          path: |
+            ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/adaptive_sample.json
+            ${{ runner.temp }}/adaptive-mismatches
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Fail when an observation differs from upstream
+        if: env.ENFORCE == 'true' && steps.compare.outputs.exit_code != '0'
+        run: |
+          echo "::error::RustScrapling observations differ from upstream Scrapling v0.5"
+          python3 - <<'PY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ["RUNNER_TEMP"] + "/report.json")
+          data = json.loads(path.read_text(encoding="utf-8"))
+          print(json.dumps(data, indent=2))
+          for name in sorted(pathlib.Path(os.environ["RUNNER_TEMP"], "adaptive-mismatches").glob("*.json")):
+              print("---", name.name)
+              print(name.read_text(encoding="utf-8")[:2000])
+          PY
+          exit 1
+      - name: Fail when fewer than 5000 cases were compared
+        if: env.CASES != ''
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          path = pathlib.Path(os.environ["RUNNER_TEMP"] + "/report.json")
+          if not path.exists():
+              sys.exit(0)
+          data = json.loads(path.read_text(encoding="utf-8"))
+          required = 5000
+          print(f"compared cases: {data['cases']} (required >= {required})")
+          if data["cases"] < required:
+              print("::error::fewer than 5000 cases were compared")
+              sys.exit(1)
+          PY

@@ -1,5 +1,26 @@
 # RESULTS.md: 測定と検証の結果
 
+## 2026-11-29 G-06 adaptive: ランダム生成5,000ケースで本家と完全一致（`agent/adaptive-oracle`）
+
+G-06の残項目「fixture外入力でのスコア一致」を、seed付きで自動生成した入力で検証した。環境はGitHub Actions `ubuntu-24.04`、Rust 1.100.1、本家Scrapling v0.5（固定SHA `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`、ジョブ内で`pip install`し`pip freeze`で`scrapling`/`lxml`/`cssselect`/`orjson`を記録）。ジョブは`.github/workflows/g06-adaptive-oracle.yml`。
+
+| 項目 | 結果 |
+| --- | --- |
+| ケース数 | **5,000**（seed `20261130`、`oracle/gen_adaptive_random.py` version 1、生成は標準ライブラリのみ） |
+| 突合した観測 | 要素指紋（`element_to_dict`のJSON）、変更後ページの全要素に対する類似スコア、`relocate`（ケース毎に0/25/40/75/90/100%から1–3種）、`find_similar`（閾値0/0.2/0.5/0.6/0.75/0.9/1.0、ignore属性の有無、`match_text`の有無） |
+| 一致 | **5,000 / 5,000**、不一致0（`report.json`＝`{"cases": 5000, "matched": 5000, "mismatched": 0}`） |
+| サンプル統計（200ケース） | 対象要素391、スコア14,965値（異なり2,187・最小2.5・最大100.0）、`relocate`呼び出し817（うち762件が結果あり）、`find_similar`589件、指紋の`siblings`232件（うちコメントを含む2件） |
+| 生成する入力 | 商品リスト・ナビ・表・定義リスト・フォーム・深い入れ子（最大8階層）・コメント・inline混在・200–260兄弟の長いリスト。変化は属性の追加/削除/値変更/空白付与、タグ変更（同一内容モデル内）、兄弟の挿入/削除/複製/並べ替え、テキスト変更・削除、要素のwrap/unwrap、全属性削除、全テキスト削除、日本語・絵文字・NBSP・全角空白・改行タブの揺れ |
+| 回帰 | 25ケース毎に抽出した200ケースと本家の観測を`fixtures/adaptive_random_sample.json`に固定し、`crates/rustscrapling-adaptive/tests/adaptive_random_fixtures.rs`が通常の`cargo test --workspace`で照合する |
+| CI実行 | コード確定コミット`9f67ec4`で`46172580040`（`report.json`=`{"cases": 5000, "matched": 5000, "mismatched": 0}`）、サンプル採取元の`9b05302`で`46171974497`（ジョブ`141062190622`、2026-11-28T17:45Z完了、約2.7分）。以後のdocs変更はこのコードを変えない |
+
+読み取れることと限界：
+
+- 既存のStage 2 fixture（手書きのページ）では観測できなかった入力分布でも、指紋・スコア・`relocate`・`find_similar`が本家と完全に一致した。スコアはケース毎に変更後ページの**全要素**について比較しており、最上位の一致要素だけでなく低スコア側の丸め・`siblings`・`parent_*`の扱いまで含む。
+- 不一致が出た場合の最小化（`compare --fixture-dir`／`run --fixture-dir`：木を削りながら不一致が残る最小ケースを作り、`payload`＋本家観測をfixtureとしてartifactへ保存）は今回**未発動**。実装は入っているが、実行証跡は不一致が出たときにしか得られない。
+- 生成HTMLは、libxml2のバージョン差で再解釈されうる構文（`<p>`内のブロック要素、`table`直下のテキスト、値なし属性、Processing Instruction）を意図的に避けている。これらはG-06（adaptiveスコア）ではなくパーサ互換（G-01/G-02）の論点として切り分けるため。
+- 分布はこのスクリプトが作る範囲に限る。実サイト規模（約1万要素）の性能と正確性は付録Aのベンチ（`0e30c70`）で別途計測済み。
+
 ## 2026-11-28 G-07 実在ページ45件での本文抽出評価（`agent/extract`）
 
 環境：GitHub Actions `ubuntu-24.04`、Rust 1.100.1、本家Scrapling v0.5（固定SHA `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`、`pip install`で隔離venv）。取得・本家出力・Rust出力・評価をすべて同一ジョブ（`.github/workflows/g07-extraction.yml`）で行う。このPCからはページを取得していない。
