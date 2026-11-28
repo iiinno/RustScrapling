@@ -436,12 +436,12 @@ fn request_fingerprint_is_deterministic_and_configurable() {
         post.update_fingerprint(options)
     );
     assert_ne!(
-        post.body(b"a".to_vec()).update_fingerprint(options),
+        post.clone().body(b"a".to_vec()).update_fingerprint(options),
         post.body(b"b".to_vec()).update_fingerprint(options)
     );
     // Priority is only a scheduling hint.
     assert_eq!(
-        plain.priority(9).update_fingerprint(options),
+        plain.clone().priority(9).update_fingerprint(options),
         plain.update_fingerprint(options)
     );
     // Cookies and metadata join the identity only when asked.
