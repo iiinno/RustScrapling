@@ -82,7 +82,7 @@ fn origin_reply(raw_path: &str, body: &str) -> (u16, &'static str, String) {
         "<!doctype html><html><head><title>g02 {page}</title></head>\
 <body><nav>navigation</nav><main><article><h1 id=\"title\">{page}</h1>\
 <p class=\"content\">marker {page}</p>\
-<p class=\"content\">echo {echoed}</p></article></main><p id=\"js\"></p>\
+<p class=\"content\">echo {echoed}</p><p id=\"js\"></p></article></main>\
 <script>document.getElementById('js').textContent='rendered-by-js';</script>\
 <script>fetch('/xhr{page}').then(function (r) {{ return r.status; }});</script>\
 </body></html>"
@@ -517,9 +517,14 @@ impl HttpMcp {
             next: 1,
         };
         let initialize = json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "g02-matrix", "version": "1.0"}
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "g02-matrix", "version": "1.0"},
+            },
         });
         let address = server.address.clone();
         let token = server.token.clone();
@@ -791,10 +796,11 @@ fn exercise_browser_tools<C: Tools>(client: &mut C, origin: &Origin, obscura: &O
         "{extracted}"
     );
 
-    let expression = json!({"session_id": "g02-browser", "expression": "1 + 1"});
+    let script = "document.title.length >= 0";
+    let expression = json!({"session_id": "g02-browser", "expression": script});
     let evaluated = client.call_tool("browser_evaluate", expression);
     assert_eq!(evaluated["isError"], false, "{evaluated}");
-    assert_eq!(mcp_text(&evaluated), "2");
+    assert_eq!(mcp_text(&evaluated), "true");
 
     let actions = json!({
         "session_id": "g02-browser",
@@ -978,7 +984,13 @@ obey_robots = true\n",
     let spec_arg = spec.to_str().unwrap();
     let crawl_arg = crawl_out.to_str().unwrap();
     let crawl = ["crawl", spec_arg, "--out", crawl_arg];
-    json_ok(&run_cli(&crawl, &state));
+    let crawled = run_cli(&crawl, &state);
+    assert!(
+        crawled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&crawled.stderr)
+    );
+    assert!(crawled.stdout.is_empty(), "crawl writes to --out only");
     let entries: Vec<Value> = std::fs::read_to_string(&crawl_out)
         .unwrap()
         .lines()
@@ -1106,7 +1118,8 @@ fn daemon_ipc_operations_and_restart_are_typed() {
         let fetched = json_ok(&fetched);
         assert_eq!(fetched["tier"], "browser", "{fetched}");
         assert_eq!(fetched["status"], 200, "{fetched}");
-        assert!(text_of(&fetched["content"]["text"]).contains("rendered-by-js"));
+        let rendered = text_of(&fetched["content"]["text"]);
+        assert!(rendered.contains("rendered-by-js"), "{fetched}");
     } else {
         // No browser at all is a typed error, never a fabricated page.
         let kind = error_kind(&fetched);
@@ -1254,9 +1267,10 @@ fn daemon_hosts_browser_session_tools() {
     let snapshot = text_of(&extracted["result"][0]["text"]);
     assert!(snapshot.contains("/daemon-browser"), "{extracted}");
 
-    let evaluate = json!({"session_id": "tab", "expression": "1 + 1"}).to_string();
+    let script = "document.title.length >= 0";
+    let evaluate = json!({"session_id": "tab", "expression": script}).to_string();
     let evaluated = json_ok(&run_tool(&state, "browser_evaluate", &evaluate));
-    assert_eq!(text_of(&evaluated["result"][0]["text"]), "2");
+    assert_eq!(text_of(&evaluated["result"][0]["text"]), "true");
 
     let actions = json!({
         "session_id": "tab",
@@ -1328,9 +1342,14 @@ fn mcp_http_serves_all_tools_and_rejects_bad_auth() {
     let mut client = HttpMcp::start(&state_dir);
 
     let initialize = json!({
-        "protocolVersion": "2025-06-18",
-        "capabilities": {},
-        "clientInfo": {"name": "g02-auth", "version": "1.0"},
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "g02-auth", "version": "1.0"},
+        },
     });
     let address = client.address.clone();
     let token = client.token.clone();
