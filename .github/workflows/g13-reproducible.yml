@@ -1,0 +1,207 @@
+name: G-13 reproducible build and clean install
+
+# Plan G-13 acceptance evidence that runs entirely on GitHub Actions:
+#   * release-build (two jobs, two runners, two checkout directories) and
+#     compare: the same commit must produce a byte-identical release binary;
+#   * clean-install (ubuntu:24.04 and debian:12 containers): the installation,
+#     local file, localhost HTTP and Obscura browser steps are executed exactly
+#     as they are written in README.md (scripts/readme_steps.py extracts them);
+#   * docs-consistency: README/CLI-help/MCP-schema checks against the built
+#     binary (scripts/check_docs_cli_schema.py).
+#
+# The Windows counterpart is .github/workflows/windows-build.yml.
+# The procedure is documented in docs/REPRODUCIBLE_BUILDS.md.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/20261128, agent/g13]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  TZ: UTC
+  LC_ALL: C.UTF-8
+
+jobs:
+  release-build:
+    name: Release build in ${{ matrix.checkout }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two different absolute checkout directories, on two different runners.
+        checkout: [checkout-a, second-checkout-directory-for-the-rebuild]
+    env:
+      CHECKOUT: ${{ matrix.checkout }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ${{ matrix.checkout }}
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config libxml2-dev nasm
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Fix the build inputs that would otherwise differ between builders
+        # --remap-path-prefix maps both the checkout and the registry to fixed
+        # virtual roots; SOURCE_DATE_EPOCH fixes the timestamp available to build
+        # scripts (this workspace has none, but the value is recorded anyway).
+        run: |
+          cd "$CHECKOUT"
+          checkout_root="$PWD"
+          registry_root="${HOME}/.cargo"
+          {
+            echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
+            echo "RUSTFLAGS=--remap-path-prefix=${checkout_root}=/build/rustscrapling --remap-path-prefix=${registry_root}=/cargo"
+          } >> "$GITHUB_ENV"
+      - name: Build the locked release binary
+        run: |
+          cd "$CHECKOUT"
+          cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Record SHA-256, ELF build id and build inputs
+        run: |
+          cd "$CHECKOUT"
+          out="$RUNNER_TEMP/build-${CHECKOUT}"
+          mkdir -p "$out"
+          cp target/release/rustscrapling "$out/rustscrapling"
+          echo "ELF build id (informational):"
+          readelf -n "$out/rustscrapling" | grep -i 'build id' || true
+          python3 -B - "$out" "$CHECKOUT" "$SOURCE_DATE_EPOCH" <<'PY'
+          import hashlib, json, os, platform, subprocess, sys
+          out, checkout, epoch = sys.argv[1], sys.argv[2], sys.argv[3]
+          binary = os.path.join(out, "rustscrapling")
+          digest = hashlib.sha256()
+          with open(binary, "rb") as handle:
+              for chunk in iter(lambda: handle.read(1 << 20), b""):
+                  digest.update(chunk)
+          manifest = {
+              "git_sha": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
+              "dirty": bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()),
+              "rustc": subprocess.run(["rustc", "+stable", "-Vv"], capture_output=True, text=True).stdout.strip(),
+              "cargo": subprocess.run(["cargo", "+stable", "-V"], capture_output=True, text=True).stdout.strip(),
+              "platform": platform.platform(),
+              "runner_image": os.environ.get("ImageOS", ""),
+              "checkout": os.path.realpath(checkout),
+              "source_date_epoch": epoch,
+              "rustflags": os.environ.get("RUSTFLAGS", ""),
+              "version": subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip(),
+              "size_bytes": os.path.getsize(binary),
+              "sha256": digest.hexdigest(),
+          }
+          with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as handle:
+              json.dump(manifest, handle, indent=1, sort_keys=True)
+          print(json.dumps(manifest, indent=1, sort_keys=True))
+          PY
+          sha256sum "$out/rustscrapling" | tee "$out/SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repro-${{ matrix.checkout }}
+          path: ${{ runner.temp }}/build-${{ matrix.checkout }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: Compare the two release binaries
+    needs: release-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: repro-*
+          path: artifacts
+      - name: Compare SHA-256 of the two builds
+        run: |
+          python3 -B scripts/compare_repro_builds.py artifacts \
+            --summary "$RUNNER_TEMP/reproducible.md"
+          cat "$RUNNER_TEMP/reproducible.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reproducible-build-report
+          path: ${{ runner.temp }}/reproducible.md
+          if-no-files-found: warn
+          retention-days: 14
+
+  docs-consistency:
+    name: README, CLI help and MCP schema consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config libxml2-dev nasm
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build the CLI
+        run: cargo +stable build --locked -p rustscrapling-cli
+      - name: Check README, CLI help, MCP schema and CLI JSON schema
+        run: python3 -B scripts/check_docs_cli_schema.py --binary target/debug/rustscrapling
+      - name: List the README sections the clean-install jobs execute
+        run: python3 -B scripts/readme_steps.py README.md --list
+
+  clean-install:
+    name: Clean install and first run in ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu:24.04, debian:12]
+    container:
+      image: ${{ matrix.image }}
+      options: --user root
+    steps:
+      - name: Container prerequisites (not part of the product installation)
+        # A minimal image has no git (needed by actions/checkout), no curl
+        # (rustup), no sudo (the README commands use it) and no python3 (the
+        # local test server). Everything else comes from the README blocks.
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates sudo python3
+          useradd -m -s /bin/bash builder
+          echo 'builder ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Let the unprivileged builder user own the checkout
+        run: chown -R builder:builder "$GITHUB_WORKSPACE"
+      - name: Run the README installation block
+        run: |
+          python3 -B scripts/readme_steps.py README.md \
+            --heading "Installation (Ubuntu 24.04 / Debian 12, from source)" > /tmp/step-install.sh
+          chown builder /tmp/step-install.sh
+          su - builder -c "cd '$GITHUB_WORKSPACE' && bash -eu /tmp/step-install.sh"
+      - name: Run the README verification blocks (local file and localhost HTTP)
+        run: |
+          python3 -B scripts/readme_steps.py README.md \
+            --heading "Verify the installation" > /tmp/step-verify.sh
+          chown builder /tmp/step-verify.sh
+          su - builder -c "bash -eu /tmp/step-verify.sh"
+      - name: Run the README browser (Obscura) block
+        run: |
+          python3 -B scripts/readme_steps.py README.md \
+            --heading "Optional browser tier (Obscura)" > /tmp/step-browser.sh
+          chown builder /tmp/step-browser.sh
+          su - builder -c "bash -eu /tmp/step-browser.sh"
+      - name: Record the versions used by the clean install
+        run: |
+          su - builder -c 'rustc -V; rustscrapling --version' | tee "$GITHUB_STEP_SUMMARY"

@@ -4,17 +4,88 @@ Rust-native web acquisition and extraction for research agents, following [Plan.
 
 > **Development status:** This is an integration build, not a claim that all Plan.md stage-8 requirements are complete. In particular, bot-evasion success rates, the 200-URL corpus, 24-hour stability test and some compatibility/performance thresholds need further evidence. See [docs/RESULTS.md](docs/RESULTS.md), [docs/QA_AUDIT.md](docs/QA_AUDIT.md), and [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
-## Building
+## Installation (Ubuntu 24.04 / Debian 12, from source)
 
-Recommended development environment: Ubuntu 24.04, Rust 1.99.1+, Clang and libxml2 development headers.
+These steps assume nothing is installed yet: no Rust, no browser, no Python
+package. A minimal `ubuntu:24.04` or `debian:12` image additionally needs `git`,
+`curl`, `ca-certificates`, `sudo` and `python3` (the last one only for the local
+test server below); when you run as root you can drop `sudo`. CI executes the
+blocks in this section and the next verbatim, in both images; see
+[docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md).
 
 ```sh
-sudo apt-get install -y build-essential pkg-config libxml2-dev clang
+# 1. Rust toolchain from rustup; a distribution rustc is usually too old
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
+
+# 2. Native build dependencies: libxml2 headers plus libclang for bindgen,
+#    and cmake and NASM for the aws-lc-rs crypto backend behind rustls
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libxml2-dev clang libclang-dev cmake nasm
+
+# 3. Build and install the CLI
+cargo build --release --locked -p rustscrapling-cli
+sudo install -D -m0755 target/release/rustscrapling /usr/local/bin/rustscrapling
+rustscrapling --version
+```
+
+Release binaries are reproducible: the same commit built in two different
+directories on two different machines must produce the same SHA-256. The
+settings that make that true live in `.cargo/config.toml` and in the environment
+shown in [docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md).
+
+## Verify the installation
+
+```sh
+printf '<html><body><main><article><h1>Install check</h1><p class="note">Local file extraction.</p></article></main></body></html>' > /tmp/install-check.html
+rustscrapling md /tmp/install-check.html --format md
+rustscrapling select /tmp/install-check.html --css 'h1::text' --format text
+```
+
+```sh
+mkdir -p /tmp/install-site
+cp /tmp/install-check.html /tmp/install-site/index.html
+python3 -m http.server 8765 --bind 127.0.0.1 --directory /tmp/install-site &
+SERVER=$!
+sleep 1
+rustscrapling get http://127.0.0.1:8765/ --format json | grep -q 'Install check'
+rustscrapling extract get http://127.0.0.1:8765/ /tmp/install-check.md
+grep -q 'Install check' /tmp/install-check.md
+kill "$SERVER"
+```
+
+## Optional browser tier (Obscura)
+
+The browser commands need a Chromium-compatible CDP browser; this block downloads
+the Obscura release the test suite uses and renders a localhost page with
+JavaScript.
+
+```sh
+mkdir -p "$HOME/.local/opt/obscura"
+curl -fsSL -o /tmp/obscura.tar.gz https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-x86_64-linux-stealth.tar.gz
+tar -xzf /tmp/obscura.tar.gz -C "$HOME/.local/opt/obscura"
+OBSCURA="$(find "$HOME/.local/opt/obscura" -type f -name obscura -perm -u+x | head -n1)"
+mkdir -p /tmp/install-site
+printf '<html><body><main><h1>Obscura check</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered by JavaScript"</script></main></body></html>' > /tmp/install-site/index.html
+python3 -m http.server 8766 --bind 127.0.0.1 --directory /tmp/install-site &
+SERVER=$!
+sleep 1
+rustscrapling fetch http://127.0.0.1:8766/ --format md --obscura-path "$OBSCURA" | grep -q 'rendered by JavaScript'
+kill "$SERVER"
+```
+
+## Development builds
+
+Recommended development environment: Ubuntu 24.04, Rust stable, Clang, libxml2
+and libclang development headers.
+
+```sh
+sudo apt-get install -y build-essential pkg-config libxml2-dev clang libclang-dev cmake nasm
 cargo build --release --locked
 cargo test --workspace --locked --lib --tests
 ```
 
-The Windows native build requires a libxml2 installation discoverable by the `libxml` crate, and NASM for the bundled BoringSSL build. Building on WSL Ubuntu is a supported development path. Where available, Chrome for Testing is recommended for reproducible CDP tests; you can use an existing browser-level websocket with `--cdp-url` instead.
+The Windows native build requires a libxml2 installation discoverable by the `libxml` crate (the CI job uses `vcpkg` with the `x64-windows-static-md` triplet), `cmake` and `NASM` for the aws-lc-rs backend, and a Rust toolchain with the MSVC linker. Building on WSL Ubuntu is a supported development path. Where available, Chrome for Testing is recommended for reproducible CDP tests; you can use an existing browser-level websocket with `--cdp-url` instead.
 
 ## CLI
 
@@ -39,7 +110,7 @@ rustscrapling mcp                          # upstream-compatible MCP server (std
 rustscrapling daemon start && rustscrapling session open --session-id s1
 ```
 
-`install` downloads Chrome for Testing into a per-user directory and verifies its size and SHA-256 against the pinned manifest (or `--sha256`); it never installs OS packages and reports missing shared libraries instead. The CLI and MCP use that browser after explicit configuration (`--chrome-path`, `RUSTSCRAPLING_CHROME_PATH`) and before system browsers. `shell` offers `get/post/put/delete/fetch/load`, `page`/`pages`, `css/xpath/find-text/re/similar/selector-gen`, `text/md/html`, `uncurl`/`curl2fetcher` and `view`; type `help` for details (differences from the IPython-based upstream shell are listed in [docs/COMPAT.md](docs/COMPAT.md)).
+`install` downloads Chrome for Testing into a per-user directory and verifies its size and SHA-256 against the pinned manifest (or `--sha256`); it never installs OS packages and reports missing shared libraries instead. `mcp` serves the pinned upstream `tools/list` catalog: 16 tools with the upstream titles, descriptions and input/output JSON schemas (`crates/rustscrapling-mcp/src/tools.json`). The CLI and MCP use that browser after explicit configuration (`--chrome-path`, `RUSTSCRAPLING_CHROME_PATH`) and before system browsers. `shell` offers `get/post/put/delete/fetch/load`, `page`/`pages`, `css/xpath/find-text/re/similar/selector-gen`, `text/md/html`, `uncurl`/`curl2fetcher` and `view`; type `help` for details (differences from the IPython-based upstream shell are listed in [docs/COMPAT.md](docs/COMPAT.md)).
 
 `--out FILE` saves the full output and prints a compact JSON receipt; `--max-chars N` limits the standard output without cutting JSON in the middle of a token. Network commands use `wreq` with certificate verification enabled. If HTTP/3 fails or is unsupported behind a proxy, the negotiated `protocol` records the actual HTTP/2 or HTTP/1.x outcome.
 
