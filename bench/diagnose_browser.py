@@ -26,13 +26,18 @@ from compare_corpus import McpProcess, ObscuraServer  # noqa: E402
 
 NAVIGATION_TIMING = (
     "(() => { const entry = performance.getEntriesByType('navigation')[0];"
-    " return entry ? {status: entry.responseStatus, url: entry.name,"
-    " type: entry.type} : null; })()"
+    " return {status: entry ? entry.responseStatus : null,"
+    " url: entry ? entry.name : location.href, type: entry ? entry.type : null,"
+    " readyState: document.readyState,"
+    " textLength: (document.body && document.body.innerText || '').length,"
+    " htmlLength: document.documentElement ? document.documentElement.outerHTML.length : 0,"
+    " resources: performance.getEntriesByType('resource').length}; })()"
 )
 
 
-def diagnose(binary: str, open_args: dict, url: str, timeout: float) -> dict:
-    result: dict = {"url": url}
+def diagnose(binary: str, open_args: dict, url: str, timeout: float,
+             trace: bool = False) -> dict:
+    result: dict = {"url": url, "backend": "obscura" if "cdp_url" in open_args else "chrome"}
     with McpProcess(binary, timeout + 30) as mcp:
         mcp.initialize()
         opened = mcp.call("browser_open", {"session_id": "diag", **open_args}, timeout=60)
@@ -80,6 +85,10 @@ def diagnose(binary: str, open_args: dict, url: str, timeout: float) -> dict:
             mcp.call("close_session", {"session_id": "diag"}, timeout=10)
         except TimeoutError:
             pass
+    if trace:
+        # CDP method names, ids and elapsed times only; the transport never
+        # prints request headers, bodies or cookies.
+        result["cdp_trace"] = [line for line in mcp.errors if line.startswith("CDP ")][-400:]
     return result
 
 
@@ -91,13 +100,18 @@ def main() -> int:
     parser.add_argument("--chrome", default="/usr/bin/google-chrome")
     parser.add_argument("--obscura", default=os.environ.get("RUSTSCRAPLING_OBSCURA_PATH"))
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--trace", action="store_true",
+                        help="also print the CDP command/event timeline (method names and "
+                             "timings only) from RUSTSCRAPLING_TRACE_CDP_METHODS")
     args = parser.parse_args()
     urls = [url.strip() for url in args.urls.split(",") if url.strip()]
+    if args.trace:
+        os.environ["RUSTSCRAPLING_TRACE_CDP_METHODS"] = "1"
     if args.obscura:
         for url in urls:
             with ObscuraServer(args.obscura) as server:
                 print(json.dumps(diagnose(args.rust,
-                                          {"cdp_url": server.endpoint}, url, args.timeout),
+                                          {"cdp_url": server.endpoint}, url, args.timeout, args.trace),
                                  ensure_ascii=False))
     else:
         for url in urls:
