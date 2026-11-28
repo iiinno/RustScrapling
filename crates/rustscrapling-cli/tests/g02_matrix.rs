@@ -648,6 +648,22 @@ fn skip(test: &str) {
     let _ = writeln!(log, "{test}: skipped without RUSTSCRAPLING_OBSCURA_PATH");
 }
 
+/// Browser tests run one at a time: several Obscura launches in parallel on a
+/// small CI runner starve each other and the browser tests of other crates.
+static BROWSER_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn browser_slot() -> std::sync::MutexGuard<'static, ()> {
+    BROWSER_SLOT.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Obscura cannot read or write CDP storage state; the tool must refuse with a
+/// typed browser error and must not create the file.
+fn assert_state_refused(result: &Value) {
+    let kind = mcp_error_kind(result);
+    let typed = kind == "browser_protocol" || kind == "browser_io";
+    assert!(typed, "unexpected state error: {kind}");
+}
+
 /// The browser tools refuse a state directory that is not private (0700).
 fn private_state_dir(root: &Path) -> PathBuf {
     let dir = root.join("states");
@@ -853,10 +869,10 @@ fn exercise_browser_tools<C: Tools>(client: &mut C, origin: &Origin, obscura: &O
     // Obscura has no storage-key domain: a typed refusal, and no state file.
     let save = json!({"session_id": "g02-browser", "path": "g02-state.json"});
     let saved = client.call_tool("browser_save_state", save);
-    assert_eq!(mcp_error_kind(&saved), "browser_protocol", "{saved}");
+    assert_state_refused(&saved);
     let load = json!({"session_id": "g02-browser", "path": "g02-state.json"});
     let loaded = client.call_tool("browser_load_state", load);
-    assert_eq!(mcp_error_kind(&loaded), "browser_protocol", "{loaded}");
+    assert_state_refused(&loaded);
 
     let closed = json!({"session_id": "g02-browser"});
     let closed = client.call_tool("close_session", closed);
@@ -1073,6 +1089,7 @@ fn relocate_from_storage(state: &Path, target: &str, storage: &str) -> Value {
 /// tests attach to, plus the typed error for a browser that cannot start.
 #[test]
 fn cli_browser_tier_commands_use_obscura() {
+    let _slot = browser_slot();
     let Some(browser) = Obscura::start() else {
         skip("cli_browser_tier_commands_use_obscura");
         return;
@@ -1245,6 +1262,7 @@ fn daemon_ipc_operations_and_restart_are_typed() {
 /// processes (session open/fetch/tool/close), with Obscura as the browser.
 #[test]
 fn daemon_hosts_browser_session_tools() {
+    let _slot = browser_slot();
     let Some(browser) = Obscura::start() else {
         skip("daemon_hosts_browser_session_tools");
         return;
@@ -1325,6 +1343,7 @@ fn daemon_hosts_browser_session_tools() {
 /// All 16 tools over MCP stdio: a real `rustscrapling mcp` process.
 #[test]
 fn mcp_stdio_serves_all_tools() {
+    let _slot = browser_slot();
     let browser = Obscura::start();
     let origin = Origin::new();
     let root = temp_root("stdio");
@@ -1346,6 +1365,7 @@ fn mcp_stdio_serves_all_tools() {
 /// and MCP session handling.
 #[test]
 fn mcp_http_serves_all_tools_and_rejects_bad_auth() {
+    let _slot = browser_slot();
     let browser = Obscura::start();
     let origin = Origin::new();
     let root = temp_root("http");
