@@ -1617,16 +1617,86 @@ impl BrowserPage {
             if let Some(quality) = quality {
                 args["quality"] = json!(quality.min(100));
             }
-            waiter
+            if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
+                eprintln!("element screenshot clip={x},{y} {width}x{height}");
+            }
+            match waiter
                 .bound(
                     "capturing element screenshot",
-                    self.capture_screenshot(args),
+                    self.capture_screenshot(args.clone()),
                 )
                 .await
+            {
+                Ok(encoded) => Ok(encoded),
+                Err(error) => {
+                    // TEMPORARY (D-017): name which CDP side stalled before
+                    // the root cause is fixed. Removed with the fix.
+                    let report = self.diagnose_stalled_screenshot(&args).await;
+                    eprintln!("stalled element screenshot: {report}");
+                    Err(match error {
+                        BrowserError::Timeout(message) => {
+                            BrowserError::Timeout(format!("{message}; {report}"))
+                        }
+                        other => other,
+                    })
+                }
+            }
         }
         .await;
         self.release_objects().await;
         result
+    }
+
+    /// TEMPORARY (D-017): run one CDP probe with a short bound and report
+    /// whether it answered, so a stalled screenshot names the side that stopped.
+    async fn probe_cdp(&self, method: &str, params: Value) -> (String, Value) {
+        let limit = Duration::from_secs(3);
+        match tokio::time::timeout(limit, self.raw(method, params)).await {
+            Ok(Ok(value)) => ("ok".into(), value),
+            Ok(Err(error)) => (format!("error({})", action_message(error)), Value::Null),
+            Err(_) => ("stalled".into(), Value::Null),
+        }
+    }
+
+    /// TEMPORARY (D-017): probe a screenshot that never returned so the CI
+    /// log says whether the browser process, the renderer or the surface copy
+    /// stalled. Removed once the cause is fixed and recorded.
+    async fn diagnose_stalled_screenshot(&self, args: &Value) -> String {
+        let clip = args.get("clip").map(Value::to_string).unwrap_or_default();
+        let mut report = vec![format!("clip={clip}")];
+        let (browser, _) = self.probe_cdp("Target.getTargets", json!({})).await;
+        report.push(format!("browser_process={browser}"));
+        let (renderer, metrics) = self.probe_cdp("Page.getLayoutMetrics", json!({})).await;
+        let width = metrics
+            .pointer("/cssLayoutViewport/clientWidth")
+            .and_then(Value::as_f64);
+        let height = metrics
+            .pointer("/cssLayoutViewport/clientHeight")
+            .and_then(Value::as_f64);
+        report.push(match (width, height) {
+            (Some(width), Some(height)) => format!("renderer={renderer} view={width}x{height}"),
+            _ => format!("renderer={renderer}"),
+        });
+        let mut plain = args.clone();
+        plain["captureBeyondViewport"] = json!(false);
+        let mut viewport = args.clone();
+        if let Some(fields) = viewport.as_object_mut() {
+            fields.remove("clip");
+        }
+        for (label, probe) in [("beyond_off", plain), ("viewport", viewport)] {
+            let started = Instant::now();
+            let limit = Duration::from_secs(10);
+            let outcome = tokio::time::timeout(limit, self.capture_screenshot(probe)).await;
+            let elapsed = started.elapsed().as_millis();
+            report.push(match outcome {
+                Ok(Ok(encoded)) => {
+                    format!("capture_{label}=ok({elapsed}ms,{}b)", encoded.len())
+                }
+                Ok(Err(error)) => format!("capture_{label}=error({})", action_message(error)),
+                Err(_) => format!("capture_{label}=stalled({elapsed}ms)"),
+            });
+        }
+        report.join(" ")
     }
 
     /// Resolve a Playwright-style selector or `aria-ref` to exactly one

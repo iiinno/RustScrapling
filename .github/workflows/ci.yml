@@ -104,6 +104,20 @@ jobs:
         run: cargo +stable test -p rustscrapling-browser --tests --locked -- --ignored --test-threads=1
       - name: MCP executor tests against real Chrome
         run: cargo +stable test -p rustscrapling-mcp --tests --locked -- --test-threads=1
+      # TEMPORARY (D-017): the element-screenshot E2E failed intermittently.
+      # Repeat it so one run shows the stall and its diagnostic report.
+      - name: Repeat the element-screenshot E2E (temporary diagnosis)
+        if: always()
+        run: |
+          failures=0
+          for round in $(seq 1 12); do
+            echo "== element screenshot round $round"
+            cargo +stable test -p rustscrapling-mcp --test actions_runtime --locked \
+              -- --test-threads=1 browser_actions_chain_on_real_chrome_if_available \
+              || failures=$((failures + 1))
+          done
+          echo "element screenshot failures: $failures/12"
+          test "$failures" -eq 0
 
   chrome-matrix:
     name: Chrome for Testing 155/156 matrix (installed by rustscrapling install)
