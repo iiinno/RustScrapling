@@ -19,7 +19,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 . "$HOME/.cargo/env"
 
 # 2. Native build dependencies: libxml2 headers plus libclang for bindgen,
-#    and cmake and NASM for the aws-lc-rs crypto backend behind rustls
+#    and cmake and NASM for the native crypto backends (BoringSSL, aws-lc-rs)
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libxml2-dev clang libclang-dev cmake nasm
 
@@ -85,7 +85,7 @@ cargo build --release --locked
 cargo test --workspace --locked --lib --tests
 ```
 
-The Windows native build requires a libxml2 installation discoverable by the `libxml` crate (the CI job uses `vcpkg` with the `x64-windows-static-md` triplet), `cmake` and `NASM` for the aws-lc-rs backend, and a Rust toolchain with the MSVC linker. Building on WSL Ubuntu is a supported development path. Where available, Chrome for Testing is recommended for reproducible CDP tests; you can use an existing browser-level websocket with `--cdp-url` instead.
+The Windows native build requires a libxml2 installation discoverable by the `libxml` crate (the CI job uses `vcpkg` with the `x64-windows-static-md` triplet), `cmake` and `NASM` for the native crypto backends (BoringSSL through `btls-sys`, aws-lc-rs), and a Rust toolchain with the MSVC linker. Building on WSL Ubuntu is a supported development path. Where available, Chrome for Testing is recommended for reproducible CDP tests; you can use an existing browser-level websocket with `--cdp-url` instead.
 
 ## CLI
 

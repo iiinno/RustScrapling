@@ -52,8 +52,9 @@ debug info and any `file!()`-derived string record the builder's own path.  The
 C and C++ dependencies (BoringSSL through `btls-sys`, aws-lc, sqlite, zstd) also
 put the compiler's file name into `__FILE__` strings, which end up in
 `.rodata`; those are compiled with `-ffile-prefix-map` because Cargo's
-`--remap-path-prefix` only reaches rustc.  The compiler wrapper is used because
-CMake and `cc` builds do not always forward the flag from `CFLAGS`.  The virtual
+`--remap-path-prefix` only reaches rustc.  Both `CFLAGS`/`CXXFLAGS` and the
+wrapper are set: the variables reach `cc`-crate builds, the wrapper makes the
+flag survive CMake's own flag handling.  The virtual
 root `/build/rustscrapling` is arbitrary but must be the same everywhere.
 
 ## What the comparison job checks
@@ -85,5 +86,5 @@ not cover that compiler.
 
 ## Latest result
 
-See the G-13 section of [RESULTS.md](RESULTS.md) for the run ID, the two SHA-256
-values and the clean-install log links.
+See the G-13 section of [RESULTS.md](RESULTS.md) for the run IDs, the two
+SHA-256 values and the clean-install results.

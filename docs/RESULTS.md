@@ -1,5 +1,56 @@
 # RESULTS.md: 測定と検証の結果
 
+## 2026-11-29 G-13 再現ビルド（ビット同一）と新規環境での導入手順（`agent/g13`）
+
+環境：GitHub Actions `ubuntu-24.04`（`ImageOS: ubuntu24`）、Rust 1.100.1（commit-hash `20ddd0171`、両ビルドのmanifestに記録）。対象コミット`748dcc8`。ワークフローは`.github/workflows/g13-reproducible.yml`（run `46185031509`、6ジョブすべてsuccess）と`.github/workflows/windows-build.yml`（run `46185031544`、success）。手順は[docs/REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)にまとめた。
+
+### 再現ビルド（2ジョブ・2ランナー・2ディレクトリ）
+
+同じSHAを、別ジョブ・別ランナーで、`checkout-a`と`second-checkout-directory-for-the-rebuild`という別の絶対パスにチェックアウトしてreleaseビルドし、SHA-256を比較した。
+
+| 項目 | ビルドA | ビルドB |
+| --- | --- | --- |
+| チェックアウト先 | `$GITHUB_WORKSPACE/checkout-a` | `$GITHUB_WORKSPACE/second-checkout-directory-for-the-rebuild` |
+| ジョブ／ランナー | `Release build in checkout-a` | `Release build in second-checkout-directory-for-the-rebuild` |
+| サイズ | 31,221,304バイト | 31,221,304バイト |
+| SHA-256 | `555ff9eb9438c7756c48dca549fc91f63ec464e76d93328ce1eb419a61a9cdb3` | `555ff9eb9438c7756c48dca549fc91f63ec464e76d93328ce1eb419a61a9cdb3` |
+| 判定 | **一致（ビット同一）**（`Compare the two release binaries`） |
+
+最初の実行（`58abdbd`、run `46183479733`）は一致しなかった。サイズが8,191バイト差、`.rodata`だけが8,192バイト違い、差分文字列は`.../target/release/build/btls-sys/<hash>/out/boringssl/crypto/asn1/a_bitstr.cc`のようなBoringSSL（`btls-sys`経由）の`__FILE__`文字列だった。Cargoの`--remap-path-prefix`はrustcにしか効かないため、C/C++側に`-ffile-prefix-map`を`CFLAGS`/`CXXFLAGS`と`CC`/`CXX`ラッパーで渡すよう変更して一致した。同じ実行で、`target/release/build/btls-sys/<hash>`のハッシュは両ビルドで同一だった（Cargoのビルドスクリプト出力ディレクトリはチェックアウトパスに依存しない）。
+
+固定した入力：`Cargo.lock`（`--locked`）、`.cargo/config.toml`の`debug = 0`・`strip = "debuginfo"`・`codegen-units = 16`、`lto = true`（`Cargo.toml`のまま）、`RUSTFLAGS`の`--remap-path-prefix`（チェックアウトとcargoレジストリ）、`CFLAGS`/`CXXFLAGS`/`CC`/`CXX`の`-ffile-prefix-map`、`SOURCE_DATE_EPOCH`（コミット時刻）、`TZ=UTC`・`LC_ALL=C.UTF-8`・`CARGO_INCREMENTAL=0`。
+
+### 新規環境での導入（READMEのブロックをそのまま実行）
+
+`ubuntu:24.04`と`debian:12`のコンテナジョブ（`Clean install and first run in ...`）で、READMEのコードブロックを`scripts/readme_steps.py`が取り出してそのまま実行した。ワークフロー側に手順を追加していない。実行前に置いたのはコンテナの前提（`git`・`curl`・`ca-certificates`・`sudo`・`python3`と、`sudo`を使うREADMEブロックのための非rootユーザー）だけで、Rust・ビルド依存・ブラウザはすべてREADMEのブロックが入れる。
+
+| 確認 | コマンド（README記載） | ubuntu:24.04 | debian:12 |
+| --- | --- | --- | --- |
+| Rust導入 | rustup-init（READMEの`curl ... \| sh -s -- -y --profile minimal`） | rustc 1.100.1 | rustc 1.100.1 |
+| ビルド依存 | `sudo apt-get install -y build-essential pkg-config libxml2-dev clang libclang-dev cmake nasm` | 成功 | 成功 |
+| ビルドと導入 | `cargo build --release --locked -p rustscrapling-cli` → `sudo install -D -m0755 ...` | 成功 | 成功 |
+| 版 | `rustscrapling --version` | `rustscrapling 0.1.0` | `rustscrapling 0.1.0` |
+| ローカルHTML | `rustscrapling md /tmp/install-check.html --format md`、`rustscrapling select ... --css 'h1::text' --format text` | 見出しを出力 | 見出しを出力 |
+| localhost HTTP | `rustscrapling get http://127.0.0.1:8765/ --format json` | 成功 | 成功 |
+| extract | `rustscrapling extract get http://127.0.0.1:8765/ /tmp/install-check.md` と`grep` | ファイルに本文 | ファイルに本文 |
+| Obscuraのfetch | 公開release `v0.2.7`を取得し`rustscrapling fetch ... --obscura-path` でJavaScript実行後の`rendered by JavaScript`を確認 | 成功 | 成功 |
+
+READMEはこの検証で直した：`cargo build --release --locked -p rustscrapling-cli`（CLIだけをビルド）・`cmake`と`libclang-dev`の追加・cmakeとNASMが要る理由（libxml2のbindgenとネイティブ暗号バックエンド）の説明・インストール節と検証節の追加。Windowsの記述も実際のCI（`vcpkg`の`x64-windows-static-md`）に合わせた。
+
+### README・CLIヘルプ・MCPスキーマの整合（自動検査）
+
+`scripts/check_docs_cli_schema.py`を`docs-consistency`ジョブで実行し、7項目すべてOKだった。READMEのCLI例23件のサブコマンドとロングオプションが実際の`--help`に存在すること、READMEの`RUSTSCRAPLING_*`がソースで読まれること、MCPツール数16が`crates/rustscrapling-mcp/src/tools.json`と一致し、ツール名が上流カタログ（`docs/compat/MCP_ACTIONS_V05.json`）と一致すること、`docs/schema/stage2-cli-v1.schema.json`が有効なJSONで`$id`がファイル名と一致すること、`--version`が`crates/rustscrapling-cli/Cargo.toml`の版と一致することを確認した。
+
+### Windowsビルド（統合ブランチでも実行）
+
+`.github/workflows/windows-build.yml`を`integration/20261128`とこのブランチへのpushでも動くようにし、`windows-2022`で`vcpkg`のlibxml2（`x64-windows-static-md`）、NASMを入れてreleaseビルドした。起動確認は`rustscrapling.exe --version`（`rustscrapling 0.1.0`）、`--help`、ローカルHTMLに対する`md`と`select`で、run `46185031544`がsuccess。
+
+### 限界
+
+- Rustは`stable`チャンネルで、版を固定していない。両ビルドの`rustc -Vv`が一致しない場合は比較ジョブが失敗するようにしたが、将来の`stable`更新後に古い成果物と同じビット列を再現するには`rustup toolchain install <版>`が必要になる。
+- ランナーイメージ`ubuntu-24.04`が提供するlibxml2・clang・libclangに依存する。ディストリビューションの版が変わればリンクされるコードも変わりうる。
+- 同じSHAの`Rust / Ubuntu 24.04`（`RustScrapling verification`）は`g02_matrix`の3件（`daemon_hosts_browser_session_tools`、`mcp_http_serves_all_tools_and_rejects_bad_auth`、`mcp_stdio_serves_all_tools`）でFAILした。統合ブランチ`bebaf3f`でも同じ3件がFAILしており、この作業の変更とは無関係である。原因は`browser_save_state`がObscuraで`local_storage_via: runtime_evaluate`として成功を返す一方、試験とREADMEは型付きエラーを期待している点で、`4d556c6`の修正にコードが追随していない統合不整合と見られる。G-13の新規ワークフローとWindowsビルドは緑だが、G-12の「最終SHAでCI全ジョブ緑」はこのため未達のまま。
+
 ## 2026-11-29 G-06 adaptive: ランダム生成5,000ケースで本家と完全一致（`agent/adaptive-oracle`）
 
 G-06の残項目「fixture外入力でのスコア一致」を、seed付きで自動生成した入力で検証した。環境はGitHub Actions `ubuntu-24.04`、Rust 1.100.1、本家Scrapling v0.5（固定SHA `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`、ジョブ内で`pip install`し`pip freeze`で`scrapling`/`lxml`/`cssselect`/`orjson`を記録）。ジョブは`.github/workflows/g06-adaptive-oracle.yml`。
