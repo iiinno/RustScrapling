@@ -129,9 +129,9 @@ async fn a_data_received_burst_does_not_evict_the_document_response() {
                     "url":"http://example.test/new"}}),
             ),
         ];
-        // Far more chunks than the old 1024-event broadcast buffer. The
-        // transport drops them before they can push the Document record out.
-        for number in 0..5000 {
+        // More subresources than the 128-record ring holds. The transport
+        // drops these chunks before they can push the Document record out.
+        for number in 0..300 {
             events.push(event(
                 "Network.dataReceived",
                 json!({"requestId":"doc","timestamp":number as f64,
