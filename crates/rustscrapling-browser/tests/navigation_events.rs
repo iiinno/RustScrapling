@@ -323,3 +323,81 @@ async fn a_top_level_response_with_an_unexpected_type_keeps_its_status() {
         .iter()
         .any(|record| record.resource_type.as_deref() == Some("Fetch")));
 }
+
+#[tokio::test]
+async fn the_document_response_survives_more_than_the_record_ring() {
+    // 200 subresources are more than the bounded record ring holds; the MCP
+    // status lookup consumes take_network(), so the navigation's Document
+    // response must still be in that list.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Target.createTarget" => json!({"targetId":TARGET}),
+                "Target.attachToTarget" => json!({"sessionId":SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled"
+                | "Network.enable" => json!({}),
+                "Page.navigate" => json!({"frameId":TARGET,"loaderId":"nav-loader"}),
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            ws.send(Message::Text(
+                json!({"id":request["id"],"result":result})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            if method != "Page.navigate" {
+                continue;
+            }
+            let mut events = vec![event(
+                "Network.responseReceived",
+                json!({"requestId":"doc","type":"Document","response":{
+                    "url":"http://example.test/new","status":200,
+                    "mimeType":"text/html","headers":{"Content-Type":"text/html"}
+                }}),
+            )];
+            for number in 0..200 {
+                events.push(event(
+                    "Network.responseReceived",
+                    json!({"requestId":format!("asset-{number}"),"type":"Image",
+                        "response":{"url":format!("http://example.test/{number}.png"),
+                            "status":200,"mimeType":"image/png"}}),
+                ));
+            }
+            events.push(event(
+                "Page.frameNavigated",
+                json!({"frame":{"id":TARGET,"loaderId":"nav-loader",
+                    "url":"http://example.test/new"}}),
+            ));
+            events.push(event("Page.loadEventFired", json!({"timestamp":6.0})));
+            for event in events {
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(true).await.unwrap();
+    page.navigate("http://example.test/new", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let records = page.take_network().await;
+    assert!(
+        records
+            .iter()
+            .any(|record| record.resource_type.as_deref() == Some("Document")
+                && record.status == Some(200)
+                && record.url == "http://example.test/new"),
+        "document response was evicted: {} records",
+        records.len()
+    );
+}

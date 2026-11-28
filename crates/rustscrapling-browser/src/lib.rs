@@ -1260,8 +1260,25 @@ impl BrowserPage {
             .map(str::to_owned);
         let wait = async {
             let mut committed = false;
+            let mut saw_lifecycle = false;
+            // A bare load event after a lifecycle-enabled commit may come from
+            // a subframe. Wait for the main frame's lifecycle "load"; if this
+            // browser emits lifecycle events but no "load", accept the bare
+            // event after a bounded grace so a minimal CDP server still works.
+            let mut fallback: Option<tokio::time::Instant> = None;
             loop {
-                match receiver.recv().await {
+                let received = {
+                    let recv = receiver.recv();
+                    tokio::pin!(recv);
+                    match fallback {
+                        Some(at) => tokio::select! {
+                            result = &mut recv => result,
+                            _ = tokio::time::sleep_until(at) => return Ok(()),
+                        },
+                        None => recv.await,
+                    }
+                };
+                match received {
                     Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
                         match event.method.as_str() {
                             "Page.frameNavigated" => {
@@ -1295,16 +1312,22 @@ impl BrowserPage {
                                     (Some(expected), Some(actual)) => expected == actual,
                                     _ => true,
                                 };
-                                if committed
-                                    && same_loader
-                                    && frame == Some(self.main_frame.as_str())
-                                    && name == "load"
-                                {
-                                    return Ok(());
+                                if same_loader && frame == Some(self.main_frame.as_str()) {
+                                    saw_lifecycle = true;
+                                    if committed && name == "load" {
+                                        return Ok(());
+                                    }
                                 }
                             }
                             "Page.navigatedWithinDocument" => return Ok(()),
-                            "Page.loadEventFired" if committed => return Ok(()),
+                            "Page.loadEventFired" if committed => {
+                                if !saw_lifecycle {
+                                    return Ok(());
+                                }
+                                fallback.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + Duration::from_millis(300)
+                                });
+                            }
                             _ => {}
                         }
                         self.observe_network(&event).await;
@@ -1321,6 +1344,37 @@ impl BrowserPage {
         tokio::time::timeout_at(deadline, wait)
             .await
             .map_err(|_| BrowserError::Timeout("Page.loadEventFired".into()))??;
+        // Late XHR/fetch responses often render the body after the load event
+        // (single-page apps). Upstream's Playwright overhead gives those a
+        // moment before page.content(); waiting for a short quiet period makes
+        // the same document available without holding ads open indefinitely.
+        const SETTLE_QUIET: Duration = Duration::from_millis(50);
+        const SETTLE_MAX: Duration = Duration::from_millis(500);
+        let mut quiet_until = tokio::time::Instant::now() + SETTLE_QUIET;
+        let settle_deadline = tokio::time::Instant::now() + SETTLE_MAX;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= settle_deadline {
+                break;
+            }
+            let wait_until = quiet_until.min(settle_deadline);
+            match tokio::time::timeout_at(wait_until, receiver.recv()).await {
+                Ok(Ok(event)) if event.session_id.as_deref() == Some(&self.session_id) => {
+                    if matches!(
+                        event.method.as_str(),
+                        "Network.requestWillBeSent"
+                            | "Network.responseReceived"
+                            | "Network.loadingFinished"
+                            | "Network.loadingFailed"
+                    ) {
+                        quiet_until = tokio::time::Instant::now() + SETTLE_QUIET;
+                    }
+                    self.observe_network(&event).await;
+                }
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
         while let Ok(event) = receiver.try_recv() {
             self.observe_network(&event).await;
         }
@@ -1781,8 +1835,23 @@ impl BrowserPage {
     }
 
     /// Preserve the existing take-and-clear contract for BrowserClient and MCP.
+    /// The bounded ring can evict the navigation's Document response under a
+    /// burst of subresources, but MCP derives the HTTP status from this list;
+    /// append the separately held Document records after the ring.
     pub async fn take_network(&self) -> Vec<NetworkRecord> {
-        self.take_network_and_documents().await.0
+        let (mut records, documents) = self.take_network_and_documents().await;
+        let document_ids: HashSet<String> = documents
+            .iter()
+            .filter_map(|record| record.request_id.clone())
+            .collect();
+        records.retain(|record| {
+            record
+                .request_id
+                .as_deref()
+                .is_none_or(|id| !document_ids.contains(id))
+        });
+        records.extend(documents);
+        records
     }
 
     /// Take the bounded ring together with the navigation's document responses,
