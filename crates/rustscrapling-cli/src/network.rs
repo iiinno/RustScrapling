@@ -70,8 +70,12 @@ pub struct RequestOptions {
     #[arg(long)]
     pub data: Option<String>,
     /// Chrome/Chromium executable. A private temporary profile is created.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "obscura_path")]
     pub chrome_path: Option<PathBuf>,
+    /// Obscura executable. `obscura serve --stealth` is started on a private
+    /// loopback port for this run and stopped afterwards.
+    #[arg(long)]
+    pub obscura_path: Option<PathBuf>,
     /// Attach to an existing browser-level CDP websocket (ws://.../devtools/browser/...).
     #[arg(long)]
     pub cdp_url: Option<String>,
@@ -118,6 +122,7 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.no_redirects
         && options.ca_bundle.is_none()
         && options.chrome_path.is_none()
+        && options.obscura_path.is_none()
         && options.cdp_url.is_none()
         && options.data.is_none()
 }
@@ -268,6 +273,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let mut launched = None;
         if let Some(backend) = CdpBackend::new(
             options.chrome_path.clone(),
+            options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
         ) {
