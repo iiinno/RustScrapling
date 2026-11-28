@@ -137,7 +137,11 @@ pub struct RegexOptions {
 
 impl Default for RegexOptions {
     fn default() -> Self {
-        Self { replace_entities: true, clean_match: false, case_sensitive: true }
+        Self {
+            replace_entities: true,
+            clean_match: false,
+            case_sensitive: true,
+        }
     }
 }
 
@@ -165,7 +169,12 @@ impl<'dom> Selector<'dom> {
         } else {
             id
         };
-        Ok(Self { dom, node: SelectionNode::Node(id), url: "", raw_body: "" })
+        Ok(Self {
+            dom,
+            node: SelectionNode::Node(id),
+            url: "",
+            raw_body: "",
+        })
     }
 
     /// Attach the page URL used by `urljoin`.
@@ -179,7 +188,12 @@ impl<'dom> Selector<'dom> {
     }
 
     fn wrap(&self, node: SelectionNode) -> Self {
-        Self { dom: self.dom, node, url: self.url, raw_body: self.raw_body }
+        Self {
+            dom: self.dom,
+            node,
+            url: self.url,
+            raw_body: self.raw_body,
+        }
     }
 
     pub fn element_id(&self) -> Option<NodeId> {
@@ -275,7 +289,8 @@ impl<'dom> Selector<'dom> {
     }
 
     pub fn contains(&self, key: &str) -> bool {
-        self.element_id().is_some_and(|id| self.dom.attr(id, key).is_some())
+        self.element_id()
+            .is_some_and(|id| self.dom.attr(id, key).is_some())
     }
 
     pub fn css(&self, expression: &str) -> Result<Vec<Self>> {
@@ -344,7 +359,10 @@ impl<'dom> Selector<'dom> {
             return Vec::new();
         };
         let children = parent.children();
-        children.into_iter().filter(|child| child.node != self.node).collect()
+        children
+            .into_iter()
+            .filter(|child| child.node != self.node)
+            .collect()
     }
 
     /// Every element below this one, in document order (XPath `.//*`).
@@ -418,7 +436,10 @@ impl<'dom> Selector<'dom> {
         } else if !text.is_empty() {
             text
         } else {
-            let options = TextOptions { strip: true, ..Default::default() };
+            let options = TextOptions {
+                strip: true,
+                ..Default::default()
+            };
             let text = self.get_all_text(options);
             return self.json_from_text(&text);
         };
@@ -770,7 +791,9 @@ pub fn slice<T: Clone>(
     step: isize,
 ) -> Result<Vec<T>> {
     if step == 0 {
-        return Err(PublicSelectorError::Value("slice step cannot be zero".into()));
+        return Err(PublicSelectorError::Value(
+            "slice step cannot be zero".into(),
+        ));
     }
     let length = items.len() as i128;
     let step = step as i128;

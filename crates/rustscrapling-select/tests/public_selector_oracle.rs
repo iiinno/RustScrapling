@@ -51,7 +51,8 @@ fn describe(dom: &Dom, item: &Selector<'_>) -> Value {
 }
 
 fn describe_optional(dom: &Dom, item: Option<Selector<'_>>) -> Value {
-    item.as_ref().map_or(Value::Null, |item| describe(dom, item))
+    item.as_ref()
+        .map_or(Value::Null, |item| describe(dom, item))
 }
 
 fn pairs(value: &Value) -> Result<Vec<(String, String)>> {
@@ -264,7 +265,9 @@ fn execute(dom: &Dom, case: &Value) -> Result<Value> {
             };
             let separator = options["separator"].as_str().unwrap_or(defaults.separator);
             let strip = options["strip"].as_bool().unwrap_or(defaults.strip);
-            let valid_values = options["valid_values"].as_bool().unwrap_or(defaults.valid_values);
+            let valid_values = options["valid_values"]
+                .as_bool()
+                .unwrap_or(defaults.valid_values);
             let text = item.get_all_text(TextOptions {
                 separator,
                 strip,
@@ -393,5 +396,9 @@ fn compare_fixture(fixture_text: &str, oracle_variable: &str, results_variable: 
     let mut file = options.write(true).create_new(true).open(path).unwrap();
     let text = serde_json::to_string_pretty(&output).unwrap();
     file.write_all(text.as_bytes()).unwrap();
-    assert!(failures.is_empty(), "fixed oracle differences: {}", failures.join(", "));
+    assert!(
+        failures.is_empty(),
+        "fixed oracle differences: {}",
+        failures.join(", ")
+    );
 }

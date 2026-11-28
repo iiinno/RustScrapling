@@ -24,7 +24,13 @@ fn parse(html: &str) -> Dom {
 }
 
 fn parse_with_comments(html: &str) -> Dom {
-    parse_html(html, &CompatOptions { keep_comments: true }).expect("parse HTML")
+    parse_html(
+        html,
+        &CompatOptions {
+            keep_comments: true,
+        },
+    )
+    .expect("parse HTML")
 }
 
 fn page(dom: &Dom) -> Selector<'_> {
@@ -137,7 +143,10 @@ fn get_all_text_keeps_interleaved_text_nodes() {
     );
     let dom = parse(html);
     let main = first(&dom, "main");
-    let options = TextOptions { strip: true, ..Default::default() };
+    let options = TextOptions {
+        strip: true,
+        ..Default::default()
+    };
     let expected = "string1\nstring2\nstring3\nstring4\nstring5\nstring6\nstring7";
     assert_eq!(main.get_all_text(options), expected);
 }
@@ -153,11 +162,19 @@ fn get_all_text_keeps_text_after_comment() {
 fn get_all_text_honours_separator_ignore_tags_and_valid_values() {
     let dom = parse("<div><p>a</p><table><tr><td>Cell</td></tr></table></div>");
     let div = first(&dom, "div");
-    let separator_options = TextOptions { separator: " | ", strip: true, ..Default::default() };
+    let separator_options = TextOptions {
+        separator: " | ",
+        strip: true,
+        ..Default::default()
+    };
     let joined = div.get_all_text(separator_options);
     assert_eq!(joined, "a | Cell");
 
-    let stripped = TextOptions { ignore_tags: &["table"], strip: true, ..Default::default() };
+    let stripped = TextOptions {
+        ignore_tags: &["table"],
+        strip: true,
+        ..Default::default()
+    };
     let without_table = div.get_all_text(stripped);
     assert!(!without_table.contains("Cell"));
 }
@@ -296,7 +313,10 @@ fn find_ancestor_matches_upstream_cases() {
     let dom = parse(NESTED);
     let target = first(&dom, "#target");
     let card = target.find_ancestor(|element| element.has_class("card"));
-    assert_eq!(card.expect("card ancestor").getitem("id").unwrap(), "level3");
+    assert_eq!(
+        card.expect("card ancestor").getitem("id").unwrap(),
+        "level3"
+    );
 
     let missing = target.find_ancestor(|element| element.has_class("nonexistent-class"));
     assert!(missing.is_none());
@@ -382,7 +402,10 @@ fn find_all_matches_class_tokens() {
     assert_eq!(both.unwrap().len(), 3);
     let reversed = page.find_all(&[FindFilter::Tag("div")], &[("class", "stock hidden")]);
     assert_eq!(reversed.unwrap().len(), 3);
-    let missing = page.find_all(&[FindFilter::Tag("div")], &[("class", "hidden nonexistent")]);
+    let missing = page.find_all(
+        &[FindFilter::Tag("div")],
+        &[("class", "hidden nonexistent")],
+    );
     assert!(missing.unwrap().is_empty());
     let found = page.find(&[FindFilter::Tag("div")], &[("class", "stock")]);
     assert!(found.unwrap().is_some());
@@ -430,7 +453,10 @@ fn re_and_re_first_match_upstream_examples() {
     let found = price.re_first(RegexPattern::Text("[\\d]+"), RegexOptions::default());
     assert_eq!(found.unwrap().as_deref(), Some("5"));
 
-    let raw_options = RegexOptions { replace_entities: false, ..Default::default() };
+    let raw_options = RegexOptions {
+        replace_entities: false,
+        ..Default::default()
+    };
     let matches = price.re(RegexPattern::Text("(\\d+)"), raw_options);
     assert_eq!(matches.unwrap().len(), 1);
 
@@ -447,16 +473,27 @@ fn find_by_text_first_and_all() {
     let dom = parse(PRODUCTS);
     let root = dom.document_element().expect("document element");
 
-    let all_opts = FindByTextOpts { partial: true, first_match: false, ..Default::default() };
+    let all_opts = FindByTextOpts {
+        partial: true,
+        first_match: false,
+        ..Default::default()
+    };
     let partial = find_by_text(&dom, root, "In stock:", all_opts);
     assert_eq!(partial.len(), 2);
 
-    let first_opts = FindByTextOpts { partial: true, ..Default::default() };
+    let first_opts = FindByTextOpts {
+        partial: true,
+        ..Default::default()
+    };
     let one = find_by_text(&dom, root, "In stock:", first_opts);
     assert_eq!(one.len(), 1);
     assert_eq!(Selector::new(&dom, one[0]).unwrap().text(), "In stock: 5");
 
-    let exact_opts = FindByTextOpts { partial: false, first_match: false, ..Default::default() };
+    let exact_opts = FindByTextOpts {
+        partial: false,
+        first_match: false,
+        ..Default::default()
+    };
     let exact = find_by_text(&dom, root, "Out of stock", exact_opts);
     assert_eq!(exact.len(), 1);
 }
@@ -466,7 +503,10 @@ fn find_by_regex_first_and_all() {
     let dom = parse(PRODUCTS);
     let root = dom.document_element().expect("document element");
 
-    let all_opts = FindByRegexOpts { first_match: false, ..Default::default() };
+    let all_opts = FindByRegexOpts {
+        first_match: false,
+        ..Default::default()
+    };
     let all = find_by_regex(&dom, root, "In stock: [0-9]+", all_opts).unwrap();
     assert_eq!(all.len(), 2);
 
@@ -497,7 +537,9 @@ fn selectors_index_slice_and_properties() {
     assert_eq!(paragraphs.getitem(-1).expect("index -1").text(), "3");
     assert!(paragraphs.getitem(3).is_err());
 
-    let head = paragraphs.getitem_slice(Some(0), Some(2), 1).expect("slice");
+    let head = paragraphs
+        .getitem_slice(Some(0), Some(2), 1)
+        .expect("slice");
     assert_eq!(head.len(), 2);
     assert_eq!(head.last().expect("last of slice").text(), "2");
 
@@ -512,7 +554,10 @@ fn selectors_css_and_xpath_flatten() {
     let page = page(&dom);
     let blocks = Selectors::new(page.css("div").expect("divs"));
     assert_eq!(blocks.css("p").expect("css flatten").len(), 1);
-    assert_eq!(blocks.xpath(".//span", &[]).expect("xpath flatten").len(), 1);
+    assert_eq!(
+        blocks.xpath(".//span", &[]).expect("xpath flatten").len(),
+        1
+    );
     assert_eq!(blocks.xpath(".//missing", &[]).expect("empty").len(), 0);
 }
 
@@ -595,7 +640,10 @@ fn generated_selectors_keep_id_shortcuts() {
     let dom = parse(html);
     let page = page(&dom);
     let section = first(&dom, "#target");
-    assert_eq!(generate_css_selector(&dom, section.element_id().unwrap()).unwrap(), "#target");
+    assert_eq!(
+        generate_css_selector(&dom, section.element_id().unwrap()).unwrap(),
+        "#target"
+    );
     assert_eq!(
         generate_full_css_selector(&dom, section.element_id().unwrap()).unwrap(),
         "body > #target"
@@ -611,12 +659,18 @@ fn generated_selectors_keep_id_shortcuts() {
 
     let paragraph = first(&dom, "#target > p:first-of-type");
     let id = paragraph.element_id().unwrap();
-    assert_eq!(generate_css_selector(&dom, id).unwrap(), "#target > p:nth-of-type(1)");
+    assert_eq!(
+        generate_css_selector(&dom, id).unwrap(),
+        "#target > p:nth-of-type(1)"
+    );
     assert_eq!(
         generate_full_css_selector(&dom, id).unwrap(),
         "body > #target > p:nth-of-type(1)"
     );
-    assert_eq!(generate_xpath_selector(&dom, id).unwrap(), "//*[@id='target']/p[1]");
+    assert_eq!(
+        generate_xpath_selector(&dom, id).unwrap(),
+        "//*[@id='target']/p[1]"
+    );
     let full_xpath = generate_full_xpath_selector(&dom, id).unwrap();
     assert_eq!(full_xpath, "//body/*[@id='target']/p[1]");
 
@@ -663,7 +717,13 @@ fn css_to_xpath_matches_cssselect_output() {
         assert_eq!(css_to_xpath(query).expect(query), expected, "css {query}");
     }
 
-    for unsupported in ["", "p:first-child", "a[href^=\"x\"]", "a[href~=\"x\"]", "::before"] {
+    for unsupported in [
+        "",
+        "p:first-child",
+        "a[href^=\"x\"]",
+        "a[href~=\"x\"]",
+        "::before",
+    ] {
         assert!(
             css_to_xpath(unsupported).is_err(),
             "{unsupported} should be reported as unsupported"

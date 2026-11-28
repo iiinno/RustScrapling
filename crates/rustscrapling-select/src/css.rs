@@ -96,11 +96,7 @@ pub fn css(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<Selection>> {
         .collect())
 }
 
-pub(crate) fn select_nodes(
-    dom: &Dom,
-    scope: NodeId,
-    selector: &str,
-) -> Result<Vec<SelectionNode>> {
+pub(crate) fn select_nodes(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<SelectionNode>> {
     let (groups, pseudo) = parse(selector)?;
     let mut out: Vec<SelectionNode> = Vec::new();
     let mut seen: Vec<NodeId> = Vec::new();
@@ -442,9 +438,10 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                         }
                         if self.pos > start {
-                            let codepoint = self.src[start..self.pos].iter().fold(0, |value, byte| {
-                                value * 16 + (*byte as char).to_digit(16).unwrap()
-                            });
+                            let codepoint =
+                                self.src[start..self.pos].iter().fold(0, |value, byte| {
+                                    value * 16 + (*byte as char).to_digit(16).unwrap()
+                                });
                             out.push(if codepoint == 0 {
                                 '\u{fffd}'
                             } else {

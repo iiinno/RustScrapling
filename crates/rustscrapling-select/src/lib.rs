@@ -11,8 +11,8 @@ pub mod translator;
 pub mod xpath;
 
 pub use public_selector::{
-    Attributes, FindFilter, PublicSelectorError, RegexOptions, RegexPattern, Selector,
-    Selectors, TextOptions,
+    Attributes, FindFilter, PublicSelectorError, RegexOptions, RegexPattern, Selector, Selectors,
+    TextOptions,
 };
 pub use translator::css_to_xpath;
 

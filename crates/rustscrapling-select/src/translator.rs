@@ -176,7 +176,9 @@ fn parse_compound(chars: &mut [char], pos: &mut usize) -> Result<Compound> {
             '#' => {
                 *pos += 1;
                 let id = read_ident(chars, pos)?;
-                compound.conditions.push(format!("@id = {}", xpath_literal(&id)));
+                compound
+                    .conditions
+                    .push(format!("@id = {}", xpath_literal(&id)));
             }
             '.' => {
                 *pos += 1;
@@ -214,7 +216,9 @@ fn parse_compound(chars: &mut [char], pos: &mut usize) -> Result<Compound> {
         && compound.conditions.is_empty()
         && !compound.text;
     if empty {
-        return Err(SelectError::Type("css_to_xpath: empty compound selector".to_owned()));
+        return Err(SelectError::Type(
+            "css_to_xpath: empty compound selector".to_owned(),
+        ));
     }
     Ok(compound)
 }
@@ -352,6 +356,9 @@ fn xpath_literal(value: &str) -> String {
     if !value.contains('"') {
         return format!("\"{value}\"");
     }
-    let pieces: Vec<String> = value.split('\'').map(|piece| format!("'{piece}'")).collect();
+    let pieces: Vec<String> = value
+        .split('\'')
+        .map(|piece| format!("'{piece}'"))
+        .collect();
     format!("concat({})", pieces.join(", \"'\", "))
 }

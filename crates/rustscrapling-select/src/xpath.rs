@@ -878,7 +878,7 @@ pub(crate) fn select_nodes(
                 XNode::Node(id) => SelectionNode::Node(*id),
                 XNode::Attr(owner, idx) => {
                     SelectionNode::Attribute(*owner, dom.node(*owner).attrs[*idx].0.clone())
-                },
+                }
             })
             .collect()),
         other => Err(SelectError::Type(format!(
