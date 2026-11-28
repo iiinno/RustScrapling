@@ -68,8 +68,12 @@ pub struct RequestOptions {
     #[arg(long)]
     pub data: Option<String>,
     /// Chrome/Chromium executable. A private temporary profile is created.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "obscura_path")]
     pub chrome_path: Option<PathBuf>,
+    /// Obscura executable. `obscura serve --stealth` is started on a private
+    /// loopback port for this run and stopped afterwards.
+    #[arg(long)]
+    pub obscura_path: Option<PathBuf>,
     /// Attach to an existing browser-level CDP websocket (ws://.../devtools/browser/...).
     #[arg(long)]
     pub cdp_url: Option<String>,
@@ -116,6 +120,7 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.no_redirects
         && options.ca_bundle.is_none()
         && options.chrome_path.is_none()
+        && options.obscura_path.is_none()
         && options.cdp_url.is_none()
         && options.data.is_none()
 }
@@ -263,23 +268,28 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
         let mut fetcher = Fetcher::new(client, FetchPolicy::default());
-        if let Some(backend) = CdpBackend::new(
+        let backend = CdpBackend::new(
             options.chrome_path.clone(),
+            options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
-        ) {
-            fetcher = fetcher.with_browser(backend);
+        );
+        if let Some(backend) = &backend {
+            fetcher = fetcher.with_browser(backend.clone());
         }
-        fetcher
-            .fetch(HttpRequest::get(target), tier)
-            .await
-            .map_err(|e| {
-                error(
-                    &format!("{:?}", e.kind).to_ascii_lowercase(),
-                    &e.message,
-                    &e.hint,
-                )
-            })
+        let result = fetcher.fetch(HttpRequest::get(target), tier).await;
+        // Stop a launched Obscura/Chrome and remove its temporary profile
+        // before returning; dropping alone would leave the directory behind.
+        if let Some(backend) = &backend {
+            backend.shutdown().await;
+        }
+        result.map_err(|e| {
+            error(
+                &format!("{:?}", e.kind).to_ascii_lowercase(),
+                &e.message,
+                &e.hint,
+            )
+        })
     })?;
     if !response.success() {
         return Err(error(

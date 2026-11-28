@@ -43,6 +43,27 @@ impl LaunchOptions {
     }
 }
 
+/// Options for launching an Obscura (`obscura serve`) CDP server.
+#[derive(Debug, Clone)]
+pub struct ObscuraOptions {
+    pub obscura_path: PathBuf,
+    /// Passed to `obscura serve --proxy`.
+    pub proxy: Option<String>,
+    /// `--stealth`: consistent fingerprint, plus TLS impersonation and
+    /// tracker blocking when Obscura was built with the `stealth` feature.
+    pub stealth: bool,
+}
+
+impl ObscuraOptions {
+    pub fn new(obscura_path: impl Into<PathBuf>) -> Self {
+        Self {
+            obscura_path: obscura_path.into(),
+            proxy: None,
+            stealth: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BrowserGetOptions {
     pub navigation_timeout: Duration,
@@ -76,12 +97,17 @@ pub struct NetworkRecord {
 }
 
 const MAX_NETWORK_RECORDS: usize = 128;
+/// Document responses kept outside the bounded ring, so a burst of
+/// sub-resource events (Obscura reports them all at once after load) cannot
+/// evict the navigation's own status and headers.
+const MAX_DOCUMENT_RECORDS: usize = 16;
 const MAX_NETWORK_BODY_BYTES: usize = 64 * 1024;
 const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct NetworkCapture {
     records: VecDeque<NetworkRecord>,
+    documents: VecDeque<NetworkRecord>,
     finished: HashSet<String>,
     sensitive: HashSet<String>,
     ready: VecDeque<String>,
@@ -90,6 +116,7 @@ struct NetworkCapture {
 impl NetworkCapture {
     fn clear(&mut self) {
         self.records.clear();
+        self.documents.clear();
         self.finished.clear();
         self.sensitive.clear();
         self.ready.clear();
@@ -140,7 +167,14 @@ impl NetworkCapture {
                         self.ready.retain(|ready| ready != &old);
                     }
                 }
-                self.records.push_back(record_network(event));
+                let record = record_network(event);
+                if record.resource_type.as_deref() == Some("Document") {
+                    if self.documents.len() == MAX_DOCUMENT_RECORDS {
+                        self.documents.pop_front();
+                    }
+                    self.documents.push_back(record.clone());
+                }
+                self.records.push_back(record);
             }
             "Network.loadingFinished" => {
                 let Some(id) = id else {
@@ -312,25 +346,8 @@ impl BrowserClient {
                 options.chrome_path.display()
             )));
         }
-        if options.proxy.as_ref().is_some_and(|proxy| {
-            proxy.contains('@')
-                || proxy
-                    .chars()
-                    .any(|ch| ch.is_control() || ch.is_whitespace())
-        }) {
-            return Err(BrowserError::InvalidArgument(
-                "proxy must be a non-authenticated host:port or proxy URL".into(),
-            ));
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let profile =
-            std::env::temp_dir().join(format!("rustscrapling-cdp-{}-{nanos}", std::process::id()));
-        tokio::fs::create_dir(&profile)
-            .await
-            .map_err(|e| BrowserError::Io(e.to_string()))?;
+        validate_proxy(options.proxy.as_deref())?;
+        let profile = private_temp_dir().await?;
         let mut cmd = Command::new(&options.chrome_path);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
             .arg("--remote-debugging-port=0")
@@ -352,6 +369,7 @@ impl BrowserClient {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        die_with_parent(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| BrowserError::Io(e.to_string()))?;
         let endpoint = match read_debugging_endpoint(&profile, &mut child).await {
             Ok(endpoint) => endpoint,
@@ -363,6 +381,66 @@ impl BrowserClient {
         };
         let connection = match Connection::connect(&endpoint).await {
             Ok(connection) => connection,
+            Err(error) => {
+                let _ = child.kill().await;
+                let _ = tokio::fs::remove_dir_all(&profile).await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            connection,
+            endpoint,
+            default_page: Mutex::new(None),
+            owned_child: Some(child),
+            owned_profile: Some(profile),
+        })
+    }
+
+    /// Launch `obscura serve` on a kernel-assigned loopback port with a
+    /// private temporary storage directory. The server is killed when the
+    /// client is shut down or dropped.
+    pub async fn launch_obscura(options: ObscuraOptions) -> Result<Self, BrowserError> {
+        if !options.obscura_path.is_file() {
+            return Err(BrowserError::InvalidArgument(format!(
+                "Obscura executable not found: {}",
+                options.obscura_path.display()
+            )));
+        }
+        validate_proxy(options.proxy.as_deref())?;
+        let profile = private_temp_dir().await?;
+        let storage = profile.join("storage");
+        let ready = profile.join("ready.json");
+        let mut cmd = Command::new(&options.obscura_path);
+        if options.stealth {
+            cmd.arg("--stealth");
+        }
+        cmd.arg("serve")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg("0")
+            .arg("--quiet")
+            .arg("--storage-dir")
+            .arg(&storage)
+            .arg("--ready-file")
+            .arg(&ready)
+            .kill_on_drop(true);
+        if let Some(proxy) = &options.proxy {
+            cmd.arg("--proxy").arg(proxy);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        die_with_parent(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| BrowserError::Io(e.to_string()))?;
+        let connected = async {
+            let endpoint = read_obscura_ready_file(&ready, &mut child).await?;
+            let connection = Connection::connect(&endpoint).await?;
+            Ok::<_, BrowserError>((endpoint, connection))
+        }
+        .await;
+        let (endpoint, connection) = match connected {
+            Ok(pair) => pair,
             Err(error) => {
                 let _ = child.kill().await;
                 let _ = tokio::fs::remove_dir_all(&profile).await;
@@ -444,19 +522,13 @@ impl BrowserClient {
         } else {
             Vec::new()
         };
+        let documents = tab.document_responses().await;
         let matching_url = redact_network_url(&final_url);
-        let response = network
+        let response = documents
             .iter()
             .rev()
-            .find(|entry| {
-                entry.resource_type.as_deref() == Some("Document") && entry.url == matching_url
-            })
-            .or_else(|| {
-                network
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.resource_type.as_deref() == Some("Document"))
-            });
+            .find(|entry| entry.url == matching_url)
+            .or_else(|| documents.last());
         let status = response.and_then(|entry| entry.status);
         let headers = response
             .map(|entry| entry.headers.clone())
@@ -1309,8 +1381,23 @@ impl BrowserPage {
         self.refresh_network().await;
         let mut state = self.network.lock().await;
         let records = state.records.drain(..).collect();
+        // Document responses stay until the next navigation, for `get`.
+        let documents = std::mem::take(&mut state.documents);
         state.clear();
+        state.documents = documents;
         records
+    }
+
+    /// Document responses since the last navigation, oldest first. Unlike
+    /// `take_network`, these are never evicted by sub-resource traffic.
+    async fn document_responses(&self) -> Vec<NetworkRecord> {
+        self.network
+            .lock()
+            .await
+            .documents
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Explicit JavaScript evaluation, never called from `get`/`source`.
@@ -1674,6 +1761,98 @@ pub fn detect_block(
     None
 }
 
+/// `kill_on_drop` only runs when this process unwinds normally. A caller's
+/// timeout (SIGTERM/SIGKILL) would otherwise orphan the browser, so on Linux
+/// the kernel kills it when the spawning thread exits. Browsers are spawned
+/// from runtime worker or main threads, which live as long as the client.
+fn die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: the closure runs between fork and exec and only makes
+        // async-signal-safe calls (prctl, getppid, _exit).
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have died before prctl took effect.
+                if libc::getppid() as u32 != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
+fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
+    if proxy.is_some_and(|proxy| {
+        proxy.contains('@')
+            || proxy
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+    }) {
+        return Err(BrowserError::InvalidArgument(
+            "proxy must be a non-authenticated host:port or proxy URL".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn private_temp_dir() -> Result<PathBuf, BrowserError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("rustscrapling-cdp-{}-{nanos}", std::process::id()));
+    tokio::fs::create_dir(&dir)
+        .await
+        .map_err(|e| BrowserError::Io(e.to_string()))?;
+    Ok(dir)
+}
+
+/// `obscura serve --ready-file` atomically writes
+/// `{"pid":..,"host":"127.0.0.1","port":N,"websocket_path":"/devtools/browser"}`
+/// once V8 is initialized and the port is bound.
+async fn read_obscura_ready_file(path: &Path, child: &mut Child) -> Result<String, BrowserError> {
+    for _ in 0..150 {
+        if let Ok(contents) = tokio::fs::read_to_string(path).await {
+            if let Some(endpoint) = parse_obscura_ready(&contents) {
+                return Ok(endpoint);
+            }
+        }
+        if child
+            .try_wait()
+            .map_err(|e| BrowserError::Io(e.to_string()))?
+            .is_some()
+        {
+            return Err(BrowserError::Io(
+                "Obscura exited before opening a CDP port".into(),
+            ));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Err(BrowserError::Timeout("Obscura ready file".into()))
+}
+
+fn parse_obscura_ready(contents: &str) -> Option<String> {
+    let ready: Value = serde_json::from_str(contents).ok()?;
+    let port = u16::try_from(ready.get("port")?.as_u64()?).ok()?;
+    let path = ready
+        .get("websocket_path")
+        .and_then(Value::as_str)
+        .unwrap_or("/devtools/browser");
+    if port == 0 || !path.starts_with("/devtools/browser") {
+        return None;
+    }
+    // Always connect over loopback; the server was told to bind there.
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
 async fn read_debugging_endpoint(
     profile: &Path,
     child: &mut Child,
@@ -1727,6 +1906,7 @@ mod tests {
             });
         }
         assert_eq!(capture.records.len(), MAX_NETWORK_RECORDS);
+        assert!(capture.documents.len() <= MAX_DOCUMENT_RECORDS);
         assert_eq!(capture.ready.len(), MAX_NETWORK_RECORDS);
         assert!(!capture.finished.contains("id-0"));
         assert_eq!(
@@ -1789,6 +1969,49 @@ mod tests {
             "https://example.test/api"
         );
         assert!(sanitized_api_body("Bearer secret", Some("text/plain")).is_none());
+    }
+
+    #[test]
+    fn document_response_survives_subresource_burst() {
+        let mut capture = NetworkCapture::default();
+        let response = |id: String, kind: &str, url: String| CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("session-a".into()),
+            params: json!({"requestId":id,"type":kind,
+                "response":{"url":url,"status":200,"headers":{}}}),
+        };
+        capture.observe(&response(
+            "doc".into(),
+            "Document",
+            "https://example.test/".into(),
+        ));
+        for number in 0..(MAX_NETWORK_RECORDS * 3) {
+            capture.observe(&response(
+                format!("img-{number}"),
+                "Image",
+                format!("https://example.test/{number}.png"),
+            ));
+        }
+        assert!(capture
+            .records
+            .iter()
+            .all(|r| r.resource_type.as_deref() != Some("Document")));
+        assert_eq!(capture.documents.len(), 1);
+        assert_eq!(capture.documents[0].status, Some(200));
+        assert_eq!(capture.documents[0].url, "https://example.test/");
+    }
+
+    #[test]
+    fn obscura_ready_file_is_parsed() {
+        assert_eq!(
+            parse_obscura_ready(
+                r#"{"pid":1,"host":"127.0.0.1","port":42619,"websocket_path":"/devtools/browser"}"#
+            )
+            .as_deref(),
+            Some("ws://127.0.0.1:42619/devtools/browser")
+        );
+        assert!(parse_obscura_ready(r#"{"port":0}"#).is_none());
+        assert!(parse_obscura_ready("{\"po").is_none());
     }
 
     #[test]

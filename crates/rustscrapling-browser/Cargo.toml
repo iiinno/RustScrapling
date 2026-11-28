@@ -13,3 +13,6 @@ serde_json = { workspace = true }
 tokio = { version = "1", features = ["process", "io-util", "net", "sync", "time", "macros", "rt-multi-thread", "fs"] }
 tokio-tungstenite = { version = "0.27", features = ["connect", "rustls-tls-webpki-roots"] }
 url = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

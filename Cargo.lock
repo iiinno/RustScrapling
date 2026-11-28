@@ -2272,6 +2272,7 @@ dependencies = [
  "chromiumoxide_cdp",
  "chromiumoxide_types",
  "futures-util",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

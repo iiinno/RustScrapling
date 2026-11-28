@@ -3,6 +3,11 @@ name: RustScrapling verification
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -45,6 +50,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev \
             pkg-config libxml2-dev nasm
+      - name: Install Obscura headless browser (pinned release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OBSCURA_VERSION: v0.2.7
+        run: |
+          mkdir -p "$RUNNER_TEMP/obscura"
+          gh release download "$OBSCURA_VERSION" -R h4ckf0r0day/obscura \
+            -p 'obscura-x86_64-linux-stealth.tar.gz' -D "$RUNNER_TEMP/obscura"
+          tar -xzf "$RUNNER_TEMP/obscura/obscura-x86_64-linux-stealth.tar.gz" -C "$RUNNER_TEMP/obscura"
+          bin="$(find "$RUNNER_TEMP/obscura" -type f -name obscura -perm -u+x | head -n1)"
+          test -n "$bin"
+          "$bin" --version
+          echo "RUSTSCRAPLING_OBSCURA_PATH=$bin" >> "$GITHUB_ENV"
       - name: Install Rust stable components
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Check formatting
@@ -57,3 +75,13 @@ jobs:
         run: cargo +stable build -p rustscrapling-cli --locked
       - name: Localhost-only end-to-end smoke test
         run: python3 tests/e2e_local.py target/debug/rustscrapling
+      - name: Obscura browser fetch against localhost
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          printf '<html><body><main><h1>Obscura E2E</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered-by-js"</script></main></body></html>' > "$RUNNER_TEMP/site/index.html"
+          python3 -m http.server 18765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
+          sleep 1
+          out="$(timeout 120 target/debug/rustscrapling fetch http://127.0.0.1:18765/ --obscura-path "$RUSTSCRAPLING_OBSCURA_PATH" --format md)"
+          echo "$out"
+          echo "$out" | grep -q "Obscura E2E"
+          echo "$out" | grep -q "rendered-by-js"
