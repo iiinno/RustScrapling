@@ -48,28 +48,20 @@ fn obscura_binary() -> Option<PathBuf> {
     Some(path)
 }
 
-/// One page on loopback that echoes the `Accept-Language` header, so the
-/// locale the browser sends is observable without a second JavaScript call.
+/// One page that writes `navigator.language` into the DOM, so the locale the
+/// page really sees is observable from the fetched body.
 async fn serve() -> u16 {
+    const BODY: &str = "<!doctype html><html><body><p id=\"lang\"></p><script>document.getElementById('lang').textContent = navigator.language;</script></body></html>";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 8192];
-                let size = stream.read(&mut buffer).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..size]).to_string();
-                let language = request
-                    .lines()
-                    .find(|line| line.to_ascii_lowercase().starts_with("accept-language:"))
-                    .map(|line| line["accept-language:".len()..].trim().to_owned())
-                    .unwrap_or_default();
-                let body = format!(
-                    "<!doctype html><html><body><p id=\"lang\">{language}</p></body></html>"
-                );
+                let _ = stream.read(&mut buffer).await;
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                    BODY.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
             });
