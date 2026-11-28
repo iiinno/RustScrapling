@@ -4,7 +4,7 @@
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,14 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 mod cache;
+mod links;
+mod scheduler;
 mod templates;
+pub use links::{canonical_url, LinkExtractor, LinkExtractorConfig, ProcessFn, IGNORED_EXTENSIONS};
+pub use scheduler::{
+    CrawlStrategy, FingerprintOptions, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
+    SchedulerSnapshot,
+};
 pub use templates::CrawlTemplate;
 
 pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<FetchPage, String>> + Send + 'a>>;
@@ -45,6 +52,16 @@ impl std::fmt::Display for SpiderFetchError {
 }
 
 impl std::error::Error for SpiderFetchError {}
+
+/// Upstream `BLOCKED_CODES`: statuses that signal a blocked or throttled
+/// response rather than a usable page.
+pub const BLOCKED_CODES: [u16; 9] = [401, 403, 407, 429, 444, 500, 502, 503, 504];
+
+/// Upstream `Spider.is_blocked` default detection. The parser hook can replace
+/// it for a crawl that needs custom detection.
+pub fn blocked_status(status: u16) -> bool {
+    BLOCKED_CODES.contains(&status)
+}
 
 pub type RequestFetchFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchPage, SpiderFetchError>> + Send + 'a>>;
@@ -189,6 +206,22 @@ pub struct CrawlSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub development_cache_dir: Option<PathBuf>,
     pub crawldir: Option<PathBuf>,
+    /// Duplicate-filter identity: also fingerprint cookies and metadata
+    /// (upstream `fp_include_kwargs`).
+    pub fp_include_kwargs: bool,
+    /// Duplicate-filter identity: also fingerprint headers (upstream
+    /// `fp_include_headers`). Enabled by default so requests that differ only in
+    /// headers stay distinct, which legacy RustScrapling crawl state assumed.
+    pub fp_include_headers: bool,
+    /// Duplicate-filter identity: keep URL fragments (upstream
+    /// `fp_keep_fragments`).
+    pub fp_keep_fragments: bool,
+    /// Queue order for equal priorities (upstream `crawl_strategy`).
+    pub crawl_strategy: CrawlStrategy,
+    /// How often a blocked response may be retried (upstream
+    /// `max_blocked_retries`, whose default is 3). 0 keeps the previous
+    /// behaviour of never retrying, so existing specifications are unchanged.
+    pub max_blocked_retries: u32,
 }
 
 impl Default for CrawlSpec {
@@ -209,11 +242,25 @@ impl Default for CrawlSpec {
             persist_sensitive_requests: false,
             development_cache_dir: None,
             crawldir: None,
+            fp_include_kwargs: false,
+            fp_include_headers: true,
+            fp_keep_fragments: false,
+            crawl_strategy: CrawlStrategy::Bfs,
+            max_blocked_retries: 0,
         }
     }
 }
 
 impl CrawlSpec {
+    /// Fingerprint options for the scheduler's duplicate filter.
+    pub fn fingerprint_options(&self) -> FingerprintOptions {
+        FingerprintOptions {
+            include_kwargs: self.fp_include_kwargs,
+            include_headers: self.fp_include_headers,
+            keep_fragments: self.fp_keep_fragments,
+        }
+    }
+
     pub fn from_toml(text: &str) -> Result<Self, String> {
         let spec: Self = toml::from_str(text).map_err(|e| format!("invalid crawler TOML: {e}"))?;
         spec.validate()?;
@@ -266,6 +313,10 @@ impl CrawlSpec {
 struct LinkRules {
     allow: Vec<regex::Regex>,
     deny: Vec<regex::Regex>,
+    /// Upstream `LinkExtractor` used for followed HTML links. It adds the
+    /// ignored-extension filter, canonicalization and HTML5 whitespace
+    /// stripping on top of the allow/deny patterns.
+    extractor: LinkExtractor,
 }
 
 impl LinkRules {
@@ -281,9 +332,16 @@ impl LinkRules {
                 })
                 .collect::<Result<Vec<_>, String>>()
         };
+        let extractor = LinkExtractor::new(LinkExtractorConfig {
+            allow: spec.link_allow.clone(),
+            deny: spec.link_deny.clone(),
+            ..LinkExtractorConfig::default()
+        })
+        .map_err(|err| err.to_string())?;
         Ok(Self {
             allow: compile(&spec.link_allow)?,
             deny: compile(&spec.link_deny)?,
+            extractor,
         })
     }
 
@@ -291,6 +349,10 @@ impl LinkRules {
         let raw = url.as_str();
         (self.allow.is_empty() || self.allow.iter().any(|rule| rule.is_match(raw)))
             && !self.deny.iter().any(|rule| rule.is_match(raw))
+    }
+
+    fn extractor(&self) -> &LinkExtractor {
+        &self.extractor
     }
 }
 
@@ -336,6 +398,10 @@ pub struct SpiderRequest {
     /// Request cookies sent as a `Cookie` header (upstream `cookies`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cookies: BTreeMap<String, String>,
+    /// How often this request was already retried after a blocked response
+    /// (upstream `Request._retry_count`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retry_count: u32,
 }
 
 impl std::fmt::Debug for SpiderRequest {
@@ -350,6 +416,7 @@ impl std::fmt::Debug for SpiderRequest {
             .field("meta_keys", &self.meta.keys().collect::<Vec<_>>())
             .field("dont_filter", &self.dont_filter)
             .field("cookie_names", &self.cookies.keys().collect::<Vec<_>>())
+            .field("retry_count", &self.retry_count)
             .finish()
     }
 }
@@ -360,6 +427,10 @@ fn default_request_method() -> String {
 
 fn is_zero_priority(priority: &i32) -> bool {
     *priority == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 impl SpiderRequest {
@@ -374,7 +445,78 @@ impl SpiderRequest {
             meta: serde_json::Map::new(),
             dont_filter: false,
             cookies: BTreeMap::new(),
+            retry_count: 0,
         }
+    }
+
+    /// Upstream `Request.copy`: an independent copy, keeping retry state.
+    pub fn copy(&self) -> Self {
+        self.clone()
+    }
+
+    /// Upstream `Request.domain`: the network location of the URL, including a
+    /// non-default port. `None` when the URL cannot be parsed.
+    pub fn domain(&self) -> Option<String> {
+        let url = Url::parse(&self.url).ok()?;
+        let host = url.host_str()?;
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
+    }
+
+    /// Upstream `Request.update_fingerprint`: the identity used by the
+    /// duplicate filter. RustScrapling does not cache the digest (upstream
+    /// keeps it in `_fp`), so a request stays plain serializable state.
+    ///
+    /// `kwargs` is the Rust analogue of upstream `_session_kwargs`: cookies and
+    /// metadata are the only per-request extras the crawler keeps.
+    pub fn update_fingerprint(&self, options: FingerprintOptions) -> String {
+        let url = canonical_url(&self.url, options.keep_fragments)
+            .unwrap_or_else(|| self.url.clone());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rustscrapling-spider-fingerprint-v1\0");
+        let mut field = |value: &[u8]| {
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(value);
+        };
+        // No session manager: every request uses the same empty session id.
+        field(b"");
+        field(self.body.as_deref().unwrap_or_default());
+        field(self.method.to_ascii_uppercase().as_bytes());
+        field(url.as_bytes());
+        if options.include_kwargs {
+            let mut kwargs: Vec<String> = self
+                .cookies
+                .iter()
+                .map(|(name, value)| format!("cookie.{name}={value}"))
+                .collect();
+            if !self.meta.is_empty() {
+                kwargs.push(format!(
+                    "meta={}",
+                    serde_json::to_string(&self.meta).unwrap_or_default()
+                ));
+            }
+            kwargs.sort();
+            field(&(kwargs.len() as u64).to_le_bytes());
+            for entry in &kwargs {
+                field(entry.as_bytes());
+            }
+        }
+        if options.include_headers {
+            let mut headers: Vec<(String, &str)> = self
+                .headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+                .collect();
+            headers.sort_unstable();
+            field(&(headers.len() as u64).to_le_bytes());
+            for (name, value) in &headers {
+                field(name.as_bytes());
+                field(value.as_bytes());
+            }
+        }
+        hasher.finalize().to_hex().to_string()
     }
 
     /// Parser callback to run for the response.
@@ -418,6 +560,12 @@ impl SpiderRequest {
         self
     }
 
+    /// Mark how often this request was retried (upstream `_retry_count`).
+    pub fn retry_count(mut self, retry_count: u32) -> Self {
+        self.retry_count = retry_count;
+        self
+    }
+
     /// The priority is a scheduler hint; it cannot change HTTP identity.
     fn is_plain_get_transport(&self) -> bool {
         self.method == "GET"
@@ -434,6 +582,7 @@ impl SpiderRequest {
             && self.callback.is_none()
             && self.meta.is_empty()
             && !self.dont_filter
+            && self.retry_count == 0
     }
 
     /// Fold `cookies` into a `Cookie` header for the transport layer.
@@ -529,6 +678,9 @@ pub enum SpiderOutput {
 pub type ParseFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<SpiderOutput>, String>> + Send + 'a>>;
 
+/// Lifecycle hook future, used by `on_start` and `on_close`.
+pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
 /// User-defined asynchronous extraction logic. It runs on successful pages
 /// after fetching, and may use `page.body`, `page.url` and `page.depth`.
 /// Returned requests enter the existing bounded scheduler, including robots,
@@ -549,6 +701,31 @@ pub trait SpiderParser: Send + Sync {
     /// Upstream `on_scraped_item`: transform an item or drop it (`None`).
     fn on_scraped_item(&self, item: serde_json::Value) -> Option<serde_json::Value> {
         Some(item)
+    }
+
+    /// Upstream `Spider.on_start`: called once before crawling, with `resuming`
+    /// set when the run continues from a checkpoint instead of `start_urls`.
+    fn on_start<'a>(&'a self, resuming: bool) -> HookFuture<'a> {
+        let _ = resuming;
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Upstream `Spider.on_close`: called once when the crawl ends, including
+    /// when it stops early or a hook fails.
+    fn on_close<'a>(&'a self) -> HookFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Upstream `Spider.is_blocked`: does this response status look blocked?
+    fn is_blocked(&self, status: u16) -> bool {
+        blocked_status(status)
+    }
+
+    /// Upstream `Spider.retry_blocked_request`: adjust a blocked request before
+    /// it is requeued. The default keeps the engine-prepared request as-is.
+    fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
+        let _ = status;
+        request
     }
 }
 
@@ -621,10 +798,114 @@ pub struct CrawlSummary {
     /// Parser callbacks that returned an error (handed to `on_error`).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub parse_errors: usize,
+    /// Items kept after `on_scraped_item` (upstream `items_scraped`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub items_scraped: usize,
+    /// Items dropped by `on_scraped_item` returning `None` (upstream
+    /// `items_dropped`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub items_dropped: usize,
+    /// Requests answered with a blocked status (upstream
+    /// `blocked_requests_count`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub blocked_requests: usize,
+    /// Blocked requests requeued for another attempt.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub retries: usize,
+    /// Requests filtered because their host was not allowed (upstream
+    /// `offsite_requests_count`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub offsite_requests: usize,
+    /// Requests refused by robots.txt (upstream `robots_disallowed_count`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub robots_disallowed: usize,
+    /// True when the crawl stopped because of [`CrawlControl::request_pause`]
+    /// and a checkpoint holds the remaining work.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
+}
+
+/// Upstream `CrawlResult`: the crawl statistics, the scraped items and whether
+/// the run was paused instead of completed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CrawlResult {
+    pub summary: CrawlSummary,
+    pub items: Vec<serde_json::Value>,
+    pub paused: bool,
+}
+
+impl CrawlResult {
+    /// Upstream `CrawlResult.completed`: true when the crawl finished normally.
+    pub fn completed(&self) -> bool {
+        !self.paused
+    }
+
+    /// Upstream `CrawlResult.__len__`.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Upstream `CrawlResult.__iter__`.
+    pub fn iter(&self) -> std::slice::Iter<'_, serde_json::Value> {
+        self.items.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a CrawlResult {
+    type Item = &'a serde_json::Value;
+    type IntoIter = std::slice::Iter<'a, serde_json::Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+/// Graceful-pause handle for a running crawl, mirroring upstream
+/// `CrawlerEngine.request_pause`. The first call lets in-flight requests finish
+/// and asks for a checkpoint; a second call stops immediately.
+#[derive(Clone, Debug, Default)]
+pub struct CrawlControl {
+    state: Arc<CrawlControlState>,
+}
+
+#[derive(Debug, Default)]
+struct CrawlControlState {
+    pause: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl CrawlControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// First call: graceful pause once in-flight requests finish. Second call:
+    /// force an immediate stop. Further calls are no-ops.
+    pub fn request_pause(&self) {
+        use std::sync::atomic::Ordering;
+        if self.state.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.state.pause.swap(true, Ordering::SeqCst) {
+            self.state.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn pause_requested(&self) -> bool {
+        self.state.pause.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn force_stop(&self) -> bool {
+        self.state.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// A separate start gate for each host. Never hold it across HTTP I/O.
@@ -706,10 +987,6 @@ fn valid_url(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn key(url: &str) -> String {
-    blake3::hash(url.as_bytes()).to_hex().to_string()
-}
-
 const MAX_RESERVED_REQUEST_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 fn request_payload_bytes(request: &SpiderRequest) -> usize {
@@ -732,41 +1009,6 @@ fn request_payload_bytes(request: &SpiderRequest) -> usize {
         .saturating_add(request.body.as_ref().map_or(0, Vec::len))
         .saturating_add(cookies)
         .saturating_add(meta)
-}
-
-/// Preserve the legacy GET digest while distinguishing requests with a
-/// different method, body or headers. Priority is intentionally excluded.
-fn request_key(request: &SpiderRequest) -> String {
-    if request.method == "GET" && request.headers.is_empty() && request.body.is_none() {
-        return key(&request.url);
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"rustscrapling-spider-request-v1\0");
-    let mut field = |value: &[u8]| {
-        hasher.update(&(value.len() as u64).to_le_bytes());
-        hasher.update(value);
-    };
-    field(request.method.to_ascii_uppercase().as_bytes());
-    field(request.url.as_bytes());
-    field(&(request.headers.len() as u64).to_le_bytes());
-    let mut headers: Vec<_> = request
-        .headers
-        .iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value))
-        .collect();
-    headers.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    for (name, value) in &headers {
-        field(name.as_bytes());
-        field(value.as_bytes());
-    }
-    // Like upstream `Request.update_fingerprint`, cookies (session kwargs)
-    // are not part of the duplicate-filter identity.
-    // Disambiguate absent body from a present zero-length body.
-    field(if request.body.is_some() { b"1" } else { b"0" });
-    if let Some(body) = &request.body {
-        field(body);
-    }
-    hasher.finalize().to_hex().to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -972,9 +1214,26 @@ fn page_links_limited(base: &str, html: &str, limit: usize) -> Vec<String> {
 /// Count only eligible new links towards the frontier budget. Applying the
 /// limit before allowed-domain and visited checks can silently discard useful
 /// links when a page starts with navigation to other domains or old pages.
-fn page_links_filtered<F>(base: &str, html: &str, limit: usize, mut eligible: F) -> Vec<String>
+fn page_links_filtered<F>(base: &str, html: &str, limit: usize, eligible: F) -> Vec<String>
 where
-    F: FnMut(&Url) -> bool,
+    F: FnMut(&str) -> bool,
+{
+    let extractor = LinkExtractor::default();
+    page_links_with(&extractor, base, html, limit, eligible)
+}
+
+/// Shared HTML link extraction. Upstream `LinkExtractor` owns the filters and
+/// the canonicalization; this wrapper only resolves `<base href>` and keeps the
+/// crawler's HTTP(S) transport limits.
+fn page_links_with<F>(
+    extractor: &LinkExtractor,
+    base: &str,
+    html: &str,
+    limit: usize,
+    mut eligible: F,
+) -> Vec<String>
+where
+    F: FnMut(&str) -> bool,
 {
     if limit == 0 {
         return Vec::new();
@@ -998,34 +1257,39 @@ where
         .and_then(|id| base.join(dom.attr(id, "href")?).ok())
         .filter(|url| valid_url(url.as_str()).is_ok())
         .unwrap_or(base);
-    let mut seen = HashSet::new();
-    let mut links = Vec::new();
-    for node in dom.descendants_or_self(dom.root) {
-        if !matches!(dom.node(node).tag.as_str(), "a" | "area") {
-            continue;
-        }
-        let Some(href) = dom.attr(node, "href") else {
-            continue;
-        };
-        let Ok(mut url) = base.join(href.trim()) else {
-            continue;
-        };
-        if valid_url(url.as_str()).is_err() {
-            continue;
-        }
-        url.set_fragment(None);
-        if !eligible(&url) {
-            continue;
-        }
-        let value = url.to_string();
-        if seen.insert(value.clone()) {
-            links.push(value);
-            if links.len() == limit {
-                break;
-            }
-        }
+    extractor
+        .extract_limited(base.as_str(), html, limit, |candidate| {
+            valid_url(candidate).is_ok() && eligible(candidate)
+        })
+        .unwrap_or_default()
+}
+
+/// Reserve the request payload against the frontier memory budget.
+fn reserve_request_bytes(reserved: &mut usize, request: &SpiderRequest) -> Result<(), String> {
+    let total = reserved
+        .checked_add(request_payload_bytes(request))
+        .filter(|total| *total <= MAX_RESERVED_REQUEST_PAYLOAD_BYTES)
+        .ok_or_else(|| SpiderFetchError::FrontierCapacityExceeded.to_string())?;
+    *reserved = total;
+    Ok(())
+}
+
+/// Link eligibility shared by HTML link discovery: HTTP(S) only, inside the
+/// allowed hosts, and not already visited or queued.
+fn eligible_link(
+    spec: &CrawlSpec,
+    visited: &HashSet<String>,
+    scheduler: &Scheduler,
+    candidate: &str,
+) -> bool {
+    let Ok(parsed) = valid_url(candidate) else {
+        return false;
+    };
+    if !host_allowed(spec, &parsed) {
+        return false;
     }
-    links
+    let fingerprint = scheduler.fingerprint(&SpiderRequest::new(candidate));
+    !visited.contains(&fingerprint) && !scheduler.has_seen(&fingerprint)
 }
 
 fn state_path(spec: &CrawlSpec) -> Option<PathBuf> {
@@ -1180,14 +1444,49 @@ fn persist(spec: &CrawlSpec, progress: &Progress) -> Result<(), String> {
     }
 }
 
+/// Write the current frontier so a paused or interrupted crawl can resume.
+fn persist_progress(
+    spec: &CrawlSpec,
+    visited: &HashSet<String>,
+    scheduler: &Scheduler,
+) -> Result<(), String> {
+    let mut fingerprints: Vec<String> = visited.iter().cloned().collect();
+    fingerprints.sort();
+    let snapshot = scheduler.snapshot();
+    let mut queue = Vec::with_capacity(snapshot.entries.len());
+    for entry in snapshot.entries {
+        let queued = QueuedRequest {
+            request: entry.request,
+            depth: entry.depth,
+        };
+        queue.push(StoredRequest::from(queued));
+    }
+    persist(
+        spec,
+        &Progress {
+            spec_hash: spec_hash(spec)?,
+            visited_hashes: fingerprints,
+            queue,
+        },
+    )
+}
+
 /// A parser request follows the same frontier controls as discovered links.
 /// Robots checks run when the request is actually dispatched.
 struct Frontier<'a> {
     visited: &'a HashSet<String>,
-    queued: &'a mut HashSet<String>,
-    queue: &'a mut VecDeque<QueuedRequest>,
+    scheduler: &'a mut Scheduler,
     reserved_payload_bytes: &'a mut usize,
-    nonzero_priority_count: &'a mut usize,
+}
+
+/// Why a parser-yielded request did or did not enter the frontier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Queued,
+    /// The request left the allowed domains (upstream `offsite` counter).
+    Offsite,
+    /// Bounds, rules or deduplication rejected the request.
+    Filtered,
 }
 
 fn enqueue_spider_request(
@@ -1197,67 +1496,57 @@ fn enqueue_spider_request(
     spec: &CrawlSpec,
     rules: &LinkRules,
     frontier: Frontier<'_>,
-) -> Result<(), String> {
-    if depth >= spec.max_depth
-        || frontier.visited.len().saturating_add(frontier.queue.len()) >= spec.max_pages
-    {
-        return Ok(());
+) -> Result<EnqueueOutcome, String> {
+    let queued = frontier
+        .visited
+        .len()
+        .saturating_add(frontier.scheduler.len());
+    if depth >= spec.max_depth || queued >= spec.max_pages {
+        return Ok(EnqueueOutcome::Filtered);
     }
     let Ok(base) = valid_url(base) else {
-        return Ok(());
+        return Ok(EnqueueOutcome::Filtered);
     };
     let Ok(mut url) = base.join(request.url.trim()) else {
-        return Ok(());
+        return Ok(EnqueueOutcome::Filtered);
     };
     url.set_fragment(None);
-    if valid_url(url.as_str()).is_err() || !host_allowed(spec, &url) || !rules.permitted(&url) {
-        return Ok(());
+    if valid_url(url.as_str()).is_err() {
+        return Ok(EnqueueOutcome::Filtered);
+    }
+    if !host_allowed(spec, &url) {
+        return Ok(EnqueueOutcome::Offsite);
+    }
+    if !rules.permitted(&url) {
+        return Ok(EnqueueOutcome::Filtered);
     }
     request.url = url.to_string();
     request.validate_fields().map_err(|err| err.to_string())?;
     request
         .ensure_checkpoint_privacy(spec)
         .map_err(|err| err.to_string())?;
-    let fingerprint = request_key(&request);
-    if request.dont_filter
-        || (!frontier.visited.contains(&fingerprint) && !frontier.queued.contains(&fingerprint))
-    {
-        let total = frontier
-            .reserved_payload_bytes
-            .checked_add(request_payload_bytes(&request))
-            .filter(|total| *total <= MAX_RESERVED_REQUEST_PAYLOAD_BYTES)
-            .ok_or_else(|| SpiderFetchError::FrontierCapacityExceeded.to_string())?;
-        *frontier.reserved_payload_bytes = total;
-        frontier.queued.insert(fingerprint);
-        if request.priority != 0 {
-            *frontier.nonzero_priority_count += 1;
-        }
-        frontier.queue.push_back(QueuedRequest {
-            request,
-            depth: depth + 1,
-        });
+    let fingerprint = frontier.scheduler.fingerprint(&request);
+    let known = frontier.visited.contains(&fingerprint)
+        || frontier.scheduler.has_seen(&fingerprint);
+    if !request.dont_filter && known {
+        return Ok(EnqueueOutcome::Filtered);
     }
-    Ok(())
+    reserve_request_bytes(frontier.reserved_payload_bytes, &request)?;
+    frontier.scheduler.enqueue(QueuedEntry {
+        request,
+        depth: depth + 1,
+    });
+    Ok(EnqueueOutcome::Queued)
 }
 
-/// Stable ordering among equal priorities retains the previous FIFO behavior.
-fn pop_next_request(
-    queue: &mut VecDeque<QueuedRequest>,
-    nonzero_priority_count: &mut usize,
-) -> Option<QueuedRequest> {
-    // The common URL-only crawl remains O(1) FIFO, even with a huge queue.
-    if *nonzero_priority_count == 0 {
-        return queue.pop_front();
-    }
-    let priority = queue.iter().map(|entry| entry.request.priority).max()?;
-    let index = queue
-        .iter()
-        .position(|entry| entry.request.priority == priority)?;
-    let next = queue.remove(index)?;
-    if next.request.priority != 0 {
-        *nonzero_priority_count -= 1;
-    }
-    Some(next)
+/// One completed fetch, carrying everything the response handler needs without
+/// borrowing the scheduler.
+struct BatchOutcome {
+    ticket: u64,
+    request: SpiderRequest,
+    depth: usize,
+    request_size: usize,
+    result: Result<FetchPage, String>,
 }
 
 /// Crawl using bounded batches of concurrent fetches. The callback is invoked
@@ -1265,12 +1554,27 @@ fn pop_next_request(
 pub async fn crawl<F>(
     spec: &CrawlSpec,
     fetcher: Arc<dyn Fetcher>,
+    emit: F,
+) -> Result<CrawlSummary, String>
+where
+    F: FnMut(&CrawlItem) -> Result<(), String>,
+{
+    let control = CrawlControl::new();
+    crawl_with_control(spec, fetcher, &control, emit).await
+}
+
+/// [`crawl`] with a pause/stop handle, the Rust counterpart of upstream
+/// `CrawlerEngine.request_pause`.
+pub async fn crawl_with_control<F>(
+    spec: &CrawlSpec,
+    fetcher: Arc<dyn Fetcher>,
+    control: &CrawlControl,
     mut emit: F,
 ) -> Result<CrawlSummary, String>
 where
     F: FnMut(&CrawlItem) -> Result<(), String>,
 {
-    crawl_inner(spec, fetcher, None, |event| match event {
+    crawl_inner(spec, fetcher, None, control, |event| match event {
         SpiderEvent::Page(page) => emit(page),
         SpiderEvent::Item(_) => Ok(()),
     })
@@ -1295,13 +1599,63 @@ pub async fn crawl_with_parser<F>(
 where
     F: for<'a> FnMut(SpiderEvent<'a>) -> Result<(), String>,
 {
-    crawl_inner(spec, fetcher, Some(parser), emit).await
+    let control = CrawlControl::new();
+    crawl_with_parser_and_control(spec, fetcher, parser, &control, emit).await
+}
+
+/// [`crawl_with_parser`] with a pause/stop handle.
+pub async fn crawl_with_parser_and_control<F>(
+    spec: &CrawlSpec,
+    fetcher: Arc<dyn Fetcher>,
+    parser: &dyn SpiderParser,
+    control: &CrawlControl,
+    emit: F,
+) -> Result<CrawlSummary, String>
+where
+    F: for<'a> FnMut(SpiderEvent<'a>) -> Result<(), String>,
+{
+    crawl_inner(spec, fetcher, Some(parser), control, emit).await
+}
+
+/// Upstream `Spider.start`: run the crawl and keep the scraped items.
+pub async fn crawl_collected(
+    spec: &CrawlSpec,
+    fetcher: Arc<dyn Fetcher>,
+    parser: &dyn SpiderParser,
+) -> Result<CrawlResult, String> {
+    let control = CrawlControl::new();
+    crawl_collected_with_control(spec, fetcher, parser, &control).await
+}
+
+/// [`crawl_collected`] with a pause/stop handle. A paused crawl returns a
+/// [`CrawlResult`] whose `completed()` is false and whose checkpoint holds the
+/// remaining requests.
+pub async fn crawl_collected_with_control(
+    spec: &CrawlSpec,
+    fetcher: Arc<dyn Fetcher>,
+    parser: &dyn SpiderParser,
+    control: &CrawlControl,
+) -> Result<CrawlResult, String> {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let summary = crawl_with_parser_and_control(spec, fetcher, parser, control, |event| {
+        if let SpiderEvent::Item(item) = event {
+            items.push(item.clone());
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(CrawlResult {
+        paused: summary.paused,
+        summary,
+        items,
+    })
 }
 
 async fn crawl_inner<F>(
     spec: &CrawlSpec,
     fetcher: Arc<dyn Fetcher>,
     parser: Option<&dyn SpiderParser>,
+    control: &CrawlControl,
     mut emit: F,
 ) -> Result<CrawlSummary, String>
 where
@@ -1321,99 +1675,158 @@ where
     };
     // Development runs must reprocess the same cached responses, even when
     // the usual crawldir checkpoint has no remaining requests to visit.
-    let state = if !spec.development_mode {
-        restore(spec)?
-    } else {
+    let state = if spec.development_mode {
         None
-    };
-    let state = if let Some(saved) = state {
-        saved
     } else {
-        let seeds = templates::resolve_seeds(spec, &fetcher).await?;
-        let mut seen_seeds = HashSet::new();
-        Progress {
-            queue: seeds
-                .into_iter()
-                .filter_map(|raw| {
-                    let mut url = valid_url(&raw).ok()?;
-                    if !host_allowed(spec, &url) {
-                        return None;
-                    }
-                    url.set_fragment(None);
-                    let normalized = url.to_string();
-                    seen_seeds
-                        .insert(key(&normalized))
-                        .then_some(StoredRequest::Legacy((normalized, 0)))
-                })
-                .take(spec.max_pages)
-                .collect(),
-            ..Progress::default()
-        }
+        restore(spec)?
     };
-    let mut visited: HashSet<String> = state.visited_hashes.into_iter().collect();
-    let mut queue: VecDeque<QueuedRequest> = state.queue.into_iter().map(Into::into).collect();
-    for pending in &mut queue {
-        pending
-            .request
-            .validate_fields()
-            .map_err(|e| e.to_string())?;
-        pending
-            .request
-            .ensure_checkpoint_privacy(spec)
-            .map_err(|e| e.to_string())?;
+    let resuming = state.is_some();
+    if let Some(parser) = parser {
+        parser.on_start(resuming).await?;
     }
-    let mut reserved_payload_bytes = queue.iter().try_fold(0usize, |sum, pending| {
-        sum.checked_add(request_payload_bytes(&pending.request))
-            .filter(|total| *total <= MAX_RESERVED_REQUEST_PAYLOAD_BYTES)
-            .ok_or_else(|| SpiderFetchError::FrontierCapacityExceeded.to_string())
-    })?;
-    let mut nonzero_priority_count = queue
-        .iter()
-        .filter(|pending| pending.request.priority != 0)
-        .count();
-    let mut queued: HashSet<String> = queue
-        .iter()
-        .map(|entry| request_key(&entry.request))
-        .collect();
+    // `on_close` must run even when the crawl fails, like upstream's `finally`.
+    let outcome = crawl_run(
+        spec,
+        &link_rules,
+        &fetcher,
+        parser,
+        control,
+        &mut emit,
+        state,
+    )
+    .await;
+    if let Some(parser) = parser {
+        if let Err(error) = parser.on_close().await {
+            // The crawl's own failure is the more useful report.
+            if outcome.is_ok() {
+                return Err(error);
+            }
+        }
+    }
+    outcome
+}
+
+async fn crawl_run<F>(
+    spec: &CrawlSpec,
+    link_rules: &LinkRules,
+    fetcher: &Arc<dyn Fetcher>,
+    parser: Option<&dyn SpiderParser>,
+    control: &CrawlControl,
+    emit: &mut F,
+    state: Option<Progress>,
+) -> Result<CrawlSummary, String>
+where
+    F: for<'a> FnMut(SpiderEvent<'a>) -> Result<(), String>,
+{
+    let mut scheduler = Scheduler::new(SchedulerConfig {
+        fingerprint: spec.fingerprint_options(),
+        crawl_strategy: spec.crawl_strategy,
+    });
+    let mut visited: HashSet<String> = HashSet::new();
+    match state {
+        Some(progress) => {
+            let mut entries = Vec::with_capacity(progress.queue.len());
+            for stored in progress.queue {
+                let pending: QueuedRequest = stored.into();
+                let mut request = pending.request;
+                request.validate_fields().map_err(|e| e.to_string())?;
+                request
+                    .ensure_checkpoint_privacy(spec)
+                    .map_err(|e| e.to_string())?;
+                entries.push(QueuedEntry {
+                    request,
+                    depth: pending.depth,
+                });
+            }
+            let seen = progress.visited_hashes;
+            visited.extend(seen.iter().cloned());
+            scheduler.restore(&SchedulerSnapshot { entries, seen });
+        }
+        None => {
+            let seeds = templates::resolve_seeds(spec, fetcher).await?;
+            let mut seen_seeds = HashSet::new();
+            for raw in seeds {
+                if scheduler.len() >= spec.max_pages {
+                    break;
+                }
+                let Ok(mut url) = valid_url(&raw) else {
+                    continue;
+                };
+                if !host_allowed(spec, &url) {
+                    continue;
+                }
+                url.set_fragment(None);
+                let normalized = url.to_string();
+                if !seen_seeds.insert(normalized.clone()) {
+                    continue;
+                }
+                scheduler.enqueue(QueuedEntry {
+                    request: SpiderRequest::new(normalized),
+                    depth: 0,
+                });
+            }
+        }
+    }
+    let mut reserved_payload_bytes = 0usize;
+    let restored = scheduler.snapshot();
+    for entry in &restored.entries {
+        reserve_request_bytes(&mut reserved_payload_bytes, &entry.request)?;
+    }
     let mut summary = CrawlSummary::default();
     // Shared per-host gates must run in the futures themselves. A timestamp
     // computed while filling a batch can be stale before the first poll.
     let mut site_clock = HashMap::<String, Arc<tokio::sync::Mutex<HostThrottle>>>::new();
     let mut robot_cache = HashMap::<String, Option<RobotsPolicy>>::new();
-    while !queue.is_empty() && visited.len() < spec.max_pages {
+    while !scheduler.is_empty() && visited.len() < spec.max_pages {
+        if control.pause_requested() {
+            // Upstream stores the remaining work before reporting `paused`.
+            if !spec.development_mode {
+                persist_progress(spec, &visited, &scheduler)?;
+            }
+            summary.paused = spec.crawldir.is_some();
+            break;
+        }
         let mut batch = FuturesUnordered::new();
-        while batch.len() < spec.concurrency && !queue.is_empty() && visited.len() < spec.max_pages
+        while batch.len() < spec.concurrency
+            && !scheduler.is_empty()
+            && visited.len() < spec.max_pages
+            && !control.pause_requested()
         {
-            let mut pending = pop_next_request(&mut queue, &mut nonzero_priority_count).unwrap();
-            let request_size = request_payload_bytes(&pending.request);
-            let raw = pending.request.url.clone();
-            let depth = pending.depth;
-            queued.remove(&request_key(&pending.request));
+            let Some(scheduled) = scheduler.dequeue() else {
+                break;
+            };
+            let ticket = scheduled.ticket;
+            let mut request = scheduled.request;
+            let depth = scheduled.depth;
+            let request_size = request_payload_bytes(&request);
+            let raw = request.url.clone();
             let url = match valid_url(&raw) {
-                Ok(u) => u,
+                Ok(url) => url,
                 Err(_) => {
                     reserved_payload_bytes = reserved_payload_bytes.saturating_sub(request_size);
+                    scheduler.complete(ticket);
                     continue;
                 }
             };
             if depth > spec.max_depth || !host_allowed(spec, &url) {
                 reserved_payload_bytes = reserved_payload_bytes.saturating_sub(request_size);
+                scheduler.complete(ticket);
                 continue;
             }
             // Persisted rich requests have already been normalized. Recheck
             // their transport bounds before dispatching an untrusted file.
-            pending
-                .request
-                .validate_fields()
-                .map_err(|e| e.to_string())?;
-            let digest = request_key(&pending.request);
-            if !visited.insert(digest) && !pending.request.dont_filter {
+            request.validate_fields().map_err(|e| e.to_string())?;
+            let digest = scheduler.fingerprint(&request);
+            if !visited.insert(digest) && !request.dont_filter {
                 reserved_payload_bytes = reserved_payload_bytes.saturating_sub(request_size);
+                scheduler.complete(ticket);
                 continue;
             }
-            if spec.obey_robots && !robots_allowed(&url, &fetcher, &mut robot_cache).await {
+            if spec.obey_robots && !robots_allowed(&url, fetcher, &mut robot_cache).await {
                 reserved_payload_bytes = reserved_payload_bytes.saturating_sub(request_size);
+                scheduler.complete(ticket);
                 summary.failed += 1;
+                summary.robots_disallowed += 1;
                 emit(SpiderEvent::Page(&CrawlItem {
                     url: raw,
                     depth,
@@ -1421,8 +1834,8 @@ where
                     links: Vec::new(),
                     error: Some("blocked by robots.txt policy".into()),
                     body: None,
-                    callback: pending.request.callback.clone(),
-                    meta: pending.request.meta.clone(),
+                    callback: request.callback.clone(),
+                    meta: request.meta.clone(),
                 }))?;
                 continue;
             }
@@ -1457,9 +1870,7 @@ where
             })
             .max(robots_minimum);
             let auto_throttle = spec.auto_throttle;
-            let backend = Arc::clone(&fetcher);
-            let request = pending.request;
-            let origin = (request.callback.clone(), request.meta.clone());
+            let backend = Arc::clone(fetcher);
             batch.push(async move {
                 if let Some(ref host_clock) = host_clock {
                     // Do not keep the gate locked during sleep: an earlier
@@ -1491,9 +1902,11 @@ where
                     // have been spaced apart.
                 }
                 let started = Instant::now();
-                let result = match request.with_cookie_header() {
-                    Ok(request) => backend
-                        .fetch_request(&request)
+                // The transport copy folds request cookies into a `Cookie`
+                // header; keep the original for a possible blocked retry.
+                let result = match request.clone().with_cookie_header() {
+                    Ok(transport) => backend
+                        .fetch_request(&transport)
                         .await
                         .map_err(|err| err.to_string()),
                     Err(err) => Err(err.to_string()),
@@ -1513,33 +1926,68 @@ where
                         );
                     }
                 }
-                (url.to_string(), depth, result, request_size, origin)
+                BatchOutcome {
+                    ticket,
+                    request,
+                    depth,
+                    request_size,
+                    result,
+                }
             });
         }
-        while let Some((url, depth, result, request_size, (callback, meta))) = batch.next().await {
+        while let Some(outcome) = batch.next().await {
             // An in-flight request retains its reservation until it completes;
             // otherwise high concurrency can exceed the frontier memory cap.
-            reserved_payload_bytes = reserved_payload_bytes.saturating_sub(request_size);
-            let (item, response_base) = match result {
+            reserved_payload_bytes = reserved_payload_bytes.saturating_sub(outcome.request_size);
+            let request = outcome.request;
+            let depth = outcome.depth;
+            let url = request.url.clone();
+            let (item, response_base, blocked) = match outcome.result {
                 Ok(response) => {
+                    let blocked = match parser {
+                        Some(parser) => parser.is_blocked(response.status),
+                        None => blocked_status(response.status),
+                    };
+                    if blocked {
+                        summary.blocked_requests += 1;
+                        if request.retry_count < spec.max_blocked_retries {
+                            scheduler.complete(outcome.ticket);
+                            // Upstream requeues a copy one priority lower so it
+                            // cannot immediately displace the other work.
+                            let mut retry = request.copy();
+                            retry.retry_count += 1;
+                            retry.priority -= 1;
+                            retry.dont_filter = true;
+                            if let Some(parser) = parser {
+                                retry = parser.retry_blocked_request(retry, response.status);
+                            }
+                            reserve_request_bytes(&mut reserved_payload_bytes, &retry)?;
+                            summary.retries += 1;
+                            scheduler.enqueue(QueuedEntry { request: retry, depth });
+                            continue;
+                        }
+                    }
+                    scheduler.complete(outcome.ticket);
                     let response_base = parser.map(|_| response.url.clone());
+                    let budget = spec
+                        .max_pages
+                        .saturating_sub(visited.len())
+                        .saturating_sub(scheduler.len());
+                    let eligible = |candidate: &str| {
+                        eligible_link(spec, &visited, &scheduler, candidate)
+                    };
                     let links = if parser.is_none()
+                        && !blocked
                         && spec.template.follows_links()
                         && response.content_type.contains("html")
                         && depth < spec.max_depth
                     {
-                        page_links_filtered(
+                        page_links_with(
+                            link_rules.extractor(),
                             &response.url,
                             &response.body,
-                            spec.max_pages
-                                .saturating_sub(visited.len())
-                                .saturating_sub(queue.len()),
-                            |candidate| {
-                                host_allowed(spec, candidate)
-                                    && link_rules.permitted(candidate)
-                                    && !visited.contains(&key(candidate.as_str()))
-                                    && !queued.contains(&key(candidate.as_str()))
-                            },
+                            budget,
+                            eligible,
                         )
                     } else {
                         Vec::new()
@@ -1549,21 +1997,28 @@ where
                     } else {
                         summary.failed += 1;
                     }
+                    let error = if blocked {
+                        Some(format!("blocked by response status {}", response.status))
+                    } else {
+                        None
+                    };
                     (
                         CrawlItem {
                             url,
                             depth,
                             status: Some(response.status),
                             links,
-                            error: None,
+                            error,
                             body: Some(response.body),
-                            callback: callback.clone(),
-                            meta: meta.clone(),
+                            callback: request.callback.clone(),
+                            meta: request.meta.clone(),
                         },
                         response_base,
+                        blocked,
                     )
                 }
                 Err(err) => {
+                    scheduler.complete(outcome.ticket);
                     summary.failed += 1;
                     (
                         CrawlItem {
@@ -1573,34 +2028,38 @@ where
                             links: Vec::new(),
                             error: Some(err),
                             body: None,
-                            callback,
-                            meta,
+                            callback: request.callback,
+                            meta: request.meta,
                         },
                         None,
+                        false,
                     )
                 }
             };
             for link in &item.links {
-                if let Ok(parsed) = valid_url(link) {
-                    if host_allowed(spec, &parsed)
-                        && !visited.contains(&key(link))
-                        && queued.insert(key(link))
-                    {
-                        queue.push_back(QueuedRequest {
-                            request: SpiderRequest::new(link.clone()),
-                            depth: depth + 1,
-                        });
-                    }
+                let Ok(parsed) = valid_url(link) else {
+                    continue;
+                };
+                if !host_allowed(spec, &parsed) {
+                    continue;
                 }
+                let candidate = SpiderRequest::new(link.clone());
+                let fingerprint = scheduler.fingerprint(&candidate);
+                if visited.contains(&fingerprint) || scheduler.has_seen(&fingerprint) {
+                    continue;
+                }
+                scheduler.enqueue(QueuedEntry {
+                    request: candidate,
+                    depth: depth + 1,
+                });
             }
             emit(SpiderEvent::Page(&item))?;
             if let Some(parser) = parser {
-                // Failure pages do not run application parsing, matching the
-                // default successful-response parse behavior of Scrapling.
-                let outputs = if item
-                    .status
-                    .is_some_and(|status| (200..300).contains(&status))
-                {
+                // Upstream runs no callback for a blocked response; failed
+                // fetches go to `on_error`, and a failing `parse` does too.
+                let outputs = if blocked {
+                    Vec::new()
+                } else if item.status.is_some_and(|status| (200..300).contains(&status)) {
                     // Upstream: an exception in a callback goes to
                     // `on_error(request, error)` and the crawl continues.
                     match parser.parse(&item).await {
@@ -1619,49 +2078,50 @@ where
                 } else {
                     Vec::new()
                 };
-                {
-                    for output in outputs {
-                        match output {
-                            SpiderOutput::Request(request) => enqueue_spider_request(
+                for output in outputs {
+                    match output {
+                        SpiderOutput::Request(request) => {
+                            let outcome = enqueue_spider_request(
                                 request,
                                 response_base.as_deref().unwrap_or(&item.url),
                                 depth,
                                 spec,
-                                &link_rules,
+                                link_rules,
                                 Frontier {
                                     visited: &visited,
-                                    queued: &mut queued,
-                                    queue: &mut queue,
+                                    scheduler: &mut scheduler,
                                     reserved_payload_bytes: &mut reserved_payload_bytes,
-                                    nonzero_priority_count: &mut nonzero_priority_count,
                                 },
-                            )?,
-                            SpiderOutput::Item(value) => {
-                                // Upstream `on_scraped_item`: transform or drop.
-                                if let Some(value) = parser.on_scraped_item(value) {
-                                    emit(SpiderEvent::Item(&value))?
+                            )?;
+                            if outcome == EnqueueOutcome::Offsite {
+                                summary.offsite_requests += 1;
+                            }
+                        }
+                        SpiderOutput::Item(value) => {
+                            // Upstream `on_scraped_item`: transform or drop.
+                            match parser.on_scraped_item(value) {
+                                Some(value) => {
+                                    summary.items_scraped += 1;
+                                    emit(SpiderEvent::Item(&value))?;
                                 }
+                                None => summary.items_dropped += 1,
                             }
                         }
                     }
                 }
             }
+            if control.force_stop() {
+                // Drop the rest of the batch, keep in-flight work in the
+                // checkpoint, and let the pause check stop the crawl.
+                break;
+            }
         }
-        let mut fingerprints: Vec<String> = visited.iter().cloned().collect();
-        fingerprints.sort();
         if !spec.development_mode {
-            persist(
-                spec,
-                &Progress {
-                    spec_hash: spec_hash(spec)?,
-                    visited_hashes: fingerprints,
-                    queue: queue.iter().cloned().map(Into::into).collect(),
-                },
-            )?;
+            persist_progress(spec, &visited, &scheduler)?;
         }
     }
     summary.visited = visited.len();
-    summary.remaining = queue.len();
+    summary.remaining = scheduler.len();
     Ok(summary)
 }
 
@@ -2824,7 +3284,14 @@ mod tests {
             .header("x-z", "private-value")
             .header("X-A", "another-private-value")
             .body(b"private-body".to_vec());
-        assert_eq!(request_key(&left), request_key(&right));
+        let options = FingerprintOptions {
+            include_headers: true,
+            ..FingerprintOptions::default()
+        };
+        assert_eq!(
+            left.update_fingerprint(options),
+            right.update_fingerprint(options)
+        );
         let debug = format!("{left:?}");
         for secret in ["not-for-logs", "private-value", "private-body"] {
             assert!(!debug.contains(secret));
@@ -2846,17 +3313,12 @@ mod tests {
             max_depth: 1,
             ..CrawlSpec::default()
         };
-        let rules = LinkRules {
-            allow: Vec::new(),
-            deny: Vec::new(),
-        };
+        let rules = LinkRules::compile(&spec).unwrap();
         let visited = HashSet::new();
-        let mut queued = HashSet::new();
-        let mut queue = VecDeque::new();
+        let mut scheduler = Scheduler::new(SchedulerConfig::default());
         let mut payload_bytes = 0;
-        let mut nonzero_priority_count = 0;
         for i in 0..4 {
-            enqueue_spider_request(
+            let outcome = enqueue_spider_request(
                 SpiderRequest::new(format!("/upload-{i}"))
                     .method("POST")
                     .body(vec![42; 8 * 1024 * 1024]),
@@ -2866,13 +3328,12 @@ mod tests {
                 &rules,
                 Frontier {
                     visited: &visited,
-                    queued: &mut queued,
-                    queue: &mut queue,
+                    scheduler: &mut scheduler,
                     reserved_payload_bytes: &mut payload_bytes,
-                    nonzero_priority_count: &mut nonzero_priority_count,
                 },
             )
             .unwrap();
+            assert_eq!(outcome, EnqueueOutcome::Queued);
         }
         assert_eq!(payload_bytes, MAX_RESERVED_REQUEST_PAYLOAD_BYTES);
         let error = enqueue_spider_request(
@@ -2885,16 +3346,13 @@ mod tests {
             &rules,
             Frontier {
                 visited: &visited,
-                queued: &mut queued,
-                queue: &mut queue,
+                scheduler: &mut scheduler,
                 reserved_payload_bytes: &mut payload_bytes,
-                nonzero_priority_count: &mut nonzero_priority_count,
             },
         )
         .unwrap_err();
         assert!(error.contains("32 MiB"));
-        assert_eq!(queue.len(), 4);
-        assert_eq!(queued.len(), 4);
+        assert_eq!(scheduler.len(), 4);
         assert_eq!(payload_bytes, MAX_RESERVED_REQUEST_PAYLOAD_BYTES);
     }
 
