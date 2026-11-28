@@ -1331,9 +1331,15 @@ fn daemon_hosts_browser_session_tools() {
 
     // Obscura has no DOMStorage domain; the save falls back to
     // `Runtime.evaluate` for localStorage (D-022) and says so.
-    let save = json_ok(&run_cli(&["session", "save-state", "tab", "g02.json"], &state));
+    let save = json_ok(&run_cli(
+        &["session", "save-state", "tab", "g02.json"],
+        &state,
+    ));
     assert_eq!(save["result"]["saved"], true, "{save}");
-    assert_eq!(save["result"]["local_storage_via"], "runtime_evaluate", "{save}");
+    assert_eq!(
+        save["result"]["local_storage_via"], "runtime_evaluate",
+        "{save}"
+    );
 
     json_ok(&run_cli(&["session", "close", "tab"], &state));
     let closed = json_ok(&run_cli(&["session", "list"], &state));
