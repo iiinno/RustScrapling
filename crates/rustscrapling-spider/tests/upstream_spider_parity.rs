@@ -1,0 +1,1451 @@
+//! Ports of the upstream `tests/spiders` expectations for `Spider`,
+//! `Scheduler`, `CrawlerEngine`, `Request`, `CrawlResult` and
+//! `LinkExtractor`, expressed against the rustscrapling-spider entry points.
+//!
+//! Every fetcher here is deterministic and in-process; no test touches the
+//! network.
+
+use rustscrapling_spider::{
+    blocked_status, canonical_url, crawl, crawl_collected, crawl_collected_with_control,
+    crawl_with_control, crawl_with_parser, CrawlControl, CrawlItem, CrawlSpec, CrawlStrategy,
+    FetchFuture, FetchPage, Fetcher, FingerprintOptions, HookFuture, LinkExtractor,
+    LinkExtractorConfig, ParseFuture, QueuedEntry, RequestFetchFuture, Scheduler, SchedulerConfig,
+    SpiderEvent, SpiderFetchError, SpiderOutput, SpiderParser, SpiderRequest, BLOCKED_CODES,
+    IGNORED_EXTENSIONS,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+type Handler = Box<dyn Fn(&SpiderRequest) -> Result<FetchPage, SpiderFetchError> + Send + Sync>;
+
+/// Deterministic fetcher: answers from a closure and records every request it
+/// was asked to perform.
+struct TestFetcher {
+    handler: Handler,
+    calls: Mutex<Vec<SpiderRequest>>,
+}
+
+impl TestFetcher {
+    fn new<F>(handler: F) -> Arc<Self>
+    where
+        F: Fn(&SpiderRequest) -> Result<FetchPage, SpiderFetchError> + Send + Sync + 'static,
+    {
+        Arc::new(Self {
+            handler: Box::new(handler),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<SpiderRequest> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Fetcher for TestFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            let request = SpiderRequest::new(url);
+            self.calls.lock().unwrap().push(request.clone());
+            (self.handler)(&request).map_err(|error| error.to_string())
+        })
+    }
+
+    fn fetch_request<'a>(&'a self, request: &'a SpiderRequest) -> RequestFetchFuture<'a> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(request.clone());
+            (self.handler)(request)
+        })
+    }
+}
+
+fn page(request: &SpiderRequest, status: u16, body: &str) -> FetchPage {
+    FetchPage {
+        status,
+        url: request.url.clone(),
+        content_type: "text/html".to_string(),
+        body: body.to_string(),
+        headers: BTreeMap::new(),
+    }
+}
+
+fn queued(url: &str, priority: i32) -> QueuedEntry {
+    QueuedEntry {
+        request: SpiderRequest::new(url).priority(priority),
+        depth: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler (upstream tests/spiders/test_scheduler.py)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scheduler_starts_empty_and_orders_by_priority() {
+    let mut scheduler = Scheduler::new(SchedulerConfig::default());
+    assert_eq!(scheduler.len(), 0);
+    assert!(scheduler.is_empty());
+    for entry in [
+        queued("https://example.com/low", 1),
+        queued("https://example.com/high", 10),
+        queued("https://example.com/medium", 5),
+    ] {
+        assert!(scheduler.enqueue(entry));
+    }
+    assert_eq!(scheduler.len(), 3);
+    let mut order = Vec::new();
+    while let Some(scheduled) = scheduler.dequeue() {
+        order.push(scheduled.request.url);
+        scheduler.complete(scheduled.ticket);
+    }
+    assert_eq!(
+        order,
+        [
+            "https://example.com/high",
+            "https://example.com/medium",
+            "https://example.com/low"
+        ]
+    );
+    assert!(scheduler.is_empty());
+    assert!(scheduler.snapshot().entries.is_empty());
+
+    // Equal priorities keep arrival order.
+    for index in 0..3 {
+        let url = format!("https://example.com/{index}");
+        assert!(scheduler.enqueue(queued(&url, 5)));
+    }
+    let mut order = Vec::new();
+    while let Some(scheduled) = scheduler.dequeue() {
+        order.push(scheduled.request.url);
+        scheduler.complete(scheduled.ticket);
+    }
+    assert_eq!(
+        order,
+        [
+            "https://example.com/0",
+            "https://example.com/1",
+            "https://example.com/2"
+        ]
+    );
+}
+
+#[test]
+fn scheduler_filters_duplicates_unless_dont_filter() {
+    let mut scheduler = Scheduler::new(SchedulerConfig::default());
+    assert!(scheduler.enqueue(queued("https://example.com", 0)));
+    assert!(!scheduler.enqueue(queued("https://example.com", 0)));
+    assert_eq!(scheduler.len(), 1);
+
+    let duplicate = QueuedEntry {
+        request: SpiderRequest::new("https://example.com").dont_filter(true),
+        depth: 0,
+    };
+    assert!(scheduler.enqueue(duplicate));
+    assert_eq!(scheduler.len(), 2);
+
+    // A different method is a different request.
+    let mut scheduler = Scheduler::new(SchedulerConfig::default());
+    assert!(scheduler.enqueue(queued("https://example.com", 0)));
+    let post = QueuedEntry {
+        request: SpiderRequest::new("https://example.com").method("POST"),
+        depth: 0,
+    };
+    assert!(scheduler.enqueue(post));
+    assert_eq!(scheduler.len(), 2);
+}
+
+#[test]
+fn scheduler_keeps_arrival_order_for_bfs_and_dfs() {
+    for (strategy, expected) in [
+        (CrawlStrategy::Bfs, [0, 1, 4, 3]),
+        (CrawlStrategy::Dfs, [4, 1, 0, 3]),
+    ] {
+        let mut scheduler = Scheduler::new(SchedulerConfig {
+            fingerprint: FingerprintOptions::default(),
+            crawl_strategy: strategy,
+        });
+        let requests: Vec<SpiderRequest> = [5, 5, 10, 1, 5]
+            .iter()
+            .enumerate()
+            .map(|(index, priority)| {
+                SpiderRequest::new(format!("https://example.com/{index}")).priority(*priority)
+            })
+            .collect();
+        for request in &requests[..4] {
+            let entry = QueuedEntry {
+                request: request.clone(),
+                depth: 0,
+            };
+            assert!(scheduler.enqueue(entry));
+        }
+        let first = scheduler.dequeue().unwrap();
+        assert_eq!(first.request.url, requests[2].url);
+        scheduler.complete(first.ticket);
+        let last = QueuedEntry {
+            request: requests[4].clone(),
+            depth: 0,
+        };
+        assert!(scheduler.enqueue(last));
+
+        let mut order = Vec::new();
+        while let Some(scheduled) = scheduler.dequeue() {
+            order.push(scheduled.request.url);
+            scheduler.complete(scheduled.ticket);
+        }
+        let expectation: Vec<String> = expected
+            .iter()
+            .map(|index| requests[*index].url.clone())
+            .collect();
+        assert_eq!(order, expectation, "{strategy:?}");
+        assert!(scheduler.is_empty());
+        assert!(scheduler.snapshot().entries.is_empty());
+    }
+}
+
+#[test]
+fn scheduler_snapshot_includes_inflight_and_seen() {
+    let mut scheduler = Scheduler::new(SchedulerConfig::default());
+    for url in [
+        "https://example.com/1",
+        "https://example.com/2",
+        "https://example.com/3",
+    ] {
+        assert!(scheduler.enqueue(queued(url, 0)));
+    }
+    let in_flight = scheduler.dequeue().unwrap();
+    let snapshot = scheduler.snapshot();
+    assert_eq!(snapshot.entries.len(), 3);
+    assert!(snapshot
+        .entries
+        .iter()
+        .any(|entry| entry.request.url == in_flight.request.url));
+    assert_eq!(snapshot.seen.len(), 3);
+
+    scheduler.complete(in_flight.ticket);
+    let snapshot = scheduler.snapshot();
+    assert_eq!(snapshot.entries.len(), 2);
+    assert_eq!(snapshot.seen.len(), 3);
+    assert!(!snapshot
+        .entries
+        .iter()
+        .any(|entry| entry.request.url == in_flight.request.url));
+
+    // Snapshots are copies, and are ordered by priority.
+    let mut scheduler = Scheduler::new(SchedulerConfig::default());
+    for entry in [
+        queued("https://example.com/low", 1),
+        queued("https://example.com/high", 10),
+        queued("https://example.com/medium", 5),
+    ] {
+        assert!(scheduler.enqueue(entry));
+    }
+    assert_eq!(
+        scheduler
+            .snapshot()
+            .entries
+            .iter()
+            .map(|entry| entry.request.url.clone())
+            .collect::<Vec<_>>(),
+        [
+            "https://example.com/high",
+            "https://example.com/medium",
+            "https://example.com/low"
+        ]
+    );
+    let mut copy = scheduler.snapshot();
+    copy.entries.push(queued("https://modified.example", 0));
+    copy.seen.push("new-fingerprint".to_string());
+    let fresh = scheduler.snapshot();
+    assert_eq!(fresh.entries.len(), 3);
+    assert_eq!(fresh.seen.len(), 3);
+}
+
+#[test]
+fn scheduler_complete_stops_tracking() {
+    let mut scheduler = Scheduler::new(SchedulerConfig::default());
+    assert!(scheduler.enqueue(queued("https://example.com/1", 0)));
+    let scheduled = scheduler.dequeue().unwrap();
+    assert_eq!(scheduler.snapshot().entries.len(), 1);
+    scheduler.complete(scheduled.ticket);
+    assert!(scheduler.snapshot().entries.is_empty());
+    // Completing twice, or an unknown ticket, is a no-op.
+    scheduler.complete(scheduled.ticket);
+    scheduler.complete(9_999);
+    assert!(scheduler.snapshot().entries.is_empty());
+}
+
+#[test]
+fn scheduler_restore_resumes_order_and_dedupes() {
+    for strategy in [CrawlStrategy::Bfs, CrawlStrategy::Dfs] {
+        let config = SchedulerConfig {
+            fingerprint: FingerprintOptions::default(),
+            crawl_strategy: strategy,
+        };
+        let mut scheduler = Scheduler::new(config);
+        let requests: Vec<SpiderRequest> = [1, 5, 5, 1, 5]
+            .iter()
+            .enumerate()
+            .map(|(index, priority)| {
+                SpiderRequest::new(format!("https://example.com/{index}")).priority(*priority)
+            })
+            .collect();
+        for request in &requests[..4] {
+            let entry = QueuedEntry {
+                request: request.clone(),
+                depth: 0,
+            };
+            assert!(scheduler.enqueue(entry));
+        }
+        let unfinished = scheduler.dequeue().unwrap();
+        let snapshot = scheduler.snapshot();
+        let saved: Vec<String> = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.request.url.clone())
+            .collect();
+        assert!(saved.contains(&unfinished.request.url));
+
+        let mut restored = Scheduler::new(config);
+        restored.restore(&snapshot);
+        let restored_order: Vec<String> = restored
+            .snapshot()
+            .entries
+            .iter()
+            .map(|entry| entry.request.url.clone())
+            .collect();
+        assert_eq!(restored_order, saved, "{strategy:?}");
+        assert!(!restored.enqueue(QueuedEntry {
+            request: requests[0].clone(),
+            depth: 0,
+        }));
+        let last = QueuedEntry {
+            request: requests[4].clone(),
+            depth: 0,
+        };
+        assert!(restored.enqueue(last));
+
+        let mut resumed = Vec::new();
+        while let Some(scheduled) = restored.dequeue() {
+            resumed.push(scheduled.request.url);
+            restored.complete(scheduled.ticket);
+        }
+        assert_eq!(resumed.len(), 5);
+        assert!(resumed.contains(&unfinished.request.url));
+        assert!(restored.is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request (upstream tests/spiders/test_request.py)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn request_constructor_defaults_and_builders() {
+    let request = SpiderRequest::new("https://example.com");
+    assert_eq!(request.url, "https://example.com");
+    assert_eq!(request.method, "GET");
+    assert!(request.callback.is_none());
+    assert_eq!(request.priority, 0);
+    assert!(!request.dont_filter);
+    assert!(request.meta.is_empty());
+    assert_eq!(request.retry_count, 0);
+    assert!(request.headers.is_empty());
+    assert!(request.cookies.is_empty());
+
+    let rich = SpiderRequest::new("https://example.com/page")
+        .callback("detail")
+        .priority(10)
+        .dont_filter(true)
+        .meta("key", serde_json::json!("value"))
+        .method("post")
+        .header("X-Test", "1")
+        .body(b"payload".to_vec())
+        .cookie("sid", "abc")
+        .retry_count(2);
+    assert_eq!(rich.url, "https://example.com/page");
+    assert_eq!(rich.callback.as_deref(), Some("detail"));
+    assert_eq!(rich.priority, 10);
+    assert!(rich.dont_filter);
+    assert_eq!(rich.meta["key"], serde_json::json!("value"));
+    assert_eq!(rich.method, "post");
+    assert_eq!(rich.headers["X-Test"], "1");
+    assert_eq!(rich.body.as_deref(), Some(b"payload".as_slice()));
+    assert_eq!(rich.cookies["sid"], "abc");
+    assert_eq!(rich.retry_count, 2);
+}
+
+#[test]
+fn request_copy_is_independent_and_keeps_retry_state() {
+    let original = SpiderRequest::new("https://example.com")
+        .callback("detail")
+        .priority(5)
+        .dont_filter(true)
+        .meta("key", serde_json::json!("original"))
+        .cookie("sid", "abc")
+        .retry_count(1);
+    let mut copied = original.copy();
+    assert_eq!(copied.url, original.url);
+    assert_eq!(copied.callback, original.callback);
+    assert_eq!(copied.priority, original.priority);
+    assert_eq!(copied.dont_filter, original.dont_filter);
+    assert_eq!(copied.cookies, original.cookies);
+    assert_eq!(copied.retry_count, original.retry_count);
+
+    copied
+        .meta
+        .insert("key".to_string(), serde_json::json!("modified"));
+    copied
+        .meta
+        .insert("new".to_string(), serde_json::json!(true));
+    assert_eq!(original.meta["key"], serde_json::json!("original"));
+    assert!(!original.meta.contains_key("new"));
+}
+
+#[test]
+fn request_domain_extracts_netloc_with_port() {
+    let host = SpiderRequest::new("https://www.example.com/path/page.html?query=1");
+    assert_eq!(host.domain().as_deref(), Some("www.example.com"));
+    let port = SpiderRequest::new("http://localhost:8080/api");
+    assert_eq!(port.domain().as_deref(), Some("localhost:8080"));
+    let subdomain = SpiderRequest::new("https://api.v2.example.com/endpoint");
+    assert_eq!(subdomain.domain().as_deref(), Some("api.v2.example.com"));
+    assert_eq!(SpiderRequest::new("not a url").domain(), None);
+}
+
+#[test]
+fn request_fingerprint_is_deterministic_and_configurable() {
+    let options = FingerprintOptions::default();
+    let unsorted = SpiderRequest::new("https://example.com/p?b=2&a=1");
+    let sorted = SpiderRequest::new("https://example.com/p?a=1&b=2");
+    assert_eq!(
+        unsorted.update_fingerprint(options),
+        sorted.update_fingerprint(options)
+    );
+    assert_eq!(
+        unsorted.update_fingerprint(options),
+        unsorted.update_fingerprint(options)
+    );
+    let changed = SpiderRequest::new("https://example.com/p?a=1&b=3");
+    assert_ne!(
+        unsorted.update_fingerprint(options),
+        changed.update_fingerprint(options)
+    );
+    let plain = SpiderRequest::new("https://example.com/p");
+    let post = SpiderRequest::new("https://example.com/p").method("POST");
+    assert_ne!(
+        plain.update_fingerprint(options),
+        post.update_fingerprint(options)
+    );
+    assert_ne!(
+        post.clone().body(b"a".to_vec()).update_fingerprint(options),
+        post.body(b"b".to_vec()).update_fingerprint(options)
+    );
+    // Priority is only a scheduling hint.
+    assert_eq!(
+        plain.clone().priority(9).update_fingerprint(options),
+        plain.update_fingerprint(options)
+    );
+    // Cookies and metadata join the identity only when asked.
+    let cookie_request = SpiderRequest::new("https://example.com/p");
+    let with_cookie = cookie_request.cookie("sid", "abc");
+    assert_eq!(
+        with_cookie.update_fingerprint(options),
+        plain.update_fingerprint(options)
+    );
+    let kwargs = FingerprintOptions {
+        include_kwargs: true,
+        ..FingerprintOptions::default()
+    };
+    assert_ne!(
+        with_cookie.update_fingerprint(kwargs),
+        plain.update_fingerprint(kwargs)
+    );
+    // Fragments and empty queries canonicalize away unless fragments are kept.
+    let fragment = SpiderRequest::new("https://example.com/p#top");
+    assert_eq!(
+        fragment.update_fingerprint(options),
+        plain.update_fingerprint(options)
+    );
+    let kept = FingerprintOptions {
+        keep_fragments: true,
+        ..FingerprintOptions::default()
+    };
+    assert_ne!(
+        fragment.update_fingerprint(kept),
+        plain.update_fingerprint(kept)
+    );
+    let empty_query = SpiderRequest::new("https://example.com/p?");
+    assert_eq!(
+        empty_query.update_fingerprint(options),
+        plain.update_fingerprint(options)
+    );
+}
+
+#[test]
+fn request_fingerprint_headers_are_case_insensitive_in_name_only() {
+    let options = FingerprintOptions {
+        include_headers: true,
+        ..FingerprintOptions::default()
+    };
+    let base = SpiderRequest::new("https://example.com");
+    let upper = base.clone().header("X-Test", "A");
+    let lower = base.clone().header("X-Test", "a");
+    assert_ne!(
+        upper.update_fingerprint(options),
+        lower.update_fingerprint(options)
+    );
+    let first = SpiderRequest::new("https://example.com")
+        .header("Accept", "text/html")
+        .header("User-Agent", "x");
+    let second = SpiderRequest::new("https://example.com")
+        .header("User-Agent", "x")
+        .header("Accept", "text/html");
+    assert_eq!(
+        first.update_fingerprint(options),
+        second.update_fingerprint(options)
+    );
+    let mixed_case = base.header("x-test", "A");
+    assert_eq!(
+        upper.update_fingerprint(options),
+        mixed_case.update_fingerprint(options)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LinkExtractor (upstream tests/spiders/test_links.py)
+// ---------------------------------------------------------------------------
+
+const HTML_BASIC: &str = r#"<html><body>
+  <a href="/posts/1">post 1</a>
+  <a href="/posts/2">post 2</a>
+  <a href="https://other.com/page">external</a>
+  <a href="/about">about</a>
+  <a href="mailto:x@example.com">mail</a>
+  <a href="javascript:alert(1)">js</a>
+  <a href="/file.pdf">pdf</a>
+  <area href="/area-link">area</area>
+  <link rel="stylesheet" href="/style.css">
+</body></html>"#;
+
+#[test]
+fn link_extractor_extracts_default_tags_and_skips_binary_links() {
+    let extractor = LinkExtractor::default();
+    let urls = extractor
+        .extract("https://example.com/page", HTML_BASIC)
+        .unwrap();
+    for expected in [
+        "https://example.com/posts/1",
+        "https://example.com/posts/2",
+        "https://example.com/about",
+        "https://example.com/area-link",
+        "https://other.com/page",
+    ] {
+        assert!(urls.iter().any(|url| url.as_str() == expected), "{urls:?}");
+    }
+    assert!(!urls.iter().any(|url| url.starts_with("mailto:")));
+    assert!(!urls.iter().any(|url| url.starts_with("javascript:")));
+    assert!(!urls.iter().any(|url| url.ends_with(".pdf")));
+    assert!(!urls.iter().any(|url| url.ends_with(".css")));
+
+    let relative = extractor
+        .extract("https://example.com/sub/", "<a href='foo/bar'>x</a>")
+        .unwrap();
+    assert_eq!(relative, ["https://example.com/sub/foo/bar"]);
+    let matching_all = extractor
+        .extract(
+            "https://example.com/page",
+            "<a href='/anything'>x</a><a href='/else'>y</a>",
+        )
+        .unwrap();
+    assert_eq!(matching_all.len(), 2);
+    assert!(IGNORED_EXTENSIONS.contains(&"pdf"));
+}
+
+#[test]
+fn link_extractor_applies_allow_deny_and_domains() {
+    let allow = LinkExtractor::new(LinkExtractorConfig {
+        allow: vec!["/posts/".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let extracted = allow.extract("https://example.com/page", HTML_BASIC);
+    assert_eq!(
+        extracted.unwrap(),
+        ["https://example.com/posts/1", "https://example.com/posts/2"]
+    );
+
+    let deny = LinkExtractor::new(LinkExtractorConfig {
+        allow: vec!["/posts/".to_string()],
+        deny: vec!["/posts/2".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let extracted = deny.extract("https://example.com/page", HTML_BASIC);
+    assert_eq!(extracted.unwrap(), ["https://example.com/posts/1"]);
+
+    let domains = LinkExtractor::new(LinkExtractorConfig {
+        allow_domains: vec!["example.com".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let urls = domains
+        .extract("https://example.com/page", HTML_BASIC)
+        .unwrap();
+    assert!(urls.iter().all(|url| url.contains("example.com")));
+    assert!(!urls.iter().any(|url| url.contains("other.com")));
+    let subdomains = domains
+        .extract(
+            "https://example.com/page",
+            "<a href='https://api.example.com/x'>a</a><a href='https://other.com/y'>b</a>",
+        )
+        .unwrap();
+    assert_eq!(subdomains, ["https://api.example.com/x"]);
+
+    let denied = LinkExtractor::new(LinkExtractorConfig {
+        deny_domains: vec!["other.com".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let urls = denied
+        .extract("https://example.com/page", HTML_BASIC)
+        .unwrap();
+    assert!(!urls.iter().any(|url| url.contains("other.com")));
+    assert!(urls
+        .iter()
+        .any(|url| url.as_str() == "https://example.com/posts/1"));
+}
+
+#[test]
+fn link_extractor_canonicalizes_strips_and_dedupes() {
+    let extractor = LinkExtractor::default();
+    let sorted = extractor
+        .extract("https://example.com/page", "<a href='/x?b=2&a=1'>x</a>")
+        .unwrap();
+    assert_eq!(sorted, ["https://example.com/x?a=1&b=2"]);
+    let fragment = extractor
+        .extract("https://example.com/page", "<a href='/x#section'>x</a>")
+        .unwrap();
+    assert_eq!(fragment, ["https://example.com/x"]);
+
+    let keeping = LinkExtractor::new(LinkExtractorConfig {
+        keep_fragment: true,
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let kept = keeping
+        .extract("https://example.com/page", "<a href='/x#section'>x</a>")
+        .unwrap();
+    assert_eq!(kept, ["https://example.com/x#section"]);
+
+    let raw = LinkExtractor::new(LinkExtractorConfig {
+        canonicalize: false,
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let untouched = raw
+        .extract("https://example.com/page", "<a href='/x?b=2&a=1#f'>x</a>")
+        .unwrap();
+    assert_eq!(untouched, ["https://example.com/x?b=2&a=1#f"]);
+
+    let deduped = extractor
+        .extract(
+            "https://example.com/page",
+            "<a href='/x'>a</a><a href='/x'>b</a><a href='/x?'>c</a>",
+        )
+        .unwrap();
+    assert_eq!(deduped, ["https://example.com/x"]);
+    let stripped = extractor
+        .extract("https://example.com/page", "<a href='  /spaced  '>x</a>")
+        .unwrap();
+    assert_eq!(stripped, ["https://example.com/spaced"]);
+    assert_eq!(
+        canonical_url("https://example.com/x?", false).as_deref(),
+        Some("https://example.com/x")
+    );
+}
+
+#[test]
+fn link_extractor_matches_applies_url_filters() {
+    let allow = LinkExtractor::new(LinkExtractorConfig {
+        allow: vec!["/posts/".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    assert!(allow.matches("https://example.com/posts/1"));
+    assert!(!allow.matches("https://example.com/about"));
+
+    let deny = LinkExtractor::new(LinkExtractorConfig {
+        deny: vec!["/admin".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    assert!(!deny.matches("https://example.com/admin/x"));
+    assert!(deny.matches("https://example.com/posts/1"));
+
+    let domains = LinkExtractor::new(LinkExtractorConfig {
+        allow_domains: vec!["example.com".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    assert!(domains.matches("https://api.example.com/x"));
+    assert!(!domains.matches("https://other.com/x"));
+
+    let defaults = LinkExtractor::default();
+    assert!(!defaults.matches("https://example.com/file.pdf"));
+    assert!(defaults.matches("https://example.com/page"));
+    assert!(!defaults.matches("mailto:x@example.com"));
+    assert!(!defaults.matches("javascript:void(0)"));
+    assert!(!defaults.matches("ftp://example.com/x"));
+
+    let sorted = LinkExtractor::new(LinkExtractorConfig {
+        allow: vec!["a=1&b=2$".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    assert!(sorted.matches("https://example.com/x?b=2&a=1"));
+}
+
+#[test]
+fn link_extractor_custom_tags_attrs_and_extension_set() {
+    let stylesheet = "<link rel='stylesheet' href='/style.css'><a href='/page'>p</a>";
+    let extractor = LinkExtractor::new(LinkExtractorConfig {
+        tags: vec!["link".to_string()],
+        deny_extensions: Some(Vec::new()),
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let urls = extractor
+        .extract("https://example.com/page", stylesheet)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/style.css"]);
+
+    let defaults = LinkExtractor::default();
+    let binaries = defaults
+        .extract(
+            "https://example.com/page",
+            "<a href='/a.pdf'>pdf</a><a href='/b.zip'>zip</a><a href='/c.png'>png</a><a href='/d'>ok</a>",
+        )
+        .unwrap();
+    assert_eq!(binaries, ["https://example.com/d"]);
+    let archive = defaults
+        .extract(
+            "https://example.com/page",
+            "<a href='/dataset.tar.gz'>archive</a><a href='/d'>ok</a>",
+        )
+        .unwrap();
+    assert_eq!(archive, ["https://example.com/d"]);
+
+    let only_zip = LinkExtractor::new(LinkExtractorConfig {
+        deny_extensions: Some(vec!["zip".to_string()]),
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let urls = only_zip
+        .extract(
+            "https://example.com/page",
+            "<a href='/a.pdf'>pdf</a><a href='/b.zip'>zip</a>",
+        )
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/a.pdf"]);
+
+    let compound = LinkExtractor::new(LinkExtractorConfig {
+        deny_extensions: Some(vec!["tar.gz".to_string()]),
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    assert!(!compound.matches("https://example.com/dataset.tar.gz"));
+    assert!(compound.matches("https://example.com/dataset.gz"));
+}
+
+#[test]
+fn link_extractor_restrict_selectors_are_unsupported() {
+    let css = LinkExtractor::new(LinkExtractorConfig {
+        restrict_css: vec!["main".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    let error = css
+        .extract(
+            "https://example.com/page",
+            "<main><a href='/x'>x</a></main>",
+        )
+        .unwrap_err();
+    assert!(matches!(error, SpiderFetchError::Unsupported(_)));
+
+    let xpath = LinkExtractor::new(LinkExtractorConfig {
+        restrict_xpath: vec!["//div".to_string()],
+        ..LinkExtractorConfig::default()
+    })
+    .unwrap();
+    assert!(xpath
+        .extract("https://example.com/page", "<div><a href='/x'>x</a></div>")
+        .is_err());
+
+    let invalid = LinkExtractor::new(LinkExtractorConfig {
+        allow: vec!["(".to_string()],
+        ..LinkExtractorConfig::default()
+    });
+    assert!(matches!(invalid, Err(SpiderFetchError::InvalidRequest(_))));
+}
+
+// ---------------------------------------------------------------------------
+// Spider hooks and stream (upstream tests/spiders/test_spider.py)
+// ---------------------------------------------------------------------------
+
+struct StreamParser {
+    seen: Mutex<Vec<String>>,
+}
+
+impl SpiderParser for StreamParser {
+    fn parse<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(page.url.clone());
+            let mut outputs = vec![SpiderOutput::Item(serde_json::json!({"page": page.url}))];
+            if page.url.ends_with("/start") {
+                outputs.push(SpiderOutput::Request(SpiderRequest::new("/next")));
+            }
+            Ok(outputs)
+        })
+    }
+}
+
+#[tokio::test]
+async fn parser_receives_pages_and_streams_items() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/start".into()],
+        max_depth: 1,
+        ..CrawlSpec::default()
+    };
+    let parser = StreamParser {
+        seen: Mutex::new(Vec::new()),
+    };
+    let mut events: Vec<String> = Vec::new();
+    let summary = crawl_with_parser(&spec, fetcher.clone(), &parser, |event| {
+        match event {
+            SpiderEvent::Page(page) => events.push(format!("page:{}", page.url)),
+            SpiderEvent::Item(item) => {
+                let url = item["page"].as_str().unwrap_or_default();
+                events.push(format!("item:{url}"));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(summary.visited, 2);
+    assert_eq!(summary.successful, 2);
+    assert_eq!(summary.items_scraped, 2);
+    // Items stream out while the crawl is still running.
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0], "page:https://example.com/start");
+    assert_eq!(events[1], "item:https://example.com/start");
+    assert_eq!(events[2], "page:https://example.com/next");
+    assert_eq!(events[3], "item:https://example.com/next");
+    assert_eq!(parser.seen.lock().unwrap().len(), 2);
+    assert_eq!(fetcher.calls().len(), 2);
+}
+
+#[derive(Default)]
+struct LifecycleParser {
+    starts: Mutex<Vec<bool>>,
+    closes: Mutex<usize>,
+}
+
+impl SpiderParser for LifecycleParser {
+    fn parse<'a>(&'a self, _page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn on_start<'a>(&'a self, resuming: bool) -> HookFuture<'a> {
+        Box::pin(async move {
+            self.starts.lock().unwrap().push(resuming);
+            Ok(())
+        })
+    }
+
+    fn on_close<'a>(&'a self) -> HookFuture<'a> {
+        Box::pin(async move {
+            *self.closes.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn on_start_reports_resumption_and_on_close_runs_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        max_depth: 0,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let parser = LifecycleParser::default();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    crawl_with_parser(&spec, fetcher.clone(), &parser, |_| Ok(()))
+        .await
+        .unwrap();
+    crawl_with_parser(&spec, fetcher.clone(), &parser, |_| Ok(()))
+        .await
+        .unwrap();
+
+    assert_eq!(*parser.starts.lock().unwrap(), [false, true]);
+    assert_eq!(*parser.closes.lock().unwrap(), 2);
+    // The resumed run reused the checkpoint instead of fetching again.
+    assert_eq!(fetcher.calls().len(), 1);
+}
+
+struct FailingParser {
+    closes: Mutex<usize>,
+}
+
+impl SpiderParser for FailingParser {
+    fn parse<'a>(&'a self, _page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async { Err("parser exploded".to_string()) })
+    }
+
+    fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async move {
+            Err(format!(
+                "giving up: {}",
+                page.error.clone().unwrap_or_default()
+            ))
+        })
+    }
+
+    fn on_close<'a>(&'a self) -> HookFuture<'a> {
+        Box::pin(async move {
+            *self.closes.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn on_close_runs_after_a_failed_crawl() {
+    let parser = FailingParser {
+        closes: Mutex::new(0),
+    };
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        max_depth: 0,
+        ..CrawlSpec::default()
+    };
+    let error = crawl_with_parser(&spec, fetcher, &parser, |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(error.contains("giving up: parser exploded"), "{error}");
+    assert_eq!(*parser.closes.lock().unwrap(), 1);
+}
+
+#[derive(Default)]
+struct ErrorParser {
+    errors: Mutex<Vec<String>>,
+}
+
+impl SpiderParser for ErrorParser {
+    fn parse<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async move {
+            if page.url.ends_with("/bad-parse") {
+                return Err("parse failed".to_string());
+            }
+            Ok(vec![SpiderOutput::Item(
+                serde_json::json!({"page": page.url}),
+            )])
+        })
+    }
+
+    fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async move {
+            self.errors
+                .lock()
+                .unwrap()
+                .push(page.error.clone().unwrap_or_default());
+            Ok(Vec::new())
+        })
+    }
+}
+
+#[tokio::test]
+async fn on_error_receives_fetch_and_parse_failures() {
+    let fetcher = TestFetcher::new(|request| {
+        if request.url.ends_with("/bad-fetch") {
+            return Err(SpiderFetchError::Backend("connection refused".into()));
+        }
+        Ok(page(request, 200, "<p>ok</p>"))
+    });
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/bad-fetch".into(),
+            "https://example.com/bad-parse".into(),
+        ],
+        max_depth: 0,
+        concurrency: 1,
+        ..CrawlSpec::default()
+    };
+    let parser = ErrorParser::default();
+    let summary = crawl_with_parser(&spec, fetcher, &parser, |_| Ok(()))
+        .await
+        .unwrap();
+    let errors = parser.errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("connection refused")));
+    assert!(errors.iter().any(|error| error == "parse failed"));
+    assert_eq!(summary.parse_errors, 1);
+    assert_eq!(summary.failed, 1);
+}
+
+struct ItemFilter;
+
+impl SpiderParser for ItemFilter {
+    fn parse<'a>(&'a self, _page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async {
+            Ok(vec![
+                SpiderOutput::Item(serde_json::json!({"keep": true})),
+                SpiderOutput::Item(serde_json::json!({"drop": true})),
+            ])
+        })
+    }
+
+    fn on_scraped_item(&self, item: serde_json::Value) -> Option<serde_json::Value> {
+        if item.get("drop").is_some() {
+            return None;
+        }
+        Some(serde_json::json!({"kept": item}))
+    }
+}
+
+#[tokio::test]
+async fn on_scraped_item_transforms_and_drops_items() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        max_depth: 0,
+        ..CrawlSpec::default()
+    };
+    let mut items = Vec::new();
+    let summary = crawl_with_parser(&spec, fetcher, &ItemFilter, |event| {
+        if let SpiderEvent::Item(item) = event {
+            items.push(item.clone());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary.items_scraped, 1);
+    assert_eq!(summary.items_dropped, 1);
+    assert_eq!(items, [serde_json::json!({"kept": {"keep": true}})]);
+}
+
+#[test]
+fn blocked_status_matches_upstream_codes() {
+    for status in [401, 403, 407, 429, 444, 500, 502, 503, 504] {
+        assert!(blocked_status(status), "{status}");
+    }
+    for status in [200, 201, 204, 301, 302, 404] {
+        assert!(!blocked_status(status), "{status}");
+    }
+    assert_eq!(BLOCKED_CODES, [401, 403, 407, 429, 444, 500, 502, 503, 504]);
+}
+
+struct BlockingParser {
+    blocked: Vec<u16>,
+    statuses: Mutex<Vec<u16>>,
+    retries: Mutex<Vec<(u32, i32)>>,
+}
+
+impl BlockingParser {
+    fn new(blocked: &[u16]) -> Self {
+        Self {
+            blocked: blocked.to_vec(),
+            statuses: Mutex::new(Vec::new()),
+            retries: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SpiderParser for BlockingParser {
+    fn parse<'a>(&'a self, _page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn is_blocked(&self, status: u16) -> bool {
+        self.statuses.lock().unwrap().push(status);
+        self.blocked.contains(&status)
+    }
+
+    fn retry_blocked_request(&self, request: SpiderRequest, _status: u16) -> SpiderRequest {
+        self.retries
+            .lock()
+            .unwrap()
+            .push((request.retry_count, request.priority));
+        request
+    }
+}
+
+#[tokio::test]
+async fn blocked_responses_retry_with_lower_priority() {
+    let attempts = Arc::new(Mutex::new(0usize));
+    let counter = Arc::clone(&attempts);
+    let fetcher = TestFetcher::new(move |request| {
+        let mut attempts = counter.lock().unwrap();
+        *attempts += 1;
+        let status = if *attempts <= 2 { 429 } else { 200 };
+        Ok(page(request, status, "<p>ok</p>"))
+    });
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        max_depth: 0,
+        max_blocked_retries: 3,
+        ..CrawlSpec::default()
+    };
+    let parser = BlockingParser::new(&[429]);
+    let summary = crawl_with_parser(&spec, fetcher.clone(), &parser, |_| Ok(()))
+        .await
+        .unwrap();
+
+    assert_eq!(summary.successful, 1);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.blocked_requests, 2);
+    assert_eq!(summary.retries, 2);
+    let calls = fetcher.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].retry_count, 1);
+    assert_eq!(calls[1].priority, -1);
+    assert!(calls[1].dont_filter);
+    assert_eq!(calls[2].retry_count, 2);
+    assert_eq!(calls[2].priority, -2);
+    assert_eq!(*parser.retries.lock().unwrap(), vec![(1, -1), (2, -2)]);
+}
+
+#[tokio::test]
+async fn blocked_retries_stop_at_the_configured_maximum() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 503, "<p>busy</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        max_depth: 0,
+        max_blocked_retries: 1,
+        ..CrawlSpec::default()
+    };
+    let parser = BlockingParser::new(&[503]);
+    let summary = crawl_with_parser(&spec, fetcher.clone(), &parser, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(fetcher.calls().len(), 2);
+    assert_eq!(summary.blocked_requests, 2);
+    assert_eq!(summary.retries, 1);
+    assert_eq!(summary.failed, 1);
+    // The blocked page never reaches `parse`.
+    assert_eq!(parser.statuses.lock().unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// CrawlResult (upstream tests/spiders/test_result.py)
+// ---------------------------------------------------------------------------
+
+struct ItemParser;
+
+impl SpiderParser for ItemParser {
+    fn parse<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async move {
+            Ok(vec![SpiderOutput::Item(
+                serde_json::json!({"page": page.url}),
+            )])
+        })
+    }
+}
+
+#[tokio::test]
+async fn completed_crawl_collects_items_and_reports_completion() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/one".into(),
+            "https://example.com/two".into(),
+        ],
+        max_depth: 0,
+        concurrency: 1,
+        ..CrawlSpec::default()
+    };
+    let result = crawl_collected(&spec, fetcher, &ItemParser).await.unwrap();
+    assert!(result.completed());
+    assert!(!result.paused);
+    assert!(!result.is_empty());
+    assert_eq!(result.len(), 2);
+    assert_eq!(result.iter().count(), 2);
+    let collected: Vec<serde_json::Value> = result.iter().cloned().collect();
+    assert_eq!(
+        collected,
+        [
+            serde_json::json!({"page": "https://example.com/one"}),
+            serde_json::json!({"page": "https://example.com/two"})
+        ]
+    );
+    assert_eq!(result.summary.items_scraped, 2);
+    assert_eq!(result.summary.visited, 2);
+}
+
+#[tokio::test]
+async fn paused_crawl_reports_incomplete_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/one".into(),
+            "https://example.com/two".into(),
+        ],
+        max_depth: 0,
+        concurrency: 1,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let control = CrawlControl::new();
+    control.request_pause();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let result = crawl_collected_with_control(&spec, fetcher.clone(), &ItemParser, &control)
+        .await
+        .unwrap();
+    assert!(!result.completed());
+    assert!(result.paused);
+    assert!(result.is_empty());
+    assert_eq!(result.summary.remaining, 2);
+    assert!(fetcher.calls().is_empty());
+    assert!(temp.path().join("crawl-state.json").is_file());
+
+    let resumed = crawl_collected(&spec, fetcher.clone(), &ItemParser)
+        .await
+        .unwrap();
+    assert!(resumed.completed());
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(fetcher.calls().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Spider start/pause/stats and the engine (upstream test_engine.py)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn start_urls_seed_depth_zero_requests() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/1".into(),
+            "https://example.com/2#frag".into(),
+            "https://example.com/1".into(),
+        ],
+        max_depth: 0,
+        concurrency: 1,
+        ..CrawlSpec::default()
+    };
+    let mut depths = Vec::new();
+    let summary = crawl(&spec, fetcher.clone(), |item| {
+        depths.push(item.depth);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary.successful, 2);
+    assert_eq!(depths, [0, 0]);
+    let mut urls: Vec<String> = fetcher
+        .calls()
+        .into_iter()
+        .map(|request| request.url)
+        .collect();
+    urls.sort();
+    assert_eq!(urls, ["https://example.com/1", "https://example.com/2"]);
+}
+
+#[tokio::test]
+async fn crawl_spec_initialization_configures_bounds_and_checkpoints() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let error = crawl(&CrawlSpec::default(), fetcher.clone(), |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(error.contains("start_urls must not be empty"), "{error}");
+    let invalid = CrawlSpec::from_toml("start_urls=['https://example.com']\nconcurrency=0");
+    assert!(invalid.unwrap_err().contains("concurrency must be 1..=64"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/x".into()],
+        max_depth: 0,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    crawl(&spec, fetcher, |_| Ok(())).await.unwrap();
+    assert!(temp.path().join("crawl-state.json").is_file());
+}
+
+#[tokio::test]
+async fn engine_initialization_applies_spec_settings() {
+    let fetcher = TestFetcher::new(|request| {
+        if request.url.ends_with("/robots.txt") {
+            return Ok(FetchPage {
+                status: 200,
+                url: request.url.clone(),
+                content_type: "text/plain".to_string(),
+                body: "User-agent: *\nDisallow: /private\n".to_string(),
+                headers: BTreeMap::new(),
+            });
+        }
+        let body = "<a href='/private'>p</a><a href='https://outside.example/x'>o</a>";
+        Ok(page(request, 200, body))
+    });
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/start".into()],
+        allowed_domains: vec!["example.com".to_string()],
+        obey_robots: true,
+        max_depth: 1,
+        concurrency: 1,
+        ..CrawlSpec::default()
+    };
+    let summary = crawl(&spec, fetcher.clone(), |_| Ok(())).await.unwrap();
+    assert_eq!(summary.robots_disallowed, 1);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.visited, 2);
+    let calls = fetcher.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls
+        .iter()
+        .any(|request| request.url.ends_with("/robots.txt")));
+    assert!(!calls
+        .iter()
+        .any(|request| request.url.contains("outside.example")));
+}
+
+#[tokio::test]
+async fn crawl_summary_exposes_upstream_counters() {
+    struct CountingParser;
+
+    impl SpiderParser for CountingParser {
+        fn parse<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+            Box::pin(async move {
+                if !page.url.ends_with("/ok") {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![
+                    SpiderOutput::Request(SpiderRequest::new("https://elsewhere.example/x")),
+                    SpiderOutput::Item(serde_json::json!({"page": page.url})),
+                    SpiderOutput::Item(serde_json::json!({"drop": true})),
+                ])
+            })
+        }
+
+        fn on_scraped_item(&self, item: serde_json::Value) -> Option<serde_json::Value> {
+            if item.get("drop").is_some() {
+                return None;
+            }
+            Some(item)
+        }
+    }
+
+    let fetcher = TestFetcher::new(|request| {
+        if request.url.ends_with("/blocked") {
+            return Ok(page(request, 403, "<p>denied</p>"));
+        }
+        Ok(page(request, 200, "<p>ok</p>"))
+    });
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/ok".into(),
+            "https://example.com/blocked".into(),
+        ],
+        allowed_domains: vec!["example.com".to_string()],
+        max_depth: 1,
+        concurrency: 1,
+        ..CrawlSpec::default()
+    };
+    let summary = crawl_with_parser(&spec, fetcher, &CountingParser, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(summary.visited, 2);
+    assert_eq!(summary.successful, 1);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.remaining, 0);
+    assert_eq!(summary.items_scraped, 1);
+    assert_eq!(summary.items_dropped, 1);
+    assert_eq!(summary.offsite_requests, 1);
+    assert_eq!(summary.blocked_requests, 1);
+    assert_eq!(summary.robots_disallowed, 0);
+    assert_eq!(summary.parse_errors, 0);
+    assert!(!summary.paused);
+}
+
+#[tokio::test]
+async fn paused_crawl_saves_a_checkpoint_and_resumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/one".into(),
+            "https://example.com/two".into(),
+        ],
+        max_depth: 0,
+        concurrency: 1,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let control = CrawlControl::new();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let summary = crawl_with_control(&spec, fetcher.clone(), &control, |_| {
+        control.request_pause();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(summary.paused);
+    assert_eq!(summary.visited, 1);
+    assert_eq!(summary.remaining, 1);
+    assert_eq!(fetcher.calls().len(), 1);
+
+    let resumed = crawl(&spec, fetcher.clone(), |_| Ok(())).await.unwrap();
+    assert!(!resumed.paused);
+    assert_eq!(resumed.visited, 2);
+    assert_eq!(resumed.successful, 1);
+    assert_eq!(fetcher.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn forced_stop_ends_the_crawl_immediately() {
+    let spec = CrawlSpec {
+        start_urls: vec![
+            "https://example.com/1".into(),
+            "https://example.com/2".into(),
+            "https://example.com/3".into(),
+        ],
+        max_depth: 0,
+        concurrency: 1,
+        ..CrawlSpec::default()
+    };
+    let control = CrawlControl::new();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let summary = crawl_with_control(&spec, fetcher.clone(), &control, |_| {
+        control.request_pause();
+        control.request_pause();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!summary.paused);
+    assert_eq!(summary.successful, 1);
+    assert_eq!(summary.remaining, 2);
+    assert_eq!(fetcher.calls().len(), 1);
+    assert!(control.force_stop());
+}
+
+#[test]
+fn pause_requests_are_graceful_before_they_force() {
+    let control = CrawlControl::new();
+    assert!(!control.pause_requested());
+    assert!(!control.force_stop());
+    control.request_pause();
+    assert!(control.pause_requested());
+    assert!(!control.force_stop());
+    control.request_pause();
+    assert!(control.force_stop());
+    // A third call is a no-op.
+    control.request_pause();
+    assert!(control.force_stop());
+}
