@@ -266,3 +266,27 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - Obscura：w3.org/datatrackerのCloudflare 403、scrapingcourseのJS描画差、`Page.navigate`固定20秒timeout、webscraperでのloadイベント不発。Obscura v0.2.7のCDP/エンジン側の制約で、Chrome経路のG-04判定とは分けて記録する。
   - `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
 - 戻し方：`detect_block`の可視文字判定と`solve_cloudflare`のembedded分岐、`navigate_once`のloader照合・retry・settle・navigate中のイベント消費、`take_network`のdocuments合流、`source_with_shadow`のnodeId再試行、`bench/compare_corpus.py`の`browser-obscura`、`g04-corpus.yml`のObscuraモードをそれぞれ外す。
+
+## D-027 ブラウザの全通信を検査付きloopbackプロキシ経由にし、宛先を1回解決して固定する（2026-11-30、`agent/browser-security`）
+
+- 問題：D-014/D-023/D-024 の内部宛先保証が、ブラウザ経路だけ未達だった。`block_private=true` でもブラウザツールは**初回URLを1回だけ・固定なしで**検査するだけで、(a) バックエンドの検査とブラウザの名前解決の間のDNSリバインディング窓、(b) ブラウザが自分で追うリダイレクト、ページ内の`<img>`/`<iframe>`/`fetch()`/`location=` が内部アドレスへ向かう経路、の2つが残っていた（セキュリティレビュー指摘3）。
+- 方式の比較（Obscura v0.2.7 と Chrome の両方で効くこと）：
+  1. **CDP `Fetch.enable`/`requestPaused`（案A）は採らない**。Obscura v0.2.7 は `crates/obscura-cdp/src/domains/fetch.rs` に `enable`/`continueRequest`/`fulfillRequest`/`failRequest` を持つが、Obscuraの傍受対象は**Document遷移とJSの`fetch()`/XHRだけ**で（`Page::enable_interception`のdocコメントと`intercept_navigation`）、`<img>`・`<script>`・`<link>`・iframeのサブリソースは`Page`のトランスポートが直接取得する。Chromeではクロスオリジンiframeが別セッション（OOPIF）になるため`Target.setAutoAttach`とセッション毎の`Fetch.enable`が要る。どちらも「ブラウザが自分で解決する」ことに変わりはなく、`Fetch.requestPaused`は接続前なので(a)の窓も閉じない。
+  2. **`--host-resolver-rules`（案B）は採らない**。マッピングを起動時に固定する必要があり、任意の遷移先には使えない。Chrome専用でObscuraには無い。
+  3. **検査付きローカルプロキシ（案C）を採用**。ブラウザの唯一の外向き経路を `127.0.0.1` のプロキシにすると、要求は必ず `CONNECT host:port` か absolute-form のリクエスト行として届く。ここで**名前を1回だけ解決して内部判定し、通ったアドレスへdialする**ので、ブラウザの名前解決は宛先に使われない（D-023の不変条件をブラウザに適用）。リダイレクトもサブリソースもiframeもJSのfetchも`location=`も、ブラウザのネットワークスタックを通る限り同じ検査を受ける。Obscuraの`--proxy`（wreq/reqwestの`Proxy::all`）とChromeの`--proxy-server`の両方で成立し、依存クレートも増えない。
+- 決定：
+  1. `crates/rustscrapling-browser/src/net_guard.rs` に `NetGuard`（resolver・アドレス判定・許可ホスト・拒否ホストの記録）と `RunningNetGuard`（`127.0.0.1:0` のプロキシ）を置く。判定は `DestinationResolver` と `AddressPolicy` の2つの注入点に分け、**内部判定はMCP側で `rustscrapling_http::is_internal_address` を渡す**（`InternalAddressPolicy`）。HTTP層とブラウザで判定規則が1つになり、browserクレートはhttpクレートに依存しない（`Cargo.lock` を変えない）。
+  2. `LaunchOptions`/`ObscuraOptions` に `net_guard` を追加し、起動時だけ適用する。Chromeは `--proxy-server=127.0.0.1:P`・`--proxy-bypass-list=<-loopback>`（Chromeの暗黙のloopbackバイパスを外す）・`--disable-quic`・`--dns-prefetch-disable`・`--webrtc-ip-handling-policy=disable_non_proxied_udp --force-webrtc-ip-handling-policy` を付ける。Obscuraは `serve --proxy http://127.0.0.1:P` とし、プロキシ自体がloopbackなので `--allow-private-network` を強制する（Obscura自身のSSRFガードは、プロキシを経由する構成では「プロキシへ接続できること」と「内部宛先を拒否すること」を区別できないため、権威はプロキシ側に置く）。`connect()`（外部CDPへの接続）は起動後にegressを差し替えられないのでガードを持てない。
+  3. ガードと利用者指定proxyは併用できない（proxyが宛先を自分で解決するため。D-024と同じ理由）。起動時に型付きエラーで拒否する。
+  4. MCPは `block_private=true` のときだけガードを付ける（`RuntimeBackend::browser_net_guard`）。`allow_internal_hosts` はガードの許可ホストへそのまま渡し、許可ホストも解決して固定する（分類だけ免除）。`cdp_url` はD-014で既に拒否しているが、`browser_client` でも `blocked_by_policy` を返して二重にする。
+  5. ガードが拒否した宛先は**ホスト名だけ**を記録し、`browser_open`/`browser_fetch`/`browser_fetch_once`/`browser_evaluate`/`browser_actions` の後に `blocked_by_policy` として返す（URL・path・query・資格情報は出さない）。fail-closed：ページが内部アドレスへ触れようとした時点で呼び出しを失敗させる。
+  6. 外部公開MCPが**Obscuraを使うことはできない**。MCPはObscuraを起動せず（`launch_obscura` の呼び出し元はCLI等）、`cdp_url` はD-014で拒否されるため、外部公開時のブラウザはサーバが起動するChromeだけになる。Obscura側のガードはブラウザ層の保証として実装・試験し、Obscuraを起動する埋め込み利用者（CLIの`--obscura-path`はポリシー無効時のみ）が明示的に使える。
+- 互換影響：
+  - `block_private=true` のブラウザ取得は、ページ内のサブリソースが内部アドレスへ向かうと `blocked_by_policy` で失敗する（従来は無言で取得を試みた）。許可ホスト（`--allow-internal-host`）は従来どおり到達できる。
+  - ポリシー有効時のブラウザはloopbackプロキシを1ホップ挟むため、初回接続の遅延がわずかに増える。ポリシー無効時（stdio・loopback bind・CLI）は起動引数も挙動も変わらない。
+  - `connect()` したブラウザにはガードを付けられない（外部公開では`cdp_url`自体が拒否される）。
+- 証拠（テストID）：
+  - プロキシ単体（ブラウザ不要、全ジョブ）：`browser/tests/net_guard_proxy.rs::connect_tunnels_only_to_checked_addresses`、`::absolute_form_requests_are_checked_and_forwarded_in_origin_form`、`::a_rebinding_name_is_resolved_once_and_the_checked_answer_is_dialled`、`::internal_answers_are_refused_before_any_connection`、`::malformed_and_unsupported_requests_are_refused_without_dialling`、`::dropping_the_handle_stops_the_listener`
+  - ブラウザE2E（Obscura：CI `linux`、Chrome：Chrome系ジョブの`--ignored`）：`browser/tests/net_guard_browser_e2e.rs::obscura_sends_every_request_through_the_guard`、`::chrome_sends_every_request_through_the_guard`（リダイレクト・`<img>`・`fetch()`・`<iframe>`・`location=`・DNSリバインディングの6ケースで内部側の受信0件、ガードが要求を観測したことも確認。ガード無しの対照実験で内部側に到達することを先に確かめる）
+  - MCP配線：`mcp/src/backend.rs::destination_policy_tests::the_browser_guard_classifies_with_the_http_rule`、`::refused_browser_destinations_are_a_policy_error`、`::exposed_servers_refuse_an_unattachable_browser_endpoint`
+- 戻し方：`LaunchOptions`/`ObscuraOptions`の`net_guard`、`BrowserClient`の`net_guard`フィールドと`start_net_guard`、`net_guard.rs`、`RuntimeBackend::browser_net_guard`/`check_browser_guard`/`InternalAddressPolicy` と呼び出し5箇所を外す。

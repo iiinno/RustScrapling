@@ -9,6 +9,7 @@ mod actions;
 pub mod cloudflare;
 pub mod installed;
 mod keys;
+mod net_guard;
 mod settings;
 mod transport;
 
@@ -16,6 +17,9 @@ pub use actions::{
     ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
 };
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
+pub use net_guard::{
+    AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RunningNetGuard, SystemResolver,
+};
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
     DISABLED_RESOURCE_TYPES, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES, PLAYWRIGHT_SWITCHES,
@@ -44,6 +48,10 @@ pub struct LaunchOptions {
     /// Authenticated proxies require an external proxy adaptor for now.
     pub proxy: Option<String>,
     pub extra_args: Vec<String>,
+    /// D-027 destination guard. When set, the browser is launched behind a
+    /// loopback checking proxy that is its only egress, and a caller-supplied
+    /// `proxy` is refused (it would resolve destinations itself).
+    pub net_guard: Option<NetGuard>,
 }
 
 impl LaunchOptions {
@@ -53,6 +61,7 @@ impl LaunchOptions {
             headless: true,
             proxy: None,
             extra_args: Vec::new(),
+            net_guard: None,
         }
     }
 }
@@ -72,6 +81,10 @@ pub struct ObscuraOptions {
     /// does not block them either, so parity requires allowing them. Callers
     /// that need Obscura's stricter default can turn this off.
     pub allow_private_network: bool,
+    /// D-027 destination guard: `obscura serve --proxy` points at the guard's
+    /// loopback proxy, and `--allow-private-network` is implied because the
+    /// proxy itself is loopback (a caller-supplied `proxy` is refused).
+    pub net_guard: Option<NetGuard>,
 }
 
 impl ObscuraOptions {
@@ -81,6 +94,7 @@ impl ObscuraOptions {
             proxy: None,
             stealth: true,
             allow_private_network: true,
+            net_guard: None,
         }
     }
 }
@@ -433,6 +447,9 @@ pub struct BrowserClient {
     default_page: Mutex<Option<BrowserPage>>,
     owned_child: Option<Child>,
     owned_profile: Option<PathBuf>,
+    /// D-027 egress guard, when this client was launched with one. Dropping it
+    /// stops the checking proxy with the client.
+    net_guard: Option<RunningNetGuard>,
 }
 
 impl BrowserClient {
@@ -455,6 +472,7 @@ impl BrowserClient {
                 "proxy must be a non-authenticated host:port or proxy URL".into(),
             ));
         }
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
         let profile = private_temp_dir().await?;
         let mut cmd = Command::new(&options.chrome_path);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
@@ -470,6 +488,19 @@ impl BrowserClient {
         }
         if let Some(proxy) = &options.proxy {
             cmd.arg(format!("--proxy-server={proxy}"));
+        }
+        if let Some(guard) = &net_guard {
+            // D-027: the guard's loopback proxy is the browser's only egress.
+            cmd.arg(format!("--proxy-server={}", guard.address()))
+                // Chrome bypasses a proxy for loopback by default; `<-loopback>`
+                // removes that rule so internal destinations reach the guard
+                // instead of dialling directly.
+                .arg("--proxy-bypass-list=<-loopback>")
+                // Transports that would otherwise leave without the proxy.
+                .arg("--disable-quic")
+                .arg("--dns-prefetch-disable")
+                .arg("--webrtc-ip-handling-policy=disable_non_proxied_udp")
+                .arg("--force-webrtc-ip-handling-policy");
         }
         for arg in merge_feature_switches(&options.extra_args) {
             cmd.arg(arg);
@@ -509,6 +540,7 @@ impl BrowserClient {
             default_page: Mutex::new(None),
             owned_child: Some(child),
             owned_profile: Some(profile),
+            net_guard,
         })
     }
 
@@ -525,6 +557,7 @@ impl BrowserClient {
             )));
         }
         validate_proxy(options.proxy.as_deref())?;
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
         let profile = private_temp_dir().await?;
         let storage = profile.join("storage");
         if let Err(error) = tokio::fs::create_dir(&storage).await {
@@ -536,7 +569,11 @@ impl BrowserClient {
         if options.stealth {
             cmd.arg("--stealth");
         }
-        if options.allow_private_network {
+        if options.allow_private_network || net_guard.is_some() {
+            // The guard's proxy is a loopback listener, and Obscura refuses
+            // loopback destinations (its own SSRF guard) unless this is set.
+            // With a guard the proxy is the authority for what may be dialled
+            // (D-027), so Obscura's guard is not a second line of defence here.
             cmd.arg("--allow-private-network");
         }
         cmd.arg("serve")
@@ -552,6 +589,9 @@ impl BrowserClient {
             .kill_on_drop(true);
         if let Some(proxy) = &options.proxy {
             cmd.arg("--proxy").arg(proxy);
+        }
+        if let Some(guard) = &net_guard {
+            cmd.arg("--proxy").arg(guard.endpoint());
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -586,6 +626,7 @@ impl BrowserClient {
             default_page: Mutex::new(None),
             owned_child: Some(child),
             owned_profile: Some(profile),
+            net_guard,
         })
     }
 
@@ -608,12 +649,38 @@ impl BrowserClient {
             default_page: Mutex::new(None),
             owned_child: None,
             owned_profile: None,
+            net_guard: None,
         })
     }
 
     /// Browser-level DevTools WebSocket, suitable for attaching a second client.
     pub fn cdp_endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// D-027: hosts the guard refused since the last
+    /// [`Self::take_blocked_destinations`], oldest first.
+    pub fn blocked_destinations(&self) -> Vec<String> {
+        self.net_guard
+            .as_ref()
+            .map(RunningNetGuard::blocked_hosts)
+            .unwrap_or_default()
+    }
+
+    /// D-027: take the refused host names, leaving the record empty.
+    pub fn take_blocked_destinations(&self) -> Vec<String> {
+        self.net_guard
+            .as_ref()
+            .map(RunningNetGuard::take_blocked_hosts)
+            .unwrap_or_default()
+    }
+
+    /// The guard's loopback proxy (`host:port`), when this client has one.
+    ///
+    /// An attached browser ([`Self::connect`]) has none: the guard is applied
+    /// at launch, because it has to be the browser's only egress.
+    pub fn net_guard_address(&self) -> Option<String> {
+        self.net_guard.as_ref().map(RunningNetGuard::address)
     }
 
     pub async fn open_page(&self, capture_network: bool) -> Result<BrowserPage, BrowserError> {
@@ -2396,6 +2463,24 @@ fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
         ));
     }
     Ok(())
+}
+
+/// Start the D-027 egress guard for a launch.
+///
+/// A caller-supplied proxy is refused in combination with the guard: the proxy
+/// resolves the destination itself, so the checked addresses would not be the
+/// ones dialled (D-024).
+async fn start_net_guard(
+    guard: &Option<NetGuard>,
+    proxy: Option<&str>,
+) -> Result<Option<RunningNetGuard>, BrowserError> {
+    match guard {
+        None => Ok(None),
+        Some(_) if proxy.is_some() => Err(BrowserError::InvalidArgument(
+            "a destination guard cannot be combined with a proxy: the proxy would resolve the destination itself".into(),
+        )),
+        Some(guard) => Ok(Some(guard.clone().start().await?)),
+    }
 }
 
 async fn private_temp_dir() -> Result<PathBuf, BrowserError> {

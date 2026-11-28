@@ -32,6 +32,9 @@
 | 脅威 | 対策 | 回帰テスト |
 |---|---|---|
 | 任意の外部CDP endpointへの接続 | `ws`/`wss`のみ、URL内資格情報・制御文字を拒否、loopback以外は`RUSTSCRAPLING_CDP_ALLOWED_HOSTS`の明示allowlistが必要（D-012） | `browser/src/lib.rs::cdp_endpoint_tests::only_loopback_or_allowlisted_websocket_endpoints` |
+| ブラウザが自分で追うリダイレクト・ページ内サブリソース・JS遷移・iframeから内部アドレスへ到達する | ポリシー有効時はブラウザを`127.0.0.1`の検査付きプロキシだけ経由で外向きさせる（Chromeは`--proxy-bypass-list=<-loopback>`で暗黙のloopbackバイパスも外し、QUIC・WebRTC・DNS prefetchを無効化）。要求は必ず`CONNECT host:port`かabsolute-formで届くので、文書・リダイレクトhop・`<img>`・`<script>`・`<iframe>`・`fetch()`/XHR・`location=`がすべて同じ検査を受ける（D-027） | `browser/tests/net_guard_proxy.rs::connect_tunnels_only_to_checked_addresses`、`::absolute_form_requests_are_checked_and_forwarded_in_origin_form`、`browser/tests/net_guard_browser_e2e.rs::chrome_sends_every_request_through_the_guard`、`::obscura_sends_every_request_through_the_guard` |
+| ブラウザ側の名前解決が検査時と異なる（DNSリバインディング） | ブラウザは宛先名を解決しない。プロキシが名前を1回だけ解決して判定し、**通ったアドレスへdialする**（ブラウザの`--host-resolver-rules`を変えても接続先は変わらない）。許可ホストも固定する。ポリシー有効時に`connect()`（外部CDP）は使わない | `net_guard_proxy.rs::a_rebinding_name_is_resolved_once_and_the_checked_answer_is_dialled`、`net_guard_browser_e2e.rs::chrome_sends_every_request_through_the_guard`（ガード無しの対照では同じ名前が内部アドレスへ到達することを確認） |
+| ブラウザ経由の内部宛先到達が無言の空ページになる | 拒否した宛先はホスト名だけを記録し、`browser_open`/`browser_fetch`/`browser_fetch_once`/`browser_evaluate`/`browser_actions`が`blocked_by_policy`を返す（fail-closed、URL・path・queryは出さない） | `mcp/src/backend.rs::destination_policy_tests::refused_browser_destinations_are_a_policy_error`、`::the_browser_guard_classifies_with_the_http_rule` |
 | 利用者の通常Chromeプロファイルの使用・改変 | 自前起動は常に起動ごとの一時プロファイル（終了時削除）、`--password-store=basic`はこの使い捨てプロファイルに限る（D-010） | `browser/tests/local_chrome.rs`（opt-in） |
 | 悪意ある状態ファイル（symlink、巨大、深いネスト、型不正、IndexedDB） | 状態ファイル名は単純名のみ（パス区切り不可）、状態ディレクトリはsymlink不可・0700必須、読込は通常ファイル・4MiB以下・`O_NOFOLLOW`、`deny_unknown_fields`、IndexedDBは明示拒否 | `browser/src/lib.rs::state_file_tests::malicious_state_files_are_refused`、`mcp/tests/runtime.rs`（`invalid_state_path`） |
 | 状態ファイル書込で既存資格情報の上書き・symlink追従 | `create_new`（既存・symlinkに書かない）、0600、失敗時削除 | `browser/src/lib.rs::state_file_tests::state_writes_are_private_and_never_overwrite_or_follow_links` |
@@ -76,7 +79,10 @@
 ## 既知の残余リスク（G-11をPASSにしない理由）
 
 - 外部公開（非loopback bind）のMCP HTTPでは内部宛先を拒否する（D-014）。HTTP取得は初回要求も全リダイレクトhopも、検査したアドレスを固定して接続するためDNS再解決（TOCTOU）では回避できない（D-023）。呼び出し元指定のproxyは全経路で拒否し、宛先範囲・hop解決・pin毒化・時間上限も締めた（D-024）。
-- **残る限界1（ブラウザ）**：ブラウザ取得は初回URLのみ検査し、ページ内サブリソース・JSによる遷移・ブラウザ内リダイレクト先の内部アドレスは未検査（browserクレート、別作業）。
+- **ブラウザ経路（D-027で閉塞）**：ポリシー有効時はブラウザの外向き経路を検査付きloopbackプロキシだけにした。文書・リダイレクトhop・サブリソース・iframe・`fetch()`/XHR・`location=`は届いた時点で宛先を1回解決して判定し、通ったアドレスへdialするので、DNSリバインディングでも内部アドレスへ接続しない（ChromeとObscuraのE2Eで内部側の受信0件を確認）。残る限界は次の3点。
+  - プロキシはTLSトンネル（`CONNECT`）の中身を見ない。HTTPSのリダイレクトは「新しい接続先`CONNECT`」として再検査されるが、同一オリジン内の遷移は同一接続先のままであり、その中で何を取得するかはブラウザとサーバの責務（オリジンは検査済み）。
+  - `connect()`で外部の既存ブラウザへ接続する場合、egressを起動後に差し替えられないためガードできない。外部公開MCPは`cdp_url`自体を拒否する（D-014、D-027）ので到達しない。**外部公開MCPはObscuraを起動しない**（MCPの起動経路はChromeのみ）ため、外部公開時のブラウザはChromeに限られる。
+  - プロキシを迂回し得る非HTTPトランスポートは起動引数で無効化している（QUIC・非プロキシUDPのWebRTC・DNS prefetch）が、ブラウザ実装が将来増やす経路までは保証しない。ポリシー有効時に増えたら`net_guard_browser_e2e.rs`の内部受信0件テストが落ちる。
 - **残る限界2（プロキシ）**：プロキシを使えるのはポリシー無効時だけなので、外部公開構成でプロキシ経由の宛先解決（プロキシ側での再解決）は起きない。ただし運用者が環境変数（`HTTPS_PROXY`等）で設定したプロキシは呼び出し元の入力ではないため許容しており、その構成では宛先レグの解決がプロキシ側で行われ、固定表（pin）の保証はプロキシの接続先までに留まる。プロキシ自体の接続先・転送先は運用者とプロキシの責務。
 - ネットワーク秘匿はヒューリスティック（URL query・既知キー名）であり、アプリ固有の秘密を完全には伏せない（ブラウザのネットワーク履歴）。HTTP層の秘匿範囲は「エラー・ログ・セッション設定に資格情報を出さない」で、成功応答の`url`は本家どおり要求URLを返す（呼び出し元自身の入力。D-023）。
 - 認証付きブラウザproxyは`unsupported`（資格情報をCDP経由で扱う設計が未完）。

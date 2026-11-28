@@ -212,6 +212,17 @@ impl Default for CallLimits {
     }
 }
 
+/// The browser guard's classification rule (D-027): the HTTP layer's own
+/// internal-address predicate, so a browser request and an HTTP request to the
+/// same destination are judged the same way.
+struct InternalAddressPolicy;
+
+impl rustscrapling_browser::AddressPolicy for InternalAddressPolicy {
+    fn is_internal(&self, address: std::net::IpAddr) -> bool {
+        rustscrapling_http::is_internal_address(address)
+    }
+}
+
 #[derive(Default)]
 pub struct RuntimeBackend {
     /// Upstream `SessionManager`: the process-wide session table.
@@ -333,6 +344,39 @@ impl RuntimeBackend {
             return Ok(());
         }
         Err(Self::proxy_blocked())
+    }
+
+    /// D-027: the browser's egress guard. Every request the launched browser
+    /// makes — redirect hops, subresources, page `fetch()`/XHR, iframes,
+    /// `location=` — goes through the guard's loopback proxy, which resolves
+    /// each destination once, refuses internal answers and dials only the
+    /// addresses it checked. The classification is the HTTP layer's own
+    /// predicate, so the two paths cannot drift.
+    fn browser_net_guard(&self) -> rustscrapling_browser::NetGuard {
+        rustscrapling_browser::NetGuard::new(Arc::new(InternalAddressPolicy))
+            .with_allowed_hosts(self.policy.allowed_internal_hosts.clone())
+    }
+
+    /// D-027: a destination the guard refused is a policy refusal. The message
+    /// names hosts only (no paths, queries or credentials).
+    fn guard_error(blocked: Vec<String>) -> Option<BackendError> {
+        if blocked.is_empty() {
+            return None;
+        }
+        let names = blocked.join(", ");
+        Some(Self::blocked(format!(
+            "the browser tried to reach a loopback/private/internal destination ({names}); this MCP server only fetches public destinations (start it with --allow-internal-host <host> or --allow-private-network to permit it)"
+        )))
+    }
+
+    /// Drain the guard's refusals and turn them into a typed policy error.
+    fn check_browser_guard(
+        client: &rustscrapling_browser::BrowserClient,
+    ) -> Result<(), BackendError> {
+        match Self::guard_error(client.take_blocked_destinations()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub async fn call(&self, name: &str, args: Map<String, Value>) -> Outcome {
@@ -810,12 +854,20 @@ impl RuntimeBackend {
         }
     }
 
-    async fn browser_client(args: &Map<String, Value>) -> Result<BrowserClient, BackendError> {
+    async fn browser_client(&self, args: &Map<String, Value>) -> Result<BrowserClient, BackendError> {
         reject_nonempty_object(args, "additional_args")?;
         let path = opt_str(args, "executable_path")?
             .map(PathBuf::from)
             .or_else(default_chrome);
         if let Some(cdp) = opt_str(args, "cdp_url")? {
+            // An attached browser gets its egress from whoever launched it, so
+            // the destination policy cannot be applied to it (D-027); exposed
+            // servers refuse `cdp_url` before reaching this point.
+            if self.policy.block_private {
+                return Err(Self::blocked(
+                    "'cdp_url' cannot be guarded by the destination policy: attach the browser with the server-wide launch instead",
+                ));
+            }
             // Upstream: launch settings do not apply to an existing browser.
             return Ok(BrowserClient::connect(cdp).await?);
         }
@@ -827,6 +879,9 @@ impl RuntimeBackend {
         })?;
         let mut launch = LaunchOptions::new(path);
         launch.headless = opt_bool(args, "headless", true)?;
+        if self.policy.block_private {
+            launch.net_guard = Some(self.browser_net_guard());
+        }
         match args.get("proxy").filter(|value| !value.is_null()) {
             None => {}
             Some(Value::String(proxy)) => launch.proxy = Some(proxy.clone()),
@@ -906,7 +961,7 @@ impl RuntimeBackend {
 
     async fn browser_open(&self, args: &Map<String, Value>) -> Outcome {
         self.check_browser_launch(args)?;
-        let client = Self::browser_client(args).await?;
+        let client = self.browser_client(args).await?;
         let page = match Self::open_configured_page(&client, args).await {
             Ok(page) => page,
             Err(error) => {
@@ -932,11 +987,14 @@ impl RuntimeBackend {
         browser_options(args, true)?;
         self.check_browser_launch(args)?;
         self.check_destination(required(args, "url")?).await?;
-        let client = Self::browser_client(args).await?;
+        let client = self.browser_client(args).await?;
         let result = async {
             let page = Self::open_configured_page(&client, args).await?;
             let fetched = fetch_on_page(&page, args).await;
             let _ = page.close().await;
+            // D-027: a destination the guard refused makes this a policy
+            // refusal, even when the browser only produced an empty page.
+            Self::check_browser_guard(&client)?;
             let fetched = fetched?;
             check_challenge(&fetched.body, fetched.status)?;
             render_browser(&fetched.body, &fetched.final_url, fetched.status, args)
@@ -951,10 +1009,10 @@ impl RuntimeBackend {
         let session = self.session(required(args, "session_id")?).await?;
         let mut session = session.lock().await;
         let Engine::Browser {
+            client,
             page,
             last_url,
             network,
-            ..
         } = &mut session.engine
         else {
             return Err(BackendError::new(
@@ -962,7 +1020,13 @@ impl RuntimeBackend {
                 "Expected a browser session",
             ));
         };
-        let fetched = fetch_on_page(page, args).await?;
+        // Drop refusals recorded by an earlier call before this navigation.
+        client.take_blocked_destinations();
+        let fetched = fetch_on_page(page, args).await;
+        // D-027: report a refused destination as a policy error, not as a
+        // browser error or an empty page.
+        Self::check_browser_guard(client)?;
+        let fetched = fetched?;
         *last_url = Some(fetched.final_url.clone());
         let (body, final_url, status, captured) = (
             fetched.body,
@@ -1058,7 +1122,13 @@ impl RuntimeBackend {
         let isolated = opt_bool(args, "isolated_context", true)?;
         let s = self.session(required(args, "session_id")?).await?;
         let s = s.lock().await;
-        let Engine::Browser { page, last_url, .. } = &s.engine else {
+        let Engine::Browser {
+            client,
+            page,
+            last_url,
+            ..
+        } = &s.engine
+        else {
             return Err(BackendError::new(
                 "session_type",
                 "Expected browser session",
@@ -1067,7 +1137,11 @@ impl RuntimeBackend {
         if last_url.is_none() {
             return Err(BackendError::new("no_page", "Call browser_fetch first"));
         }
+        client.take_blocked_destinations();
         let value = page.evaluate_expression(expression, arg, isolated).await?;
+        // D-027: `fetch()`/`location=` from page script cannot reach an
+        // internal destination either.
+        Self::check_browser_guard(client)?;
         // Upstream: json.dumps(..., ensure_ascii=False, separators=(",", ":")).
         Ok(text(value.to_string()))
     }
@@ -1097,7 +1171,13 @@ impl RuntimeBackend {
         let slowly = opt_bool(args, "slowly", false)?;
         let session = self.session(required(args, "session_id")?).await?;
         let s = session.lock().await;
-        let Engine::Browser { page, last_url, .. } = &s.engine else {
+        let Engine::Browser {
+            client,
+            page,
+            last_url,
+            ..
+        } = &s.engine
+        else {
             return Err(BackendError::new(
                 "session_type",
                 "Expected browser session",
@@ -1106,6 +1186,7 @@ impl RuntimeBackend {
         if last_url.is_none() {
             return Err(BackendError::new("no_page", "Call browser_fetch first"));
         }
+        client.take_blocked_destinations();
         page.run_actions(&actions, slowly).await.map_err(|error| {
             BackendError::new(
                 if error.timed_out {
@@ -1116,6 +1197,9 @@ impl RuntimeBackend {
                 error.to_string(),
             )
         })?;
+        // D-027: a click or key press can navigate or start a script that
+        // reaches an internal destination; the guard reports it.
+        Self::check_browser_guard(client)?;
         Ok(text("Actions completed.".into()))
     }
     async fn browser_save_state(&self, args: &Map<String, Value>) -> Outcome {
@@ -2628,10 +2712,74 @@ mod network_tests {
 
 #[cfg(test)]
 mod destination_policy_tests {
-    use super::{browser_session_settings, CallLimits, NetworkPolicy, RuntimeBackend};
+    use super::{
+        browser_session_settings, CallLimits, InternalAddressPolicy, NetworkPolicy,
+        RuntimeBackend,
+    };
+    use rustscrapling_browser::AddressPolicy;
     use rustscrapling_http::HttpOptions;
     use serde_json::json;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
+
+    /// D-027: the browser guard judges a destination with the HTTP layer's own
+    /// predicate, so the two paths cannot drift apart.
+    #[test]
+    fn the_browser_guard_classifies_with_the_http_rule() {
+        let policy = InternalAddressPolicy;
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            assert!(policy.is_internal(address), "{address}");
+            assert_eq!(
+                policy.is_internal(address),
+                rustscrapling_http::is_internal_address(address)
+            );
+        }
+        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        assert!(!policy.is_internal(public));
+    }
+
+    /// D-027: a refused destination becomes a policy refusal that names the
+    /// host only — no URL, path, query or credential is echoed.
+    #[test]
+    fn refused_browser_destinations_are_a_policy_error() {
+        assert!(RuntimeBackend::guard_error(Vec::new()).is_none());
+        let error = RuntimeBackend::guard_error(vec!["127.0.0.2".to_owned()])
+            .expect("a refused destination is an error");
+        assert_eq!(error.kind, "blocked_by_policy");
+        let message = error.message;
+        assert!(message.contains("127.0.0.2"), "{message}");
+        assert!(!message.contains("http://"), "{message}");
+
+        let both = RuntimeBackend::guard_error(vec![
+            "127.0.0.2".to_owned(),
+            "metadata.internal".to_owned(),
+        ])
+        .expect("refused destinations are an error");
+        assert!(both.message.contains("127.0.0.2, metadata.internal"));
+    }
+
+    /// D-027: an exposed server refuses an attached browser (`cdp_url`),
+    /// because the guard has to be applied at launch to be the only egress.
+    #[tokio::test]
+    async fn exposed_servers_refuse_an_unattachable_browser_endpoint() {
+        let exposed = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: Vec::new(),
+        });
+        let args = json!({"cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc"});
+        let error = exposed
+            .browser_client(args.as_object().unwrap())
+            .await
+            .err()
+            .expect("cdp_url is not guardable");
+        assert_eq!(error.kind, "blocked_by_policy");
+        assert!(error.message.contains("cdp_url"), "{error:?}");
+    }
 
     /// The policy has to reach the HTTP client, which is what enforces it at
     /// connect time and pins the checked addresses (D-014, D-023).
