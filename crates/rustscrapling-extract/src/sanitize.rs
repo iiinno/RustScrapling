@@ -61,7 +61,6 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
             | "dialog"
             | "nav"
             | "footer"
-            | "aside"
             | "header"
             | "audio"
             | "video"
@@ -72,11 +71,23 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
     ) {
         return true;
     }
+    // An <aside> is chrome unless it wraps an <article> or <main>: kernel.org
+    // publishes its release table in <aside><article>, so dropping every
+    // <aside> would lose the page (docs/DECISIONS.md D-018).
+    if node.tag == "aside"
+        && !dom
+            .descendants_or_self(id)
+            .into_iter()
+            .any(|descendant| matches!(dom.node(descendant).tag.as_str(), "article" | "main"))
+    {
+        return true;
+    }
     if dom.attr(id, "hidden").is_some() || dom.attr(id, "inert").is_some() {
         return true;
     }
     // Closed <details> bodies are not visible to the reader. Dropping them
-    // also avoids carrying instructions hidden behind collapsed UI.
+    // also avoids carrying instructions hidden behind collapsed UI
+    // (docs/DECISIONS.md D-018).
     if node.tag == "details" && dom.attr(id, "open").is_none() {
         return true;
     }
@@ -131,44 +142,72 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
             return true;
         }
     }
-    [dom.attr(id, "id"), dom.attr(id, "class")]
-        .into_iter()
-        .flatten()
-        .flat_map(|value| value.split(|c: char| !c.is_ascii_alphanumeric()))
+    chrome_names(dom, id)
+}
+
+/// Class or id parts that mark site chrome. Every hyphen/underscore separated
+/// part is matched, so `current-events-sidebar` and `sidebar-section__data`
+/// count; see docs/DECISIONS.md D-018.
+const CHROME_WORDS: &[&str] = &[
+    "sidebar",
+    "navigation",
+    "ads",
+    "advertisement",
+    "advertising",
+    "adslot",
+    "cookie",
+    "newsletter",
+    "paywall",
+    "popover",
+    "modal",
+    "promoted",
+    "sponsored",
+    "breadcrumb",
+    "breadcrumbs",
+    "pagination",
+    "toolbar",
+    "sharebar",
+    "social",
+    "sharing",
+    "comments",
+    "comment",
+    "recommendations",
+    "subscribe",
+    "subscription",
+    "visually",
+    "sr",
+    "masthead",
+    "skip",
+    "toc",
+];
+
+/// Whole class names only. Matching these inside a longer name drops visible
+/// content: usgs.gov wraps data fields in `field--label--hidden`, where only
+/// the field label is hidden.
+const CHROME_CLASSES: &[&str] = &["hidden", "related"];
+
+fn has_chrome_word(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|token| {
-            matches!(
-                token.to_ascii_lowercase().as_str(),
-                "advertisement"
-                    | "advertising"
-                    | "ads"
-                    | "adslot"
-                    | "sidebar"
-                    | "cookie"
-                    | "newsletter"
-                    | "subscribe"
-                    | "subscription"
-                    | "paywall"
-                    | "popover"
-                    | "modal"
-                    | "social"
-                    | "sharing"
-                    | "sharebar"
-                    | "comments"
-                    | "comment"
-                    | "recommendations"
-                    | "related"
-                    | "promoted"
-                    | "sponsored"
-                    | "breadcrumb"
-                    | "breadcrumbs"
-                    | "pagination"
-                    | "toolbar"
-                    | "navigation"
-                    | "hidden"
-                    | "visually"
-                    | "sr"
-            )
+            CHROME_WORDS
+                .iter()
+                .any(|word| token.eq_ignore_ascii_case(word))
         })
+}
+
+fn chrome_names(dom: &Dom, id: NodeId) -> bool {
+    if dom.attr(id, "id").is_some_and(has_chrome_word) {
+        return true;
+    }
+    dom.attr(id, "class").is_some_and(|value| {
+        value.split_whitespace().any(|name| {
+            CHROME_CLASSES
+                .iter()
+                .any(|word| name.eq_ignore_ascii_case(word))
+                || has_chrome_word(name)
+        })
+    })
 }
 
 pub(crate) fn has_excluded_ancestor(dom: &Dom, mut id: NodeId, root: NodeId) -> bool {

@@ -2,7 +2,7 @@
 
 Plan 3.1に従い各G項目を `PASS / FAIL / NOT_RUN / BLOCKED / PARTIAL` で記録する。`PARTIAL`は「一部の証跡はあるが合格条件の全体は未充足」を意味し、PASSではない。**現時点でGA（G-01〜G-13すべてPASS）は未達**。
 
-最終更新：後継セッション、統合ブランチ `claude/laughing-clarke-xb55gw` HEAD `1ec8557`（クラウドLinuxコンテナ＋GitHub Actions）。各行の証跡SHAは`docs/RESULTS.md`参照。
+最終更新：2026-11-28、ブランチ`agent/extract` HEAD `3ce6ca3`（GitHub Actions ubuntu-24.04）。各行の証跡SHAは`docs/RESULTS.md`参照。
 
 | ID | 状態 | 現在の証跡 | 不足（PASSに必要なもの） |
 | --- | --- | --- | --- |
@@ -12,7 +12,7 @@ Plan 3.1に従い各G項目を `PASS / FAIL / NOT_RUN / BLOCKED / PARTIAL` で�
 | G-04 約200URL成功率≥本家 | NOT_RUN | `bench/corpus.toml`（200件・8カテゴリ×25、機械的成功条件、ToS制限59件は`allowed_for_testing=false`）、`bench/compare_corpus.py`、CIワークフロー`g04-corpus.yml`（直接通信のrunnerで実行） | CIでの同日比較結果（static/browser、カテゴリ別）、制限付き59件を含めるかの所有者判断 |
 | G-05 150URL並列8完了時間≤本家 | PASS（候補、localhost） | `29ae0df`同一マシン・交互5回・双方150/150：遅延0ms Rust 0.105s/本家0.687s、50ms 1.097s/1.692s、200ms 4.114s/4.665s（`bench/results/local_crawl_150x8_29ae0df.json`） | 実ネットワーク150URLでの比較（G-04 runner上）、daemon再利用条件、所有者のGA判定 |
 | G-06 adaptive一致＋性能 | PASS（候補） | `0e30c70`で同一マシン同日：relocate 9.4–10.3ms、find_by_text ≤0.68ms、find_similar ≤1.31ms（本家4.1s/60ms/29ms）、既存oracle fixture全PASS（RESULTS.md） | fixture外入力でのスコア一致の追加検証、所有者によるGA判定 |
-| G-07 本文抽出品質 | PARTIAL | 本家Convertorとバイト一致（240/240、`hidden`属性のみD-013で安全側に差分）。自作の注釈付き8ページ（英/日記事・一覧・技術文書+コード・表・短報・フォーラム・商品）で`bench/eval_extraction.py`：Rust移植・Rust独自抽出とも評価対象語保持率**100%**、全8ページで文字数≤本家（合計5,486/3,165字 vs 本家6,110字）、非表示注入・script混入**0**（本家は8/8で非表示注入が混入）。`bench/results/extraction_g07.json` | 実在記事を含むより大きな注釈corpus（ライセンス確認済み）での評価、所有者のGA判定 |
+| G-07 本文抽出品質 | PASS（候補） | 本家Convertorとバイト一致（240/240、`hidden`属性のみD-013で安全側に差分）。**実在ページ45件**（ライセンス確認済み、`fixtures/extraction/real/`、取得は`.github/workflows/g07-extraction.yml`のみ）で`bench/eval_extraction.py --real --enforce`：`rust-extract`は評価対象語 最小**0.9617**・平均**0.9985**、45/45ページで文字数≤本家（966,318字 vs 1,095,563字）、隠しテキスト・script混入**0**（本家は`usgs-earthquake-hazards`で隠しテキスト162 shingle混入）。`rust-convertor`は評価対象語1.0・`hidden`属性混入0（文字数はMDN 4ページで+6字、D-018に既知差分として記録）。自作注釈8ページも同基準で保持率100%・全ページ≤本家。CI実行`46165135978`、生データ`bench/results/extraction_g07_real.json`。作業ブランチ`agent/extract` | —（機械条件は充足。所有者のGA判定は別途） |
 | G-08 RSS≤256MiB（150×8） | PASS（候補、localhost） | 同上の計測でRustプロセスツリー最大RSS **18.0MiB**（本家53.9MiB）。Chromeは別計測 | 巨大HTML・実ネットワーク条件での追加計測 |
 | G-09 1時間fuzz×4 | PASS（候補） | cargo-fuzz/libFuzzer＋ASan、各3601秒：html_parse 840,938回、selectors 4,723,863回、adaptive 707,655回、markdown 224,806回、**クラッシュ/メモリ違反/timeout 0件**（html_parse/selectors/markdown：HEAD `2a8cb7b`＋未コミットのCSS修正＝`a1dcefb`と同一コードの作業ツリーでbuild、adaptive：relocateデッドロック修正`caf5685`で再build。以後これらの対象クレートのfuzz対象関数は変更なし、`render_elements`追加のみ）。事前の短時間fuzzでCSS panicとrelocateデッドロックを発見・修正済み | 所有者のGA判定（UBSan等の追加は任意） |
 | G-10 24h耐久 | NOT_RUN | `bench/soak.py`（daemon上のbrowser/HTTP session、state保存/読込、CLI get/shell、定期再起動、RSS/FD/プロセス/一時プロファイル）と1時間パイロット（RESULTS.md） | 24時間の実行とメトリクス |

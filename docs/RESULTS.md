@@ -1,5 +1,51 @@
 # RESULTS.md: 測定と検証の結果
 
+## 2026-11-28 G-07 実在ページ45件での本文抽出評価（`agent/extract`）
+
+環境：GitHub Actions `ubuntu-24.04`、Rust 1.100.1、本家Scrapling v0.5（固定SHA `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`、`pip install`で隔離venv）。取得・本家出力・Rust出力・評価をすべて同一ジョブ（`.github/workflows/g07-extraction.yml`）で行う。このPCからはページを取得していない。
+
+| 対象 | 結果 |
+| --- | --- |
+| 収録ページ | 宣言62件 → 採用**45件**（1件404・8件503・1件403、7件が512KB超のため除外。内訳は`fixtures/extraction/real/MANIFEST.json`） |
+| カテゴリ | article 7・techdoc 16・product 4・gov 5・japanese 5・listing 3・table 2・news 2・forum 1 |
+| 言語 | en 33・ja 10・de 1・fr 1（評価対象語 計47,832） |
+| `rust-extract`（`md --format text`） | 評価対象語 最小**0.9617**・平均**0.9985**、45/45ページで文字数≤本家（合計966,318字 vs 本家1,095,563字、比0.882）、隠しテキスト混入**0**、script/style混入**0** |
+| `rust-convertor`（本家`Convertor`移植） | 評価対象語 最小1.0・平均1.0、`hidden`属性の混入**0**（D-013）。文字数は41/45ページで本家以下、MDN 4ページで+6字（下記の既知差分） |
+| 本家 `main_content_only` | 評価対象語1.0、`usgs-earthquake-hazards`で隠しテキストの6語shingleを**162件**再現（可視でない内容が出力に混入） |
+| 判定 | `bench/eval_extraction.py --real --enforce` が **PASS**（違反0）。生データ`bench/results/extraction_g07_real.json`、CI実行`46165135978` |
+
+### 評価規則（`bench/eval_extraction.py --real`）
+
+本家とRustのどちらの出力にも依存しないよう、評価対象語はページのHTMLから機械的に決める。
+
+1. **参照本文**：ページ種別ごとのプロファイル（Wikipedia Parsoid / Wikipedia通常ページ / Pythonドキュメント / Rust Book / MDN / PyPI / RFC / Project Gutenberg / 汎用）で、本文selectors（`#mw-content-text`、`div.body`、`main`、`article`…）のうち200字以上を持つ最初の要素を使う。
+2. **chrome**：`header`/`nav`/`aside`/`footer`とARIA landmark role、不可視要素（`hidden`・`inert`・`aria-hidden="true"`・`display:none`・`visibility:hidden`・`.sr-only`・`.visually-hidden`等）、`script`/`style`/`noscript`/`template`/フォーム、折り畳まれた`<details>`（Plan 7.1と同じ扱い）、および`CHROME_WORDS`（`sidebar`・`nav`・`menu`・`comment`・`toc`などの語）をid/class名に含む要素を除く。`hidden`・`sr`などの語は名前の部分一致に使わない（`field--label--hidden`のような可視要素を落とさないため）。
+3. **評価対象語**：参照本文のトークンから機能語（`STOPWORDS`）と2文字以下の欧文語を除いたもの。トークナイザはNFKC・小文字化・`[a-z0-9]+`・CJKは重複2-gramで、全候補・全ページ共通。
+4. **保持率**：`|照合∩出力| / |照合|`。95%以上を要求。
+5. **文字数**：`rust-extract`の出力文字数 ≤ 本家`main_content_only`の文字数。`rust-convertor`は本家とバイト互換の面なので報告のみ（下記の既知差分）。
+6. **混入**：不可視・script/style/template由来テキストの6語shingleが出力に現れたら違反。ただし同じshingleが「読者が見える全テキスト（ナビゲーション含む）」に現れる場合、および6語のうち半数以上がそこに現れる場合は、可視内容の再掲とみなして違反にしない（MediaWikiの`wgCategories`やJSON-LDは可視の語を再掲するため）。`rust-convertor`は加えて`hidden`属性の要素由来shingleが0であること（D-013）。
+
+### この評価で見つかり修正した欠落（`best_content_node`/site chrome判定）
+
+| ページ | 修正前 | 原因 | 修正 |
+| --- | --- | --- | --- |
+| `python-library-index` | 0.0086（442字） | リンク主体で段落のない索引ページで、最良スコアが`div.footer`になり本文を捨てていた | 一覧・ポータル判定（本文のリンク率40%以上かつ35字以上の段落8個未満）で最大の`<main>`（なければ`<body>`）を残す |
+| `mlit-home` | 0.0526（130字） | 同上（リンク集のトップページ） | 同上 |
+| `jma-home` | 0.8224（327字） | 同上 | 同上 |
+| `kernel-org-home` | 0.0968（138字） | 本文が`<aside><article>`の中にあり、`aside`を一律に除外していた | `aside`は`article`/`main`を内包する場合だけ本文として残す |
+| `usgs-earthquake-hazards` | 0.4454（2,610字） | `class="field--label--hidden"`（可視データ）を`hidden`の部分一致で除去していた | `hidden`・`related`はclass名の完全一致のみ |
+| `wiki-en-current-events`・`pypi-requests` | 0.7962 / 0.7056 | 評価側の参照本文がサイドバー領域をchromeとして除いていなかった（抽出器は正しく落としていた） | 参照側に`CHROME_WORDS`と不可視要素の判定を追加 |
+| `mdn-http-get`ほかMDN | 0.8729 | 折り畳まれた`<details>`（Baselineウィジェット）の中身を抽出器が除き、参照側は含めていた | 参照側でも閉じた`<details>`を除く（Plan 7.1の安全側判断を維持） |
+| `wiki-en-talk-river`ほかWiki 3件 | 混入3件（誤検出） | インラインJSの`wgCategories`が可視カテゴリと同じ語を並べるため、単語shingleが可視テキストと衝突 | 混入判定を「読者が見える全テキスト」との比較に変更 |
+
+### 既知の差と限界
+
+- **`<?>`の扱い**：`crates/rustscrapling-dom`のlibxml互換パーサは、MDNが出力する`<?>`（HTML5では空のbogus comment）を本文テキスト`>`として取り込む。このため`rust-convertor`はMDN 4ページで本家より6字長い。修正は`crates/rustscrapling-extract`の外なので本作業では行わず、D-018に記録した。
+- **`<html>`のclass**：mdBook（`sidebar-visible`）やMediaWiki（`...-sidebar`）のように`<html>`のclassがchrome語を含むページでは、`has_excluded_ancestor`が全候補を除外し`<body>`フォールバックになる。保持率は高い（1.0）が、抽出範囲はページ全体になる。
+- **CSS非表示**：外部CSSで隠された要素（MediaWikiの「隠しカテゴリ」等）は判定できない。名前・属性・インラインstyleで分かる範囲だけを扱う。
+- **Project Gutenberg**：8件すべて503（CIランナーからの取得を拒否）で未収録。`sources.json`には宣言として残し、`MANIFEST.json`に失敗理由を記録している。
+- この評価は「本家が残す語」ではなく「ページの本文の内容語」を基準にしている。本家はナビゲーションや隠し要素も出力するため、評価対象語は本家出力の部分集合ではない（本家の保持率も同じ基準で1.0）。
+
 ## 2026-11-03 後継セッション（続き）: shell/install・Chrome 155/156・セキュリティ・fuzz
 
 環境は前節と同じクラウドLinuxコンテナ（4 vCPU、15GiB、Rust 1.99.1）。外部通信はTLSを終端する中継プロキシ経由（G-04のボット対策比較には使えない）。

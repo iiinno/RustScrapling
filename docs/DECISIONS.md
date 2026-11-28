@@ -126,6 +126,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
 
+<<<<<<< HEAD
 ## D-017 `timezone_id`は適用結果を読み戻して確認する（2026-11-28、agent/session）
 
 - 問題：ブラウザ層の既定はObscura v0.2.7。`obscura-cdp`の`emulation`ドメインは`setTimezoneOverride`を`Ok({})`で返して何もしないため、`timezone_id`指定が成功したように見えていた（同じく`setFocusEmulationEnabled`もno-op）。
@@ -133,3 +134,24 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 互換影響：Obscuraで`timezone_id`を渡すと、以前は無言で無視されたが今後はtyped error。Chromeでは従来どおり適用される。`Runtime.enable`は送らない。
 - 証拠：`crates/rustscrapling-browser/tests/upstream_session_parity.rs`（Obscura/Chromeで読み戻し、Obscuraのtyped error）、`crates/rustscrapling-mcp/tests/upstream_session_parity.rs`（`browser_open`の`browser_protocol`）。
 - 戻し方：`verify_timezone`呼び出しと`resolved_timezone`を外す。
+=======
+## D-018 実在ページでのG-07評価と、chrome判定・一覧ページ選択の修正（2026-11-28、`agent/extract`）
+
+- 問題：G-07は自作8ページでしか測っておらず、実在ページでの本文欠落を検出できなかった。ライセンスを確認した45ページ（Wikipedia/ポータル・Python/Rustドキュメント・MDN・RFC・PyPI・政府サイト等）で本家`main_content_only`と比較したところ、Rust独自抽出は次の4種で95%を下回った。
+  1. リンク主体で段落のない一覧・ポータル（docs.python.orgのlibrary索引0.009、国土交通省・気象庁・kernel.orgのトップ）は、最良スコアの散文ブロックがfooterやサイドバー1項目になり、ページのほぼ全体を捨てていた。
+  2. `usgs.gov`は可視データを`class="field--label--hidden"`で包んでおり、class/idを単語分割して`hidden`を部分一致させていたため本文を丸ごと除去していた。
+  3. `kernel.org`のトップは公開表を`<aside><article>`に入れており、`aside`を一律に除外していたため本文を落としていた。
+  4. `Portal:Current_events`やPyPIのメタ情報は、評価側の参照本文がサイドバーをchromeとして除いておらず、抽出器が正しく落とした語を欠落として数えていた。
+- 決定：
+  1. `best_content_node`に一覧・ポータル判定を追加する。`<body>`の可視文字のうちリンク文字が40%以上、かつ35字以上の段落が8個未満なら記事ブロックを持たないページとみなし、本文の50%以上を持つ最大の`<main>`（なければ`<body>`）を採用する。最良ブロックがその領域の85%以上を占める場合と、最良ブロック自身が`<article>`/`<main>`の場合は従来どおり。
+  2. site chromeの名前判定を2段階にする。`sidebar`・`navigation`・`comment`・`toc`などの語はid/class名の部分一致、`hidden`・`related`はclass名の完全一致のみ。
+  3. `<aside>`は`<article>`または`<main>`を内包する場合だけ本文として残す。プロンプト注入対策（Plan 7.1）のため、折り畳まれた`<details>`の除外は維持する。
+  4. 実在ページ評価の評価対象語は、ページ種別プロファイルの本文要素からlandmark・不可視要素・script/style/template・`CHROME_WORDS`名・折り畳まれた`<details>`を除いた内容語とする。本家とRustの出力に依存しない。隠しテキスト混入は6語shingleの再利用で判定し、同じshingleが読者可視の全テキストにも現れる場合は違反にしない（インライン設定やJSON-LDが可視の語を再掲するため）。
+  5. G-07の文字数条件は独自抽出（`md --format text`）に適用する。Convertor移植は評価対象語の保持とD-013（`hidden`属性）だけをゲートし、文字数は報告に留める。
+- 証跡：`bench/results/extraction_g07_real.json`（45ページ、違反0、`rust-extract` 最小保持率0.9617・平均0.9985・45/45で文字数≤本家、隠しテキスト混入0）、`fixtures/extraction/real/`（`sources.json`・`SOURCES.md`・`MANIFEST.json`・`pages/`）、`.github/workflows/g07-extraction.yml`（CI実行`46165135978`）。自作注釈8ページは保持率100%・混入0・全ページ≤本家のまま。
+- 既知の限界（別作業）：
+  - `crates/rustscrapling-dom`のlibxml互換パーサは、MDNの`<?>`（HTML5では空のbogus comment）を本文テキスト`>`として取り込む。このためConvertor移植はMDN 4ページで本家より6字長い。
+  - `<html>`のclassがchrome語を含むページ（mdBookの`sidebar-visible`、MediaWikiの`...-sidebar`）では`has_excluded_ancestor`が全候補を除外し`<body>`フォールバックになる。保持率は高いが抽出範囲はページ全体になる。
+  - 外部CSSで隠した要素は判定できない（名前・属性・インラインstyleで分かる範囲のみ）。
+- 戻し方：`best_content_node`の一覧判定ブロック、`sanitize::chrome_names`、`aside`の条件を削除し、`bench/eval_extraction.py`の`--real`を外す。
+>>>>>>> agent/extract

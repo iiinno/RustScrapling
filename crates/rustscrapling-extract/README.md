@@ -8,6 +8,11 @@ meaningful paragraph counts and hyperlink density. A single bottom-up pass
 computes those scores. The same exclusion rules apply to Markdown, plain
 text and paragraph ranking.
 
+Pages that are mostly links with almost no prose paragraph are directories or
+portals: for those the best-scoring prose block would be a footer or one
+sidebar item, so the extractor keeps the largest `<main>`, or `<body>` when the
+page has none, unless the prose block already holds most of that region.
+
 ```rust
 use rustscrapling_extract::{extract, ExtractOptions};
 
@@ -30,7 +35,14 @@ paragraphs remain in document order with zero scores.
 
 The sanitizer drops scripts, style, forms, embedded content, navigation,
 sidebars, common advertisement/comment blocks, invisible HTML and inline
-hidden styles. It reconstructs HTML from allow-listed elements and attributes;
+hidden styles. Site chrome is recognised by tag, ARIA role, id and class:
+navigation words (`sidebar`, `comment`, `toc`, ...) match inside a longer id or
+class name, while `hidden` and `related` match only as a whole class name so
+that visible content such as `field--label--hidden` is not removed. An `<aside>`
+is chrome unless it wraps an `<article>` or `<main>` (kernel.org publishes its
+release table that way). A closed `<details>` shows only its summary, so its
+body is treated as hidden.
+It reconstructs HTML from allow-listed elements and attributes;
 link/image URLs permit only HTTP(S) or relative URLs, resolved against the
 page URL when available. Source HTML is **untrusted data**. Visible prose can
 still contain text crafted as an instruction to an AI agent; downstream
