@@ -1278,7 +1278,7 @@ macro_rules! inherited_suite {
 
             #[tokio::test]
             async fn inherited_on_error_and_scraped_item_hooks() {
-                let spider = $callbacks();
+                let spider = ($callbacks)();
                 let probe = HookSpy::default();
                 let spider = spider.with_user_callbacks(Arc::new(probe.clone()));
                 let failed = page_item("https://example.com/broken", "");
@@ -1299,7 +1299,7 @@ macro_rules! inherited_suite {
                 assert_eq!(same.url, request.url);
                 assert!(same.headers.is_empty());
                 let probe = HookSpy::default();
-                let spider = $callbacks().with_user_callbacks(Arc::new(probe));
+                let spider = ($callbacks)().with_user_callbacks(Arc::new(probe));
                 let retried = spider.retry_blocked_request(request, 403);
                 assert_eq!(retried.headers.get("x-retry"), Some(&"1".to_string()));
             }

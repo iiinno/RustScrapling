@@ -951,6 +951,11 @@ impl CrawlSpider {
         self.crawl_strategy
     }
 
+    /// 本家`Spider.start_requests`の継承。`start_urls`を順に返す。
+    pub fn start_requests(&self) -> Result<Vec<SpiderRequest>, String> {
+        self.base.start_requests()
+    }
+
     /// 本家`CrawlSpider.rules`。既定は空で、リンクを一切追わない。
     pub fn rules(&self) -> Vec<CrawlRule> {
         self.rules.clone()
@@ -1085,6 +1090,11 @@ impl XmlFeedSpider {
         &self.itertag
     }
 
+    /// 本家`Spider.start_requests`の継承。フィードURLを順に返す。
+    pub fn start_requests(&self) -> Result<Vec<SpiderRequest>, String> {
+        self.base.start_requests()
+    }
+
     /// 本家`XMLFeedSpider.parse`。壊れたXMLは警告だけ残して項目を出さない。
     pub fn parse(&self, page: &CrawlItem) -> Result<Vec<SpiderOutput>, String> {
         let (namespace, name) = self.wanted_tag()?;
@@ -1204,6 +1214,11 @@ impl CsvFeedSpider {
     pub fn with_headers(mut self, headers: Vec<String>) -> Self {
         self.headers = Some(headers);
         self
+    }
+
+    /// 本家`Spider.start_requests`の継承。フィードURLを順に返す。
+    pub fn start_requests(&self) -> Result<Vec<SpiderRequest>, String> {
+        self.base.start_requests()
     }
 
     /// 本家`CSVFeedSpider.parse`。BOMを除き、行ごとに`parse_row`へ渡す。
