@@ -38,8 +38,10 @@ sidebars, common advertisement/comment blocks, invisible HTML and inline
 hidden styles. Site chrome is recognised by tag, ARIA role, id and class:
 navigation words (`sidebar`, `comment`, `toc`, ...) match inside a longer id or
 class name, while `hidden` and `related` match only as a whole class name so
-that visible content such as `field--label--hidden` is not removed. A closed
-`<details>` shows only its summary, so its body is treated as hidden.
+that visible content such as `field--label--hidden` is not removed. An `<aside>`
+is chrome unless it wraps an `<article>` or `<main>` (kernel.org publishes its
+release table that way). A closed `<details>` shows only its summary, so its
+body is treated as hidden.
 It reconstructs HTML from allow-listed elements and attributes;
 link/image URLs permit only HTTP(S) or relative URLs, resolved against the
 page URL when available. Source HTML is **untrusted data**. Visible prose can

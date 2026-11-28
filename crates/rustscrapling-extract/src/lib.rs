@@ -190,9 +190,12 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
                 })
                 .max_by_key(|&id| stats[id as usize].chars)
                 .unwrap_or(body_id);
+            // An <article> or <main> block is an explicit article signal; keep it
+            // even when it is smaller than the main region.
+            let explicit = matches!(dom.node(best_id).tag.as_str(), "article" | "main");
             let best_chars = stats[best_id as usize].chars as f64;
             let region_chars = stats[region as usize].chars as f64;
-            if best_chars < region_chars * 0.85 {
+            if !explicit && best_chars < region_chars * 0.85 {
                 return Some(region);
             }
         }

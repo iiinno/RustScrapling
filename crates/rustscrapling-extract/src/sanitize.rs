@@ -61,7 +61,6 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
             | "dialog"
             | "nav"
             | "footer"
-            | "aside"
             | "header"
             | "audio"
             | "video"
@@ -70,6 +69,17 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
             | "meta"
             | "link"
     ) {
+        return true;
+    }
+    // An <aside> is chrome unless it wraps an <article> or <main>: kernel.org
+    // publishes its release table in <aside><article>, so dropping every
+    // <aside> would lose the page (docs/DECISIONS.md D-018).
+    if node.tag == "aside"
+        && !dom
+            .descendants_or_self(id)
+            .into_iter()
+            .any(|descendant| matches!(dom.node(descendant).tag.as_str(), "article" | "main"))
+    {
         return true;
     }
     if dom.attr(id, "hidden").is_some() || dom.attr(id, "inert").is_some() {
@@ -179,7 +189,11 @@ const CHROME_CLASSES: &[&str] = &["hidden", "related"];
 fn has_chrome_word(value: &str) -> bool {
     value
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| CHROME_WORDS.iter().any(|word| token.eq_ignore_ascii_case(word)))
+        .any(|token| {
+            CHROME_WORDS
+                .iter()
+                .any(|word| token.eq_ignore_ascii_case(word))
+        })
 }
 
 fn chrome_names(dom: &Dom, id: NodeId) -> bool {
@@ -188,7 +202,9 @@ fn chrome_names(dom: &Dom, id: NodeId) -> bool {
     }
     dom.attr(id, "class").is_some_and(|value| {
         value.split_whitespace().any(|name| {
-            CHROME_CLASSES.iter().any(|word| name.eq_ignore_ascii_case(word))
+            CHROME_CLASSES
+                .iter()
+                .any(|word| name.eq_ignore_ascii_case(word))
                 || has_chrome_word(name)
         })
     })

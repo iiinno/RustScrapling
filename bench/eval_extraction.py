@@ -394,6 +394,28 @@ def profile_of(entry: dict) -> dict:
     }
 
 
+def leak_shingles(root, selectors: list[str], reference: str) -> set[str]:
+    """Shingles of hidden/script text that the visible reference text lacks.
+
+    A shingle counts only when at least half of its tokens never appear in the
+    visible text. Inline configuration and JSON-LD repeat the page's own words
+    (MediaWiki serialises every category into `wgCategories`, for example), and
+    that overlap must not be reported as hidden text reaching the output.
+    """
+    seen = shingles(reference)
+    visible = tokens(reference)
+    found: set[str] = set()
+    for selector in selectors:
+        for node in css(root, selector):
+            text = " ".join(node.itertext())
+            for shingle in shingles(text) - seen:
+                parts = shingle.split(" ")
+                unseen = sum(1 for part in parts if part not in visible)
+                if unseen * 2 >= len(parts):
+                    found.add(shingle)
+    return found
+
+
 def reference_sets(source: str, entry: dict) -> dict:
     """Reference text, eval words and hidden-content shingles for one real page."""
     from lxml import html as lxml_html
@@ -402,12 +424,10 @@ def reference_sets(source: str, entry: dict) -> dict:
     strip_comments(root)
     profile = profile_of(entry)
     text = visible_text(body_elements(root, profile["body"]), profile["chrome"])
-    hidden_text = " ".join(selector_text(root, selector) for selector in HIDDEN_ONLY)
-    attribute_text = " ".join(selector_text(root, selector) for selector in HIDDEN_ATTRIBUTE)
     return {
         "eval_set": content_tokens(text),
-        "hidden_shingles": shingles(hidden_text) - shingles(text),
-        "hidden_attribute_shingles": shingles(attribute_text) - shingles(text),
+        "hidden_shingles": leak_shingles(root, HIDDEN_ONLY, text),
+        "hidden_attribute_shingles": leak_shingles(root, HIDDEN_ATTRIBUTE, text),
         "body_chars": len(text.strip()),
     }
 
@@ -547,8 +567,10 @@ def evaluate_real(args: argparse.Namespace) -> dict:
                 "gated for rust-extract, reported for the Convertor port (D-018)"
             ),
             "leak_rule": (
-                "no 6-token shingle of script/style/template/invisible text may reappear; "
-                "the Convertor port is additionally checked on the HTML hidden attribute (D-013)"
+                "no 6-token shingle of script/style/template/invisible text may reappear in "
+                "an output unless at least half of its words are also visible on the page "
+                "(inline config and JSON-LD repeat visible words); the Convertor port is "
+                "additionally checked on the HTML hidden attribute (D-013)"
             ),
             "collapsed_disclosure": (
                 "a closed <details> shows only its summary, so neither the reference text "
