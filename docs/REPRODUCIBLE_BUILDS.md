@@ -17,6 +17,7 @@ blocks in fresh `ubuntu:24.04` and `debian:12` containers.
 | Runner image | `ubuntu-24.04` (recorded as `runner_image`) | workflow |
 | Cargo profile | `lto = true` (Cargo.toml), `debug = 0`, `strip = "debuginfo"`, `codegen-units = 16` | `.cargo/config.toml` |
 | Embedded paths | `--remap-path-prefix=<checkout>=/build/rustscrapling` and `--remap-path-prefix=$HOME/.cargo=/cargo` | `RUSTFLAGS` in the workflow |
+| Embedded C/C++ paths | `-ffile-prefix-map=<checkout>=/build/rustscrapling` through `CFLAGS`, `CXXFLAGS` and an `cc`/`c++` wrapper (`CC`, `CXX`) | workflow |
 | Timestamps | `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)` | workflow |
 | Environment | `TZ=UTC`, `LC_ALL=C.UTF-8`, `CARGO_INCREMENTAL=0` | workflow |
 
@@ -33,15 +34,27 @@ export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 export CARGO_INCREMENTAL=0
 export TZ=UTC LC_ALL=C.UTF-8
 export RUSTFLAGS="--remap-path-prefix=$PWD=/build/rustscrapling --remap-path-prefix=$HOME/.cargo=/cargo"
+export CFLAGS="-ffile-prefix-map=$PWD=/build/rustscrapling"
+export CXXFLAGS="$CFLAGS"
+export REPRO_SOURCE_ROOT=$PWD
+mkdir -p /tmp/toolwrap
+printf '#!/bin/sh\nexec /usr/bin/cc -ffile-prefix-map=${REPRO_SOURCE_ROOT}=/build/rustscrapling "$@"\n' > /tmp/toolwrap/cc
+printf '#!/bin/sh\nexec /usr/bin/c++ -ffile-prefix-map=${REPRO_SOURCE_ROOT}=/build/rustscrapling "$@"\n' > /tmp/toolwrap/c++
+chmod +x /tmp/toolwrap/cc /tmp/toolwrap/c++
+export CC=/tmp/toolwrap/cc CXX=/tmp/toolwrap/c++
 cargo build --release --locked -p rustscrapling-cli
 sha256sum target/release/rustscrapling
 ```
 
 The path remapping is what lets a build from `/home/alice/src/rustscrapling`
 match a build from `/opt/build/rustscrapling`: without it, panic locations,
-debug info and any `file!()`-derived string would record the builder's own path.
-The virtual root `/build/rustscrapling` is arbitrary but must be the same
-everywhere.
+debug info and any `file!()`-derived string record the builder's own path.  The
+C and C++ dependencies (BoringSSL through `btls-sys`, aws-lc, sqlite, zstd) also
+put the compiler's file name into `__FILE__` strings, which end up in
+`.rodata`; those are compiled with `-ffile-prefix-map` because Cargo's
+`--remap-path-prefix` only reaches rustc.  The compiler wrapper is used because
+CMake and `cc` builds do not always forward the flag from `CFLAGS`.  The virtual
+root `/build/rustscrapling` is arbitrary but must be the same everywhere.
 
 ## What the comparison job checks
 
@@ -53,10 +66,10 @@ fails unless:
 
 When the binaries differ, the script reports the first differing offset, the ELF
 sections whose size or type differ (`readelf -SW`), the strings that appear in
-only one binary, and any absolute builder path found in them. A difference in
-`section body only` with no path strings points at codegen or toolchain drift; a
-difference in `.debug_*` or in strings containing `/build/` points at path
-remapping.
+only one binary, and any absolute builder path found in them.  Sections whose
+size changes while the strings stay clean point at codegen or toolchain drift;
+differing strings that contain a builder path point at path remapping that did
+not cover that compiler.
 
 ## Known limits
 

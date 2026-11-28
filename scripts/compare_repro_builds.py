@@ -80,12 +80,16 @@ def sections(binary):
 
 
 def strings(binary):
-    output = run(["strings", "-a", "-n", "6", str(binary)])
-    if output is None:
-        with open(binary, "rb") as handle:
-            raw = handle.read()
-        return set(re.findall(rb"[\x20-\x7e]{6,}", raw))
-    return set(output.encode().splitlines())
+    try:
+        result = subprocess.run(
+            ["strings", "-a", "-n", "6", str(binary)], capture_output=True, check=False
+        )
+        if result.returncode == 0:
+            return {line for line in result.stdout.split(b"\n") if line}
+    except FileNotFoundError:
+        pass
+    with open(binary, "rb") as handle:
+        return set(re.findall(rb"[\x20-\x7e]{6,}", handle.read()))
 
 
 def first_difference(left, right):

@@ -13,8 +13,8 @@
 # in two jobs and compares the SHA-256 of the binaries.
 
 [profile.release]
-# Debug info embeds absolute source paths, so strip it from release artifacts.
-# The release smoke test and the crash reports we keep only need symbols.
+# Debug info embeds absolute source paths, so release artifacts keep none.
+# The release smoke test only reads --version and --help output.
 debug = 0
 strip = "debuginfo"
 # Fixed and explicit: the value changes the codegen partitioning, and the default

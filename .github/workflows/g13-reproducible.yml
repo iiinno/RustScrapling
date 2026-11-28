@@ -55,13 +55,32 @@ jobs:
         # --remap-path-prefix maps both the checkout and the registry to fixed
         # virtual roots; SOURCE_DATE_EPOCH fixes the timestamp available to build
         # scripts (this workspace has none, but the value is recorded anyway).
+        # C and C++ dependencies (BoringSSL through btls-sys, aws-lc, sqlite,
+        # zstd) record their own absolute paths in __FILE__ strings, so they need
+        # -ffile-prefix-map; a compiler wrapper is used because CMake and cc
+        # builds do not always forward the flag from CFLAGS.
         run: |
           cd "$CHECKOUT"
           checkout_root="$PWD"
           registry_root="${HOME}/.cargo"
+          wrap="$RUNNER_TEMP/toolwrap"
+          mkdir -p "$wrap"
+          for tool in cc gcc c++ g++; do
+            real="$(command -v "$tool")"
+            {
+              echo '#!/bin/sh'
+              echo "exec $real -ffile-prefix-map=\${REPRO_SOURCE_ROOT}=/build/rustscrapling \"\$@\""
+            } > "$wrap/$tool"
+            chmod +x "$wrap/$tool"
+          done
           {
+            echo "REPRO_SOURCE_ROOT=${checkout_root}"
             echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)"
             echo "RUSTFLAGS=--remap-path-prefix=${checkout_root}=/build/rustscrapling --remap-path-prefix=${registry_root}=/cargo"
+            echo "CFLAGS=-ffile-prefix-map=${checkout_root}=/build/rustscrapling"
+            echo "CXXFLAGS=-ffile-prefix-map=${checkout_root}=/build/rustscrapling"
+            echo "CC=${wrap}/cc"
+            echo "CXX=${wrap}/c++"
           } >> "$GITHUB_ENV"
       - name: Build the locked release binary
         run: |
