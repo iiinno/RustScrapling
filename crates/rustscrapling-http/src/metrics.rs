@@ -257,6 +257,7 @@ impl Tracer {
         // to it: the pool asks for an address once per new connection.
         let mut dns_ms = 0.0;
         let mut dns_events = 0usize;
+        let mut dns_addresses = 0usize;
         let mut pinned_hits = 0usize;
         if let Some(events) = sink.dns.get_mut(&host) {
             let mut kept = Vec::with_capacity(events.len());
@@ -266,6 +267,7 @@ impl Tracer {
                         pinned_hits += 1;
                     } else {
                         dns_events += 1;
+                        dns_addresses += event.addresses;
                         dns_ms += event.took.as_secs_f64() * 1000.0;
                     }
                 } else {
@@ -323,6 +325,7 @@ impl Tracer {
             "new_connection": new_connection,
             "reused_connection": reused,
             "dns_events": dns_events,
+            "dns_addresses": dns_addresses,
             "pinned_hits": pinned_hits,
             "dns_ms": round(dns_ms),
             "ttfb_ms": round(ttfb_ms),
