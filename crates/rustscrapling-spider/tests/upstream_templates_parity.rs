@@ -501,7 +501,10 @@ fn crawl_spider_parse_sets_referer() {
 #[tokio::test]
 async fn crawl_spider_follows_links_in_bfs_or_dfs_order() {
     let pages = [
-        ("https://example.com/", "<a href=\"/a\">A</a><a href=\"/b\">B</a>"),
+        (
+            "https://example.com/",
+            "<a href=\"/a\">A</a><a href=\"/b\">B</a>",
+        ),
         ("https://example.com/a", "<a href=\"/a/1\">A1</a>"),
         ("https://example.com/b", "<a href=\"/b/1\">B1</a>"),
         ("https://example.com/a/1", "<a href=\"/\">Home</a>"),

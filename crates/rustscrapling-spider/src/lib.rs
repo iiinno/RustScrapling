@@ -2268,9 +2268,11 @@ where
                     spec.delay_ms
                 })
                 .max(robots_minimum);
-                Some(Arc::clone(site_clock.entry(host_key.clone()).or_insert_with(|| {
-                    Arc::new(tokio::sync::Mutex::new(HostThrottle::new(initial)))
-                })))
+                Some(Arc::clone(
+                    site_clock.entry(host_key.clone()).or_insert_with(|| {
+                        Arc::new(tokio::sync::Mutex::new(HostThrottle::new(initial)))
+                    }),
+                ))
             } else {
                 None
             };
@@ -2391,13 +2393,7 @@ where
                         }
                     }
                     scheduler.complete(outcome.ticket);
-                    finish_request(
-                        &stats,
-                        &mut visited,
-                        &mut inflight,
-                        &scheduler,
-                        &request,
-                    );
+                    finish_request(&stats, &mut visited, &mut inflight, &scheduler, &request);
                     let response_bytes = response.body.len();
                     let response_base = parser.map(|_| response.url.clone());
                     let budget = spec
@@ -2456,13 +2452,7 @@ where
                 }
                 Err(err) => {
                     scheduler.complete(outcome.ticket);
-                    finish_request(
-                        &stats,
-                        &mut visited,
-                        &mut inflight,
-                        &scheduler,
-                        &request,
-                    );
+                    finish_request(&stats, &mut visited, &mut inflight, &scheduler, &request);
                     stats.update(|summary| summary.failed += 1);
                     (
                         CrawlItem {
@@ -3366,7 +3356,10 @@ mod tests {
         std::fs::write(&unrelated, b"not a crawl checkpoint").unwrap();
         std::fs::remove_file(&state).unwrap();
         symlink(&unrelated, &state).unwrap();
-        assert!(restore(&spec).unwrap_err().to_string().contains("not a symlink"));
+        assert!(restore(&spec)
+            .unwrap_err()
+            .to_string()
+            .contains("not a symlink"));
         assert_eq!(
             std::fs::read(&unrelated).unwrap(),
             b"not a crawl checkpoint"

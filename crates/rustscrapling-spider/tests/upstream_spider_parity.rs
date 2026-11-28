@@ -1892,7 +1892,9 @@ fn link_extractor_restrict_matching_nothing_extracts_nothing() {
 fn link_extractor_restrict_rejects_invalid_expressions() {
     assert!(matches!(
         restricted(&["["], &[]).extract("https://example.com/", "<html></html>"),
-        Err(SpiderFetchError::InvalidRequest("invalid restrict_css selector"))
+        Err(SpiderFetchError::InvalidRequest(
+            "invalid restrict_css selector"
+        ))
     ));
     assert!(matches!(
         restricted(&[], &["//["]).extract("https://example.com/", "<html></html>"),
