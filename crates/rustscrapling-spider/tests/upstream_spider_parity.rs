@@ -2,8 +2,8 @@
 //! `Scheduler`, `CrawlerEngine`, `Request`, `CrawlResult` and
 //! `LinkExtractor`, expressed against the rustscrapling-spider entry points.
 //!
-//! Every fetcher here is deterministic and in-process; no test touches the
-//! network.
+//! Every fetcher here is deterministic. The force-stop test uses a loopback
+//! HTTP server on 127.0.0.1 with a fixed delay; no test reaches another host.
 
 use rustscrapling_spider::{
     blocked_status, canonical_url, crawl, crawl_collected, crawl_collected_with_control,
@@ -757,28 +757,32 @@ fn link_extractor_custom_tags_attrs_and_extension_set() {
 }
 
 #[test]
-fn link_extractor_restrict_selectors_are_unsupported() {
+fn link_extractor_restrict_selectors_scope_the_document() {
     let css = LinkExtractor::new(LinkExtractorConfig {
         restrict_css: vec!["main".to_string()],
         ..LinkExtractorConfig::default()
     })
     .unwrap();
-    let error = css
+    let urls = css
         .extract(
             "https://example.com/page",
-            "<main><a href='/x'>x</a></main>",
+            "<nav><a href='/nav'>n</a></nav><main><a href='/x'>x</a></main>",
         )
-        .unwrap_err();
-    assert!(matches!(error, SpiderFetchError::Unsupported(_)));
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/x"]);
 
     let xpath = LinkExtractor::new(LinkExtractorConfig {
         restrict_xpath: vec!["//div".to_string()],
         ..LinkExtractorConfig::default()
     })
     .unwrap();
-    assert!(xpath
-        .extract("https://example.com/page", "<div><a href='/x'>x</a></div>")
-        .is_err());
+    let urls = xpath
+        .extract(
+            "https://example.com/page",
+            "<div><a href='/x'>x</a></div><aside><a href='/y'>y</a></aside>",
+        )
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/x"]);
 
     let invalid = LinkExtractor::new(LinkExtractorConfig {
         allow: vec!["(".to_string()],
@@ -1448,4 +1452,454 @@ fn pause_requests_are_graceful_before_they_force() {
     // A third call is a no-op.
     control.request_pause();
     assert!(control.force_stop());
+}
+
+// ---------------------------------------------------------------------------
+// Force-stop checkpoint preservation
+// (upstream tests/spiders/test_force_stop_checkpoint.py)
+// ---------------------------------------------------------------------------
+
+type DelayFn = Arc<dyn Fn(&str) -> std::time::Duration + Send + Sync>;
+
+/// Loopback HTTP/1.1 server. Every request path is recorded before the
+/// configured delay, so a client cancelled mid-flight is still visible, and the
+/// delay itself is what keeps a request in flight when the crawl is stopped.
+struct Loopback {
+    base: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    fn start(delays: DelayFn) -> Self {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let seen = Arc::clone(&seen);
+            let stop = Arc::clone(&stop);
+            let delays = Arc::clone(&delays);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let seen = Arc::clone(&seen);
+                            let delays = Arc::clone(&delays);
+                            std::thread::spawn(move || serve(stream, seen, delays));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        Self {
+            base: format!("http://{addr}"),
+            seen,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|request| request.as_str() == path)
+            .count()
+    }
+
+    /// Wait until `path` was requested at least `count` times.
+    fn wait_for(&self, path: &str, count: usize) -> usize {
+        for _ in 0..400 {
+            let hits = self.hits(path);
+            if hits >= count {
+                return hits;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.hits(path)
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve(mut stream: std::net::TcpStream, seen: Arc<Mutex<Vec<String>>>, delays: DelayFn) {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    loop {
+        let mut header = String::new();
+        match reader.read_line(&mut header) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if header == "\r\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    seen.lock().unwrap().push(path.clone());
+    std::thread::sleep(delays(&path));
+    let body = "<html><body>ok</body></html>";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Blocking loopback client, run on the blocking pool so the crawl stays async.
+struct LoopbackFetcher;
+
+impl Fetcher for LoopbackFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            let url = url.to_string();
+            tokio::task::spawn_blocking(move || loopback_get(&url))
+                .await
+                .map_err(|error| error.to_string())?
+        })
+    }
+}
+
+fn loopback_get(url: &str) -> Result<FetchPage, String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("the loopback fetcher only speaks http")?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(authority).map_err(|error| error.to_string())?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| error.to_string())?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("malformed loopback response")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("malformed loopback status line")?;
+    Ok(FetchPage {
+        status,
+        url: url.to_string(),
+        content_type: "text/html".to_string(),
+        body: body.to_string(),
+        headers: BTreeMap::new(),
+    })
+}
+
+/// Upstream regression: a forced stop must keep every dispatched request in
+/// the checkpoint. The old frontier also wrote them into `visited`, so the next
+/// run dropped them and the page was lost.
+#[tokio::test]
+async fn forced_stop_keeps_inflight_requests_for_the_next_run() {
+    let delays: DelayFn = Arc::new(|path| {
+        if path == "/slow" {
+            std::time::Duration::from_millis(300)
+        } else {
+            std::time::Duration::ZERO
+        }
+    });
+    let server = Loopback::start(delays);
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec![
+            format!("{}/slow", server.base),
+            format!("{}/fast", server.base),
+        ],
+        max_depth: 0,
+        concurrency: 2,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let fetcher: Arc<dyn Fetcher> = Arc::new(LoopbackFetcher);
+    let control = CrawlControl::new();
+    let summary = crawl_with_control(&spec, Arc::clone(&fetcher), &control, |item| {
+        if item.url.ends_with("/fast") {
+            // Two Ctrl+C presses: the second one forces an immediate stop while
+            // `/slow` is still in flight.
+            control.request_pause();
+            control.request_pause();
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(control.force_stop());
+    assert_eq!(server.wait_for("/slow", 1), 1);
+    assert_eq!(server.wait_for("/fast", 1), 1);
+    assert_eq!(summary.successful, 1);
+
+    let resumed = crawl(&spec, Arc::clone(&fetcher), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.wait_for("/slow", 2),
+        2,
+        "an in-flight request is fetched again instead of being lost"
+    );
+    assert_eq!(resumed.successful, 1);
+    assert_eq!(server.hits("/fast"), 1);
+    assert_eq!(summary.remaining, 1, "the frontier still holds /slow");
+    assert!(summary.paused);
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint migration and validation
+// ---------------------------------------------------------------------------
+
+/// A `crawl-state.json` written before request fingerprints used URL-only
+/// hashes and had no format marker. Resuming it must not refetch its pages.
+#[tokio::test]
+async fn legacy_checkpoint_hashes_still_deduplicate_after_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/two".into()],
+        max_depth: 1,
+        concurrency: 1,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let legacy_hash = rustscrapling_spider::legacy_checkpoint_hash("https://example.com/one");
+    let state = serde_json::json!({
+        "visited_hashes": [legacy_hash.clone()],
+        "queue": [["https://example.com/two", 0]],
+    });
+    let state_path = temp.path().join("crawl-state.json");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<a href='/one'>one</a>")));
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
+    let summary = crawl(&spec, backend, |_| Ok(())).await.unwrap();
+    assert_eq!(summary.successful, 1);
+    let requested: Vec<String> = fetcher
+        .calls()
+        .into_iter()
+        .map(|request| request.url)
+        .collect();
+    assert_eq!(requested, ["https://example.com/two"]);
+
+    // The rewritten checkpoint marks the new format and keeps the legacy hash
+    // so those URLs stay filtered on later resumes.
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(rewritten["fingerprint_format"], "request-v1");
+    assert_eq!(
+        rewritten["legacy_visited_hashes"],
+        serde_json::json!([legacy_hash])
+    );
+
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
+    let repeated = crawl(&spec, backend, |_| panic!("must not refetch"))
+        .await
+        .unwrap();
+    assert_eq!(repeated.successful, 0);
+}
+
+/// Write `raw` as the checkpoint and return the error the crawl reports.
+async fn checkpoint_error(spec: &CrawlSpec, state: &std::path::Path, raw: &str) -> String {
+    std::fs::write(state, raw.as_bytes()).unwrap();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "")));
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
+    let error = crawl(spec, backend, |_| Ok(())).await.unwrap_err();
+    assert!(fetcher.calls().is_empty());
+    error
+}
+
+/// Malformed or hostile checkpoints are reported, never silently restarted.
+#[tokio::test]
+async fn corrupt_checkpoints_fail_with_explicit_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let state = temp.path().join("crawl-state.json");
+
+    let malformed_hash = r#"{"visited_hashes": ["not-a-hash"], "queue": []}"#;
+    let error = checkpoint_error(&spec, &state, malformed_hash).await;
+    assert!(error.contains("malformed visited hash"), "{error}");
+
+    let bad_url = r#"{"visited_hashes": [], "queue": [["not a url", 0]]}"#;
+    let error = checkpoint_error(&spec, &state, bad_url).await;
+    assert!(error.contains("invalid URL"), "{error}");
+
+    let too_deep = r#"{"visited_hashes": [], "queue": [["https://example.com/one", 9]]}"#;
+    let error = checkpoint_error(&spec, &state, too_deep).await;
+    assert!(error.contains("deeper than max_depth"), "{error}");
+
+    let unknown_format = r#"{"fingerprint_format": "v9", "visited_hashes": [], "queue": []}"#;
+    let error = checkpoint_error(&spec, &state, unknown_format).await;
+    let message = "unsupported crawl state fingerprint format";
+    assert!(error.contains(message), "{error}");
+
+    let missing_queue = r#"{"visited_hashes": []}"#;
+    let error = checkpoint_error(&spec, &state, missing_queue).await;
+    assert!(error.contains("invalid crawl state"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// LinkExtractor.restrict_css / restrict_xpath (upstream tests/spiders/test_links.py)
+// ---------------------------------------------------------------------------
+
+fn restricted(css: &[&str], xpath: &[&str]) -> LinkExtractor {
+    LinkExtractor::new(LinkExtractorConfig {
+        restrict_css: css.iter().map(|value| (*value).to_string()).collect(),
+        restrict_xpath: xpath.iter().map(|value| (*value).to_string()).collect(),
+        ..LinkExtractorConfig::upstream_defaults()
+    })
+    .unwrap()
+}
+
+#[test]
+fn link_extractor_restrict_css_scopes_extraction() {
+    let html = r#"
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        "#;
+    let urls = restricted(&["main"], &[])
+        .extract("https://example.com/", html)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/main-link"]);
+}
+
+#[test]
+fn link_extractor_restrict_xpath_scopes_extraction() {
+    let html = r#"
+        <html><body>
+            <div id="header"><a href="/h">h</a></div>
+            <div id="content"><a href="/c">c</a></div>
+        </body></html>
+        "#;
+    let urls = restricted(&[], &["//div[@id=\"content\"]"])
+        .extract("https://example.com/", html)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/c"]);
+}
+
+#[test]
+fn link_extractor_restrict_matches_the_link_itself() {
+    let html = r#"
+        <html><body>
+            <div id="nav"><a class="next" href="/next">next</a></div>
+            <a class="other" href="/other">other</a>
+        </body></html>
+        "#;
+    assert_eq!(
+        restricted(&["a.next"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/next"]
+    );
+    assert_eq!(
+        restricted(&[], &["//a[@class=\"next\"]"])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/next"]
+    );
+}
+
+#[test]
+fn link_extractor_restrict_container_and_link_keep_order_without_duplicates() {
+    let html = r#"
+        <html><body>
+            <div id="nav"><a href="/first">first</a><a class="next" href="/next">next</a></div>
+            <a href="/outer"><area href="/inner"></a>
+        </body></html>
+        "#;
+    assert_eq!(
+        restricted(&["#nav"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/first", "https://example.com/next"]
+    );
+    // The matched <a> contributes its own link, then the links inside it.
+    assert_eq!(
+        restricted(&["a[href='/outer']"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/outer", "https://example.com/inner"]
+    );
+    // A container and the links inside it are both matched; each link once.
+    assert_eq!(
+        restricted(&["#nav, #nav a"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/first", "https://example.com/next"]
+    );
+}
+
+#[test]
+fn link_extractor_restrict_matching_nothing_extracts_nothing() {
+    let html = r#"
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        "#;
+    assert!(restricted(&[".pagination"], &[])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+    assert!(restricted(&[], &["//div[@class=\"pagination\"]"])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+    assert!(restricted(&[".pagination"], &["//aside"])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn link_extractor_restrict_rejects_invalid_expressions() {
+    assert!(matches!(
+        restricted(&["["], &[]).extract("https://example.com/", "<html></html>"),
+        Err(SpiderFetchError::InvalidRequest(
+            "invalid restrict_css selector"
+        ))
+    ));
+    assert!(matches!(
+        restricted(&[], &["//["]).extract("https://example.com/", "<html></html>"),
+        Err(SpiderFetchError::InvalidRequest(
+            "invalid restrict_xpath expression"
+        ))
+    ));
 }

@@ -497,11 +497,55 @@ fn crawl_spider_parse_sets_referer() {
     }
 }
 
-#[test]
-fn crawl_spider_parse_dfs_strategy_is_rejected() {
-    let spider = crawl_sample().with_strategy(CrawlStrategy::Dfs);
-    let error = spider.err().unwrap();
-    assert!(error.contains("dfs"), "{error}");
+/// 本家`test_crawl_strategy_with_callbacks`の取得順だけを移植する。
+#[tokio::test]
+async fn crawl_spider_follows_links_in_bfs_or_dfs_order() {
+    let pages = [
+        (
+            "https://example.com/",
+            "<a href=\"/a\">A</a><a href=\"/b\">B</a>",
+        ),
+        ("https://example.com/a", "<a href=\"/a/1\">A1</a>"),
+        ("https://example.com/b", "<a href=\"/b/1\">B1</a>"),
+        ("https://example.com/a/1", "<a href=\"/\">Home</a>"),
+        ("https://example.com/b/1", "<a href=\"/\">Home</a>"),
+    ];
+    for (strategy, order) in [
+        (
+            CrawlStrategy::Bfs,
+            vec![
+                "https://example.com/",
+                "https://example.com/a",
+                "https://example.com/b",
+                "https://example.com/a/1",
+                "https://example.com/b/1",
+            ],
+        ),
+        (
+            CrawlStrategy::Dfs,
+            vec![
+                "https://example.com/",
+                "https://example.com/b",
+                "https://example.com/b/1",
+                "https://example.com/a",
+                "https://example.com/a/1",
+            ],
+        ),
+    ] {
+        let mut spec = spec(&["https://example.com/"], &["example.com"]);
+        spec.concurrency = 1;
+        spec.max_pages = 8;
+        let fetcher = Arc::new(RouteFetcher::new(&pages));
+        let mut spider = CrawlSpider::new("ordered", spec)
+            .unwrap()
+            .with_rules(vec![CrawlRule::new(TemplateLinkExtractor::new())])
+            .with_strategy(strategy)
+            .unwrap();
+        assert_eq!(spider.crawl_strategy(), strategy);
+        let crawling: Arc<dyn Fetcher> = fetcher.clone();
+        spider.stream(crawling, |_item| {}).await.unwrap();
+        assert_eq!(fetcher.hits(), order, "{strategy:?}");
+    }
 }
 
 #[tokio::test]
@@ -1364,11 +1408,14 @@ macro_rules! inherited_suite {
 
             #[tokio::test]
             async fn inherited_pause_stops_the_run() {
+                // 本家`test_pause_without_checkpoint_does_not_set_paused`:
+                // チェックポイントが無い実行は止まるだけで`paused`にならない。
                 let (mut spider, fetcher) = $runnable();
                 let pause = spider.pause_handle();
                 let pausing = PausingFetcher { inner: fetcher, pause };
-                let run = spider.stream(Arc::new(pausing), |_item| {}).await.unwrap();
-                assert!(run.paused);
+                let crawling: Arc<dyn Fetcher> = Arc::new(pausing);
+                let run = spider.stream(crawling, |_item| {}).await.unwrap();
+                assert!(!run.paused);
                 assert!(spider.pause().is_err());
             }
         }
@@ -1422,3 +1469,177 @@ inherited_suite!(
     || content_builder().with_user_callbacks(Arc::new(HookSpy::default())),
     content_runnable
 );
+
+// ---------------------------------------------------------------------------
+// エンジンフック(`pause`/`stats`/`retry_blocked_request`)との接続
+// ---------------------------------------------------------------------------
+
+/// `retry_blocked_request`の上書きを記録する。
+#[derive(Clone, Default)]
+struct RetryHook {
+    seen: Arc<Mutex<Vec<(String, u16)>>>,
+}
+
+impl TemplateCallbacks for RetryHook {
+    fn call<'a>(&'a self, _name: &'a str, _page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn retry_blocked_request(&self, mut request: SpiderRequest, status: u16) -> SpiderRequest {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.url.clone(), status));
+        request
+            .headers
+            .insert("x-retry".to_string(), "1".to_string());
+        request
+    }
+}
+
+/// 最初の1回だけ403を返す決定的な`Fetcher`。再試行は200になる。
+#[derive(Default)]
+struct BlockingOnce {
+    calls: Mutex<Vec<SpiderRequest>>,
+}
+
+impl Fetcher for BlockingOnce {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        let request = SpiderRequest::new(url);
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(request.clone());
+            Ok(FetchPage {
+                status: 200,
+                url: request.url,
+                content_type: "text/html".to_string(),
+                body: PAGE_HTML.to_string(),
+                headers: Default::default(),
+            })
+        })
+    }
+
+    fn fetch_request<'a>(&'a self, request: &'a SpiderRequest) -> RequestFetchFuture<'a> {
+        Box::pin(async move {
+            let status = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(request.clone());
+                if calls.len() == 1 {
+                    403
+                } else {
+                    200
+                }
+            };
+            Ok(FetchPage {
+                status,
+                url: request.url.clone(),
+                content_type: "text/html".to_string(),
+                body: PAGE_HTML.to_string(),
+                headers: Default::default(),
+            })
+        })
+    }
+}
+
+/// 本家`test_blocked_response_triggers_retry`: 上書きした要求でエンジンが
+/// 再取得し、`blocked_requests_count` を数えること。
+#[tokio::test]
+async fn retry_blocked_request_hook_reaches_the_engine() {
+    let mut spec = spec(&["https://example.com/"], &["example.com"]);
+    spec.max_blocked_retries = 1;
+    let fetcher = Arc::new(BlockingOnce::default());
+    let hook = Arc::new(RetryHook::default());
+    let mut spider = CrawlSpider::new("retry", spec)
+        .unwrap()
+        .with_user_callbacks(hook.clone());
+    let crawling: Arc<dyn Fetcher> = fetcher.clone();
+    let run = spider.start(crawling).await.unwrap();
+    let calls = fetcher.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].retry_count, 0);
+    assert_eq!(calls[1].retry_count, 1);
+    assert_eq!(calls[1].headers.get("x-retry"), Some(&"1".to_string()));
+    assert_eq!(hook.seen.lock().unwrap().len(), 1);
+    assert_eq!(hook.seen.lock().unwrap()[0].1, 403);
+    assert_eq!(run.summary.blocked_requests, 1);
+    assert_eq!(run.summary.retries, 1);
+}
+
+/// 本家`test_pause_with_checkpoint_sets_paused`: `crawldir`があれば一時停止は
+/// チェックポイントを残し、次の実行がそこから再開する。
+#[tokio::test]
+async fn pause_with_a_crawldir_saves_a_resumable_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut spec = spec(&["https://example.com/"], &["example.com"]);
+    spec.crawldir = Some(directory.path().to_path_buf());
+    // Followed requests carry a `Referer` header, so a checkpointed template
+    // crawl needs the explicit plaintext-header opt-in. Header-based identity is
+    // off like upstream, or each rediscovery under a new Referer would be a new
+    // request instead of a duplicate.
+    spec.persist_sensitive_requests = true;
+    spec.fp_include_headers = false;
+    let routes = [
+        ("https://example.com/", PAGE_HTML),
+        ("https://example.com/posts/1", PAGE_HTML),
+        ("https://example.com/posts/2", PAGE_HTML),
+        ("https://example.com/about", PAGE_HTML),
+    ];
+    let fetcher = Arc::new(RouteFetcher::new(&routes));
+    let rule = CrawlRule::new(TemplateLinkExtractor::new());
+    let mut spider = CrawlSpider::new("paused", spec)
+        .unwrap()
+        .with_rules(vec![rule]);
+    let pause = spider.pause_handle();
+    let pausing = PausingFetcher {
+        inner: Arc::clone(&fetcher),
+        pause,
+    };
+    let crawling: Arc<dyn Fetcher> = Arc::new(pausing);
+    let run = spider.stream(crawling, |_item| {}).await.unwrap();
+    assert!(run.paused);
+    assert_eq!(run.summary.visited, 1);
+    assert!(directory.path().join("crawl-state.json").is_file());
+
+    let resuming: Arc<dyn Fetcher> = fetcher.clone();
+    let resumed = spider.start(resuming).await.unwrap();
+    assert!(!resumed.paused);
+    assert_eq!(resumed.summary.successful, 3);
+    // Restored identities plus the requests this run completed.
+    assert_eq!(resumed.summary.visited, 4);
+}
+
+/// 本家`Spider.stats`: 実行中はエンジンのカウンタが読め、終了後はエラーになる。
+#[tokio::test]
+async fn stats_read_live_engine_counters() {
+    let routes = [
+        ("https://example.com/", PAGE_HTML),
+        ("https://example.com/posts/1", PAGE_HTML),
+        ("https://example.com/posts/2", PAGE_HTML),
+        ("https://example.com/about", PAGE_HTML),
+    ];
+    let fetcher: Arc<dyn Fetcher> = Arc::new(RouteFetcher::new(&routes));
+    let rule = CrawlRule::new(TemplateLinkExtractor::new()).callback("collect");
+    let mut spider = CrawlSpider::new("stats", spec(&["https://example.com/"], &["example.com"]))
+        .unwrap()
+        .with_rules(vec![rule])
+        .with_user_callbacks(Arc::new(ItemPerCallback));
+    let handle = spider.stats_handle();
+    let counted = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&counted);
+    let run = spider
+        .stream(fetcher, move |_item| {
+            let stats = handle.stats().unwrap();
+            recorder.lock().unwrap().push(stats.items_scraped);
+        })
+        .await
+        .unwrap();
+    assert_eq!(*counted.lock().unwrap(), vec![1, 2, 3]);
+    assert_eq!(run.summary.items_scraped, 3);
+    assert_eq!(run.summary.requests_count, 4);
+    assert_eq!(
+        run.summary.response_status_count.get("status_200"),
+        Some(&4)
+    );
+    assert!(run.summary.response_bytes > 0);
+    assert!(run.summary.elapsed_ms <= 60_000);
+    assert!(spider.stats().is_err());
+}

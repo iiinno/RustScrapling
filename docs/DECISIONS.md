@@ -168,3 +168,15 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   2. 要素撮影を本家Playwrightの `screenshotElement` / `takeScreenshot` に合わせる。要素の矩形を外側へ整数丸め（`enclosingIntRect`）し、`window.innerWidth`/`innerHeight` に収まる場合は `captureBeyondViewport: false` で撮る（本家は収まる場合にのみfalseを送る）。撮影前に `document.fonts.ready` を待つ。
 - 証拠：run 46159613858（フラグ有り、commit 64d1a00）は12ラウンド中3回失敗、診断は `pre_capture=since_frame=8ms ... capture_beyond_off=stalled(10001ms)`、`after_screencast=no_frame fresh_tab=error(Page.captureScreenshot)`。run 46161978634（フラグ有り、commit f7c0b1d）は2/12失敗。run 46162846543（フラグ無し、commit 3e1181c）は「Real Chrome E2E」12ラウンド全緑・「Chrome for Testing 155/156」全緑。最終コミットでの3回連続の実行IDは report.md に記録する。
 - 戻し方：`UPSTREAM_LAUNCH_ARGS` に `--run-all-compositor-stages-before-draw` を戻し、`element_screenshot` の整数丸め・`box_exceeds_viewport`・`wait_for_fonts` を削除する。ただし戻すと約25%の確率で撮影が返らなくなる。
+## D-019 クロールの`visited`は完了時だけ更新し、実行中はチェックポイントで保持する（2026-11-28、spider担当）
+
+- 問題：強制停止（`CrawlControl::request_pause`の2回目）の時点で dispatch 済み・未完了のリクエストは、`visited` に入れたままフロンティアのキューからは外れていた。チェックポイントの `queue` にはスケジューラの実行中エントリが残るが、再開時に `visited` の指紋と一致するため dispatch で弾かれ、その要求は二度と取得されなかった（本家は再取得する＝at-least-once）。`visited` が「処理済み」と「処理中」を兼ねていたことが原因。
+- 決定：
+  1. `visited` は**完了したリクエストだけ**を持つ。dispatch 時に `inflight` 集合へ入れ、成功・失敗・ブロック・robots拒否のいずれかで完了した時点で `visited` へ移す。`max_pages` の予算は `visited + inflight + queue` で数える。
+  2. 停止時のチェックポイントは従来どおり `Scheduler::snapshot()`（pending + inflight）を保存する。したがって中断されたリクエストは次回の実行で再取得される。プライマリキーでの重複排除は失われない（`dont_filter` の再試行は従来どおり）。
+  3. 停止時は `pause_requested` で必ずチェックポイントを書き、`crawldir` がある実行だけ `paused=true` を返す（本家と同じ）。pending が空で inflight だけが残る強制停止でも同じ扱いにする。`CrawlSummary::remaining` は `pending + inflight` を数える。
+  4. チェックポイントの同一性形式を `fingerprint_format: "request-v1"` として明示する。マーカーの無いファイルは旧形式（URL 単体の blake3）として読み、`visited_hashes` の各値を「リクエスト指紋」と「URL ハッシュ」の両方の解釈で照合する（マーカー導入前のビルドが書いたファイルも同じ扱いで重複排除が効く）。旧値を `legacy_visited_hashes` へ移して以後の保存でも保持する。未知のマーカーは型付きエラーで拒否し、推測で読み替えない。
+  5. 壊れた・悪意あるチェックポイントは `CheckpointError`（`Unsafe` / `Corrupt` / `UnsupportedFormat` / `Foreign` / `InvalidEntry`）で拒否する。ファイルサイズ上限 64 MiB、visited ハッシュの形式、キュー長（`max_pages` の4倍まで）、各エントリの URL と深さを検証し、不正なら停止する（無言で新規クロールを始めない）。
+- 証拠：`crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_keeps_inflight_requests_for_the_next_run`（localhost サーバで応答を遅らせ、途中で強制停止→再開。修正前のCI実行で赤、修正後で緑）、`legacy_checkpoint_hashes_still_deduplicate_after_resume`、`corrupt_checkpoints_fail_with_explicit_messages`、既存の`paused_crawl_saves_a_checkpoint_and_resumes`・`forced_stop_ends_the_crawl_immediately`・`checkpoint_is_private_and_never_reads_a_state_symlink`・`resume_rejects_mismatched_spec_and_recovers_backup`。
+- 互換影響：一時停止・強制停止からの再開は at-least-once になる（本家と同じ）。中断された POST なども再送され得るため、副作用のあるエンドポイントでは利用者側の冪等性が必要。旧形式のチェックポイントはそのまま再開でき、訪問済み URL の重複排除も維持される。マーカー無しで書かれた現行形式のファイルも両解釈で照合するため取りこぼさない。
+- 戻し方：`crawl_run` の `inflight` を廃して dispatch 時に `visited` へ挿入し、`migrate` と `CheckpointError` を `restore` の文字列エラーへ戻す。

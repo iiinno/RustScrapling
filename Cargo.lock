@@ -2620,6 +2620,7 @@ dependencies = [
  "rustscrapling-dom",
  "rustscrapling-fetch",
  "rustscrapling-http",
+ "rustscrapling-select",
  "serde",
  "serde_json",
  "tempfile",

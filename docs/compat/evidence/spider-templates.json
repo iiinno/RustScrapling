@@ -271,23 +271,25 @@
     {
       "kind": "inherited_method",
       "id": "CSVFeedSpider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CsvFeedSpider::pause (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CSVFeedSpider::pause (TemplateBase::pause -> CrawlControl::request_pause)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。停止要求は項目境界で効く。フロントの永続化は直前バッチのチェックポイントまでで、エンジン側のpauseフック(Spider担当)が入れば置き換える。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
       "id": "CSVFeedSpider.retry_blocked_request",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CsvFeedSpider::retry_blocked_request (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CSVFeedSpider::retry_blocked_request (TemplateBase -> SpiderParser::retry_blocked_request)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::retry_blocked_request_hook_reaches_the_engine"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。既定は要求をそのまま返し、利用者フックで加工できることを確認。`max_blocked_retries`の再試行ループはSpider担当の未実装範囲。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。利用者フックが返した要求がエンジンのブロック応答再試行(max_blocked_retries、優先度-1、dont_filter)で実際に再取得されることを確認。"
     },
     {
       "kind": "inherited_method",
@@ -312,13 +314,14 @@
     {
       "kind": "inherited_method",
       "id": "CSVFeedSpider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CsvFeedSpider::stats (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CSVFeedSpider::stats (TemplateBase::stats -> CrawlStats)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中は項目数/応答数/失敗数を読め、非実行時はエラー。本家CrawlStatsの全項目(要求数・深さ別統計など)はまだ数えていない。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。エンジンの共有 CrawlStats を読み、実行中は要求数・ステータス分布・応答バイト数・項目数などを返し、非実行時はエラー。sessions_requests_count/proxies/log_levels_counter は常に空。"
     },
     {
       "kind": "inherited_method",
@@ -383,23 +386,25 @@
     {
       "kind": "inherited_method",
       "id": "ContentSpider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ContentSpider::pause (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ContentSpider::pause (TemplateBase::pause -> CrawlControl::request_pause)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。停止要求は項目境界で効く。フロントの永続化は直前バッチのチェックポイントまでで、エンジン側のpauseフック(Spider担当)が入れば置き換える。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
       "id": "ContentSpider.retry_blocked_request",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ContentSpider::retry_blocked_request (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ContentSpider::retry_blocked_request (TemplateBase -> SpiderParser::retry_blocked_request)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::retry_blocked_request_hook_reaches_the_engine"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。既定は要求をそのまま返し、利用者フックで加工できることを確認。`max_blocked_retries`の再試行ループはSpider担当の未実装範囲。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。利用者フックが返した要求がエンジンのブロック応答再試行(max_blocked_retries、優先度-1、dont_filter)で実際に再取得されることを確認。"
     },
     {
       "kind": "inherited_method",
@@ -424,13 +429,14 @@
     {
       "kind": "inherited_method",
       "id": "ContentSpider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ContentSpider::stats (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ContentSpider::stats (TemplateBase::stats -> CrawlStats)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中は項目数/応答数/失敗数を読め、非実行時はエラー。本家CrawlStatsの全項目(要求数・深さ別統計など)はまだ数えていない。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。エンジンの共有 CrawlStats を読み、実行中は要求数・ステータス分布・応答バイト数・項目数などを返し、非実行時はエラー。sessions_requests_count/proxies/log_levels_counter は常に空。"
     },
     {
       "kind": "inherited_method",
@@ -515,23 +521,25 @@
     {
       "kind": "inherited_method",
       "id": "CrawlSpider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlSpider::pause (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlSpider::pause (TemplateBase::pause -> CrawlControl::request_pause)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。停止要求は項目境界で効く。フロントの永続化は直前バッチのチェックポイントまでで、エンジン側のpauseフック(Spider担当)が入れば置き換える。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
       "id": "CrawlSpider.retry_blocked_request",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlSpider::retry_blocked_request (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlSpider::retry_blocked_request (TemplateBase -> SpiderParser::retry_blocked_request)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::retry_blocked_request_hook_reaches_the_engine"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。既定は要求をそのまま返し、利用者フックで加工できることを確認。`max_blocked_retries`の再試行ループはSpider担当の未実装範囲。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。利用者フックが返した要求がエンジンのブロック応答再試行(max_blocked_retries、優先度-1、dont_filter)で実際に再取得されることを確認。"
     },
     {
       "kind": "inherited_method",
@@ -556,13 +564,14 @@
     {
       "kind": "inherited_method",
       "id": "CrawlSpider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlSpider::stats (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlSpider::stats (TemplateBase::stats -> CrawlStats)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中は項目数/応答数/失敗数を読め、非実行時はエラー。本家CrawlStatsの全項目(要求数・深さ別統計など)はまだ数えていない。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。エンジンの共有 CrawlStats を読み、実行中は要求数・ステータス分布・応答バイト数・項目数などを返し、非実行時はエラー。sessions_requests_count/proxies/log_levels_counter は常に空。"
     },
     {
       "kind": "inherited_method",
@@ -637,23 +646,25 @@
     {
       "kind": "inherited_method",
       "id": "ShopifySpider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ShopifySpider::pause (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ShopifySpider::pause (TemplateBase::pause -> CrawlControl::request_pause)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。停止要求は項目境界で効く。フロントの永続化は直前バッチのチェックポイントまでで、エンジン側のpauseフック(Spider担当)が入れば置き換える。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
       "id": "ShopifySpider.retry_blocked_request",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ShopifySpider::retry_blocked_request (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ShopifySpider::retry_blocked_request (TemplateBase -> SpiderParser::retry_blocked_request)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::retry_blocked_request_hook_reaches_the_engine"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。既定は要求をそのまま返し、利用者フックで加工できることを確認。`max_blocked_retries`の再試行ループはSpider担当の未実装範囲。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。利用者フックが返した要求がエンジンのブロック応答再試行(max_blocked_retries、優先度-1、dont_filter)で実際に再取得されることを確認。"
     },
     {
       "kind": "inherited_method",
@@ -668,13 +679,14 @@
     {
       "kind": "inherited_method",
       "id": "ShopifySpider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ShopifySpider::stats (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ShopifySpider::stats (TemplateBase::stats -> CrawlStats)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中は項目数/応答数/失敗数を読め、非実行時はエラー。本家CrawlStatsの全項目(要求数・深さ別統計など)はまだ数えていない。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。エンジンの共有 CrawlStats を読み、実行中は要求数・ステータス分布・応答バイト数・項目数などを返し、非実行時はエラー。sessions_requests_count/proxies/log_levels_counter は常に空。"
     },
     {
       "kind": "inherited_method",
@@ -759,23 +771,25 @@
     {
       "kind": "inherited_method",
       "id": "SitemapSpider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::SitemapSpider::pause (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SitemapSpider::pause (TemplateBase::pause -> CrawlControl::request_pause)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。停止要求は項目境界で効く。フロントの永続化は直前バッチのチェックポイントまでで、エンジン側のpauseフック(Spider担当)が入れば置き換える。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
       "id": "SitemapSpider.retry_blocked_request",
-      "level": "partial",
-      "rust": "rustscrapling_spider::SitemapSpider::retry_blocked_request (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SitemapSpider::retry_blocked_request (TemplateBase -> SpiderParser::retry_blocked_request)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::retry_blocked_request_hook_reaches_the_engine"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。既定は要求をそのまま返し、利用者フックで加工できることを確認。`max_blocked_retries`の再試行ループはSpider担当の未実装範囲。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。利用者フックが返した要求がエンジンのブロック応答再試行(max_blocked_retries、優先度-1、dont_filter)で実際に再取得されることを確認。"
     },
     {
       "kind": "inherited_method",
@@ -790,13 +804,14 @@
     {
       "kind": "inherited_method",
       "id": "SitemapSpider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::SitemapSpider::stats (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SitemapSpider::stats (TemplateBase::stats -> CrawlStats)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中は項目数/応答数/失敗数を読め、非実行時はエラー。本家CrawlStatsの全項目(要求数・深さ別統計など)はまだ数えていない。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。エンジンの共有 CrawlStats を読み、実行中は要求数・ステータス分布・応答バイト数・項目数などを返し、非実行時はエラー。sessions_requests_count/proxies/log_levels_counter は常に空。"
     },
     {
       "kind": "inherited_method",
@@ -881,23 +896,25 @@
     {
       "kind": "inherited_method",
       "id": "XMLFeedSpider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::XmlFeedSpider::pause (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::XMLFeedSpider::pause (TemplateBase::pause -> CrawlControl::request_pause)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。停止要求は項目境界で効く。フロントの永続化は直前バッチのチェックポイントまでで、エンジン側のpauseフック(Spider担当)が入れば置き換える。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
       "id": "XMLFeedSpider.retry_blocked_request",
-      "level": "partial",
-      "rust": "rustscrapling_spider::XmlFeedSpider::retry_blocked_request (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::XMLFeedSpider::retry_blocked_request (TemplateBase -> SpiderParser::retry_blocked_request)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_retry_blocked_request",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::retry_blocked_request_hook_reaches_the_engine"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。既定は要求をそのまま返し、利用者フックで加工できることを確認。`max_blocked_retries`の再試行ループはSpider担当の未実装範囲。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。利用者フックが返した要求がエンジンのブロック応答再試行(max_blocked_retries、優先度-1、dont_filter)で実際に再取得されることを確認。"
     },
     {
       "kind": "inherited_method",
@@ -922,13 +939,14 @@
     {
       "kind": "inherited_method",
       "id": "XMLFeedSpider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::XmlFeedSpider::stats (TemplateBase)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::XMLFeedSpider::stats (TemplateBase::stats -> CrawlStats)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_and_stats_need_an_active_crawl",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_stream_emits_items_and_live_stats",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中は項目数/応答数/失敗数を読め、非実行時はエラー。本家CrawlStatsの全項目(要求数・深さ別統計など)はまだ数えていない。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。エンジンの共有 CrawlStats を読み、実行中は要求数・ステータス分布・応答バイト数・項目数などを返し、非実行時はエラー。sessions_requests_count/proxies/log_levels_counter は常に空。"
     },
     {
       "kind": "inherited_method",

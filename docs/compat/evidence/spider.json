@@ -32,7 +32,7 @@
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::on_error_receives_fetch_and_parse_failures",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_ends_the_crawl_immediately"
       ],
-      "notes": "キュー消化・コールバック・on_error・停止を CrawlSummary で返す。本家の CrawlStats 全項目ではなく CrawlSummary の部分集合。"
+      "notes": "キュー消化・コールバック・on_error・停止を CrawlSummary で返す。CrawlStats のカウンタは共有 CrawlStats が更新し、終了時に CrawlSummary へ写す。中断された実行中リクエストはチェックポイントに残り、再開時に再取得される(at-least-once、D-019)。"
     },
     {
       "kind": "method",
@@ -58,16 +58,22 @@
     {
       "kind": "method",
       "id": "LinkExtractor.extract",
-      "level": "partial",
+      "level": "verified",
       "rust": "rustscrapling_spider::LinkExtractor::extract / extract_limited",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_extracts_default_tags_and_skips_binary_links",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_applies_allow_deny_and_domains",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_canonicalizes_strips_and_dedupes",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_custom_tags_attrs_and_extension_set",
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_selectors_are_unsupported"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_selectors_scope_the_document",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_css_scopes_extraction",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_xpath_scopes_extraction",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_matches_the_link_itself",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_container_and_link_keep_order_without_duplicates",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_matching_nothing_extracts_nothing",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_rejects_invalid_expressions"
       ],
-      "notes": "allow/deny/allow_domains/deny_domains/tags/attrs/canonicalize/strip/keep_fragment/deny_extensions/process/重複排除は本家どおり。restrict_css/restrict_xpath はセレクタエンジンを依存に加えない方針のため SpiderFetchError::Unsupported を返す(部分)。"
+      "notes": "allow/deny/allow_domains/deny_domains/restrict_css/restrict_xpath/tags/attrs/canonicalize/strip/keep_fragment/deny_extensions/process/重複排除/出現順は本家どおり。restrict は rustscrapling-select の CSS/XPath で範囲を絞り、一致0件なら抽出0件、不正式は SpiderFetchError::InvalidRequest。"
     },
     {
       "kind": "method",
@@ -345,12 +351,15 @@
     {
       "kind": "method",
       "id": "Spider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlControl::request_pause",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlControl::request_pause (crawl_with_control / crawl_with_parser_and_control)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::paused_crawl_saves_a_checkpoint_and_resumes"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::pause_requests_are_graceful_before_they_force",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::paused_crawl_reports_incomplete_result",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::paused_crawl_saves_a_checkpoint_and_resumes",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_keeps_inflight_requests_for_the_next_run"
       ],
-      "notes": "CrawlControl を先に作り crawl_with_control へ渡す。本家の「実行中クロールが無ければ RuntimeError」に相当する状態は持たない(部分)。"
+      "notes": "1回目で graceful pause(実行中リクエストの完了を待つ)、2回目で即時停止、3回目以降は無視。停止時は必ずチェックポイントを書き、crawldir がある実行だけ paused=true を返す(本家と同じ)。CrawlControl は事前に作るハンドルのため「実行中のクロールが無ければ RuntimeError」に相当する状態判定は持たない(テンプレート層の Spider.pause 相当は実行中のみ受付)。"
     },
     {
       "kind": "method",
@@ -376,12 +385,14 @@
     {
       "kind": "method",
       "id": "Spider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlSummary",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlStats (live counters) / CrawlSummary (snapshot); SpiderParser::live_stats",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_summary_exposes_upstream_counters"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_summary_exposes_upstream_counters",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::engine_initialization_applies_spec_settings",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "visited/successful/failed/remaining/parse_errors/items_scraped/items_dropped/blocked_requests/retries/offsite_requests/robots_disallowed/paused を返す。応答バイト数・ステータス別集計・キャッシュヒット・拡張 stats・ログ件数は未実装(部分)。"
+      "notes": "クロール中は共有 CrawlStats が requests_count/response_bytes/response_status_count/domains_response_bytes/cache_hits/cache_misses/autothrottle_delays_ms/elapsed_ms と既存カウンタを更新し、終了時に CrawlSummary へ凍結する。sessions_requests_count/proxies/log_levels_counter/custom_stats はセッション・プロキシ・ロガーを持たないため常に空(本家の全項目を数えてはいない)。"
     }
   ]
 }

@@ -3,12 +3,17 @@
 //!
 //! Upstream `LinkExtractor` reads links out of a parsed `Response` and applies
 //! regex allow/deny rules, domain filters, extension filters, HTML5
-//! whitespace stripping and URL canonicalization. `extract` needs the selector
-//! engine only for `restrict_css`/`restrict_xpath` scoping; those two options
-//! return a typed error instead of silently extracting the whole page.
+//! whitespace stripping and URL canonicalization. `restrict_css` and
+//! `restrict_xpath` narrow the search to the matching subtrees through the
+//! same selector engine the extraction tier uses; a restriction that matches
+//! nothing yields no links, like upstream.
 
 use super::SpiderFetchError;
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
+use rustscrapling_dom::{Dom, NodeId};
+use rustscrapling_select::css::css;
+use rustscrapling_select::xpath::xpath;
+use rustscrapling_select::Selection;
 use std::collections::HashSet;
 use std::sync::Arc;
 use url::Url;
@@ -109,6 +114,18 @@ fn default_extension_set() -> HashSet<String> {
     set
 }
 
+/// Append element matches to a scope list without visiting a node twice.
+fn extend_scopes(scopes: &mut Vec<NodeId>, selected: Vec<Selection>) {
+    for selection in selected {
+        let Selection::Element(id) = selection else {
+            continue;
+        };
+        if !scopes.contains(&id) {
+            scopes.push(id);
+        }
+    }
+}
+
 /// Callback applied to each extracted URL before filtering; `None` drops it
 /// (upstream `process`).
 pub type ProcessFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -124,9 +141,11 @@ pub struct LinkExtractorConfig {
     pub allow_domains: Vec<String>,
     /// Hosts to exclude, same matching rules as `allow_domains`.
     pub deny_domains: Vec<String>,
-    /// CSS scopes. Unsupported: [`LinkExtractor::extract`] returns a typed error.
+    /// CSS selectors that scope extraction to matching subtrees
+    /// (upstream `restrict_css`). Empty means the whole document.
     pub restrict_css: Vec<String>,
-    /// XPath scopes. Unsupported: [`LinkExtractor::extract`] returns a typed error.
+    /// XPath expressions that scope extraction to matching subtrees
+    /// (upstream `restrict_xpath`). Empty means the whole document.
     pub restrict_xpath: Vec<String>,
     /// Element tags to read links from. Defaults to `a` and `area`.
     pub tags: Vec<String>,
@@ -177,7 +196,8 @@ pub struct LinkExtractor {
     deny: Vec<regex::Regex>,
     allow_domains: Vec<String>,
     deny_domains: Vec<String>,
-    restrict: Vec<String>,
+    restrict_css: Vec<String>,
+    restrict_xpath: Vec<String>,
     tags: Vec<String>,
     attrs: Vec<String>,
     canonicalize: bool,
@@ -207,8 +227,6 @@ impl LinkExtractor {
             }
             Ok(compiled)
         };
-        let mut restrict = config.restrict_css.clone();
-        restrict.extend(config.restrict_xpath.iter().cloned());
         let allow = compile(&config.allow, "invalid LinkExtractor allow regex")?;
         let deny = compile(&config.deny, "invalid LinkExtractor deny regex")?;
         let allow_domains = lowercase_domains(&config.allow_domains);
@@ -222,7 +240,8 @@ impl LinkExtractor {
             deny,
             allow_domains,
             deny_domains,
-            restrict,
+            restrict_css: config.restrict_css,
+            restrict_xpath: config.restrict_xpath,
             tags: config.tags,
             attrs: config.attrs,
             canonicalize: config.canonicalize,
@@ -258,11 +277,6 @@ impl LinkExtractor {
     where
         F: FnMut(&str) -> bool,
     {
-        if !self.restrict.is_empty() {
-            return Err(SpiderFetchError::Unsupported(
-                "restrict_css or restrict_xpath scoping",
-            ));
-        }
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -270,31 +284,65 @@ impl LinkExtractor {
             .map_err(|_| SpiderFetchError::InvalidRequest("invalid response URL"))?;
         let dom = parse_html(html, &Html5Options::default())
             .map_err(|_| SpiderFetchError::InvalidRequest("invalid HTML document"))?;
+        let scopes = self.scopes(&dom)?;
         let mut seen = HashSet::new();
         let mut links = Vec::new();
-        for node in dom.descendants_or_self(dom.root) {
-            if !self.tags.iter().any(|tag| tag == &dom.node(node).tag) {
-                continue;
-            }
-            for attr in &self.attrs {
-                let Some(value) = dom.attr(node, attr) else {
-                    continue;
-                };
-                let Some(url) = self.normalize(&base, value) else {
-                    continue;
-                };
-                if !self.passes(&url) || !eligible(&url) {
+        for scope in scopes {
+            for node in dom.descendants_or_self(scope) {
+                if !self.tags.iter().any(|tag| tag == &dom.node(node).tag) {
                     continue;
                 }
-                if seen.insert(url.clone()) {
-                    links.push(url);
-                    if links.len() == limit {
-                        return Ok(links);
+                for attr in &self.attrs {
+                    let Some(value) = dom.attr(node, attr) else {
+                        continue;
+                    };
+                    let Some(url) = self.normalize(&base, value) else {
+                        continue;
+                    };
+                    if !self.passes(&url) || !eligible(&url) {
+                        continue;
+                    }
+                    if seen.insert(url.clone()) {
+                        links.push(url);
+                        if links.len() == limit {
+                            return Ok(links);
+                        }
                     }
                 }
             }
         }
         Ok(links)
+    }
+
+    /// Search scopes, as upstream `LinkExtractor.extract`: the whole document
+    /// when unrestricted, otherwise the union of the XPath matches and the CSS
+    /// matches. A restriction that matches nothing yields an empty scope list.
+    fn scopes(&self, dom: &Dom) -> Result<Vec<NodeId>, SpiderFetchError> {
+        if self.restrict_css.is_empty() && self.restrict_xpath.is_empty() {
+            return Ok(vec![dom.root]);
+        }
+        let mut scopes = Vec::new();
+        for expression in &self.restrict_xpath {
+            let selected = match xpath(dom, dom.root, expression, &[]) {
+                Ok(selected) => selected,
+                Err(_) => {
+                    let message = "invalid restrict_xpath expression";
+                    return Err(SpiderFetchError::InvalidRequest(message));
+                }
+            };
+            extend_scopes(&mut scopes, selected);
+        }
+        for expression in &self.restrict_css {
+            let selected = match css(dom, dom.root, expression) {
+                Ok(selected) => selected,
+                Err(_) => {
+                    let message = "invalid restrict_css selector";
+                    return Err(SpiderFetchError::InvalidRequest(message));
+                }
+            };
+            extend_scopes(&mut scopes, selected);
+        }
+        Ok(scopes)
     }
 
     /// URL-only filter, as upstream `LinkExtractor.matches`.

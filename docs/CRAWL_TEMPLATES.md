@@ -134,16 +134,39 @@ implementation (`call`, `on_error`, `is_blocked`, `retry_blocked_request`,
 strings select the handler; a template's own callback names are reserved
 (`parse`, `parse_sitemap`, `parse_collection`).
 
+Engine hooks are connected to the classes, so the inherited surface behaves
+like upstream while a crawl runs:
+
+* `pause()` (and `pause_handle()`) requests a graceful pause on the running
+  engine through `CrawlControl`. With a `crawldir` the run returns
+  `paused = true` and leaves a resumable checkpoint; without one it simply
+  stops, like upstream's `test_pause_without_checkpoint_does_not_set_paused`.
+* `stats()` returns the engine's live `CrawlStats` counters (requests, status
+  distribution, response bytes, items, blocked/offsite/robots counters,
+  development-cache hits and auto-throttle delays). It errors outside a run.
+* `retry_blocked_request` reaches the engine's blocked-response retry, so the
+  request a template returns is the one that is fetched again.
+* A `crawldir` crawl of these classes needs `persist_sensitive_requests = true`:
+  followed requests carry a `Referer` header, and a checkpoint refuses to store
+  request headers without that explicit opt-in. Set `fp_include_headers = false`
+  (upstream's default) for upstream's URL-level deduplication: with header-based
+  identity the same URL found under a different `Referer` is a new request.
+
 Deliberate differences from the Python classes, kept visible in
 `docs/compat/EVIDENCE.md`:
 
-* `crawl_strategy = "dfs"` is rejected with a typed error: the shared
-  scheduler is breadth-first only.
+* `crawl_strategy = "dfs"` is supported by `CrawlSpider::with_strategy`; the
+  order matches upstream's `test_crawl_strategy_with_callbacks`.
 * `ContentSpider` takes a `MarkdownConverter`; the CLI already wires
-  `rustscrapling-extract`, and this crate does not add that dependency.
-  CSS/XPath extraction scoping (`restrict_css`) is not implemented.
-* `pause` takes effect at item boundaries. The frontier is persisted per batch
-  by the shared engine, so a paused run resumes from the last completed batch.
+  `rustscrapling-extract`, and this crate does not add that dependency, so the
+  markdown body itself is verified by the extraction tests.
+* `LinkExtractor` resolves `restrict_css`/`restrict_xpath` through
+  `rustscrapling-select`; `CrawlSpec::link_restrict_css` /
+  `link_restrict_xpath` pass those scopes to followed links.
+* `Spider.configure_sessions` equivalent: `TemplateBase` records named
+  sessions for introspection, but the crawler still receives one `Fetcher` per
+  run and requests carry no `sid`, so per-session routing and per-session
+  statistics are not implemented.
 * Gzip decoding is done by the fetch layer (wreq gzip feature); feeds reach
   these classes already decompressed.
 * Followed requests carry a `Referer` header like upstream `Response.follow`,
