@@ -5,8 +5,11 @@ use rustscrapling_dom::{Dom, NodeId};
 
 pub mod css;
 pub mod generate;
+pub mod text_handler;
 pub mod text_search;
 pub mod xpath;
+
+pub use text_handler::{AttributesHandler, ReOpts, TextError, TextHandler, TextHandlers};
 
 /// One selected item. CSS `::text` and `::attr(name)` and XPath
 /// `text()` / `@attr` results come back as plain strings, the way
