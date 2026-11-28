@@ -14,16 +14,20 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "static, browser (Chrome), browser-obscura, both=static+browser, all=all three"
+        description: "static, browser (Chrome), browser-obscura, both=static+browser, all=all three, none=diagnose only"
         required: true
         default: all
         type: choice
-        options: [static, browser, browser-obscura, both, all]
+        options: [static, browser, browser-obscura, both, all, none]
       include_restricted:
         description: "Also fetch entries with allowed_for_testing = false (owner decision)"
         required: true
         default: false
         type: boolean
+      diagnose:
+        description: "Comma-separated URLs for one browser-fetch diagnosis (empty = skip)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -74,8 +78,15 @@ jobs:
           test -n "$bin"
           "$bin" --version
           echo "RUSTSCRAPLING_OBSCURA_PATH=$bin" >> "$GITHUB_ENV"
+      - name: Diagnose browser navigation
+        if: inputs.diagnose != ''
+        run: >
+          python3 bench/diagnose_browser.py
+          --rust target/release/rustscrapling
+          --chrome /usr/bin/google-chrome
+          --urls "${{ inputs.diagnose }}"
       - name: Static mode
-        if: github.event_name == 'push' || (inputs.mode != 'browser' && inputs.mode != 'browser-obscura')
+        if: github.event_name == 'push' || (inputs.mode != 'browser' && inputs.mode != 'browser-obscura' && inputs.mode != 'none')
         run: >
           python3 bench/compare_corpus.py --mode static
           --rust target/release/rustscrapling --upstream upstream-scrapling
