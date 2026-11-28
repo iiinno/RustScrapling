@@ -898,9 +898,9 @@ fn spider_init_requires_a_name_and_registers_sessions() {
         ..CrawlSpec::default()
     };
     // Upstream `ValueError(f"{cls} must have a name.")`.
-    let error = TemplateBase::new("", spec()).unwrap_err();
+    let error = TemplateBase::new("", spec()).err().unwrap();
     assert!(error.contains("must have a name"), "{error}");
-    let mut base = TemplateBase::new("named", spec()).unwrap();
+    let base = TemplateBase::new("named", spec()).unwrap();
     assert_eq!(base.name(), "named");
     // Upstream `Spider.__init__` runs `configure_sessions` and keeps the
     // resulting default session; the log counter is registered the same way.

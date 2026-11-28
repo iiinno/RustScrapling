@@ -401,7 +401,7 @@ impl TemplateBase {
         if name.trim().is_empty() {
             return Err("spider must have a name.".into());
         }
-        let mut base = Self {
+        let base = Self {
             name,
             spec,
             sessions: Arc::new(Mutex::new(SessionManager::new())),
