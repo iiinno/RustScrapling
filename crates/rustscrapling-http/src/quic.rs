@@ -66,6 +66,17 @@ fn roots(options: &HttpOptions) -> Result<rustls::RootCertStore, HttpError> {
     Ok(roots)
 }
 
+/// The URL host without IPv6 brackets, trailing dot or case.
+///
+/// `Url::host_str` keeps the brackets of an IPv6 literal (`[::1]`), which
+/// neither `lookup_host` nor the QUIC server name accepts (D-024).
+pub(super) fn request_host(url: &Url) -> Result<String, HttpError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?;
+    Ok(super::guard::normalize_host(host))
+}
+
 pub(super) async fn fetch(
     options: &HttpOptions,
     method: &Method,
@@ -74,9 +85,7 @@ pub(super) async fn fetch(
     body: Option<&[u8]>,
     pinned: Option<&[std::net::IpAddr]>,
 ) -> Result<HttpResponse, HttpError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?;
+    let host = request_host(url)?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no port"))?;
@@ -88,7 +97,7 @@ pub(super) async fn fetch(
             .iter()
             .map(|address| SocketAddr::new(*address, port))
             .collect(),
-        None => tokio::net::lookup_host((host, port))
+        None => tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
             .collect(),
@@ -123,7 +132,7 @@ pub(super) async fn fetch(
         .map_err(|_| HttpError::new(ErrorKind::Transport, "could not bind UDP socket"))?;
     endpoint.set_default_client_config(client_config);
     let conn = endpoint
-        .connect(*addr, host)
+        .connect(*addr, host.as_str())
         .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 connection setup failed"))?
         .await
         .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 handshake failed"))?;
@@ -213,4 +222,21 @@ pub(super) async fn fetch(
     driver.abort();
     conn.close(0u32.into(), b"completed");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_host;
+
+    /// D-024: an IPv6 literal reaches `lookup_host` and the QUIC server name
+    /// without brackets, so `https://[::1]/` can complete a handshake.
+    #[test]
+    fn ipv6_brackets_are_stripped_for_dialling_and_the_server_name() {
+        let url = url::Url::parse("https://[::1]:8443/h3").unwrap();
+        assert_eq!(request_host(&url).unwrap(), "::1");
+        let url = url::Url::parse("https://example.invalid/h3").unwrap();
+        assert_eq!(request_host(&url).unwrap(), "example.invalid");
+        let url = url::Url::parse("https://[2001:db8::1]:443/").unwrap();
+        assert_eq!(request_host(&url).unwrap(), "2001:db8::1");
+    }
 }

@@ -16,11 +16,16 @@ use url::Url;
 mod cache;
 mod links;
 mod scheduler;
+mod sessions;
 mod templates;
 pub use links::{canonical_url, LinkExtractor, LinkExtractorConfig, ProcessFn, IGNORED_EXTENSIONS};
 pub use scheduler::{
     CrawlStrategy, FingerprintOptions, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
     SchedulerSnapshot,
+};
+pub use sessions::{
+    configured_sessions, AddOptions, SessionConfigError, SessionError, SessionKind, SessionManager,
+    SessionSet, SessionSpec, DEFAULT_SESSION,
 };
 pub use templates::*;
 
@@ -33,6 +38,8 @@ pub enum SpiderFetchError {
     InvalidRequest(&'static str),
     SensitivePersistenceDenied,
     FrontierCapacityExceeded,
+    /// `request.sid` names a session that `configure_sessions` never added.
+    UnknownSession(String),
     Backend(String),
 }
 
@@ -45,7 +52,13 @@ impl std::fmt::Display for SpiderFetchError {
                 f,
                 "cannot checkpoint request body or headers without persist_sensitive_requests opt-in"
             ),
-            Self::FrontierCapacityExceeded => write!(f, "spider request frontier payload exceeds 32 MiB"),
+            Self::FrontierCapacityExceeded => {
+                write!(f, "spider request frontier payload exceeds 32 MiB")
+            }
+            Self::UnknownSession(id) => write!(
+                f,
+                "spider request names session '{id}', which configure_sessions did not add"
+            ),
             Self::Backend(reason) => write!(f, "spider fetch failed: {reason}"),
         }
     }
@@ -78,7 +91,7 @@ pub trait Fetcher: Send + Sync {
             normalized.validate_fields()?;
             if !normalized.is_plain_get_transport() {
                 return Err(SpiderFetchError::Unsupported(
-                    "method, body, or headers require fetch_request support",
+                    "method, body, headers or request arguments require fetch_request support",
                 ));
             }
             self.fetch(&normalized.url)
@@ -107,6 +120,13 @@ impl Fetcher for AutoFetcher {
         Box::pin(async move {
             let mut request = request.clone();
             request.validate_fields()?;
+            if !request.session_kwargs.is_empty() {
+                // Upstream hands these to the session object; the automatic
+                // fetcher has no session to configure, so it must not pretend.
+                return Err(SpiderFetchError::Unsupported(
+                    "session kwargs require a session-aware fetcher",
+                ));
+            }
             let http_request = rustscrapling_http::HttpRequest {
                 method: request.method.clone(),
                 url: request.url.clone(),
@@ -427,6 +447,20 @@ pub struct SpiderRequest {
     /// (upstream `Request._retry_count`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub retry_count: u32,
+    /// Session this request is fetched through (upstream `Request.sid`). Empty
+    /// means the default session of `configure_sessions`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sid: String,
+    /// Query parameters merged into the URL (upstream `params` request kwarg).
+    /// The merge is order-independent and replaces an existing key in place, so
+    /// applying it twice yields the same URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// Other per-request session arguments (upstream `Request._session_kwargs`).
+    /// A session-aware fetcher interprets them; `AutoFetcher` rejects them
+    /// instead of silently fetching without them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_kwargs: BTreeMap<String, serde_json::Value>,
 }
 
 impl std::fmt::Debug for SpiderRequest {
@@ -442,6 +476,12 @@ impl std::fmt::Debug for SpiderRequest {
             .field("dont_filter", &self.dont_filter)
             .field("cookie_names", &self.cookies.keys().collect::<Vec<_>>())
             .field("retry_count", &self.retry_count)
+            .field("sid", &self.sid)
+            .field("param_names", &self.params.keys().collect::<Vec<_>>())
+            .field(
+                "session_kwarg_names",
+                &self.session_kwargs.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -471,6 +511,9 @@ impl SpiderRequest {
             dont_filter: false,
             cookies: BTreeMap::new(),
             retry_count: 0,
+            sid: String::new(),
+            params: BTreeMap::new(),
+            session_kwargs: BTreeMap::new(),
         }
     }
 
@@ -494,38 +537,57 @@ impl SpiderRequest {
     /// duplicate filter. RustScrapling does not cache the digest (upstream
     /// keeps it in `_fp`), so a request stays plain serializable state.
     ///
-    /// `kwargs` is the Rust analogue of upstream `_session_kwargs`: cookies and
-    /// metadata are the only per-request extras the crawler keeps.
+    /// The hashed inputs are upstream's: `sid`, the request body (upstream
+    /// `data`/`json`), the method, the canonicalized URL with `params` merged,
+    /// plus the session arguments when `include_kwargs` is set and the headers
+    /// when `include_headers` is set. `meta` is not part of the identity, just
+    /// like upstream, where it is not a session kwarg.
     pub fn update_fingerprint(&self, options: FingerprintOptions) -> String {
-        let url =
-            canonical_url(&self.url, options.keep_fragments).unwrap_or_else(|| self.url.clone());
+        let merged = self.merged_url();
+        let url = canonical_url(
+            merged.as_deref().unwrap_or(&self.url),
+            options.keep_fragments,
+        )
+        .unwrap_or_else(|| self.url.clone());
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"rustscrapling-spider-fingerprint-v1\0");
         let mut field = |value: &[u8]| {
             hasher.update(&(value.len() as u64).to_le_bytes());
             hasher.update(value);
         };
-        // No session manager: every request uses the same empty session id.
-        field(b"");
+        field(self.sid.as_bytes());
         field(self.body.as_deref().unwrap_or_default());
-        field(self.method.to_ascii_uppercase().as_bytes());
+        // Upstream reads the method from the session kwargs verbatim; the
+        // crawler normalizes it when the request is validated, so no extra
+        // normalization happens here.
+        field(self.method.as_bytes());
         field(url.as_bytes());
         if options.include_kwargs {
-            let mut kwargs: Vec<String> = self
-                .cookies
-                .iter()
-                .map(|(name, value)| format!("cookie.{name}={value}"))
-                .collect();
-            if !self.meta.is_empty() {
-                kwargs.push(format!(
-                    "meta={}",
-                    serde_json::to_string(&self.meta).unwrap_or_default()
-                ));
+            // Upstream `include_kwargs`: every session kwarg except `data` and
+            // `json` (both already folded into the body), with keys lowercased
+            // and values in a stable JSON representation, sorted by key.
+            let mut kwargs: Vec<(String, String)> = Vec::new();
+            for (name, value) in &self.session_kwargs {
+                let name = name.to_ascii_lowercase();
+                if name == "data" || name == "json" {
+                    continue;
+                }
+                kwargs.push((name, stable_value_repr(value)));
+            }
+            if !self.cookies.is_empty() {
+                kwargs.push(("cookies".into(), stable_map_repr(&self.cookies)));
+            }
+            if !self.params.is_empty() {
+                kwargs.push(("params".into(), stable_map_repr(&self.params)));
+            }
+            if !self.headers.is_empty() {
+                kwargs.push(("headers".into(), stable_map_repr(&self.headers)));
             }
             kwargs.sort();
             field(&(kwargs.len() as u64).to_le_bytes());
-            for entry in &kwargs {
-                field(entry.as_bytes());
+            for (name, value) in &kwargs {
+                field(name.as_bytes());
+                field(value.as_bytes());
             }
         }
         if options.include_headers {
@@ -570,6 +632,55 @@ impl SpiderRequest {
         self
     }
 
+    /// Upstream `Request(url, sid=...)`: fetch through the named session.
+    pub fn sid(mut self, sid: impl Into<String>) -> Self {
+        self.sid = sid.into();
+        self
+    }
+
+    /// Upstream `Request(url, params=...)`: extra query parameters. They are
+    /// merged into the URL before fetching, like upstream `update_url_params`.
+    pub fn param(mut self, name: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
+        self.params.insert(name.into(), value.into());
+        self
+    }
+
+    /// Upstream `Request(url, **kwargs)`: a per-request session argument that
+    /// only a session-aware fetcher can honor.
+    pub fn session_kwarg(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.session_kwargs.insert(name.into(), value.into());
+        self
+    }
+
+    /// Upstream `Request(url, json=...)`: serialize the payload into the body.
+    pub fn json<T: serde::Serialize>(mut self, value: T) -> Result<Self, String> {
+        let body =
+            serde_json::to_vec(&value).map_err(|error| format!("invalid json body: {error}"))?;
+        self.body = Some(body);
+        Ok(self)
+    }
+
+    /// Upstream `Request(url, data=...)` for a byte payload (a string payload
+    /// goes through [`SpiderRequest::form`] when it is a mapping).
+    pub fn data(mut self, value: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(value.into());
+        self
+    }
+
+    /// Upstream `Request(url, data={...})`: URL-encoded form body.
+    pub fn form(mut self, pairs: &[(&str, &str)]) -> Self {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in pairs {
+            serializer.append_pair(name, value);
+        }
+        self.body = Some(serializer.finish().into_bytes());
+        self
+    }
+
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
         self
@@ -592,11 +703,44 @@ impl SpiderRequest {
     }
 
     /// The priority is a scheduler hint; it cannot change HTTP identity.
+    /// Query parameters do change the URL, and session arguments change how the
+    /// request is fetched, so both go through `fetch_request`.
     fn is_plain_get_transport(&self) -> bool {
         self.method == "GET"
             && self.headers.is_empty()
             && self.body.is_none()
             && self.cookies.is_empty()
+            && self.params.is_empty()
+            && self.session_kwargs.is_empty()
+    }
+
+    /// The URL with `params` merged, the way upstream `update_url_params`
+    /// appends them: an existing key is replaced in place, arrays repeat the
+    /// key, and everything else keeps its position. `None` when the URL cannot
+    /// be parsed or a parameter value cannot be encoded.
+    pub fn merged_url(&self) -> Option<String> {
+        if self.params.is_empty() {
+            return Some(self.url.clone());
+        }
+        let url = Url::parse(&self.url).ok()?;
+        let mut pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        pairs.retain(|(name, _)| !self.params.contains_key(name));
+        for (name, value) in &self.params {
+            for encoded in param_values(value)? {
+                pairs.push((name.clone(), encoded));
+            }
+        }
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in &pairs {
+            serializer.append_pair(name, value);
+        }
+        let query = serializer.finish();
+        let mut merged = url;
+        merged.set_query((!query.is_empty()).then_some(query.as_str()));
+        Some(merged.to_string())
     }
 
     /// Whether the request carries anything beyond the legacy
@@ -654,6 +798,11 @@ impl SpiderRequest {
             return Err(SpiderFetchError::InvalidRequest("invalid HTTP method"));
         }
         self.method.make_ascii_uppercase();
+        if !self.params.is_empty() {
+            self.url = self.merged_url().ok_or(SpiderFetchError::InvalidRequest(
+                "query parameter values must be strings, numbers, booleans or arrays of them",
+            ))?;
+        }
         if self
             .body
             .as_ref()
@@ -693,7 +842,44 @@ impl SpiderRequest {
     }
 }
 
+/// Query values upstream `urlencode` would render: scalars as their text form,
+/// arrays as one pair per item. Anything else is refused by
+/// [`SpiderRequest::merged_url`] instead of being sent as an invented string.
+fn param_values(value: &serde_json::Value) -> Option<Vec<String>> {
+    match value {
+        serde_json::Value::String(text) => Some(vec![text.clone()]),
+        serde_json::Value::Bool(flag) => Some(vec![flag.to_string()]),
+        serde_json::Value::Number(number) => Some(vec![number.to_string()]),
+        serde_json::Value::Array(items) => {
+            let mut values = Vec::new();
+            for item in items {
+                values.extend(param_values(item)?);
+            }
+            Some(values)
+        }
+        serde_json::Value::Null | serde_json::Value::Object(_) => None,
+    }
+}
+
+/// Upstream `_stable_value_repr`: a JSON rendering with sorted keys, used to
+/// fold a session kwarg into the fingerprint.
+fn stable_value_repr(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| String::new())
+}
+
+fn stable_map_repr<V: serde::Serialize>(map: &BTreeMap<String, V>) -> String {
+    let value = serde_json::to_value(map).unwrap_or(serde_json::Value::Null);
+    stable_value_repr(&value)
+}
+
 /// A parser may yield follow-up requests and structured JSON items together.
+///
+/// `SpiderRequest` carries the upstream request arguments (headers, metadata,
+/// cookies, params, session kwargs), so it is roughly four times the size of a
+/// JSON item. Boxing it would save that in the rarer item case but change the
+/// variant shape every parser and template constructs, so the difference is
+/// allowed here instead.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpiderOutput {
     Request(SpiderRequest),
@@ -758,6 +944,35 @@ pub trait SpiderParser: Send + Sync {
     fn retry_blocked_request(&self, request: SpiderRequest, status: u16) -> SpiderRequest {
         let _ = status;
         request
+    }
+
+    /// Upstream `self.__class__.__name__`, used in session configuration errors.
+    fn spider_name(&self) -> &str {
+        "Spider"
+    }
+
+    /// Upstream `Spider.configure_sessions`: register the named sessions this
+    /// spider fetches through. The default adds the static `default` session
+    /// (`manager.add("default", FetcherSession())`); a browser template overrides
+    /// it to ask for a browser session. Build the fetchers with
+    /// [`SessionSet::build`] and pass that as the crawl [`Fetcher`].
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        manager
+            .add(
+                DEFAULT_SESSION,
+                SessionSpec::static_session(),
+                AddOptions::new(),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Upstream `SessionManager.fetch` routing, for statistics: the session id
+    /// a request is fetched through (`request.sid or default_session_id`).
+    /// `None` means the parser has no session registry.
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        let _ = request;
+        None
     }
 }
 
@@ -960,16 +1175,17 @@ pub struct CrawlSummary {
     pub download_delay_ms: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub autothrottle_enabled: bool,
-    /// Upstream `sessions_requests_count`: per-session request counts. The Rust
-    /// crawler has one fetcher per run and no session ids, so this stays empty.
+    /// Upstream `sessions_requests_count`: requests per session id, where an
+    /// empty `request.sid` counts against the parser's default session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions_requests_count: BTreeMap<String, usize>,
     /// Upstream `proxies`: proxies used by session requests. The fetcher owns
     /// its proxy policy, so the crawler reports none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proxies: Vec<serde_json::Value>,
-    /// Upstream `log_levels_counter`: per-level log counts. The crawler has no
-    /// logger, so this stays empty.
+    /// Upstream `log_levels_counter`: per-level counts recorded by
+    /// `TemplateBase::record_log` (upstream `LogCounterHandler`). The engine
+    /// itself does not log, so a parser without that counter leaves it empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub log_levels_counter: BTreeMap<String, usize>,
     /// Upstream `custom_stats`: user-defined counters.
@@ -1187,8 +1403,9 @@ impl HostThrottle {
     }
 }
 
-/// HTTP Retry-After supports seconds and RFC 7231 HTTP-date. Reject values
-/// beyond 24 hours so an untrusted header cannot stall a crawl indefinitely.
+/// HTTP Retry-After supports delta-seconds and the three HTTP-date formats of
+/// RFC 7231 (`IMF-fixdate`, RFC 850, asctime). Reject values beyond 24 hours so
+/// an untrusted header cannot stall a crawl indefinitely.
 fn retry_after_value(headers: &BTreeMap<String, String>) -> Option<Duration> {
     let value = headers
         .iter()
@@ -1198,13 +1415,12 @@ fn retry_after_value(headers: &BTreeMap<String, String>) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<u64>() {
         return (seconds <= 86_400).then(|| Duration::from_secs(seconds));
     }
-    let deadline = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-    let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
-    let milliseconds = deadline.signed_duration_since(now).num_milliseconds();
-    if milliseconds <= 0 {
+    let deadline = httpdate::parse_http_date(value).ok()?;
+    let Ok(left) = deadline.duration_since(std::time::SystemTime::now()) else {
+        // A date in the past means "retry immediately", as upstream does.
         return Some(Duration::ZERO);
-    }
-    (milliseconds <= 86_400_000).then(|| Duration::from_millis(milliseconds as u64))
+    };
+    (left.as_millis() <= 86_400_000).then(|| Duration::from_millis(elapsed_millis(left)))
 }
 
 fn valid_url(raw: &str) -> Result<Url, String> {
@@ -2230,6 +2446,17 @@ where
                 continue;
             }
             inflight.insert(digest);
+            // Upstream `CrawlStats.sessions_requests_count`: the request is
+            // counted against the session that will fetch it, where an empty
+            // `sid` means the default session of `configure_sessions`.
+            if let Some(session) = parser.and_then(|parser| parser.request_session(&request)) {
+                stats.update(|summary| {
+                    *summary
+                        .sessions_requests_count
+                        .entry(session.clone())
+                        .or_insert(0) += 1;
+                });
+            }
             if spec.obey_robots && !robots_allowed(&url, fetcher, &mut robot_cache).await {
                 reserved_payload_bytes = reserved_payload_bytes.saturating_sub(request_size);
                 scheduler.complete(ticket);
@@ -2758,14 +2985,32 @@ mod tests {
             assert_eq!(retry_after_value(&headers), None, "{bad}");
         }
         let future = std::time::SystemTime::now() + Duration::from_secs(3);
-        let date = chrono::DateTime::<chrono::Utc>::from(future)
-            .format("%a, %d %b %Y %H:%M:%S GMT")
-            .to_string();
-        headers.insert("rEtRy-AfTeR".into(), date);
+        headers.insert("rEtRy-AfTeR".into(), httpdate::fmt_http_date(future));
         let parsed = retry_after_value(&headers).expect("HTTP-date is supported");
         assert!(parsed >= Duration::from_secs(1) && parsed <= Duration::from_secs(3));
+        // RFC 7231 also allows the obsolete RFC 850 and asctime forms; both are
+        // in the past here, so they mean "retry immediately".
+        for obsolete in [
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+        ] {
+            headers.insert("rEtRy-AfTeR".into(), obsolete.into());
+            assert_eq!(
+                retry_after_value(&headers),
+                Some(Duration::ZERO),
+                "{obsolete}"
+            );
+        }
         headers.insert("rEtRy-AfTeR".into(), "Wed, 21 Oct 2015 07:28:00 GMT".into());
         assert_eq!(retry_after_value(&headers), Some(Duration::ZERO));
+        let far = std::time::SystemTime::now() + Duration::from_secs(2 * 86_400);
+        headers.insert("rEtRy-AfTeR".into(), httpdate::fmt_http_date(far));
+        assert_eq!(
+            retry_after_value(&headers),
+            None,
+            "more than 24 hours ahead"
+        );
     }
 
     struct RetryAfterFetcher(Mutex<Vec<Instant>>);
@@ -3731,16 +3976,21 @@ mod tests {
             SpiderRequest::new("https://example.org/").method("m-search");
         valid_extension_method.validate_fields().unwrap();
         assert_eq!(valid_extension_method.method, "M-SEARCH");
-        let left = SpiderRequest::new("https://example.org/x?token=not-for-logs")
+        let mut left = SpiderRequest::new("https://example.org/x?token=not-for-logs")
             .method("post")
             .header("X-Z", "private-value")
             .header("x-a", "another-private-value")
             .body(b"private-body".to_vec());
-        let right = SpiderRequest::new("https://example.org/x?token=not-for-logs")
+        let mut right = SpiderRequest::new("https://example.org/x?token=not-for-logs")
             .method("POST")
             .header("x-z", "private-value")
             .header("X-A", "another-private-value")
             .body(b"private-body".to_vec());
+        // Upstream hashes the raw `method` argument, so the crawler's transport
+        // normalization (uppercase, before any fingerprint is taken) is what
+        // makes the two spellings the same request.
+        left.validate_fields().unwrap();
+        right.validate_fields().unwrap();
         let options = FingerprintOptions {
             include_headers: true,
             ..FingerprintOptions::default()

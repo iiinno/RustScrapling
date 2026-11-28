@@ -180,11 +180,36 @@ enum Engine {
 /// private, link-local, CGNAT or other internal address are refused unless
 /// listed in `allowed_internal_hosts`; HTTP redirects are forced to "safe";
 /// per-call `cdp_url` and `executable_path` are refused (the server-wide
-/// browser is used). The default (stdio, CLI, loopback HTTP) allows all.
+/// browser is used); and caller-supplied proxies are refused, because a proxy
+/// resolves the destination itself and the checked addresses would no longer
+/// be the dialled ones (D-014, D-024). The default (stdio, CLI, loopback HTTP)
+/// allows all.
 #[derive(Clone, Debug, Default)]
 pub struct NetworkPolicy {
     pub block_private: bool,
     pub allowed_internal_hosts: Vec<String>,
+}
+
+/// Server-side ceiling for one MCP HTTP call while the destination policy is
+/// on (D-024). Without it `timeout: null` means 86,400 seconds per hop, and the
+/// redirect walker can multiply that by the hop limit.
+#[derive(Clone, Copy, Debug)]
+pub struct CallLimits {
+    /// Ceiling for one hop's `timeout`, `read_timeout` and `connect_timeout`.
+    pub max_timeout: Duration,
+    /// Ceiling for the whole call, including retries and redirect hops.
+    pub max_duration: Duration,
+}
+
+impl Default for CallLimits {
+    fn default() -> Self {
+        Self {
+            // Five minutes for one response is generous for a scraping request
+            // and still bounded well below the 24-hour upstream `null`.
+            max_timeout: Duration::from_secs(120),
+            max_duration: Duration::from_secs(300),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -192,6 +217,8 @@ pub struct RuntimeBackend {
     /// Upstream `SessionManager`: the process-wide session table.
     sessions: Mutex<SessionManager<Arc<Mutex<Session>>>>,
     policy: NetworkPolicy,
+    /// Ceilings that apply only while `policy.block_private` is on (D-024).
+    limits: CallLimits,
 }
 impl RuntimeBackend {
     pub fn new() -> Self {
@@ -203,6 +230,14 @@ impl RuntimeBackend {
             policy,
             ..Self::default()
         }
+    }
+
+    /// Replace the server-side ceilings for exposed-mode calls. Tests shorten
+    /// them; production uses [`CallLimits::default`].
+    #[doc(hidden)]
+    pub fn with_call_limits(mut self, limits: CallLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     fn blocked(message: impl Into<String>) -> BackendError {
@@ -225,17 +260,18 @@ impl RuntimeBackend {
         }
         let url = url::Url::parse(raw)
             .map_err(|_| BackendError::new("invalid_arguments", "Invalid URL"))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| BackendError::new("invalid_arguments", "URL has no host"))?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
+        // The HTTP client compares the allowlist through `normalize_host`, so
+        // this pre-check uses the same normalization (brackets, trailing dot,
+        // case) instead of its own rules (D-024).
+        let host = rustscrapling_http::normalize_host(
+            url.host_str()
+                .ok_or_else(|| BackendError::new("invalid_arguments", "URL has no host"))?,
+        );
         if self
             .policy
             .allowed_internal_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            .any(|allowed| rustscrapling_http::normalize_host(allowed) == host)
         {
             return Ok(());
         }
@@ -271,7 +307,32 @@ impl RuntimeBackend {
                 )));
             }
         }
+        // Both the URL string and the Playwright-style dictionary form reach
+        // the same launch option; refusing the argument covers both.
+        if args.get("proxy").is_some_and(|value| !value.is_null()) {
+            return Err(Self::proxy_blocked());
+        }
         Ok(())
+    }
+
+    /// Why a caller-supplied proxy is refused on an exposed server (D-024).
+    fn proxy_blocked() -> BackendError {
+        Self::blocked(
+            "proxies are disabled on network-exposed MCP servers: a caller-supplied proxy would resolve the destination itself, so the checked addresses would not be the ones dialled (start with --allow-private-network to permit proxies)",
+        )
+    }
+
+    /// Refuse a caller-supplied proxy while the destination policy is on.
+    ///
+    /// Scheme `socks5` resolves locally and would keep the pin table, but
+    /// `http`/`https`/`socks5h` resolve the destination at the proxy, so the
+    /// policy cannot hold for either. The argument is not echoed in the
+    /// refusal (D-024).
+    fn check_proxy_allowed(&self, proxy: Option<&str>) -> Result<(), BackendError> {
+        if !self.policy.block_private || proxy.is_none() {
+            return Ok(());
+        }
+        Err(Self::proxy_blocked())
     }
 
     pub async fn call(&self, name: &str, args: Map<String, Value>) -> Outcome {
@@ -339,8 +400,7 @@ impl RuntimeBackend {
             .add(
                 id.clone(),
                 Arc::new(Mutex::new(Session {
-                    created_at: chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+                    created_at: rfc3339_micros_now(),
                     settings,
                     engine,
                 })),
@@ -440,6 +500,9 @@ impl RuntimeBackend {
             .cloned()
             .unwrap_or_else(|| json!("chrome"));
         let proxy = opt_str(args, "proxy")?.map(str::to_owned);
+        // A session proxy is replayed for every later request, so it is
+        // refused under the destination policy like a per-call one (D-024).
+        self.check_proxy_allowed(proxy.as_deref())?;
         // Validate the configuration once, like upstream's session start.
         HttpClient::new(HttpOptions {
             impersonate: impersonate_profile(&impersonate)?,
@@ -647,6 +710,10 @@ impl RuntimeBackend {
                     )
                 })?,
         };
+        let timeout = self.hop_timeout(timeout);
+        // Proxies may come from the session or from this call; both reach the
+        // HTTP client through the same option (D-024).
+        self.check_proxy_allowed(proxy.as_deref())?;
         let (follow, safe) = match args.get("follow_redirects").unwrap_or(&json!("safe")) {
             // Exposed servers always validate redirect targets.
             Value::Bool(follow) => (*follow, self.policy.block_private),
@@ -713,8 +780,34 @@ impl RuntimeBackend {
         };
         self.guard_options(&mut options);
         let client = HttpClient::new(options)?;
-        let response = client.request(req).await?;
+        let response = if self.policy.block_private {
+            // One call can walk many redirect hops and retry each one; bound
+            // the whole call, not just a single hop (D-024).
+            let budget = self.limits.max_duration;
+            match tokio::time::timeout(budget, client.request(req)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(BackendError::new(
+                        "timeout",
+                        format!("request exceeded the server-side limit of {budget:?}"),
+                    ))
+                }
+            }
+        } else {
+            client.request(req).await?
+        };
         render_http(response, args)
+    }
+
+    /// Ceiling for one hop's timeout while the destination policy is on. The
+    /// upstream `timeout: null` (86,400 s) and any larger value are clamped
+    /// (D-024).
+    fn hop_timeout(&self, requested: f64) -> f64 {
+        if self.policy.block_private {
+            requested.min(self.limits.max_timeout.as_secs_f64())
+        } else {
+            requested
+        }
     }
 
     async fn browser_client(args: &Map<String, Value>) -> Result<BrowserClient, BackendError> {
@@ -2089,6 +2182,53 @@ fn render_chunks(
         })
         .collect())
 }
+/// Upstream `SessionEntry.created_at` (`scrapling/core/ai/server.py`) is
+/// `datetime.now(timezone.utc).isoformat()`: an ISO 8601 UTC timestamp with
+/// microsecond precision. The crate no longer depends on `chrono`, so the same
+/// shape is formatted straight from the system clock.
+fn rfc3339_micros_now() -> String {
+    rfc3339_micros(std::time::SystemTime::now())
+}
+
+fn rfc3339_micros(at: std::time::SystemTime) -> String {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let days = i64::try_from(since.as_secs() / 86_400).unwrap_or(i64::MAX);
+    let seconds_of_day = since.as_secs() % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}+00:00",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+        since.subsec_micros()
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: turn days since 1970-01-01 into a
+/// proleptic Gregorian date, without a calendar dependency.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = u32::try_from(day_of_year - (153 * month_index + 2) / 5 + 1).unwrap_or(1);
+    let month = u32::try_from(if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    })
+    .unwrap_or(1);
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 fn check_challenge(body: &str, status: Option<u16>) -> Result<(), BackendError> {
     if let Some(kind) = detect_block(body, status, &BTreeMap::new()) {
         return Err(BackendError::new(
@@ -2488,9 +2628,10 @@ mod network_tests {
 
 #[cfg(test)]
 mod destination_policy_tests {
-    use super::{browser_session_settings, NetworkPolicy, RuntimeBackend};
+    use super::{browser_session_settings, CallLimits, NetworkPolicy, RuntimeBackend};
     use rustscrapling_http::HttpOptions;
     use serde_json::json;
+    use std::time::Duration;
 
     /// The policy has to reach the HTTP client, which is what enforces it at
     /// connect time and pins the checked addresses (D-014, D-023).
@@ -2532,5 +2673,81 @@ mod destination_policy_tests {
         assert_eq!(settings["locale"], json!("de-DE"));
         assert_eq!(settings["headless"], json!(false));
         assert!(settings.get("cdp_url").is_none());
+    }
+
+    /// D-024: an exposed server caps `timeout` (upstream `timeout: null` is
+    /// 86,400 s) and the whole call at finite server-side values.
+    #[test]
+    fn exposed_calls_have_server_side_time_limits() {
+        let limits = CallLimits::default();
+        assert!(limits.max_timeout <= Duration::from_secs(120), "{limits:?}");
+        assert!(
+            limits.max_duration <= Duration::from_secs(300),
+            "{limits:?}"
+        );
+        assert!(limits.max_timeout <= limits.max_duration, "{limits:?}");
+
+        let exposed = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: Vec::new(),
+        });
+        assert_eq!(
+            exposed.hop_timeout(86_400.0),
+            limits.max_timeout.as_secs_f64()
+        );
+        assert_eq!(exposed.hop_timeout(5.0), 5.0);
+        // The default policy keeps the upstream `null` value.
+        assert_eq!(RuntimeBackend::new().hop_timeout(86_400.0), 86_400.0);
+    }
+
+    /// D-024: the pre-check compares the allowlist through `normalize_host`, so
+    /// a configured trailing dot or IPv6 brackets name the same host as the
+    /// URL does.
+    #[tokio::test]
+    async fn the_allowlist_uses_the_shared_host_normalization() {
+        let backend = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: vec!["127.0.0.1.".into(), "[::1]".into()],
+        });
+        assert!(backend.check_destination("http://127.0.0.1/").await.is_ok());
+        assert!(backend.check_destination("http://[::1]/").await.is_ok());
+        assert!(backend.check_destination("http://10.0.0.1/").await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::{civil_from_days, rfc3339_micros};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn created_at_matches_the_upstream_isoformat_shape() {
+        // `datetime.fromtimestamp(0, timezone.utc).isoformat()` is
+        // "1970-01-01T00:00:00+00:00"; the MCP entry keeps microseconds, so the
+        // fractional part is always present here.
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000000+00:00"
+        );
+        let leap = UNIX_EPOCH + Duration::new(1_709_164_800, 123_456_000);
+        assert_eq!(rfc3339_micros(leap), "2024-02-29T00:00:00.123456+00:00");
+        // Last second of a non-leap year, and the first second of the next one.
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_199, 999_999_000)),
+            "2023-12-31T23:59:59.999999+00:00"
+        );
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_200, 0)),
+            "2024-01-01T00:00:00.000000+00:00"
+        );
+    }
+
+    #[test]
+    fn civil_dates_cover_century_leap_rules() {
+        // 2000-03-01 is cycle day 11017; 2100 is not a leap year.
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
     }
 }

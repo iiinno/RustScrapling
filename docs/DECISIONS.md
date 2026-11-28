@@ -125,6 +125,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定：脆弱性4件は修正版へ更新する（rusqliteを0.43へ上げてlibsqlite3-sys ≥0.39を得る、他はsemver互換の`cargo update`）。chronoの通知は脆弱性ではないため `--ignore RUSTSEC-2026-0543` で一時的に除外し、`jiff` か `time` への置き換えを別作業で行う。
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
+- 追記（2026-11-28、`agent/spider3`）：**解消済み**。chronoへの依存を両クレートから外した。MCPの`created_at`はRFC 3339（マイクロ秒・`+00:00`）を標準ライブラリで組み立て、Spiderの`Retry-After`は `Cargo.lock` に既にあった `httpdate` を直接依存にしてRFC 7231の3形式を解析する。外部クレートは追加していない（`httpdate`・`rustscrapling-extract` は既存クレートの直接依存化のみ）。`Cargo.lock` から `chrono`・`iana-time-zone`・`iana-time-zone-haiku`・`windows-core`・`windows-implement`・`windows-interface` のブロックを削除し、CI `supply-chain` は `cargo audit --deny warnings`（`--ignore` 無し）で緑。時刻換算は `crates/rustscrapling-mcp/src/backend.rs` の `timestamp_tests`、HTTP-dateは `retry_after_seconds_and_http_date_are_bounded` で確認する。
 
 ## D-017 `timezone_id`は適用結果を読み戻して確認する（2026-11-28、agent/session）
 
@@ -211,3 +212,38 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 互換影響：`safe_redirects`の意味は不変（内部アドレスへのリダイレクトを拒否）。`block_private`時に明示許可ホスト（`--allow-internal-host`）自身へのリダイレクトは許可される（同一ホストの遷移は明示許可の範囲）。`follow_redirects=true`でも`block_internal_destinations`時はクライアントがhopを自前で検査する。成功応答の`url`は本家どおり要求URLを返す（呼び出し元自身の入力であり、エラー・履歴・セッション設定には出さない）。
 - 証拠（テストID）：`crates/rustscrapling-http/tests/dns_rebinding.rs::checked_addresses_are_the_dialled_addresses`、`::a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one`、`::internal_answers_are_refused_before_any_connection`、`::redirects_to_rebound_names_are_refused_before_connecting`、`::clients_without_the_policy_do_not_pin_or_check`、`crates/rustscrapling-http/tests/secret_redaction.rs`、`crates/rustscrapling-http/tests/hostile_inputs.rs`、`crates/rustscrapling-mcp/tests/security_redaction.rs`、`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests`。
 - 戻し方：`HttpClient`の`pins`と`.dns_resolver(pins)`登録、`check_hop`呼び出し、`quic::fetch`の`pinned`引数を外し、`browser_session_settings`のCDP分岐を削除する。
+
+## D-024 外部公開MCPでは proxy 指定を拒否し、宛先範囲・hop解決・pin毒化・時間上限を締める（2026-11-29、`agent/security2`）
+
+- 問題：D-014/D-023 の内部宛先保証に、レビューで次の穴が見つかった。
+  1. **proxy引数による迂回（high）**：`block_private=true` でも per-call `proxy`（`make_request`/`session_make_request`）、セッション作成時 `proxy`（`open_request_session`）、ブラウザ `proxy`（文字列・辞書）は検査外だった。要求URLが公開でもプロキシホスト（例 `http://10.0.0.1:3128`）へTCP接続でき、内部にフォワードプロキシがあれば内部HTTP全体へ到達できる。`HttpClient`側も `block_internal_destinations` とproxyの併用を拒否していなかった。
+  2. **プロキシ経由の宛先解決（medium）**：`http`/`https`/`socks5h` は宛先レグの名前解決がプロキシ側で行われ、固定表（pin）を通らない。1の迂回と組み合わさるとDNS再解決の窓も残る。
+  3. **宛先範囲の抜け（low）**：IPv6の `::/96`（IPv4互換）、`64:ff9b::/96`（NAT64）、`2002::/16`（6to4）、`2001:db8::/32`、`fec0::/10` と、IPv4の `198.18.0.0/15`（ベンチマーク）が内部判定から漏れていた（既存テストは198.18.0.1を「公開」として使っていた）。
+  4. **リダイレクトhopの二重解決（low）**：walkerの `check_hop(&next, true)` のあと `request_hop` が同じホストを再解決し、「1回だけ解決」の不変条件が崩れていた（安全性は保たれるが遅延2倍・文書と不一致）。
+  5. **pin毒化時の失敗開放（low）**：`DestinationPins` の `RwLock` 毒化を黙って無視し、pin書込/読出しに失敗すると未検査のシステム再解決へ劣化した。
+  6. **時間上限の不在（low）**：外部公開時の `timeout: null` は1hopあたり86,400秒で、全hopを歩くと実質無制限だった。
+  7. **allowlist照合の不一致（low）**：backendの事前検査だけ `eq_ignore_ascii_case` で、HTTP層の `normalize_host`（括弧・末尾ドット・小文字）と規則が違った。
+  8. **HTTP/3のIPv6リテラル（機能）**：`quic.rs` が `url.host_str()` の括弧付きホストをそのまま `lookup_host` とQUICのserver nameへ渡し、`https://[::1]/` が失敗した。
+- 決定：
+  1. **proxyはポリシー有効時すべて拒否する（案(a)）**。`block_private=true` では per-call・セッション・ブラウザ（文字列/辞書）の `proxy` を `blocked_by_policy` で拒否する。HTTP層でも `block_internal_destinations` と `proxy`/`proxies`/`proxy_rotator` の併用を `invalid_request` で拒否し、層をまたいで同じ判断にする。プロキシを使えるのはポリシー無効時（stdio、loopback HTTP、`--allow-private-network`）だけで、そこではD-014の保証対象外。**proxyホストを解決して固定する案(b)は採らない**：プロキシは宛先を自分で解決するため、固定しても宛先レグの保証にならず、「検査したアドレス＝接続するアドレス」というD-023の不変条件をプロキシ経由でしか満たせないため。
+  2. 1により、`http`/`https`/`socks5h` のプロキシ側解決は外部公開構成では到達不能になる。プロキシを使う構成（ポリシー無効）ではプロキシ側解決が残ることをTHREAT_MODELの残余リスクに明記する。socks5（ローカル解決）でもポリシー有効時は拒否する（プロキシ自体が内部ホストへ接続できるため）。
+  3. `is_internal_address` に上記の範囲を追加する。`::/96` は全範囲を拒否し、NAT64と6to4は埋め込みIPv4を再帰判定する。`198.18.0.0/15` はIPv4側で拒否し、公開アドレスを使っていた既存テストは `93.184.216.34` に直す。
+  4. リダイレクトwalkerが「検査済み」フラグを `request_hop` へ渡し、hopあたりの解決を1回にする（初回=1回、各hop=1回）。検査とpinは従来どおり接続前。
+  5. pinの毒化は `PoisonError::into_inner` で回復する。書き込みは単一の `insert`、値は `Arc<Vec<SocketAddr>>` なので回復しても不整合にならない。**スキップ（未検査再解決）はしない**。
+  6. 外部公開時のサーバ側上限を `CallLimits`（`max_timeout`=120秒、`max_duration`=300秒）として持つ。`timeout: null`（86,400秒）を含む要求値はhop単位で `max_timeout` に丸め、呼び出し全体（再試行・全hop）を `max_duration` で打ち切り、型付き `timeout` を返す。既定（非公開）は本家どおり。
+  7. backendのallowlist照合も `rustscrapling_http::normalize_host`（公開APIにした）を通す。
+  8. `quic.rs` は `request_host` で `normalize_host` を通し、括弧を外したホストを `lookup_host` とserver name（IP SANはIPとして検証）に渡す。
+- 互換影響：
+  - `block_private=true` で `proxy` を渡すと `blocked_by_policy` になる（以前はプロキシへ接続を試みた）。`--allow-private-network` で従来どおり使える。
+  - `is_internal_address` が増えた範囲を拒否するため、`safe_redirects`（アップストリーム既定の `safe` を含む）や外部公開時に、198.18.0.0/15・IPv4互換/NAT64/6to4・サイトローカル・ドキュメンテーションIPv6の宛先が拒否される。公開IPの通常利用には影響しない。
+  - 外部公開時の `timeout` は120秒、呼び出し全体は300秒が上限。非公開時は本家の `null`＝86,400秒のまま。
+  - `https://[IPv6]/` のHTTP/3が成功するようになる（従来は型付きエラーまたはfallback）。
+- 証拠（テストID）：
+  - proxy拒否：`crates/rustscrapling-mcp/tests/network_policy.rs::exposed_servers_refuse_caller_supplied_proxies`、`crates/rustscrapling-http/tests/dns_rebinding.rs::the_policy_refuses_clients_with_a_proxy`
+  - 宛先範囲：`crates/rustscrapling-http/tests/internal_addresses.rs::ipv4_internal_ranges_are_refused`、`::ipv6_internal_ranges_are_refused`
+  - hop解決1回：`crates/rustscrapling-http/tests/dns_rebinding.rs::each_redirect_hop_is_resolved_exactly_once`
+  - pin毒化：`crates/rustscrapling-http/src/guard.rs::tests::a_poisoned_pin_table_still_pins_and_resolves`、`::host_normalization_strips_brackets_dots_and_case`
+  - 時間上限：`crates/rustscrapling-mcp/tests/network_policy.rs::exposed_servers_bound_the_hop_and_whole_call_time`、`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests::exposed_calls_have_server_side_time_limits`
+  - allowlist正規化：`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests::the_allowlist_uses_the_shared_host_normalization`
+  - HTTP/3 IPv6：`crates/rustscrapling-http/src/quic.rs::tests::ipv6_brackets_are_stripped_for_dialling_and_the_server_name`、`crates/rustscrapling-http/tests/http3_local.rs::http3_reaches_an_ipv6_literal_destination`
+- 戻し方：`check_proxy_allowed`／`proxy_blocked` と呼び出し3箇所、`HttpClient::new` のproxy併用拒否、`CallLimits` と `hop_timeout`・全体budget、`request_hop` の `destination_checked` 引数、`PoisonError::into_inner` の回復、`is_internal_address` の追加範囲、`backend::check_destination` の `normalize_host`、`quic::request_host` をそれぞれ外す。

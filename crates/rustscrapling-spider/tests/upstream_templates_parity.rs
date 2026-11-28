@@ -1185,6 +1185,99 @@ fn content_spider_parse_passes_css_selector_and_main_content_only() {
     assert_eq!(calls, vec![(Some(".content".to_string()), false)]);
 }
 
+/// 本家`Response.markdown`のoracle(`fixtures/oracle/convertor/expected.json`)から
+/// 1件を取り出す。`chunks`は本家の出力を空行で連結したもの。
+fn upstream_markdown_case(fixture: &str, selector: Option<&str>, main: bool) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let raw = std::fs::read(root.join("fixtures/oracle/convertor/expected.json")).unwrap();
+    let expected: Value = serde_json::from_slice(&raw).unwrap();
+    for case in expected["cases"].as_array().unwrap() {
+        if case["format"] != json!("markdown")
+            || case["fixture"] != json!(format!("fixtures/oracle/convertor/{fixture}"))
+            || case["main"] != json!(main)
+            || case["selector"] != selector.map_or(Value::Null, |value| json!(value))
+        {
+            continue;
+        }
+        let chunks = case["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|chunk| chunk.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        return chunks.join("\n\n");
+    }
+    panic!("no oracle case for {fixture} selector={selector:?} main={main}");
+}
+
+#[test]
+fn content_spider_parse_uses_the_upstream_markdown_pipeline() {
+    // 本家`ContentSpider.parse`は`response.markdown(css_selector,
+    // main_content_only)`を呼ぶ。既定の変換器は同じ移植関数を使うので、
+    // 出力はoracleの本家出力と一致する。
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let html =
+        std::fs::read_to_string(root.join("fixtures/oracle/convertor/markdown.html")).unwrap();
+    let spider = ContentSpider::with_upstream_markdown(
+        "content",
+        spec(&["https://example.com/"], &["example.com"]),
+    )
+    .unwrap();
+    let page = page_item("https://example.com/", &html);
+    let outputs = spider.parse(&page).unwrap();
+    let items = items_of(&outputs);
+    let expected = upstream_markdown_case("markdown.html", None, true);
+    assert!(!expected.is_empty());
+    assert_eq!(items[0]["markdown"], json!(expected));
+
+    // `css_selector`と`main_content_only=False`も本家の出力に一致する。
+    let selected = ContentSpider::with_upstream_markdown(
+        "content",
+        spec(&["https://example.com/"], &["example.com"]),
+    )
+    .unwrap()
+    .with_css_selector("p")
+    .with_main_content_only(false);
+    let outputs = selected.parse(&page).unwrap();
+    let items = items_of(&outputs);
+    let expected = upstream_markdown_case("markdown.html", Some("p"), false);
+    assert_eq!(items[0]["markdown"], json!(expected));
+}
+
+#[test]
+fn templates_declare_sessions_to_the_parser_trait() {
+    let spider = content_builder();
+    let mut manager = SessionManager::new();
+    SpiderParser::configure_sessions(&spider, &mut manager).unwrap();
+    assert_eq!(manager.session_ids(), vec!["default".to_string()]);
+    assert_eq!(manager.default_session_id(), Ok("default"));
+    assert_eq!(
+        spider
+            .base()
+            .request_session(&SpiderRequest::new("https://example.com/")),
+        Some("default".to_string())
+    );
+    assert_eq!(
+        spider
+            .base()
+            .request_session(&SpiderRequest::new("https://example.com/").sid("browser")),
+        Some("browser".to_string())
+    );
+    assert_eq!(SpiderParser::spider_name(&spider), "content");
+}
+
+#[test]
+fn spider_log_counter_matches_upstream_log_counter_handler() {
+    let spider = content_builder();
+    assert!(spider.base().log_levels_counter().is_empty());
+    spider.base().warn("unsupported seed");
+    assert_eq!(
+        spider.base().log_levels_counter().get("warning").copied(),
+        Some(1)
+    );
+    assert_eq!(spider.warnings(), vec!["unsupported seed".to_string()]);
+}
+
 #[test]
 fn content_spider_on_scraped_item_writes_one_file() {
     let directory = tempfile::tempdir().unwrap();

@@ -49,8 +49,7 @@ jobs:
       - name: Install cargo-audit (locked)
         run: cargo install cargo-audit --locked --version 0.22.2
       - name: Audit Cargo.lock against the RustSec database
-        # RUSTSEC-2026-0543 は chrono の「保守終了」通知で脆弱性ではない。置き換えは docs/DECISIONS.md D-016 で追跡する。
-        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+        run: cargo audit --deny warnings
 
   linux:
     name: Rust / Ubuntu 24.04
