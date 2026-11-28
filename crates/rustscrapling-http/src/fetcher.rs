@@ -105,7 +105,7 @@ impl From<Vec<String>> for FormValue {
 
 impl From<Vec<i64>> for FormValue {
     fn from(value: Vec<i64>) -> Self {
-        Self::List(value.into_iter().map(ToString::to_string).collect())
+        Self::List(value.into_iter().map(|item| item.to_string()).collect())
     }
 }
 
@@ -763,7 +763,7 @@ async fn dispatch(
             .keys()
             .any(|name| name.eq_ignore_ascii_case("content-type"))
         {
-            headers.insert("Content-Type".into(), content_type);
+            headers.insert("Content-Type".into(), content_type.to_owned());
         }
     }
     let mut request = HttpRequest::new(method, url);
