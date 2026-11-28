@@ -125,6 +125,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定：脆弱性4件は修正版へ更新する（rusqliteを0.43へ上げてlibsqlite3-sys ≥0.39を得る、他はsemver互換の`cargo update`）。chronoの通知は脆弱性ではないため `--ignore RUSTSEC-2026-0543` で一時的に除外し、`jiff` か `time` への置き換えを別作業で行う。
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
+- 追記（2026-11-28、`agent/spider3`）：**解消済み**。chronoへの依存を両クレートから外した。MCPの`created_at`はRFC 3339（マイクロ秒・`+00:00`）を標準ライブラリで組み立て、Spiderの`Retry-After`は `Cargo.lock` に既にあった `httpdate` を直接依存にしてRFC 7231の3形式を解析する。外部クレートは追加していない（`httpdate`・`rustscrapling-extract` は既存クレートの直接依存化のみ）。`Cargo.lock` から `chrono`・`iana-time-zone`・`iana-time-zone-haiku`・`windows-core`・`windows-implement`・`windows-interface` のブロックを削除し、CI `supply-chain` は `cargo audit --deny warnings`（`--ignore` 無し）で緑。時刻換算は `crates/rustscrapling-mcp/src/backend.rs` の `timestamp_tests`、HTTP-dateは `retry_after_seconds_and_http_date_are_bounded` で確認する。
 
 ## D-017 `timezone_id`は適用結果を読み戻して確認する（2026-11-28、agent/session）
 
