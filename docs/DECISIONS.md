@@ -125,3 +125,125 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定：脆弱性4件は修正版へ更新する（rusqliteを0.43へ上げてlibsqlite3-sys ≥0.39を得る、他はsemver互換の`cargo update`）。chronoの通知は脆弱性ではないため `--ignore RUSTSEC-2026-0543` で一時的に除外し、`jiff` か `time` への置き換えを別作業で行う。
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
+- 追記（2026-11-28、`agent/spider3`）：**解消済み**。chronoへの依存を両クレートから外した。MCPの`created_at`はRFC 3339（マイクロ秒・`+00:00`）を標準ライブラリで組み立て、Spiderの`Retry-After`は `Cargo.lock` に既にあった `httpdate` を直接依存にしてRFC 7231の3形式を解析する。外部クレートは追加していない（`httpdate`・`rustscrapling-extract` は既存クレートの直接依存化のみ）。`Cargo.lock` から `chrono`・`iana-time-zone`・`iana-time-zone-haiku`・`windows-core`・`windows-implement`・`windows-interface` のブロックを削除し、CI `supply-chain` は `cargo audit --deny warnings`（`--ignore` 無し）で緑。時刻換算は `crates/rustscrapling-mcp/src/backend.rs` の `timestamp_tests`、HTTP-dateは `retry_after_seconds_and_http_date_are_bounded` で確認する。
+
+## D-017 `timezone_id`は適用結果を読み戻して確認する（2026-11-28、agent/session）
+
+- 問題：ブラウザ層の既定はObscura v0.2.7。`obscura-cdp`の`emulation`ドメインは`setTimezoneOverride`を`Ok({})`で返して何もしないため、`timezone_id`指定が成功したように見えていた（同じく`setFocusEmulationEnabled`もno-op）。
+- 決定：`PageSettings::apply_settings`は`Emulation.setTimezoneOverride`の後に`Runtime.evaluate`で`Intl.DateTimeFormat().resolvedOptions().timeZone`を読み、要求値と一致しなければ別のtimezoneでプローブして、上書き自体が効くかを確かめる。効かない場合は`BrowserError::Protocol`（MCPでは`browser_protocol`）で失敗させる。Chromeが`Etc/UTC`を`UTC`に正規化する差は薄い別名比較で吸収する。JSシムで`Intl`/`Date`を差し替える案は、IANA全ゾーンの履歴とDSTを自前で持つ必要があり、誤った時刻を返す危険の方が大きいので採らない。
+- 互換影響：Obscuraで`timezone_id`を渡すと、以前は無言で無視されたが今後はtyped error。Chromeでは従来どおり適用される。`Runtime.enable`は送らない。
+- 証拠：`crates/rustscrapling-browser/tests/upstream_session_parity.rs`（Obscura/Chromeで読み戻し、Obscuraのtyped error）、`crates/rustscrapling-mcp/tests/upstream_session_parity.rs`（`browser_open`の`browser_protocol`）。
+- 戻し方：`verify_timezone`呼び出しと`resolved_timezone`を外す。
+
+## D-018 実在ページでのG-07評価と、chrome判定・一覧ページ選択の修正（2026-11-28、`agent/extract`）
+
+- 問題：G-07は自作8ページでしか測っておらず、実在ページでの本文欠落を検出できなかった。ライセンスを確認した45ページ（Wikipedia/ポータル・Python/Rustドキュメント・MDN・RFC・PyPI・政府サイト等）で本家`main_content_only`と比較したところ、Rust独自抽出は次の4種で95%を下回った。
+  1. リンク主体で段落のない一覧・ポータル（docs.python.orgのlibrary索引0.009、国土交通省・気象庁・kernel.orgのトップ）は、最良スコアの散文ブロックがfooterやサイドバー1項目になり、ページのほぼ全体を捨てていた。
+  2. `usgs.gov`は可視データを`class="field--label--hidden"`で包んでおり、class/idを単語分割して`hidden`を部分一致させていたため本文を丸ごと除去していた。
+  3. `kernel.org`のトップは公開表を`<aside><article>`に入れており、`aside`を一律に除外していたため本文を落としていた。
+  4. `Portal:Current_events`やPyPIのメタ情報は、評価側の参照本文がサイドバーをchromeとして除いておらず、抽出器が正しく落とした語を欠落として数えていた。
+- 決定：
+  1. `best_content_node`に一覧・ポータル判定を追加する。`<body>`の可視文字のうちリンク文字が40%以上、かつ35字以上の段落が8個未満なら記事ブロックを持たないページとみなし、本文の50%以上を持つ最大の`<main>`（なければ`<body>`）を採用する。最良ブロックがその領域の85%以上を占める場合と、最良ブロック自身が`<article>`/`<main>`の場合は従来どおり。
+  2. site chromeの名前判定を2段階にする。`sidebar`・`navigation`・`comment`・`toc`などの語はid/class名の部分一致、`hidden`・`related`はclass名の完全一致のみ。
+  3. `<aside>`は`<article>`または`<main>`を内包する場合だけ本文として残す。プロンプト注入対策（Plan 7.1）のため、折り畳まれた`<details>`の除外は維持する。
+  4. 実在ページ評価の評価対象語は、ページ種別プロファイルの本文要素からlandmark・不可視要素・script/style/template・`CHROME_WORDS`名・折り畳まれた`<details>`を除いた内容語とする。本家とRustの出力に依存しない。隠しテキスト混入は6語shingleの再利用で判定し、同じshingleが読者可視の全テキストにも現れる場合は違反にしない（インライン設定やJSON-LDが可視の語を再掲するため）。
+  5. G-07の文字数条件は独自抽出（`md --format text`）に適用する。Convertor移植は評価対象語の保持とD-013（`hidden`属性）だけをゲートし、文字数は報告に留める。
+- 証跡：`bench/results/extraction_g07_real.json`（45ページ、違反0、`rust-extract` 最小保持率0.9617・平均0.9985・45/45で文字数≤本家、隠しテキスト混入0）、`fixtures/extraction/real/`（`sources.json`・`SOURCES.md`・`MANIFEST.json`・`pages/`）、`.github/workflows/g07-extraction.yml`（CI実行`46165135978`）。自作注釈8ページは保持率100%・混入0・全ページ≤本家のまま。
+- 既知の限界（別作業）：
+  - `crates/rustscrapling-dom`のlibxml互換パーサは、MDNの`<?>`（HTML5では空のbogus comment）を本文テキスト`>`として取り込む。このためConvertor移植はMDN 4ページで本家より6字長い。
+  - `<html>`のclassがchrome語を含むページ（mdBookの`sidebar-visible`、MediaWikiの`...-sidebar`）では`has_excluded_ancestor`が全候補を除外し`<body>`フォールバックになる。保持率は高いが抽出範囲はページ全体になる。
+  - 外部CSSで隠した要素は判定できない（名前・属性・インラインstyleで分かる範囲のみ）。
+- 戻し方：`best_content_node`の一覧判定ブロック、`sanitize::chrome_names`、`aside`の条件を削除し、`bench/eval_extraction.py`の`--real`を外す。
+
+## D-020 スクリーンショットが返らない停止の原因（合成フラグと要素撮影の本家一致）（2026-11-28）
+
+- 問題：CIの実Chromeジョブ（「Real Chrome E2E / localhost only」「Chrome for Testing 155/156 matrix」）で `browser_screenshot` が断続的に失敗した。要素指定では `CDP operation timed out: Timeout 30000ms exceeded; capturing element screenshot`、`ref` 無しのページ撮影でも `Timeout 30000ms exceeded.`（`runtime.rs` の `browser_get_and_session_if_chrome_is_available`）。再現率は同一テストの連続12ラウンドで2〜3回（約25%）。
+- 調査（一時計測。失敗時のみ動くプローブで、タイムアウト値もテストも変えていない）：
+  - 停止したセッションでも `Target.getTargets`（ブラウザプロセス）と `Page.getLayoutMetrics`（レンダラ主スレッド）は即答する。`visibilityState=visible`、`hasFocus=true`、`requestAnimationFrame` も返る。
+  - それでも `Page.captureScreenshot` は応答しない。clip無し、`captureBeyondViewport: false`、遷移後の about:blank、`Emulation.clearDeviceMetricsOverride`、`Browser.setWindowBounds` での1920x1080リサイズ、`dontSetVisibleSize`、強制再描画、`Page.bringToFront` のどれでも回復しない。
+  - `Page.startScreencast` を3秒動かしても `Page.screencastFrame` が1枚も来ず、同一ブラウザに作った新規タブも撮影できない。
+  - つまりページ・CDP・エミュレーションではなく、ブラウザの表示合成がフレームを1枚も提示していない。`Page.captureScreenshot` は提示済みの面をコピーするため、応答が永久に来ない。Chromium側の既知不具合と同類（crbug 578475983 / microsoft/playwright#43685：保留中のスナップショットがウィジェット破棄時に失敗しない、microsoft/playwright#44327：面がまだ無い間にコピー要求が捨てられる）。
+  - 起動引数を与えるMCPセッションだけが失敗し、素の `LaunchOptions`（追加引数なし）で起動する `rustscrapling-browser` の実Chrome試験は同じランナーで一度も失敗していない。
+- 決定：
+  1. `UPSTREAM_LAUNCH_ARGS` から `--run-all-compositor-stages-before-draw` を外す（D-010/D-011の引数一致からの意図的な逸脱）。このフラグは合成の全段階が揃うまで描画を保留するため、負荷の高いランナーで1段階が完了しないとフレームが永遠に提示されない。外した状態で12ラウンド連続とChrome 155/156マトリクスが全緑、戻すと12ラウンド中2〜3回失敗する。
+  2. 要素撮影を本家Playwrightの `screenshotElement` / `takeScreenshot` に合わせる。要素の矩形を外側へ整数丸め（`enclosingIntRect`）し、`window.innerWidth`/`innerHeight` に収まる場合は `captureBeyondViewport: false` で撮る（本家は収まる場合にのみfalseを送る）。撮影前に `document.fonts.ready` を待つ。
+- 証拠：run 46159613858（フラグ有り、commit 64d1a00）は12ラウンド中3回失敗、診断は `pre_capture=since_frame=8ms ... capture_beyond_off=stalled(10001ms)`、`after_screencast=no_frame fresh_tab=error(Page.captureScreenshot)`。run 46161978634（フラグ有り、commit f7c0b1d）は2/12失敗。run 46162846543（フラグ無し、commit 3e1181c）は「Real Chrome E2E」12ラウンド全緑・「Chrome for Testing 155/156」全緑。最終コミットでの3回連続の実行IDは report.md に記録する。
+- 戻し方：`UPSTREAM_LAUNCH_ARGS` に `--run-all-compositor-stages-before-draw` を戻し、`element_screenshot` の整数丸め・`box_exceeds_viewport`・`wait_for_fonts` を削除する。ただし戻すと約25%の確率で撮影が返らなくなる。
+## D-019 クロールの`visited`は完了時だけ更新し、実行中はチェックポイントで保持する（2026-11-28、spider担当）
+
+- 問題：強制停止（`CrawlControl::request_pause`の2回目）の時点で dispatch 済み・未完了のリクエストは、`visited` に入れたままフロンティアのキューからは外れていた。チェックポイントの `queue` にはスケジューラの実行中エントリが残るが、再開時に `visited` の指紋と一致するため dispatch で弾かれ、その要求は二度と取得されなかった（本家は再取得する＝at-least-once）。`visited` が「処理済み」と「処理中」を兼ねていたことが原因。
+- 決定：
+  1. `visited` は**完了したリクエストだけ**を持つ。dispatch 時に `inflight` 集合へ入れ、成功・失敗・ブロック・robots拒否のいずれかで完了した時点で `visited` へ移す。`max_pages` の予算は `visited + inflight + queue` で数える。
+  2. 停止時のチェックポイントは従来どおり `Scheduler::snapshot()`（pending + inflight）を保存する。したがって中断されたリクエストは次回の実行で再取得される。プライマリキーでの重複排除は失われない（`dont_filter` の再試行は従来どおり）。
+  3. 停止時は `pause_requested` で必ずチェックポイントを書き、`crawldir` がある実行だけ `paused=true` を返す（本家と同じ）。pending が空で inflight だけが残る強制停止でも同じ扱いにする。`CrawlSummary::remaining` は `pending + inflight` を数える。
+  4. チェックポイントの同一性形式を `fingerprint_format: "request-v1"` として明示する。マーカーの無いファイルは旧形式（URL 単体の blake3）として読み、`visited_hashes` の各値を「リクエスト指紋」と「URL ハッシュ」の両方の解釈で照合する（マーカー導入前のビルドが書いたファイルも同じ扱いで重複排除が効く）。旧値を `legacy_visited_hashes` へ移して以後の保存でも保持する。未知のマーカーは型付きエラーで拒否し、推測で読み替えない。
+  5. 壊れた・悪意あるチェックポイントは `CheckpointError`（`Unsafe` / `Corrupt` / `UnsupportedFormat` / `Foreign` / `InvalidEntry`）で拒否する。ファイルサイズ上限 64 MiB、visited ハッシュの形式、キュー長（`max_pages` の4倍まで）、各エントリの URL と深さを検証し、不正なら停止する（無言で新規クロールを始めない）。
+- 証拠：`crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_keeps_inflight_requests_for_the_next_run`（localhost サーバで応答を遅らせ、途中で強制停止→再開。修正前のCI実行で赤、修正後で緑）、`legacy_checkpoint_hashes_still_deduplicate_after_resume`、`corrupt_checkpoints_fail_with_explicit_messages`、既存の`paused_crawl_saves_a_checkpoint_and_resumes`・`forced_stop_ends_the_crawl_immediately`・`checkpoint_is_private_and_never_reads_a_state_symlink`・`resume_rejects_mismatched_spec_and_recovers_backup`。
+- 互換影響：一時停止・強制停止からの再開は at-least-once になる（本家と同じ）。中断された POST なども再送され得るため、副作用のあるエンドポイントでは利用者側の冪等性が必要。旧形式のチェックポイントはそのまま再開でき、訪問済み URL の重複排除も維持される。マーカー無しで書かれた現行形式のファイルも両解釈で照合するため取りこぼさない。
+- 戻し方：`crawl_run` の `inflight` を廃して dispatch 時に `visited` へ挿入し、`migrate` と `CheckpointError` を `restore` の文字列エラーへ戻す。
+## D-022 `SessionManager`をRustの型として持たせ、`DOMStorage`が無いエンジンでは`Runtime.evaluate`で状態を入出力する（2026-11-28、`agent/session2`）
+
+- 問題：
+  1. 本家の`SessionManager`（登録順・既定セッション・`lazy`・`start`/`close`・`sid`省略時の既定解決）に相当する型がRustになく、MCPバックエンドの`HashMap`が唯一のセッション表だった。そのため`SessionManager.*`の多くが「対応クラスが無い」という理由でpartialに留まっていた。`HashMap`は登録順も失い、`list_sessions`は`created_at`で並べ替えて本家と順序が変わり得た。
+  2. `browser_save_state`/`browser_load_state`は`Storage.getStorageKeyForFrame`と`DOMStorage.*`に依存しており、既定ブラウザのObscura v0.2.7はどちらも実装していない（storage keyは`{}`、`DOMStorage`は未知ドメイン）。状態保存が常に`browser_protocol`で失敗していた。
+- 決定：
+  1. `crates/rustscrapling-mcp/src/session_manager.rs`に`SessionManager<S>`を公開型として実装し、`RuntimeBackend`のセッション表をこれに置き換える（表の二重実装は作らない）。登録順は`Vec<(String, S)>`で保持し、`AddOptions{default, lazy}`、`default_session_id()`、`resolve(Option<&str>)`、`start()`、`drain()`、`contains`/`len`を本家と同じ意味で提供する。エラーメッセージ（`Session 'x' already registered`／`Session 'x' not found. Available: ...`／`No sessions registered`）も本家に合わせる。MCPツール側の文言は本家MCPサーバの`_get_session`に合わせて`list_sessions`を案内する。
+  2. セッション生成時に起動するRustの構造は変えない。`start()`は`_started`の冪等性と`lazy`の除外だけを再現し、実際に起こすセッションが無いことを戻り値（`started`は常に空、`deferred`がlazy ID）で示す。
+  3. `browser_save_state`/`browser_load_state`は、CDPのstorage系が「使えない」と分かる失敗（`missing storage key for main frame`または`DOMStorage`を含む`BrowserError::Protocol`）に限り、`Runtime.evaluate`へ自動で切り替える。Cookieは`Storage.getCookies`/`Storage.setCookies`をそのまま使い、localStorageだけをJSで読み書きする。応答の`local_storage_via`が`cdp`か`runtime_evaluate`かを示すので、成功したふりにはならない。
+  4. 代替経路でも`Runtime.enable`は送らない（D-007）。JSは`BrowserPage::evaluate_expression`（utility world）で実行する。状態ファイルは本体と同じ規則（4 MiB上限・通常ファイルのみ・シンボリックリンクを辿らない・IndexedDBを拒否・Unixは0600・`create_new`で既存ファイルを上書きしない）で入出力する。ブラウザ層の`read_state_file`/`write_state_file`は非公開なので、この範囲だけMCP側に同等実装を持つ（公開APIにするのが本筋。残課題）。
+  5. `browser_network_requests`の履歴上限を本家（1000件・合計20MiB）に合わせる。1ナビゲーション内の取得上限（128件・本文64KiB）とURL伏字は`rustscrapling-browser`側の設計で、この作業の対象外。
+- 互換影響：
+  - `list_sessions`の並びが`created_at`順から登録順に変わる（本家と同じ）。
+  - `SessionManager.add`の既定セッションは最初の登録。MCPツールの`session_id`必須は変えない。
+  - Obscuraで`browser_save_state`/`browser_load_state`が成功するようになる。IndexedDBは引き続き非対応（保存しない・読み込みは型付きエラー）。
+  - 監査上限（1000件/20MiB）を上げたぶん、長時間セッションのメモリ上限が増える。
+- 証拠：`crates/rustscrapling-mcp/tests/upstream_session_manager.rs`（レジストリ意味論、`close_all_sessions`、Chromeの`DOMStorage`経路）、`crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate`（Obscuraの代替経路とorigin拒否）、`crates/rustscrapling-mcp/src/session_manager.rs`の単体テスト。
+- 戻し方：`SessionManager`の利用を`HashMap`へ戻し、`browser_state`モジュールと呼び出し2箇所（`storage_domain_unavailable`の分岐）を削除する。
+## D-023 HTTP/MCPの内部宛先検査を接続時点まで固定し、秘匿情報と悪意ある応答を回帰テストで拘束（2026-11-29、`agent/security`）
+
+- 問題：
+  1. D-014の内部宛先拒否は「名前解決→判定」のあと、HTTPスタックが同じ名前をもう一度解決して接続していた。DNS再解決TOCTOU（DNS rebinding）で、公開として検査した名前が内部アドレスへ接続されうる。リダイレクト先も同じ穴を持ち、HTTP/3の自前実装はさらに別に名前解決していた。
+  2. 秘匿情報の出力面が未検証だった。とくに`list_sessions`はCDPセッションの`settings`に`cdp_url`（queryにトークンを持ちうる）を載せて返しており、本家`_session_settings`（CDPセッションは`{}`を返す）と差異があった。エラー・応答にプロキシ資格情報、`Authorization`、`Cookie`、URL userinfo、トークン風queryが出ないこともテストで固定されていなかった。
+  3. 巨大ヘッダ・無制限リダイレクト・圧縮爆弾（gzip/brotli/zstd）・不正chunked・遅延応答が、メモリと時間の上限内で型付きエラーになることを確かめていなかった。
+- 決定：
+  1. `HttpOptions`に`block_internal_destinations`・`allowed_internal_hosts`・`destination_resolver`を追加する。`HttpClient`は宛先を**1回だけ**解決して判定し、通ったアドレスを`guard::DestinationPins`へ固定する。クライアントの全接続は`wreq::dns::Resolve`実装としてこの固定表を参照するので、接続時の再解決は起きない（検査したアドレス＝接続するアドレス）。検査範囲は初回要求（`block_internal_destinations`時）と全リダイレクトhop（`safe_redirects`または同フラグ時）。HTTP/3も固定済みアドレスへ接続する。許可ホスト（`allowed_internal_hosts`）も解決と固定は行い、内部判定だけ免除する（許可ホストが別の内部アドレスへrebindする経路も塞ぐ）。
+  2. MCPは`RuntimeBackend::guard_options`で`NetworkPolicy`を`HttpOptions`へ渡す。既存の事前検査はメッセージとhintのために残すが、権威ある判定は接続時点の固定表を持つHTTP層。
+  3. CDPセッションの`settings`は本家どおり空を返す（`browser_session_settings`）。プロキシ資格情報・`Authorization`・`Cookie`・URL userinfo・トークン風queryはエラー・ログ・セッション設定に出さない。
+- 互換影響：`safe_redirects`の意味は不変（内部アドレスへのリダイレクトを拒否）。`block_private`時に明示許可ホスト（`--allow-internal-host`）自身へのリダイレクトは許可される（同一ホストの遷移は明示許可の範囲）。`follow_redirects=true`でも`block_internal_destinations`時はクライアントがhopを自前で検査する。成功応答の`url`は本家どおり要求URLを返す（呼び出し元自身の入力であり、エラー・履歴・セッション設定には出さない）。
+- 証拠（テストID）：`crates/rustscrapling-http/tests/dns_rebinding.rs::checked_addresses_are_the_dialled_addresses`、`::a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one`、`::internal_answers_are_refused_before_any_connection`、`::redirects_to_rebound_names_are_refused_before_connecting`、`::clients_without_the_policy_do_not_pin_or_check`、`crates/rustscrapling-http/tests/secret_redaction.rs`、`crates/rustscrapling-http/tests/hostile_inputs.rs`、`crates/rustscrapling-mcp/tests/security_redaction.rs`、`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests`。
+- 戻し方：`HttpClient`の`pins`と`.dns_resolver(pins)`登録、`check_hop`呼び出し、`quic::fetch`の`pinned`引数を外し、`browser_session_settings`のCDP分岐を削除する。
+
+## D-024 外部公開MCPでは proxy 指定を拒否し、宛先範囲・hop解決・pin毒化・時間上限を締める（2026-11-29、`agent/security2`）
+
+- 問題：D-014/D-023 の内部宛先保証に、レビューで次の穴が見つかった。
+  1. **proxy引数による迂回（high）**：`block_private=true` でも per-call `proxy`（`make_request`/`session_make_request`）、セッション作成時 `proxy`（`open_request_session`）、ブラウザ `proxy`（文字列・辞書）は検査外だった。要求URLが公開でもプロキシホスト（例 `http://10.0.0.1:3128`）へTCP接続でき、内部にフォワードプロキシがあれば内部HTTP全体へ到達できる。`HttpClient`側も `block_internal_destinations` とproxyの併用を拒否していなかった。
+  2. **プロキシ経由の宛先解決（medium）**：`http`/`https`/`socks5h` は宛先レグの名前解決がプロキシ側で行われ、固定表（pin）を通らない。1の迂回と組み合わさるとDNS再解決の窓も残る。
+  3. **宛先範囲の抜け（low）**：IPv6の `::/96`（IPv4互換）、`64:ff9b::/96`（NAT64）、`2002::/16`（6to4）、`2001:db8::/32`、`fec0::/10` と、IPv4の `198.18.0.0/15`（ベンチマーク）が内部判定から漏れていた（既存テストは198.18.0.1を「公開」として使っていた）。
+  4. **リダイレクトhopの二重解決（low）**：walkerの `check_hop(&next, true)` のあと `request_hop` が同じホストを再解決し、「1回だけ解決」の不変条件が崩れていた（安全性は保たれるが遅延2倍・文書と不一致）。
+  5. **pin毒化時の失敗開放（low）**：`DestinationPins` の `RwLock` 毒化を黙って無視し、pin書込/読出しに失敗すると未検査のシステム再解決へ劣化した。
+  6. **時間上限の不在（low）**：外部公開時の `timeout: null` は1hopあたり86,400秒で、全hopを歩くと実質無制限だった。
+  7. **allowlist照合の不一致（low）**：backendの事前検査だけ `eq_ignore_ascii_case` で、HTTP層の `normalize_host`（括弧・末尾ドット・小文字）と規則が違った。
+  8. **HTTP/3のIPv6リテラル（機能）**：`quic.rs` が `url.host_str()` の括弧付きホストをそのまま `lookup_host` とQUICのserver nameへ渡し、`https://[::1]/` が失敗した。
+- 決定：
+  1. **proxyはポリシー有効時すべて拒否する（案(a)）**。`block_private=true` では per-call・セッション・ブラウザ（文字列/辞書）の `proxy` を `blocked_by_policy` で拒否する。HTTP層でも `block_internal_destinations` と `proxy`/`proxies`/`proxy_rotator` の併用を `invalid_request` で拒否し、層をまたいで同じ判断にする。プロキシを使えるのはポリシー無効時（stdio、loopback HTTP、`--allow-private-network`）だけで、そこではD-014の保証対象外。**proxyホストを解決して固定する案(b)は採らない**：プロキシは宛先を自分で解決するため、固定しても宛先レグの保証にならず、「検査したアドレス＝接続するアドレス」というD-023の不変条件をプロキシ経由でしか満たせないため。
+  2. 1により、`http`/`https`/`socks5h` のプロキシ側解決は外部公開構成では到達不能になる。プロキシを使う構成（ポリシー無効）ではプロキシ側解決が残ることをTHREAT_MODELの残余リスクに明記する。socks5（ローカル解決）でもポリシー有効時は拒否する（プロキシ自体が内部ホストへ接続できるため）。
+  3. `is_internal_address` に上記の範囲を追加する。`::/96` は全範囲を拒否し、NAT64と6to4は埋め込みIPv4を再帰判定する。`198.18.0.0/15` はIPv4側で拒否し、公開アドレスを使っていた既存テストは `93.184.216.34` に直す。
+  4. リダイレクトwalkerが「検査済み」フラグを `request_hop` へ渡し、hopあたりの解決を1回にする（初回=1回、各hop=1回）。検査とpinは従来どおり接続前。
+  5. pinの毒化は `PoisonError::into_inner` で回復する。書き込みは単一の `insert`、値は `Arc<Vec<SocketAddr>>` なので回復しても不整合にならない。**スキップ（未検査再解決）はしない**。
+  6. 外部公開時のサーバ側上限を `CallLimits`（`max_timeout`=120秒、`max_duration`=300秒）として持つ。`timeout: null`（86,400秒）を含む要求値はhop単位で `max_timeout` に丸め、呼び出し全体（再試行・全hop）を `max_duration` で打ち切り、型付き `timeout` を返す。既定（非公開）は本家どおり。
+  7. backendのallowlist照合も `rustscrapling_http::normalize_host`（公開APIにした）を通す。
+  8. `quic.rs` は `request_host` で `normalize_host` を通し、括弧を外したホストを `lookup_host` とserver name（IP SANはIPとして検証）に渡す。
+- 互換影響：
+  - `block_private=true` で `proxy` を渡すと `blocked_by_policy` になる（以前はプロキシへ接続を試みた）。`--allow-private-network` で従来どおり使える。
+  - `is_internal_address` が増えた範囲を拒否するため、`safe_redirects`（アップストリーム既定の `safe` を含む）や外部公開時に、198.18.0.0/15・IPv4互換/NAT64/6to4・サイトローカル・ドキュメンテーションIPv6の宛先が拒否される。公開IPの通常利用には影響しない。
+  - 外部公開時の `timeout` は120秒、呼び出し全体は300秒が上限。非公開時は本家の `null`＝86,400秒のまま。
+  - `https://[IPv6]/` のHTTP/3が成功するようになる（従来は型付きエラーまたはfallback）。
+- 証拠（テストID）：
+  - proxy拒否：`crates/rustscrapling-mcp/tests/network_policy.rs::exposed_servers_refuse_caller_supplied_proxies`、`crates/rustscrapling-http/tests/dns_rebinding.rs::the_policy_refuses_clients_with_a_proxy`
+  - 宛先範囲：`crates/rustscrapling-http/tests/internal_addresses.rs::ipv4_internal_ranges_are_refused`、`::ipv6_internal_ranges_are_refused`
+  - hop解決1回：`crates/rustscrapling-http/tests/dns_rebinding.rs::each_redirect_hop_is_resolved_exactly_once`
+  - pin毒化：`crates/rustscrapling-http/src/guard.rs::tests::a_poisoned_pin_table_still_pins_and_resolves`、`::host_normalization_strips_brackets_dots_and_case`
+  - 時間上限：`crates/rustscrapling-mcp/tests/network_policy.rs::exposed_servers_bound_the_hop_and_whole_call_time`、`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests::exposed_calls_have_server_side_time_limits`
+  - allowlist正規化：`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests::the_allowlist_uses_the_shared_host_normalization`
+  - HTTP/3 IPv6：`crates/rustscrapling-http/src/quic.rs::tests::ipv6_brackets_are_stripped_for_dialling_and_the_server_name`、`crates/rustscrapling-http/tests/http3_local.rs::http3_reaches_an_ipv6_literal_destination`
+- 戻し方：`check_proxy_allowed`／`proxy_blocked` と呼び出し3箇所、`HttpClient::new` のproxy併用拒否、`CallLimits` と `hop_timeout`・全体budget、`request_hop` の `destination_checked` 引数、`PoisonError::into_inner` の回復、`is_internal_address` の追加範囲、`backend::check_destination` の `normalize_host`、`quic::request_host` をそれぞれ外す。

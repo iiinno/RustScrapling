@@ -1591,6 +1591,8 @@ impl BrowserPage {
                 .await?;
             self.raw("DOM.scrollIntoViewIfNeeded", json!({ "objectId": object }))
                 .await?;
+            // Playwright waits for webfonts before every capture.
+            self.wait_for_fonts(&mut waiter).await;
             let rect = self
                 .element_call(&object, "pageRect", &[])
                 .await
@@ -1603,17 +1605,30 @@ impl BrowserPage {
             let [x, y, width, height] = values[..] else {
                 return Err(BrowserError::Protocol("element box unavailable".into()));
             };
-            if !(width >= 1.0 && height >= 1.0 && width <= 8192.0 && height <= 8192.0)
-                || !x.is_finite()
-                || !y.is_finite()
+            // Playwright rounds the element box outward to whole CSS pixels
+            // and only captures beyond the viewport for a box larger than it.
+            let left = x.floor();
+            let top = y.floor();
+            let clip_width = (x + width).ceil() - left;
+            let clip_height = (y + height).ceil() - top;
+            let oversized = clip_width > 8192.0 || clip_height > 8192.0;
+            if oversized
+                || !(clip_width >= 1.0 && clip_height >= 1.0)
+                || !left.is_finite()
+                || !top.is_finite()
             {
                 return Err(BrowserError::InvalidArgument(
                     "element screenshot must be 1-8192 CSS pixels per axis".into(),
                 ));
             }
+            let beyond = self
+                .box_exceeds_viewport(width, height)
+                .await
+                .map_err(attempt_error)?;
             let mut args = json!({"format": image_type, "fromSurface": true,
-                "captureBeyondViewport": true,
-                "clip": {"x": x, "y": y, "width": width, "height": height, "scale": 1}});
+                "captureBeyondViewport": beyond,
+                "clip": {"x": left, "y": top, "width": clip_width,
+                    "height": clip_height, "scale": 1}});
             if let Some(quality) = quality {
                 args["quality"] = json!(quality.min(100));
             }
@@ -1627,6 +1642,35 @@ impl BrowserPage {
         .await;
         self.release_objects().await;
         result
+    }
+
+    /// Playwright's `screenshotElement` compares the element box with the
+    /// utility world's `window.innerWidth`/`innerHeight` before choosing
+    /// whether the capture has to go beyond the viewport.
+    async fn box_exceeds_viewport(&self, width: f64, height: f64) -> Result<bool, Attempt> {
+        let function = "function() { return [window.innerWidth, window.innerHeight]; }";
+        let value = self.world_call(function, &[], true).await?;
+        let values: Vec<f64> = value
+            .get("value")
+            .and_then(Value::as_array)
+            .map(|values| values.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default();
+        let [viewport_width, viewport_height] = values[..] else {
+            return Err(Attempt::Fail(BrowserError::Protocol(
+                "viewport size unavailable".into(),
+            )));
+        };
+        Ok(width > viewport_width || height > viewport_height)
+    }
+
+    /// Playwright waits for `document.fonts.ready` before a screenshot; a
+    /// failure or timeout only means the fonts are still loading.
+    async fn wait_for_fonts(&self, waiter: &mut Waiter) {
+        let function = "function() { return document.fonts.ready.then(() => true); }";
+        let fonts = self.world_call(function, &[], true);
+        let _ = waiter
+            .bound("waiting for fonts", attempt_result(fonts))
+            .await;
     }
 
     /// Resolve a Playwright-style selector or `aria-ref` to exactly one

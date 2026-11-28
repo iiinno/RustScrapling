@@ -24,6 +24,11 @@ jobs:
           ref: 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0
           path: upstream-scrapling
           persist-credentials: false
+      - name: Reject leftover merge conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<<|>>>>>>>) ' -- . ':!*.lock'; then
+            echo "::error::merge conflict markers found"; exit 1
+          fi
       - name: Run dependency-free source inventory regression tests
         run: python3 -m unittest discover -s tests -p test_m0_inventory.py -v
       - name: Ensure pinned upstream inventory is reproducible
@@ -44,8 +49,7 @@ jobs:
       - name: Install cargo-audit (locked)
         run: cargo install cargo-audit --locked --version 0.22.2
       - name: Audit Cargo.lock against the RustSec database
-        # RUSTSEC-2026-0543 は chrono の「保守終了」通知で脆弱性ではない。置き換えは docs/DECISIONS.md D-016 で追跡する。
-        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+        run: cargo audit --deny warnings
 
   linux:
     name: Rust / Ubuntu 24.04

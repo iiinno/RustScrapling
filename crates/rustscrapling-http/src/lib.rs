@@ -18,14 +18,18 @@ use wreq::redirect::Policy;
 use wreq::{Client, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
+mod guard;
 mod quic;
 
 pub mod fetcher;
+pub mod proxy_rotation;
 
 pub use fetcher::{
     encode_form, Fetcher, FetcherConfig, FetcherSession, FollowRedirects, FormData, FormValue,
     ParserConfig, RequestArgs,
 };
+pub use guard::{normalize_host, DestinationResolver, Resolving, SystemResolver};
+pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -84,7 +88,7 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -111,6 +115,18 @@ impl HttpError {
             kind,
             format!("HTTP transport failed ({})", error_class_name(kind)),
         )
+    }
+
+    /// The upstream `is_proxy_error(str(error))` verdict for this client's own
+    /// errors.
+    ///
+    /// The transport message is deliberately redacted (it never echoes the
+    /// proxy URL or its credentials), so the type separates a proxy failure
+    /// from a timeout or a TLS error instead of the message text. Raw library
+    /// and browser messages still go through
+    /// [`crate::proxy_rotation::is_proxy_error`].
+    pub fn is_proxy_error(&self) -> bool {
+        self.kind == ErrorKind::Proxy
     }
 
     /// Recovery guidance for machine-readable `error.hint` output.
@@ -226,6 +242,25 @@ pub struct HttpOptions {
     pub retry_delay: Option<Duration>,
     /// Retry 408/429/5xx responses. Upstream only retries transport errors.
     pub retry_on_status: bool,
+    /// Refuse destinations that are, or resolve to, a loopback, private,
+    /// link-local, CGNAT, documentation or otherwise internal address. The
+    /// check covers the first request and every redirect hop, and the checked
+    /// addresses become the ones the connection uses, so a name that answers
+    /// differently on a second lookup (DNS rebinding) cannot be checked as
+    /// public and dialled as internal (D-014, D-023). `false` is the upstream
+    /// default; servers reachable by other machines turn it on. A proxy is
+    /// refused while this is set: the proxy would resolve the destination
+    /// itself, so the checked addresses would not be the dialled ones
+    /// (D-024).
+    pub block_internal_destinations: bool,
+    /// Host names (exact, case-insensitive) exempt from the internal-address
+    /// verdict above. They are still resolved once and pinned, so their
+    /// addresses cannot change between the check and the connection.
+    pub allowed_internal_hosts: Vec<String>,
+    /// Resolver used by the destination guard. `None` uses the system
+    /// resolver; tests inject a resolver that rebinds to reproduce DNS
+    /// rebinding deterministically.
+    pub destination_resolver: Option<Arc<dyn DestinationResolver>>,
 }
 
 impl Default for HttpOptions {
@@ -254,15 +289,35 @@ impl Default for HttpOptions {
             max_redirects: Some(10),
             retry_delay: None,
             retry_on_status: true,
+            block_internal_destinations: false,
+            allowed_internal_hosts: Vec::new(),
+            destination_resolver: None,
         }
     }
 }
 
+/// The IPv4 address carried by two halves of an IPv6 address.
+fn embedded_ipv4(high: u16, low: u16) -> std::net::IpAddr {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+        (high >> 8) as u8,
+        high as u8,
+        (low >> 8) as u8,
+        low as u8,
+    ))
+}
+
 /// Redirect target addresses that `safe_redirects` refuses.
+///
+/// Covers loopback, private, link-local, CGNAT, unspecified, multicast,
+/// broadcast, documentation, reserved and benchmarking (`198.18.0.0/15`)
+/// IPv4 ranges, and on the IPv6 side the IPv4-mapped, IPv4-compatible
+/// (`::/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), unique-local,
+/// link-local, site-local, documentation (`2001:db8::/32`) and multicast
+/// ranges (D-024). Embedded IPv4 addresses are checked recursively.
 pub fn is_internal_address(address: std::net::IpAddr) -> bool {
     match address {
         std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, ..] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -272,19 +327,45 @@ pub fn is_internal_address(address: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
                 || a == 0
                 || (a == 100 && (64..=127).contains(&b))
-                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+                || (a == 192 && b == 0 && c == 0)
+                // RFC 2544 benchmarking; never a real destination.
+                || (a == 198 && (b == 18 || b == 19))
                 || a >= 240
         }
         std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_internal_address(std::net::IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            // `::/96` is the deprecated IPv4-compatible space. It contains
+            // `::` and `::1`, and nothing in it is a public destination.
+            if segments[..6].iter().all(|segment| *segment == 0) {
+                return true;
+            }
+            // NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) carry an IPv4
+            // address that a gateway would dial on the caller's behalf.
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6].iter().all(|segment| *segment == 0)
+                && is_internal_address(embedded_ipv4(segments[6], segments[7]))
+            {
+                return true;
+            }
+            if segments[0] == 0x2002 && is_internal_address(embedded_ipv4(segments[1], segments[2]))
+            {
+                return true;
+            }
+            let first = segments[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
+                // Deprecated site-local `fec0::/10`.
+                || (first & 0xffc0) == 0xfec0
+                // Documentation `2001:db8::/32`, the IPv6 counterpart of
+                // `is_documentation` on the IPv4 side.
+                || (first == 0x2001 && segments[1] == 0x0db8)
         }
     }
 }
@@ -363,7 +444,13 @@ impl HttpResponse {
 pub struct HttpClient {
     options: HttpOptions,
     clients: Arc<Vec<Client>>,
+    /// Addresses that passed the destination check, and the resolver every
+    /// client of this instance uses (D-023).
+    pins: guard::DestinationPins,
 }
+
+/// The production resolver, used when `HttpOptions::destination_resolver` is unset.
+const SYSTEM_RESOLVER: SystemResolver = SystemResolver;
 
 impl HttpClient {
     pub fn new(options: HttpOptions) -> Result<Self, HttpError> {
@@ -416,6 +503,21 @@ impl HttpClient {
                 ));
             }
         }
+        // Proxy schemes resolve the destination at the proxy (http/https and
+        // socks5h; socks5 resolves locally), so the addresses the guard
+        // checked would not be the ones dialled. Refuse the combination
+        // instead of claiming a guarantee that does not hold (D-024).
+        if options.block_internal_destinations
+            && (options.proxy.is_some()
+                || !options.proxies.is_empty()
+                || options.proxy_rotator.is_some())
+        {
+            return Err(HttpError::new(
+                ErrorKind::InvalidRequest,
+                "a proxy cannot be combined with block_internal_destinations: \
+                 the proxy would resolve the destination instead of the checked addresses",
+            ));
+        }
 
         let proxy_urls = options.proxy_rotator.as_ref().map(|r| r.urls().to_vec());
         let urls: Vec<Option<&str>> = match &proxy_urls {
@@ -425,12 +527,20 @@ impl HttpClient {
         let mut clients = Vec::with_capacity(urls.len());
         let env_ca_bundle = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from);
         let limit = options.max_redirects.unwrap_or(100).min(100);
+        let pins = guard::DestinationPins::default();
+        // Redirect hops are walked by `request` whenever a hop needs the
+        // destination check; otherwise the transport follows them itself.
+        let guarded = options.safe_redirects || options.block_internal_destinations;
         for url in urls {
             let mut builder = Client::builder()
                 .timeout(options.timeout)
                 .connect_timeout(options.connect_timeout)
                 .read_timeout(options.read_timeout)
-                .redirect(if options.follow_redirects && !options.safe_redirects {
+                // Every connection of this client resolves through the pin
+                // map, so the addresses that passed the destination check are
+                // the addresses that are dialled (D-023).
+                .dns_resolver(pins.clone())
+                .redirect(if options.follow_redirects && !guarded {
                     // Redirect targets are not trusted merely because the
                     // original request URL was validated. In particular, do
                     // not follow a Location containing embedded credentials.
@@ -497,7 +607,96 @@ impl HttpClient {
         Ok(Self {
             options,
             clients: Arc::new(clients),
+            pins,
         })
+    }
+
+    /// The resolver the destination check uses.
+    fn resolver(&self) -> &dyn DestinationResolver {
+        self.options
+            .destination_resolver
+            .as_deref()
+            .unwrap_or(&SYSTEM_RESOLVER)
+    }
+
+    /// Whether `host` is exempt from the internal-address verdict.
+    fn internal_host_allowed(&self, host: &str) -> bool {
+        let host = guard::normalize_host(host);
+        self.options
+            .allowed_internal_hosts
+            .iter()
+            .any(|allowed| guard::normalize_host(allowed) == host)
+    }
+
+    /// The addresses that passed the destination check for `host`, without
+    /// ports. Diagnostics and tests only: the connection machinery already
+    /// uses exactly these.
+    pub fn pinned_addresses(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        self.pins.pinned_ips(host)
+    }
+
+    /// Resolve `url`'s host, apply the destination policy and pin the checked
+    /// addresses without sending anything (D-014, D-023). A later request to
+    /// the same client dials exactly these addresses.
+    pub async fn check_destination(&self, url: &str) -> Result<(), HttpError> {
+        let url = Url::parse(url)
+            .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
+        self.check_hop(&url, false).await
+    }
+
+    /// Resolve a URL's host once, apply the destination policy to the result and
+    /// pin those addresses for the connection (D-014, D-023).
+    ///
+    /// `redirect` selects the refusal wording of the `follow_redirects="safe"`
+    /// path. Called for the first request when `block_internal_destinations` is
+    /// set, and for every redirect target when `safe_redirects` or
+    /// `block_internal_destinations` is set. Each hop is resolved exactly once:
+    /// the redirect walker checks a target before requesting it and marks the
+    /// hop as checked, so `request_hop` does not resolve it again (D-024).
+    async fn check_hop(&self, url: &Url, redirect: bool) -> Result<(), HttpError> {
+        let policy = self.options.block_internal_destinations;
+        let safe_redirect = redirect && self.options.safe_redirects;
+        if !policy && !safe_redirect {
+            return Ok(());
+        }
+        let host = guard::normalize_host(
+            url.host_str()
+                .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?,
+        );
+        let allowed = self.internal_host_allowed(&host);
+        let refusal = || {
+            let message = if policy && !redirect {
+                format!(
+                    "{host} is a loopback/private/internal address and this client refuses internal destinations"
+                )
+            } else {
+                "redirect to an internal or private address was refused (follow_redirects=\"safe\")"
+                    .to_owned()
+            };
+            HttpError::new(ErrorKind::Blocked, message)
+        };
+        // A literal address has nothing to re-resolve, so the check is final.
+        if let Ok(address) = host.parse::<std::net::IpAddr>() {
+            if !allowed && is_internal_address(address) {
+                return Err(refusal());
+            }
+            return Ok(());
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses = self.resolver().resolve(&host, port).await?;
+        if addresses.is_empty() {
+            let message = format!("could not resolve {host}");
+            return Err(HttpError::new(ErrorKind::Dns, message));
+        }
+        if !allowed
+            && addresses
+                .iter()
+                .any(|address| is_internal_address(address.ip()))
+        {
+            return Err(refusal());
+        }
+        self.pins.pin(&host, &addresses);
+        Ok(())
     }
 
     pub async fn get(&self, url: impl Into<String>) -> Result<HttpResponse, HttpError> {
@@ -505,14 +704,20 @@ impl HttpClient {
     }
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        if !(self.options.follow_redirects && self.options.safe_redirects) {
-            return self.request_hop(request).await;
+        // A client that must refuse internal destinations validates every hop,
+        // so it has to walk redirects itself even when only the first request is
+        // covered by the policy (`follow_redirects=true` acts like `safe`).
+        let guarded = self.options.safe_redirects || self.options.block_internal_destinations;
+        if !(self.options.follow_redirects && guarded) {
+            return self.request_hop(request, false).await;
         }
         let limit = self.options.max_redirects.unwrap_or(100).min(100);
         let mut request = request;
         let origin = Url::parse(&request.url).ok();
         for hop in 0.. {
-            let response = self.request_hop(request.clone()).await?;
+            // The first URL is checked by `request_hop`; every later hop was
+            // checked by the walker below, so it is never resolved twice.
+            let response = self.request_hop(request.clone(), hop > 0).await?;
             let location = response
                 .headers
                 .iter()
@@ -541,22 +746,9 @@ impl HttpClient {
                     "redirect to a non-HTTP or credential-bearing URL was refused",
                 ));
             }
-            let host = next.host_str().unwrap_or_default().trim_matches(['[', ']']);
-            let port = next.port_or_known_default().unwrap_or(80);
-            let addresses: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
-                Ok(address) => vec![address],
-                Err(_) => tokio::net::lookup_host((host, port))
-                    .await
-                    .map_err(|_| HttpError::new(ErrorKind::Dns, "could not resolve redirect host"))?
-                    .map(|socket| socket.ip())
-                    .collect(),
-            };
-            if addresses.is_empty() || addresses.iter().any(|ip| is_internal_address(*ip)) {
-                return Err(HttpError::new(
-                    ErrorKind::Blocked,
-                    "redirect to an internal or private address was refused (follow_redirects=\"safe\")",
-                ));
-            }
+            // Resolve the target once, apply the destination policy and pin the
+            // checked addresses for this hop (D-023).
+            self.check_hop(&next, true).await?;
             // 303 (and 301/302 for POST) switch to GET without a body.
             let method = request.method.to_ascii_uppercase();
             if response.status == 303 && method != "HEAD"
@@ -581,7 +773,11 @@ impl HttpClient {
         unreachable!("redirect loop always returns")
     }
 
-    async fn request_hop(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+    async fn request_hop(
+        &self,
+        request: HttpRequest,
+        destination_checked: bool,
+    ) -> Result<HttpResponse, HttpError> {
         let url = Url::parse(&request.url)
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
         if url.scheme() != "http" && url.scheme() != "https" || url.host().is_none() {
@@ -598,6 +794,14 @@ impl HttpClient {
         }
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid HTTP method"))?;
+        // Policy for servers reachable by other machines (D-014): resolve once,
+        // refuse internal addresses and pin what passed, for the first request
+        // and every redirect hop (D-023). A hop the walker already checked is
+        // not resolved again (D-024).
+        if !destination_checked {
+            self.check_hop(&url, false).await?;
+        }
+        let pinned = url.host_str().and_then(|host| self.pins.pinned_ips(host));
         let mut headers = HeaderMap::new();
         for (name, value) in &request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
@@ -647,6 +851,7 @@ impl HttpClient {
                     &url,
                     &headers,
                     request.body.as_deref(),
+                    pinned.as_deref(),
                 ),
             )
             .await;

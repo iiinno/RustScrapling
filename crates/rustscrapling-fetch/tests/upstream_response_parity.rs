@@ -4,11 +4,17 @@
 //! `rustscrapling_fetch::response::Response`, which is upstream's `Response`
 //! subclass of `Selector`.
 
+use regex::Regex;
+use rustscrapling_adaptive::element_to_dict;
 use rustscrapling_fetch::response::{
-    AllTextOptions, RegexOptions, Response, ResponseInit, Selected,
+    AllTextOptions, RegexOptions, RelocateTarget, Response, ResponseError, ResponseInit, Selected,
+    SimilarOptions,
 };
 use rustscrapling_http::fetcher::ParserConfig;
 use rustscrapling_http::{Fetcher as HttpFetcher, HttpResponse, RequestArgs};
+use rustscrapling_select::public_selector::{
+    FindFilter, PublicSelectorError, Selector as PublicSelector,
+};
 use rustscrapling_select::text_search::{FindByRegexOpts, FindByTextOpts};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -544,4 +550,273 @@ async fn parser_config_reaches_the_response_like_upstream() {
     let mut init = ResponseInit::new(&base, PAGE.as_bytes(), 200, "OK");
     init.meta = meta;
     assert!(Response::new(init).unwrap().meta.contains_key("proxy"));
+}
+
+// ------------------------------------------------------- find / find_all
+
+#[test]
+fn find_and_find_all_reach_the_selector_vocabulary() {
+    let page = page();
+
+    // test_find_all_matches_multi_class_element
+    let stock = page.find_all(&[FindFilter::Tag("div")], &[("class", "stock")]);
+    assert_eq!(stock.unwrap().len(), 3);
+    let found = page.find(&[FindFilter::Tag("div")], &[("class", "stock")]);
+    assert!(found.unwrap().is_some());
+
+    // test_find_all_matches_all_of_multiple_tokens
+    for tokens in ["hidden stock", "stock hidden"] {
+        let both = page.find_all(&[FindFilter::Tag("div")], &[("class", tokens)]);
+        assert_eq!(both.unwrap().len(), 3, "{tokens}");
+    }
+    let missing = page.find_all(&[FindFilter::Tag("div")], &[("class", "hidden nope")]);
+    assert!(missing.unwrap().is_empty());
+
+    // A tag list and an attribute mapping select the same element.
+    let filters = [FindFilter::Tags(&["article"])];
+    let articles = page.find_all(&filters, &[("data-id", "2")]);
+    assert_eq!(articles.unwrap().len(), 1);
+
+    let attributes = [FindFilter::Attributes(&[("data-id", "3")])];
+    let mapped = page.find_all(&attributes, &[]).unwrap();
+    assert_eq!(mapped.len(), 1);
+    assert_eq!(mapped[0].attribute("data-id"), Some("3"));
+
+    // A compiled pattern filters on the element's own text.
+    let pattern = Regex::new(r"This is product 2$").unwrap();
+    let filters = [FindFilter::Tag("p"), FindFilter::Pattern(&pattern)];
+    let matched = page.find_all(&filters, &[]).unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].text(), "This is product 2");
+
+    // A predicate receives the selector view of each candidate.
+    let heading = |item: &PublicSelector<'_>| item.text() == "Product 1";
+    let filters = [FindFilter::Tag("h3"), FindFilter::Predicate(&heading)];
+    let matched = page.find_all(&filters, &[]).unwrap();
+    assert_eq!(matched.len(), 1);
+
+    // Without any filter upstream raises TypeError.
+    let without_filters = page.find_all(&[], &[]);
+    match without_filters {
+        Err(ResponseError::Public(PublicSelectorError::Type(_))) => {}
+        other => panic!("upstream raises TypeError, got {other:?}"),
+    }
+}
+
+// ------------------------------------------------ get / html_content
+
+#[test]
+fn get_serialises_elements_like_upstream() {
+    let page = page();
+    let lists = page.css(".product-list").unwrap();
+    let list = element(&lists, 0);
+    let outer = list.get();
+    assert!(outer.starts_with("<div class=\"product-list\">"), "{outer}");
+    assert!(outer.ends_with("</div>"), "{outer}");
+    assert!(outer.contains("<h3>Product 1</h3>"), "{outer}");
+
+    // html_content is the same serialisation for an element.
+    assert_eq!(list.html_content(), outer);
+    assert_eq!(list.getall(), vec![outer.clone()]);
+
+    // A nested element serialises without its tail.
+    let headings = list.css("h3").unwrap();
+    assert_eq!(element(&headings, 0).get(), "<h3>Product 1</h3>");
+
+    // prettify needs lxml's pretty printer and says so instead of faking it.
+    let pretty = list.prettify();
+    assert!(matches!(pretty, Err(ResponseError::Unsupported(_))));
+}
+
+// ------------------------------------------------------- find_similar
+
+#[test]
+fn find_similar_matches_the_upstream_tests() {
+    let page = page();
+    // test_finding_similar_products
+    let products = page.css(".product").unwrap();
+    let similar = element(&products, 0).find_similar(SimilarOptions::default());
+    assert_eq!(similar.len(), 2);
+
+    // test_finding_similar_reviews
+    let filters = [FindFilter::Tag("div")];
+    let reviews = page.find_all(&filters, &[("class", "review")]).unwrap();
+    let review = reviews.into_iter().next().expect("the first review");
+    let high_rated = review
+        .find_similar(SimilarOptions::default())
+        .into_iter()
+        .filter(|item| {
+            let rating = item.attribute("data-rating").unwrap_or("0");
+            rating.parse::<i64>().unwrap_or(0) >= 4
+        })
+        .count();
+    assert_eq!(high_rated, 1);
+}
+
+// ------------------------------------------------------------- markdown
+
+fn repository_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    repository_root().join("fixtures").join(name)
+}
+
+fn fixture_json(name: &str) -> Value {
+    let path = fixture_path(name);
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn without_control_characters(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !matches!(c as u32, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f))
+        .collect()
+}
+
+#[test]
+fn markdown_matches_the_recorded_upstream_convertor() {
+    // `Response.markdown(css, main_content_only=True)` is the same pipeline as
+    // `Convertor._extract_content(markdown, css, True)`, whose chunks were
+    // recorded from the pinned upstream (`oracle/convertor_oracle.py`).
+    let root = repository_root();
+    let expected = fixture_json("oracle/convertor/expected.json");
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for case in expected["cases"].as_array().unwrap() {
+        if case["format"].as_str() != Some("markdown") || case["main"].as_bool() != Some(true) {
+            continue;
+        }
+        let html = std::fs::read_to_string(root.join(case["fixture"].as_str().unwrap()));
+        let html = html.unwrap();
+        let init = ResponseInit::new("https://example.test/page", html.as_bytes(), 200, "OK");
+        let response = Response::new(init).unwrap();
+        let selector = case["selector"].as_str();
+        let chunks: Vec<&str> = case["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|chunk| chunk.as_str().unwrap())
+            .collect();
+        let want = without_control_characters(&chunks.join("\n\n"));
+        let got = without_control_characters(&response.markdown(selector, true).unwrap());
+        checked += 1;
+        if got != want {
+            failures.push(format!(
+                "{} sel={selector:?}\n  upstream: {want:?}\n  rust:     {got:?}",
+                case["fixture"]
+            ));
+        }
+    }
+    assert!(checked > 20, "only {checked} cases");
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn markdown_strips_noise_and_hidden_content_in_both_modes() {
+    let page = page();
+    let full = page.markdown(None, false).unwrap();
+    // Script and style content never reaches the Markdown: upstream always runs
+    // `_strip_noise_tags` and `_sanitize_for_ai`.
+    assert!(!full.contains("totalProducts"), "{full}");
+    assert!(!full.contains("display: none"), "{full}");
+    assert!(full.contains("Product 1"), "{full}");
+    assert!(full.contains("Great product!"), "{full}");
+
+    // `main_content_only` starts from `<body>`, so the title is gone.
+    let main = page.markdown(None, true).unwrap();
+    assert!(main.contains("Product 2"), "{main}");
+    assert!(!main.contains("Complex Web Page"), "{main}");
+
+    // A selector converts every match and joins the chunks with a blank line.
+    let prices = page.markdown(Some(".price"), true).unwrap();
+    assert_eq!(prices.split("\n\n").count(), 3, "{prices}");
+    assert!(prices.contains("10.99"), "{prices}");
+}
+
+// ------------------------------------------------- save / retrieve / relocate
+
+fn relational(items: &[Response]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| item.dom().element_path(item.root_id()))
+        .collect()
+}
+
+#[test]
+fn adaptive_storage_reads_and_writes_the_upstream_database() {
+    let data = fixture_json("stage2_adaptive.json");
+    // Work on a copy: SQLite creates WAL sidecars next to the file.
+    let name = format!("rs_response_db_{}.db", std::process::id());
+    let copy = std::env::temp_dir().join(name);
+    std::fs::copy(fixture_path("oracle_storage.db"), &copy).unwrap();
+
+    let mut config = ParserConfig::default();
+    config.configure("adaptive", json!(true)).unwrap();
+    let storage = json!({ "storage_file": copy.to_str().unwrap() });
+    config.configure("storage_args", storage).unwrap();
+    let html = data["page_b"].as_str().unwrap();
+    let mut init = ResponseInit::new("https://example.com/shop", html.as_bytes(), 200, "OK");
+    init.config = config;
+    let page = Response::new(init).unwrap();
+
+    // The fingerprint upstream wrote is readable and identical.
+    let dict = page.retrieve("prod-2").unwrap();
+    let dict = dict.expect("a stored fingerprint");
+    assert_eq!(dict.to_json(), data["raw_json"].as_str().unwrap());
+
+    let expected = |key: &str| -> Vec<String> {
+        data[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let relocated = page.relocate(RelocateTarget::Dict(&dict), 40);
+    assert_eq!(relational(&relocated), expected("relocated_40"));
+    let loose = page.relocate(RelocateTarget::Dict(&dict), 0);
+    assert_eq!(relational(&loose), expected("relocated_0"));
+
+    // `save` writes the same JSON that `retrieve` returns.
+    let articles = page.css("article[data-id='2']").unwrap();
+    let article = element(&articles, 0);
+    page.save(article, "saved-2").unwrap();
+    let saved = page.retrieve("saved-2").unwrap();
+    let saved = saved.expect("a saved fingerprint");
+    let fingerprint = element_to_dict(page.dom(), article.root_id());
+    assert_eq!(saved.to_json(), fingerprint.to_json());
+
+    // A `Selector`/element is accepted as the relocate() target, as upstream.
+    let from_element = page.relocate(RelocateTarget::Element(article), 40);
+    assert_eq!(relational(&from_element), expected("relocated_40"));
+
+    let _ = std::fs::remove_file(&copy);
+}
+
+#[test]
+fn adaptive_calls_need_the_adaptive_configuration() {
+    let page = page();
+    let products = page.css(".product").unwrap();
+    let product = element(&products, 0);
+    // Without `adaptive=True` upstream raises RuntimeError.
+    let saved = page.save(product, "product");
+    assert!(matches!(saved, Err(ResponseError::Adaptive(_))));
+    let retrieved = page.retrieve("product");
+    assert!(matches!(retrieved, Err(ResponseError::Adaptive(_))));
+
+    // Adaptive on, but no `storage_file`: a typed unsupported error instead of
+    // writing the default database into the crate directory.
+    let mut config = ParserConfig::default();
+    config.configure("adaptive", json!(true)).unwrap();
+    let mut init = ResponseInit::new("https://example.com", PAGE.as_bytes(), 200, "OK");
+    init.config = config;
+    let enabled = Response::new(init).unwrap();
+    let retrieved = enabled.retrieve("product");
+    assert!(matches!(retrieved, Err(ResponseError::Unsupported(_))));
 }

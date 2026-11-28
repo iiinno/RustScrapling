@@ -559,6 +559,11 @@ impl FetcherConfig {
             retry_delay: self.retry_delay,
             // Upstream retries transport errors only, never status codes.
             retry_on_status: false,
+            // Upstream has no destination policy; servers that are reachable by
+            // other machines set it on `HttpOptions` directly (D-014).
+            block_internal_destinations: false,
+            allowed_internal_hosts: Vec::new(),
+            destination_resolver: None,
         })
     }
 }

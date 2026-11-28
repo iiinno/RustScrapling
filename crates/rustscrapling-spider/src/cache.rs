@@ -6,6 +6,7 @@ use super::{FetchFuture, FetchPage, Fetcher, RequestFetchFuture, SpiderFetchErro
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,9 @@ struct CacheEntry {
 pub(super) struct CachingFetcher {
     upstream: Arc<dyn Fetcher>,
     root: PathBuf,
+    /// Replays and upstream fetches, for upstream `cache_hits`/`cache_misses`.
+    hits: AtomicUsize,
+    misses: AtomicUsize,
 }
 
 impl CachingFetcher {
@@ -42,7 +46,20 @@ impl CachingFetcher {
                     .map_err(|e| format!("protecting development cache: {e}"))?;
             }
         }
-        Ok(Self { upstream, root })
+        Ok(Self {
+            upstream,
+            root,
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+        })
+    }
+
+    /// `(hits, misses)` observed so far.
+    pub(super) fn counters(&self) -> (usize, usize) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
     }
 
     fn entry_path(&self, hash: &str) -> PathBuf {
@@ -164,8 +181,10 @@ impl Fetcher for CachingFetcher {
             }
             let hash = blake3::hash(url.as_bytes()).to_hex().to_string();
             if let Some(page) = self.load(&hash).await? {
+                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(page);
             }
+            self.misses.fetch_add(1, Ordering::Relaxed);
             let page = self.upstream.fetch(url).await?;
             if is_cacheable(&page) {
                 self.store(hash, page.clone()).await?;

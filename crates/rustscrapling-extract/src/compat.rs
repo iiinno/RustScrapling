@@ -85,16 +85,7 @@ pub fn convert_content(
         clean_text: main_content_only,
     };
     let mut targets = Vec::new();
-    let text_base = css_selector.and_then(|selector| {
-        let parts: Vec<&str> = selector.split(',').map(str::trim).collect();
-        parts.iter().all(|part| part.ends_with("::text")).then(|| {
-            parts
-                .iter()
-                .map(|part| part.trim_end_matches("::text"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-    });
+    let text_base = css_selector.and_then(text_base_selector);
     match (css_selector, text_base) {
         (None, _) => targets.push(Target::Node(root)),
         // `::text` yields the direct text nodes of each selected element, as
@@ -125,29 +116,14 @@ pub fn convert_content(
         .into_iter()
         .map(|target| match target {
             Target::Text(text) => match format {
-                // markdownify re-parses its input, so markup inside a text
-                // result (e.g. "a <b>") becomes elements again.
-                ContentFormat::Markdown if text.contains('<') => {
-                    let fragment = parse_html(
-                        &format!("<html><body>{text}</body></html>"),
-                        &CompatOptions::default(),
-                    )?;
-                    let empty = HashSet::new();
-                    let body = fragment
-                        .document_element()
-                        .and_then(|html| first_descendant(&fragment, html, "body"));
-                    Ok(match body {
-                        Some(body) => crate::markdownify::Converter {
-                            dom: &fragment,
-                            dropped: &empty,
-                            clean: &str::to_owned,
-                            fragment_root: std::cell::Cell::new(None),
-                        }
-                        .convert_children(body),
-                        None => renderer.markdownify().convert_text(&text),
-                    })
+                ContentFormat::Markdown => {
+                    let clean: &dyn Fn(&str) -> String = if renderer.clean_text {
+                        &clean_text
+                    } else {
+                        &str::to_owned
+                    };
+                    markdown_from_text(&text, clean)
                 }
-                ContentFormat::Markdown => Ok(renderer.markdownify().convert_text(&text)),
                 ContentFormat::Html | ContentFormat::Text => Ok(text),
             },
             Target::Node(id) => match format {
@@ -184,6 +160,152 @@ pub fn render_elements(dom: &Dom, ids: &[NodeId], format: ContentFormat) -> Vec<
 enum Target {
     Node(NodeId),
     Text(String),
+}
+
+/// Port of `Response.markdown` (upstream `scrapling/engines/toolbelt/custom.py`).
+///
+/// Upstream always runs `Convertor._strip_noise_tags` and
+/// `Convertor._sanitize_for_ai` on a copy of the page (in both modes), then
+/// converts `element.html_content` of the page or of every `css_selector` match
+/// with markdownify and joins the chunks with a blank line. With
+/// `main_content_only`, the `<body>` element replaces the page before the
+/// cleaning, as `self.css("body").first or self` does.
+///
+/// Unlike [`convert_content`] with `main_content_only`, no element carrying the
+/// HTML `hidden` attribute is dropped here: this is the upstream pipeline
+/// itself, not the MCP extraction that deliberately extends it (D-013).
+pub fn response_markdown(
+    dom: &Dom,
+    root: NodeId,
+    css_selector: Option<&str>,
+    main_content_only: bool,
+) -> Result<String, String> {
+    let page = if main_content_only {
+        select_body(dom, root)
+    } else {
+        root
+    };
+    let dropped = sanitized_dropped(dom, page);
+    let renderer = Renderer {
+        dom,
+        root: page,
+        dropped: &dropped,
+        clean_text: true,
+    };
+    let mut chunks: Vec<String> = Vec::new();
+    let text_base = css_selector.and_then(text_base_selector);
+    match (css_selector, text_base) {
+        (None, _) => chunks.push(markdown_of_node(dom, &dropped, page)),
+        (Some(_), Some(base)) => {
+            let selections = css(dom, page, &base).map_err(|error| format!("{error:?}"))?;
+            for selection in selections {
+                if let Selection::Element(id) = selection {
+                    if renderer.is_dropped(id) {
+                        continue;
+                    }
+                    for text in renderer.text_runs(id, |_| {}) {
+                        chunks.push(markdown_from_text(&text, &str::to_owned)?);
+                    }
+                }
+            }
+        }
+        (Some(selector), None) => {
+            let selections = css(dom, page, selector).map_err(|error| format!("{error:?}"))?;
+            for selection in selections {
+                match selection {
+                    Selection::Element(id) => {
+                        if !renderer.is_dropped(id) {
+                            chunks.push(markdown_of_node(dom, &dropped, id));
+                        }
+                    }
+                    Selection::Text(text) => {
+                        chunks.push(markdown_from_text(&clean_text(&text), &str::to_owned)?)
+                    }
+                }
+            }
+        }
+    }
+    Ok(chunks.join("\n\n"))
+}
+
+/// `self.css("body").first or self`: the `<body>` element of the page, or the
+/// page itself when it has none (a Selector rooted at `<body>` matches itself).
+fn select_body(dom: &Dom, root: NodeId) -> NodeId {
+    if dom.node(root).tag == "body" {
+        return root;
+    }
+    first_descendant(dom, root, "body").unwrap_or(root)
+}
+
+/// The elements `_strip_noise_tags` and `_sanitize_for_ai` drop: noise tags at
+/// or below the page root, and every hidden element below it.
+fn sanitized_dropped(dom: &Dom, page: NodeId) -> HashSet<NodeId> {
+    let mut dropped = HashSet::new();
+    for id in dom.descendants_or_self(page) {
+        let node = dom.node(id);
+        if !node.is_element() {
+            continue;
+        }
+        if NOISE_TAGS.contains(&node.tag.as_str()) || (id != page && is_hidden_element(dom, id)) {
+            dropped.insert(id);
+        }
+    }
+    dropped
+}
+
+fn markdown_of_node(dom: &Dom, dropped: &HashSet<NodeId>, id: NodeId) -> String {
+    crate::markdownify::Converter {
+        dom,
+        dropped,
+        clean: &clean_text,
+        fragment_root: std::cell::Cell::new(None),
+    }
+    .convert_root(id)
+}
+
+/// markdownify of one text result. Upstream converts
+/// `element.html_content`, so markup inside the string becomes elements again.
+fn markdown_from_text(text: &str, clean: &dyn Fn(&str) -> String) -> Result<String, String> {
+    let empty = HashSet::new();
+    if text.contains('<') {
+        let fragment = parse_html(
+            &format!("<html><body>{text}</body></html>"),
+            &CompatOptions::default(),
+        )?;
+        if let Some(body) = fragment
+            .document_element()
+            .and_then(|html| first_descendant(&fragment, html, "body"))
+        {
+            return Ok(crate::markdownify::Converter {
+                dom: &fragment,
+                dropped: &empty,
+                clean: &str::to_owned,
+                fragment_root: std::cell::Cell::new(None),
+            }
+            .convert_children(body));
+        }
+    }
+    let dom = parse_html("<html><body></body></html>", &CompatOptions::default())?;
+    Ok(crate::markdownify::Converter {
+        dom: &dom,
+        dropped: &empty,
+        clean,
+        fragment_root: std::cell::Cell::new(None),
+    }
+    .convert_text(text))
+}
+
+/// `p::text` (or a comma-separated list of such selectors) selects text nodes;
+/// `None` when the selector also selects elements.
+fn text_base_selector(selector: &str) -> Option<String> {
+    let parts: Vec<&str> = selector.split(',').map(str::trim).collect();
+    parts.iter().all(|part| part.ends_with("::text")).then(|| {
+        parts
+            .iter()
+            .map(|part| part.trim_end_matches("::text"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 fn first_descendant(dom: &Dom, root: NodeId, tag: &str) -> Option<NodeId> {

@@ -15,6 +15,7 @@ use rustscrapling_mcp::RustScraplingMcp;
 use serde_json::{json, Map, Value};
 
 use crate::curl::{parse_cookie_string, parse_header_lines, upsert};
+use crate::logging;
 
 /// Resolve upstream's `--x/--no-x` flag pairs: the later one wins (clap
 /// `overrides_with`), otherwise the default.
@@ -211,10 +212,34 @@ fn http_arguments(
     format: &str,
 ) -> Result<Map<String, Value>, String> {
     let invalid = |message: String| error("invalid_arguments", message, "See --help");
-    let (headers, mut cookies) = parse_header_lines(&args.headers, true).map_err(invalid)?;
+    let (mut headers, mut cookies) = parse_header_lines(&args.headers, true).map_err(invalid)?;
     if let Some(raw) = &args.cookies {
         for (key, value) in parse_cookie_string(raw) {
             upsert(&mut cookies, key, value);
+        }
+    }
+    // Upstream forwards the parsed value as `json` whatever its type, so `-j 0`
+    // or `-j false` still reach the request. The pinned MCP `make_request`
+    // schema types `json` as object|array|null, so a scalar body travels
+    // already-serialized through `data` with the JSON content type, which is
+    // the same request upstream sends.
+    let mut json_body = None;
+    let mut scalar_json = None;
+    if let Some(raw) = &args.json {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|e| invalid(format!("Invalid JSON data '{raw}': {e}")))?;
+        match value {
+            Value::Null => {}
+            container @ (Value::Object(_) | Value::Array(_)) => json_body = Some(container),
+            scalar => {
+                if !headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                }
+                scalar_json = Some(scalar.to_string());
+            }
         }
     }
     let mut params = Vec::new();
@@ -240,13 +265,15 @@ fn http_arguments(
     if !params.is_empty() {
         map.insert("params".into(), object(params));
     }
-    if let Some(raw) = &args.json {
-        let value: Value = serde_json::from_str(raw)
-            .map_err(|e| invalid(format!("Invalid JSON data '{raw}': {e}")))?;
+    if let Some(value) = json_body {
         map.insert("json".into(), value);
     }
     if let Some(data) = &args.data {
         map.insert("data".into(), json!(data));
+    }
+    if let Some(body) = scalar_json {
+        // A scalar `-j` wins over `-d`, as upstream's json/data precedence does.
+        map.insert("data".into(), json!(body));
     }
     if let Some(impersonate) = &args.impersonate {
         let value = if impersonate.contains(',') {
@@ -465,6 +492,11 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
         "{}",
         json!({"schema_version":1,"saved_to":path.to_string_lossy(),"format":format,
             "chars":text.chars().count(),"status":document["status"],"url":document["url"]})
+    );
+    // Upstream `__Request_and_Save`: log.info(f"Content successfully saved to '{output_path}'")
+    logging::log(
+        logging::Level::Info,
+        format!("Content successfully saved to '{}'", path.display()),
     );
     Ok(())
 }

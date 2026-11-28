@@ -1,7 +1,7 @@
 //! MCP runtime using the integrated HTTP, extraction and CDP libraries.
 //! Every unsupported upstream option is rejected instead of silently ignored.
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -9,8 +9,8 @@ use std::{
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use rustscrapling_browser::{
-    detect_block, BrowserAction, BrowserClient, BrowserPage, ElementState, LaunchOptions,
-    LoadState, MouseButton, NetworkRecord, PageSettings, PointerTarget,
+    detect_block, BrowserAction, BrowserClient, BrowserOriginState, BrowserPage, ElementState,
+    LaunchOptions, LoadState, MouseButton, NetworkRecord, PageSettings, PointerTarget,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
 use rustscrapling_http::{
@@ -19,6 +19,9 @@ use rustscrapling_http::{
 use serde_json::{json, Map, Value};
 use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
+
+use crate::browser_state;
+use crate::session_manager::{AddOptions, SessionManager};
 
 #[derive(Debug)]
 pub struct BackendError {
@@ -29,7 +32,7 @@ pub struct BackendError {
 type Outcome = Result<CallToolResult, BackendError>;
 
 impl BackendError {
-    fn new(kind: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &str, message: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
             message: message.into(),
@@ -72,9 +75,12 @@ struct Session {
     engine: Engine,
 }
 
-const MAX_NETWORK_RECORDS: usize = 128;
-const MAX_NETWORK_BODY_BYTES: usize = 64 * 1024;
-const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 1024 * 1024;
+const MAX_NETWORK_RECORDS: usize = 1000;
+// Upstream keeps up to 1 MiB per body and 20 MiB in total (`_network.py`).
+// The CDP capture layer in `rustscrapling-browser` truncates smaller bodies
+// before they reach this history (see docs/DECISIONS.md D-022).
+const MAX_NETWORK_BODY_BYTES: usize = 1024 * 1024;
+const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 20 * 1024 * 1024;
 // MCP JSON numbers must round-trip safely through JavaScript-based clients.
 const MAX_SAFE_NETWORK_ID: u64 = (1_u64 << 53) - 1;
 
@@ -174,17 +180,45 @@ enum Engine {
 /// private, link-local, CGNAT or other internal address are refused unless
 /// listed in `allowed_internal_hosts`; HTTP redirects are forced to "safe";
 /// per-call `cdp_url` and `executable_path` are refused (the server-wide
-/// browser is used). The default (stdio, CLI, loopback HTTP) allows all.
+/// browser is used); and caller-supplied proxies are refused, because a proxy
+/// resolves the destination itself and the checked addresses would no longer
+/// be the dialled ones (D-014, D-024). The default (stdio, CLI, loopback HTTP)
+/// allows all.
 #[derive(Clone, Debug, Default)]
 pub struct NetworkPolicy {
     pub block_private: bool,
     pub allowed_internal_hosts: Vec<String>,
 }
 
+/// Server-side ceiling for one MCP HTTP call while the destination policy is
+/// on (D-024). Without it `timeout: null` means 86,400 seconds per hop, and the
+/// redirect walker can multiply that by the hop limit.
+#[derive(Clone, Copy, Debug)]
+pub struct CallLimits {
+    /// Ceiling for one hop's `timeout`, `read_timeout` and `connect_timeout`.
+    pub max_timeout: Duration,
+    /// Ceiling for the whole call, including retries and redirect hops.
+    pub max_duration: Duration,
+}
+
+impl Default for CallLimits {
+    fn default() -> Self {
+        Self {
+            // Five minutes for one response is generous for a scraping request
+            // and still bounded well below the 24-hour upstream `null`.
+            max_timeout: Duration::from_secs(120),
+            max_duration: Duration::from_secs(300),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct RuntimeBackend {
-    sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    /// Upstream `SessionManager`: the process-wide session table.
+    sessions: Mutex<SessionManager<Arc<Mutex<Session>>>>,
     policy: NetworkPolicy,
+    /// Ceilings that apply only while `policy.block_private` is on (D-024).
+    limits: CallLimits,
 }
 impl RuntimeBackend {
     pub fn new() -> Self {
@@ -198,8 +232,25 @@ impl RuntimeBackend {
         }
     }
 
+    /// Replace the server-side ceilings for exposed-mode calls. Tests shorten
+    /// them; production uses [`CallLimits::default`].
+    #[doc(hidden)]
+    pub fn with_call_limits(mut self, limits: CallLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     fn blocked(message: impl Into<String>) -> BackendError {
         BackendError::new("blocked_by_policy", message.into())
+    }
+
+    /// Hand the destination policy to the HTTP client, which enforces it at
+    /// connect time (D-014, D-023). Checking here as well keeps the error
+    /// message and hint, but the authoritative check is the one that also pins
+    /// the addresses, so DNS rebinding cannot separate them.
+    fn guard_options(&self, options: &mut HttpOptions) {
+        options.block_internal_destinations = self.policy.block_private;
+        options.allowed_internal_hosts = self.policy.allowed_internal_hosts.clone();
     }
 
     /// Refuse internal destinations when the policy asks for it.
@@ -209,17 +260,18 @@ impl RuntimeBackend {
         }
         let url = url::Url::parse(raw)
             .map_err(|_| BackendError::new("invalid_arguments", "Invalid URL"))?;
-        let host = url
-            .host_str()
-            .ok_or_else(|| BackendError::new("invalid_arguments", "URL has no host"))?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
+        // The HTTP client compares the allowlist through `normalize_host`, so
+        // this pre-check uses the same normalization (brackets, trailing dot,
+        // case) instead of its own rules (D-024).
+        let host = rustscrapling_http::normalize_host(
+            url.host_str()
+                .ok_or_else(|| BackendError::new("invalid_arguments", "URL has no host"))?,
+        );
         if self
             .policy
             .allowed_internal_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            .any(|allowed| rustscrapling_http::normalize_host(allowed) == host)
         {
             return Ok(());
         }
@@ -255,7 +307,32 @@ impl RuntimeBackend {
                 )));
             }
         }
+        // Both the URL string and the Playwright-style dictionary form reach
+        // the same launch option; refusing the argument covers both.
+        if args.get("proxy").is_some_and(|value| !value.is_null()) {
+            return Err(Self::proxy_blocked());
+        }
         Ok(())
+    }
+
+    /// Why a caller-supplied proxy is refused on an exposed server (D-024).
+    fn proxy_blocked() -> BackendError {
+        Self::blocked(
+            "proxies are disabled on network-exposed MCP servers: a caller-supplied proxy would resolve the destination itself, so the checked addresses would not be the ones dialled (start with --allow-private-network to permit proxies)",
+        )
+    }
+
+    /// Refuse a caller-supplied proxy while the destination policy is on.
+    ///
+    /// Scheme `socks5` resolves locally and would keep the pin table, but
+    /// `http`/`https`/`socks5h` resolve the destination at the proxy, so the
+    /// policy cannot hold for either. The argument is not echoed in the
+    /// refusal (D-024).
+    fn check_proxy_allowed(&self, proxy: Option<&str>) -> Result<(), BackendError> {
+        if !self.policy.block_private || proxy.is_none() {
+            return Ok(());
+        }
+        Err(Self::proxy_blocked())
     }
 
     pub async fn call(&self, name: &str, args: Map<String, Value>) -> Outcome {
@@ -294,7 +371,9 @@ impl RuntimeBackend {
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Mutex<Session>>, BackendError> {
-        self.sessions.lock().await.get(id).cloned().ok_or_else(|| {
+        self.sessions.lock().await.get(id).cloned().map_err(|_| {
+            // Upstream MCP `_get_session` wording; the registry's own
+            // message lists the available IDs for `SessionManager` callers.
             BackendError::new(
                 "session_not_found",
                 format!("Session '{id}' not found. Use list_sessions to see active sessions."),
@@ -315,65 +394,61 @@ impl RuntimeBackend {
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_owned());
         let mut sessions = self.sessions.lock().await;
-        if sessions.contains_key(&id) {
-            return Err(BackendError::new(
-                "duplicate_session",
-                format!("Session '{id}' already exists. Use a different ID or close the existing session first."),
-            ));
-        }
-        sessions.insert(
-            id.clone(),
-            Arc::new(Mutex::new(Session {
-                created_at: chrono::Utc::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
-                settings,
-                engine,
-            })),
-        );
+        // Upstream `SessionManager.add`: duplicate IDs are an error, and the
+        // first registration becomes the default session.
+        sessions
+            .add(
+                id.clone(),
+                Arc::new(Mutex::new(Session {
+                    created_at: rfc3339_micros_now(),
+                    settings,
+                    engine,
+                })),
+                AddOptions::new(),
+            )
+            .map_err(|_| {
+                BackendError::new(
+                    "duplicate_session",
+                    format!("Session '{id}' already exists. Use a different ID or close the existing session first."),
+                )
+            })?;
         Ok(structured(json!({"session_id":id,"session_type":ty})))
     }
     async fn list_sessions(&self) -> Outcome {
-        let entries: Vec<(String, Arc<Mutex<Session>>)> = self
-            .sessions
-            .lock()
-            .await
+        let sessions = self.sessions.lock().await;
+        let entries: Vec<(String, Arc<Mutex<Session>>)> = sessions
             .iter()
-            .map(|(name, s)| (name.clone(), s.clone()))
+            .map(|(name, session)| (name.to_owned(), Arc::clone(session)))
             .collect();
+        drop(sessions);
         let mut results = Vec::with_capacity(entries.len());
         for (id, entry) in entries {
             let s = entry.lock().await;
             results.push(json!({"session_id":id,"session_type":match s.engine {Engine::Http(_) => "static", _ => "stealthy"},
                 "created_at":s.created_at,"is_alive":true,"settings":s.settings}));
         }
-        // Upstream lists sessions in creation order and wraps the list as
+        // Upstream lists sessions in registration order and wraps the list as
         // `{"result": [...]}` (its declared outputSchema).
-        results.sort_by(|a, b| {
-            (a["created_at"].as_str(), a["session_id"].as_str())
-                .cmp(&(b["created_at"].as_str(), b["session_id"].as_str()))
-        });
         Ok(structured(json!({ "result": results })))
     }
     async fn close_session(&self, args: &Map<String, Value>) -> Outcome {
         let id = required(args, "session_id")?;
         let mut sessions = self.sessions.lock().await;
-        let entry = sessions.get(id).ok_or_else(|| {
-            BackendError::new(
-                "session_not_found",
-                format!("Session '{id}' not found. Use list_sessions to see active sessions."),
-            )
-        })?;
-        if Arc::strong_count(entry) > 1 {
-            return Err(BackendError::new(
-                "session_busy",
-                "Session has active operations; retry after they finish",
-            ));
+        const BUSY: &str = "Session has active operations; retry after they finish";
+        let busy = || BackendError::new("session_busy", BUSY);
+        match sessions.get(id) {
+            Ok(entry) if Arc::strong_count(entry) > 1 => return Err(busy()),
+            Ok(_) => {}
+            Err(_) => {
+                return Err(BackendError::new(
+                    "session_not_found",
+                    format!("Session '{id}' not found. Use list_sessions to see active sessions."),
+                ))
+            }
         }
-        let entry = sessions.remove(id).expect("session checked above");
+        let entry = sessions.pop(id).map_err(|_| busy())?;
         drop(sessions);
-        let session = Arc::try_unwrap(entry)
-            .map_err(|_| BackendError::new("session_busy", "Session has active operations"))?
-            .into_inner();
+        let session = Arc::try_unwrap(entry).map_err(|_| busy())?.into_inner();
         if let Engine::Browser { client, page, .. } = session.engine {
             let closed = (*page).close().await;
             (*client).shutdown().await?;
@@ -384,12 +459,50 @@ impl RuntimeBackend {
         ))
     }
 
+    /// Upstream `SessionManager.close()`: close every registered session and
+    /// reset the registry (including its `started` flag).
+    pub async fn close_all_sessions(&self) -> Outcome {
+        let drained = self.sessions.lock().await.drain();
+        let mut closed = Vec::with_capacity(drained.len());
+        let mut failure = None;
+        for (id, entry) in drained {
+            let session = match Arc::try_unwrap(entry) {
+                Ok(session) => session.into_inner(),
+                Err(_) => {
+                    // Keep closing the rest; report the first failure at the end.
+                    failure.get_or_insert_with(|| {
+                        BackendError::new(
+                            "session_busy",
+                            format!("Session '{id}' has active operations"),
+                        )
+                    });
+                    continue;
+                }
+            };
+            if let Engine::Browser { client, page, .. } = session.engine {
+                let closed_page = (*page).close().await;
+                let shutdown = (*client).shutdown().await;
+                if let Err(error) = shutdown.and(closed_page) {
+                    failure.get_or_insert_with(|| error.into());
+                }
+            }
+            closed.push(id);
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(structured(json!({"closed":closed,"count":closed.len()}))),
+        }
+    }
+
     async fn open_http(&self, args: &Map<String, Value>) -> Outcome {
         let impersonate = args
             .get("impersonate")
             .cloned()
             .unwrap_or_else(|| json!("chrome"));
         let proxy = opt_str(args, "proxy")?.map(str::to_owned);
+        // A session proxy is replayed for every later request, so it is
+        // refused under the destination policy like a per-call one (D-024).
+        self.check_proxy_allowed(proxy.as_deref())?;
         // Validate the configuration once, like upstream's session start.
         HttpClient::new(HttpOptions {
             impersonate: impersonate_profile(&impersonate)?,
@@ -597,6 +710,10 @@ impl RuntimeBackend {
                     )
                 })?,
         };
+        let timeout = self.hop_timeout(timeout);
+        // Proxies may come from the session or from this call; both reach the
+        // HTTP client through the same option (D-024).
+        self.check_proxy_allowed(proxy.as_deref())?;
         let (follow, safe) = match args.get("follow_redirects").unwrap_or(&json!("safe")) {
             // Exposed servers always validate redirect targets.
             Value::Bool(follow) => (*follow, self.policy.block_private),
@@ -638,7 +755,7 @@ impl RuntimeBackend {
                 BackendError::new("invalid_arguments", "retry_delay must be nonnegative")
             })?,
         };
-        let options = HttpOptions {
+        let mut options = HttpOptions {
             impersonate: impersonate_profile(&impersonate)?,
             stealthy_headers: stealthy,
             proxy,
@@ -661,9 +778,36 @@ impl RuntimeBackend {
             cookie_jar: session.map(|session| Arc::clone(&session.jar)),
             ..HttpOptions::default()
         };
+        self.guard_options(&mut options);
         let client = HttpClient::new(options)?;
-        let response = client.request(req).await?;
+        let response = if self.policy.block_private {
+            // One call can walk many redirect hops and retry each one; bound
+            // the whole call, not just a single hop (D-024).
+            let budget = self.limits.max_duration;
+            match tokio::time::timeout(budget, client.request(req)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(BackendError::new(
+                        "timeout",
+                        format!("request exceeded the server-side limit of {budget:?}"),
+                    ))
+                }
+            }
+        } else {
+            client.request(req).await?
+        };
         render_http(response, args)
+    }
+
+    /// Ceiling for one hop's timeout while the destination policy is on. The
+    /// upstream `timeout: null` (86,400 s) and any larger value are clamped
+    /// (D-024).
+    fn hop_timeout(&self, requested: f64) -> f64 {
+        if self.policy.block_private {
+            requested.min(self.limits.max_timeout.as_secs_f64())
+        } else {
+            requested
+        }
     }
 
     async fn browser_client(args: &Map<String, Value>) -> Result<BrowserClient, BackendError> {
@@ -770,22 +914,7 @@ impl RuntimeBackend {
                 return Err(error);
             }
         };
-        let mut settings = Map::new();
-        for key in [
-            "headless",
-            "real_chrome",
-            "timezone_id",
-            "locale",
-            "useragent",
-            "cdp_url",
-            "hide_canvas",
-            "block_webrtc",
-            "allow_webgl",
-        ] {
-            if let Some(value) = args.get(key).filter(|v| !v.is_object() && !v.is_array()) {
-                settings.insert(key.to_owned(), value.clone());
-            }
-        }
+        let settings = browser_session_settings(args)?;
         self.add_session(
             args,
             Engine::Browser {
@@ -794,7 +923,7 @@ impl RuntimeBackend {
                 last_url: None,
                 network: NetworkHistory::default(),
             },
-            Value::Object(settings),
+            settings,
             "stealthy",
         )
         .await
@@ -1011,9 +1140,28 @@ impl RuntimeBackend {
                 "Call browser_fetch before saving localStorage state",
             ));
         }
-        client.save_state_file_for_page(page, &path).await?;
+        let mut local_storage_via = "cdp";
+        match client.save_state_file_for_page(page, &path).await {
+            Ok(()) => {}
+            Err(error) if browser_state::storage_domain_unavailable(&error) => {
+                // Obscura v0.2.7 has no `DOMStorage` domain and returns no
+                // storage key for the main frame. Read the active origin's
+                // localStorage through `Runtime.evaluate` instead of failing.
+                let Some((origin, items)) = browser_state::read_local_storage(page).await? else {
+                    return Err(no_local_storage());
+                };
+                let mut state = client.save_state().await?;
+                state.origins.push(BrowserOriginState {
+                    origin,
+                    local_storage: items,
+                });
+                browser_state::write_state(&path, &state)?;
+                local_storage_via = "runtime_evaluate";
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(structured(
-            json!({"saved":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","note":"Only the active top-level origin is saved; IndexedDB is unsupported"}),
+            json!({"saved":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","local_storage_via":local_storage_via,"note":"Only the active top-level origin is saved; IndexedDB is unsupported"}),
         ))
     }
     async fn browser_load_state(&self, args: &Map<String, Value>) -> Outcome {
@@ -1026,9 +1174,56 @@ impl RuntimeBackend {
                 "Expected browser session",
             ));
         };
-        client.restore_state_file_for_page(page, &path).await?;
+        let mut local_storage_via = "cdp";
+        match client.restore_state_file_for_page(page, &path).await {
+            Ok(()) => {}
+            Err(error) if browser_state::storage_domain_unavailable(&error) => {
+                // Same fallback for the restore side: cookies through
+                // `Storage.setCookies`, localStorage through `Runtime.evaluate`.
+                let state = browser_state::read_state(&path)?;
+                if !matches!(state.version, 1 | 2)
+                    || (state.version == 1 && !state.origins.is_empty())
+                {
+                    return Err(BackendError::new(
+                        "invalid_arguments",
+                        "unsupported browser state version",
+                    ));
+                }
+                if state.origins.len() > 1 {
+                    return Err(BackendError::new(
+                        "invalid_arguments",
+                        "only one active top-level origin can be restored",
+                    ));
+                }
+                // Refuse an origin mismatch before any cookie or storage change.
+                if let Some(origin) = state.origins.first() {
+                    let Some(current) = browser_state::read_origin(page).await? else {
+                        return Err(no_local_storage());
+                    };
+                    if current != origin.origin {
+                        return Err(BackendError::new(
+                            "invalid_arguments",
+                            "saved localStorage origin differs from the current page origin",
+                        ));
+                    }
+                }
+                let mut cookies = state.clone();
+                cookies.origins.clear();
+                client.restore_state(&cookies).await?;
+                if let Some(origin) = state.origins.first() {
+                    browser_state::replace_local_storage(
+                        page,
+                        &origin.origin,
+                        &origin.local_storage,
+                    )
+                    .await?;
+                }
+                local_storage_via = "runtime_evaluate";
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(structured(
-            json!({"loaded":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","note":"v1 files restore cookies only; IndexedDB is unsupported; reload page to use restored state"}),
+            json!({"loaded":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","local_storage_via":local_storage_via,"note":"v1 files restore cookies only; IndexedDB is unsupported; reload page to use restored state"}),
         ))
     }
     async fn browser_screenshot(&self, args: &Map<String, Value>) -> Outcome {
@@ -1296,6 +1491,15 @@ fn network_info(id: u64, record: &NetworkRecord) -> Value {
         "resource_type": record.resource_type.as_deref().unwrap_or("other").to_ascii_lowercase(),
         "status": record.status.unwrap_or(0),
     })
+}
+
+/// Upstream `save_state`/`load_state` need an HTTP(S) document; Playwright
+/// reports the same condition for an unopened or non-HTTP page.
+fn no_local_storage() -> BackendError {
+    BackendError::new(
+        "invalid_arguments",
+        "localStorage requires an HTTP(S) top-level page",
+    )
 }
 
 /// State is a credential-bearing file. MCP callers can address only a safe
@@ -1898,6 +2102,31 @@ fn structured(value: Value) -> CallToolResult {
 fn text(value: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(value)])
 }
+
+/// Upstream `_session_settings` for a browser session: a session that connected
+/// over CDP reports no settings at all, so the endpoint — which may carry a
+/// token in its query — is never echoed back through `list_sessions`.
+fn browser_session_settings(args: &Map<String, Value>) -> Result<Value, BackendError> {
+    let mut settings = Map::new();
+    if opt_str(args, "cdp_url")?.is_none() {
+        for key in [
+            "headless",
+            "real_chrome",
+            "timezone_id",
+            "locale",
+            "useragent",
+            "hide_canvas",
+            "block_webrtc",
+            "allow_webgl",
+        ] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_object() && !v.is_array()) {
+                settings.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
 fn render_http(response: HttpResponse, args: &Map<String, Value>) -> Outcome {
     let (body, _charset) = decode_body(&response.headers, &response.body, &response.final_url);
     let content = render_args(&body, args)?;
@@ -1953,6 +2182,53 @@ fn render_chunks(
         })
         .collect())
 }
+/// Upstream `SessionEntry.created_at` (`scrapling/core/ai/server.py`) is
+/// `datetime.now(timezone.utc).isoformat()`: an ISO 8601 UTC timestamp with
+/// microsecond precision. The crate no longer depends on `chrono`, so the same
+/// shape is formatted straight from the system clock.
+fn rfc3339_micros_now() -> String {
+    rfc3339_micros(std::time::SystemTime::now())
+}
+
+fn rfc3339_micros(at: std::time::SystemTime) -> String {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let days = i64::try_from(since.as_secs() / 86_400).unwrap_or(i64::MAX);
+    let seconds_of_day = since.as_secs() % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}+00:00",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+        since.subsec_micros()
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: turn days since 1970-01-01 into a
+/// proleptic Gregorian date, without a calendar dependency.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = u32::try_from(day_of_year - (153 * month_index + 2) / 5 + 1).unwrap_or(1);
+    let month = u32::try_from(if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    })
+    .unwrap_or(1);
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 fn check_challenge(body: &str, status: Option<u16>) -> Result<(), BackendError> {
     if let Some(kind) = detect_block(body, status, &BTreeMap::new()) {
         return Err(BackendError::new(
@@ -2238,41 +2514,52 @@ mod network_tests {
     #[test]
     fn request_ids_never_shift_and_eviction_count_is_exact() {
         let mut history = NetworkHistory::default();
-        for index in 0..140 {
+        // Upstream keeps 1000 records (`_network.py`), so overflow starts at 1001.
+        for index in 0..MAX_NETWORK_RECORDS + 12 {
             history.append([record(index, None)]).unwrap();
         }
-        assert_eq!(history.entries.len(), 128);
+        assert_eq!(history.entries.len(), MAX_NETWORK_RECORDS);
         assert_eq!(history.dropped_count, 12);
         assert_eq!(history.entries.front().unwrap().id, 13);
-        assert_eq!(history.entries.back().unwrap().id, 140);
+        assert_eq!(
+            history.entries.back().unwrap().id,
+            (MAX_NETWORK_RECORDS + 12) as u64
+        );
         assert!(history.get(1).is_none());
         assert_eq!(
             history.get(13).unwrap().request_id.as_deref(),
             Some("cdp-12")
         );
-        history.append([record(140, None)]).unwrap();
+        history
+            .append([record(MAX_NETWORK_RECORDS + 12, None)])
+            .unwrap();
         assert_eq!(history.entries.front().unwrap().id, 14);
-        assert_eq!(history.entries.back().unwrap().id, 141);
+        assert_eq!(
+            history.entries.back().unwrap().id,
+            (MAX_NETWORK_RECORDS + 13) as u64
+        );
         assert_eq!(history.dropped_count, 13);
     }
 
     #[test]
     fn total_body_limit_is_enforced_without_reassigning_ids() {
         let mut history = NetworkHistory::default();
-        for index in 0..20 {
-            history
-                .append([record(index, Some("x".repeat(64 * 1024)))])
-                .unwrap();
+        // A body at the per-record limit is kept; the 20 MiB total is upstream's
+        // `MAX_TOTAL_BODY_BYTES`, so 22 MiB of bodies evicts the oldest two.
+        let body = "x".repeat(MAX_NETWORK_BODY_BYTES);
+        for index in 0..22 {
+            history.append([record(index, Some(body.clone()))]).unwrap();
         }
-        assert_eq!(history.body_bytes, 1024 * 1024);
-        assert_eq!(history.entries.len(), 16);
-        assert_eq!(history.dropped_count, 4);
-        assert_eq!(history.entries.front().unwrap().id, 5);
+        assert_eq!(history.body_bytes, MAX_NETWORK_TOTAL_BODY_BYTES);
+        assert_eq!(history.entries.len(), 20);
+        assert_eq!(history.dropped_count, 2);
+        assert_eq!(history.entries.front().unwrap().id, 3);
         history
-            .append([record(20, Some("x".repeat(MAX_NETWORK_BODY_BYTES + 1)))])
+            .append([record(22, Some("x".repeat(MAX_NETWORK_BODY_BYTES + 1)))])
             .unwrap();
-        assert_eq!(history.body_bytes, 1024 * 1024);
-        assert!(history.get(21).unwrap().body.is_none());
+        assert_eq!(history.entries.len(), 21);
+        assert_eq!(history.body_bytes, MAX_NETWORK_TOTAL_BODY_BYTES);
+        assert!(history.get(23).unwrap().body.is_none());
     }
 
     #[test]
@@ -2336,5 +2623,131 @@ mod network_tests {
             assert!(network_integer(args.as_object().unwrap(), "limit", Some(50), 1, 200).is_err());
         }
         assert!(network_integer(&Map::new(), "request_id", None, 1, MAX_SAFE_NETWORK_ID).is_err());
+    }
+}
+
+#[cfg(test)]
+mod destination_policy_tests {
+    use super::{browser_session_settings, CallLimits, NetworkPolicy, RuntimeBackend};
+    use rustscrapling_http::HttpOptions;
+    use serde_json::json;
+    use std::time::Duration;
+
+    /// The policy has to reach the HTTP client, which is what enforces it at
+    /// connect time and pins the checked addresses (D-014, D-023).
+    #[test]
+    fn the_destination_policy_reaches_the_http_client() {
+        let mut options = HttpOptions::default();
+        RuntimeBackend::new().guard_options(&mut options);
+        assert!(!options.block_internal_destinations);
+        assert!(options.allowed_internal_hosts.is_empty());
+
+        let exposed = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: vec!["internal.example".into()],
+        });
+        let mut options = HttpOptions::default();
+        exposed.guard_options(&mut options);
+        assert!(options.block_internal_destinations);
+        assert_eq!(
+            options.allowed_internal_hosts,
+            vec!["internal.example".to_owned()]
+        );
+    }
+
+    /// Upstream `_session_settings`: a CDP session reports no settings, so a
+    /// token in the endpoint query is never echoed by `list_sessions`.
+    #[test]
+    fn cdp_sessions_report_no_settings_and_never_echo_the_endpoint() {
+        let cdp = json!({
+            "session_id": "s",
+            "cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc?token=TOKEN",
+            "locale": "de-DE"
+        });
+        let args = cdp.as_object().unwrap();
+        assert_eq!(browser_session_settings(args).unwrap(), json!({}));
+
+        let local = json!({"session_id": "s", "locale": "de-DE", "headless": false});
+        let args = local.as_object().unwrap();
+        let settings = browser_session_settings(args).unwrap();
+        assert_eq!(settings["locale"], json!("de-DE"));
+        assert_eq!(settings["headless"], json!(false));
+        assert!(settings.get("cdp_url").is_none());
+    }
+
+    /// D-024: an exposed server caps `timeout` (upstream `timeout: null` is
+    /// 86,400 s) and the whole call at finite server-side values.
+    #[test]
+    fn exposed_calls_have_server_side_time_limits() {
+        let limits = CallLimits::default();
+        assert!(limits.max_timeout <= Duration::from_secs(120), "{limits:?}");
+        assert!(
+            limits.max_duration <= Duration::from_secs(300),
+            "{limits:?}"
+        );
+        assert!(limits.max_timeout <= limits.max_duration, "{limits:?}");
+
+        let exposed = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: Vec::new(),
+        });
+        assert_eq!(
+            exposed.hop_timeout(86_400.0),
+            limits.max_timeout.as_secs_f64()
+        );
+        assert_eq!(exposed.hop_timeout(5.0), 5.0);
+        // The default policy keeps the upstream `null` value.
+        assert_eq!(RuntimeBackend::new().hop_timeout(86_400.0), 86_400.0);
+    }
+
+    /// D-024: the pre-check compares the allowlist through `normalize_host`, so
+    /// a configured trailing dot or IPv6 brackets name the same host as the
+    /// URL does.
+    #[tokio::test]
+    async fn the_allowlist_uses_the_shared_host_normalization() {
+        let backend = RuntimeBackend::with_policy(NetworkPolicy {
+            block_private: true,
+            allowed_internal_hosts: vec!["127.0.0.1.".into(), "[::1]".into()],
+        });
+        assert!(backend.check_destination("http://127.0.0.1/").await.is_ok());
+        assert!(backend.check_destination("http://[::1]/").await.is_ok());
+        assert!(backend.check_destination("http://10.0.0.1/").await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::{civil_from_days, rfc3339_micros};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn created_at_matches_the_upstream_isoformat_shape() {
+        // `datetime.fromtimestamp(0, timezone.utc).isoformat()` is
+        // "1970-01-01T00:00:00+00:00"; the MCP entry keeps microseconds, so the
+        // fractional part is always present here.
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000000+00:00"
+        );
+        let leap = UNIX_EPOCH + Duration::new(1_709_164_800, 123_456_000);
+        assert_eq!(rfc3339_micros(leap), "2024-02-29T00:00:00.123456+00:00");
+        // Last second of a non-leap year, and the first second of the next one.
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_199, 999_999_000)),
+            "2023-12-31T23:59:59.999999+00:00"
+        );
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_200, 0)),
+            "2024-01-01T00:00:00.000000+00:00"
+        );
+    }
+
+    #[test]
+    fn civil_dates_cover_century_leap_rules() {
+        // 2000-03-01 is cycle day 11017; 2100 is not a leap year.
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
     }
 }

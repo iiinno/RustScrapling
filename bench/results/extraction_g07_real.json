@@ -1,0 +1,1411 @@
+{
+ "schema_version": 1,
+ "generated_by": "bench/eval_extraction.py --real",
+ "binaries": {
+  "rust": "target/release/rustscrapling",
+  "upstream": "upstream-scrapling"
+ },
+ "rules": {
+  "eval_words": "content tokens of the profile body element minus site chrome (landmarks, invisible elements, script/style/template/form, CHROME_WORDS names) minus function words; tokenizer is NFKC, lower case, [a-z0-9]+ of length >= 3 and overlapping CJK bigrams",
+  "retention_threshold": 0.95,
+  "char_rule": "each candidate's characters must not exceed upstream main_content_only; gated for rust-extract, reported for the Convertor port (D-018)",
+  "leak_rule": "no 6-token shingle of script/style/template/invisible text may reappear in an output unless it also occurs in the text a reader can see (navigation included) or at least half of its words are visible there; the Convertor port is additionally checked on the HTML hidden attribute (D-013)",
+  "collapsed_disclosure": "a closed <details> shows only its summary, so neither the reference text nor the extractor keeps its body (Plan 7.1, D-018)"
+ },
+ "pages": [
+  {
+   "page": "wiki-en-hydrology",
+   "url": "https://en.wikipedia.org/api/rest_v1/page/html/Hydrology",
+   "category": "article",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 317523,
+   "body_chars": 32626,
+   "eval_tokens": 1273,
+   "upstream": {
+    "chars": 37501,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 37501,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 30886,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-sonnet",
+   "url": "https://en.wikipedia.org/api/rest_v1/page/html/Sonnet",
+   "category": "article",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 448254,
+   "body_chars": 72250,
+   "eval_tokens": 2995,
+   "upstream": {
+    "chars": 72758,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 72758,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 68731,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-roman-aqueduct",
+   "url": "https://en.wikipedia.org/api/rest_v1/page/html/Roman_aqueduct",
+   "category": "article",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 297473,
+   "body_chars": 64571,
+   "eval_tokens": 2528,
+   "upstream": {
+    "chars": 67507,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 67507,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 62551,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-lighthouse",
+   "url": "https://en.wikipedia.org/api/rest_v1/page/html/Lighthouse",
+   "category": "article",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 269266,
+   "body_chars": 38207,
+   "eval_tokens": 1647,
+   "upstream": {
+    "chars": 39034,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 39034,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 36780,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-bookbinding",
+   "url": "https://en.wikipedia.org/api/rest_v1/page/html/Bookbinding",
+   "category": "article",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 353298,
+   "body_chars": 55644,
+   "eval_tokens": 2049,
+   "upstream": {
+    "chars": 58647,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 58647,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 53519,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-ja-chado",
+   "url": "https://ja.wikipedia.org/api/rest_v1/page/html/茶道",
+   "category": "japanese",
+   "lang": "ja",
+   "license": "CC BY-SA 4.0",
+   "bytes": 322171,
+   "body_chars": 16671,
+   "eval_tokens": 4713,
+   "upstream": {
+    "chars": 20236,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 20236,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 18922,
+    "eval_retention": 0.9981,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-ja-toudai",
+   "url": "https://ja.wikipedia.org/api/rest_v1/page/html/灯台",
+   "category": "japanese",
+   "lang": "ja",
+   "license": "CC BY-SA 4.0",
+   "bytes": 155992,
+   "body_chars": 8322,
+   "eval_tokens": 2407,
+   "upstream": {
+    "chars": 9125,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 9125,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 8492,
+    "eval_retention": 0.9967,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-ja-kinKon",
+   "url": "https://ja.wikipedia.org/api/rest_v1/page/html/菌根",
+   "category": "japanese",
+   "lang": "ja",
+   "license": "CC BY-SA 4.0",
+   "bytes": 503554,
+   "body_chars": 30678,
+   "eval_tokens": 3894,
+   "upstream": {
+    "chars": 29005,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 29005,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 26704,
+    "eval_retention": 0.9969,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-ja-romen-densha",
+   "url": "https://ja.wikipedia.org/api/rest_v1/page/html/路面電車",
+   "category": "japanese",
+   "lang": "ja",
+   "license": "CC BY-SA 4.0",
+   "bytes": 303781,
+   "body_chars": 18991,
+   "eval_tokens": 4637,
+   "upstream": {
+    "chars": 21289,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 21289,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 19698,
+    "eval_retention": 0.997,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-de-buchdruck",
+   "url": "https://de.wikipedia.org/api/rest_v1/page/html/Buchdruck",
+   "category": "article",
+   "lang": "de",
+   "license": "CC BY-SA 4.0",
+   "bytes": 84926,
+   "body_chars": 28019,
+   "eval_tokens": 1630,
+   "upstream": {
+    "chars": 27579,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 27579,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 27215,
+    "eval_retention": 0.9994,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-fr-pont-du-gard",
+   "url": "https://fr.wikipedia.org/api/rest_v1/page/html/Pont_du_Gard",
+   "category": "article",
+   "lang": "fr",
+   "license": "CC BY-SA 4.0",
+   "bytes": 288730,
+   "body_chars": 29635,
+   "eval_tokens": 1431,
+   "upstream": {
+    "chars": 37733,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 37733,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 37258,
+    "eval_retention": 0.9965,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-talk-river",
+   "url": "https://en.wikipedia.org/wiki/Talk:River",
+   "category": "forum",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 213491,
+   "body_chars": 10936,
+   "eval_tokens": 476,
+   "upstream": {
+    "chars": 13281,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 13281,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 11515,
+    "eval_retention": 0.9979,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-list-chemical-elements",
+   "url": "https://en.wikipedia.org/wiki/List_of_chemical_elements",
+   "category": "table",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 494732,
+   "body_chars": 9872,
+   "eval_tokens": 561,
+   "upstream": {
+    "chars": 25361,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 25361,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 20695,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-en-current-events",
+   "url": "https://en.wikipedia.org/wiki/Portal:Current_events",
+   "category": "news",
+   "lang": "en",
+   "license": "CC BY-SA 4.0",
+   "bytes": 441749,
+   "body_chars": 30972,
+   "eval_tokens": 1453,
+   "upstream": {
+    "chars": 40931,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 40931,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 29406,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "wiki-ja-current-events",
+   "url": "https://ja.wikipedia.org/wiki/Portal:最近の出来事",
+   "category": "news",
+   "lang": "ja",
+   "license": "CC BY-SA 4.0",
+   "bytes": 324388,
+   "body_chars": 11268,
+   "eval_tokens": 2698,
+   "upstream": {
+    "chars": 13955,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 13955,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 10286,
+    "eval_retention": 0.9926,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-asyncio-task",
+   "url": "https://docs.python.org/3/library/asyncio-task.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 177213,
+   "body_chars": 48563,
+   "eval_tokens": 746,
+   "upstream": {
+    "chars": 46000,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 46000,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 42573,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-json",
+   "url": "https://docs.python.org/3/library/json.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 116296,
+   "body_chars": 27537,
+   "eval_tokens": 580,
+   "upstream": {
+    "chars": 27343,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 27343,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 24603,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-tutorial-classes",
+   "url": "https://docs.python.org/3/tutorial/classes.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 108354,
+   "body_chars": 36571,
+   "eval_tokens": 840,
+   "upstream": {
+    "chars": 36114,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 36114,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 33166,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-howto-unicode",
+   "url": "https://docs.python.org/3/howto/unicode.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 85524,
+   "body_chars": 30160,
+   "eval_tokens": 971,
+   "upstream": {
+    "chars": 30480,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 30480,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 28064,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-dataclasses",
+   "url": "https://docs.python.org/3/library/dataclasses.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 134939,
+   "body_chars": 32320,
+   "eval_tokens": 522,
+   "upstream": {
+    "chars": 30978,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 30978,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 28415,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-library-index",
+   "url": "https://docs.python.org/3/library/index.html",
+   "category": "listing",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 74036,
+   "body_chars": 13566,
+   "eval_tokens": 701,
+   "upstream": {
+    "chars": 13617,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 13617,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 12604,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "python-whatsnew-313",
+   "url": "https://docs.python.org/3/whatsnew/3.13.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "PSF-2.0 (documentation)",
+   "bytes": 510258,
+   "body_chars": 122932,
+   "eval_tokens": 2783,
+   "upstream": {
+    "chars": 119997,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 119997,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 114440,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "rust-book-ownership",
+   "url": "https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "MIT OR Apache-2.0",
+   "bytes": 55998,
+   "body_chars": 25007,
+   "eval_tokens": 653,
+   "upstream": {
+    "chars": 24664,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 24664,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 24526,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "rust-book-traits",
+   "url": "https://doc.rust-lang.org/book/ch10-02-traits.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "MIT OR Apache-2.0",
+   "bytes": 55368,
+   "body_chars": 22173,
+   "eval_tokens": 398,
+   "upstream": {
+    "chars": 21092,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 21092,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 20931,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "rust-book-strings",
+   "url": "https://doc.rust-lang.org/book/ch08-02-strings.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "MIT OR Apache-2.0",
+   "bytes": 49822,
+   "body_chars": 18514,
+   "eval_tokens": 525,
+   "upstream": {
+    "chars": 18234,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 18234,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 18108,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "rust-reference-types",
+   "url": "https://doc.rust-lang.org/reference/types.html",
+   "category": "table",
+   "lang": "en",
+   "license": "MIT OR Apache-2.0",
+   "bytes": 53615,
+   "body_chars": 3907,
+   "eval_tokens": 158,
+   "upstream": {
+    "chars": 3640,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 3640,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 3515,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "cargo-guide",
+   "url": "https://doc.rust-lang.org/cargo/guide/",
+   "category": "listing",
+   "lang": "en",
+   "license": "MIT OR Apache-2.0",
+   "bytes": 24312,
+   "body_chars": 346,
+   "eval_tokens": 29,
+   "upstream": {
+    "chars": 529,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 529,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 499,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "mdn-css-grid-layout",
+   "url": "https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_grid_layout",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "CC BY-SA 2.5",
+   "bytes": 333119,
+   "body_chars": 4205,
+   "eval_tokens": 176,
+   "upstream": {
+    "chars": 28620,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 28623,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": false
+   },
+   "rust-extract": {
+    "chars": 4361,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "mdn-fetch-api",
+   "url": "https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "CC BY-SA 2.5",
+   "bytes": 153349,
+   "body_chars": 2796,
+   "eval_tokens": 117,
+   "upstream": {
+    "chars": 5328,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 5334,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": false
+   },
+   "rust-extract": {
+    "chars": 2737,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "mdn-http-get",
+   "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods/GET",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "CC BY-SA 2.5",
+   "bytes": 214157,
+   "body_chars": 1392,
+   "eval_tokens": 80,
+   "upstream": {
+    "chars": 11504,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 11510,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": false
+   },
+   "rust-extract": {
+    "chars": 1771,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "mdn-ja-array-map",
+   "url": "https://developer.mozilla.org/ja/docs/Web/JavaScript/Reference/Global_Objects/Array/map",
+   "category": "japanese",
+   "lang": "ja",
+   "license": "CC BY-SA 2.5",
+   "bytes": 199864,
+   "body_chars": 6399,
+   "eval_tokens": 818,
+   "upstream": {
+    "chars": 9266,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 9272,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": false
+   },
+   "rust-extract": {
+    "chars": 6069,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "rfc7519-jwt",
+   "url": "https://www.rfc-editor.org/rfc/rfc7519.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "IETF Trust BSD-style (RFC 7519)",
+   "bytes": 83832,
+   "body_chars": 0,
+   "eval_tokens": 0,
+   "upstream": {
+    "chars": 56466,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 56466,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 55313,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "rfc6750-oauth-bearer",
+   "url": "https://www.rfc-editor.org/rfc/rfc6750.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "IETF Trust BSD-style (RFC 6750)",
+   "bytes": 50278,
+   "body_chars": 0,
+   "eval_tokens": 0,
+   "upstream": {
+    "chars": 34642,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 34642,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 33906,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "pypi-requests",
+   "url": "https://pypi.org/project/requests/",
+   "category": "product",
+   "lang": "en",
+   "license": "Apache-2.0 (project description); PyPI terms allow retrieval",
+   "bytes": 334197,
+   "body_chars": 2017,
+   "eval_tokens": 135,
+   "upstream": {
+    "chars": 20806,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 20806,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 14838,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "pypi-httpx",
+   "url": "https://pypi.org/project/httpx/",
+   "category": "product",
+   "lang": "en",
+   "license": "BSD-3-Clause (project description); PyPI terms allow retrieval",
+   "bytes": 3038,
+   "body_chars": 221,
+   "eval_tokens": 18,
+   "upstream": {
+    "chars": 211,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 211,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 209,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "pypi-numpy",
+   "url": "https://pypi.org/project/numpy/",
+   "category": "product",
+   "lang": "en",
+   "license": "BSD-3-Clause (project description); PyPI terms allow retrieval",
+   "bytes": 3038,
+   "body_chars": 221,
+   "eval_tokens": 18,
+   "upstream": {
+    "chars": 211,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 211,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 209,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "usgs-earthquake-hazards",
+   "url": "https://www.usgs.gov/programs/earthquake-hazards",
+   "category": "gov",
+   "lang": "en",
+   "license": "Public domain (17 USC 105)",
+   "bytes": 155329,
+   "body_chars": 18733,
+   "eval_tokens": 366,
+   "upstream": {
+    "chars": 13646,
+    "eval_retention": 1.0,
+    "hidden_shingles": 162,
+    "hidden_attribute_shingles": 162
+   },
+   "rust-convertor": {
+    "chars": 11064,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 8858,
+    "eval_retention": 0.9973,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "stat-go-jp-kokusei-2020",
+   "url": "https://www.stat.go.jp/data/kokusei/2020/index.html",
+   "category": "gov",
+   "lang": "ja",
+   "license": "政府標準利用規約(第2.0版) ≒ CC BY 4.0",
+   "bytes": 16334,
+   "body_chars": 2657,
+   "eval_tokens": 18,
+   "upstream": {
+    "chars": 2353,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 2353,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 1072,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "jma-home",
+   "url": "https://www.jma.go.jp/jma/index.html",
+   "category": "gov",
+   "lang": "ja",
+   "license": "政府標準利用規約(第2.0版) ≒ CC BY 4.0",
+   "bytes": 15422,
+   "body_chars": 690,
+   "eval_tokens": 214,
+   "upstream": {
+    "chars": 722,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 722,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 434,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "mlit-home",
+   "url": "https://www.mlit.go.jp/",
+   "category": "gov",
+   "lang": "ja",
+   "license": "政府標準利用規約(第2.0版) ≒ CC BY 4.0",
+   "bytes": 59114,
+   "body_chars": 14228,
+   "eval_tokens": 1037,
+   "upstream": {
+    "chars": 4203,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 4203,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 4170,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "env-home",
+   "url": "https://www.env.go.jp/",
+   "category": "gov",
+   "lang": "ja",
+   "license": "政府標準利用規約(第2.0版) ≒ CC BY 4.0",
+   "bytes": 62815,
+   "body_chars": 4912,
+   "eval_tokens": 461,
+   "upstream": {
+    "chars": 2577,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 2577,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 980,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "sqlite-about",
+   "url": "https://www.sqlite.org/about.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "Public domain",
+   "bytes": 9204,
+   "body_chars": 4220,
+   "eval_tokens": 251,
+   "upstream": {
+    "chars": 4206,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 4206,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 4151,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "lua-about",
+   "url": "https://www.lua.org/about.html",
+   "category": "techdoc",
+   "lang": "en",
+   "license": "MIT (Lua)",
+   "bytes": 8919,
+   "body_chars": 5674,
+   "eval_tokens": 350,
+   "upstream": {
+    "chars": 5527,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 5527,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 5510,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "postgresql-about",
+   "url": "https://www.postgresql.org/about/",
+   "category": "product",
+   "lang": "en",
+   "license": "PostgreSQL License",
+   "bytes": 16955,
+   "body_chars": 9044,
+   "eval_tokens": 444,
+   "upstream": {
+    "chars": 6985,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 6985,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 6572,
+    "eval_retention": 0.9617,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  },
+  {
+   "page": "kernel-org-home",
+   "url": "https://www.kernel.org/",
+   "category": "listing",
+   "lang": "en",
+   "license": "GPL-2.0 (site documentation)",
+   "bytes": 20436,
+   "body_chars": 3228,
+   "eval_tokens": 31,
+   "upstream": {
+    "chars": 1660,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0
+   },
+   "rust-convertor": {
+    "chars": 1660,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   },
+   "rust-extract": {
+    "chars": 1056,
+    "eval_retention": 1.0,
+    "hidden_shingles": 0,
+    "hidden_attribute_shingles": 0,
+    "chars_le_upstream": true
+   }
+  }
+ ],
+ "summary": {
+  "pages": 45,
+  "categories": {
+   "article": 7,
+   "japanese": 5,
+   "forum": 1,
+   "table": 2,
+   "news": 2,
+   "techdoc": 16,
+   "listing": 3,
+   "product": 4,
+   "gov": 5
+  },
+  "upstream": {
+   "min_eval_retention": 1.0,
+   "mean_eval_retention": 1.0,
+   "total_chars": 1095563,
+   "pages_with_hidden_leaks": 1,
+   "pages_with_hidden_attribute_leaks": 1
+  },
+  "rust-convertor": {
+   "min_eval_retention": 1.0,
+   "mean_eval_retention": 1.0,
+   "total_chars": 1093002,
+   "pages_with_hidden_leaks": 0,
+   "pages_with_hidden_attribute_leaks": 0,
+   "pages_chars_le_upstream": 41,
+   "pages_chars_gt_upstream": 4,
+   "chars_gated": false
+  },
+  "rust-extract": {
+   "min_eval_retention": 0.9617,
+   "mean_eval_retention": 0.9985,
+   "total_chars": 966318,
+   "pages_with_hidden_leaks": 0,
+   "pages_with_hidden_attribute_leaks": 0,
+   "pages_chars_le_upstream": 45,
+   "pages_chars_gt_upstream": 0,
+   "chars_gated": true
+  },
+  "violations": 0
+ },
+ "violations": [],
+ "verdict": "PASS"
+}

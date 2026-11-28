@@ -32,7 +32,7 @@
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::on_error_receives_fetch_and_parse_failures",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_ends_the_crawl_immediately"
       ],
-      "notes": "キュー消化・コールバック・on_error・停止を CrawlSummary で返す。本家の CrawlStats 全項目ではなく CrawlSummary の部分集合。"
+      "notes": "キュー消化・コールバック・on_error・停止を CrawlSummary で返す。CrawlStats のカウンタは共有 CrawlStats が更新し、終了時に CrawlSummary へ写す。中断された実行中リクエストはチェックポイントに残り、再開時に再取得される(at-least-once、D-019)。"
     },
     {
       "kind": "method",
@@ -58,16 +58,22 @@
     {
       "kind": "method",
       "id": "LinkExtractor.extract",
-      "level": "partial",
+      "level": "verified",
       "rust": "rustscrapling_spider::LinkExtractor::extract / extract_limited",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_extracts_default_tags_and_skips_binary_links",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_applies_allow_deny_and_domains",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_canonicalizes_strips_and_dedupes",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_custom_tags_attrs_and_extension_set",
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_selectors_are_unsupported"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_selectors_scope_the_document",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_css_scopes_extraction",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_xpath_scopes_extraction",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_matches_the_link_itself",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_container_and_link_keep_order_without_duplicates",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_matching_nothing_extracts_nothing",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::link_extractor_restrict_rejects_invalid_expressions"
       ],
-      "notes": "allow/deny/allow_domains/deny_domains/tags/attrs/canonicalize/strip/keep_fragment/deny_extensions/process/重複排除は本家どおり。restrict_css/restrict_xpath はセレクタエンジンを依存に加えない方針のため SpiderFetchError::Unsupported を返す(部分)。"
+      "notes": "allow/deny/allow_domains/deny_domains/restrict_css/restrict_xpath/tags/attrs/canonicalize/strip/keep_fragment/deny_extensions/process/重複排除/出現順は本家どおり。restrict は rustscrapling-select の CSS/XPath で範囲を絞り、一致0件なら抽出0件、不正式は SpiderFetchError::InvalidRequest。"
     },
     {
       "kind": "method",
@@ -83,12 +89,14 @@
     {
       "kind": "method",
       "id": "Request.__init__",
-      "level": "partial",
-      "rust": "rustscrapling_spider::SpiderRequest::new + callback/meta/priority/dont_filter/method/header/body/cookie/retry_count",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SpiderRequest::new + sid/param/session_kwarg/json/data/form/callback/meta/priority/dont_filter/method/header/body/cookie/retry_count",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_constructor_defaults_and_builders"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_constructor_defaults_and_builders",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_body_helpers_match_upstream_data_and_json",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_copy_is_independent_and_keeps_retry_state"
       ],
-      "notes": "url/callback/priority/dont_filter/meta/_retry_count を再現。sid と proxy/timeout などのセッション引数はセッション管理を持たないため無い(部分)。"
+      "notes": "url/sid/callback/priority/dont_filter/meta/_retry_count と、本家 `_session_kwargs` に当たる `session_kwargs`・`params` を再現する。`data`/`json` は body に畳み、本家と同じ指紋の意味になる。差: `_fp` キャッシュは持たず毎回計算、`session_kwargs` の解釈はセッション対応 Fetcher の責務(`AutoFetcher` は型付きエラーで拒否)、`data=` は dict ではなく form ペアかバイト列を取る。"
     },
     {
       "kind": "method",
@@ -113,13 +121,16 @@
     {
       "kind": "method",
       "id": "Request.update_fingerprint",
-      "level": "partial",
+      "level": "verified",
       "rust": "rustscrapling_spider::SpiderRequest::update_fingerprint(FingerprintOptions)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_fingerprint_is_deterministic_and_configurable",
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_fingerprint_headers_are_case_insensitive_in_name_only"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_fingerprint_headers_are_case_insensitive_in_name_only",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_fingerprint_includes_params",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_fingerprint_preserves_falsy_json_bodies",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::request_fingerprint_include_kwargs_uses_session_arguments"
       ],
-      "notes": "sid/body/method/canonicalize 済み URL を基本に、include_kwargs で cookies+meta、include_headers で小文字化ヘッダ名+値、keep_fragments でフラグメントを加える。ダイジェストは blake3 32byte hex で _fp キャッシュはしない(部分)。params/json/proxy は Request 側に該当引数が無い。"
+      "notes": "入力は本家と同じ: sid、body(data/json)、method、params を畳んだ canonical URL、include_kwargs で data/json 以外のセッション引数(+cookies/headers/params)、include_headers で小文字化したヘッダ名と値、keep_fragments。meta は本家同様に指紋へ入らない。差: ダイジェストは blake3 32byte hex(本家は SHA1 20byte)で、`_fp` キャッシュはしない(要求を直列化可能な状態のまま保つ)。"
     },
     {
       "kind": "method",
@@ -240,12 +251,13 @@
       "kind": "method",
       "id": "Spider.__init__",
       "level": "partial",
-      "rust": "rustscrapling_spider::CrawlSpec (+ CrawlSpec::from_toml / validate)",
+      "rust": "rustscrapling_spider::TemplateBase::new (+ CrawlSpec の crawldir/同時実行数/再試行)",
       "tests": [
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::spider_init_requires_a_name_and_registers_sessions",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_spec_initialization_configures_bounds_and_checkpoints",
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::start_urls_seed_depth_zero_requests"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_init_and_configure_sessions"
       ],
-      "notes": "crawldir・interval・同時実行数・再試行回数の設定と初期検証を CrawlSpec が担う。spider 名・ロガー・セッション構成は持たない(部分)。"
+      "notes": "名前必須(本家と同じ `must have a name`)、crawldir、`configure_sessions` の登録結果、レベル別ログ件数(`LogCounterHandler` 相当)を実装・試験済み。残る差は2点: ロガー実体(コンソール/ファイルハンドラ・フォーマッタ)を持たず件数のみ、`interval`(定期保存の間隔)は設定できずチェックポイントは毎バッチ保存(本家の既定300秒より高頻度)。"
     },
     {
       "kind": "method",
@@ -337,20 +349,32 @@
     {
       "kind": "method",
       "id": "Spider.configure_sessions",
-      "level": "unsupported",
-      "rust": "なし (Fetcher トレイトを 1 つ渡す)",
-      "tests": [],
-      "notes": "本家は SessionManager に複数セッションと既定セッションを登録する。Rust は crawl ごとに Fetcher を 1 つ受け取る設計で、セッションの追加・既定選択・sid ごとの統計に相当する入口が無い。"
+      "level": "verified",
+      "rust": "rustscrapling_spider::SpiderParser::configure_sessions + SessionManager<SessionSpec> + SessionSet(Fetcher)",
+      "tests": [
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::configure_sessions_registers_the_default_static_session",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::configure_sessions_honors_an_override_and_wraps_failures",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::session_manager_keeps_insertion_order_and_the_first_default",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::session_manager_rejects_duplicates_and_reports_missing_ids",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::session_manager_pop_reassigns_the_default_and_forgets_lazy",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::session_set_routes_requests_by_sid_and_counts_them",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_reports_requests_per_session",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::templates_declare_sessions_to_the_parser_trait"
+      ],
+      "notes": "本家 `SessionManager` の意味を移植: 登録順、最初の登録が既定、`default=True`/`lazy`、`pop` で既定を次の登録へ、重複・未知ID・空の型付きエラーと本家の文言、`configure_sessions` の失敗は `Error in X.configure_sessions(): ...`、登録0件は `... did not add any sessions`。セッションの構築は `SessionSet::build` に渡すファクトリが行い(プラットフォームが HTTP/ブラウザ engine を作る)、`request.sid` で振り分け、空 `sid` は既定セッション、未知 `sid` は `SpiderFetchError::UnknownSession`。要求数は `CrawlSummary::sessions_requests_count` に sid 別で出る。"
     },
     {
       "kind": "method",
       "id": "Spider.pause",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlControl::request_pause",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlControl::request_pause (crawl_with_control / crawl_with_parser_and_control)",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::paused_crawl_saves_a_checkpoint_and_resumes"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::pause_requests_are_graceful_before_they_force",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::paused_crawl_reports_incomplete_result",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::paused_crawl_saves_a_checkpoint_and_resumes",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_keeps_inflight_requests_for_the_next_run"
       ],
-      "notes": "CrawlControl を先に作り crawl_with_control へ渡す。本家の「実行中クロールが無ければ RuntimeError」に相当する状態は持たない(部分)。"
+      "notes": "1回目で graceful pause(実行中リクエストの完了を待つ)、2回目で即時停止、3回目以降は無視。停止時は必ずチェックポイントを書き、crawldir がある実行だけ paused=true を返す(本家と同じ)。CrawlControl は事前に作るハンドルのため「実行中のクロールが無ければ RuntimeError」に相当する状態判定は持たない(テンプレート層の Spider.pause 相当は実行中のみ受付)。"
     },
     {
       "kind": "method",
@@ -376,12 +400,14 @@
     {
       "kind": "method",
       "id": "Spider.stats",
-      "level": "partial",
-      "rust": "rustscrapling_spider::CrawlSummary",
+      "level": "verified",
+      "rust": "rustscrapling_spider::CrawlStats (live counters) / CrawlSummary (snapshot); SpiderParser::live_stats",
       "tests": [
-        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_summary_exposes_upstream_counters"
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_summary_exposes_upstream_counters",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::engine_initialization_applies_spec_settings",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::stats_read_live_engine_counters"
       ],
-      "notes": "visited/successful/failed/remaining/parse_errors/items_scraped/items_dropped/blocked_requests/retries/offsite_requests/robots_disallowed/paused を返す。応答バイト数・ステータス別集計・キャッシュヒット・拡張 stats・ログ件数は未実装(部分)。"
+      "notes": "クロール中は共有 CrawlStats が requests_count/response_bytes/response_status_count/domains_response_bytes/cache_hits/cache_misses/autothrottle_delays_ms/elapsed_ms と既存カウンタを更新し、終了時に CrawlSummary へ凍結する。sessions_requests_count/proxies/log_levels_counter/custom_stats はセッション・プロキシ・ロガーを持たないため常に空(本家の全項目を数えてはいない)。"
     }
   ]
 }

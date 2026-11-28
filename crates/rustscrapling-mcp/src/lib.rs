@@ -16,8 +16,11 @@ use rmcp::{
 use serde_json::{json, Map, Value};
 
 mod backend;
+mod browser_state;
 pub mod http_transport;
-pub use backend::{NetworkPolicy, RuntimeBackend};
+pub mod session_manager;
+pub use backend::{BackendError, CallLimits, NetworkPolicy, RuntimeBackend};
+pub use session_manager::{AddOptions, SessionManager, SessionManagerError, StartReport};
 
 /// Tool definitions: the pinned upstream server's live `tools/list` catalog
 /// (title, description, input/output JSON Schema and annotations), stored

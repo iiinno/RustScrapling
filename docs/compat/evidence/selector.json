@@ -96,7 +96,7 @@
       "tests": [
         "crates/rustscrapling-select/tests/upstream_selector_parity.rs::initialization_parses_content_and_keeps_comments"
       ],
-      "notes": "content(str)/keep_comments/root(document) を確認。url/encoding/huge_tree/adaptive/storage 引数は未対応。"
+      "notes": "content(str)/keep_comments/root(document) を確認。url は Selector::with_url、要素 root は Selector::new(dom, node)、keep_comments は parse 時の CompatOptions で指定する。adaptive/storage/storage_args は adaptive エンジンが select に依存するため(循環回避)select の Selector へは注入できず、fetch の Response 側で配線した。huge_tree=false は未対応(libxml バックエンドは本家既定と同じ huge 固定)、bytes 入力と encoding 指定も未提供。"
     },
     {
       "kind": "method",
@@ -152,12 +152,13 @@
     {
       "kind": "method",
       "id": "Selector.urljoin",
-      "level": "partial",
+      "level": "verified",
       "rust": "rustscrapling_select::public_selector::urljoin",
       "tests": [
-        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::urljoin_resolves_relative_urls"
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::urljoin_resolves_relative_urls",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::urljoin_matches_python_urllib_urljoin"
       ],
-      "notes": "http(s) の相対解決（ドットセグメント除去）のみ。IDN・既定ポート正規化・query/fragment の全組み合わせは未確認。"
+      "notes": "本家は urllib.parse.urljoin(self.url, relative_url)。CPython 3.14 の urllib.parse 出力を表で固定し、絶対URL・スキーム相対・query/fragment のみ・#のみ・ドットセグメント・空文字まで一致。urlsplit の前処理(先頭 C0/空白の除去、\\t\\r\\n の削除)も再現。IDN 変換や既定ポートの正規化は urljoin 自身が行わない。"
     },
     {
       "kind": "method",
@@ -167,7 +168,7 @@
       "tests": [
         "crates/rustscrapling-select/tests/upstream_selector_parity.rs::attrib_reads_attributes_in_document_order"
       ],
-      "notes": "読み取り専用ビュー（get/contains/iter/len）。AttributesHandler の更新・search_values・json は別項目。"
+      "notes": "読み取り専用ビュー(get/contains/iter/len)で、lxml の属性順を保つ。AttributesHandler の更新・search_values・json は属性ハンドラ側の項目で、この項目の対象外。"
     },
     {
       "kind": "method",
@@ -187,7 +188,7 @@
       "tests": [
         "crates/rustscrapling-select/tests/upstream_selector_parity.rs::body_returns_the_attached_raw_body"
       ],
-      "notes": "str の raw body を `with_body` で保持する形のみ。bytes body は未対応。"
+      "notes": "str の raw body を with_body で保持する形のみ。bytes body は未対応(Response.body は bytes を返す)。"
     },
     {
       "kind": "method",
@@ -318,7 +319,7 @@
         "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates",
         "crates/rustscrapling-cli/tests/stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle"
       ],
-      "notes": "overload の戻り値型（Selectors / HtmlElement list）の区別は select クレートに無く、適応エンジンと CLI 経由で確認。"
+      "notes": "overload の戻り値型(Selectors / HtmlElement list)の区別は select クレートに無く、また scoring/storage は adaptive クレートにあり select は adaptive に依存できない(循環)。要素単位の relocate 入口は rustscrapling_fetch::response::Response::relocate として提供し、適応エンジンと CLI 経由で意味を確認している。"
     },
     {
       "kind": "method",
@@ -329,7 +330,7 @@
         "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates",
         "crates/rustscrapling-cli/tests/stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle"
       ],
-      "notes": "overload の戻り値型（Selectors / HtmlElement list）の区別は select クレートに無く、適応エンジンと CLI 経由で確認。"
+      "notes": "513 と同じ理由。Rust の Selector 単体には relocate が無く、fetch の Response::relocate と adaptive/CLI のテストで意味を確認している。"
     },
     {
       "kind": "method",
@@ -359,7 +360,7 @@
       "id": "Selector.save",
       "level": "unsupported",
       "rust": "rustscrapling_adaptive::storage::SqliteStorage::save_element",
-      "notes": "適応ストレージへの保存APIはあるが、Selector 単位の適応エントリ（storage 注入）が select クレートに無く、専用テストも無いため未対応として扱う。"
+      "notes": "適応ストレージへの保存APIはあるが、Selector 単位の適応エントリ(storage 注入)が select クレートに無く、専用テストも無いため未対応として扱う。fetch の Response::save は配線済み。"
     },
     {
       "kind": "method",
@@ -369,7 +370,7 @@
       "tests": [
         "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates"
       ],
-      "notes": "identifier による取得と relocate まで確認。Selector からの適応エントリは未提供。"
+      "notes": "identifier による取得と relocate まで adaptive 側で確認。Selector からの適応エントリは提供していない(select は adaptive に依存できない)。fetch の Response::retrieve は配線済み。"
     },
     {
       "kind": "method",
@@ -598,7 +599,7 @@
       "tests": [
         "crates/rustscrapling-select/tests/upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output"
       ],
-      "notes": "型/universal/#id/.class/属性の存在・=・*=・4結合子・::text/::attr・カンマ結合を cssselect 形式で出力。擬似クラスや ^=/$=/~=/|= は型付きエラー。"
+      "notes": "型/universal/#id/.class/属性の存在・=・*=・4結合子・::text/::attr・カンマ結合を cssselect 形式で出力。擬似クラスと ^=/$=/~=/|= は型付きエラー。"
     }
   ]
 }

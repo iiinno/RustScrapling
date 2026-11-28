@@ -106,3 +106,69 @@ These templates use the same bounded scheduler and typed Fetcher API,
 but are not full behavioral equivalents of all Python Scrapling Spider
 hooks or middleware. They are checked against deterministic fixtures;
 external website success rates remain to be measured.
+
+## Template spider classes (upstream `scrapling.spiders.templates`)
+
+The TOML templates above choose seed discovery for `rustscrapling crawl`. The
+same crate also exposes the six upstream template *classes* so a Rust program
+can drive them directly: `CrawlSpider`, `XmlFeedSpider`, `CsvFeedSpider`,
+`SitemapSpider`, `ShopifySpider` and `ContentSpider` (alias
+`SiteToMarkdownSpider`). Every template owns a `TemplateBase`, which implements
+the inherited `Spider` surface once: `start_requests`, `start`, `stream`,
+`stats`, `pause`, `on_start`, `on_close`, `on_error`, `on_scraped_item`,
+`is_blocked`, `retry_blocked_request` and `configure_sessions`.
+
+```rust
+use std::sync::Arc;
+use rustscrapling_spider::{CsvFeedSpider, CsvFeedHandler, CrawlSpec, Fetcher};
+
+struct Rows;                       // user `parse_row`
+let spec = CrawlSpec { start_urls: vec![feed_url], ..CrawlSpec::default() };
+let mut spider = CsvFeedSpider::new("prices", spec)?.with_handler(Arc::new(Rows));
+let run = spider.start(fetcher).await?;   // or spider.stream(fetcher, |item| ..)
+```
+
+User callbacks and the overridable hooks live in one `TemplateCallbacks`
+implementation (`call`, `on_error`, `is_blocked`, `retry_blocked_request`,
+`on_scraped_item`), because Rust has no method replacement. `Request.callback`
+strings select the handler; a template's own callback names are reserved
+(`parse`, `parse_sitemap`, `parse_collection`).
+
+Engine hooks are connected to the classes, so the inherited surface behaves
+like upstream while a crawl runs:
+
+* `pause()` (and `pause_handle()`) requests a graceful pause on the running
+  engine through `CrawlControl`. With a `crawldir` the run returns
+  `paused = true` and leaves a resumable checkpoint; without one it simply
+  stops, like upstream's `test_pause_without_checkpoint_does_not_set_paused`.
+* `stats()` returns the engine's live `CrawlStats` counters (requests, status
+  distribution, response bytes, items, blocked/offsite/robots counters,
+  development-cache hits and auto-throttle delays). It errors outside a run.
+* `retry_blocked_request` reaches the engine's blocked-response retry, so the
+  request a template returns is the one that is fetched again.
+* A `crawldir` crawl of these classes needs `persist_sensitive_requests = true`:
+  followed requests carry a `Referer` header, and a checkpoint refuses to store
+  request headers without that explicit opt-in. Set `fp_include_headers = false`
+  (upstream's default) for upstream's URL-level deduplication: with header-based
+  identity the same URL found under a different `Referer` is a new request.
+
+Deliberate differences from the Python classes, kept visible in
+`docs/compat/EVIDENCE.md`:
+
+* `crawl_strategy = "dfs"` is supported by `CrawlSpider::with_strategy`; the
+  order matches upstream's `test_crawl_strategy_with_callbacks`.
+* `ContentSpider` takes a `MarkdownConverter`; the CLI already wires
+  `rustscrapling-extract`, and this crate does not add that dependency, so the
+  markdown body itself is verified by the extraction tests.
+* `LinkExtractor` resolves `restrict_css`/`restrict_xpath` through
+  `rustscrapling-select`; `CrawlSpec::link_restrict_css` /
+  `link_restrict_xpath` pass those scopes to followed links.
+* `Spider.configure_sessions` equivalent: `TemplateBase` records named
+  sessions for introspection, but the crawler still receives one `Fetcher` per
+  run and requests carry no `sid`, so per-session routing and per-session
+  statistics are not implemented.
+* Gzip decoding is done by the fetch layer (wreq gzip feature); feeds reach
+  these classes already decompressed.
+* Followed requests carry a `Referer` header like upstream `Response.follow`,
+  so a custom `Fetcher` must implement `fetch_request` (the default rejects
+  non-plain GET requests) or leave the header set.

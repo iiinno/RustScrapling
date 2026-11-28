@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 
 use crate::browser_adapter::CdpBackend;
 use crate::curl::{parse_cookie_string, parse_curl, shlex_split, CurlRequest};
+use crate::logging;
 
 const HISTORY: usize = 5;
 
@@ -41,6 +42,14 @@ pub struct ShellArgs {
     /// Run these shell commands (one per line), print the results and exit.
     #[arg(short = 'c', long = "code")]
     code: Option<String>,
+    /// Log level (default: debug).
+    #[arg(
+        short = 'L',
+        long = "loglevel",
+        default_value = "debug",
+        value_parser = logging::parse_level
+    )]
+    level: logging::Level,
     /// Chrome/Chromium executable for `fetch` (a private temporary profile is used).
     #[arg(long)]
     chrome_path: Option<PathBuf>,
@@ -806,6 +815,15 @@ fn banner() -> String {
 }
 
 pub fn run(args: ShellArgs) -> Result<(), String> {
+    // Upstream passes `--loglevel` to the console's logger; the scoped level
+    // covers every command this session runs and is restored on exit.
+    let token = logging::set_logger(args.level);
+    let outcome = run_with(args);
+    logging::reset_logger(token);
+    outcome
+}
+
+fn run_with(args: ShellArgs) -> Result<(), String> {
     let mut shell = Shell::new(args.chrome_path, args.cdp_url)?;
     if let Some(code) = args.code {
         let mut lines = code

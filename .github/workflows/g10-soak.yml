@@ -1,0 +1,47 @@
+name: G-10 soak (hosted runner, up to 5.5 h)
+
+# Plan G-10 は24時間連続。GitHub-hosted runner の1ジョブ上限は6時間なので、
+# ここでの実行は「5.5時間の長時間試験」でありG-10の合格証跡そのものではない。
+# `soak/**` へのpush、または workflow_dispatch で起動する。
+on:
+  push:
+    branches: ["soak/**"]
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "試験時間(秒、最大19800)"
+        required: true
+        default: "19800"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config libxml2-dev nasm
+      - name: Build release CLI
+        run: cargo build -p rustscrapling-cli --release --locked
+      - name: Soak against loopback site
+        run: |
+          set -o pipefail
+          python3 bench/soak.py target/release/rustscrapling --chrome "$(command -v google-chrome)" \
+            --duration "${{ inputs.seconds || '19800' }}" --out soak.jsonl 2>&1 | tail -n 200 | tee soak-summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g10-soak-${{ github.sha }}
+          path: |
+            soak.jsonl
+            soak-summary.txt
+          if-no-files-found: ignore

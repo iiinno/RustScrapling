@@ -2,16 +2,17 @@
 //! `Scheduler`, `CrawlerEngine`, `Request`, `CrawlResult` and
 //! `LinkExtractor`, expressed against the rustscrapling-spider entry points.
 //!
-//! Every fetcher here is deterministic and in-process; no test touches the
-//! network.
+//! Every fetcher here is deterministic. The force-stop test uses a loopback
+//! HTTP server on 127.0.0.1 with a fixed delay; no test reaches another host.
 
 use rustscrapling_spider::{
-    blocked_status, canonical_url, crawl, crawl_collected, crawl_collected_with_control,
-    crawl_with_control, crawl_with_parser, CrawlControl, CrawlItem, CrawlSpec, CrawlStrategy,
-    FetchFuture, FetchPage, Fetcher, FingerprintOptions, HookFuture, LinkExtractor,
-    LinkExtractorConfig, ParseFuture, QueuedEntry, RequestFetchFuture, Scheduler, SchedulerConfig,
-    SpiderEvent, SpiderFetchError, SpiderOutput, SpiderParser, SpiderRequest, BLOCKED_CODES,
-    IGNORED_EXTENSIONS,
+    blocked_status, canonical_url, configured_sessions, crawl, crawl_collected,
+    crawl_collected_with_control, crawl_with_control, crawl_with_parser, AddOptions, CrawlControl,
+    CrawlItem, CrawlSpec, CrawlStrategy, FetchFuture, FetchPage, Fetcher, FingerprintOptions,
+    HookFuture, LinkExtractor, LinkExtractorConfig, ParseFuture, QueuedEntry, RequestFetchFuture,
+    Scheduler, SchedulerConfig, SessionConfigError, SessionError, SessionKind, SessionManager,
+    SessionSet, SessionSpec, SpiderEvent, SpiderFetchError, SpiderOutput, SpiderParser,
+    SpiderRequest, TemplateBase, BLOCKED_CODES, DEFAULT_SESSION, IGNORED_EXTENSIONS,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -350,6 +351,10 @@ fn request_constructor_defaults_and_builders() {
     assert_eq!(request.retry_count, 0);
     assert!(request.headers.is_empty());
     assert!(request.cookies.is_empty());
+    // Upstream `Request.sid` defaults to "" and `_session_kwargs` to {}.
+    assert!(request.sid.is_empty());
+    assert!(request.params.is_empty());
+    assert!(request.session_kwargs.is_empty());
 
     let rich = SpiderRequest::new("https://example.com/page")
         .callback("detail")
@@ -371,6 +376,36 @@ fn request_constructor_defaults_and_builders() {
     assert_eq!(rich.body.as_deref(), Some(b"payload".as_slice()));
     assert_eq!(rich.cookies["sid"], "abc");
     assert_eq!(rich.retry_count, 2);
+
+    // Upstream `test_request_with_all_parameters`: `sid` and the extra session
+    // arguments are kept apart from the request payload.
+    let full = SpiderRequest::new("https://example.com/page")
+        .sid("my_session")
+        .session_kwarg("proxy", "http://proxy:8080")
+        .session_kwarg("timeout", 30);
+    assert_eq!(full.sid, "my_session");
+    assert_eq!(
+        full.session_kwargs.keys().collect::<Vec<_>>(),
+        vec!["proxy", "timeout"]
+    );
+    assert_eq!(
+        full.session_kwargs["proxy"],
+        serde_json::json!("http://proxy:8080")
+    );
+}
+
+#[test]
+fn request_body_helpers_match_upstream_data_and_json() {
+    // Upstream `Request(url, json=...)` serializes the payload into the body.
+    let json = SpiderRequest::new("https://example.com/api")
+        .json(serde_json::json!({"key": "value"}))
+        .unwrap();
+    assert_eq!(json.body.as_deref(), Some(&b"{\"key\":\"value\"}"[..]));
+    // Upstream `Request(url, data={...})` URL-encodes a mapping.
+    let form = SpiderRequest::new("https://example.com/api").form(&[("a", "1"), ("b", "x y")]);
+    assert_eq!(form.body.as_deref(), Some(&b"a=1&b=x+y"[..]));
+    let raw = SpiderRequest::new("https://example.com/api").data("payload");
+    assert_eq!(raw.body.as_deref(), Some(&b"payload"[..]));
 }
 
 #[test]
@@ -508,6 +543,475 @@ fn request_fingerprint_headers_are_case_insensitive_in_name_only() {
         upper.update_fingerprint(options),
         mixed_case.update_fingerprint(options)
     );
+}
+
+#[test]
+fn request_fingerprint_includes_params() {
+    let options = FingerprintOptions::default();
+    // Upstream `test_fingerprint_includes_params`.
+    let one = SpiderRequest::new("https://example.com/p?a=1").param("skip", 1);
+    let two = SpiderRequest::new("https://example.com/p?a=1").param("skip", 2);
+    let plain = SpiderRequest::new("https://example.com/p?skip=2&a=1");
+    assert_ne!(
+        one.update_fingerprint(options),
+        two.update_fingerprint(options)
+    );
+    assert_eq!(
+        two.update_fingerprint(options),
+        plain.update_fingerprint(options)
+    );
+    // Upstream `test_fingerprint_params_override_existing_query_key`.
+    let replaced = SpiderRequest::new("https://example.com/p?skip=0").param("skip", 1);
+    assert_eq!(
+        replaced.update_fingerprint(options),
+        SpiderRequest::new("https://example.com/p?skip=1").update_fingerprint(options)
+    );
+    // Upstream `test_fingerprint_params_keep_fragment`.
+    let kept = FingerprintOptions {
+        keep_fragments: true,
+        ..FingerprintOptions::default()
+    };
+    let with_fragment = SpiderRequest::new("https://example.com/p#top").param("skip", 1);
+    let explicit = SpiderRequest::new("https://example.com/p?skip=1#top");
+    let no_params = SpiderRequest::new("https://example.com/p#top");
+    assert_eq!(
+        with_fragment.update_fingerprint(kept),
+        explicit.update_fingerprint(kept)
+    );
+    assert_ne!(
+        with_fragment.update_fingerprint(options),
+        no_params.update_fingerprint(options)
+    );
+    // Upstream `test_fingerprint_params_bool_and_list_values`.
+    let shaped = SpiderRequest::new("https://example.com/p")
+        .param("flag", true)
+        .param("tag", serde_json::json!(["x", "y"]));
+    let spelled = SpiderRequest::new("https://example.com/p?flag=true&tag=x&tag=y");
+    assert_eq!(
+        shaped.update_fingerprint(options),
+        spelled.update_fingerprint(options)
+    );
+    // A value that cannot be encoded is a typed rejection, not a guess.
+    let unsupported = SpiderRequest::new("https://example.com/p")
+        .param("nested", serde_json::json!({"a": 1}))
+        .param("nothing", serde_json::Value::Null);
+    assert!(unsupported.merged_url().is_none());
+}
+
+#[test]
+fn request_fingerprint_preserves_falsy_json_bodies() {
+    let options = FingerprintOptions::default();
+    let url = "https://example.com/api";
+    let empty = SpiderRequest::new(url).method("POST");
+    let mut seen = std::collections::BTreeSet::new();
+    // Upstream `test_fingerprint_preserves_falsy_json_bodies` and
+    // `test_fingerprint_distinguishes_empty_json_values`.
+    for payload in [
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!(false),
+        serde_json::json!(0),
+        serde_json::json!(""),
+    ] {
+        let body = SpiderRequest::new(url)
+            .method("POST")
+            .json(payload)
+            .unwrap();
+        assert_ne!(
+            body.update_fingerprint(options),
+            empty.update_fingerprint(options)
+        );
+        assert!(seen.insert(body.update_fingerprint(options)));
+    }
+    assert_eq!(seen.len(), 5);
+}
+
+#[test]
+fn request_fingerprint_include_kwargs_uses_session_arguments() {
+    let kwargs = FingerprintOptions {
+        include_kwargs: true,
+        ..FingerprintOptions::default()
+    };
+    // Upstream `test_fingerprint_include_kwargs_uses_kwarg_values`.
+    let one = SpiderRequest::new("https://example.com").session_kwarg("timeout", 1);
+    let two = SpiderRequest::new("https://example.com").session_kwarg("timeout", 2);
+    assert_ne!(
+        one.update_fingerprint(kwargs),
+        two.update_fingerprint(kwargs)
+    );
+    // Upstream `test_fingerprint_include_kwargs_handles_non_primitive_values`
+    // without the opaque object Rust does not have: two equal mappings match,
+    // a different mapping does not.
+    let p1 = SpiderRequest::new("https://example.com")
+        .session_kwarg("proxies", serde_json::json!({"http": "p1"}));
+    let p1_again = SpiderRequest::new("https://example.com")
+        .session_kwarg("proxies", serde_json::json!({"http": "p1"}));
+    let p2 = SpiderRequest::new("https://example.com")
+        .session_kwarg("proxies", serde_json::json!({"http": "p2"}));
+    assert_eq!(
+        p1.update_fingerprint(kwargs),
+        p1_again.update_fingerprint(kwargs)
+    );
+    assert_ne!(p1.update_fingerprint(kwargs), p2.update_fingerprint(kwargs));
+    // Upstream folds `data` and `json` into the body only, so a kwarg with
+    // either name cannot change the identity on its own.
+    let with_data = SpiderRequest::new("https://example.com")
+        .method("POST")
+        .session_kwarg("data", serde_json::json!({"a": 1}));
+    assert_eq!(
+        with_data.update_fingerprint(kwargs),
+        SpiderRequest::new("https://example.com")
+            .method("POST")
+            .update_fingerprint(kwargs)
+    );
+    // Upstream `meta` is not a session kwarg: it never joins the identity.
+    let with_meta =
+        SpiderRequest::new("https://example.com").meta("key", serde_json::json!("value"));
+    assert_eq!(
+        with_meta.update_fingerprint(kwargs),
+        SpiderRequest::new("https://example.com").update_fingerprint(kwargs)
+    );
+    // Cookies and headers are session kwargs upstream, so they count here too.
+    let with_cookie = SpiderRequest::new("https://example.com").cookie("sid", "abc");
+    assert_ne!(
+        with_cookie.update_fingerprint(kwargs),
+        SpiderRequest::new("https://example.com").update_fingerprint(kwargs)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SessionManager and configure_sessions (upstream tests/spiders/test_session.py)
+// ---------------------------------------------------------------------------
+
+/// A parser whose session configuration is scripted by the test.
+struct SessionParser {
+    name: &'static str,
+    extra: Vec<(&'static str, SessionSpec, bool)>,
+    fail: Option<&'static str>,
+}
+
+impl SessionParser {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            extra: Vec::new(),
+            fail: None,
+        }
+    }
+
+    fn with(mut self, id: &'static str, spec: SessionSpec, lazy: bool) -> Self {
+        self.extra.push((id, spec, lazy));
+        self
+    }
+
+    fn failing(mut self, message: &'static str) -> Self {
+        self.fail = Some(message);
+        self
+    }
+}
+
+impl SpiderParser for SessionParser {
+    fn parse<'a>(&'a self, _page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn spider_name(&self) -> &str {
+        self.name
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        if let Some(message) = self.fail {
+            return Err(message.to_string());
+        }
+        for (id, spec, lazy) in &self.extra {
+            let mut options = AddOptions::new();
+            if *lazy {
+                options = options.lazy();
+            }
+            manager
+                .add(*id, *spec, options)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn session_manager_starts_empty_without_a_default() {
+    let manager: SessionManager<SessionSpec> = SessionManager::new();
+    assert_eq!(manager.len(), 0);
+    assert!(manager.is_empty());
+    assert!(!manager.contains("test"));
+    assert!(manager.session_ids().is_empty());
+    // Upstream `RuntimeError("No sessions registered")`.
+    assert_eq!(manager.default_session_id(), Err(SessionError::NoSessions));
+    assert_eq!(
+        SessionError::NoSessions.to_string(),
+        "No sessions registered"
+    );
+}
+
+#[test]
+fn session_manager_keeps_insertion_order_and_the_first_default() {
+    let mut manager = SessionManager::new();
+    manager
+        .add("first", SessionSpec::static_session(), AddOptions::new())
+        .unwrap();
+    assert_eq!(manager.len(), 1);
+    assert!(manager.contains("first"));
+    assert_eq!(manager.session_ids(), vec!["first".to_string()]);
+    assert_eq!(manager.default_session_id(), Ok("first"));
+
+    let mut manager = SessionManager::new();
+    for id in ["one", "two", "three"] {
+        manager
+            .add(id, SessionSpec::static_session(), AddOptions::new())
+            .unwrap();
+    }
+    assert_eq!(
+        manager.session_ids(),
+        vec!["one".to_string(), "two".to_string(), "three".to_string()]
+    );
+    assert_eq!(manager.default_session_id(), Ok("one"));
+    // Upstream `test_explicit_default_session`.
+    let mut manager = SessionManager::new();
+    manager
+        .add("first", SessionSpec::static_session(), AddOptions::new())
+        .unwrap();
+    manager
+        .add(
+            "second",
+            SessionSpec::browser(),
+            AddOptions::new().as_default(),
+        )
+        .unwrap();
+    assert_eq!(manager.default_session_id(), Ok("second"));
+    assert_eq!(manager.get("second").unwrap().kind, SessionKind::Browser);
+}
+
+#[test]
+fn session_manager_rejects_duplicates_and_reports_missing_ids() {
+    let mut manager = SessionManager::new();
+    manager
+        .add("test", SessionSpec::static_session(), AddOptions::new())
+        .unwrap();
+    let duplicate = manager
+        .add("test", SessionSpec::static_session(), AddOptions::new())
+        .unwrap_err();
+    assert_eq!(duplicate, SessionError::AlreadyRegistered("test".into()));
+    assert_eq!(duplicate.to_string(), "Session 'test' already registered");
+    let missing = manager.get("other").unwrap_err();
+    assert_eq!(
+        missing,
+        SessionError::NotFound {
+            id: "other".into(),
+            available: vec!["test".into()],
+        }
+    );
+    assert_eq!(
+        missing.to_string(),
+        "Session 'other' not found. Available: test"
+    );
+}
+
+#[test]
+fn session_manager_pop_reassigns_the_default_and_forgets_lazy() {
+    let mut manager = SessionManager::new();
+    manager
+        .add("one", SessionSpec::static_session(), AddOptions::new())
+        .unwrap();
+    manager
+        .add(
+            "two",
+            SessionSpec::static_session(),
+            AddOptions::new().as_default(),
+        )
+        .unwrap();
+    manager
+        .add("three", SessionSpec::browser(), AddOptions::new().lazy())
+        .unwrap();
+    assert_eq!(manager.default_session_id(), Ok("two"));
+    assert!(manager.is_lazy("three"));
+    assert!(!manager.is_lazy("one"));
+    manager.pop("two").unwrap();
+    assert_eq!(manager.default_session_id(), Ok("one"));
+    manager.remove("one").unwrap();
+    assert_eq!(manager.default_session_id(), Ok("three"));
+    manager.pop("three").unwrap();
+    assert!(manager.is_empty());
+    assert!(!manager.is_lazy("three"));
+    assert_eq!(manager.default_session_id(), Err(SessionError::NoSessions));
+    assert!(manager.pop("three").is_err());
+}
+
+#[test]
+fn configure_sessions_registers_the_default_static_session() {
+    let parser = StreamParser {
+        seen: Mutex::new(Vec::new()),
+    };
+    let manager = configured_sessions(&parser).unwrap();
+    assert_eq!(manager.session_ids(), vec![DEFAULT_SESSION.to_string()]);
+    assert_eq!(manager.default_session_id(), Ok(DEFAULT_SESSION));
+    let spec = manager.get(DEFAULT_SESSION).unwrap();
+    assert_eq!(spec.kind, SessionKind::Static);
+    assert!(!manager.is_lazy(DEFAULT_SESSION));
+}
+
+#[test]
+fn configure_sessions_honors_an_override_and_wraps_failures() {
+    let custom = SessionParser::new("Custom")
+        .with(DEFAULT_SESSION, SessionSpec::static_session(), false)
+        .with("browser", SessionSpec::browser(), true);
+    let manager = configured_sessions(&custom).unwrap();
+    assert_eq!(
+        manager.session_ids(),
+        vec!["default".to_string(), "browser".to_string()]
+    );
+    assert_eq!(manager.get("browser").unwrap().kind, SessionKind::Browser);
+    assert!(manager.is_lazy("browser"));
+
+    // Upstream `SessionConfigurationError(f"Error in {cls}.configure_sessions(): {e}")`.
+    let failing = SessionParser::new("Broken").failing("boom");
+    let error = configured_sessions(&failing).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Error in Broken.configure_sessions(): boom"
+    );
+    assert!(matches!(error, SessionConfigError::Configure { .. }));
+
+    // Upstream `f"{cls}.configure_sessions() did not add any sessions"`.
+    let empty = SessionParser::new("Empty");
+    let error = configured_sessions(&empty).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Empty.configure_sessions() did not add any sessions"
+    );
+    assert!(matches!(error, SessionConfigError::NoSessions { .. }));
+}
+
+#[test]
+fn spider_init_requires_a_name_and_registers_sessions() {
+    let spec = || CrawlSpec {
+        start_urls: vec!["https://example.com/".into()],
+        allowed_domains: vec!["example.com".into()],
+        crawldir: None,
+        ..CrawlSpec::default()
+    };
+    // Upstream `ValueError(f"{cls} must have a name.")`.
+    let error = TemplateBase::new("", spec()).err().unwrap();
+    assert!(error.contains("must have a name"), "{error}");
+    let base = TemplateBase::new("named", spec()).unwrap();
+    assert_eq!(base.name(), "named");
+    // Upstream `Spider.__init__` runs `configure_sessions` and keeps the
+    // resulting default session; the log counter is registered the same way.
+    assert_eq!(base.sessions(), vec![DEFAULT_SESSION.to_string()]);
+    assert_eq!(base.default_session_id(), DEFAULT_SESSION);
+    assert!(base.log_levels_counter().is_empty());
+    base.record_log("debug");
+    assert_eq!(base.log_levels_counter().get("debug").copied(), Some(1));
+    // Re-running `configure_sessions` restores a single default session.
+    base.add_session("browser");
+    assert_eq!(base.sessions().len(), 2);
+    base.configure_sessions().unwrap();
+    assert_eq!(base.sessions(), vec![DEFAULT_SESSION.to_string()]);
+    // `crawldir` is the checkpoint directory of the specification.
+    let checkpointed = CrawlSpec {
+        start_urls: vec!["https://example.com/".into()],
+        crawldir: Some(std::path::PathBuf::from("/tmp/rustscrapling-spider-test")),
+        ..CrawlSpec::default()
+    };
+    let base = TemplateBase::new("checkpointed", checkpointed).unwrap();
+    assert_eq!(
+        base.spec().crawldir.as_deref(),
+        Some(std::path::Path::new("/tmp/rustscrapling-spider-test"))
+    );
+}
+
+#[tokio::test]
+async fn session_set_routes_requests_by_sid_and_counts_them() {
+    let default = TestFetcher::new(|request| Ok(page(request, 200, "<p>default</p>")));
+    let browser = TestFetcher::new(|request| Ok(page(request, 200, "<p>browser</p>")));
+    let sessions = SessionSet::new(
+        vec![
+            ("default".to_string(), default.clone()),
+            ("browser".to_string(), browser.clone()),
+        ],
+        "default",
+    )
+    .unwrap();
+    // Upstream `SessionManager.fetch`: an empty `sid` uses the default session.
+    let implicit = sessions
+        .fetch_request(&SpiderRequest::new("https://example.com/"))
+        .await
+        .unwrap();
+    assert_eq!(implicit.body, "<p>default</p>");
+    let explicit = sessions
+        .fetch_request(&SpiderRequest::new("https://example.com/").sid("browser"))
+        .await
+        .unwrap();
+    assert_eq!(explicit.body, "<p>browser</p>");
+    assert_eq!(default.calls().len(), 1);
+    assert_eq!(browser.calls().len(), 1);
+    let counts = sessions.request_counts();
+    assert_eq!(counts.get("default").copied(), Some(1));
+    assert_eq!(counts.get("browser").copied(), Some(1));
+
+    // Upstream raises when the id is not registered; the Rust error is typed.
+    let unknown = sessions
+        .fetch_request(&SpiderRequest::new("https://example.com/").sid("missing"))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown, SpiderFetchError::UnknownSession("missing".into()));
+    assert!(
+        unknown.to_string().contains("configure_sessions"),
+        "{unknown}"
+    );
+    // A default that is not registered is refused when the set is built.
+    assert!(SessionSet::new(vec![("only".to_string(), default.clone())], "default").is_err());
+}
+
+struct SidParser;
+
+impl SpiderParser for SidParser {
+    fn parse<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
+        Box::pin(async move {
+            if page.url.ends_with("/start") {
+                Ok(vec![SpiderOutput::Request(
+                    SpiderRequest::new("/second").sid("browser"),
+                )])
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        Some(if request.sid.is_empty() {
+            DEFAULT_SESSION.to_string()
+        } else {
+            request.sid.clone()
+        })
+    }
+}
+
+#[tokio::test]
+async fn crawl_reports_requests_per_session() {
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<p>ok</p>")));
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/start".into()],
+        max_depth: 1,
+        ..CrawlSpec::default()
+    };
+    let summary = crawl_with_parser(&spec, fetcher, &SidParser, |_| Ok(()))
+        .await
+        .unwrap();
+    // The seed request carries no `sid`, so it uses the default session; the
+    // follow-up names the browser session explicitly.
+    assert_eq!(
+        summary.sessions_requests_count.get(DEFAULT_SESSION),
+        Some(&1)
+    );
+    assert_eq!(summary.sessions_requests_count.get("browser"), Some(&1));
 }
 
 // ---------------------------------------------------------------------------
@@ -757,28 +1261,32 @@ fn link_extractor_custom_tags_attrs_and_extension_set() {
 }
 
 #[test]
-fn link_extractor_restrict_selectors_are_unsupported() {
+fn link_extractor_restrict_selectors_scope_the_document() {
     let css = LinkExtractor::new(LinkExtractorConfig {
         restrict_css: vec!["main".to_string()],
         ..LinkExtractorConfig::default()
     })
     .unwrap();
-    let error = css
+    let urls = css
         .extract(
             "https://example.com/page",
-            "<main><a href='/x'>x</a></main>",
+            "<nav><a href='/nav'>n</a></nav><main><a href='/x'>x</a></main>",
         )
-        .unwrap_err();
-    assert!(matches!(error, SpiderFetchError::Unsupported(_)));
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/x"]);
 
     let xpath = LinkExtractor::new(LinkExtractorConfig {
         restrict_xpath: vec!["//div".to_string()],
         ..LinkExtractorConfig::default()
     })
     .unwrap();
-    assert!(xpath
-        .extract("https://example.com/page", "<div><a href='/x'>x</a></div>")
-        .is_err());
+    let urls = xpath
+        .extract(
+            "https://example.com/page",
+            "<div><a href='/x'>x</a></div><aside><a href='/y'>y</a></aside>",
+        )
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/x"]);
 
     let invalid = LinkExtractor::new(LinkExtractorConfig {
         allow: vec!["(".to_string()],
@@ -1448,4 +1956,454 @@ fn pause_requests_are_graceful_before_they_force() {
     // A third call is a no-op.
     control.request_pause();
     assert!(control.force_stop());
+}
+
+// ---------------------------------------------------------------------------
+// Force-stop checkpoint preservation
+// (upstream tests/spiders/test_force_stop_checkpoint.py)
+// ---------------------------------------------------------------------------
+
+type DelayFn = Arc<dyn Fn(&str) -> std::time::Duration + Send + Sync>;
+
+/// Loopback HTTP/1.1 server. Every request path is recorded before the
+/// configured delay, so a client cancelled mid-flight is still visible, and the
+/// delay itself is what keeps a request in flight when the crawl is stopped.
+struct Loopback {
+    base: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    fn start(delays: DelayFn) -> Self {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let seen = Arc::clone(&seen);
+            let stop = Arc::clone(&stop);
+            let delays = Arc::clone(&delays);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let seen = Arc::clone(&seen);
+                            let delays = Arc::clone(&delays);
+                            std::thread::spawn(move || serve(stream, seen, delays));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        Self {
+            base: format!("http://{addr}"),
+            seen,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn hits(&self, path: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|request| request.as_str() == path)
+            .count()
+    }
+
+    /// Wait until `path` was requested at least `count` times.
+    fn wait_for(&self, path: &str, count: usize) -> usize {
+        for _ in 0..400 {
+            let hits = self.hits(path);
+            if hits >= count {
+                return hits;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.hits(path)
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve(mut stream: std::net::TcpStream, seen: Arc<Mutex<Vec<String>>>, delays: DelayFn) {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    loop {
+        let mut header = String::new();
+        match reader.read_line(&mut header) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if header == "\r\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    seen.lock().unwrap().push(path.clone());
+    std::thread::sleep(delays(&path));
+    let body = "<html><body>ok</body></html>";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Blocking loopback client, run on the blocking pool so the crawl stays async.
+struct LoopbackFetcher;
+
+impl Fetcher for LoopbackFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+        Box::pin(async move {
+            let url = url.to_string();
+            tokio::task::spawn_blocking(move || loopback_get(&url))
+                .await
+                .map_err(|error| error.to_string())?
+        })
+    }
+}
+
+fn loopback_get(url: &str) -> Result<FetchPage, String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("the loopback fetcher only speaks http")?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(authority).map_err(|error| error.to_string())?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| error.to_string())?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("malformed loopback response")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or("malformed loopback status line")?;
+    Ok(FetchPage {
+        status,
+        url: url.to_string(),
+        content_type: "text/html".to_string(),
+        body: body.to_string(),
+        headers: BTreeMap::new(),
+    })
+}
+
+/// Upstream regression: a forced stop must keep every dispatched request in
+/// the checkpoint. The old frontier also wrote them into `visited`, so the next
+/// run dropped them and the page was lost.
+#[tokio::test]
+async fn forced_stop_keeps_inflight_requests_for_the_next_run() {
+    let delays: DelayFn = Arc::new(|path| {
+        if path == "/slow" {
+            std::time::Duration::from_millis(300)
+        } else {
+            std::time::Duration::ZERO
+        }
+    });
+    let server = Loopback::start(delays);
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec![
+            format!("{}/slow", server.base),
+            format!("{}/fast", server.base),
+        ],
+        max_depth: 0,
+        concurrency: 2,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let fetcher: Arc<dyn Fetcher> = Arc::new(LoopbackFetcher);
+    let control = CrawlControl::new();
+    let summary = crawl_with_control(&spec, Arc::clone(&fetcher), &control, |item| {
+        if item.url.ends_with("/fast") {
+            // Two Ctrl+C presses: the second one forces an immediate stop while
+            // `/slow` is still in flight.
+            control.request_pause();
+            control.request_pause();
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(control.force_stop());
+    assert_eq!(server.wait_for("/slow", 1), 1);
+    assert_eq!(server.wait_for("/fast", 1), 1);
+    assert_eq!(summary.successful, 1);
+
+    let resumed = crawl(&spec, Arc::clone(&fetcher), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.wait_for("/slow", 2),
+        2,
+        "an in-flight request is fetched again instead of being lost"
+    );
+    assert_eq!(resumed.successful, 1);
+    assert_eq!(server.hits("/fast"), 1);
+    assert_eq!(summary.remaining, 1, "the frontier still holds /slow");
+    assert!(summary.paused);
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint migration and validation
+// ---------------------------------------------------------------------------
+
+/// A `crawl-state.json` written before request fingerprints used URL-only
+/// hashes and had no format marker. Resuming it must not refetch its pages.
+#[tokio::test]
+async fn legacy_checkpoint_hashes_still_deduplicate_after_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/two".into()],
+        max_depth: 1,
+        concurrency: 1,
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let legacy_hash = rustscrapling_spider::legacy_checkpoint_hash("https://example.com/one");
+    let state = serde_json::json!({
+        "visited_hashes": [legacy_hash.clone()],
+        "queue": [["https://example.com/two", 0]],
+    });
+    let state_path = temp.path().join("crawl-state.json");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<a href='/one'>one</a>")));
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
+    let summary = crawl(&spec, backend, |_| Ok(())).await.unwrap();
+    assert_eq!(summary.successful, 1);
+    let requested: Vec<String> = fetcher
+        .calls()
+        .into_iter()
+        .map(|request| request.url)
+        .collect();
+    assert_eq!(requested, ["https://example.com/two"]);
+
+    // The rewritten checkpoint marks the new format and keeps the legacy hash
+    // so those URLs stay filtered on later resumes.
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(rewritten["fingerprint_format"], "request-v1");
+    assert_eq!(
+        rewritten["legacy_visited_hashes"],
+        serde_json::json!([legacy_hash])
+    );
+
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
+    let repeated = crawl(&spec, backend, |_| panic!("must not refetch"))
+        .await
+        .unwrap();
+    assert_eq!(repeated.successful, 0);
+}
+
+/// Write `raw` as the checkpoint and return the error the crawl reports.
+async fn checkpoint_error(spec: &CrawlSpec, state: &std::path::Path, raw: &str) -> String {
+    std::fs::write(state, raw.as_bytes()).unwrap();
+    let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "")));
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
+    let error = crawl(spec, backend, |_| Ok(())).await.unwrap_err();
+    assert!(fetcher.calls().is_empty());
+    error
+}
+
+/// Malformed or hostile checkpoints are reported, never silently restarted.
+#[tokio::test]
+async fn corrupt_checkpoints_fail_with_explicit_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = CrawlSpec {
+        start_urls: vec!["https://example.com/one".into()],
+        crawldir: Some(temp.path().to_path_buf()),
+        ..CrawlSpec::default()
+    };
+    let state = temp.path().join("crawl-state.json");
+
+    let malformed_hash = r#"{"visited_hashes": ["not-a-hash"], "queue": []}"#;
+    let error = checkpoint_error(&spec, &state, malformed_hash).await;
+    assert!(error.contains("malformed visited hash"), "{error}");
+
+    let bad_url = r#"{"visited_hashes": [], "queue": [["not a url", 0]]}"#;
+    let error = checkpoint_error(&spec, &state, bad_url).await;
+    assert!(error.contains("invalid URL"), "{error}");
+
+    let too_deep = r#"{"visited_hashes": [], "queue": [["https://example.com/one", 9]]}"#;
+    let error = checkpoint_error(&spec, &state, too_deep).await;
+    assert!(error.contains("deeper than max_depth"), "{error}");
+
+    let unknown_format = r#"{"fingerprint_format": "v9", "visited_hashes": [], "queue": []}"#;
+    let error = checkpoint_error(&spec, &state, unknown_format).await;
+    let message = "unsupported crawl state fingerprint format";
+    assert!(error.contains(message), "{error}");
+
+    let missing_queue = r#"{"visited_hashes": []}"#;
+    let error = checkpoint_error(&spec, &state, missing_queue).await;
+    assert!(error.contains("invalid crawl state"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// LinkExtractor.restrict_css / restrict_xpath (upstream tests/spiders/test_links.py)
+// ---------------------------------------------------------------------------
+
+fn restricted(css: &[&str], xpath: &[&str]) -> LinkExtractor {
+    LinkExtractor::new(LinkExtractorConfig {
+        restrict_css: css.iter().map(|value| (*value).to_string()).collect(),
+        restrict_xpath: xpath.iter().map(|value| (*value).to_string()).collect(),
+        ..LinkExtractorConfig::upstream_defaults()
+    })
+    .unwrap()
+}
+
+#[test]
+fn link_extractor_restrict_css_scopes_extraction() {
+    let html = r#"
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        "#;
+    let urls = restricted(&["main"], &[])
+        .extract("https://example.com/", html)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/main-link"]);
+}
+
+#[test]
+fn link_extractor_restrict_xpath_scopes_extraction() {
+    let html = r#"
+        <html><body>
+            <div id="header"><a href="/h">h</a></div>
+            <div id="content"><a href="/c">c</a></div>
+        </body></html>
+        "#;
+    let urls = restricted(&[], &["//div[@id=\"content\"]"])
+        .extract("https://example.com/", html)
+        .unwrap();
+    assert_eq!(urls, ["https://example.com/c"]);
+}
+
+#[test]
+fn link_extractor_restrict_matches_the_link_itself() {
+    let html = r#"
+        <html><body>
+            <div id="nav"><a class="next" href="/next">next</a></div>
+            <a class="other" href="/other">other</a>
+        </body></html>
+        "#;
+    assert_eq!(
+        restricted(&["a.next"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/next"]
+    );
+    assert_eq!(
+        restricted(&[], &["//a[@class=\"next\"]"])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/next"]
+    );
+}
+
+#[test]
+fn link_extractor_restrict_container_and_link_keep_order_without_duplicates() {
+    let html = r#"
+        <html><body>
+            <div id="nav"><a href="/first">first</a><a class="next" href="/next">next</a></div>
+            <a href="/outer"><area href="/inner"></a>
+        </body></html>
+        "#;
+    assert_eq!(
+        restricted(&["#nav"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/first", "https://example.com/next"]
+    );
+    // The matched <a> contributes its own link, then the links inside it.
+    assert_eq!(
+        restricted(&["a[href='/outer']"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/outer", "https://example.com/inner"]
+    );
+    // A container and the links inside it are both matched; each link once.
+    assert_eq!(
+        restricted(&["#nav, #nav a"], &[])
+            .extract("https://example.com/", html)
+            .unwrap(),
+        ["https://example.com/first", "https://example.com/next"]
+    );
+}
+
+#[test]
+fn link_extractor_restrict_matching_nothing_extracts_nothing() {
+    let html = r#"
+        <html><body>
+            <nav><a href="/nav-link">n</a></nav>
+            <main><a href="/main-link">m</a></main>
+        </body></html>
+        "#;
+    assert!(restricted(&[".pagination"], &[])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+    assert!(restricted(&[], &["//div[@class=\"pagination\"]"])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+    assert!(restricted(&[".pagination"], &["//aside"])
+        .extract("https://example.com/", html)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn link_extractor_restrict_rejects_invalid_expressions() {
+    assert!(matches!(
+        restricted(&["["], &[]).extract("https://example.com/", "<html></html>"),
+        Err(SpiderFetchError::InvalidRequest(
+            "invalid restrict_css selector"
+        ))
+    ));
+    assert!(matches!(
+        restricted(&[], &["//["]).extract("https://example.com/", "<html></html>"),
+        Err(SpiderFetchError::InvalidRequest(
+            "invalid restrict_xpath expression"
+        ))
+    ));
 }
