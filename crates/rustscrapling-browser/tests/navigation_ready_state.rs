@@ -16,10 +16,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 const TARGET: &str = "ready-tab";
 const SESSION: &str = "ready-session";
 
-async fn serve_ready_states(
-    states: Vec<&'static str>,
-    probes: Arc<AtomicUsize>,
-) -> String {
+async fn serve_ready_states(states: Vec<&'static str>, probes: Arc<AtomicUsize>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {

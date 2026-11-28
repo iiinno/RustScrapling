@@ -67,10 +67,7 @@ fn trace_start() -> &'static std::time::Instant {
 
 fn trace(message: std::fmt::Arguments<'_>) {
     if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
-        eprintln!(
-            "CDP t={}ms {message}",
-            trace_start().elapsed().as_millis()
-        );
+        eprintln!("CDP t={}ms {message}", trace_start().elapsed().as_millis());
     }
 }
 

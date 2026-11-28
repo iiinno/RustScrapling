@@ -449,7 +449,12 @@ impl BrowserLadder {
     }
 
     fn describe_primary(&self, reason: FallbackReason) -> String {
-        format!("{} after {} {}", self.secondary_name, self.primary_name, reason.label())
+        format!(
+            "{} after {} {}",
+            self.secondary_name,
+            self.primary_name,
+            reason.label()
+        )
     }
 }
 
@@ -871,7 +876,10 @@ mod tests {
         let primary = Scripted::new(Ok((200, shell())));
         let fallback = Scripted::new(Ok((200, article())));
         let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
-        let page = ladder.fetch("https://example.com/app", false).await.unwrap();
+        let page = ladder
+            .fetch("https://example.com/app", false)
+            .await
+            .unwrap();
         assert_eq!(
             fallback_note(&page).map(|note| note.reason),
             Some(FallbackReason::ThinContent)
@@ -896,12 +904,18 @@ mod tests {
         let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
         let fallback = Scripted::new(Ok((200, article())));
         let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
-        let page = ladder.fetch("https://example.com/slow", false).await.unwrap();
+        let page = ladder
+            .fetch("https://example.com/slow", false)
+            .await
+            .unwrap();
         assert_eq!(
             fallback_note(&page).map(|note| note.reason),
             Some(FallbackReason::Timeout)
         );
-        assert!(page.protocol.unwrap().contains("fallback=chrome; reason=timeout"));
+        assert!(page
+            .protocol
+            .unwrap()
+            .contains("fallback=chrome; reason=timeout"));
     }
 
     #[tokio::test]
@@ -939,10 +953,7 @@ mod tests {
             primary_status: Some(200),
         };
         let rendered = note.render(Some("CDP"));
-        assert_eq!(
-            FallbackNote::from_protocol(&rendered),
-            Some(note)
-        );
+        assert_eq!(FallbackNote::from_protocol(&rendered), Some(note));
         assert!(FallbackNote::from_protocol("CDP (h2)").is_none());
     }
 }
