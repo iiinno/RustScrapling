@@ -10,7 +10,7 @@
 - export alias: **1件**
 - CLIのコマンド関数: **10件**（既知の共通decoratorはAST展開済み。Click実行時のschemaは未検証）
 - MCP: **16ツール**、BrowserAction: **12種**
-- Rust公開宣言の同名候補がある直接メソッド: **55件**（同名候補であり実装・互換の証明ではない）
+- Rust公開宣言の同名候補がある直接メソッド: **77件**（同名候補であり実装・互換の証明ではない）
 - 本家のメソッド/引数/デコレーターは `UPSTREAM_API_V05.json` と `MCP_ACTIONS_V05.json` に固定。ここではRust側の名前・静的schemaのみ比較。
 
 ## 1. MCPツールの静的schema差分
@@ -106,7 +106,7 @@
 | `TextHandlers.re` | `scrapling/core/custom_types.py:231` | `rustscrapling-dom` | — | 未検証 |
 | `TextHandlers.re_first` | `scrapling/core/custom_types.py:249` | `rustscrapling-dom` | — | 未検証 |
 | `TextHandlers.get` | `scrapling/core/custom_types.py:272` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:516`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-http/src/lib.rs:294` (ほか) | 未検証 |
-| `TextHandlers.extract` | `scrapling/core/custom_types.py:278` | `rustscrapling-dom` | `crates/rustscrapling-extract/src/lib.rs:42` | 未検証 |
+| `TextHandlers.extract` | `scrapling/core/custom_types.py:278` | `rustscrapling-dom` | `crates/rustscrapling-extract/src/lib.rs:42`, `crates/rustscrapling-spider/src/templates.rs:890` | 未検証 |
 | `AttributesHandler.__init__` | `scrapling/core/custom_types.py:292` | `rustscrapling-dom` | — | 未検証 |
 | `AttributesHandler.get` | `scrapling/core/custom_types.py:307` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:516`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-http/src/lib.rs:294` (ほか) | 未検証 |
 | `AttributesHandler.search_values` | `scrapling/core/custom_types.py:311` | `rustscrapling-dom` | — | 未検証 |
@@ -120,16 +120,16 @@
 | `SelectorsGeneration.generate_xpath_selector` | `scrapling/core/mixins.py:80` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:89` | 未検証 |
 | `SelectorsGeneration.generate_full_xpath_selector` | `scrapling/core/mixins.py:87` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:93` | 未検証 |
 | `StealthySession.__init__` | `scrapling/engines/_browsers/_stealth.py:39` | `rustscrapling-browser` | — | 未検証 |
-| `StealthySession.start` | `scrapling/engines/_browsers/_stealth.py:83` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:543` | 未検証 |
+| `StealthySession.start` | `scrapling/engines/_browsers/_stealth.py:83` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:543`, `crates/rustscrapling-spider/src/templates.rs:2123` | 未検証 |
 | `StealthySession.fetch` | `scrapling/engines/_browsers/_stealth.py:231` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:922`, `crates/rustscrapling-fetch/src/lib.rs:199`, `crates/rustscrapling-http/src/quic.rs:69` | 未検証 |
 | `AsyncStealthySession.__init__` | `scrapling/engines/_browsers/_stealth.py:356` | `rustscrapling-browser` | — | 未検証 |
-| `AsyncStealthySession.start` | `scrapling/engines/_browsers/_stealth.py:401` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:543` | 未検証 |
+| `AsyncStealthySession.start` | `scrapling/engines/_browsers/_stealth.py:401` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:543`, `crates/rustscrapling-spider/src/templates.rs:2123` | 未検証 |
 | `AsyncStealthySession.fetch` | `scrapling/engines/_browsers/_stealth.py:553` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:922`, `crates/rustscrapling-fetch/src/lib.rs:199`, `crates/rustscrapling-http/src/quic.rs:69` | 未検証 |
 | `FetcherSession.__init__` | `scrapling/engines/static.py:678` | `rustscrapling-http` | — | 未検証 |
 | `Response.__init__` | `scrapling/engines/toolbelt/custom.py:44` | `rustscrapling-fetch` | — | 未検証 |
 | `Response.body` | `scrapling/engines/toolbelt/custom.py:88` | `rustscrapling-fetch` | `crates/rustscrapling-http/src/lib.rs:311`, `crates/rustscrapling-spider/src/lib.rs:411` | 未検証 |
 | `Response.markdown` | `scrapling/engines/toolbelt/custom.py:92` | `rustscrapling-fetch` | `crates/rustscrapling-extract/src/lib.rs:82` | 未検証 |
-| `Response.follow` | `scrapling/engines/toolbelt/custom.py:108` | `rustscrapling-fetch` | — | 未検証 |
+| `Response.follow` | `scrapling/engines/toolbelt/custom.py:108` | `rustscrapling-fetch` | `crates/rustscrapling-spider/src/templates.rs:614` | 未検証 |
 | `BaseFetcher.__init__` | `scrapling/engines/toolbelt/custom.py:193` | `rustscrapling-fetch` | — | 未検証 |
 | `BaseFetcher.display_config` | `scrapling/engines/toolbelt/custom.py:206` | `rustscrapling-fetch` | — | 未検証 |
 | `BaseFetcher.configure` | `scrapling/engines/toolbelt/custom.py:217` | `rustscrapling-fetch` | — | 未検証 |
@@ -147,7 +147,7 @@
 | `Selector.__getitem__` | `scrapling/parser.py:191` | `rustscrapling-select` | — | 未検証 |
 | `Selector.__contains__` | `scrapling/parser.py:196` | `rustscrapling-select` | — | 未検証 |
 | `Selector.tag` | `scrapling/parser.py:265` | `rustscrapling-select` | — | 未検証 |
-| `Selector.text` | `scrapling/parser.py:274` | `rustscrapling-select` | `crates/rustscrapling-dom/src/lib.rs:251`, `crates/rustscrapling-fetch/src/lib.rs:54` | 未検証 |
+| `Selector.text` | `scrapling/parser.py:274` | `rustscrapling-select` | `crates/rustscrapling-dom/src/lib.rs:251`, `crates/rustscrapling-fetch/src/lib.rs:54`, `crates/rustscrapling-spider/src/templates.rs:1058` | 未検証 |
 | `Selector.get_all_text` | `scrapling/parser.py:284` | `rustscrapling-select` | — | 未検証 |
 | `Selector.urljoin` | `scrapling/parser.py:334` | `rustscrapling-select` | — | 未検証 |
 | `Selector.attrib` | `scrapling/parser.py:339` | `rustscrapling-select` | — | 未検証 |
@@ -157,7 +157,7 @@
 | `Selector.has_class` | `scrapling/parser.py:379` | `rustscrapling-select` | — | 未検証 |
 | `Selector.parent` | `scrapling/parser.py:389` | `rustscrapling-select` | `crates/rustscrapling-dom/src/lib.rs:199` | 未検証 |
 | `Selector.below_elements` | `scrapling/parser.py:395` | `rustscrapling-select` | — | 未検証 |
-| `Selector.children` | `scrapling/parser.py:403` | `rustscrapling-select` | `crates/rustscrapling-dom/src/lib.rs:203` | 未検証 |
+| `Selector.children` | `scrapling/parser.py:403` | `rustscrapling-select` | `crates/rustscrapling-dom/src/lib.rs:203`, `crates/rustscrapling-spider/src/templates.rs:1066` | 未検証 |
 | `Selector.siblings` | `scrapling/parser.py:414` | `rustscrapling-select` | — | 未検証 |
 | `Selector.iterancestors` | `scrapling/parser.py:420` | `rustscrapling-select` | — | 未検証 |
 | `Selector.find_ancestor` | `scrapling/parser.py:427` | `rustscrapling-select` | — | 未検証 |
@@ -172,7 +172,7 @@
 | `Selector.css` | `scrapling/parser.py:571` | `rustscrapling-select` | `crates/rustscrapling-select/src/css.rs:92` | 未検証 |
 | `Selector.xpath` | `scrapling/parser.py:631` | `rustscrapling-select` | `crates/rustscrapling-select/src/xpath.rs:839` | 未検証 |
 | `Selector.find_all` | `scrapling/parser.py:701` | `rustscrapling-select` | — | 未検証 |
-| `Selector.find` | `scrapling/parser.py:799` | `rustscrapling-select` | — | 未検証 |
+| `Selector.find` | `scrapling/parser.py:799` | `rustscrapling-select` | `crates/rustscrapling-spider/src/templates.rs:1070` | 未検証 |
 | `Selector.save` | `scrapling/parser.py:888` | `rustscrapling-select` | — | 未検証 |
 | `Selector.retrieve` | `scrapling/parser.py:909` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/storage.rs:87` | 未検証 |
 | `Selector.json` | `scrapling/parser.py:924` | `rustscrapling-select` | — | 未検証 |
@@ -206,8 +206,8 @@
 | `CrawlerEngine.crawl` | `scrapling/spiders/engine.py:356` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/lib.rs:1265` | 未検証 |
 | `CrawlerEngine.items` | `scrapling/spiders/engine.py:456` | `rustscrapling-spider` | — | 未検証 |
 | `LinkExtractor.__init__` | `scrapling/spiders/links.py:194` | `rustscrapling-spider` | — | 未検証 |
-| `LinkExtractor.extract` | `scrapling/spiders/links.py:226` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/lib.rs:42` | 未検証 |
-| `LinkExtractor.matches` | `scrapling/spiders/links.py:272` | `rustscrapling-spider` | — | 未検証 |
+| `LinkExtractor.extract` | `scrapling/spiders/links.py:226` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:890`, `crates/rustscrapling-extract/src/lib.rs:42` | 未検証 |
+| `LinkExtractor.matches` | `scrapling/spiders/links.py:272` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:846` | 未検証 |
 | `Request.__init__` | `scrapling/spiders/request.py:34` | `rustscrapling-spider` | — | 未検証 |
 | `Request.copy` | `scrapling/spiders/request.py:55` | `rustscrapling-spider` | — | 未検証 |
 | `Request.domain` | `scrapling/spiders/request.py:69` | `rustscrapling-spider` | — | 未検証 |
@@ -227,45 +227,45 @@
 | `SessionManager.add` | `scrapling/spiders/session.py:22` | `rustscrapling-spider` | — | 未検証 |
 | `SessionManager.remove` | `scrapling/spiders/session.py:43` | `rustscrapling-spider` | — | 未検証 |
 | `SessionManager.pop` | `scrapling/spiders/session.py:50` | `rustscrapling-spider` | — | 未検証 |
-| `SessionManager.default_session_id` | `scrapling/spiders/session.py:68` | `rustscrapling-spider` | — | 未検証 |
+| `SessionManager.default_session_id` | `scrapling/spiders/session.py:68` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:549` | 未検証 |
 | `SessionManager.session_ids` | `scrapling/spiders/session.py:74` | `rustscrapling-spider` | — | 未検証 |
 | `SessionManager.get` | `scrapling/spiders/session.py:77` | `rustscrapling-spider` | `crates/rustscrapling-browser/src/lib.rs:516`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-http/src/lib.rs:294` (ほか) | 未検証 |
-| `SessionManager.start` | `scrapling/spiders/session.py:83` | `rustscrapling-spider` | `crates/rustscrapling-daemon/src/service.rs:543` | 未検証 |
+| `SessionManager.start` | `scrapling/spiders/session.py:83` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:2123`, `crates/rustscrapling-daemon/src/service.rs:543` | 未検証 |
 | `SessionManager.close` | `scrapling/spiders/session.py:94` | `rustscrapling-spider` | `crates/rustscrapling-browser/src/lib.rs:1645` | 未検証 |
 | `SessionManager.fetch` | `scrapling/spiders/session.py:103` | `rustscrapling-spider` | `crates/rustscrapling-daemon/src/service.rs:922`, `crates/rustscrapling-fetch/src/lib.rs:199`, `crates/rustscrapling-http/src/quic.rs:69` | 未検証 |
 | `SessionManager.__contains__` | `scrapling/spiders/session.py:146` | `rustscrapling-spider` | — | 未検証 |
 | `SessionManager.__len__` | `scrapling/spiders/session.py:150` | `rustscrapling-spider` | — | 未検証 |
 | `Spider.__init__` | `scrapling/spiders/spider.py:106` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.start_requests` | `scrapling/spiders/spider.py:155` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.parse` | `scrapling/spiders/spider.py:173` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
-| `Spider.on_start` | `scrapling/spiders/spider.py:178` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.on_close` | `scrapling/spiders/spider.py:188` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.on_error` | `scrapling/spiders/spider.py:192` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.on_scraped_item` | `scrapling/spiders/spider.py:200` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.is_blocked` | `scrapling/spiders/spider.py:204` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.retry_blocked_request` | `scrapling/spiders/spider.py:210` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.configure_sessions` | `scrapling/spiders/spider.py:218` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.pause` | `scrapling/spiders/spider.py:232` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.start` | `scrapling/spiders/spider.py:278` | `rustscrapling-spider` | `crates/rustscrapling-daemon/src/service.rs:543` | 未検証 |
-| `Spider.stream` | `scrapling/spiders/spider.py:304` | `rustscrapling-spider` | — | 未検証 |
-| `Spider.stats` | `scrapling/spiders/spider.py:326` | `rustscrapling-spider` | — | 未検証 |
-| `CrawlSpider.rules` | `scrapling/spiders/templates/crawler.py:63` | `rustscrapling-spider` | — | 未検証 |
-| `CrawlSpider.parse` | `scrapling/spiders/templates/crawler.py:67` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
-| `XMLFeedSpider.parse` | `scrapling/spiders/templates/feed.py:48` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
+| `Spider.start_requests` | `scrapling/spiders/spider.py:155` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:604`, `crates/rustscrapling-spider/src/templates.rs:1361`, `crates/rustscrapling-spider/src/templates.rs:1667` | 未検証 |
+| `Spider.parse` | `scrapling/spiders/spider.py:173` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
+| `Spider.on_start` | `scrapling/spiders/spider.py:178` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:680`, `crates/rustscrapling-spider/src/templates.rs:2074` | 未検証 |
+| `Spider.on_close` | `scrapling/spiders/spider.py:188` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:686`, `crates/rustscrapling-spider/src/templates.rs:2078` | 未検証 |
+| `Spider.on_error` | `scrapling/spiders/spider.py:192` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:660`, `crates/rustscrapling-spider/src/templates.rs:2095` | 未検証 |
+| `Spider.on_scraped_item` | `scrapling/spiders/spider.py:200` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:652` | 未検証 |
+| `Spider.is_blocked` | `scrapling/spiders/spider.py:204` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:638`, `crates/rustscrapling-spider/src/templates.rs:2082` | 未検証 |
+| `Spider.retry_blocked_request` | `scrapling/spiders/spider.py:210` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:645`, `crates/rustscrapling-spider/src/templates.rs:2086` | 未検証 |
+| `Spider.configure_sessions` | `scrapling/spiders/spider.py:218` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:531`, `crates/rustscrapling-spider/src/templates.rs:2066` | 未検証 |
+| `Spider.pause` | `scrapling/spiders/spider.py:232` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:439`, `crates/rustscrapling-spider/src/templates.rs:595`, `crates/rustscrapling-spider/src/templates.rs:2107` | 未検証 |
+| `Spider.start` | `scrapling/spiders/spider.py:278` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:2123`, `crates/rustscrapling-daemon/src/service.rs:543` | 未検証 |
+| `Spider.stream` | `scrapling/spiders/spider.py:304` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:2132` | 未検証 |
+| `Spider.stats` | `scrapling/spiders/spider.py:326` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:424`, `crates/rustscrapling-spider/src/templates.rs:587`, `crates/rustscrapling-spider/src/templates.rs:2099` | 未検証 |
+| `CrawlSpider.rules` | `scrapling/spiders/templates/crawler.py:63` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:995`, `crates/rustscrapling-spider/src/templates.rs:1352`, `crates/rustscrapling-spider/src/templates.rs:1928` | 未検証 |
+| `CrawlSpider.parse` | `scrapling/spiders/templates/crawler.py:67` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
+| `XMLFeedSpider.parse` | `scrapling/spiders/templates/feed.py:48` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
 | `XMLFeedSpider.parse_node` | `scrapling/spiders/templates/feed.py:67` | `rustscrapling-spider` | — | 未検証 |
-| `CSVFeedSpider.parse` | `scrapling/spiders/templates/feed.py:120` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
+| `CSVFeedSpider.parse` | `scrapling/spiders/templates/feed.py:120` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
 | `CSVFeedSpider.parse_row` | `scrapling/spiders/templates/feed.py:136` | `rustscrapling-spider` | — | 未検証 |
 | `ShopifySpider.__init__` | `scrapling/spiders/templates/shopify.py:39` | `rustscrapling-spider` | — | 未検証 |
-| `ShopifySpider.start_requests` | `scrapling/spiders/templates/shopify.py:47` | `rustscrapling-spider` | — | 未検証 |
-| `ShopifySpider.parse` | `scrapling/spiders/templates/shopify.py:54` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
-| `ShopifySpider.parse_collection` | `scrapling/spiders/templates/shopify.py:96` | `rustscrapling-spider` | — | 未検証 |
+| `ShopifySpider.start_requests` | `scrapling/spiders/templates/shopify.py:47` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:604`, `crates/rustscrapling-spider/src/templates.rs:1361`, `crates/rustscrapling-spider/src/templates.rs:1667` | 未検証 |
+| `ShopifySpider.parse` | `scrapling/spiders/templates/shopify.py:54` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
+| `ShopifySpider.parse_collection` | `scrapling/spiders/templates/shopify.py:96` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1704` | 未検証 |
 | `ContentSpider.__init__` | `scrapling/spiders/templates/site_to_markdown.py:51` | `rustscrapling-spider` | — | 未検証 |
-| `ContentSpider.rules` | `scrapling/spiders/templates/site_to_markdown.py:60` | `rustscrapling-spider` | — | 未検証 |
-| `ContentSpider.parse` | `scrapling/spiders/templates/site_to_markdown.py:64` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
-| `ContentSpider.on_scraped_item` | `scrapling/spiders/templates/site_to_markdown.py:78` | `rustscrapling-spider` | — | 未検証 |
-| `SitemapSpider.rules` | `scrapling/spiders/templates/sitemap.py:61` | `rustscrapling-spider` | — | 未検証 |
-| `SitemapSpider.start_requests` | `scrapling/spiders/templates/sitemap.py:65` | `rustscrapling-spider` | — | 未検証 |
-| `SitemapSpider.parse` | `scrapling/spiders/templates/sitemap.py:73` | `rustscrapling-spider` | `crates/rustscrapling-extract/src/compat.rs:32` | 未検証 |
+| `ContentSpider.rules` | `scrapling/spiders/templates/site_to_markdown.py:60` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:995`, `crates/rustscrapling-spider/src/templates.rs:1352`, `crates/rustscrapling-spider/src/templates.rs:1928` | 未検証 |
+| `ContentSpider.parse` | `scrapling/spiders/templates/site_to_markdown.py:64` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
+| `ContentSpider.on_scraped_item` | `scrapling/spiders/templates/site_to_markdown.py:78` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:652` | 未検証 |
+| `SitemapSpider.rules` | `scrapling/spiders/templates/sitemap.py:61` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:995`, `crates/rustscrapling-spider/src/templates.rs:1352`, `crates/rustscrapling-spider/src/templates.rs:1928` | 未検証 |
+| `SitemapSpider.start_requests` | `scrapling/spiders/templates/sitemap.py:65` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:604`, `crates/rustscrapling-spider/src/templates.rs:1361`, `crates/rustscrapling-spider/src/templates.rs:1667` | 未検証 |
+| `SitemapSpider.parse` | `scrapling/spiders/templates/sitemap.py:73` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/templates.rs:1004`, `crates/rustscrapling-spider/src/templates.rs:1119`, `crates/rustscrapling-spider/src/templates.rs:1234` (ほか) | 未検証 |
 
 ## 5. 継承・エクスポートalias
 

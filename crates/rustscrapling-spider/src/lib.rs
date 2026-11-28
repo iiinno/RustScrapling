@@ -15,7 +15,7 @@ use url::Url;
 
 mod cache;
 mod templates;
-pub use templates::CrawlTemplate;
+pub use templates::*;
 
 pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<FetchPage, String>> + Send + 'a>>;
 
