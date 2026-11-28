@@ -68,7 +68,10 @@ fn text_handler_clean() {
     assert_eq!(handler("").clean(false), "");
     assert_eq!(handler(" \t\n\r ").clean(false), "");
     // Only ASCII spaces collapse, and only whitespace is stripped.
-    assert_eq!(handler("\u{3000}a\u{3000}b\u{3000}").clean(false), "\u{3000}a\u{3000}b");
+    assert_eq!(
+        handler("\u{3000}a\u{3000}b\u{3000}").clean(false),
+        "\u{3000}a\u{3000}b"
+    );
     // The two upstream tables really do differ; text_search keeps the
     // utils.clean_spaces shape, so it deletes the newline.
     assert_eq!(clean_text("a\nb"), "ab");
@@ -100,23 +103,59 @@ fn text_handler_sort() {
 fn text_handler_split() {
     // sep=None: whitespace runs separate fields, leading whitespace is
     // skipped, trailing whitespace is ignored.
-    assert_eq!(strings(&handler("  a  b\tc\nd  ").split(None, -1).unwrap()), ["a", "b", "c", "d"]);
-    assert_eq!(strings(&handler("a b  c").split(None, -1).unwrap()), ["a", "b", "c"]);
+    assert_eq!(
+        strings(&handler("  a  b\tc\nd  ").split(None, -1).unwrap()),
+        ["a", "b", "c", "d"]
+    );
+    assert_eq!(
+        strings(&handler("a b  c").split(None, -1).unwrap()),
+        ["a", "b", "c"]
+    );
     // A reached maxsplit keeps the remainder exactly as it is.
-    assert_eq!(strings(&handler("  a  b\tc\nd  ").split(None, 2).unwrap()), ["a", "b", "c\nd  "]);
-    assert_eq!(strings(&handler("a b  c").split(None, 1).unwrap()), ["a", "b  c"]);
-    assert_eq!(strings(&handler("  a  b  ").split(None, 1).unwrap()), ["a", "b  "]);
-    assert_eq!(strings(&handler("a b  c").split(None, 0).unwrap()), ["a b  c"]);
+    assert_eq!(
+        strings(&handler("  a  b\tc\nd  ").split(None, 2).unwrap()),
+        ["a", "b", "c\nd  "]
+    );
+    assert_eq!(
+        strings(&handler("a b  c").split(None, 1).unwrap()),
+        ["a", "b  c"]
+    );
+    assert_eq!(
+        strings(&handler("  a  b  ").split(None, 1).unwrap()),
+        ["a", "b  "]
+    );
+    assert_eq!(
+        strings(&handler("a b  c").split(None, 0).unwrap()),
+        ["a b  c"]
+    );
     assert!(handler("   ").split(None, -1).unwrap().is_empty());
     assert!(handler("").split(None, -1).unwrap().is_empty());
 
-    assert_eq!(strings(&handler("a,b,,c").split(Some(","), -1).unwrap()), ["a", "b", "", "c"]);
-    assert_eq!(strings(&handler("a,b,c").split(Some(","), 1).unwrap()), ["a", "b,c"]);
-    assert_eq!(strings(&handler("a,b,c").split(Some(","), 0).unwrap()), ["a,b,c"]);
-    assert_eq!(strings(&handler("a,b,c").split(Some(","), 5).unwrap()), ["a", "b", "c"]);
+    assert_eq!(
+        strings(&handler("a,b,,c").split(Some(","), -1).unwrap()),
+        ["a", "b", "", "c"]
+    );
+    assert_eq!(
+        strings(&handler("a,b,c").split(Some(","), 1).unwrap()),
+        ["a", "b,c"]
+    );
+    assert_eq!(
+        strings(&handler("a,b,c").split(Some(","), 0).unwrap()),
+        ["a,b,c"]
+    );
+    assert_eq!(
+        strings(&handler("a,b,c").split(Some(","), 5).unwrap()),
+        ["a", "b", "c"]
+    );
     assert_eq!(strings(&handler("").split(Some(","), -1).unwrap()), [""]);
-    assert_eq!(strings(&handler(",a,").split(Some(","), -1).unwrap()), ["", "a", ""]);
-    assert_eq!(strings(&handler("あ、い").split(Some("、"), -1).unwrap()), ["あ", "い"]);
+    assert_eq!(
+        strings(&handler(",a,").split(Some(","), -1).unwrap()),
+        ["", "a", ""]
+    );
+    assert_eq!(
+        strings(&handler("あ、い").split(Some("、"), -1).unwrap()),
+        ["あ", "い"]
+    );
     assert_eq!(
         handler("abc").split(Some(""), -1),
         Err(TextError::Value("empty separator".to_string()))
@@ -312,8 +351,13 @@ fn text_handler_get_getall_extract() {
 
 #[test]
 fn text_handler_json() {
-    let config = handler(r#"{"theme": "dark", "version": 2.5}"#).json().unwrap();
-    assert_eq!(config.get("theme").and_then(JsonValue::as_str), Some("dark"));
+    let config = handler(r#"{"theme": "dark", "version": 2.5}"#)
+        .json()
+        .unwrap();
+    assert_eq!(
+        config.get("theme").and_then(JsonValue::as_str),
+        Some("dark")
+    );
     assert_eq!(config.get("version").and_then(JsonValue::as_f64), Some(2.5));
 
     let items = handler("[1, 2, 3, 4, 5]").json().unwrap();
@@ -325,7 +369,9 @@ fn text_handler_json() {
         .collect();
     assert_eq!(values, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
 
-    let nested = handler(r#"{"user": {"name": "John", "age": 30}}"#).json().unwrap();
+    let nested = handler(r#"{"user": {"name": "John", "age": 30}}"#)
+        .json()
+        .unwrap();
     let user = nested.get("user").unwrap();
     assert_eq!(user.get("name").and_then(JsonValue::as_str), Some("John"));
     assert_eq!(user.get("age").and_then(JsonValue::as_i64), Some(30));
@@ -334,7 +380,10 @@ fn text_handler_json() {
     assert_eq!(handler("true").json().unwrap().as_bool(), Some(true));
     assert_eq!(handler(r#""x""#).json().unwrap().as_str(), Some("x"));
     assert_eq!(handler("42").json().unwrap().as_i64(), Some(42));
-    assert_eq!(handler(r#""a\nb\"c""#).json().unwrap().as_str(), Some("a\nb\"c"));
+    assert_eq!(
+        handler(r#""a\nb\"c""#).json().unwrap().as_str(),
+        Some("a\nb\"c")
+    );
     assert_eq!(
         handler(r#"{"k":"日本"}"#)
             .json()
@@ -350,7 +399,10 @@ fn text_handler_json() {
 #[test]
 fn text_handler_json_matches_orjson_numbers() {
     // orjson reports 64-bit integers as int and wider literals as double.
-    assert_eq!(handler("9223372036854775807").json().unwrap().as_i64(), Some(9223372036854775807));
+    assert_eq!(
+        handler("9223372036854775807").json().unwrap().as_i64(),
+        Some(9223372036854775807)
+    );
     assert_eq!(
         handler("18446744073709551615").json().unwrap().as_u64(),
         Some(18446744073709551615)
@@ -387,47 +439,97 @@ fn text_handler_json_rejects_invalid_documents() {
 
 #[test]
 fn text_handler_re() {
-    assert_eq!(strings(&handler("a1b22").re(r"\d+", ReOpts::default()).unwrap()), ["1", "22"]);
-    assert_eq!(strings(&handler("日本語").re(r"\w+", ReOpts::default()).unwrap()), ["日本語"]);
-    assert!(handler("abc").re(r"\d", ReOpts::default()).unwrap().is_empty());
+    assert_eq!(
+        strings(&handler("a1b22").re(r"\d+", ReOpts::default()).unwrap()),
+        ["1", "22"]
+    );
+    assert_eq!(
+        strings(&handler("日本語").re(r"\w+", ReOpts::default()).unwrap()),
+        ["日本語"]
+    );
+    assert!(handler("abc")
+        .re(r"\d", ReOpts::default())
+        .unwrap()
+        .is_empty());
     // findall reports groups instead of the whole match, one value per
     // group, flattened; a group that did not take part is empty.
-    assert_eq!(strings(&handler("a1b22").re(r"(\d)(\d)", ReOpts::default()).unwrap()), ["2", "2"]);
-    assert_eq!(strings(&handler("a1").re(r"(\d)(x)?", ReOpts::default()).unwrap()), ["1", ""]);
-    assert_eq!(strings(&handler("<a><b>").re(r"<(\w)>", ReOpts::default()).unwrap()), ["a", "b"]);
     assert_eq!(
-        strings(&handler("k=v").re(r"(?P<k>\w)=(?P<v>\w)", ReOpts::default()).unwrap()),
+        strings(&handler("a1b22").re(r"(\d)(\d)", ReOpts::default()).unwrap()),
+        ["2", "2"]
+    );
+    assert_eq!(
+        strings(&handler("a1").re(r"(\d)(x)?", ReOpts::default()).unwrap()),
+        ["1", ""]
+    );
+    assert_eq!(
+        strings(&handler("<a><b>").re(r"<(\w)>", ReOpts::default()).unwrap()),
+        ["a", "b"]
+    );
+    assert_eq!(
+        strings(
+            &handler("k=v")
+                .re(r"(?P<k>\w)=(?P<v>\w)", ReOpts::default())
+                .unwrap()
+        ),
         ["k", "v"]
     );
     // An empty pattern matches at every position.
-    assert_eq!(strings(&handler("abc").re("", ReOpts::default()).unwrap()), ["", "", "", ""]);
+    assert_eq!(
+        strings(&handler("abc").re("", ReOpts::default()).unwrap()),
+        ["", "", "", ""]
+    );
 }
 
 #[test]
 fn text_handler_re_case_sensitivity() {
-    assert!(handler("A1B").re(r"a\d", ReOpts::default()).unwrap().is_empty());
-    assert_eq!(strings(&handler("A1B").re(r"a\d", ReOpts::ignore_case()).unwrap()), ["A1"]);
+    assert!(handler("A1B")
+        .re(r"a\d", ReOpts::default())
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        strings(&handler("A1B").re(r"a\d", ReOpts::ignore_case()).unwrap()),
+        ["A1"]
+    );
 }
 
 #[test]
 fn text_handler_re_clean_match() {
-    assert_eq!(strings(&handler("  x  ").re(r"^x$", clean_opts()).unwrap()), ["x"]);
-    assert!(handler("  x  ").re(r"^x$", ReOpts::default()).unwrap().is_empty());
+    assert_eq!(
+        strings(&handler("  x  ").re(r"^x$", clean_opts()).unwrap()),
+        ["x"]
+    );
+    assert!(handler("  x  ")
+        .re(r"^x$", ReOpts::default())
+        .unwrap()
+        .is_empty());
     // clean_match cleans before matching, so runs of spaces collapse.
-    assert_eq!(strings(&handler(" a1  b2 ").re(r"a1 b2", clean_opts()).unwrap()), ["a1 b2"]);
+    assert_eq!(
+        strings(&handler(" a1  b2 ").re(r"a1 b2", clean_opts()).unwrap()),
+        ["a1 b2"]
+    );
 }
 
 #[test]
 fn text_handler_re_replace_entities() {
-    assert_eq!(strings(&handler("a&amp;b").re(r"a.*b", ReOpts::default()).unwrap()), ["a&b"]);
-    assert_eq!(strings(&handler("a&amp;b").re(r"a.*b", no_entity_opts()).unwrap()), ["a&amp;b"]);
+    assert_eq!(
+        strings(&handler("a&amp;b").re(r"a.*b", ReOpts::default()).unwrap()),
+        ["a&b"]
+    );
+    assert_eq!(
+        strings(&handler("a&amp;b").re(r"a.*b", no_entity_opts()).unwrap()),
+        ["a&amp;b"]
+    );
 }
 
 #[test]
 fn text_handler_re_compiled_pattern() {
     let compiled = Regex::new(r"\d").unwrap();
     assert_eq!(
-        strings(&handler("a1b2").re_compiled(&compiled, ReOpts::default()).unwrap()),
+        strings(
+            &handler("a1b2")
+                .re_compiled(&compiled, ReOpts::default())
+                .unwrap()
+        ),
         ["1", "2"]
     );
 }
@@ -448,23 +550,39 @@ fn text_handler_re_rejects_python_only_patterns() {
 
 #[test]
 fn text_handler_re_check_match() {
-    assert!(handler("x y z").re_check(r"(\w) (\w)", ReOpts::default()).unwrap());
-    assert!(!handler("abc").re_check(r"(\w) (\w)", ReOpts::default()).unwrap());
+    assert!(handler("x y z")
+        .re_check(r"(\w) (\w)", ReOpts::default())
+        .unwrap());
+    assert!(!handler("abc")
+        .re_check(r"(\w) (\w)", ReOpts::default())
+        .unwrap());
     assert!(!handler("abc").re_check(r"\d", ReOpts::default()).unwrap());
 }
 
 #[test]
 fn text_handler_re_first() {
-    let first = handler("a1b22").re_first(r"\d+", ReOpts::default()).unwrap();
+    let first = handler("a1b22")
+        .re_first(r"\d+", ReOpts::default())
+        .unwrap();
     assert_eq!(first, Some(handler("1")));
-    assert_eq!(handler("abc").re_first(r"\d+", ReOpts::default()).unwrap(), None);
+    assert_eq!(
+        handler("abc").re_first(r"\d+", ReOpts::default()).unwrap(),
+        None
+    );
     // The first result is the first group when the pattern has groups.
     assert_eq!(
-        handler("k=v").re_first(r"(\w)=(\w)", ReOpts::default()).unwrap(),
+        handler("k=v")
+            .re_first(r"(\w)=(\w)", ReOpts::default())
+            .unwrap(),
         Some(handler("k"))
     );
-    assert_eq!(handler(" a1  b2 ").re_first(r"\d", clean_opts()).unwrap(), Some(handler("1")));
-    let raw = handler("a&amp;b").re_first(r"\w+", no_entity_opts()).unwrap();
+    assert_eq!(
+        handler(" a1  b2 ").re_first(r"\d", clean_opts()).unwrap(),
+        Some(handler("1"))
+    );
+    let raw = handler("a&amp;b")
+        .re_first(r"\w+", no_entity_opts())
+        .unwrap();
     assert_eq!(raw, Some(handler("a")));
 }
 
@@ -477,7 +595,10 @@ fn text_handler_getitem() {
     assert_eq!(handler("abc").item(-1), Some(handler("c")));
     assert_eq!(handler("abc").item(5), None);
     assert_eq!(handler("日本語").item(0), Some(handler("日")));
-    assert_eq!(handler("日本語").slice(Some(1), None, None).unwrap(), "本語");
+    assert_eq!(
+        handler("日本語").slice(Some(1), None, None).unwrap(),
+        "本語"
+    );
 
     let text = handler("abcdef");
     let slices = [
@@ -523,7 +644,10 @@ fn text_handlers_getitem() {
     assert_eq!(handlers.item(-1), Some(&handler("c")));
     assert_eq!(handlers.item(5), None);
     // A slice returns TextHandlers upstream, not a plain list.
-    assert_eq!(handlers.slice(1..), TextHandlers::new(vec![handler("b"), handler("c")]));
+    assert_eq!(
+        handlers.slice(1..),
+        TextHandlers::new(vec![handler("b"), handler("c")])
+    );
     assert_eq!(handlers.slice(..2).len(), 2);
     // Indexing through Deref reaches the same element without a copy.
     assert_eq!(handlers[0], "a");
@@ -532,10 +656,16 @@ fn text_handlers_getitem() {
 #[test]
 fn text_handlers_re() {
     let handlers = TextHandlers::new(vec![handler("a1"), handler("b2")]);
-    assert_eq!(strings(&handlers.re(r"\d", ReOpts::default()).unwrap()), ["1", "2"]);
+    assert_eq!(
+        strings(&handlers.re(r"\d", ReOpts::default()).unwrap()),
+        ["1", "2"]
+    );
     // Results of every element are flattened into one list.
     let many = TextHandlers::new(vec![handler("a1b2"), handler("c3")]);
-    assert_eq!(strings(&many.re(r"\d", ReOpts::default()).unwrap()), ["1", "2", "3"]);
+    assert_eq!(
+        strings(&many.re(r"\d", ReOpts::default()).unwrap()),
+        ["1", "2", "3"]
+    );
     assert!(many.re(r"z", ReOpts::default()).unwrap().is_empty());
     assert_eq!(
         strings(
@@ -550,7 +680,10 @@ fn text_handlers_re() {
 #[test]
 fn text_handlers_re_first() {
     let handlers = TextHandlers::new(vec![handler("ab"), handler("cd")]);
-    assert_eq!(handlers.re_first(r"c", ReOpts::default()).unwrap(), Some(handler("c")));
+    assert_eq!(
+        handlers.re_first(r"c", ReOpts::default()).unwrap(),
+        Some(handler("c"))
+    );
     // The first element with a match wins; no match anywhere is None,
     // where upstream would return its default argument.
     assert_eq!(handlers.re_first(r"z", ReOpts::default()).unwrap(), None);
@@ -566,7 +699,10 @@ fn text_handlers_re_first() {
 fn text_handlers_get() {
     let handlers = three_handlers();
     assert_eq!(handlers.get(), Some(&handler("a")));
-    assert_eq!(TextHandlers::default().get_or(&handler("default")), &handler("default"));
+    assert_eq!(
+        TextHandlers::default().get_or(&handler("default")),
+        &handler("default")
+    );
     assert_eq!(handlers.get_or(&handler("default")), &handler("a"));
     assert_eq!(handlers.extract_first(), Some(&handler("a")));
 }
@@ -578,7 +714,10 @@ fn text_handlers_extract() {
     assert!(std::ptr::eq(handlers.extract(), &handlers));
     assert!(std::ptr::eq(handlers.getall(), &handlers));
     assert_eq!(handlers.len(), 3);
-    assert_eq!(handlers.into_vec(), vec![handler("a"), handler("b"), handler("c")]);
+    assert_eq!(
+        handlers.into_vec(),
+        vec![handler("a"), handler("b"), handler("c")]
+    );
 }
 
 // ---- AttributesHandler -------------------------------------------------
@@ -618,7 +757,10 @@ fn attributes_handler_get() {
     assert_eq!(attributes.get("class"), Some(&handler("container active")));
     assert_eq!(attributes.get("nonexistent"), None);
     // The default argument of dict.get() is get_or().
-    assert_eq!(attributes.get_or("nonexistent", &handler("default")), &handler("default"));
+    assert_eq!(
+        attributes.get_or("nonexistent", &handler("default")),
+        &handler("default")
+    );
     assert_eq!(attributes.item("id"), Some(&handler("main")));
     assert_eq!(attributes.item("nonexistent"), None);
 }
@@ -714,7 +856,10 @@ fn attributes_handler_search_values() {
         .collect();
     assert_eq!(multiple, [vec!["data-config"], vec!["data-number"]]);
 
-    assert!(attributes.search_values("nonexistent", false).next().is_none());
+    assert!(attributes
+        .search_values("nonexistent", false)
+        .next()
+        .is_none());
 
     // Each result is a one-entry AttributesHandler whose value is a
     // TextHandler.
@@ -745,7 +890,10 @@ fn attributes_handler_json_string() {
         r#""onclick":"handleClick()","title":"Main Container"}"#,
     );
     assert_eq!(String::from_utf8(encoded).unwrap(), expected);
-    assert_eq!(AttributesHandler::new([("k", "日本")]).json_string(), "{\"k\":\"日本\"}".as_bytes());
+    assert_eq!(
+        AttributesHandler::new([("k", "日本")]).json_string(),
+        "{\"k\":\"日本\"}".as_bytes()
+    );
     assert_eq!(
         AttributesHandler::new([("k", "a\"b\\c")]).json_string(),
         "{\"k\":\"a\\\"b\\\\c\"}".as_bytes()
@@ -763,7 +911,10 @@ fn attributes_handler_value_json() {
     // containers: an attribute value parses as JSON by itself.
     let attributes = sample_attributes();
     let config = attributes["data-config"].json().unwrap();
-    assert_eq!(config.get("theme").and_then(JsonValue::as_str), Some("dark"));
+    assert_eq!(
+        config.get("theme").and_then(JsonValue::as_str),
+        Some("dark")
+    );
     assert_eq!(config.get("version").and_then(JsonValue::as_f64), Some(2.5));
     assert_eq!(attributes["data-number"].json().unwrap().as_i64(), Some(42));
     // An entity-encoded value is not JSON.

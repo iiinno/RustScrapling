@@ -28,7 +28,7 @@ mod entities;
 
 use regex::{Regex, RegexBuilder};
 use std::fmt;
-use std::ops::{Deref, Index, RangeBounds};
+use std::ops::{Bound, Deref, Index, RangeBounds};
 use std::vec::IntoIter;
 
 use crate::text_search::py_strip;
@@ -570,9 +570,7 @@ impl TextHandler {
         }
         let padding = "0".repeat(usize::try_from(width - len).unwrap_or(0));
         match self.0.chars().next() {
-            Some(sign @ ('+' | '-')) => {
-                TextHandler(format!("{sign}{padding}{}", &self.0[1..]))
-            }
+            Some(sign @ ('+' | '-')) => TextHandler(format!("{sign}{padding}{}", &self.0[1..])),
             _ => TextHandler(format!("{padding}{}", self.0)),
         }
     }
@@ -794,8 +792,25 @@ impl TextHandlers {
     }
 
     /// `handlers[start:stop]`, which returns a `TextHandlers` upstream.
+    /// Bounds are clamped the way Python slice indices are.
     pub fn slice<R: RangeBounds<usize>>(&self, range: R) -> TextHandlers {
-        TextHandlers(self.0[range].to_vec())
+        let len = self.0.len();
+        let start = match range.start_bound() {
+            Bound::Included(&value) => value,
+            Bound::Excluded(&value) => value.saturating_add(1),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&value) => value.saturating_add(1),
+            Bound::Excluded(&value) => value,
+            Bound::Unbounded => len,
+        };
+        let start = start.min(len);
+        let mut end = end.min(len);
+        if end < start {
+            end = start;
+        }
+        TextHandlers(self.0[start..end].to_vec())
     }
 
     /// `get()`: the first handler, or `None`.
