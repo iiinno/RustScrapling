@@ -58,9 +58,10 @@ TARGET_URLS = 150
 RSS_SAMPLE_SECONDS = 0.01
 
 UPSTREAM_SPIDER = r'''
-import json, logging, sys
+import json, logging, sys, time
 sys.path.insert(0, sys.argv[1])
 logging.disable(logging.CRITICAL)
+from scrapling.engines import static as _static
 from scrapling.fetchers import FetcherSession
 from scrapling.spiders import Spider
 
@@ -72,6 +73,41 @@ robots = sys.argv[5] == "1"
 retries = int(sys.argv[6])
 errors = []
 responses = []
+
+# Per-request wall-clock latency, measured around the session's own request
+# call so it covers the same span as the Rust client's per-request trace
+# (connect, TLS, redirects, retries and the whole body).
+_ORIGINAL_MAKE_REQUEST = _static._ASyncSessionLogic._make_request
+_HEADERS_OF_INTEREST = ("user-agent", "sec-ch-ua", "accept", "accept-encoding", "referer")
+
+
+def _record(url, response, elapsed_ms):
+    headers = (response.request_headers if response is not None else None) or {}
+    return {
+        "url": url,
+        "status": response.status if response is not None else None,
+        "ms": elapsed_ms,
+        "headers": {name: headers[name] for name in _HEADERS_OF_INTEREST if headers.get(name)},
+    }
+
+
+async def _timed_make_request(self, method="GET", **kwargs):
+    started = time.perf_counter()
+    error = None
+    response = None
+    try:
+        response = await _ORIGINAL_MAKE_REQUEST(self, method=method, **kwargs)
+    except BaseException as failure:
+        error = failure
+    finally:
+        responses.append(_record(kwargs.get("url"), response,
+                                 round((time.perf_counter() - started) * 1000, 3)))
+    if error is not None:
+        raise error
+    return response
+
+
+_static._ASyncSessionLogic._make_request = _timed_make_request
 
 
 class Bench(Spider):
@@ -94,12 +130,6 @@ class Bench(Spider):
 
     async def on_error(self, request, error):
         errors.append({"url": request.url, "error": f"{type(error).__name__}: {error}"[:200]})
-
-    async def is_blocked(self, response):
-        # Every response passes through here (blocked ones never reach parse),
-        # so this is where the per-URL status is recorded for both outcomes.
-        responses.append({"url": response.request.url, "status": response.status})
-        return await super().is_blocked(response)
 
     async def parse(self, response):
         # response.request.url is the URL we asked for (response.url is the
@@ -239,10 +269,12 @@ def tree_rss_kib(pid: int) -> int:
     return total
 
 
-def run_measured(command: list[str], cwd: pathlib.Path | None = None) -> dict:
+def run_measured(command: list[str], cwd: pathlib.Path | None = None,
+                 env: dict[str, str] | None = None) -> dict:
     """Run one crawl and return {seconds, peak_rss_mib, returncode, stdout, stderr}."""
     start = time.perf_counter()
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+                            env=env)
     peak_kib = 0
     while proc.poll() is None:
         peak_kib = max(peak_kib, tree_rss_kib(proc.pid))
@@ -297,7 +329,8 @@ def score_urls(requested: list[str], outcomes: dict[str, dict]) -> dict:
 
 
 def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concurrency: int,
-             delay_ms: int, obey_robots: bool) -> dict:
+             delay_ms: int, obey_robots: bool, probe: bool = False,
+             trace_headers: bool = False) -> dict:
     spec = workdir / "spec.toml"
     seeds = ", ".join(json.dumps(url) for url in urls)
     spec.write_text(
@@ -309,7 +342,19 @@ def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concu
         f"obey_robots = {'true' if obey_robots else 'false'}\n"
     )
     output = workdir / "pages.ndjson"
-    measured = run_measured([str(binary.resolve()), "crawl", str(spec), "--out", str(output)])
+    trace_path = workdir / "http-trace.ndjson"
+    # Per-request network trace (DNS, connection reuse, protocol, TTFB). It is
+    # opt-in in the client, writes one NDJSON line per attempt and never
+    # records credentials.
+    environment = dict(os.environ)
+    environment["RUSTSCRAPLING_HTTP_TRACE"] = str(trace_path)
+    if probe:
+        # Diagnostic only: the probe opens a second connection per request.
+        environment["RUSTSCRAPLING_HTTP_TRACE_PROBE"] = "1"
+    if trace_headers:
+        environment["RUSTSCRAPLING_HTTP_TRACE_HEADERS"] = "1"
+    measured = run_measured([str(binary.resolve()), "crawl", str(spec), "--out", str(output)],
+                           env=environment)
     outcomes: dict[str, dict] = {}
     records = 0
     if output.exists():
@@ -326,14 +371,18 @@ def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concu
                 "error": record.get("error"),
             }
     summary = {}
+    http_trace = None
     for line in reversed(measured["stderr"].strip().splitlines()):
         line = line.strip()
         if line.startswith("{"):
             try:
-                summary = json.loads(line).get("summary", {})
-                break
+                payload = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            summary = payload.get("summary", {})
+            http_trace = payload.get("http_trace")
+            break
+    requests = read_trace(trace_path)
     result = {
         "implementation": "rust",
         "seconds": measured["seconds"],
@@ -341,11 +390,32 @@ def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concu
         "returncode": measured["returncode"],
         "records": records,
         "crawl_summary": summary,
+        "http_trace": http_trace,
+        "requests": requests,
         "stderr_tail": measured["stderr"][-1500:] if measured["returncode"] else "",
         "stdout_tail": measured["stdout"][-500:] if measured["returncode"] else "",
     }
     result.update(score_urls(urls, outcomes))
     return result
+
+
+def read_trace(path: pathlib.Path) -> list[dict]:
+    """Per-request records written by the Rust client's opt-in trace."""
+    if not path.exists():
+        return []
+    requests = []
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if record.get("kind") != "request":
+            continue
+        requests.append(record)
+    return requests
 
 
 def run_upstream(upstream: pathlib.Path, python: str, urls: list[str], workdir: pathlib.Path,
@@ -381,11 +451,18 @@ def run_upstream(upstream: pathlib.Path, python: str, urls: list[str], workdir: 
             except json.JSONDecodeError:
                 continue
     request_errors = []
+    requests = []
     if payload:
         for item in payload.get("items") or []:
             items += 1
             outcomes[item.get("url", "")] = {"status": item.get("status"), "error": None}
         for response in payload.get("responses") or []:
+            requests.append({
+                "url": response.get("url"),
+                "status": response.get("status"),
+                "ms": response.get("ms"),
+                "headers": response.get("headers") or {},
+            })
             outcomes[response.get("url", "")] = {"status": response.get("status"), "error": None}
         request_errors = payload.get("errors") or []
         for failure in request_errors:
@@ -401,6 +478,7 @@ def run_upstream(upstream: pathlib.Path, python: str, urls: list[str], workdir: 
         "returncode": measured["returncode"],
         "items": items,
         "request_errors": request_errors[:20],
+        "requests": requests,
         "crawl_stats": stats,
         "stderr_tail": measured["stderr"][-1500:] if measured["returncode"] else "",
         "stdout_tail": measured["stdout"][-500:] if measured["returncode"] else "",
@@ -425,7 +503,128 @@ def percentile(values: list[float], q: float) -> float:
     return round(data[low] + (data[high] - data[low]) * (position - low), 3)
 
 
-def summarize(runs: dict[str, list[dict]], enforce: int) -> dict:
+def describe(values: list[float]) -> dict:
+    """Distribution of a latency sample list (milliseconds)."""
+    data = sorted(value for value in values if isinstance(value, (int, float)))
+    if not data:
+        return {}
+    return {
+        "count": len(data),
+        "p50": percentile(data, 0.5),
+        "p90": percentile(data, 0.9),
+        "p95": percentile(data, 0.95),
+        "max": data[-1],
+        "mean": round(sum(data) / len(data), 3),
+    }
+
+
+def match_key(url: str) -> str:
+    """Scheme, host and path: enough to join the two sides' per-request rows."""
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc.lower()}{parts.path}"
+
+
+def per_request_report(runs: dict[str, list[dict]], urls: list[str]) -> dict:
+    """Compare the two implementations request by request.
+
+    Rust reports DNS, connection reuse, the negotiated protocol and the time to
+    first byte from its own client trace; upstream reports one wall-clock
+    duration per request around ``FetcherSession``. Both cover the same span
+    (connect, TLS, redirects, retries, whole body), so the joined table shows
+    whether a slower crawl comes from the network or from the crawl loop.
+    """
+    rust = [record for run in runs["rust"] for record in run.get("requests") or []]
+    upstream = [record for run in runs["upstream"] for record in run.get("requests") or []]
+    protocols: dict[str, int] = {}
+    for record in rust:
+        name = str(record.get("protocol") or "unknown")
+        protocols[name] = protocols.get(name, 0) + 1
+    last_rust: dict[str, dict] = {}
+    for run in reversed(runs["rust"]):
+        if run.get("requests"):
+            for record in run["requests"]:
+                last_rust[match_key(record.get("url"))] = record
+            break
+    last_upstream: dict[str, dict] = {}
+    for run in reversed(runs["upstream"]):
+        if run.get("requests"):
+            for record in run["requests"]:
+                last_upstream[match_key(record.get("url"))] = record
+            break
+    rows = []
+    for url in urls:
+        key = match_key(url)
+        left = last_rust.get(key) or {}
+        right = last_upstream.get(key) or {}
+        ttfb = left.get("ttfb_ms")
+        total = left.get("total_ms")
+        milliseconds = right.get("ms")
+        delta = (round(total - milliseconds, 3)
+                 if isinstance(total, (int, float)) and isinstance(milliseconds, (int, float))
+                 else None)
+        rows.append({
+            "url": url,
+            "rust_status": left.get("status"),
+            "upstream_status": right.get("status"),
+            "rust_protocol": left.get("protocol"),
+            "rust_new_connection": left.get("new_connection"),
+            "rust_reused_connection": left.get("reused_connection"),
+            "rust_dns_ms": left.get("dns_ms"),
+            "rust_ttfb_ms": ttfb,
+            "rust_body_ms": left.get("body_ms"),
+            "rust_total_ms": total,
+            "upstream_ms": milliseconds,
+            "delta_ms": delta,
+        })
+    ranked = sorted((row for row in rows if row["delta_ms"] is not None),
+                    key=lambda row: -row["delta_ms"])
+    status_diff = [
+        {
+            "url": row["url"],
+            "rust_status": row["rust_status"],
+            "upstream_status": row["upstream_status"],
+            "upstream_request_headers": (last_upstream.get(match_key(row["url"])) or {})
+            .get("headers", {}),
+        }
+        for row in rows
+        if row["rust_status"] != row["upstream_status"]
+    ]
+    return {
+        "rule": "Rust's per-request trace and upstream's per-request wall clock cover the same "
+                "span; new_connection comes from a DNS resolution inside the request, and "
+                "reused_connection from an unchanged local socket address for the host",
+        "rust": {
+            "requests": len(rust),
+            "new_connections": sum(1 for record in rust if record.get("new_connection")),
+            "reused_connections": sum(1 for record in rust if record.get("reused_connection")),
+            "protocols": protocols,
+            "dns_ms": describe([record.get("dns_ms") for record in rust]),
+            "dns_new_connection_ms": describe(
+                [record.get("dns_ms") for record in rust if record.get("new_connection")]),
+            "ttfb_ms": describe([record.get("ttfb_ms") for record in rust]),
+            "ttfb_new_connection_ms": describe(
+                [record.get("ttfb_ms") for record in rust if record.get("new_connection")]),
+            "ttfb_reused_ms": describe(
+                [record.get("ttfb_ms") for record in rust if record.get("reused_connection")]),
+            "body_ms": describe([record.get("body_ms") for record in rust]),
+            "total_ms": describe([record.get("total_ms") for record in rust]),
+            "connect_ms": describe([record.get("connect_ms") for record in rust]),
+            "probe_tcp_ms": describe([record.get("probe_tcp_ms") for record in rust]),
+            "probe_tls_ms": describe([record.get("probe_tls_ms") for record in rust]),
+        },
+        "upstream": {
+            "requests": len(upstream),
+            "ms": describe([record.get("ms") for record in upstream]),
+        },
+        "by_url": rows,
+        "slowest_differences": ranked[:12],
+        "status_differences": status_diff,
+    }
+
+
+def summarize(runs: dict[str, list[dict]], enforce: int, urls: list[str]) -> dict:
     summary = {}
     for name, records in runs.items():
         seconds = [record["seconds"] for record in records]
@@ -481,6 +680,7 @@ def summarize(runs: dict[str, list[dict]], enforce: int) -> dict:
             "identical": not only_rust and not only_upstream,
         },
         "crashed_runs": failures,
+        "per_request": per_request_report(runs, urls),
         "g05": {
             "rule": "Rust p50 <= upstream p50 on the same 150 URLs, concurrency 8, same runner, "
                     "alternating runs; and Rust must not succeed on fewer URLs than upstream by "
@@ -530,6 +730,11 @@ def main() -> int:
     parser.add_argument("--upstream-retries", type=int, default=3,
                         help="upstream attempt budget minus one; 3 matches RustScrapling's "
                              "HTTP client default (3 attempts)")
+    parser.add_argument("--probe", action="store_true",
+                        help="diagnostic only: measure a separate TCP connect and TLS handshake "
+                             "per request (extra connections; do not judge G-05 on such a run)")
+    parser.add_argument("--trace-headers", action="store_true",
+                        help="add the sanitized request headers to the Rust per-request trace")
     parser.add_argument("--commit", default="unknown", help="commit the numbers belong to")
     parser.add_argument("--label", default="",
                         help="short name of this configuration, kept in the payload")
@@ -565,7 +770,8 @@ def main() -> int:
                 workdir = pathlib.Path(directory)
                 if implementation == "rust":
                     record = run_rust(args.rust, urls, workdir, args.concurrency,
-                                      args.delay_ms, args.obey_robots)
+                                      args.delay_ms, args.obey_robots, args.probe,
+                                      args.trace_headers)
                 else:
                     record = run_upstream(args.upstream, args.upstream_python, urls, workdir,
                                           args.concurrency, args.delay_ms, args.obey_robots,
@@ -579,7 +785,12 @@ def main() -> int:
                               "failed": record["failed"],
                               "returncode": record["returncode"]}), flush=True)
 
-    comparisons = summarize(runs, args.rss_limit_mib)
+    comparisons = summarize(runs, args.rss_limit_mib, urls)
+    # The raw per-request arrays are folded into `per_request` (joined table and
+    # distributions); keeping them per run would multiply the file size.
+    for records in runs.values():
+        for record in records:
+            record.pop("requests", None)
     payload = {
         "schema_version": 1,
         "gate": "G-05 / G-08",

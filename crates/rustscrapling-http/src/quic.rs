@@ -5,6 +5,7 @@ use super::{ErrorKind, HttpError, HttpOptions, HttpResponse};
 use bytes::{Buf, Bytes};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use url::Url;
 use wreq::header::HeaderMap;
 use wreq::Method;
@@ -84,7 +85,9 @@ pub(super) async fn fetch(
     headers: &HeaderMap,
     body: Option<&[u8]>,
     pinned: Option<&[std::net::IpAddr]>,
+    trace: Option<&super::metrics::Tracer>,
 ) -> Result<HttpResponse, HttpError> {
+    let started = Instant::now();
     let host = request_host(url)?;
     let port = url
         .port_or_known_default()
@@ -92,15 +95,28 @@ pub(super) async fn fetch(
     // Dial the addresses the destination guard checked when it pinned them
     // (D-023); a second resolution here would reopen DNS rebinding. A literal
     // host is still resolved, which yields that literal.
+    let dns_started = Instant::now();
     let addrs: Vec<SocketAddr> = match pinned {
-        Some(addresses) => addresses
-            .iter()
-            .map(|address| SocketAddr::new(*address, port))
-            .collect(),
-        None => tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
-            .collect(),
+        Some(addresses) => {
+            if let Some(trace) = trace {
+                let took = Instant::now().saturating_duration_since(dns_started);
+                trace.resolved(&host, took, true, addresses.len());
+            }
+            addresses
+                .iter()
+                .map(|address| SocketAddr::new(*address, port))
+                .collect()
+        }
+        None => {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
+                .collect();
+            if let Some(trace) = trace {
+                trace.resolved(&host, dns_started.elapsed(), false, addrs.len());
+            }
+            addrs
+        }
     };
     let addr = addrs
         .iter()
@@ -131,11 +147,13 @@ pub(super) async fn fetch(
     let mut endpoint = quinn::Endpoint::client(bind)
         .map_err(|_| HttpError::new(ErrorKind::Transport, "could not bind UDP socket"))?;
     endpoint.set_default_client_config(client_config);
+    let connect_started = Instant::now();
     let conn = endpoint
         .connect(*addr, host.as_str())
         .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 connection setup failed"))?
         .await
         .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 handshake failed"))?;
+    let connect_ms = connect_started.elapsed().as_secs_f64() * 1000.0;
 
     let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
@@ -144,6 +162,8 @@ pub(super) async fn fetch(
         std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
+    let mut sent_at = None;
+    let mut headers_at = None;
     let result = async {
         let mut builder = http::Request::builder()
             .method(method.clone())
@@ -158,6 +178,7 @@ pub(super) async fn fetch(
             .send_request(request)
             .await
             .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 request failed"))?;
+        sent_at = Some(Instant::now());
         if let Some(body) = body {
             stream
                 .send_data(Bytes::copy_from_slice(body))
@@ -172,6 +193,7 @@ pub(super) async fn fetch(
             .recv_response()
             .await
             .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 response failed"))?;
+        headers_at = Some(Instant::now());
         let status = response.status().as_u16();
         let mut response_headers = Vec::new();
         for (name, value) in response.headers() {
@@ -221,6 +243,34 @@ pub(super) async fn fetch(
     .await;
     driver.abort();
     conn.close(0u32.into(), b"completed");
+    if let Some(trace) = trace {
+        let finished = Instant::now();
+        let ((status, error, bytes), headers_at) = match &result {
+            Ok(response) => (
+                (Some(response.status), None, response.body.len()),
+                headers_at.unwrap_or(finished),
+            ),
+            Err(error) => ((None, Some(error.kind.as_str()), 0), finished),
+        };
+        trace.request(super::metrics::Attempt {
+            method: method.as_str(),
+            url,
+            started,
+            sent: sent_at.unwrap_or(started),
+            headers_at,
+            finished,
+            status,
+            error,
+            http_version: "HTTP/3",
+            attempts: 1,
+            bytes,
+            remote: Some(*addr),
+            local: None,
+            sent_headers: None,
+            probe: None,
+            connect_ms: Some(connect_ms),
+        });
+    }
     result
 }
 
