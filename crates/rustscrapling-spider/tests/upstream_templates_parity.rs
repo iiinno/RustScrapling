@@ -154,7 +154,9 @@ impl Fetcher for RouteFetcher {
 
     fn fetch_request<'a>(&'a self, request: &'a SpiderRequest) -> RequestFetchFuture<'a> {
         Box::pin(async move {
-            self.fetch(&request.url).await.map_err(SpiderFetchError::Backend)
+            self.fetch(&request.url)
+                .await
+                .map_err(SpiderFetchError::Backend)
         })
     }
 }
@@ -173,7 +175,9 @@ impl Fetcher for PausingFetcher {
 
     fn fetch_request<'a>(&'a self, request: &'a SpiderRequest) -> RequestFetchFuture<'a> {
         Box::pin(async move {
-            self.fetch(&request.url).await.map_err(SpiderFetchError::Backend)
+            self.fetch(&request.url)
+                .await
+                .map_err(SpiderFetchError::Backend)
         })
     }
 }

@@ -1758,7 +1758,7 @@ impl ShopifySpider {
         let url = fill_template(
             &self.product_url,
             &[
-                ("website", &self.target_website),
+                ("website", self.target_website.as_str()),
                 ("handle", collection_handle),
                 ("product_handle", product_handle),
             ],
@@ -1808,7 +1808,8 @@ impl ShopifySpider {
 
     fn collections_url_for(&self, page: u64) -> String {
         let number = page.to_string();
-        let pairs = [("website", &self.target_website), ("page", &number)];
+        let website = self.target_website.as_str();
+        let pairs = [("website", website), ("page", number.as_str())];
         fill_template(&self.collections_url, &pairs)
     }
 
@@ -1819,10 +1820,11 @@ impl ShopifySpider {
 
     fn products_request(&self, handle: &str, page: u64) -> SpiderRequest {
         let number = page.to_string();
+        let website = self.target_website.as_str();
         let pairs = [
-            ("website", &self.target_website),
+            ("website", website),
             ("handle", handle),
-            ("page", &number),
+            ("page", number.as_str()),
         ];
         let url = fill_template(&self.products_url, &pairs);
         let request = SpiderRequest::new(url).callback("parse_collection");
