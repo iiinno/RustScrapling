@@ -343,13 +343,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -368,13 +368,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -393,13 +393,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -418,13 +418,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -443,7 +443,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -462,13 +462,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -487,19 +487,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -518,13 +518,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -543,7 +543,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -568,43 +568,43 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1094,
+          "line": 1089,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1220,
+          "line": 1215,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1353,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1674,
+          "line": 1669,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
+          "line": 1976,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -623,19 +623,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -654,7 +654,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -673,13 +673,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -698,13 +698,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -723,13 +723,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -748,13 +748,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -773,13 +773,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -798,19 +798,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -829,13 +829,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -854,7 +854,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -879,43 +879,43 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1094,
+          "line": 1089,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1220,
+          "line": 1215,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1353,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1674,
+          "line": 1669,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
+          "line": 1976,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -934,19 +934,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -965,7 +965,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -996,13 +996,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1021,13 +1021,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1046,13 +1046,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1071,13 +1071,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1096,7 +1096,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1115,13 +1115,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1140,19 +1140,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1171,13 +1171,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1196,7 +1196,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -1221,43 +1221,43 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1094,
+          "line": 1089,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1220,
+          "line": 1215,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1353,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1674,
+          "line": 1669,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
+          "line": 1976,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1276,19 +1276,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1307,7 +1307,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1468,7 +1468,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1036,
+          "line": 1031,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -1530,7 +1530,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1040,
+          "line": 1035,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2494,7 +2494,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1028,
+          "line": 1023,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2681,13 +2681,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2706,13 +2706,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2731,13 +2731,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2756,13 +2756,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2781,7 +2781,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2800,13 +2800,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2825,19 +2825,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2856,13 +2856,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2881,7 +2881,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -2906,19 +2906,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2937,7 +2937,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2968,13 +2968,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -2993,13 +2993,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3018,13 +3018,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3043,13 +3043,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3068,7 +3068,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3087,13 +3087,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3112,19 +3112,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3143,13 +3143,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3168,7 +3168,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -3193,19 +3193,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3224,7 +3224,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3305,13 +3305,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3330,13 +3330,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3355,13 +3355,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3380,13 +3380,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3405,7 +3405,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3424,13 +3424,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3449,19 +3449,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3480,13 +3480,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3505,7 +3505,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -3530,43 +3530,43 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1094,
+          "line": 1089,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1220,
+          "line": 1215,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1353,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1674,
+          "line": 1669,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
+          "line": 1976,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3585,19 +3585,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -3616,7 +3616,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -4883,7 +4883,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 841,
+          "line": 836,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -5187,7 +5187,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -5249,7 +5249,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -5367,7 +5367,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 549,
+          "line": 544,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -5884,7 +5884,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1028,
+          "line": 1023,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -6138,7 +6138,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1036,
+          "line": 1031,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -6567,7 +6567,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1040,
+          "line": 1035,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -7534,7 +7534,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 841,
+          "line": 836,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -7575,7 +7575,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 787,
+          "line": 782,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -7888,7 +7888,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 475,
+          "line": 470,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8010,7 +8010,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8109,13 +8109,60 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1089,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1215,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1353,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1669,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1976,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        }
+      ],
+      "source": "scrapling/spiders/spider.py",
+      "status": "unverified",
+      "test_ids": []
+    },
+    {
+      "id": "Spider.parse",
+      "line": 173,
+      "rust_crate_candidate": "rustscrapling-spider",
+      "rust_entrypoint": null,
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-spider",
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8133,7 +8180,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8145,54 +8192,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        }
-      ],
-      "source": "scrapling/spiders/spider.py",
-      "status": "unverified",
-      "test_ids": []
-    },
-    {
-      "id": "Spider.parse",
-      "line": 173,
-      "rust_crate_candidate": "rustscrapling-spider",
-      "rust_entrypoint": null,
-      "same_name_candidates": [
-        {
-          "crate": "rustscrapling-spider",
-          "line": 969,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1099,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1225,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1371,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1679,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8215,13 +8215,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 617,
+          "line": 612,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2139,
+          "line": 2134,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8238,13 +8238,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 623,
+          "line": 618,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2143,
+          "line": 2138,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8261,13 +8261,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 597,
+          "line": 592,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2160,
+          "line": 2155,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8284,7 +8284,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8301,13 +8301,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 575,
+          "line": 570,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2147,
+          "line": 2142,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8324,13 +8324,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 582,
+          "line": 577,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2151,
+          "line": 2146,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8347,13 +8347,13 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 457,
+          "line": 452,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2131,
+          "line": 2126,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8370,19 +8370,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 365,
+          "line": 360,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 526,
+          "line": 521,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2172,
+          "line": 2167,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8399,7 +8399,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2188,
+          "line": 2183,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8422,7 +8422,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 2199,
+          "line": 2194,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8439,19 +8439,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 350,
+          "line": 345,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 518,
+          "line": 513,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 2164,
+          "line": 2159,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8468,19 +8468,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 960,
+          "line": 955,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1349,
+          "line": 1344,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1986,
+          "line": 1981,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8497,37 +8497,37 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 969,
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1099,
+          "line": 1094,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1225,
+          "line": 1220,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1371,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1679,
+          "line": 1674,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8550,37 +8550,37 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 969,
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1099,
+          "line": 1094,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1225,
+          "line": 1220,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1371,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1679,
+          "line": 1674,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8613,37 +8613,37 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 969,
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1099,
+          "line": 1094,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1225,
+          "line": 1220,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1371,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1679,
+          "line": 1674,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8686,13 +8686,60 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1089,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1215,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1353,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1669,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1976,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        }
+      ],
+      "source": "scrapling/spiders/templates/shopify.py",
+      "status": "unverified",
+      "test_ids": []
+    },
+    {
+      "id": "ShopifySpider.parse",
+      "line": 54,
+      "rust_crate_candidate": "rustscrapling-spider",
+      "rust_entrypoint": null,
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-spider",
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8710,7 +8757,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8722,54 +8769,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        }
-      ],
-      "source": "scrapling/spiders/templates/shopify.py",
-      "status": "unverified",
-      "test_ids": []
-    },
-    {
-      "id": "ShopifySpider.parse",
-      "line": 54,
-      "rust_crate_candidate": "rustscrapling-spider",
-      "rust_entrypoint": null,
-      "same_name_candidates": [
-        {
-          "crate": "rustscrapling-spider",
-          "line": 969,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1099,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1225,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1371,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1679,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8792,7 +8792,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 1711,
+          "line": 1706,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8819,19 +8819,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 960,
+          "line": 955,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1349,
+          "line": 1344,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1986,
+          "line": 1981,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8848,37 +8848,37 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 969,
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1099,
+          "line": 1094,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1225,
+          "line": 1220,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1371,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1679,
+          "line": 1674,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8901,7 +8901,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 589,
+          "line": 584,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8918,19 +8918,19 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 960,
+          "line": 955,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1349,
+          "line": 1344,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1986,
+          "line": 1981,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
@@ -8947,13 +8947,60 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-spider",
-          "line": 535,
+          "line": 530,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 955,
+          "line": 950,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1089,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1215,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1353,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1669,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-spider",
+          "line": 1976,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-spider/src/templates.rs"
+        }
+      ],
+      "source": "scrapling/spiders/templates/sitemap.py",
+      "status": "unverified",
+      "test_ids": []
+    },
+    {
+      "id": "SitemapSpider.parse",
+      "line": 73,
+      "rust_crate_candidate": "rustscrapling-spider",
+      "rust_entrypoint": null,
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-spider",
+          "line": 964,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8971,7 +9018,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1358,
+          "line": 1366,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -8983,54 +9030,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 1981,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        }
-      ],
-      "source": "scrapling/spiders/templates/sitemap.py",
-      "status": "unverified",
-      "test_ids": []
-    },
-    {
-      "id": "SitemapSpider.parse",
-      "line": 73,
-      "rust_crate_candidate": "rustscrapling-spider",
-      "rust_entrypoint": null,
-      "same_name_candidates": [
-        {
-          "crate": "rustscrapling-spider",
-          "line": 969,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1099,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1225,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1371,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1679,
-          "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-spider/src/templates.rs"
-        },
-        {
-          "crate": "rustscrapling-spider",
-          "line": 1999,
+          "line": 1994,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         },
@@ -9109,7 +9109,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 841,
+          "line": 836,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
         }
