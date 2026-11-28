@@ -1703,7 +1703,7 @@ async fn legacy_checkpoint_hashes_still_deduplicate_after_resume() {
     std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
 
     let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "<a href='/one'>one</a>")));
-    let backend: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
     let summary = crawl(&spec, backend, |_| Ok(())).await.unwrap();
     assert_eq!(summary.successful, 1);
     let requested: Vec<String> = fetcher
@@ -1723,7 +1723,7 @@ async fn legacy_checkpoint_hashes_still_deduplicate_after_resume() {
         serde_json::json!([legacy_hash])
     );
 
-    let backend: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
     let repeated = crawl(&spec, backend, |_| panic!("must not refetch"))
         .await
         .unwrap();
@@ -1734,7 +1734,7 @@ async fn legacy_checkpoint_hashes_still_deduplicate_after_resume() {
 async fn checkpoint_error(spec: &CrawlSpec, state: &std::path::Path, raw: &str) -> String {
     std::fs::write(state, raw.as_bytes()).unwrap();
     let fetcher = TestFetcher::new(|request| Ok(page(request, 200, "")));
-    let backend: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let backend: Arc<dyn Fetcher> = fetcher.clone();
     let error = crawl(spec, backend, |_| Ok(())).await.unwrap_err();
     assert!(fetcher.calls().is_empty());
     error

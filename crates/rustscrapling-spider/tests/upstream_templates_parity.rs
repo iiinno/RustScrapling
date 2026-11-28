@@ -542,7 +542,7 @@ async fn crawl_spider_follows_links_in_bfs_or_dfs_order() {
             .with_strategy(strategy)
             .unwrap();
         assert_eq!(spider.crawl_strategy(), strategy);
-        let crawling: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+        let crawling: Arc<dyn Fetcher> = fetcher.clone();
         spider.stream(crawling, |_item| {}).await.unwrap();
         assert_eq!(fetcher.hits(), order, "{strategy:?}");
     }
@@ -1551,7 +1551,7 @@ async fn retry_blocked_request_hook_reaches_the_engine() {
     let mut spider = CrawlSpider::new("retry", spec)
         .unwrap()
         .with_user_callbacks(hook.clone());
-    let crawling: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let crawling: Arc<dyn Fetcher> = fetcher.clone();
     let run = spider.start(crawling).await.unwrap();
     let calls = fetcher.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 2, "{calls:?}");
@@ -1593,7 +1593,7 @@ async fn pause_with_a_crawldir_saves_a_resumable_checkpoint() {
     assert_eq!(run.summary.visited, 1);
     assert!(directory.path().join("crawl-state.json").is_file());
 
-    let resuming: Arc<dyn Fetcher> = Arc::clone(&fetcher);
+    let resuming: Arc<dyn Fetcher> = fetcher.clone();
     let resumed = spider.start(resuming).await.unwrap();
     assert!(!resumed.paused);
     assert_eq!(resumed.summary.successful, 3);
