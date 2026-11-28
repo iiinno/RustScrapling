@@ -288,7 +288,10 @@ fn navigation_matches_the_upstream_tests() {
     let first = element(&articles, 0);
     let next = first.next().expect("a next sibling");
     assert_eq!(next.attribute("data-id"), Some("2"));
-    assert_eq!(next.previous().map(|previous| Response::tag(&previous)), Some("article"));
+    assert_eq!(
+        next.previous().map(|previous| Response::tag(&previous)),
+        Some("article")
+    );
 
     // test_ancestor_finding
     let prices = page.css(".price").unwrap();
