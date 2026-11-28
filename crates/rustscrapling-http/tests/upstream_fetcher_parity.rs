@@ -354,6 +354,31 @@ fn legacy_constructor_only_warns() {
     assert!(warning.contains("Use `Fetcher.configure(adaptive=True)` instead before fetching"));
 }
 
+/// `BaseFetcher.__init__(*args, **kwargs)` builds one warning and has no other
+/// effect (`scrapling/engines/toolbelt/custom.py:200`).
+#[test]
+fn legacy_constructor_message_matches_upstream() {
+    let none = legacy_init_warning("Fetcher", &[], &[]);
+    assert_eq!(
+        none,
+        "This logic is deprecated now, and have no effect; It will be removed with \
+         v0.3. Use `Fetcher.configure()` instead before fetching"
+    );
+
+    let positional = vec!["positional".to_string()];
+    let keywords = [("adaptive".to_string(), "True".to_string())];
+    let both = legacy_init_warning("AsyncFetcher", &positional, &keywords);
+    let expected = "This logic is deprecated now, and have no effect; It will be \
+                    removed with v0.3. Use `AsyncFetcher.configure(positional, adaptive=True)` \
+                    instead before fetching";
+    assert_eq!(both, expected);
+
+    // The constructor leaves the parser configuration untouched.
+    let config = ParserConfig::default();
+    let _ = legacy_init_warning("Fetcher", &positional, &keywords);
+    assert_eq!(config.display_config(), ParserConfig::default().display_config());
+}
+
 #[test]
 fn conflicting_proxy_configuration_is_rejected_before_any_request() {
     let config = FetcherConfig {

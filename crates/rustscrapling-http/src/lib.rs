@@ -21,11 +21,13 @@ use wreq_util::{Emulation, Profile};
 mod quic;
 
 pub mod fetcher;
+pub mod proxy_rotation;
 
 pub use fetcher::{
     encode_form, Fetcher, FetcherConfig, FetcherSession, FollowRedirects, FormData, FormValue,
     ParserConfig, RequestArgs,
 };
+pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -84,7 +86,7 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),

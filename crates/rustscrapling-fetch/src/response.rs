@@ -5,31 +5,40 @@
 //!
 //! The type keeps the response metadata, the raw body and the parsed arena DOM.
 //! Element lookups delegate to `rustscrapling-select` and `rustscrapling-dom`,
-//! which already hold the Scrapling semantics, so a `Response` reaches the same
-//! results as the underlying selector engines.
+//! the serialiser to `rustscrapling-dom::serialize`, the adaptive engine to
+//! `rustscrapling-adaptive` and `markdown` to the extractor
+//! (`rustscrapling-extract`), which already hold the Scrapling semantics, so a
+//! `Response` reaches the same results as the upstream class.
 //!
-//! Not ported here, and recorded as `partial` in `docs/compat/`:
+//! Recorded as `partial` in `docs/compat/`:
 //!
-//! * `get`/`getall`/`html_content`/`prettify` need an HTML serializer, which the
-//!   workspace does not have yet, so an element cannot be serialised back to
-//!   markup.
-//! * `find`/`find_all` need the filter/predicate vocabulary of the selector
-//!   layer.
-//! * `save`/`retrieve`/`relocate`/`find_similar` need the adaptive storage
-//!   wiring, which lives in `rustscrapling-adaptive`.
-//! * `markdown` lives in the extractor (`rustscrapling-extract`), not here.
 //! * `follow` builds a spider `Request`, which belongs to the spiders crate.
+//!
+//! Recorded as `unsupported`:
+//!
+//! * `prettify` needs lxml's `pretty_print=True` dump, which has no Rust port;
+//!   the call returns a typed error instead of a plausible-looking string.
 
 use regex::{Regex, RegexBuilder};
+use rustscrapling_adaptive::{
+    element_to_dict, find_similar as adaptive_find_similar, relocate as adaptive_relocate,
+    ElementDict, SqliteStorage,
+};
+use rustscrapling_dom::serialize::outer_html;
 use rustscrapling_dom::{
     libxml_backend::{parse_html, CompatOptions},
     Dom, NodeId, NodeKind,
 };
+use rustscrapling_extract::compat::response_markdown;
 use rustscrapling_http::fetcher::ParserConfig;
 use rustscrapling_http::{charset_from_headers, decode_body, decode_with_label, HttpResponse};
+use rustscrapling_select::public_selector::{
+    FindFilter, PublicSelectorError, Selector as PublicSelector,
+};
 use rustscrapling_select::{css, generate, text_search, xpath, SelectError, Selection};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use url::Url;
 
@@ -43,11 +52,19 @@ pub enum ResponseError {
     Parse(String),
     /// A selector was malformed or produced an unusable value.
     Select(SelectError),
+    /// The public selector layer refused the expression.
+    Public(PublicSelectorError),
     Regex(regex::Error),
     Url(url::ParseError),
     Json(serde_json::Error),
     /// The body is not valid UTF-8 where upstream would refuse to decode it.
     Encoding,
+    /// The upstream operation has no Rust implementation yet.
+    Unsupported(String),
+    /// The adaptive storage is disabled, misconfigured or refused the call.
+    Adaptive(String),
+    /// The Markdown converter rejected the DOM.
+    Markdown(String),
 }
 
 impl std::fmt::Display for ResponseError {
@@ -55,10 +72,14 @@ impl std::fmt::Display for ResponseError {
         match self {
             Self::Parse(message) => write!(f, "could not parse the response body: {message}"),
             Self::Select(error) => write!(f, "{error}"),
+            Self::Public(error) => write!(f, "{error}"),
             Self::Regex(error) => write!(f, "{error}"),
             Self::Url(error) => write!(f, "{error}"),
             Self::Json(error) => write!(f, "{error}"),
             Self::Encoding => write!(f, "response body is not valid UTF-8"),
+            Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::Adaptive(message) => write!(f, "adaptive: {message}"),
+            Self::Markdown(message) => write!(f, "markdown: {message}"),
         }
     }
 }
@@ -68,6 +89,12 @@ impl std::error::Error for ResponseError {}
 impl From<SelectError> for ResponseError {
     fn from(value: SelectError) -> Self {
         Self::Select(value)
+    }
+}
+
+impl From<PublicSelectorError> for ResponseError {
+    fn from(value: PublicSelectorError) -> Self {
+        Self::Public(value)
     }
 }
 
@@ -175,9 +202,52 @@ pub struct Response {
     pub history: Vec<Response>,
     pub meta: Meta,
     pub encoding: String,
+    /// `adaptive=`, `storage=` and `storage_args=` of the selector config, which
+    /// `save`/`retrieve` need.
+    pub adaptive: AdaptiveConfig,
     body: Arc<Vec<u8>>,
     dom: Arc<Dom>,
     root: NodeId,
+}
+
+/// The adaptive selector configuration of one response.
+///
+/// Upstream keeps the storage object itself; the Rust port keeps the settings
+/// and opens the SQLite file for each `save`/`retrieve` call, so a `Response`
+/// stays plain data that clones and moves across threads.
+#[derive(Clone, Debug, Default)]
+pub struct AdaptiveConfig {
+    /// `adaptive=True` upstream; `save`/`retrieve` refuse to run without it.
+    pub enabled: bool,
+    /// Python class name of the storage backend, `SQLiteStorageSystem` by default.
+    pub storage: Option<String>,
+    /// `storage_args["storage_file"]`: the SQLite file the fingerprints go to.
+    pub storage_file: Option<PathBuf>,
+}
+
+/// Arguments of `Selector.find_similar`.
+#[derive(Clone, Copy, Debug)]
+pub struct SimilarOptions<'a> {
+    pub similarity_threshold: f64,
+    pub ignore_attributes: &'a [&'a str],
+    pub match_text: bool,
+}
+
+impl Default for SimilarOptions<'_> {
+    fn default() -> Self {
+        Self {
+            similarity_threshold: 0.2,
+            ignore_attributes: &["href", "src"],
+            match_text: false,
+        }
+    }
+}
+
+/// The upstream `relocate(element=...)` argument: a fingerprint dictionary, a
+/// `Selector` or an element from another page.
+pub enum RelocateTarget<'a> {
+    Dict(&'a ElementDict),
+    Element(&'a Response),
 }
 
 /// Arguments of [`Response::new`], in the order of upstream `Response.__init__`.
@@ -244,6 +314,7 @@ impl Response {
             history: init.history,
             meta: init.meta,
             encoding: init.encoding.to_owned(),
+            adaptive: adaptive_config(&init.config),
             body: Arc::new(init.content.to_vec()),
             dom: Arc::new(dom),
             root,
@@ -291,6 +362,7 @@ impl Response {
             history: Vec::new(),
             meta: BTreeMap::new(),
             encoding,
+            adaptive: adaptive_config(config),
             body: Arc::new(response.body.clone()),
             dom: Arc::new(dom),
             root,
@@ -380,6 +452,164 @@ impl Response {
     ) -> Result<Vec<Self>, ResponseError> {
         let nodes = text_search::find_by_regex(&self.dom, self.root, pattern, options)?;
         Ok(nodes.into_iter().map(|id| self.view(id)).collect())
+    }
+
+    /// The selector view of this node, which is where the filter vocabulary
+    /// of `find`/`find_all` and the serialiser come from.
+    fn public_selector(&self) -> Result<PublicSelector<'_>, ResponseError> {
+        let body = std::str::from_utf8(&self.body).unwrap_or_default();
+        Ok(PublicSelector::new(self.dom.as_ref(), self.root)?
+            .with_url(&self.url)
+            .with_body(body))
+    }
+
+    /// `Selector.find_all`: tag names, tag-name lists, attribute mappings,
+    /// regular expressions and predicates, plus `keywords` attributes.
+    pub fn find_all(
+        &self,
+        filters: &[FindFilter<'_>],
+        keywords: &[(&str, &str)],
+    ) -> Result<Vec<Self>, ResponseError> {
+        let selector = self.public_selector()?;
+        Ok(selector
+            .find_all(filters, keywords)?
+            .into_iter()
+            .filter_map(|item| item.element_id())
+            .map(|id| self.view(id))
+            .collect())
+    }
+
+    /// `Selector.find`: the first `find_all` result, `None` when nothing matches.
+    pub fn find(
+        &self,
+        filters: &[FindFilter<'_>],
+        keywords: &[(&str, &str)],
+    ) -> Result<Option<Self>, ResponseError> {
+        Ok(self.find_all(filters, keywords)?.into_iter().next())
+    }
+
+    /// `Selector.get`: the outer HTML of an element, the text of a text result.
+    pub fn get(&self) -> String {
+        match self.dom.node(self.root).kind {
+            NodeKind::Text => self.dom.node(self.root).data.clone(),
+            _ => outer_html(&self.dom, self.root),
+        }
+    }
+
+    /// `Selector.getall`: a single-element list holding `get`.
+    pub fn getall(&self) -> Vec<String> {
+        vec![self.get()]
+    }
+
+    /// `Selector.html_content`: the same serialisation as `get` for elements.
+    pub fn html_content(&self) -> String {
+        self.get()
+    }
+
+    /// `Selector.prettify`: lxml's `pretty_print=True` dump is not ported.
+    pub fn prettify(&self) -> Result<String, ResponseError> {
+        if self.dom.node(self.root).kind == NodeKind::Text {
+            return Ok(self.dom.node(self.root).data.clone());
+        }
+        Err(ResponseError::Unsupported(
+            "prettify() needs lxml's pretty HTML printer, which has no Rust port".into(),
+        ))
+    }
+
+    /// `Selector.find_similar`: elements at the same depth with the same tag
+    /// chain whose attributes are similar enough.
+    pub fn find_similar(&self, options: SimilarOptions<'_>) -> Vec<Self> {
+        adaptive_find_similar(
+            self.dom.as_ref(),
+            self.root,
+            options.similarity_threshold,
+            options.ignore_attributes,
+            options.match_text,
+        )
+        .into_iter()
+        .map(|id| self.view(id))
+        .collect()
+    }
+
+    /// `Selector.relocate`: search a (possibly changed) page for the element the
+    /// fingerprint describes, keeping the highest-scoring matches at or above
+    /// `percentage`.
+    ///
+    /// Upstream's `selector_type` only picks between two Python wrappers of the
+    /// same elements, so the Rust `Vec<Response>` is both of the overload
+    /// return types.
+    pub fn relocate(&self, target: RelocateTarget<'_>, percentage: i64) -> Vec<Self> {
+        let fingerprint;
+        let dict = match target {
+            RelocateTarget::Dict(dict) => dict,
+            RelocateTarget::Element(element) => {
+                fingerprint = element_to_dict(element.dom.as_ref(), element.root);
+                &fingerprint
+            }
+        };
+        adaptive_relocate(self.dom.as_ref(), self.root, dict, percentage)
+            .into_iter()
+            .map(|id| self.view(id))
+            .collect()
+    }
+
+    /// `Selector.save`: store the element's fingerprint under `identifier`.
+    pub fn save(&self, element: &Self, identifier: &str) -> Result<(), ResponseError> {
+        let storage = self.adaptive_storage()?;
+        let node = if element.dom.node(element.root).kind == NodeKind::Text {
+            // Upstream moves a text node up to its parent before saving.
+            element.dom.parent(element.root).ok_or_else(|| {
+                ResponseError::Adaptive("the text node has no parent element".into())
+            })?
+        } else {
+            element.root
+        };
+        storage
+            .save_element(element.dom.as_ref(), node, identifier)
+            .map_err(|error| ResponseError::Adaptive(error.to_string()))
+    }
+
+    /// `Selector.retrieve`: the fingerprint stored under `identifier`.
+    pub fn retrieve(&self, identifier: &str) -> Result<Option<ElementDict>, ResponseError> {
+        self.adaptive_storage()?
+            .retrieve(identifier)
+            .map_err(|error| ResponseError::Adaptive(error.to_string()))
+    }
+
+    /// `Response.markdown`: strip noise and hidden content, then convert the
+    /// page or every `css_selector` match to Markdown.
+    pub fn markdown(
+        &self,
+        css_selector: Option<&str>,
+        main_content_only: bool,
+    ) -> Result<String, ResponseError> {
+        response_markdown(self.dom.as_ref(), self.root, css_selector, main_content_only)
+            .map_err(ResponseError::Markdown)
+    }
+
+    fn adaptive_storage(&self) -> Result<SqliteStorage, ResponseError> {
+        if !self.adaptive.enabled {
+            let message = "Can't use `adaptive` features while it's disabled globally, \
+                           you have to start a new class instance.";
+            return Err(ResponseError::Adaptive(message.into()));
+        }
+        match self.adaptive.storage.as_deref() {
+            None | Some("SQLiteStorageSystem") => {}
+            Some(storage) => {
+                let message = format!(
+                    "only the SQLite adaptive storage is implemented; `{storage}` has no Rust port"
+                );
+                return Err(ResponseError::Unsupported(message));
+            }
+        }
+        let Some(path) = self.adaptive.storage_file.as_deref() else {
+            let message = "adaptive storage needs `storage_args={\"storage_file\": \"...\"}`; \
+                           upstream's default file lives inside its package directory";
+            return Err(ResponseError::Unsupported(message.into()));
+        };
+        let url = self.url.as_str();
+        SqliteStorage::open(path, Some(url))
+            .map_err(|error| ResponseError::Adaptive(error.to_string()))
     }
 
     /// `Selector.get_all_text`: every descendant string, ignoring the text
@@ -574,6 +804,19 @@ impl Response {
             Selection::Element(id) => Selected::Element(Box::new(self.view(id))),
             Selection::Text(text) => Selected::Text(text),
         }
+    }
+}
+
+/// The adaptive settings of a parser configuration.
+fn adaptive_config(config: &ParserConfig) -> AdaptiveConfig {
+    AdaptiveConfig {
+        enabled: config.adaptive.unwrap_or(false),
+        storage: config.storage.clone(),
+        storage_file: config
+            .storage_args
+            .as_ref()
+            .and_then(|args| args.get("storage_file"))
+            .map(PathBuf::from),
     }
 }
 

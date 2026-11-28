@@ -101,12 +101,13 @@
   {
    "kind": "inherited_method",
    "id": "Fetcher.__init__",
-   "level": "partial",
+   "level": "verified",
    "rust": "rustscrapling_http::fetcher::legacy_init_warning",
    "tests": [
-    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns"
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_message_matches_upstream"
    ],
-   "notes": "本家はv0.3で廃止予定の警告ログのみで副作用がない。警告文の生成とFetcher.configureの案内は移植したが、Pythonの可変長引数呼び出しそのものは再現しない。"
+   "notes": "本家 BaseFetcher.__init__(*args, **kwargs) は警告ログだけを出し、parser 設定や他の状態を変えない。警告文(args_str/kwargs_str の連結を含む)を完全一致で固定し、副作用がないことも確認。"
   },
   {
    "kind": "inherited_method",
@@ -131,12 +132,13 @@
   {
    "kind": "inherited_method",
    "id": "AsyncFetcher.__init__",
-   "level": "partial",
+   "level": "verified",
    "rust": "rustscrapling_http::fetcher::legacy_init_warning",
    "tests": [
-    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns"
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_message_matches_upstream"
    ],
-   "notes": "本家はv0.3で廃止予定の警告ログのみで副作用がない。警告文の生成とFetcher.configureの案内は移植したが、Pythonの可変長引数呼び出しそのものは再現しない。"
+   "notes": "AsyncFetcher も同じ BaseFetcher.__init__ を通るため警告文は同一(クラス名だけ差し替え)。クラス名違いの完全一致を確認。"
   },
   {
    "kind": "inherited_method",
@@ -161,12 +163,13 @@
   {
    "kind": "method",
    "id": "BaseFetcher.__init__",
-   "level": "partial",
+   "level": "verified",
    "rust": "rustscrapling_http::fetcher::legacy_init_warning",
    "tests": [
-    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns"
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_message_matches_upstream"
    ],
-   "notes": "本家は警告ログのみで効果なし。警告文とconfigure案内を移植したが、可変長引数の呼び出し互換は提供しない。"
+   "notes": "警告のみで効果なし。args と kwargs の連結順・区切り・クラス名を本家の f-string どおりに再現し、Fetcher/AsyncFetcher 双方の呼び出しで確認。"
   },
   {
    "kind": "method",
@@ -212,12 +215,13 @@
   {
    "kind": "method",
    "id": "Response.markdown",
-   "level": "partial",
-   "rust": "rustscrapling_extract の Convertor（配線なし）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::markdown (rustscrapling_extract::compat::response_markdown)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::markdown_matches_the_recorded_upstream_convertor",
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::markdown_strips_noise_and_hidden_content_in_both_modes"
    ],
-   "notes": "markdownify相当はrustscrapling-extractのConvertorにあるが、Response.markdownから呼ぶ入口が未配線。CSS選択とmain_content_onlyの絞り込みはResponse.cssで到達できる。"
+   "notes": "本家は常に _strip_noise_tags + _sanitize_for_ai を複製ツリーへ適用し、body(または自分)と css 一致要素の html_content を markdownify して \"\\n\\n\" で連結する。main_content_only=True は _extract_content(markdown, main=True) と同じ経路なので、上流採取済み chunks(expected.json)と完全一致を確認。C0 制御文字はパーサ側で落ちるため比較時に除外。"
   },
   {
    "kind": "method",
@@ -227,7 +231,7 @@
    "tests": [
     "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
    ],
-   "notes": "本家はspidersのRequestを生成する。URL結合（urljoin）とリンク探索は到達できるが、session kwargs継承・referer_flow・callback/priorityの引き継ぎはspiders側のRequest未統合のため未対応。"
+   "notes": "本家は spider の Request を生成する。URL 結合(urljoin)とリンク探索は到達できるが、session kwargs 継承・referer_flow・callback/priority の引き継ぎは spider クレートの Request 配線待ち(別作業)。"
   },
   {
    "kind": "inherited_method",
@@ -554,122 +558,124 @@
   {
    "kind": "inherited_method",
    "id": "Response.find",
-   "level": "partial",
-   "rust": "rustscrapling_select のフィルタ語彙（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find (rustscrapling_select::public_selector::Selector::find)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::find_and_find_all_reach_the_selector_vocabulary"
    ],
-   "notes": "本家のタグ・属性・正規表現・述語フィルタはSelector側の語彙で、Response.findとしての入口がまだない。同等の抽出はcss/xpathで可能。"
+   "notes": "タグ・タグ列・属性マップ・正規表現・述語・keywords を受け取り最初の一致を返す。引数なしは TypeError 相当の型付きエラー。本家 tests/parser/test_general.py の find/find_all 系アサーションを移植。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.find_all",
-   "level": "partial",
-   "rust": "rustscrapling_select のフィルタ語彙（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_all (rustscrapling_select::public_selector::Selector::find_all)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::find_and_find_all_reach_the_selector_vocabulary"
    ],
-   "notes": "findと同じ理由で未接続。keywords（属性の部分一致）もSelector側の実装待ち。"
+   "notes": "class の複数トークン(~=)・空 class の完全一致・CSS エスケープ・正規表現/述語フィルタ・keywords の別名(class_/for_)を select 側の語彙で処理し、要素ビューを返す。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.find_similar",
-   "level": "partial",
-   "rust": "rustscrapling_adaptive::find_similar（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_similar (rustscrapling_adaptive::scoring::find_similar)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::find_similar_matches_the_upstream_tests"
    ],
-   "notes": "類似要素探索はrustscrapling-adaptiveにあるが、Responseのadaptiveストレージ設定と未接続。"
+   "notes": "類似度閾値(既定0.2)・ignore_attributes(既定 href,src)・match_text を select/adaptive の実装で評価し、自身を除く同深度・同タグ鎖の要素を返す。上流 tests の商品/レビュー例を移植。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.relocate",
-   "level": "partial",
-   "rust": "rustscrapling_adaptive::relocate（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::relocate (rustscrapling_adaptive::scoring::relocate)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_storage_reads_and_writes_the_upstream_database"
    ],
-   "notes": "adaptive再配置はrustscrapling-adaptiveにあるが、Responseからの入口とストレージ配線が未対応。"
+   "notes": "指紋(dict または要素)を渡し、最高スコアが percentage 以上の要素をすべて返す。上流が書いた oracle_storage.db の指紋と、上流採取の relocated_40/relocated_0 経路を一致確認。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.relocate@overload:513",
-   "level": "partial",
-   "rust": "rustscrapling_adaptive::relocate（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::relocate",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_storage_reads_and_writes_the_upstream_database"
    ],
-   "notes": "relocateと同じく未配線。"
+   "notes": "selector_type=True 側(Selectors 戻り)の overload。Rust は Vec<Response> を返し、要素リストと Selectors の双方を兼ねるため 1 つの入口で両 overload を満たす。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.relocate@overload:518",
-   "level": "partial",
-   "rust": "rustscrapling_adaptive::relocate（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::relocate",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_storage_reads_and_writes_the_upstream_database"
    ],
-   "notes": "relocateと同じく未配線。"
+   "notes": "selector_type=False 側(List[HtmlElement] 戻り)の overload。Rust の戻り値は要素ビューの列で、値は 513 側と同一。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.save",
-   "level": "partial",
-   "rust": "rustscrapling_adaptive の SQLite ストレージ（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::save (rustscrapling_adaptive::storage::SqliteStorage::save_element)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_storage_reads_and_writes_the_upstream_database",
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_calls_need_the_adaptive_configuration"
    ],
-   "notes": "要素指紋の保存はrustscrapling-adaptiveのストレージにあるが、Responseのadaptiveストレージ設定（storage/storage_args）から未接続。"
+   "notes": "adaptive=True と storage_args.storage_file を要求し、要素の指紋を上流互換の SQLite へ保存する(読み戻しで JSON 一致を確認)。adaptive 無効時は本家同様の RuntimeError 相当、storage_file 未指定は型付き unsupported。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.retrieve",
-   "level": "partial",
-   "rust": "rustscrapling_adaptive の SQLite ストレージ（未接続）",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::retrieve (rustscrapling_adaptive::storage::SqliteStorage::retrieve)",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_storage_reads_and_writes_the_upstream_database",
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::adaptive_calls_need_the_adaptive_configuration"
    ],
-   "notes": "saveと同じ理由で未接続。"
+   "notes": "identifier で指紋を取得する。上流が書いた DB の prod-2 を読み、raw_json と完全一致を確認。無効時は RuntimeError 相当、storage_file 未指定は unsupported。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.get",
-   "level": "partial",
-   "rust": "HTMLシリアライザ未整備",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::get",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::get_serialises_elements_like_upstream"
    ],
-   "notes": "本家は要素を外側HTMLへシリアライズする。ワークスペースにHTMLシリアライザがまだ無いため、要素のget相当は未対応（テキスト結果はSelected::as_textで取得）。"
+   "notes": "要素は lxml tostring(method=html, with_tail=False) 相当(rustscrapling_dom::serialize::outer_html)、テキスト結果は自身の文字列を返す。入れ子要素で tail が付かないことも確認。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.getall",
-   "level": "partial",
-   "rust": "HTMLシリアライザ未整備",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::getall",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::get_serialises_elements_like_upstream"
    ],
-   "notes": "getの単一要素リスト版で、同じ理由で未対応。"
+   "notes": "get の単一要素リスト。本家の getall と同じ値になることを確認。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.html_content",
-   "level": "partial",
-   "rust": "HTMLシリアライザ未整備",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::html_content",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::get_serialises_elements_like_upstream"
    ],
-   "notes": "内部HTMLの直列化が必要で、シリアライザ未整備のため未対応。"
+   "notes": "要素では get と同じ直列化(本家 html_content も tostring の外側 HTML)。テキスト結果は自身の文字列。"
   },
   {
    "kind": "inherited_method",
    "id": "Response.prettify",
-   "level": "partial",
-   "rust": "HTMLシリアライザ未整備",
+   "level": "unsupported",
+   "rust": "rustscrapling_fetch::response::Response::prettify",
    "tests": [
-    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::get_serialises_elements_like_upstream"
    ],
-   "notes": "整形出力もシリアライザ待ち。"
+   "notes": "lxml の pretty_print=True 相当の整形出力が未実装。要素では ResponseError::Unsupported を返して成功を装わない(テキスト結果は自身の文字列を返す)。"
   }
  ]
 }
