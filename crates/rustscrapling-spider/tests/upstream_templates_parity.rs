@@ -474,7 +474,10 @@ fn crawl_spider_parse_process_request_can_replace_request() {
         .unwrap();
     assert_eq!(
         urls_of(&outputs),
-        ["https://replaced.example.com/", "https://replaced.example.com/"]
+        [
+            "https://replaced.example.com/",
+            "https://replaced.example.com/"
+        ]
     );
 }
 
