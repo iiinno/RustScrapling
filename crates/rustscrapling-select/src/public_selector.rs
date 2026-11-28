@@ -839,8 +839,11 @@ pub fn slice<T: Clone>(
 /// RFC 3986 reference resolution with dot-segment removal; scheme-specific
 /// normalisation (IDN, default ports) is not performed.
 pub fn urljoin(base: &str, relative: &str) -> String {
-    if relative.contains("://") || has_scheme(relative) {
-        return relative.to_owned();
+    // `urllib.parse.urlsplit` removes leading C0 controls and spaces and every
+    // ASCII tab or newline before it resolves the reference.
+    let relative = normalize_urllib_input(relative);
+    if relative.contains("://") || has_scheme(&relative) {
+        return relative.to_string();
     }
     let (base_scheme, base_authority, base_path, base_query, _) = split_url(base);
     let origin = match base_authority {
@@ -859,7 +862,7 @@ pub fn urljoin(base: &str, relative: &str) -> String {
     if relative.starts_with('?') {
         return format!("{origin}{base_path}{relative}");
     }
-    let (relative_path, relative_query, relative_fragment) = split_relative(relative);
+    let (relative_path, relative_query, relative_fragment) = split_relative(&relative);
     let path = if relative_path.starts_with('/') {
         remove_dot_segments(relative_path)
     } else {
@@ -870,6 +873,18 @@ pub fn urljoin(base: &str, relative: &str) -> String {
         remove_dot_segments(&format!("{directory}{relative_path}"))
     };
     format!("{origin}{path}{relative_query}{relative_fragment}")
+}
+
+/// The preprocessing `urllib.parse.urlsplit` applies to its input: leading C0
+/// control and space characters are stripped, and tabs, carriage returns and
+/// newlines are removed everywhere.
+fn normalize_urllib_input(url: &str) -> Cow<'_, str> {
+    let trimmed = url.trim_start_matches(|character: char| character <= ' ');
+    if trimmed.contains(['\t', '\n', '\r']) {
+        Cow::Owned(trimmed.replace(['\t', '\n', '\r'], ""))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 fn has_scheme(value: &str) -> bool {

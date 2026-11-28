@@ -2537,7 +2537,9 @@ name = "rustscrapling-fetch"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "rustscrapling-adaptive",
  "rustscrapling-dom",
+ "rustscrapling-extract",
  "rustscrapling-http",
  "rustscrapling-select",
  "serde",

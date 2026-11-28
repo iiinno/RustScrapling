@@ -21,11 +21,13 @@ use wreq_util::{Emulation, Profile};
 mod quic;
 
 pub mod fetcher;
+pub mod proxy_rotation;
 
 pub use fetcher::{
     encode_form, Fetcher, FetcherConfig, FetcherSession, FollowRedirects, FormData, FormValue,
     ParserConfig, RequestArgs,
 };
+pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -84,7 +86,7 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -111,6 +113,18 @@ impl HttpError {
             kind,
             format!("HTTP transport failed ({})", error_class_name(kind)),
         )
+    }
+
+    /// The upstream `is_proxy_error(str(error))` verdict for this client's own
+    /// errors.
+    ///
+    /// The transport message is deliberately redacted (it never echoes the
+    /// proxy URL or its credentials), so the type separates a proxy failure
+    /// from a timeout or a TLS error instead of the message text. Raw library
+    /// and browser messages still go through
+    /// [`crate::proxy_rotation::is_proxy_error`].
+    pub fn is_proxy_error(&self) -> bool {
+        self.kind == ErrorKind::Proxy
     }
 
     /// Recovery guidance for machine-readable `error.hint` output.

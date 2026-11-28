@@ -190,6 +190,87 @@ fn urljoin_resolves_relative_urls() {
     assert_eq!(page.urljoin("relative"), "https://example.com/relative");
 }
 
+/// `Selector.urljoin` is `urllib.parse.urljoin(self.url, relative_url)`; the
+/// expected values below are that Python function's output (CPython 3.14
+/// `urllib.parse`, no third-party packages).
+#[test]
+fn urljoin_matches_python_urllib_urljoin() {
+    let dom = parse("<html></html>");
+    for (base, relative, expected) in [
+        ("https://example.com/a/b", "c", "https://example.com/a/c"),
+        ("https://example.com/a/b", "/x", "https://example.com/x"),
+        (
+            "https://example.com/a/b",
+            "//cdn.example.com/y",
+            "https://cdn.example.com/y",
+        ),
+        (
+            "https://example.com/a/b?q=1",
+            "",
+            "https://example.com/a/b?q=1",
+        ),
+        (
+            "https://example.com/a/b?q=1",
+            "#frag",
+            "https://example.com/a/b?q=1#frag",
+        ),
+        (
+            "https://example.com/a/b?q=1",
+            "?next=2",
+            "https://example.com/a/b?next=2",
+        ),
+        (
+            "https://example.com/a/b",
+            "../up/./here",
+            "https://example.com/up/here",
+        ),
+        (
+            "https://example.com/a/b/",
+            "../../x/../y",
+            "https://example.com/y",
+        ),
+        ("https://example.com", "rel", "https://example.com/rel"),
+        (
+            "https://example.com/a/b",
+            "c?x=1#f",
+            "https://example.com/a/c?x=1#f",
+        ),
+        (
+            "https://example.com/a/b",
+            "https://other.test/z",
+            "https://other.test/z",
+        ),
+        ("https://example.com/a/b", "mailto:a@b", "mailto:a@b"),
+        (
+            "https://example.com/a/b",
+            "http://EXAMPLE.com/Up",
+            "http://EXAMPLE.com/Up",
+        ),
+        (
+            "https://example.com/a/b",
+            "//other.test",
+            "https://other.test",
+        ),
+        ("https://example.com/a/b", ".", "https://example.com/a/"),
+        ("https://example.com/a/b", "..", "https://example.com/"),
+        ("https://example.com/a/b", "x/", "https://example.com/a/x/"),
+        // urlsplit strips leading whitespace and removes tabs and newlines.
+        (
+            "https://example.com/a/b",
+            "  spaced  ",
+            "https://example.com/a/spaced  ",
+        ),
+        (
+            "https://example.com/a/b",
+            "\tspaced\n",
+            "https://example.com/a/spaced",
+        ),
+    ] {
+        let joined = page(&dom).with_url(base).urljoin(relative);
+        assert_eq!(joined, expected, "{base} + {relative}");
+    }
+}
+
 // --------------------------------------------------------------- attrib
 
 #[test]

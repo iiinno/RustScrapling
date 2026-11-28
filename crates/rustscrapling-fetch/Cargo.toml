@@ -6,7 +6,9 @@ license = "BSD-3-Clause"
 
 [dependencies]
 regex = { workspace = true }
+rustscrapling-adaptive = { path = "../rustscrapling-adaptive" }
 rustscrapling-dom = { path = "../rustscrapling-dom" }
+rustscrapling-extract = { path = "../rustscrapling-extract" }
 rustscrapling-http = { path = "../rustscrapling-http" }
 rustscrapling-select = { path = "../rustscrapling-select" }
 serde = { workspace = true }
