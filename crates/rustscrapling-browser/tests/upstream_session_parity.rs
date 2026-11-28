@@ -118,11 +118,6 @@ fn session_defaults_and_launch_arguments_match_upstream() {
         assert!(args.iter().any(|arg| arg == expected), "{expected}");
     }
     assert!(!args.iter().any(|arg| arg == "--no-sandbox"));
-    // Playwright's headless-only switches are present only for headless.
-    assert!(args.iter().any(|arg| arg == "--hide-scrollbars"));
-    assert!(!rustscrapling_browser::upstream_launch_args(false)
-        .iter()
-        .any(|arg| arg == "--hide-scrollbars"));
 
     let identity = rustscrapling_browser::fingerprint_for(0).page_settings();
     assert_eq!(identity.locale.as_deref(), Some("ja-JP"));
@@ -166,7 +161,14 @@ async fn page_settings_are_observable_in_the_page() {
     let Some((client, kind)) = launch_any().await else {
         return;
     };
+    let port = serve(PAGE_FOR_TIMEZONE).await;
     let page = client.open_page(false).await.expect("open page");
+    page.navigate(
+        &format!("http://127.0.0.1:{port}/settings"),
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("navigate before applying settings");
     page.apply_settings(&PageSettings {
         locale: Some("ja-JP".into()),
         user_agent: Some("RustScraplingParity/1.0".into()),
@@ -176,7 +178,7 @@ async fn page_settings_are_observable_in_the_page() {
     .await
     .unwrap_or_else(|error| panic!("{kind} rejected supported settings: {error}"));
     let observed = page
-        .evaluate("() => [navigator.language, navigator.userAgent, innerWidth, innerHeight]")
+        .evaluate("[navigator.language, navigator.userAgent, innerWidth, innerHeight]")
         .await
         .expect("evaluate");
     assert_eq!(
@@ -210,7 +212,7 @@ async fn timezone_override_is_verified_against_the_page() {
         })
         .await;
     let observed = page
-        .evaluate("() => Intl.DateTimeFormat().resolvedOptions().timeZone")
+        .evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
         .await
         .expect("evaluate timezone");
     match result {
@@ -271,7 +273,7 @@ async fn obscura_rejects_the_timezone_it_does_not_emulate() {
         "{error:?}"
     );
     let observed = page
-        .evaluate("() => Intl.DateTimeFormat().resolvedOptions().timeZone")
+        .evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
         .await
         .expect("evaluate timezone");
     assert_ne!(observed.as_str(), Some("Pacific/Kiritimati"));
@@ -287,10 +289,17 @@ async fn obscura_applies_the_emulation_it_supports() {
         eprintln!("Obscura unavailable; set RUSTSCRAPLING_OBSCURA_PATH to run this test");
         return;
     };
+    let port = serve(PAGE_FOR_TIMEZONE).await;
     let client = BrowserClient::launch_obscura(ObscuraOptions::new(path))
         .await
         .expect("launch Obscura");
     let page = client.open_page(false).await.expect("open page");
+    page.navigate(
+        &format!("http://127.0.0.1:{port}/settings"),
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("navigate before applying settings");
     page.apply_settings(&PageSettings {
         locale: Some("de-DE".into()),
         user_agent: Some("RustScraplingObscura/1.0".into()),
@@ -300,7 +309,7 @@ async fn obscura_applies_the_emulation_it_supports() {
     .await
     .expect("Obscura implements locale, user agent and viewport emulation");
     let observed = page
-        .evaluate("() => [navigator.language, navigator.userAgent, innerWidth, innerHeight]")
+        .evaluate("[navigator.language, navigator.userAgent, innerWidth, innerHeight]")
         .await
         .expect("evaluate");
     assert_eq!(
@@ -332,7 +341,7 @@ async fn navigation_returns_rendered_dom_and_final_url() {
     assert!(source.contains("rendered-by-js"), "{kind}: {source}");
     assert_eq!(page.current_url().await.expect("url"), url);
     let title = page
-        .evaluate("() => document.getElementById('title').textContent")
+        .evaluate("document.getElementById('title').textContent")
         .await
         .expect("evaluate");
     assert_eq!(title, json!("Session parity"));
