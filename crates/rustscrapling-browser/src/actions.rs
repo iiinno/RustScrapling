@@ -1668,7 +1668,9 @@ impl BrowserPage {
     async fn wait_for_fonts(&self, waiter: &mut Waiter) {
         let function = "function() { return document.fonts.ready.then(() => true); }";
         let fonts = self.world_call(function, &[], true);
-        let _ = waiter.bound("waiting for fonts", attempt_result(fonts)).await;
+        let _ = waiter
+            .bound("waiting for fonts", attempt_result(fonts))
+            .await;
     }
 
     /// Resolve a Playwright-style selector or `aria-ref` to exactly one
