@@ -873,6 +873,13 @@ fn stable_map_repr<V: serde::Serialize>(map: &BTreeMap<String, V>) -> String {
 }
 
 /// A parser may yield follow-up requests and structured JSON items together.
+///
+/// `SpiderRequest` carries the upstream request arguments (headers, metadata,
+/// cookies, params, session kwargs), so it is roughly four times the size of a
+/// JSON item. Boxing it would save that in the rarer item case but change the
+/// variant shape every parser and template constructs, so the difference is
+/// allowed here instead.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpiderOutput {
     Request(SpiderRequest),
