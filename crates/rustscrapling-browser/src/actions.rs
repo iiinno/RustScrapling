@@ -1620,6 +1620,9 @@ impl BrowserPage {
             if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
                 eprintln!("element screenshot clip={x},{y} {width}x{height}");
             }
+            // TEMPORARY (D-017): how stale is the last animation frame?
+            // Recorded only to explain a stalled capture.
+            let frames = self.probe_timeline().await;
             match waiter
                 .bound(
                     "capturing element screenshot",
@@ -1631,7 +1634,7 @@ impl BrowserPage {
                 Err(error) => {
                     // TEMPORARY (D-017): name which CDP side stalled before
                     // the root cause is fixed. Removed with the fix.
-                    let report = self.diagnose_stalled_screenshot(&args).await;
+                    let report = self.diagnose_stalled_screenshot(&args, &frames).await;
                     eprintln!("stalled element screenshot: {report}");
                     Err(match error {
                         BrowserError::Timeout(message) => {
@@ -1658,12 +1661,44 @@ impl BrowserPage {
         }
     }
 
-    /// TEMPORARY (D-017): probe a screenshot that never returned so the CI
-    /// log says whether the browser process, the renderer or the surface copy
-    /// stalled. Removed once the cause is fixed and recorded.
-    async fn diagnose_stalled_screenshot(&self, args: &Value) -> String {
+    /// TEMPORARY (D-017): how long ago did the document last reach an
+    /// animation frame? Read without scheduling one, so the capture path is
+    /// not disturbed; a stale value means the compositor had already stopped.
+    async fn probe_timeline(&self) -> String {
+        let function = "function() { return performance.now() - document.timeline.currentTime; }";
+        match self.world_call(function, &[], true).await {
+            Ok(value) => match value.get("value").and_then(Value::as_f64) {
+                Some(since) => format!("since_frame={}ms", since.round()),
+                None => "since_frame=unknown".into(),
+            },
+            Err(Attempt::Fail(error)) => format!("since_frame=error({})", action_message(error)),
+            Err(Attempt::Retry(reason)) => format!("since_frame=retry({reason})"),
+        }
+    }
+
+    /// TEMPORARY (D-017): do two animation frames run at all? A page that
+    /// never reaches a new frame cannot satisfy a surface copy either.
+    async fn probe_frames(&self) -> String {
+        let function = "function() { return new Promise((done) => { setTimeout(() => done('no-frame'), 5000); requestAnimationFrame(() => requestAnimationFrame(() => done('frame'))); }); }";
+        let limit = Duration::from_secs(6);
+        match tokio::time::timeout(limit, self.world_call(function, &[], true)).await {
+            Ok(Ok(value)) => value
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            Ok(Err(Attempt::Fail(error))) => format!("error({})", action_message(error)),
+            Ok(Err(Attempt::Retry(reason))) => format!("retry({reason})"),
+            Err(_) => "stalled".into(),
+        }
+    }
+
+    /// TEMPORARY (D-017): after a stalled capture, report whether the page
+    /// still renders and whether a forced paint, activation or navigation
+    /// lets a capture through. Removed once the cause is fixed and recorded.
+    async fn diagnose_stalled_screenshot(&self, args: &Value, frames: &str) -> String {
         let clip = args.get("clip").map(Value::to_string).unwrap_or_default();
-        let mut report = vec![format!("clip={clip}")];
+        let mut report = vec![format!("pre_capture={frames} clip={clip}")];
         let (browser, _) = self.probe_cdp("Target.getTargets", json!({})).await;
         report.push(format!("browser_process={browser}"));
         let (renderer, metrics) = self.probe_cdp("Page.getLayoutMetrics", json!({})).await;
@@ -1677,26 +1712,46 @@ impl BrowserPage {
             (Some(width), Some(height)) => format!("renderer={renderer} view={width}x{height}"),
             _ => format!("renderer={renderer}"),
         });
-        let mut plain = args.clone();
-        plain["captureBeyondViewport"] = json!(false);
-        let mut viewport = args.clone();
-        if let Some(fields) = viewport.as_object_mut() {
-            fields.remove("clip");
+        let visibility = "function() { return [document.visibilityState, document.hasFocus(), String(performance.now())]; }";
+        match self.world_call(visibility, &[], true).await {
+            Ok(value) => report.push(format!(
+                "page={}",
+                value.get("value").cloned().unwrap_or_default()
+            )),
+            Err(_) => report.push("page=unavailable".into()),
         }
-        for (label, probe) in [("beyond_off", plain), ("viewport", viewport)] {
-            let started = Instant::now();
-            let limit = Duration::from_secs(10);
-            let outcome = tokio::time::timeout(limit, self.capture_screenshot(probe)).await;
-            let elapsed = started.elapsed().as_millis();
-            report.push(match outcome {
-                Ok(Ok(encoded)) => {
-                    format!("capture_{label}=ok({elapsed}ms,{}b)", encoded.len())
-                }
-                Ok(Err(error)) => format!("capture_{label}=error({})", action_message(error)),
-                Err(_) => format!("capture_{label}=stalled({elapsed}ms)"),
-            });
+        report.push(format!("post_stall_raf={}", self.probe_frames().await));
+        let paint = "function() { document.body.dataset.rsxShot = String(performance.now()); document.body.style.outlineColor = '#123456'; return true; }";
+        let _ = self.world_call(paint, &[], true).await;
+        let _ = self.probe_frames().await;
+        report.push(self.probe_capture("after_paint", args).await);
+        let front = Duration::from_secs(3);
+        let _ = tokio::time::timeout(front, self.raw("Page.bringToFront", json!({}))).await;
+        report.push(self.probe_capture("after_bring_to_front", args).await);
+        let params = json!({ "url": "about:blank" });
+        let navigate = self.raw("Page.navigate", params).await;
+        if navigate.is_err() {
+            report.push("navigate=failed".into());
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            report.push(self.probe_capture("after_navigate", args).await);
         }
         report.join(" ")
+    }
+
+    /// TEMPORARY (D-017): one bounded capture attempt inside a diagnostic.
+    async fn probe_capture(&self, label: &str, args: &Value) -> String {
+        let mut probe = args.clone();
+        probe["captureBeyondViewport"] = json!(false);
+        let started = Instant::now();
+        let limit = Duration::from_secs(10);
+        let outcome = tokio::time::timeout(limit, self.capture_screenshot(probe)).await;
+        let elapsed = started.elapsed().as_millis();
+        match outcome {
+            Ok(Ok(encoded)) => format!("{label}=ok({elapsed}ms,{}b)", encoded.len()),
+            Ok(Err(error)) => format!("{label}=error({})", action_message(error)),
+            Err(_) => format!("{label}=stalled({elapsed}ms)"),
+        }
     }
 
     /// Resolve a Playwright-style selector or `aria-ref` to exactly one
