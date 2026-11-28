@@ -149,14 +149,15 @@
     {
       "kind": "method",
       "id": "ContentSpider.parse",
-      "level": "partial",
-      "rust": "rustscrapling_spider::ContentSpider::parse",
+      "level": "verified",
+      "rust": "rustscrapling_spider::ContentSpider::parse (+ UpstreamMarkdownConverter = rustscrapling_extract::compat::response_markdown)",
       "tests": [
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::content_spider_parse_yields_item_and_follow_requests",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::content_spider_parse_max_pages_caps_converted_pages",
-        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::content_spider_parse_passes_css_selector_and_main_content_only"
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::content_spider_parse_passes_css_selector_and_main_content_only",
+        "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::content_spider_parse_uses_the_upstream_markdown_pipeline"
       ],
-      "notes": "url/title/markdown項目、`max_pages`上限、規則による追跡は移植済み。Markdown本文の変換は`MarkdownConverter`(CLIはrustscrapling-extract)へ委譲するため、本家markdownifyの出力一致は抽出側の試験が担う。CSSセレクタによる抽出範囲の限定も抽出側。"
+      "notes": "url/title/markdown 項目、`max_pages` 上限、規則による追跡は移植済み。Markdown は `ContentSpider::with_upstream_markdown` の既定変換器が本家 `Response.markdown` の移植 (`rustscrapling_extract::compat::response_markdown`) をそのまま呼び、`fixtures/oracle/convertor/expected.json` の本家出力(既定と `css_selector`+`main_content_only=false`)と一致することを試験で確認する。title は本家 `css('title::text')` に対し html5 パーサの title 要素テキストを使い、比較対象の fixture では一致する。"
     },
     {
       "kind": "method",

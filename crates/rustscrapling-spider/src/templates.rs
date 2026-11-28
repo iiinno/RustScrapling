@@ -252,6 +252,9 @@ pub(super) async fn resolve_seeds(
 
 use super::crawl_with_parser_and_control;
 use super::page_links;
+use super::AddOptions;
+use super::SessionManager;
+use super::SessionSpec;
 use super::CrawlControl;
 use super::CrawlItem;
 use super::CrawlStats;
@@ -271,7 +274,6 @@ use std::sync::{Mutex, MutexGuard};
 
 /// 本家`Spider.BLOCKED_CODES`。既定の`is_blocked`判定に使う。
 const BLOCKED_CODES: [u16; 9] = [401, 403, 407, 429, 444, 500, 502, 503, 504];
-const DEFAULT_SESSION: &str = "default";
 const MAX_FILENAME_CHARS: usize = 150;
 const COLLECTIONS_URL: &str = "https://{website}/collections.json?page={page}&limit=250";
 const PRODUCTS_URL: &str =
@@ -379,10 +381,11 @@ pub trait TemplateCallbacks: Send + Sync {
 pub struct TemplateBase {
     name: String,
     spec: CrawlSpec,
-    sessions: Vec<String>,
+    sessions: SessionManager<SessionSpec>,
     callbacks: Option<Arc<dyn TemplateCallbacks>>,
     stats: CrawlStats,
     warnings: Arc<Mutex<Vec<String>>>,
+    log_counts: Arc<Mutex<BTreeMap<String, usize>>>,
     lifecycle: Arc<Mutex<Vec<String>>>,
     control: Arc<Mutex<Option<CrawlControl>>>,
     running: Arc<AtomicBool>,
@@ -398,10 +401,11 @@ impl TemplateBase {
         let mut base = Self {
             name,
             spec,
-            sessions: Vec::new(),
+            sessions: SessionManager::new(),
             callbacks: None,
             stats: CrawlStats::default(),
             warnings: Arc::new(Mutex::new(Vec::new())),
+            log_counts: Arc::new(Mutex::new(BTreeMap::new())),
             lifecycle: Arc::new(Mutex::new(Vec::new())),
             control: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
@@ -431,26 +435,59 @@ impl TemplateBase {
     }
 
     /// 本家`configure_sessions`。既定実装は`default`セッションを1つ登録する。
+    /// セッションを1つも登録しない上書きは、本家と同じ文言で失敗する。
     pub fn configure_sessions(&mut self) -> Result<(), String> {
-        self.sessions.clear();
-        self.add_session(DEFAULT_SESSION);
-        if self.sessions.is_empty() {
-            let message = format!("{}.configure_sessions() added no sessions", self.name);
+        let mut sessions = SessionManager::new();
+        self.session_declarations(&mut sessions)?;
+        if sessions.is_empty() {
+            let message = format!("{}.configure_sessions() did not add any sessions", self.name);
             return Err(message);
         }
+        self.sessions = sessions;
+        Ok(())
+    }
+
+    /// `configure_sessions`の宣言だけを行う。`SpiderParser`実装から呼ぶ。
+    /// 既定は本家と同じく静的セッション`default`を1つ。
+    pub fn session_declarations(
+        &self,
+        manager: &mut SessionManager<SessionSpec>,
+    ) -> Result<(), String> {
+        manager
+            .add(
+                super::DEFAULT_SESSION,
+                SessionSpec::static_session(),
+                AddOptions::new(),
+            )
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
     pub fn add_session(&mut self, session_id: impl Into<String>) {
-        self.sessions.push(session_id.into());
+        let _ = self.sessions.add(
+            session_id.into(),
+            SessionSpec::static_session(),
+            AddOptions::new(),
+        );
     }
 
-    pub fn sessions(&self) -> &[String] {
-        &self.sessions
+    pub fn sessions(&self) -> Vec<String> {
+        self.sessions.session_ids()
     }
 
-    pub fn default_session_id(&self) -> &'static str {
-        DEFAULT_SESSION
+    pub fn default_session_id(&self) -> &str {
+        self.sessions
+            .default_session_id()
+            .unwrap_or(super::DEFAULT_SESSION)
+    }
+
+    /// 本家`SessionManager.fetch`の振り分け先。空の`sid`は既定セッション。
+    pub fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        Some(if request.sid.is_empty() {
+            self.default_session_id().to_owned()
+        } else {
+            request.sid.clone()
+        })
     }
 
     pub fn with_callbacks(mut self, callbacks: Arc<dyn TemplateCallbacks>) -> Self {
@@ -462,8 +499,28 @@ impl TemplateBase {
         self.callbacks.as_ref()
     }
 
+    /// 本家`logger.warning`相当。`LogCounterHandler`と同じくレベル別に数え、
+    /// 同じ文言を警告一覧にも残す。
     pub fn warn(&self, message: impl Into<String>) {
+        self.record_log("warning");
         lock(&self.warnings).push(message.into());
+    }
+
+    /// 本家`LogCounterHandler`: レベル別の件数を記録する。表示用のハンドラは
+    /// ロガー依存を増やさないため持たず、件数だけを本家と同じ形で残す。
+    pub fn record_log(&self, level: &str) {
+        let counts = {
+            let mut counts = lock(&self.log_counts);
+            *counts.entry(level.to_owned()).or_insert(0) += 1;
+            counts.clone()
+        };
+        self.stats
+            .update(|summary| summary.log_levels_counter = counts);
+    }
+
+    /// 本家`Spider._log_counter.get_counts()`。
+    pub fn log_levels_counter(&self) -> BTreeMap<String, usize> {
+        lock(&self.log_counts).clone()
     }
 
     pub fn warnings(&self) -> Vec<String> {
@@ -657,10 +714,13 @@ impl TemplateBase {
         .await;
         *lock(&self.control) = None;
         self.running.store(false, Ordering::SeqCst);
-        result.map(|summary| TemplateRun {
-            paused: summary.paused,
-            summary,
-            items: Vec::new(),
+        result.map(|mut summary| {
+            summary.log_levels_counter = self.log_levels_counter();
+            TemplateRun {
+                paused: summary.paused,
+                summary,
+                items: Vec::new(),
+            }
         })
     }
 
@@ -958,6 +1018,18 @@ impl SpiderParser for CrawlSpider {
         Some(self.base.live_stats())
     }
 
+    fn spider_name(&self) -> &str {
+        self.base.name()
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        self.base.session_declarations(manager)
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        self.base.request_session(request)
+    }
+
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
         self.base.on_error(page)
     }
@@ -1139,6 +1211,18 @@ impl SpiderParser for XmlFeedSpider {
         Some(self.base.live_stats())
     }
 
+    fn spider_name(&self) -> &str {
+        self.base.name()
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        self.base.session_declarations(manager)
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        self.base.request_session(request)
+    }
+
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
         self.base.on_error(page)
     }
@@ -1271,6 +1355,18 @@ impl SpiderParser for CsvFeedSpider {
 
     fn live_stats(&self) -> Option<CrawlStats> {
         Some(self.base.live_stats())
+    }
+
+    fn spider_name(&self) -> &str {
+        self.base.name()
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        self.base.session_declarations(manager)
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        self.base.request_session(request)
     }
 
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
@@ -1542,6 +1638,18 @@ impl SpiderParser for SitemapSpider {
 
     fn live_stats(&self) -> Option<CrawlStats> {
         Some(self.base.live_stats())
+    }
+
+    fn spider_name(&self) -> &str {
+        self.base.name()
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        self.base.session_declarations(manager)
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        self.base.request_session(request)
     }
 
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
@@ -1900,6 +2008,18 @@ impl SpiderParser for ShopifySpider {
         Some(self.base.live_stats())
     }
 
+    fn spider_name(&self) -> &str {
+        self.base.name()
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        self.base.session_declarations(manager)
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        self.base.request_session(request)
+    }
+
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
         self.base.on_error(page)
     }
@@ -1910,7 +2030,6 @@ impl SpiderParser for ShopifySpider {
 }
 
 /// 本家`ContentSpider`が使う`Response.markdown`の差し込み口。
-/// CLIは`rustscrapling-extract`を接続する(このクレートは依存を増やさない)。
 pub trait MarkdownConverter: Send + Sync {
     fn convert(
         &self,
@@ -1918,6 +2037,45 @@ pub trait MarkdownConverter: Send + Sync {
         css_selector: Option<&str>,
         main_content_only: bool,
     ) -> Result<String, String>;
+}
+
+/// 本家`Response.markdown`そのものを使う既定の変換器。
+///
+/// `rustscrapling-extract`の`response_markdown`は本家
+/// `scrapling/engines/toolbelt/custom.py`の`Response.markdown`の移植で、
+/// `rustscrapling-fetch`の`Response::markdown`も同じ関数を呼ぶ。したがって
+/// 本文抽出とMarkdown変換は本家と同じ経路になる。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UpstreamMarkdownConverter;
+
+impl MarkdownConverter for UpstreamMarkdownConverter {
+    fn convert(
+        &self,
+        html: &str,
+        css_selector: Option<&str>,
+        main_content_only: bool,
+    ) -> Result<String, String> {
+        let trimmed = html.trim();
+        // 本家`Selector`は空本文でも要素を返すので、空文字は空文書として扱う。
+        let source = if trimmed.is_empty() {
+            "<html><body></body></html>"
+        } else {
+            trimmed
+        };
+        let dom = rustscrapling_dom::libxml_backend::parse_html(
+            source,
+            &rustscrapling_dom::libxml_backend::CompatOptions::default(),
+        )?;
+        let root = dom
+            .document_element()
+            .ok_or_else(|| "HTML document has no root element".to_string())?;
+        rustscrapling_extract::compat::response_markdown(
+            &dom,
+            root,
+            css_selector,
+            main_content_only,
+        )
+    }
 }
 
 /// 本家`ContentSpider`。各ページをMarkdown項目にし、規則でリンクを追う。
@@ -1959,6 +2117,14 @@ impl ContentSpider {
             page_count: Arc::new(AtomicUsize::new(0)),
             used_names: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    /// 本家`Response.markdown`をそのまま使う`ContentSpider`。
+    pub fn with_upstream_markdown(
+        name: impl Into<String>,
+        spec: CrawlSpec,
+    ) -> Result<Self, String> {
+        Self::new(name, spec, Arc::new(UpstreamMarkdownConverter))
     }
 
     pub fn with_css_selector(mut self, selector: impl Into<String>) -> Self {
@@ -2109,6 +2275,18 @@ impl SpiderParser for ContentSpider {
         Some(self.base.live_stats())
     }
 
+    fn spider_name(&self) -> &str {
+        self.base.name()
+    }
+
+    fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
+        self.base.session_declarations(manager)
+    }
+
+    fn request_session(&self, request: &SpiderRequest) -> Option<String> {
+        self.base.request_session(request)
+    }
+
     fn on_error<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a> {
         self.base.on_error(page)
     }
@@ -2149,7 +2327,7 @@ macro_rules! template_inherited_api {
                 self.base.configure_sessions()
             }
 
-            pub fn sessions(&self) -> &[String] {
+            pub fn sessions(&self) -> Vec<String> {
                 self.base.sessions()
             }
 

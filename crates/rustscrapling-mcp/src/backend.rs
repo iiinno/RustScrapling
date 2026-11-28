@@ -330,8 +330,7 @@ impl RuntimeBackend {
             .add(
                 id.clone(),
                 Arc::new(Mutex::new(Session {
-                    created_at: chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+                    created_at: rfc3339_micros_now(),
                     settings,
                     engine,
                 })),
@@ -2069,6 +2068,53 @@ fn render_chunks(
         })
         .collect())
 }
+/// Upstream `SessionEntry.created_at` (`scrapling/core/ai/server.py`) is
+/// `datetime.now(timezone.utc).isoformat()`: an ISO 8601 UTC timestamp with
+/// microsecond precision. The crate no longer depends on `chrono`, so the same
+/// shape is formatted straight from the system clock.
+fn rfc3339_micros_now() -> String {
+    rfc3339_micros(std::time::SystemTime::now())
+}
+
+fn rfc3339_micros(at: std::time::SystemTime) -> String {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let days = i64::try_from(since.as_secs() / 86_400).unwrap_or(i64::MAX);
+    let seconds_of_day = since.as_secs() % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}+00:00",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+        since.subsec_micros()
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: turn days since 1970-01-01 into a
+/// proleptic Gregorian date, without a calendar dependency.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = u32::try_from(day_of_year - (153 * month_index + 2) / 5 + 1).unwrap_or(1);
+    let month = u32::try_from(if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    })
+    .unwrap_or(1);
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 fn check_challenge(body: &str, status: Option<u16>) -> Result<(), BackendError> {
     if let Some(kind) = detect_block(body, status, &BTreeMap::new()) {
         return Err(BackendError::new(
@@ -2463,5 +2509,45 @@ mod network_tests {
             assert!(network_integer(args.as_object().unwrap(), "limit", Some(50), 1, 200).is_err());
         }
         assert!(network_integer(&Map::new(), "request_id", None, 1, MAX_SAFE_NETWORK_ID).is_err());
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::{civil_from_days, rfc3339_micros};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn created_at_matches_the_upstream_isoformat_shape() {
+        // `datetime.fromtimestamp(0, timezone.utc).isoformat()` is
+        // "1970-01-01T00:00:00+00:00"; the MCP entry keeps microseconds, so the
+        // fractional part is always present here.
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000000+00:00"
+        );
+        let leap = UNIX_EPOCH + Duration::new(1_709_164_800, 123_456_000);
+        assert_eq!(
+            rfc3339_micros(leap),
+            "2024-02-29T00:00:00.123456+00:00"
+        );
+        // Last second of a non-leap year, and the first second of the next one.
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_199, 999_999_000)),
+            "2023-12-31T23:59:59.999999+00:00"
+        );
+        assert_eq!(
+            rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_200, 0)),
+            "2024-01-01T00:00:00.000000+00:00"
+        );
+    }
+
+    #[test]
+    fn civil_dates_cover_century_leap_rules() {
+        // 2000-03-01 is cycle day 11017; 2100 is not a leap year.
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
     }
 }
