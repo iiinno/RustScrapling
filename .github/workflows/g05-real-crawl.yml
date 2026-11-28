@@ -1,0 +1,175 @@
+name: G-05 real-network 150x8 crawl comparison (manual)
+
+# Plan G-05 / G-08 on the real network: the pinned upstream Scrapling v0.5 and
+# RustScrapling crawl the same 150 URLs (bench/g05_urls.txt) with 8 concurrent
+# requests, alternating implementations 5 times each, on one runner in one hour.
+# It records wall-clock seconds, successful/failed URLs and the peak RSS of the
+# process tree. Failures are recorded, never dropped from the comparison.
+#
+# Load policy: every request goes to a URL that bench/corpus.toml marks
+# allowed_for_testing = true (plus 9 site roots of the same already permitted
+# hosts), concurrency is 8 and both implementations wait 1 s between starts on
+# the same host. One job therefore sends ~150 requests per run and ~12 runs.
+# Nothing is published; the raw JSON is uploaded as an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Runs per implementation (alternating)"
+        required: true
+        default: "5"
+        type: string
+      delay_ms:
+        description: "Per-host start interval in ms (same for both implementations)"
+        required: true
+        default: "1000"
+        type: string
+      robots_diagnostic:
+        description: "Also measure one robots.txt-obeying run per implementation"
+        required: true
+        default: true
+        type: boolean
+  push:
+    branches: [agent/g05, integration/20261128]
+    paths:
+      - bench/compare_real_crawl.py
+      - bench/g05_urls.txt
+      - bench/corpus.toml
+      - .github/workflows/g05-real-crawl.yml
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ITERATIONS: ${{ github.event_name == 'push' && '5' || inputs.iterations }}
+      DELAY_MS: ${{ github.event_name == 'push' && '1000' || inputs.delay_ms }}
+      RUN_ROBOTS_DIAGNOSTIC: ${{ github.event_name == 'push' && 'true' || inputs.robots_diagnostic }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact upstream Scrapling v0.5 source
+        uses: actions/checkout@v4
+        with:
+          repository: D4Vinci/Scrapling
+          ref: 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0
+          path: upstream-scrapling
+          persist-credentials: false
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev clang pkg-config
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build RustScrapling release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Install upstream into an isolated venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upstream-venv"
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet --upgrade pip
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet "./upstream-scrapling[fetchers]"
+      - name: Record environment
+        run: |
+          uname -a; nproc; free -m; python3 --version; git rev-parse HEAD
+          "$RUNNER_TEMP/upstream-venv/bin/pip" freeze | grep -iE "scrapling|curl.cffi|lxml|anyio|protego" || true
+      - name: Verify the fixed worklist matches the selection rule
+        run: |
+          python3 -B bench/compare_real_crawl.py --select --out "$RUNNER_TEMP/g05_urls_check.txt"
+          diff -u bench/g05_urls.txt "$RUNNER_TEMP/g05_urls_check.txt"
+          grep -vc '^#\|^$' bench/g05_urls.txt
+      - name: G-05/G-08 comparison (alternating runs, same URL list)
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations "$ITERATIONS"
+          --delay-ms "$DELAY_MS"
+          --label "per-host ${DELAY_MS}ms pacing, robots off"
+          --commit "${{ github.sha }}"
+          --out "g05-real-crawl-${{ github.sha }}.json"
+          | tee g05-real-crawl.log
+      - name: "Diagnostic: pacing off (2 runs each, isolates the pacing cost)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations 2
+          --delay-ms 0
+          --label "no per-host pacing, robots off"
+          --commit "${{ github.sha }}"
+          --out "g05-no-pacing-${{ github.sha }}.json"
+          | tee g05-no-pacing.log
+      - name: "Diagnostic: robots.txt obeyed (one run each, same 150 URLs)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations 1
+          --delay-ms "$DELAY_MS"
+          --obey-robots
+          --label "per-host pacing, robots obeyed"
+          --commit "${{ github.sha }}"
+          --out "g05-robots-on-${{ github.sha }}.json"
+          | tee g05-robots-on.log
+      - name: Summarise the measurement
+        if: always()
+        run: |
+          python3 -B - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          for name in ("g05-real-crawl", "g05-no-pacing", "g05-robots-on"):
+              path = pathlib.Path(f"{name}-${{ github.sha }}.json")
+              if not path.exists():
+                  print(f"### {name}: no result file\n")
+                  continue
+              data = json.loads(path.read_text())
+              rust = data["summary"]["rust"]
+              upstream = data["summary"]["upstream"]
+              print(f"### {name}: {data.get('label', '')}")
+              print(f"{data['conditions']['url_count']} URLs, "
+                    f"concurrency {data['conditions']['concurrency']}, "
+                    f"{data['conditions']['iterations_per_implementation']} runs each, "
+                    f"per-host delay {data['conditions']['per_host_delay_ms']} ms, "
+                    f"robots={data['conditions']['obey_robots']}")
+              print()
+              print("| implementation | seconds per run | p50 | p95 | peak RSS MiB | successful pages |")
+              print("| --- | --- | --- | --- | --- | --- |")
+              for label, side in (("Rust", rust), ("upstream", upstream)):
+                  print(f"| {label} | {side['seconds']} | {side['p50_seconds']} | "
+                        f"{side['p95_seconds']} | {side['max_peak_rss_mib']} | "
+                        f"{side['successful_pages']} |")
+              print()
+              print(f"- G-05: **{data['g05']['verdict']}** "
+                    f"(rust p50 {data['g05']['rust_p50_seconds']}s vs upstream "
+                    f"{data['g05']['upstream_p50_seconds']}s, identical success set: "
+                    f"{data['g05']['identical_success_sets']})")
+              print(f"- G-08: **{data['g08']['verdict']}** "
+                    f"(rust peak RSS {data['g08']['rust_max_peak_rss_mib']} MiB; "
+                    f"{data['g08']['rule']})")
+              only_rust = data["success_set"]["only_rust"]
+              only_upstream = data["success_set"]["only_upstream"]
+              print(f"- URLs only Rust fetched: {len(only_rust)}; only upstream: {len(only_upstream)}")
+              for label, urls in (("only Rust", only_rust), ("only upstream", only_upstream)):
+                  for url in urls[:10]:
+                      print(f"  - {label}: {url}")
+              print()
+          PY
+      - name: Upload raw outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g05-real-crawl-${{ github.sha }}
+          path: |
+            g05-*.json
+            g05-*.log
+          retention-days: 90
