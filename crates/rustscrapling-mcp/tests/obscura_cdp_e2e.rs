@@ -16,7 +16,8 @@ use tokio::net::TcpListener;
 
 const PAGE: &str = r#"<!doctype html><html><body><main>
 <h1 id="title">Obscura MCP</h1><p id="js"></p>
-<script>document.getElementById('js').textContent = 'rendered-by-js';</script>
+<script>localStorage.setItem('token', 'obscura-initial');
+document.getElementById('js').textContent = 'rendered-by-js';</script>
 </main></body></html>"#;
 
 fn obscura_path() -> Option<std::path::PathBuf> {
@@ -48,7 +49,7 @@ async fn serve() -> u16 {
                     PAGE.to_owned()
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: obscura_session=private; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -194,15 +195,16 @@ async fn session_open_fetch_extract_and_screenshot() {
 }
 
 /// Obscura's CDP server has no `DOMStorage` domain and answers
-/// `Storage.getStorageKeyForFrame` with `{}` instead of a storage key. Both must
-/// surface as typed errors: a state file that silently dropped localStorage
-/// would be worse than a refusal. The storage-key failure comes first, so it is
-/// what these two calls report; `DOMStorage` is never reached. Every other
-/// operation these tests use is supported.
+/// `Storage.getStorageKeyForFrame` with `{}` instead of a storage key, so the
+/// CDP storage path cannot run. `browser_save_state` and `browser_load_state`
+/// fall back to `Runtime.evaluate` for the active origin's localStorage and
+/// keep using `Storage.getCookies` / `Storage.setCookies` for cookies, so both
+/// halves of the state file still round-trip; `Runtime.enable` is never sent
+/// (D-007) and each response says which path ran.
 #[tokio::test(flavor = "multi_thread")]
-async fn unsupported_local_storage_is_a_typed_error() {
+async fn state_roundtrips_through_runtime_evaluate() {
     let Some(path) = obscura_path() else {
-        return skip("unsupported_local_storage_is_a_typed_error");
+        return skip("state_roundtrips_through_runtime_evaluate");
     };
     let port = serve().await;
     let state_dir = std::env::temp_dir().join(format!(
@@ -211,6 +213,7 @@ async fn unsupported_local_storage_is_a_typed_error() {
     ));
     // Keep the credential-bearing state file out of the user's home.
     std::env::set_var("RUSTSCRAPLING_STATE_DIR", &state_dir);
+    let _ = std::fs::remove_dir_all(&state_dir);
     let browser = start_obscura(path).await;
     let handler = RustScraplingMcp::default();
     let opened = call(
@@ -228,31 +231,103 @@ async fn unsupported_local_storage_is_a_typed_error() {
     .await;
     assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
 
+    // Seed a cookie from the page itself: `Storage.getCookies` is supported
+    // even though `DOMStorage` is not.
+    let seeded = call(
+        &handler,
+        "browser_evaluate",
+        json!({"session_id": "obscura",
+            "expression": "() => { document.cookie = 'obscura_session=private; path=/'; \
+                           return [localStorage.getItem('token'), document.cookie]; }"}),
+    )
+    .await;
+    assert_eq!(seeded.is_error, Some(false), "{seeded:?}");
+    assert!(text(&seeded).contains("obscura_session=private"), "{}", text(&seeded));
+
     let saved = call(
         &handler,
         "browser_save_state",
         json!({"session_id": "obscura", "path": "obscura.json"}),
     )
     .await;
-    assert_eq!(error_kind(&saved), "browser_protocol", "{saved:?}");
-    assert!(text(&saved).contains("storage key"), "{saved:?}");
-    assert!(!state_dir.join("obscura.json").exists(), "{saved:?}");
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
+    let saved = saved.structured_content.unwrap();
+    assert_eq!(saved["local_storage_via"], json!("runtime_evaluate"));
+    let written = std::fs::read_to_string(state_dir.join("obscura.json")).expect("state file");
+    // The page seeded localStorage and a cookie; both must be in the file.
+    assert!(written.contains("obscura-initial"), "{written}");
+    assert!(written.contains("obscura_session"), "{written}");
+    assert!(
+        written.contains(&format!("http://127.0.0.1:{port}")),
+        "{written}"
+    );
 
-    let state = json!({"version": 2, "cookies": [], "origins": [{
-        "origin": format!("http://127.0.0.1:{port}"),
-        "local_storage": [],
-    }]});
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let state_file = state_dir.join("load.json");
-    std::fs::write(&state_file, state.to_string()).unwrap();
+    // A state file for another origin is refused before anything is modified.
+    std::fs::write(
+        state_dir.join("mismatch.json"),
+        json!({"version": 2, "cookies": [{"name": "sid", "value": "foreign",
+            "domain": "different.test", "path": "/"}], "origins": [{
+            "origin": "https://different.test",
+            "local_storage": [{"name": "token", "value": "foreign"}],
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let denied = call(
+        &handler,
+        "browser_load_state",
+        json!({"session_id": "obscura", "path": "mismatch.json"}),
+    )
+    .await;
+    assert_eq!(error_kind(&denied), "invalid_arguments", "{denied:?}");
+    assert!(text(&denied).contains("origin"), "{}", text(&denied));
+    let unchanged = call(
+        &handler,
+        "browser_evaluate",
+        json!({"session_id": "obscura",
+            "expression": "() => [localStorage.getItem('token'), document.cookie]"}),
+    )
+    .await;
+    let unchanged = text(&unchanged);
+    assert!(unchanged.contains("obscura-initial"), "{unchanged}");
+    assert!(!unchanged.contains("foreign"), "{unchanged}");
+
+    // Change both halves, then restore the saved state over them.
+    let changed = call(
+        &handler,
+        "browser_evaluate",
+        json!({
+            "session_id": "obscura",
+            "expression": "() => { localStorage.setItem('token','changed-token'); \
+                           document.cookie = 'obscura_session=changed; path=/'; \
+                           return [localStorage.getItem('token'), document.cookie]; }"
+        }),
+    )
+    .await;
+    assert_eq!(changed.is_error, Some(false), "{changed:?}");
+    assert!(text(&changed).contains("changed-token"), "{}", text(&changed));
+
     let loaded = call(
         &handler,
         "browser_load_state",
-        json!({"session_id": "obscura", "path": "load.json"}),
+        json!({"session_id": "obscura", "path": "obscura.json"}),
     )
     .await;
-    assert_eq!(error_kind(&loaded), "browser_protocol", "{loaded:?}");
-    assert!(text(&loaded).contains("storage key"), "{loaded:?}");
+    assert_eq!(loaded.is_error, Some(false), "{loaded:?}");
+    let loaded = loaded.structured_content.unwrap();
+    assert_eq!(loaded["local_storage_via"], json!("runtime_evaluate"));
+    let restored = call(
+        &handler,
+        "browser_evaluate",
+        json!({
+            "session_id": "obscura",
+            "expression": "() => [localStorage.getItem('token'), document.cookie]"
+        }),
+    )
+    .await;
+    let restored = text(&restored);
+    assert!(restored.contains("obscura-initial"), "{restored}");
+    assert!(restored.contains("obscura_session=private"), "{restored}");
 
     let closed = call(&handler, "close_session", json!({"session_id": "obscura"})).await;
     assert_eq!(closed.is_error, Some(false), "{closed:?}");

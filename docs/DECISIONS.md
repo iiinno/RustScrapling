@@ -153,3 +153,22 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - `<html>`のclassがchrome語を含むページ（mdBookの`sidebar-visible`、MediaWikiの`...-sidebar`）では`has_excluded_ancestor`が全候補を除外し`<body>`フォールバックになる。保持率は高いが抽出範囲はページ全体になる。
   - 外部CSSで隠した要素は判定できない（名前・属性・インラインstyleで分かる範囲のみ）。
 - 戻し方：`best_content_node`の一覧判定ブロック、`sanitize::chrome_names`、`aside`の条件を削除し、`bench/eval_extraction.py`の`--real`を外す。
+
+## D-022 `SessionManager`をRustの型として持たせ、`DOMStorage`が無いエンジンでは`Runtime.evaluate`で状態を入出力する（2026-11-28、`agent/session2`）
+
+- 問題：
+  1. 本家の`SessionManager`（登録順・既定セッション・`lazy`・`start`/`close`・`sid`省略時の既定解決）に相当する型がRustになく、MCPバックエンドの`HashMap`が唯一のセッション表だった。そのため`SessionManager.*`の多くが「対応クラスが無い」という理由でpartialに留まっていた。`HashMap`は登録順も失い、`list_sessions`は`created_at`で並べ替えて本家と順序が変わり得た。
+  2. `browser_save_state`/`browser_load_state`は`Storage.getStorageKeyForFrame`と`DOMStorage.*`に依存しており、既定ブラウザのObscura v0.2.7はどちらも実装していない（storage keyは`{}`、`DOMStorage`は未知ドメイン）。状態保存が常に`browser_protocol`で失敗していた。
+- 決定：
+  1. `crates/rustscrapling-mcp/src/session_manager.rs`に`SessionManager<S>`を公開型として実装し、`RuntimeBackend`のセッション表をこれに置き換える（表の二重実装は作らない）。登録順は`Vec<(String, S)>`で保持し、`AddOptions{default, lazy}`、`default_session_id()`、`resolve(Option<&str>)`、`start()`、`drain()`、`contains`/`len`を本家と同じ意味で提供する。エラーメッセージ（`Session 'x' already registered`／`Session 'x' not found. Available: ...`／`No sessions registered`）も本家に合わせる。MCPツール側の文言は本家MCPサーバの`_get_session`に合わせて`list_sessions`を案内する。
+  2. セッション生成時に起動するRustの構造は変えない。`start()`は`_started`の冪等性と`lazy`の除外だけを再現し、実際に起こすセッションが無いことを戻り値（`started`は常に空、`deferred`がlazy ID）で示す。
+  3. `browser_save_state`/`browser_load_state`は、CDPのstorage系が「使えない」と分かる失敗（`missing storage key for main frame`または`DOMStorage`を含む`BrowserError::Protocol`）に限り、`Runtime.evaluate`へ自動で切り替える。Cookieは`Storage.getCookies`/`Storage.setCookies`をそのまま使い、localStorageだけをJSで読み書きする。応答の`local_storage_via`が`cdp`か`runtime_evaluate`かを示すので、成功したふりにはならない。
+  4. 代替経路でも`Runtime.enable`は送らない（D-007）。JSは`BrowserPage::evaluate_expression`（utility world）で実行する。状態ファイルは本体と同じ規則（4 MiB上限・通常ファイルのみ・シンボリックリンクを辿らない・IndexedDBを拒否・Unixは0600・`create_new`で既存ファイルを上書きしない）で入出力する。ブラウザ層の`read_state_file`/`write_state_file`は非公開なので、この範囲だけMCP側に同等実装を持つ（公開APIにするのが本筋。残課題）。
+  5. `browser_network_requests`の履歴上限を本家（1000件・合計20MiB）に合わせる。1ナビゲーション内の取得上限（128件・本文64KiB）とURL伏字は`rustscrapling-browser`側の設計で、この作業の対象外。
+- 互換影響：
+  - `list_sessions`の並びが`created_at`順から登録順に変わる（本家と同じ）。
+  - `SessionManager.add`の既定セッションは最初の登録。MCPツールの`session_id`必須は変えない。
+  - Obscuraで`browser_save_state`/`browser_load_state`が成功するようになる。IndexedDBは引き続き非対応（保存しない・読み込みは型付きエラー）。
+  - 監査上限（1000件/20MiB）を上げたぶん、長時間セッションのメモリ上限が増える。
+- 証拠：`crates/rustscrapling-mcp/tests/upstream_session_manager.rs`（レジストリ意味論、`close_all_sessions`、Chromeの`DOMStorage`経路）、`crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate`（Obscuraの代替経路とorigin拒否）、`crates/rustscrapling-mcp/src/session_manager.rs`の単体テスト。
+- 戻し方：`SessionManager`の利用を`HashMap`へ戻し、`browser_state`モジュールと呼び出し2箇所（`storage_domain_unavailable`の分岐）を削除する。

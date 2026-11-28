@@ -93,120 +93,127 @@
     {
       "kind": "method",
       "id": "SessionManager.__init__",
-      "level": "partial",
-      "rust": "RuntimeBackend::default (sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>)",
+      "level": "verified",
+      "rust": "SessionManager::new / RuntimeBackend::default (sessions: Mutex<SessionManager<Arc<Mutex<Session>>>>)",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
       ],
-      "notes": "Rust のセッションレジストリは MCP バックエンド。upstream の _default_session_id / _lazy_sessions / _lazy_lock に相当する状態は持たない。"
+      "notes": "空の登録表・既定セッションなし・未 start という初期状態をテストで確認。upstream の `_sessions`/`_default_session_id`/`_started`/`_lazy_sessions` は登録順の Vec、既定 ID、started フラグ、lazy ID の Vec として持つ。"
     },
     {
       "kind": "method",
       "id": "SessionManager.add",
-      "level": "partial",
-      "rust": "RuntimeBackend::add_session (open_request_session / browser_open)",
+      "level": "verified",
+      "rust": "SessionManager::add (AddOptions{default,lazy}) / RuntimeBackend::add_session",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
       ],
-      "notes": "ID 登録と重複 ID の typed error は同等。upstream の default=True / lazy=True は未対応(引数自体を公開していない)。戻り値の self 連鎖も無い。"
+      "notes": "登録・重複 ID の typed error(「Session 'x' already registered」)・`default=True` と未登録時の既定設定・`lazy` の記録を upstream と同じ規則で行い、`&mut Self` を返して連鎖できる。Rust はセッション生成時に起動するので、lazy は start の対象外という形で表現する。"
     },
     {
       "kind": "method",
       "id": "SessionManager.remove",
-      "level": "partial",
-      "rust": "RuntimeBackend::close_session",
+      "level": "verified",
+      "rust": "SessionManager::remove",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
       ],
-      "notes": "削除は同等だが、操作中のセッションは session_busy で拒否する(upstream は無条件に pop)。"
+      "notes": "pop の薄いラッパで、登録を外してセッションオブジェクトを破棄する。未知 ID は pop と同じ NotFound。"
     },
     {
       "kind": "method",
       "id": "SessionManager.pop",
-      "level": "partial",
-      "rust": "RuntimeBackend::close_session",
+      "level": "verified",
+      "rust": "SessionManager::pop",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
       ],
-      "notes": "レジストリから外すことは同等。pop が返すセッションオブジェクトは close が破棄するため返せない。"
+      "notes": "セッションを返して登録から外し、lazy 記録を消し、既定だった場合は次の登録へ既定を移す。未知 ID は「Session 'x' not found. Available: ...」。MCP の close_session は busy なセッションを session_busy で拒否する点だけ upstream と異なる。"
     },
     {
       "kind": "method",
       "id": "SessionManager.default_session_id",
-      "level": "unsupported",
-      "rust": "(なし)",
-      "tests": [],
-      "notes": "Rust の MCP セッションは既定セッションを持たず、ツール呼び出しごとに session_id が必須。sid 省略時の既定解決は実装していない。"
+      "level": "verified",
+      "rust": "SessionManager::default_session_id",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "未登録では `SessionManagerError::NoSessions`(メッセージ「No sessions registered」)。最初の登録が既定になり、pop で次の登録へ移ることをテストで確認。"
     },
     {
       "kind": "method",
       "id": "SessionManager.session_ids",
       "level": "verified",
-      "rust": "list_sessions",
+      "rust": "SessionManager::session_ids / list_sessions",
       "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::mcp_sessions_keep_registration_order_and_typed_lookups",
         "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
       ],
-      "notes": "登録順に近い順序(created_at, session_id)で返す。upstream は dict の挿入順。"
+      "notes": "登録順を保持する(以前は created_at でソートしていた)。MCP の list_sessions も同じ順で返す。"
     },
     {
       "kind": "method",
       "id": "SessionManager.get",
       "level": "verified",
-      "rust": "RuntimeBackend::session",
+      "rust": "SessionManager::get / RuntimeBackend::session",
       "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops",
         "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
       ],
-      "notes": "存在しない ID は session_not_found の typed error。upstream は利用可能 ID を列挙するが、Rust は list_sessions を案内する。"
+      "notes": "登録 ID を返し、未知 ID は登録済み一覧つきの NotFound。MCP ツール向けのエラー文言は upstream MCP の `_get_session` に合わせて list_sessions を案内する。"
     },
     {
       "kind": "method",
       "id": "SessionManager.start",
       "level": "partial",
-      "rust": "open_request_session / browser_open (生成時に開始)",
+      "rust": "SessionManager::start",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_start_is_idempotent_and_defers_lazy_sessions"
       ],
-      "notes": "Rust は登録時にセッションを生成し、upstream の _started フラグや lazy 起動は無い。"
+      "notes": "`_started` による冪等性、lazy の除外、close 後の再 start は同等。Rust は登録時点でブラウザ/HTTP クライアントが動いているため、start が実際にセッションを起こす経路は無い(戻り値の started は常に空、deferred が lazy ID)。"
     },
     {
       "kind": "method",
       "id": "SessionManager.close",
-      "level": "partial",
-      "rust": "RuntimeBackend::close_session",
+      "level": "verified",
+      "rust": "RuntimeBackend::close_all_sessions + SessionManager::drain",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::close_all_sessions_empties_the_registry"
       ],
-      "notes": "ブラウザセッションは page.close と client.shutdown まで行う。upstream の __aexit__ に相当する一括 close は無く、個別指定のみ。"
+      "notes": "登録済み全セッションを閉じ(ブラウザは page.close と client.shutdown まで)、既定・lazy・started をリセットして再登録できる。"
     },
     {
       "kind": "method",
       "id": "SessionManager.fetch",
       "level": "partial",
-      "rust": "session_make_request / browser_fetch (session_id でエンジンを選ぶ)",
+      "rust": "SessionManager::resolve / session_make_request / browser_fetch の engine dispatch",
       "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::mcp_sessions_keep_registration_order_and_typed_lookups",
         "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_fetch_rejects_a_session_of_the_wrong_engine"
       ],
-      "notes": "登録済みセッション経由の取得と、セッション種別不一致の typed error は同等。upstream の request.meta マージと sid 未指定時の既定解決は無い。"
+      "notes": "`sid 未指定なら既定` の解決と、登録種別に応じた engine 選択・種別不一致の typed error は同等。MCP のツール契約では session_id が必須なので既定解決はツールからは使えず、`request.meta` をレスポンスへマージする仕組みも無い。"
     },
     {
       "kind": "method",
       "id": "SessionManager.__contains__",
-      "level": "partial",
-      "rust": "list_sessions の結果(公開 contains API は無い)",
+      "level": "verified",
+      "rust": "SessionManager::contains",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
       ],
-      "notes": "登録有無は list_sessions と取得時の session_not_found で判定できる。専用の包含 API は公開していない。"
+      "notes": "登録有無を真偽で返す専用 API を公開した(以前は list_sessions からの推測のみ)。"
     },
     {
       "kind": "method",
       "id": "SessionManager.__len__",
       "level": "verified",
-      "rust": "list_sessions の件数",
+      "rust": "SessionManager::len / list_sessions",
       "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops",
         "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
       ],
-      "notes": "登録数と list_sessions の件数が一致し、close で減ることを確認する。"
+      "notes": "登録件数。pop/remove/close_all で減ることをテストで確認。"
     },
     {
       "kind": "inherited_method",
