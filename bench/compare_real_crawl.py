@@ -83,11 +83,17 @@ _HEADERS_OF_INTEREST = ("user-agent", "sec-ch-ua", "accept", "accept-encoding", 
 
 def _record(url, response, elapsed_ms):
     headers = (response.request_headers if response is not None else None) or {}
+    status = response.status if response is not None else None
+    body_head = ""
+    if response is not None and not (isinstance(status, int) and 200 <= status < 300):
+        raw = getattr(response, "body", b"") or b""
+        body_head = raw[:400].decode("utf-8", "replace")
     return {
         "url": url,
-        "status": response.status if response is not None else None,
+        "status": status,
         "ms": elapsed_ms,
         "headers": {name: headers[name] for name in _HEADERS_OF_INTEREST if headers.get(name)},
+        "body_head": body_head,
     }
 
 
@@ -366,10 +372,11 @@ def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concu
             except json.JSONDecodeError:
                 continue
             records += 1
-            outcomes[record.get("url", "")] = {
-                "status": record.get("status"),
-                "error": record.get("error"),
-            }
+            status = record.get("status")
+            entry = {"status": status, "error": record.get("error")}
+            if not (isinstance(status, int) and 200 <= status < 300):
+                entry["body_head"] = (record.get("content") or "")[:400]
+            outcomes[record.get("url", "")] = entry
     summary = {}
     http_trace = None
     for line in reversed(measured["stderr"].strip().splitlines()):
@@ -383,6 +390,11 @@ def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concu
             http_trace = payload.get("http_trace")
             break
     requests = read_trace(trace_path)
+    bodies = {
+        url: entry["body_head"]
+        for url, entry in outcomes.items()
+        if entry.get("body_head")
+    }
     result = {
         "implementation": "rust",
         "seconds": measured["seconds"],
@@ -392,6 +404,7 @@ def run_rust(binary: pathlib.Path, urls: list[str], workdir: pathlib.Path, concu
         "crawl_summary": summary,
         "http_trace": http_trace,
         "requests": requests,
+        "non_success_bodies": bodies,
         "stderr_tail": measured["stderr"][-1500:] if measured["returncode"] else "",
         "stdout_tail": measured["stdout"][-500:] if measured["returncode"] else "",
     }
@@ -580,6 +593,12 @@ def per_request_report(runs: dict[str, list[dict]], urls: list[str]) -> dict:
         })
     ranked = sorted((row for row in rows if row["delta_ms"] is not None),
                     key=lambda row: -row["delta_ms"])
+    # Why a site answered differently is in its own refusal page, so keep the
+    # first 400 characters of both bodies next to the status.
+    rust_bodies = {}
+    for run in reversed(runs["rust"]):
+        for url, entry in (run.get("non_success_bodies") or {}).items():
+            rust_bodies.setdefault(match_key(url), entry)
     status_diff = [
         {
             "url": row["url"],
@@ -587,6 +606,9 @@ def per_request_report(runs: dict[str, list[dict]], urls: list[str]) -> dict:
             "upstream_status": row["upstream_status"],
             "upstream_request_headers": (last_upstream.get(match_key(row["url"])) or {})
             .get("headers", {}),
+            "rust_body_head": rust_bodies.get(match_key(row["url"])),
+            "upstream_body_head": (last_upstream.get(match_key(row["url"])) or {})
+            .get("body_head"),
         }
         for row in rows
         if row["rust_status"] != row["upstream_status"]

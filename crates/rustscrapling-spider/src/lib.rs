@@ -1728,9 +1728,14 @@ where
         .unwrap_or_default()
 }
 
+/// Requests handed to the fetcher but not finished, with the depth they were
+/// queued at. The request is kept (not only its fingerprint) so a checkpoint
+/// written while they are in flight can queue them again (D-019).
+type Inflight = HashMap<String, (SpiderRequest, usize)>;
+
 /// Requests that were dispatched or already completed. The crawl bounds itself
 /// by `max_pages` against this count.
-fn scheduled_count(visited: &HashSet<String>, inflight: &HashSet<String>) -> usize {
+fn scheduled_count(visited: &HashSet<String>, inflight: &Inflight) -> usize {
     visited.len().saturating_add(inflight.len())
 }
 
@@ -1740,7 +1745,7 @@ fn scheduled_count(visited: &HashSet<String>, inflight: &HashSet<String>) -> usi
 fn finish_request(
     stats: &CrawlStats,
     visited: &mut HashSet<String>,
-    inflight: &mut HashSet<String>,
+    inflight: &mut Inflight,
     scheduler: &Scheduler,
     request: &SpiderRequest,
 ) {
@@ -2041,27 +2046,34 @@ fn persist(spec: &CrawlSpec, progress: &Progress) -> Result<(), String> {
 }
 
 /// Write the current frontier so a paused or interrupted crawl can resume.
-/// `visited` holds completed requests only, so requests that were still in
-/// flight at a forced stop stay in the scheduler snapshot and are fetched
-/// again by the next run (upstream at-least-once behaviour, D-019).
+/// `visited` holds completed requests only. In-flight requests are stored in
+/// the queue as well, so a process that stops between checkpoints fetches them
+/// again instead of dropping them (upstream at-least-once behaviour, D-019).
 fn persist_progress(
     spec: &CrawlSpec,
     visited: &HashSet<String>,
     legacy_visited: &HashSet<String>,
     scheduler: &Scheduler,
+    inflight: &Inflight,
 ) -> Result<(), String> {
     let mut fingerprints: Vec<String> = visited.iter().cloned().collect();
     fingerprints.sort();
     let mut legacy: Vec<String> = legacy_visited.iter().cloned().collect();
     legacy.sort();
     let snapshot = scheduler.snapshot();
-    let mut queue = Vec::with_capacity(snapshot.entries.len());
+    let mut queue = Vec::with_capacity(snapshot.entries.len() + inflight.len());
     for entry in snapshot.entries {
         let queued = QueuedRequest {
             request: entry.request,
             depth: entry.depth,
         };
         queue.push(StoredRequest::from(queued));
+    }
+    for (request, depth) in inflight.values() {
+        queue.push(StoredRequest::from(QueuedRequest {
+            request: request.clone(),
+            depth: *depth,
+        }));
     }
     persist(
         spec,
@@ -2158,8 +2170,9 @@ struct BatchOutcome {
     result: Result<FetchPage, String>,
 }
 
-/// Crawl using bounded batches of concurrent fetches. The callback is invoked
-/// for each completed response and should stream NDJSON or similar output.
+/// Crawl with at most `concurrency` concurrent fetches, refilling a slot as soon
+/// as its request finishes. The callback is invoked for each completed response
+/// and should stream NDJSON or similar output.
 pub async fn crawl<F>(
     spec: &CrawlSpec,
     fetcher: Arc<dyn Fetcher>,
@@ -2354,7 +2367,7 @@ where
     // checked when deciding whether a request was already handled.
     let mut legacy_visited: HashSet<String> = HashSet::new();
     // Requests handed to the fetcher but not finished yet.
-    let mut inflight: HashSet<String> = HashSet::new();
+    let mut inflight: Inflight = HashMap::new();
     match state {
         Some(progress) => {
             let mut entries = Vec::with_capacity(progress.queue.len());
@@ -2447,16 +2460,22 @@ where
             robot_cache.insert(origin, policy);
         }
     }
-    while !scheduler.is_empty() && scheduled_count(&visited, &inflight) < spec.max_pages {
+    // One bounded pipeline instead of a batch barrier: a finished request frees
+    // its slot at once. The barrier made every round wait for its slowest
+    // request: with the same 150 URLs the G-05 trace measured 31.0 s of wave
+    // maxima against 5.9 s of summed request time, and the measured wall clock
+    // matched the wave maxima, not the sum.
+    let mut batch = FuturesUnordered::new();
+    let mut completed_since_persist = 0usize;
+    loop {
         if control.pause_requested() {
             // Upstream stores the remaining work before reporting `paused`.
             if !spec.development_mode {
-                persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
+                persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
             }
             stats.update(|summary| summary.paused = spec.crawldir.is_some());
             break;
         }
-        let mut batch = FuturesUnordered::new();
         while batch.len() < spec.concurrency
             && !scheduler.is_empty()
             && scheduled_count(&visited, &inflight) < spec.max_pages
@@ -2489,7 +2508,7 @@ where
             let digest = scheduler.fingerprint(&request);
             let legacy = legacy_checkpoint_hash(&request.url);
             let known = visited.contains(&digest)
-                || inflight.contains(&digest)
+                || inflight.contains_key(&digest)
                 || legacy_visited.contains(&digest)
                 || legacy_visited.contains(&legacy);
             if known && !request.dont_filter {
@@ -2497,7 +2516,7 @@ where
                 scheduler.complete(ticket);
                 continue;
             }
-            inflight.insert(digest);
+            inflight.insert(digest.clone(), (request.clone(), depth));
             // Upstream `CrawlStats.sessions_requests_count`: the request is
             // counted against the session that will fetch it, where an empty
             // `sid` means the default session of `configure_sessions`.
@@ -2629,7 +2648,15 @@ where
                 }
             });
         }
-        while let Some(outcome) = batch.next().await {
+        let Some(outcome) = batch.next().await else {
+            // The pipeline is empty and nothing is queued: record the last
+            // completed requests before leaving.
+            if !spec.development_mode && completed_since_persist > 0 {
+                persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
+            }
+            break;
+        };
+        {
             // An in-flight request retains its reservation until it completes;
             // otherwise high concurrency can exceed the frontier memory cap.
             reserved_payload_bytes = reserved_payload_bytes.saturating_sub(outcome.request_size);
@@ -2832,20 +2859,18 @@ where
                     }
                 }
             }
-            if control.force_stop() {
-                // Drop the rest of the batch, keep in-flight work in the
-                // checkpoint, and let the pause check stop the crawl.
-                break;
+        }
+        completed_since_persist += 1;
+        if !spec.development_mode && completed_since_persist >= spec.concurrency.max(1) {
+            completed_since_persist = 0;
+            persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
+        }
+        if control.force_stop() {
+            // Drop the pipeline: in-flight requests stay unvisited and are
+            // written to the checkpoint so the next run fetches them again.
+            if !spec.development_mode {
+                persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
             }
-        }
-        if !spec.development_mode {
-            persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
-        }
-        if control.pause_requested() {
-            // A forced stop can leave only in-flight requests: they stay in
-            // the checkpoint, and upstream still reports `paused` when a
-            // crawldir exists.
-            stats.update(|summary| summary.paused = spec.crawldir.is_some());
             break;
         }
     }

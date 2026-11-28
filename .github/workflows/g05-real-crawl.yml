@@ -186,7 +186,7 @@ jobs:
           target/release/rustscrapling crawl "$RUNNER_TEMP/echo-spec.toml" \
             --out "$RUNNER_TEMP/echo.ndjson" > /dev/null 2>&1 || true
           kill "$server" 2>/dev/null || true
-          python3 -B - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import json, os, pathlib
           path = pathlib.Path(os.environ.get("RUNNER_TEMP", ".")) / "echo.ndjson"
           print("### Request headers the Rust client sends (emulation profile included)")
@@ -203,10 +203,10 @@ jobs:
       - name: "Diagnostic: www.w3.org status per emulation profile (2 URLs, 4 profiles)"
         if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
         run: |
-          echo "### www.w3.org: status by emulation profile" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| profile | URL | status | protocol |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| --- | --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "### www.w3.org: status by emulation profile" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "| profile | URL | status | protocol |" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- | --- |" | tee -a "$GITHUB_STEP_SUMMARY"
           for profile in default chrome_147 chrome_142 chrome_131 firefox_135; do
             for url in "https://www.w3.org/" "https://www.w3.org/TR/html52/"; do
               if [ "$profile" = default ]; then
@@ -226,7 +226,7 @@ jobs:
               status = f"{error.get('kind')}: {error.get('message')}"
           print(status or "no response", data.get("protocol") or "")
           ' 2>/dev/null || echo "no response")"
-              echo "| $profile | $url | $line |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| $profile | $url | $line |" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done; sleep 1
       - name: Summarise the measurement
@@ -287,6 +287,10 @@ jobs:
                   for row in (per_request.get("status_differences") or [])[:8]:
                       print(f"  - status {row['rust_status']} vs {row['upstream_status']}: "
                             f"{row['url']} (upstream headers {row['upstream_request_headers']})")
+                      for side in ("rust_body_head", "upstream_body_head"):
+                          body = " ".join(str(row.get(side) or "").split())[:200]
+                          if body:
+                              print(f"      {side}: {body}")
               only_rust = data["success_set"]["only_rust"]
               only_upstream = data["success_set"]["only_upstream"]
               print(f"- URLs only Rust fetched: {len(only_rust)}; only upstream: {len(only_upstream)}")
