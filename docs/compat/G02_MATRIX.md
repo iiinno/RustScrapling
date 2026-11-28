@@ -8,6 +8,7 @@
 - ブラウザ: `T02`・`T04`・`T05`・`T06` は CI が導入する Obscura（`RUSTSCRAPLING_OBSCURA_PATH`）に CDP 接続する。未設定の環境では同じ呼び出しを**型付きエラー**で検証する（テストは緑のまま）。
 - 同時実行: `T07` が 8 クライアント × 4 操作を 1 daemon に並列投入し、結果の取り違え・デッドロック・FD 増加が無いことを検査する。件数・所要時間・エラー 0 はテストが実 stderr に書くため CI ログに残る。
 - 直近の緑: workflow run `46176436926`（SHA `671c99e`、Ubuntu 24.04、全ジョブ success）。同ログの `g02_matrix` は 7 passed、`[G-02 concurrency] clients=8 operations=32 errors=0 elapsed=3.13s daemon_requests=16 fds=Some(13)->Some(13)`。
+- 最終コミット（本表のみ更新）SHA `655fc4a` も run `46177488730` で全ジョブ success（`linux` ジョブは `crates/rustscrapling-daemon/tests/local_e2e.rs` の既知の単発フレーク 1 件のため再実行）。同ログの同時実行行は `clients=8 operations=32 errors=0 elapsed=3.05s daemon_requests=16 fds=Some(13)->Some(13)`。
 
 ## テストキー
 
