@@ -28,7 +28,7 @@ const FORBIDDEN: [&str; 5] = [
 ];
 
 fn assert_redacted(error: &HttpError) {
-    let text = format!("{error} {:?} {}", error.hint(), error.status);
+    let text = format!("{error} {:?} {:?}", error.hint(), error.status);
     for value in FORBIDDEN {
         assert!(!text.contains(value), "leaked {value}: {text}");
     }
