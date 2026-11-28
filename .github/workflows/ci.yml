@@ -80,6 +80,12 @@ jobs:
         run: cargo +stable fmt --all -- --check
       - name: SBOM generation and dependency license audit
         run: python3 scripts/sbom.py --out "$RUNNER_TEMP/SBOM.cdx.json"
+      - name: MCP browser tests against Obscura
+        # Runs before the workspace suite so the Obscura evidence is in the log
+        # even when an unrelated browser test fails later in the same job.
+        run: |
+          test -x "$RUSTSCRAPLING_OBSCURA_PATH"
+          cargo +stable test -p rustscrapling-mcp --test obscura_cdp_e2e --locked -- --nocapture
       - name: Run workspace unit and integration tests
         run: cargo +stable test --workspace --lib --tests --locked
       - name: Clippy, including binaries and integration tests

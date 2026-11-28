@@ -442,7 +442,6 @@ impl BrowserClient {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        die_with_parent(&mut cmd);
         // A spawn that never started leaves an unused profile behind; remove it
         // before returning, or repeated failures fill the temp directory with
         // empty rustscrapling-cdp-* directories.
@@ -2035,15 +2034,18 @@ pub fn detect_block(
     None
 }
 
-/// A launched browser must not outlive the process that owns it. `kill_on_drop`
-/// only runs when this process unwinds normally; a caller's timeout (SIGTERM)
-/// or a crash would leave the child running, so on Linux the kernel kills it
-/// when the spawning process exits. Browsers are spawned from runtime worker
-/// or main threads, which live as long as the client.
+/// Obscura (and, on Linux, its workers) must not outlive the process that owns
+/// them. `kill_on_drop` only runs when this process unwinds normally; a
+/// caller's timeout (SIGTERM) or a crash would leave the server running, so on
+/// Linux the kernel kills it when the spawning thread exits. The thread that
+/// launches a browser is the runtime thread that owns the client, which lives
+/// as long as the client.
+///
+/// Only the Obscura launch sets this: Chrome's existing launch behaviour is
+/// left as it is on the integration branch.
 fn die_with_parent(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::process::CommandExt as _;
         const PR_SET_PDEATHSIG: std::os::raw::c_int = 1;
         const SIGKILL: std::os::raw::c_ulong = 9;
         let parent = std::process::id() as std::os::raw::c_int;

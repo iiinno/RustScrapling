@@ -21,7 +21,14 @@ const PAGE: &str = r#"<!doctype html><html><body><main>
 
 fn obscura_path() -> Option<std::path::PathBuf> {
     let path = std::path::PathBuf::from(std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH")?);
-    path.is_file().then_some(path)
+    // A configured path that is not a usable file is a misconfiguration, not a
+    // reason to skip silently.
+    assert!(
+        path.is_file(),
+        "RUSTSCRAPLING_OBSCURA_PATH={} is not a file",
+        path.display()
+    );
+    Some(path)
 }
 
 /// Serve one fixed page on loopback; returns the port.
