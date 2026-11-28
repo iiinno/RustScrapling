@@ -653,7 +653,9 @@ fn skip(test: &str) {
 static BROWSER_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn browser_slot() -> std::sync::MutexGuard<'static, ()> {
-    BROWSER_SLOT.lock().unwrap_or_else(|error| error.into_inner())
+    BROWSER_SLOT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 /// Obscura cannot read or write CDP storage state; the tool must refuse with a
