@@ -1,0 +1,621 @@
+//! Port of Scrapling's `Response` (upstream
+//! `scrapling/engines/toolbelt/custom.py`), which subclasses `Selector`
+//! (`scrapling/parser.py`) and therefore carries the whole element lookup
+//! surface.
+//!
+//! The type keeps the response metadata, the raw body and the parsed arena DOM.
+//! Element lookups delegate to `rustscrapling-select` and `rustscrapling-dom`,
+//! which already hold the Scrapling semantics, so a `Response` reaches the same
+//! results as the underlying selector engines.
+//!
+//! Not ported here, and recorded as `partial` in `docs/compat/`:
+//!
+//! * `get`/`getall`/`html_content`/`prettify` need an HTML serializer, which the
+//!   workspace does not have yet, so an element cannot be serialised back to
+//!   markup.
+//! * `find`/`find_all` need the filter/predicate vocabulary of the selector
+//!   layer.
+//! * `save`/`retrieve`/`relocate`/`find_similar` need the adaptive storage
+//!   wiring, which lives in `rustscrapling-adaptive`.
+//! * `markdown` lives in the extractor (`rustscrapling-extract`), not here.
+//! * `follow` builds a spider `Request`, which belongs to the spiders crate.
+
+use regex::{Regex, RegexBuilder};
+use rustscrapling_dom::{
+    libxml_backend::{parse_html, CompatOptions},
+    Dom, NodeId, NodeKind,
+};
+use rustscrapling_http::fetcher::ParserConfig;
+use rustscrapling_http::{charset_from_headers, decode_body, decode_with_label, HttpResponse};
+use rustscrapling_select::{css, generate, text_search, xpath, SelectError, Selection};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use url::Url;
+
+/// Metadata attached to a response (`meta=` upstream).
+pub type Meta = BTreeMap<String, Value>;
+
+/// A rejected response operation.
+#[derive(Debug)]
+pub enum ResponseError {
+    /// The body could not be parsed as an HTML document.
+    Parse(String),
+    /// A selector was malformed or produced an unusable value.
+    Select(SelectError),
+    Regex(regex::Error),
+    Url(url::ParseError),
+    Json(serde_json::Error),
+    /// The body is not valid UTF-8 where upstream would refuse to decode it.
+    Encoding,
+}
+
+impl std::fmt::Display for ResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(message) => write!(f, "could not parse the response body: {message}"),
+            Self::Select(error) => write!(f, "{error}"),
+            Self::Regex(error) => write!(f, "{error}"),
+            Self::Url(error) => write!(f, "{error}"),
+            Self::Json(error) => write!(f, "{error}"),
+            Self::Encoding => write!(f, "response body is not valid UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for ResponseError {}
+
+impl From<SelectError> for ResponseError {
+    fn from(value: SelectError) -> Self {
+        Self::Select(value)
+    }
+}
+
+impl From<regex::Error> for ResponseError {
+    fn from(value: regex::Error) -> Self {
+        Self::Regex(value)
+    }
+}
+
+impl From<url::ParseError> for ResponseError {
+    fn from(value: url::ParseError) -> Self {
+        Self::Url(value)
+    }
+}
+
+impl From<serde_json::Error> for ResponseError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+/// One item returned by `css`/`xpath`: an element of the response (a nested
+/// `Response`, the way upstream returns `Selector` objects) or the string of a
+/// text node.
+#[derive(Clone, Debug)]
+pub enum Selected {
+    Element(Box<Response>),
+    Text(String),
+}
+
+impl Selected {
+    pub fn element(&self) -> Option<&Response> {
+        match self {
+            Self::Element(element) => Some(element.as_ref()),
+            Self::Text(_) => None,
+        }
+    }
+
+    /// The string of a text result; `None` for elements, whose serialised
+    /// markup is not available yet.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Element(_) => None,
+            Self::Text(text) => Some(text),
+        }
+    }
+}
+
+/// Arguments of `Selector.get_all_text`.
+#[derive(Clone, Copy, Debug)]
+pub struct AllTextOptions<'a> {
+    pub separator: &'a str,
+    pub strip: bool,
+    pub ignore_tags: &'a [&'a str],
+    pub valid_values: bool,
+}
+
+impl Default for AllTextOptions<'_> {
+    fn default() -> Self {
+        Self {
+            separator: "\n",
+            strip: false,
+            ignore_tags: &["script", "style"],
+            valid_values: true,
+        }
+    }
+}
+
+/// Arguments of `Selector.re`/`re_first`.
+#[derive(Clone, Copy, Debug)]
+pub struct RegexOptions {
+    /// Upstream replaces HTML entities in the matches. The arena DOM already
+    /// holds decoded text, so no entity survives here.
+    pub replace_entities: bool,
+    pub clean_match: bool,
+    pub case_sensitive: bool,
+}
+
+impl Default for RegexOptions {
+    fn default() -> Self {
+        Self {
+            replace_entities: true,
+            clean_match: false,
+            case_sensitive: true,
+        }
+    }
+}
+
+/// A response body with its metadata, parsed once into the arena DOM.
+///
+/// Cloning is cheap: the DOM, the body and the metadata are shared, and only
+/// the selected node changes, which is how nested `Response` views (upstream
+/// `Selector` objects) are produced.
+#[derive(Clone, Debug)]
+pub struct Response {
+    pub status: u16,
+    pub reason: String,
+    pub method: String,
+    /// `adaptive_domain or url`, as upstream resolves it during construction.
+    pub url: String,
+    pub cookies: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub request_headers: Vec<(String, String)>,
+    /// Redirect responses, oldest first.
+    pub history: Vec<Response>,
+    pub meta: Meta,
+    pub encoding: String,
+    body: Arc<Vec<u8>>,
+    dom: Arc<Dom>,
+    root: NodeId,
+}
+
+/// Arguments of [`Response::new`], in the order of upstream `Response.__init__`.
+pub struct ResponseInit<'a> {
+    pub url: &'a str,
+    pub content: &'a [u8],
+    pub status: u16,
+    pub reason: &'a str,
+    pub cookies: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub request_headers: Vec<(String, String)>,
+    pub encoding: &'a str,
+    pub method: &'a str,
+    pub history: Vec<Response>,
+    pub meta: Meta,
+    /// The `**selector_config` upstream pops `adaptive_domain` and
+    /// `keep_comments` from.
+    pub config: ParserConfig,
+}
+
+impl<'a> ResponseInit<'a> {
+    /// The upstream defaults: method `GET`, encoding `utf-8`, no history, no
+    /// metadata and the default parser configuration.
+    pub fn new(url: &'a str, content: &'a [u8], status: u16, reason: &'a str) -> Self {
+        Self {
+            url,
+            content,
+            status,
+            reason,
+            cookies: Vec::new(),
+            headers: Vec::new(),
+            request_headers: Vec::new(),
+            encoding: "utf-8",
+            method: "GET",
+            history: Vec::new(),
+            meta: BTreeMap::new(),
+            config: ParserConfig::default(),
+        }
+    }
+}
+
+impl Response {
+    pub fn new(init: ResponseInit<'_>) -> Result<Self, ResponseError> {
+        let text = decode_with_label(init.encoding, init.content)
+            .unwrap_or_else(|| String::from_utf8_lossy(init.content).into_owned());
+        let dom = parse_html(
+            &text,
+            &CompatOptions {
+                keep_comments: init.config.keep_comments,
+            },
+        )
+        .map_err(ResponseError::Parse)?;
+        let root = dom
+            .document_element()
+            .ok_or_else(|| ResponseError::Parse("body has no root element".into()))?;
+        Ok(Self {
+            status: init.status,
+            reason: init.reason.to_owned(),
+            method: init.method.to_owned(),
+            url: init.config.response_url(init.url).to_owned(),
+            cookies: init.cookies,
+            headers: init.headers,
+            request_headers: init.request_headers,
+            history: init.history,
+            meta: init.meta,
+            encoding: init.encoding.to_owned(),
+            body: Arc::new(init.content.to_vec()),
+            dom: Arc::new(dom),
+            root,
+        })
+    }
+
+    /// Build a response from an HTTP client result, which is how the fetchers
+    /// hand their payload to the parser. The charset comes from the
+    /// `Content-Type` parameter and falls back to detection, as upstream
+    /// `ResponseFactory` does.
+    pub fn from_http(
+        method: &str,
+        response: &HttpResponse,
+        request_headers: Vec<(String, String)>,
+        config: &ParserConfig,
+    ) -> Result<Self, ResponseError> {
+        let declared = charset_from_headers(&response.headers);
+        let encoding = declared
+            .as_deref()
+            .map(|label| label.trim().trim_matches('"').to_owned())
+            .unwrap_or_else(|| "utf-8".into());
+        let text = decode_with_label(&encoding, &response.body).unwrap_or_else(|| {
+            decode_body(&response.headers, &response.body, &response.final_url).0
+        });
+        let dom = parse_html(
+            &text,
+            &CompatOptions {
+                keep_comments: config.keep_comments,
+            },
+        )
+        .map_err(ResponseError::Parse)?;
+        let root = dom
+            .document_element()
+            .ok_or_else(|| ResponseError::Parse("body has no root element".into()))?;
+        Ok(Self {
+            status: response.status,
+            // The HTTP client does not expose a reason phrase; upstream keeps
+            // whatever its transport reported.
+            reason: String::new(),
+            method: method.to_owned(),
+            url: config.response_url(&response.final_url).to_owned(),
+            cookies: cookies_from_headers(&response.headers),
+            headers: response.headers.clone(),
+            request_headers,
+            history: Vec::new(),
+            meta: BTreeMap::new(),
+            encoding,
+            body: Arc::new(response.body.clone()),
+            dom: Arc::new(dom),
+            root,
+        })
+    }
+
+    /// `Response.body`: the raw payload, untouched.
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The parsed document, for callers that need to drive the selector
+    /// engines directly.
+    pub fn dom(&self) -> &Dom {
+        &self.dom
+    }
+
+    /// The node this response currently stands for.
+    pub fn root_id(&self) -> NodeId {
+        self.root
+    }
+
+    /// A nested response over one node of the same document, which is what
+    /// upstream does when it returns child `Selector` objects.
+    pub fn view(&self, root: NodeId) -> Self {
+        let mut view = self.clone();
+        view.root = root;
+        view
+    }
+
+    /// `Selector.tag`.
+    pub fn tag(&self) -> &str {
+        &self.dom.node(self.root).tag
+    }
+
+    /// `Selector.text`: the element's own leading text, not its descendants'.
+    pub fn text(&self) -> &str {
+        self.dom.text(self.root).unwrap_or("")
+    }
+
+    /// `Selector.attrib`.
+    pub fn attrib(&self) -> Vec<(String, String)> {
+        self.dom.node(self.root).attrs.clone()
+    }
+
+    /// `Selector.__getitem__`: one attribute, or `None` when it is absent.
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.dom.attr(self.root, name)
+    }
+
+    /// `Selector.__contains__`.
+    pub fn contains_attribute(&self, name: &str) -> bool {
+        self.attribute(name).is_some()
+    }
+
+    /// `Selector.has_class`.
+    pub fn has_class(&self, class_name: &str) -> bool {
+        self.attribute("class")
+            .is_some_and(|classes| classes.split_whitespace().any(|name| name == class_name))
+    }
+
+    /// `Selector.css`, including `::text` and `::attr(name)` results.
+    pub fn css(&self, selector: &str) -> Result<Vec<Selected>, ResponseError> {
+        let items: Vec<Selection> = css::css(&self.dom, self.root, selector)?;
+        Ok(items.into_iter().map(|item| self.selected(item)).collect())
+    }
+
+    /// `Selector.xpath`.
+    pub fn xpath(&self, expression: &str) -> Result<Vec<Selected>, ResponseError> {
+        let items: Vec<Selection> = xpath::xpath(&self.dom, self.root, expression, &[])?;
+        Ok(items.into_iter().map(|item| self.selected(item)).collect())
+    }
+
+    /// `Selector.find_by_text`.
+    pub fn find_by_text(&self, text: &str, options: text_search::FindByTextOpts) -> Vec<Self> {
+        text_search::find_by_text(&self.dom, self.root, text, options)
+            .into_iter()
+            .map(|id| self.view(id))
+            .collect()
+    }
+
+    /// `Selector.find_by_regex`.
+    pub fn find_by_regex(
+        &self,
+        pattern: &str,
+        options: text_search::FindByRegexOpts,
+    ) -> Result<Vec<Self>, ResponseError> {
+        let nodes = text_search::find_by_regex(&self.dom, self.root, pattern, options)?;
+        Ok(nodes.into_iter().map(|id| self.view(id)).collect())
+    }
+
+    /// `Selector.get_all_text`: every descendant string, ignoring the text
+    /// inside `ignore_tags`.
+    pub fn get_all_text(&self, options: AllTextOptions<'_>) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for id in self.dom.descendants_or_self(self.root) {
+            let node = self.dom.node(id);
+            if node.kind != NodeKind::Text || node.data.is_empty() {
+                continue;
+            }
+            if self.is_ignored(id, options.ignore_tags) {
+                continue;
+            }
+            let text = if options.strip {
+                node.data.trim()
+            } else {
+                node.data.as_str()
+            };
+            if !options.valid_values || !text.trim().is_empty() {
+                parts.push(text);
+            }
+        }
+        parts.join(options.separator)
+    }
+
+    fn is_ignored(&self, id: NodeId, ignore_tags: &[&str]) -> bool {
+        if ignore_tags.is_empty() {
+            return false;
+        }
+        let parent = match self.dom.parent(id) {
+            Some(parent) => parent,
+            None => return false,
+        };
+        std::iter::once(parent)
+            .chain(self.dom.ancestors(parent))
+            .any(|node| {
+                let node = self.dom.node(node);
+                node.is_element() && ignore_tags.contains(&node.tag.as_str())
+            })
+    }
+
+    /// `Selector.re`: regex matches of the element's own text. Capture groups
+    /// are flattened the way Python's `re.findall` returns them.
+    pub fn re(&self, pattern: &str, options: RegexOptions) -> Result<Vec<String>, ResponseError> {
+        let regex = RegexBuilder::new(pattern)
+            .case_insensitive(!options.case_sensitive)
+            .build()?;
+        let raw = self.text();
+        let input = if options.clean_match {
+            text_search::clean_text(raw)
+        } else {
+            raw.to_owned()
+        };
+        Ok(find_all(&regex, &input))
+    }
+
+    /// `Selector.re_first`, with `None` for the upstream default.
+    pub fn re_first(
+        &self,
+        pattern: &str,
+        options: RegexOptions,
+    ) -> Result<Option<String>, ResponseError> {
+        Ok(self.re(pattern, options)?.into_iter().next())
+    }
+
+    /// `Selector.json`: the raw body first, then the element text, then the
+    /// collected text, as upstream falls back.
+    pub fn json(&self) -> Result<Value, ResponseError> {
+        if !self.body.is_empty() {
+            let text = std::str::from_utf8(&self.body).map_err(|_| ResponseError::Encoding)?;
+            return serde_json::from_str(text).map_err(Into::into);
+        }
+        let text = self.text();
+        if !text.is_empty() {
+            return serde_json::from_str(text).map_err(Into::into);
+        }
+        let text = self.get_all_text(AllTextOptions {
+            strip: true,
+            ..AllTextOptions::default()
+        });
+        serde_json::from_str(&text).map_err(Into::into)
+    }
+
+    /// `Selector.urljoin`.
+    pub fn urljoin(&self, relative_url: &str) -> Result<String, ResponseError> {
+        Ok(Url::parse(&self.url)?.join(relative_url)?.into())
+    }
+
+    /// `Selector.parent`, `None` above the document element.
+    pub fn parent(&self) -> Option<Self> {
+        self.element_parent().map(|id| self.view(id))
+    }
+
+    fn element_parent(&self) -> Option<NodeId> {
+        self.dom
+            .parent(self.root)
+            .filter(|id| self.dom.node(*id).is_element())
+    }
+
+    /// `Selector.below_elements`: every element below this one.
+    pub fn below_elements(&self) -> Vec<Self> {
+        self.dom
+            .descendants_or_self(self.root)
+            .into_iter()
+            .skip(1)
+            .filter(|id| self.dom.node(*id).is_element())
+            .map(|id| self.view(id))
+            .collect()
+    }
+
+    /// `Selector.children`.
+    pub fn children(&self) -> Vec<Self> {
+        self.dom
+            .element_children(self.root)
+            .into_iter()
+            .map(|id| self.view(id))
+            .collect()
+    }
+
+    /// `Selector.siblings`: the other elements of the parent.
+    pub fn siblings(&self) -> Vec<Self> {
+        let Some(parent) = self.element_parent() else {
+            return Vec::new();
+        };
+        self.dom
+            .element_children(parent)
+            .into_iter()
+            .filter(|id| *id != self.root)
+            .map(|id| self.view(id))
+            .collect()
+    }
+
+    /// `Selector.iterancestors`: bottom-up, starting at the parent.
+    pub fn iterancestors(&self) -> Vec<Self> {
+        self.dom
+            .ancestors(self.root)
+            .into_iter()
+            .filter(|id| self.dom.node(*id).is_element())
+            .map(|id| self.view(id))
+            .collect()
+    }
+
+    /// `Selector.find_ancestor`: the closest ancestor the predicate accepts.
+    pub fn find_ancestor(&self, predicate: impl Fn(&Self) -> bool) -> Option<Self> {
+        self.iterancestors()
+            .into_iter()
+            .find(|ancestor| predicate(ancestor))
+    }
+
+    /// `Selector.path`: the ancestors of this element.
+    pub fn path(&self) -> Vec<Self> {
+        self.iterancestors()
+    }
+
+    /// `Selector.next`.
+    pub fn next(&self) -> Option<Self> {
+        self.dom
+            .next_element_sibling(self.root)
+            .map(|id| self.view(id))
+    }
+
+    /// `Selector.previous`.
+    pub fn previous(&self) -> Option<Self> {
+        self.dom
+            .prev_element_sibling(self.root)
+            .map(|id| self.view(id))
+    }
+
+    /// `Selector.generate_css_selector`.
+    pub fn generate_css_selector(&self) -> Result<String, ResponseError> {
+        generate::generate_css_selector(&self.dom, self.root).map_err(Into::into)
+    }
+
+    /// `Selector.generate_full_css_selector`.
+    pub fn generate_full_css_selector(&self) -> Result<String, ResponseError> {
+        generate::generate_full_css_selector(&self.dom, self.root).map_err(Into::into)
+    }
+
+    /// `Selector.generate_xpath_selector`.
+    pub fn generate_xpath_selector(&self) -> Result<String, ResponseError> {
+        generate::generate_xpath_selector(&self.dom, self.root).map_err(Into::into)
+    }
+
+    /// `Selector.generate_full_xpath_selector`.
+    pub fn generate_full_xpath_selector(&self) -> Result<String, ResponseError> {
+        generate::generate_full_xpath_selector(&self.dom, self.root).map_err(Into::into)
+    }
+
+    fn selected(&self, item: Selection) -> Selected {
+        match item {
+            Selection::Element(id) => Selected::Element(Box::new(self.view(id))),
+            Selection::Text(text) => Selected::Text(text),
+        }
+    }
+}
+
+/// Python `re.findall`: whole matches without groups, the group values (all
+/// groups, flattened) when the pattern has any.
+fn find_all(regex: &Regex, input: &str) -> Vec<String> {
+    let groups = regex.captures_len().saturating_sub(1);
+    let mut matches = Vec::new();
+    if groups == 0 {
+        for found in regex.find_iter(input) {
+            matches.push(found.as_str().to_owned());
+        }
+        return matches;
+    }
+    for captures in regex.captures_iter(input) {
+        for index in 1..captures.len() {
+            matches.push(
+                captures
+                    .get(index)
+                    .map(|found| found.as_str().to_owned())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    matches
+}
+
+/// The cookies carried by `Set-Cookie` headers: the name/value pair of each
+/// header, with the cookie attributes dropped.
+pub fn cookies_from_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut cookies = Vec::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let pair = value.split(';').next().unwrap_or_default().trim();
+        if let Some((cookie_name, cookie_value)) = pair.split_once('=') {
+            let cookie_name = cookie_name.trim();
+            if !cookie_name.is_empty() {
+                cookies.push((cookie_name.to_owned(), cookie_value.trim().to_owned()));
+            }
+        }
+    }
+    cookies
+}

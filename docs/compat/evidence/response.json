@@ -1,0 +1,675 @@
+{
+ "entries": [
+  {
+   "kind": "method",
+   "id": "Fetcher.get",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::get",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::query_parameters_follow_python_urlencode",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::a_plain_request_reaches_the_local_server"
+   ],
+   "notes": "本家は呼び出しごとに専用クライアントを作る。data/params の urlencode(doseq=True)、None→\"None\"、json 優先、retries<1 は1回送信までローカルHTTPサーバで確認。同期/非同期を分けないため非同期入口を共有する。"
+  },
+  {
+   "kind": "method",
+   "id": "AsyncFetcher.get",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::get (async)",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::query_parameters_follow_python_urlencode",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::a_plain_request_reaches_the_local_server"
+   ],
+   "notes": "AsyncFetcher は asyncio 版で、Rust では同じ非同期入口に一意に写像される（Fetcher/AsyncFetcher の差は await の形だけ）。"
+  },
+  {
+   "kind": "method",
+   "id": "Fetcher.post",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::post",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::json_wins_over_data_and_sets_the_json_content_type"
+   ],
+   "notes": "本家は呼び出しごとに専用クライアントを作る。data/params の urlencode(doseq=True)、None→\"None\"、json 優先、retries<1 は1回送信までローカルHTTPサーバで確認。同期/非同期を分けないため非同期入口を共有する。"
+  },
+  {
+   "kind": "method",
+   "id": "AsyncFetcher.post",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::post (async)",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::json_wins_over_data_and_sets_the_json_content_type"
+   ],
+   "notes": "AsyncFetcher は asyncio 版で、Rust では同じ非同期入口に一意に写像される（Fetcher/AsyncFetcher の差は await の形だけ）。"
+  },
+  {
+   "kind": "method",
+   "id": "Fetcher.put",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::put",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher"
+   ],
+   "notes": "本家は呼び出しごとに専用クライアントを作る。data/params の urlencode(doseq=True)、None→\"None\"、json 優先、retries<1 は1回送信までローカルHTTPサーバで確認。同期/非同期を分けないため非同期入口を共有する。"
+  },
+  {
+   "kind": "method",
+   "id": "AsyncFetcher.put",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::put (async)",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher"
+   ],
+   "notes": "AsyncFetcher は asyncio 版で、Rust では同じ非同期入口に一意に写像される（Fetcher/AsyncFetcher の差は await の形だけ）。"
+  },
+  {
+   "kind": "method",
+   "id": "Fetcher.delete",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::delete",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher"
+   ],
+   "notes": "本家は呼び出しごとに専用クライアントを作る。data/params の urlencode(doseq=True)、None→\"None\"、json 優先、retries<1 は1回送信までローカルHTTPサーバで確認。同期/非同期を分けないため非同期入口を共有する。"
+  },
+  {
+   "kind": "method",
+   "id": "AsyncFetcher.delete",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::Fetcher::delete (async)",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::verbs_and_arguments_match_the_upstream_fetcher"
+   ],
+   "notes": "AsyncFetcher は asyncio 版で、Rust では同じ非同期入口に一意に写像される（Fetcher/AsyncFetcher の差は await の形だけ）。"
+  },
+  {
+   "kind": "method",
+   "id": "FetcherSession.__init__",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::FetcherConfig + FetcherSession::new",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::session_defaults_are_the_upstream_defaults",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::a_session_keeps_cookies_between_requests",
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::conflicting_proxy_configuration_is_rejected_before_any_request"
+   ],
+   "notes": "既定値（chrome/http3=false/stealthy=true/timeout=30/retries=3/retry_delay=1/safe/30/verify=true）とHttpOptionsへの写像、cookie jarの保持、proxy/proxies/proxy_rotatorの排他を確認。cert(mTLS)は未対応の型付きInvalidRequest。timeout=Noneは24時間、max_redirects=-1は上限100に丸める。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Fetcher.__init__",
+   "level": "partial",
+   "rust": "rustscrapling_http::fetcher::legacy_init_warning",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns"
+   ],
+   "notes": "本家はv0.3で廃止予定の警告ログのみで副作用がない。警告文の生成とFetcher.configureの案内は移植したが、Pythonの可変長引数呼び出しそのものは再現しない。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Fetcher.configure",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::ParserConfig::configure",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::parser_config_matches_configure_and_display_config"
+   ],
+   "notes": "キーのtrim/lowercase、未知キーのValueError相当、引数なしのAttributeError相当、型検査を確認。Rustはクラス状態を持たずFetcherへ値を渡す。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Fetcher.display_config",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::ParserConfig::display_config",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::parser_config_matches_configure_and_display_config"
+   ],
+   "notes": "6キー（huge_tree/keep_comments/adaptive/storage/storage_args/adaptive_domain）と既定値が一致。storageはクラスではなく名前で返す。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "AsyncFetcher.__init__",
+   "level": "partial",
+   "rust": "rustscrapling_http::fetcher::legacy_init_warning",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns"
+   ],
+   "notes": "本家はv0.3で廃止予定の警告ログのみで副作用がない。警告文の生成とFetcher.configureの案内は移植したが、Pythonの可変長引数呼び出しそのものは再現しない。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "AsyncFetcher.configure",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::ParserConfig::configure",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::parser_config_matches_configure_and_display_config"
+   ],
+   "notes": "キーのtrim/lowercase、未知キーのValueError相当、引数なしのAttributeError相当、型検査を確認。Rustはクラス状態を持たずFetcherへ値を渡す。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "AsyncFetcher.display_config",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::ParserConfig::display_config",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::parser_config_matches_configure_and_display_config"
+   ],
+   "notes": "6キー（huge_tree/keep_comments/adaptive/storage/storage_args/adaptive_domain）と既定値が一致。storageはクラスではなく名前で返す。"
+  },
+  {
+   "kind": "method",
+   "id": "BaseFetcher.__init__",
+   "level": "partial",
+   "rust": "rustscrapling_http::fetcher::legacy_init_warning",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::legacy_constructor_only_warns"
+   ],
+   "notes": "本家は警告ログのみで効果なし。警告文とconfigure案内を移植したが、可変長引数の呼び出し互換は提供しない。"
+  },
+  {
+   "kind": "method",
+   "id": "BaseFetcher.configure",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::ParserConfig::configure / configure_many",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::parser_config_matches_configure_and_display_config"
+   ],
+   "notes": "parser_keywordsの6キー、kwargs空のエラー、未知キーと型不正のエラーを確認。"
+  },
+  {
+   "kind": "method",
+   "id": "BaseFetcher.display_config",
+   "level": "verified",
+   "rust": "rustscrapling_http::fetcher::ParserConfig::display_config",
+   "tests": [
+    "crates/rustscrapling-http/tests/upstream_fetcher_parity.rs::parser_config_matches_configure_and_display_config"
+   ],
+   "notes": "6キーと既定値が一致（storageは \"SQLiteStorageSystem\" 名）。"
+  },
+  {
+   "kind": "method",
+   "id": "Response.__init__",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::new",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::response_init_keeps_the_request_method_and_metadata"
+   ],
+   "notes": "url/content/status/reason/cookies/headers/request_headers/encoding/method/history/meta と既定値（method=GET, encoding=utf-8）を確認。metaはBTreeMapで非dictは型で排除。"
+  },
+  {
+   "kind": "method",
+   "id": "Response.body",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::body",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::response_init_keeps_the_request_method_and_metadata",
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::cookies_come_from_set_cookie_headers"
+   ],
+   "notes": "生バイトを無加工で返す。"
+  },
+  {
+   "kind": "method",
+   "id": "Response.markdown",
+   "level": "partial",
+   "rust": "rustscrapling_extract の Convertor（配線なし）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "markdownify相当はrustscrapling-extractのConvertorにあるが、Response.markdownから呼ぶ入口が未配線。CSS選択とmain_content_onlyの絞り込みはResponse.cssで到達できる。"
+  },
+  {
+   "kind": "method",
+   "id": "Response.follow",
+   "level": "partial",
+   "rust": "rustscrapling_spider（Request未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "本家はspidersのRequestを生成する。URL結合（urljoin）とリンク探索は到達できるが、session kwargs継承・referer_flow・callback/priorityの引き継ぎはspiders側のRequest未統合のため未対応。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.__contains__",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::contains_attribute",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "属性名の所属判定。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.__getitem__",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::attribute",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "属性取得。本家のKeyErrorはOption::Noneで表現する。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.attrib",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::attrib",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "属性の並びを保持して返す。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.below_elements",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::below_elements",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "配下の全要素を文書順で返す（.product-list で15要素）。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.children",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::children",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests",
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "要素の子のみを返す。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.css",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::css",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "rustscrapling_select::css::css へ委譲。::text は文字列結果になる。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.xpath",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::xpath",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "XPath 1.0（contains/substring-after/translate/number）を含む本家テスト式で確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_by_text",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_by_text",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::text_and_regex_search_match_upstream"
+   ],
+   "notes": "partial/exact/first_match を確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_by_text@overload:1084",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_by_text",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::text_and_regex_search_match_upstream"
+   ],
+   "notes": "型注釈用のoverload宣言。first_match=True の形を実装と同じ入口で確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_by_text@overload:1094",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_by_text",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::text_and_regex_search_match_upstream"
+   ],
+   "notes": "型注釈用のoverload宣言。first_match=False の形を確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_by_regex",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_by_regex",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::text_and_regex_search_match_upstream"
+   ],
+   "notes": "first_match/case_sensitive を確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_by_regex@overload:1152",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_by_regex",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::text_and_regex_search_match_upstream"
+   ],
+   "notes": "型注釈用のoverload宣言（first_match=True）。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_by_regex@overload:1161",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_by_regex",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::text_and_regex_search_match_upstream"
+   ],
+   "notes": "型注釈用のoverload宣言（first_match=False）。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.get_all_text",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::get_all_text",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::get_all_text_skips_script_and_style_content"
+   ],
+   "notes": "script/style除外、strip、ignore_tags追加、valid_valuesを確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.has_class",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::has_class",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "class属性のトークン一致。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.iterancestors",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::iterancestors",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+   ],
+   "notes": "親から上へ、文書ノードは除外。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.json",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::json",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "生body優先、次に自身のtext、最後にget_all_text(strip)という本家の順序。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.next",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::next",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "次の要素兄弟。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.previous",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::previous",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "前の要素兄弟。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.parent",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::parent",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "文書要素の上はNone。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.path",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::path",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "iterancestorsと同じ並び。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.siblings",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::siblings",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "親の他の要素。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.tag",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::tag",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+   ],
+   "notes": "要素名。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.text",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::text",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine",
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "lxmlの.textに相当する自身の先頭テキスト。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.urljoin",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::urljoin",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::urljoin_joins_relative_urls"
+   ],
+   "notes": "相対URLの解決。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.generate_css_selector",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::generate_css_selector",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "生成した選択子で再選択できることを確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.generate_full_css_selector",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::generate_full_css_selector",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "id重複なしで再選択できることを確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.generate_xpath_selector",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::generate_xpath_selector",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "生成したXPathで再選択できることを確認。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.generate_full_xpath_selector",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::generate_full_xpath_selector",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "id重複なしの完全XPath。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.re",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::re",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "Pythonのre.findallと同じくグループを平坦化（(\"10\",\"99\")）。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.re_first",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::re_first",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::json_attributes_and_regex_match_upstream"
+   ],
+   "notes": "最初の一致、無ければNone。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_ancestor",
+   "level": "verified",
+   "rust": "rustscrapling_fetch::response::Response::find_ancestor",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+   ],
+   "notes": "述語に合う最も近い祖先。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find",
+   "level": "partial",
+   "rust": "rustscrapling_select のフィルタ語彙（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "本家のタグ・属性・正規表現・述語フィルタはSelector側の語彙で、Response.findとしての入口がまだない。同等の抽出はcss/xpathで可能。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_all",
+   "level": "partial",
+   "rust": "rustscrapling_select のフィルタ語彙（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "findと同じ理由で未接続。keywords（属性の部分一致）もSelector側の実装待ち。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.find_similar",
+   "level": "partial",
+   "rust": "rustscrapling_adaptive::find_similar（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "類似要素探索はrustscrapling-adaptiveにあるが、Responseのadaptiveストレージ設定と未接続。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.relocate",
+   "level": "partial",
+   "rust": "rustscrapling_adaptive::relocate（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "adaptive再配置はrustscrapling-adaptiveにあるが、Responseからの入口とストレージ配線が未対応。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.relocate@overload:513",
+   "level": "partial",
+   "rust": "rustscrapling_adaptive::relocate（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "relocateと同じく未配線。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.relocate@overload:518",
+   "level": "partial",
+   "rust": "rustscrapling_adaptive::relocate（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+   ],
+   "notes": "relocateと同じく未配線。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.save",
+   "level": "partial",
+   "rust": "rustscrapling_adaptive の SQLite ストレージ（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+   ],
+   "notes": "要素指紋の保存はrustscrapling-adaptiveのストレージにあるが、Responseのadaptiveストレージ設定（storage/storage_args）から未接続。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.retrieve",
+   "level": "partial",
+   "rust": "rustscrapling_adaptive の SQLite ストレージ（未接続）",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::iterancestors_order_matches_upstream"
+   ],
+   "notes": "saveと同じ理由で未接続。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.get",
+   "level": "partial",
+   "rust": "HTMLシリアライザ未整備",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "本家は要素を外側HTMLへシリアライズする。ワークスペースにHTMLシリアライザがまだ無いため、要素のget相当は未対応（テキスト結果はSelected::as_textで取得）。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.getall",
+   "level": "partial",
+   "rust": "HTMLシリアライザ未整備",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::generated_selectors_round_trip"
+   ],
+   "notes": "getの単一要素リスト版で、同じ理由で未対応。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.html_content",
+   "level": "partial",
+   "rust": "HTMLシリアライザ未整備",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "内部HTMLの直列化が必要で、シリアライザ未整備のため未対応。"
+  },
+  {
+   "kind": "inherited_method",
+   "id": "Response.prettify",
+   "level": "partial",
+   "rust": "HTMLシリアライザ未整備",
+   "tests": [
+    "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::css_and_xpath_match_the_selector_engine"
+   ],
+   "notes": "整形出力もシリアライザ待ち。"
+  }
+ ]
+}
