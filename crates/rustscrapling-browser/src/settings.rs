@@ -68,7 +68,7 @@ pub const UPSTREAM_LAUNCH_ARGS: &[&str] = &[
     "--disable-offer-upload-credit-cards",
     "--disable-background-timer-throttling",
     "--disable-new-content-rendering-timeout",
-    "--run-all-compositor-stages-before-draw",
+    // TEMPORARY EXPERIMENT (D-017): does this flag wedge the compositor?
     "--disable-client-side-phishing-detection",
     "--disable-backgrounding-occluded-windows",
     "--disable-layer-tree-host-memory-pressure",
