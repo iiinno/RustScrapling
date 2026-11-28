@@ -79,7 +79,10 @@ fn split_commas(query: &str) -> Result<Vec<String>> {
                     depth -= 1;
                     current.push(character);
                 }
-                ',' if depth == 0 => parts.push(current.trim().to_owned()),
+                ',' if depth == 0 => {
+                    parts.push(current.trim().to_owned());
+                    current.clear();
+                }
                 _ => current.push(character),
             },
         }
