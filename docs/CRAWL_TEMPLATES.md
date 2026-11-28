@@ -146,6 +146,9 @@ like upstream while a crawl runs:
   development-cache hits and auto-throttle delays). It errors outside a run.
 * `retry_blocked_request` reaches the engine's blocked-response retry, so the
   request a template returns is the one that is fetched again.
+* A `crawldir` crawl of these classes needs `persist_sensitive_requests = true`:
+  followed requests carry a `Referer` header, and a checkpoint refuses to store
+  request headers without that explicit opt-in.
 
 Deliberate differences from the Python classes, kept visible in
 `docs/compat/EVIDENCE.md`:

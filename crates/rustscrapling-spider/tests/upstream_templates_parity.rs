@@ -1571,6 +1571,9 @@ async fn pause_with_a_crawldir_saves_a_resumable_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
     let mut spec = spec(&["https://example.com/"], &["example.com"]);
     spec.crawldir = Some(directory.path().to_path_buf());
+    // Followed requests carry a `Referer` header, so a checkpointed template
+    // crawl needs the explicit plaintext-header opt-in.
+    spec.persist_sensitive_requests = true;
     let routes = [
         ("https://example.com/", PAGE_HTML),
         ("https://example.com/posts/1", PAGE_HTML),

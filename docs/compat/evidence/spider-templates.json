@@ -278,7 +278,7 @@
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
@@ -393,7 +393,7 @@
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
@@ -528,7 +528,7 @@
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
@@ -653,7 +653,7 @@
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
@@ -778,7 +778,7 @@
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
@@ -903,7 +903,7 @@
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_pause_stops_the_run",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::pause_with_a_crawldir_saves_a_resumable_checkpoint"
       ],
-      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。"
+      "notes": "6テンプレート共通の継承試験(同名のテストが各テンプレート分あり、すべてCIで実行)。実行中のエンジンへ graceful pause を要求し、crawldir があるときだけ paused=true でチェックポイントを残して次の実行が再開する。無いときは停止のみ(本家と同じ)。追跡要求は Referer ヘッダを持つため、チェックポイント付きの実行には persist_sensitive_requests の明示が必要。"
     },
     {
       "kind": "inherited_method",
