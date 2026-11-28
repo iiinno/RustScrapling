@@ -9,7 +9,7 @@ on:
   # One run per corpus/runner change on the integration branch (restricted
   # entries excluded); otherwise manual.
   push:
-    branches: [claude/laughing-clarke-xb55gw]
+    branches: [integration/20261128]
     paths: [bench/corpus.toml, bench/compare_corpus.py, .github/workflows/g04-corpus.yml]
   workflow_dispatch:
     inputs:
