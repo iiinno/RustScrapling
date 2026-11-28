@@ -73,7 +73,7 @@ fn origin_reply(raw_path: &str, body: &str) -> (u16, &'static str, String) {
     if path == "/robots.txt" {
         return (200, "text/plain", "User-agent: *\nAllow: /\n".to_owned());
     }
-    if path.starts_with("/xhr") {
+    if path.starts_with("/xhr") || path == "/missing" {
         return (404, "text/plain", format!("no such resource: {path}"));
     }
     let page = escape(path);
@@ -646,6 +646,19 @@ impl Drop for Obscura {
 fn skip(test: &str) {
     let mut log = std::io::stderr();
     let _ = writeln!(log, "{test}: skipped without RUSTSCRAPLING_OBSCURA_PATH");
+}
+
+/// The browser tools refuse a state directory that is not private (0700).
+fn private_state_dir(root: &Path) -> PathBuf {
+    let dir = root.join("states");
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&dir, mode).unwrap();
+    }
+    dir
 }
 
 /// `rustscrapling session tool <name> --args <json>` in its own process.
@@ -1315,8 +1328,7 @@ fn mcp_stdio_serves_all_tools() {
     let browser = Obscura::start();
     let origin = Origin::new();
     let root = temp_root("stdio");
-    let state_dir = root.join("states");
-    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_dir = private_state_dir(&root);
     let mut client = StdioMcp::start(&state_dir);
     exercise_all_tools(&mut client, &origin, &state_dir, browser.as_ref());
     drop(client);
@@ -1337,8 +1349,7 @@ fn mcp_http_serves_all_tools_and_rejects_bad_auth() {
     let browser = Obscura::start();
     let origin = Origin::new();
     let root = temp_root("http");
-    let state_dir = root.join("states");
-    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_dir = private_state_dir(&root);
     let mut client = HttpMcp::start(&state_dir);
 
     let initialize = json!({
