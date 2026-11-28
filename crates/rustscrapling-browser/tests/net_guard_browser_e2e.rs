@@ -97,11 +97,8 @@ impl Fixture {
                 counter.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut chunk = [0u8; 2048];
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        stream.read(&mut chunk),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await;
                     let body = "<p>internal-destination</p>";
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -185,25 +182,19 @@ async fn serve_public(
         }
     }
     let head = String::from_utf8_lossy(&buffer).into_owned();
-    let path = head
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/")
-        .to_owned();
+    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
     let host = head
         .lines()
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("host").then(|| value.trim().to_owned())
+            name.eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_owned())
         })
         .unwrap_or_default();
     requests.lock().unwrap().push((host.clone(), path.clone()));
 
-    let page = |extra: &str| {
-        format!(
-            "<!doctype html><html><body><p>{MARKER}</p>{extra}</body></html>"
-        )
-    };
+    let page =
+        |extra: &str| format!("<!doctype html><html><body><p>{MARKER}</p>{extra}</body></html>");
     let (status, reason, body) = match path.as_str() {
         "/" => (200, "OK", page("")),
         "/pixel.png" => (200, "OK", "<html><body>pixel</body></html>".to_owned()),
@@ -369,7 +360,11 @@ async fn chrome_sends_every_request_through_the_guard() {
     let _ = fetch_body(&client, &format!("http://{}/control", fixture.leak)).await;
     let literal_hits = fixture.leak_hits();
     fixture.reset_leak_hits();
-    let _ = fetch_body(&client, &format!("http://rebind.test:{}/control", fixture.port)).await;
+    let _ = fetch_body(
+        &client,
+        &format!("http://rebind.test:{}/control", fixture.port),
+    )
+    .await;
     let rebound_hits = fixture.leak_hits();
     let _ = client.shutdown().await;
     assert!(

@@ -50,7 +50,8 @@ async fn serve(ip: &str, body: &'static str) -> Server {
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 1024];
                 while request.len() < 8192 && !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await
+                    match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                        .await
                     {
                         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
                         Ok(Ok(count)) => request.extend_from_slice(&chunk[..count]),
@@ -141,18 +142,21 @@ fn status_of(head: &str) -> u16 {
 async fn connect_tunnels_only_to_checked_addresses() {
     let allowed = serve("127.0.0.1", "allowed-origin").await;
     let leak = serve("127.0.0.2", "internal-origin").await;
-    let guard =
-        NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
+    let guard = NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
     let proxy = guard.start().await.unwrap();
 
-    let mut refused = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut refused = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     refused
         .write_all(format!("CONNECT 127.0.0.2:{} HTTP/1.1\r\n\r\n", leak.address.port()).as_bytes())
         .await
         .unwrap();
     assert_eq!(status_of(&read_head(&mut refused).await), 403);
 
-    let mut allowed_stream = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut allowed_stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     allowed_stream
         .write_all(
             format!(
@@ -180,11 +184,12 @@ async fn connect_tunnels_only_to_checked_addresses() {
 async fn absolute_form_requests_are_checked_and_forwarded_in_origin_form() {
     let allowed = serve("127.0.0.1", "allowed-origin").await;
     let leak = serve("127.0.0.2", "internal-origin").await;
-    let guard =
-        NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
+    let guard = NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
     let proxy = guard.start().await.unwrap();
 
-    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     stream
         .write_all(
             format!(
@@ -201,7 +206,9 @@ async fn absolute_form_requests_are_checked_and_forwarded_in_origin_form() {
     assert!(response.contains("allowed-origin"), "{response}");
     assert_eq!(allowed.last_request_line(), "GET /hello?q=1 HTTP/1.1");
 
-    let mut refused = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut refused = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     refused
         .write_all(
             format!(
@@ -233,7 +240,9 @@ async fn a_rebinding_name_is_resolved_once_and_the_checked_answer_is_dialled() {
         .with_allowed_hosts([String::from("rebind.test")]);
     let proxy = guard.start().await.unwrap();
 
-    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     stream
         .write_all(
             format!(
@@ -261,9 +270,17 @@ async fn internal_answers_are_refused_before_any_connection() {
     let guard = NetGuard::new(loopback_policy()).with_resolver(Arc::new(resolver.clone()));
     let proxy = guard.start().await.unwrap();
 
-    let mut refused = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut refused = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     refused
-        .write_all(format!("CONNECT internal.test:{} HTTP/1.1\r\n\r\n", leak.address.port()).as_bytes())
+        .write_all(
+            format!(
+                "CONNECT internal.test:{} HTTP/1.1\r\n\r\n",
+                leak.address.port()
+            )
+            .as_bytes(),
+        )
         .await
         .unwrap();
     assert_eq!(status_of(&read_head(&mut refused).await), 403);
@@ -278,14 +295,18 @@ async fn malformed_and_unsupported_requests_are_refused_without_dialling() {
     let guard = NetGuard::new(loopback_policy());
     let proxy = guard.start().await.unwrap();
 
-    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     stream
         .write_all(b"NOT-A-REQUEST-LINE\r\n\r\n")
         .await
         .unwrap();
     assert_eq!(status_of(&read_head(&mut stream).await), 400);
 
-    let mut unsupported = TcpStream::connect(("127.0.0.1", proxy.port())).await.unwrap();
+    let mut unsupported = TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
     unsupported
         .write_all(
             format!(

@@ -53,8 +53,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BLOCKED_HOSTS: usize = 32;
 
 /// Boxed future returned by [`DestinationResolver`].
-pub type GuardResolving =
-    Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send>>;
+pub type GuardResolving = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send>>;
 
 /// Host-name resolution for the guard.
 ///
@@ -195,7 +194,11 @@ impl NetGuard {
                 addresses
             }
         };
-        if !allowed && addresses.iter().any(|address| self.policy.is_internal(address.ip())) {
+        if !allowed
+            && addresses
+                .iter()
+                .any(|address| self.policy.is_internal(address.ip()))
+        {
             self.record_blocked(&host);
             return Err(format!(
                 "{host} is a loopback/private/internal address; this policy only reaches public destinations"
@@ -343,7 +346,8 @@ impl NetGuard {
             origin_form.push_str(query);
         }
         let rewritten = rewrite_head(head, method, &origin_form);
-        if upstream.write_all(&rewritten).await.is_err() || upstream.write_all(tail).await.is_err() {
+        if upstream.write_all(&rewritten).await.is_err() || upstream.write_all(tail).await.is_err()
+        {
             return;
         }
         relay(stream, upstream).await;
@@ -586,7 +590,10 @@ mod tests {
             split_authority("[::1]:8443"),
             Some(("::1".to_owned(), 8443))
         );
-        assert_eq!(split_authority("example.test"), Some(("example.test".to_owned(), 443)));
+        assert_eq!(
+            split_authority("example.test"),
+            Some(("example.test".to_owned(), 443))
+        );
         assert_eq!(split_authority(":80"), None);
         assert_eq!(split_authority("example.test:port"), None);
         assert_eq!(split_authority(""), None);

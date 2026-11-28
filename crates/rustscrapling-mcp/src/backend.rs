@@ -854,7 +854,10 @@ impl RuntimeBackend {
         }
     }
 
-    async fn browser_client(&self, args: &Map<String, Value>) -> Result<BrowserClient, BackendError> {
+    async fn browser_client(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<BrowserClient, BackendError> {
         reject_nonempty_object(args, "additional_args")?;
         let path = opt_str(args, "executable_path")?
             .map(PathBuf::from)
@@ -2713,8 +2716,7 @@ mod network_tests {
 #[cfg(test)]
 mod destination_policy_tests {
     use super::{
-        browser_session_settings, CallLimits, InternalAddressPolicy, NetworkPolicy,
-        RuntimeBackend,
+        browser_session_settings, CallLimits, InternalAddressPolicy, NetworkPolicy, RuntimeBackend,
     };
     use rustscrapling_browser::AddressPolicy;
     use rustscrapling_http::HttpOptions;
