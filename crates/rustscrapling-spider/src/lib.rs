@@ -1728,14 +1728,9 @@ where
         .unwrap_or_default()
 }
 
-/// Requests handed to the fetcher but not finished, with the depth they were
-/// queued at. The request is kept (not only its fingerprint) so a checkpoint
-/// written while they are in flight can queue them again (D-019).
-type Inflight = HashMap<String, (SpiderRequest, usize)>;
-
 /// Requests that were dispatched or already completed. The crawl bounds itself
 /// by `max_pages` against this count.
-fn scheduled_count(visited: &HashSet<String>, inflight: &Inflight) -> usize {
+fn scheduled_count(visited: &HashSet<String>, inflight: &HashSet<String>) -> usize {
     visited.len().saturating_add(inflight.len())
 }
 
@@ -1745,7 +1740,7 @@ fn scheduled_count(visited: &HashSet<String>, inflight: &Inflight) -> usize {
 fn finish_request(
     stats: &CrawlStats,
     visited: &mut HashSet<String>,
-    inflight: &mut Inflight,
+    inflight: &mut HashSet<String>,
     scheduler: &Scheduler,
     request: &SpiderRequest,
 ) {
@@ -2046,34 +2041,27 @@ fn persist(spec: &CrawlSpec, progress: &Progress) -> Result<(), String> {
 }
 
 /// Write the current frontier so a paused or interrupted crawl can resume.
-/// `visited` holds completed requests only. In-flight requests are stored in
-/// the queue as well, so a process that stops between checkpoints fetches them
-/// again instead of dropping them (upstream at-least-once behaviour, D-019).
+/// `visited` holds completed requests only; the scheduler snapshot keeps every
+/// dispatched-but-unfinished request in the queue, so the next run fetches
+/// those again instead of dropping them (upstream at-least-once, D-019).
 fn persist_progress(
     spec: &CrawlSpec,
     visited: &HashSet<String>,
     legacy_visited: &HashSet<String>,
     scheduler: &Scheduler,
-    inflight: &Inflight,
 ) -> Result<(), String> {
     let mut fingerprints: Vec<String> = visited.iter().cloned().collect();
     fingerprints.sort();
     let mut legacy: Vec<String> = legacy_visited.iter().cloned().collect();
     legacy.sort();
     let snapshot = scheduler.snapshot();
-    let mut queue = Vec::with_capacity(snapshot.entries.len() + inflight.len());
+    let mut queue = Vec::with_capacity(snapshot.entries.len());
     for entry in snapshot.entries {
         let queued = QueuedRequest {
             request: entry.request,
             depth: entry.depth,
         };
         queue.push(StoredRequest::from(queued));
-    }
-    for (request, depth) in inflight.values() {
-        queue.push(StoredRequest::from(QueuedRequest {
-            request: request.clone(),
-            depth: *depth,
-        }));
     }
     persist(
         spec,
@@ -2367,7 +2355,7 @@ where
     // checked when deciding whether a request was already handled.
     let mut legacy_visited: HashSet<String> = HashSet::new();
     // Requests handed to the fetcher but not finished yet.
-    let mut inflight: Inflight = HashMap::new();
+    let mut inflight: HashSet<String> = HashSet::new();
     match state {
         Some(progress) => {
             let mut entries = Vec::with_capacity(progress.queue.len());
@@ -2468,10 +2456,13 @@ where
     let mut batch = FuturesUnordered::new();
     let mut completed_since_persist = 0usize;
     loop {
-        if control.pause_requested() {
+        // A pause stops new dispatches and drains what is already in flight, so
+        // every started request still reports its result; a forced stop ends the
+        // crawl at once and leaves those requests to the checkpoint (D-019).
+        if control.pause_requested() && (batch.is_empty() || control.force_stop()) {
             // Upstream stores the remaining work before reporting `paused`.
             if !spec.development_mode {
-                persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
+                persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
             }
             stats.update(|summary| summary.paused = spec.crawldir.is_some());
             break;
@@ -2508,7 +2499,7 @@ where
             let digest = scheduler.fingerprint(&request);
             let legacy = legacy_checkpoint_hash(&request.url);
             let known = visited.contains(&digest)
-                || inflight.contains_key(&digest)
+                || inflight.contains(&digest)
                 || legacy_visited.contains(&digest)
                 || legacy_visited.contains(&legacy);
             if known && !request.dont_filter {
@@ -2516,7 +2507,7 @@ where
                 scheduler.complete(ticket);
                 continue;
             }
-            inflight.insert(digest.clone(), (request.clone(), depth));
+            inflight.insert(digest);
             // Upstream `CrawlStats.sessions_requests_count`: the request is
             // counted against the session that will fetch it, where an empty
             // `sid` means the default session of `configure_sessions`.
@@ -2652,7 +2643,7 @@ where
             // The pipeline is empty and nothing is queued: record the last
             // completed requests before leaving.
             if !spec.development_mode && completed_since_persist > 0 {
-                persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
+                persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
             }
             break;
         };
@@ -2863,14 +2854,16 @@ where
         completed_since_persist += 1;
         if !spec.development_mode && completed_since_persist >= spec.concurrency.max(1) {
             completed_since_persist = 0;
-            persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
+            persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
         }
         if control.force_stop() {
-            // Drop the pipeline: in-flight requests stay unvisited and are
-            // written to the checkpoint so the next run fetches them again.
+            // Drop the pipeline. In-flight requests are still in the scheduler
+            // snapshot, so the checkpoint keeps them and the next run fetches
+            // them again (D-019); a crawl with a crawldir reports `paused`.
             if !spec.development_mode {
-                persist_progress(spec, &visited, &legacy_visited, &scheduler, &inflight)?;
+                persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
             }
+            stats.update(|summary| summary.paused = spec.crawldir.is_some());
             break;
         }
     }
