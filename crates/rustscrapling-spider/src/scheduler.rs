@@ -7,7 +7,7 @@
 //! stay tracked until [`Scheduler::complete`], so a checkpoint never loses an
 //! in-flight request.
 
-use super::{FingerprintOptions, SpiderRequest};
+use super::SpiderRequest;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
