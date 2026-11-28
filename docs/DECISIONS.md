@@ -118,3 +118,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定：セレクタ指定のclickでは、クリック前に要素の所属ドキュメントのwindowへ信頼済み`pointerdown`/`mousedown`の計数リスナー（utility world）を付け、クリック後に0件ならダブルrAFでフレームを待って再試行（最大4回、Waiterの残り時間内）。何もページに届いていないため再試行で二重適用は起きない。読み出し不能（遷移で文脈消滅）は配送済みとみなす。4回とも未配送なら`click ... was not delivered`のtyped error（無言の成功にしない）。座標指定clickはiframe上で誤判定し得るため対象外。
 - 証拠：コールド条件の非root headedで修正前3/3失敗→修正後3/3成功（各10ラウンド）。全workspace 166 PASS、Chrome 156マトリクス全PASS（headed/headless再利用、extract fetch含む）。
 - 戻し方：`BrowserAction::Click`のセレクタ分岐を`element_pointer`＋`mouse_click`へ戻す。
+
+## D-016 依存の脆弱性対応とchronoの保守終了通知（2026-11-28）
+
+- 問題：CI `supply-chain` が4件の脆弱性（cookie RUSTSEC-2026-0594、libsqlite3-sys RUSTSEC-2026-0459、rmcp RUSTSEC-2026-0462、url RUSTSEC-2026-0592）と chrono の保守終了通知（RUSTSEC-2026-0543）で失敗。
+- 決定：脆弱性4件は修正版へ更新する（rusqliteを0.43へ上げてlibsqlite3-sys ≥0.39を得る、他はsemver互換の`cargo update`）。chronoの通知は脆弱性ではないため `--ignore RUSTSEC-2026-0543` で一時的に除外し、`jiff` か `time` への置き換えを別作業で行う。
+- 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
+- 戻し方：ci.ymlの `--ignore` を外す。
