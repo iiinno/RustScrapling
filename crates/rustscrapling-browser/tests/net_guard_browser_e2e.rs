@@ -156,8 +156,11 @@ impl Fixture {
     }
 
     fn guard(&self) -> NetGuard {
-        let policy: Arc<dyn AddressPolicy> = Arc::new(|address: IpAddr| {
-            address.is_loopback() || address.is_private() || address.is_unspecified()
+        let policy: Arc<dyn AddressPolicy> = Arc::new(|address: IpAddr| match address {
+            IpAddr::V4(address) => {
+                address.is_loopback() || address.is_private() || address.is_unspecified()
+            }
+            IpAddr::V6(address) => address.is_loopback() || address.is_unspecified(),
         });
         NetGuard::new(policy)
             .with_resolver(Arc::new(FixtureResolver {
