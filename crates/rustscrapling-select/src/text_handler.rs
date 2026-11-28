@@ -489,27 +489,28 @@ impl TextHandler {
     }
 
     pub fn ljust(&self, width: i64, fill: char) -> TextHandler {
-        self.pad(width, fill, true)
-    }
-
-    pub fn rjust(&self, width: i64, fill: char) -> TextHandler {
         self.pad(width, fill, false)
     }
 
-    fn pad(&self, width: i64, fill: char, left: bool) -> TextHandler {
+    pub fn rjust(&self, width: i64, fill: char) -> TextHandler {
+        self.pad(width, fill, true)
+    }
+
+    /// Padding goes before the text when `padding_first`, after it otherwise.
+    fn pad(&self, width: i64, fill: char, padding_first: bool) -> TextHandler {
         let len = i64::try_from(self.char_len()).unwrap_or(i64::MAX);
         if width <= len {
             return self.clone();
         }
         let padding = usize::try_from(width - len).unwrap_or(0);
         let mut out = String::with_capacity(self.0.len() + padding);
-        if !left {
+        if !padding_first {
             out.push_str(&self.0);
         }
         for _ in 0..padding {
             out.push(fill);
         }
-        if left {
+        if padding_first {
             out.push_str(&self.0);
         }
         TextHandler(out)

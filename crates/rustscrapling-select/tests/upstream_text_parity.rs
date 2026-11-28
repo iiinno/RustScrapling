@@ -67,11 +67,12 @@ fn text_handler_clean() {
     assert_eq!(handler("a   b").clean(false), "a b");
     assert_eq!(handler("").clean(false), "");
     assert_eq!(handler(" \t\n\r ").clean(false), "");
-    // Only ASCII spaces collapse, and only whitespace is stripped.
+    // Only ASCII spaces collapse, and only the ends are stripped.
     assert_eq!(
         handler("\u{3000}a\u{3000}b\u{3000}").clean(false),
-        "\u{3000}a\u{3000}b"
+        "a\u{3000}b"
     );
+    assert_eq!(handler("\u{a0}a\u{a0}").clean(false), "a");
     // The two upstream tables really do differ; text_search keeps the
     // utils.clean_spaces shape, so it deletes the newline.
     assert_eq!(clean_text("a\nb"), "ab");
