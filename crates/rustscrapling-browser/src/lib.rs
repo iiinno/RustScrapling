@@ -1304,7 +1304,10 @@ impl BrowserPage {
         let mut attempt = 0;
         loop {
             match self.outer_html_once(include_shadow).await {
-                Ok(html) => return Ok(html),
+                Ok(html) => {
+                    self.remember_navigation_status().await;
+                    return Ok(html);
+                }
                 Err(BrowserError::Protocol(message))
                     if attempt < 2 && is_stale_node_error(&message) =>
                 {
@@ -1314,6 +1317,69 @@ impl BrowserPage {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Fill in the navigation status when the Network domain delivered no
+    /// Document response for it. A navigation served by a service worker is
+    /// reported on the worker's target/session, which is not attached here, so
+    /// the page's own Navigation Timing entry is the remaining source of the
+    /// real HTTP status. Read-only; `Runtime.enable` stays off.
+    async fn remember_navigation_status(&self) {
+        if !self.network_enabled {
+            return;
+        }
+        if !self.network.lock().await.documents.is_empty() {
+            return;
+        }
+        let Some((url, status)) = self.navigation_status().await else {
+            return;
+        };
+        let mut state = self.network.lock().await;
+        if state
+            .documents
+            .iter()
+            .any(|record| record.url == url && record.status == Some(status))
+        {
+            return;
+        }
+        if state.documents.len() == MAX_DOCUMENT_RECORDS {
+            state.documents.pop_front();
+        }
+        state.documents.push_back(NetworkRecord {
+            url,
+            method: None,
+            status: Some(status),
+            resource_type: Some("Document".into()),
+            headers: BTreeMap::new(),
+            failed: None,
+            request_id: None,
+            mime_type: None,
+            body: None,
+        });
+    }
+
+    async fn navigation_status(&self) -> Option<(String, u16)> {
+        let response = self
+            .raw(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(() => { const entry = performance.getEntriesByType('navigation')[0]; return entry ? {status: entry.responseStatus, url: entry.name} : null; })()",
+                    "returnByValue": true,
+                    "awaitPromise": false
+                }),
+            )
+            .await
+            .ok()?;
+        if response.get("exceptionDetails").is_some() {
+            return None;
+        }
+        let value = response.pointer("/result/value")?;
+        let status = u16::try_from(value.get("status")?.as_u64()?).ok()?;
+        if !(100..=599).contains(&status) {
+            return None;
+        }
+        let url = value.get("url")?.as_str()?;
+        Some((redact_network_url(url), status))
     }
 
     async fn outer_html_once(&self, include_shadow: bool) -> Result<String, BrowserError> {
@@ -2122,13 +2188,19 @@ pub fn detect_block(
     status: Option<u16>,
     headers: &BTreeMap<String, String>,
 ) -> Option<BlockKind> {
+    // A page with its own substantial body is not an interstitial, whatever
+    // scripts it embeds. This is the "return the page when it has content"
+    // rule upstream follows by never inspecting the body at all. Challenge
+    // pages carry a few hundred characters at most.
+    if visible_text_chars(body) >= MIN_BLOCK_PAGE_TEXT {
+        return None;
+    }
     let lower = body.to_ascii_lowercase();
     // A Cloudflare-protected site injects `/cdn-cgi/challenge-platform/`
     // scripts (Bot Fight Mode's jsd/main.js) into ordinary pages, and any form
     // can embed Turnstile. Those URLs alone are not evidence of an
     // interstitial: upstream only looks at the challenge's own cType field and
     // returns the page. The markers below belong to the challenge document.
-    let challenged = matches!(status, Some(403 | 429 | 503));
     let ctype = [
         "ctype: 'non-interactive'",
         "ctype: 'managed'",
@@ -2140,7 +2212,6 @@ pub fn detect_block(
         || lower.contains("_cf_chl_opt")
         || (lower.contains("<title>just a moment") && lower.contains("cloudflare"))
         || lower.contains("checking your browser before accessing")
-        || (challenged && (lower.contains("challenge-platform") || lower.contains("cf-chl-")))
         || (status == Some(403)
             && headers.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("server")
@@ -2155,10 +2226,55 @@ pub fn detect_block(
     let captcha_prompt = lower.contains("verify you are human")
         || lower.contains("please verify you are a human")
         || lower.contains("checking if the site connection is secure");
-    if captcha_widget && (captcha_prompt || challenged) {
+    if captcha_widget && captcha_prompt {
         return Some(BlockKind::Captcha);
     }
     None
+}
+
+/// Minimum visible text for a page to be treated as a document rather than a
+/// challenge interstitial. Cloudflare's page is short ("Just a moment...",
+/// "Checking your browser...", a Ray ID); real content is far longer.
+const MIN_BLOCK_PAGE_TEXT: usize = 500;
+
+/// Count non-whitespace characters outside tags and `script`/`style` bodies.
+/// Entities are counted as written: this only has to separate an interstitial
+/// from a real document, not to reproduce the extractor.
+fn visible_text_chars(html: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut count = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let rest = &lower[index..];
+            let closing = if rest.starts_with("<script") {
+                Some("</script")
+            } else if rest.starts_with("<style") {
+                Some("</style")
+            } else {
+                None
+            };
+            if let Some(closing) = closing {
+                index = rest
+                    .find(closing)
+                    .map(|end| index + end + closing.len())
+                    .and_then(|after| lower[after..].find('>').map(|end| after + end + 1))
+                    .unwrap_or(bytes.len());
+                continue;
+            }
+            if let Some(end) = rest.find('>') {
+                index += end + 1;
+                continue;
+            }
+        }
+        let ch = html[index..].chars().next().expect("index is a boundary");
+        if !ch.is_whitespace() {
+            count += 1;
+        }
+        index += ch.len_utf8();
+    }
+    count
 }
 
 /// Obscura (and, on Linux, its workers) must not outlive the process that owns
@@ -2686,6 +2802,24 @@ mod tests {
             detect_block(recaptcha_form, Some(200), &BTreeMap::new()),
             None
         );
+    }
+
+    #[test]
+    fn page_text_wins_over_challenge_markers() {
+        // A real article can quote the interstitial's words or carry a
+        // challenge script; it is still the page the caller asked for.
+        let prose = "Cloudflare injects scripts into ordinary pages. ".repeat(20);
+        let body = format!(
+            "<html><head><title>Just a moment...</title></head><body>\
+             <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script>\
+             <article><p>{prose}</p></article></body></html>"
+        );
+        assert_eq!(detect_block(&body, Some(403), &BTreeMap::new()), None);
+        assert!(visible_text_chars(&format!(
+            "<style>{}</style><script>{}</script><p>ab cd</p>",
+            "x".repeat(1000),
+            "y".repeat(1000)
+        )) == 4);
     }
 
     #[test]

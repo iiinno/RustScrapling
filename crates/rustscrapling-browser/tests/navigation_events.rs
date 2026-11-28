@@ -237,3 +237,76 @@ async fn source_retries_after_the_document_was_replaced() {
         "<html><body>replaced document</body></html>"
     );
 }
+
+#[tokio::test]
+async fn a_service_worker_navigation_takes_its_status_from_navigation_timing() {
+    // A service-worker-served document is reported on the worker's target, so
+    // the page session never sees Network.responseReceived for it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Target.createTarget" => json!({"targetId":TARGET}),
+                "Target.attachToTarget" => json!({"sessionId":SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled"
+                | "Network.enable" => json!({}),
+                "Page.navigate" => json!({"frameId":TARGET,"loaderId":"nav-loader"}),
+                "Page.getFrameTree" => {
+                    json!({"frameTree":{"frame":{"id":TARGET,"url":"http://example.test/new"}}})
+                }
+                "DOM.getDocument" => json!({"root":{
+                    "nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document",
+                    "localName":"","nodeValue":""
+                }}),
+                "DOM.getOuterHTML" => json!({"outerHTML":"<html><body>sw document</body></html>"}),
+                "Runtime.evaluate" => json!({"result":{"type":"object","value":{
+                    "status":200,"url":"http://example.test/new"
+                }}}),
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            ws.send(Message::Text(
+                json!({"id":request["id"],"result":result})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            if method == "Page.navigate" {
+                for event in [
+                    event(
+                        "Page.frameNavigated",
+                        json!({"frame":{"id":TARGET,"loaderId":"nav-loader",
+                            "url":"http://example.test/new"}}),
+                    ),
+                    event("Page.loadEventFired", json!({"timestamp":5.0})),
+                ] {
+                    ws.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    });
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let response = client
+        .get(
+            "http://example.test/new",
+            BrowserGetOptions {
+                navigation_timeout: Duration::from_secs(5),
+                capture_network: true,
+                settings: None,
+                referrer: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, Some(200), "{response:?}");
+    assert!(response.body.contains("sw document"), "{response:?}");
+}

@@ -40,10 +40,12 @@ import json
 import os
 import pathlib
 import platform
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -156,15 +158,86 @@ class ObscuraServer:
         shutil.rmtree(self.directory, ignore_errors=True)
 
 
-def _mcp_reply(stdout: str, request_id: int) -> dict | None:
-    for line in stdout.splitlines():
+class McpProcess:
+    """A newline-delimited stdio MCP client. Requests are sent one at a time and
+    each response is awaited, because rmcp dispatches buffered requests
+    concurrently: piping browser_open/browser_fetch/close_session at once can
+    run the fetch before the open has registered its session."""
+
+    def __init__(self, binary: str, timeout: float):
+        self.timeout = timeout
+        self.process = subprocess.Popen(
+            [binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.messages: queue.Queue[dict] = queue.Queue()
+        self.errors: list[str] = []
+        self.next_id = 1
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stdout(self) -> None:
+        for line in self.process.stdout:
+            try:
+                self.messages.put(json.loads(line))
+            except ValueError:
+                continue
+
+    def _read_stderr(self) -> None:
+        for line in self.process.stderr:
+            self.errors.append(line.rstrip())
+            if len(self.errors) > 50:
+                self.errors.pop(0)
+
+    def _send(self, message: dict) -> None:
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def _await(self, request_id: int, timeout: float | None = None) -> dict:
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"MCP request {request_id} timed out")
+            try:
+                message = self.messages.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"MCP request {request_id} timed out") from None
+            if message.get("id") == request_id:
+                return message
+
+    def initialize(self) -> dict:
+        request_id = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "g04-corpus", "version": "1"}}})
+        reply = self._await(request_id)
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        return reply
+
+    def call(self, name: str, arguments: dict, timeout: float | None = None) -> dict:
+        request_id = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
+            "name": name, "arguments": arguments}})
+        return self._await(request_id, timeout)
+
+    def close(self) -> None:
         try:
-            message = json.loads(line)
-        except ValueError:
-            continue
-        if message.get("id") == request_id:
-            return message
-    return None
+            self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+
+    def __enter__(self) -> "McpProcess":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
 
 def _mcp_error(reply: dict) -> dict | None:
@@ -193,52 +266,37 @@ def obscura_attempt(binary: str, obscura: str | None, url: str, timeout: float) 
         return {"error": "obscura_unavailable",
                 "message": "set RUSTSCRAPLING_OBSCURA_PATH or --obscura to the Obscura executable"}
     try:
-        with ObscuraServer(obscura) as server:
-            arguments = {
+        with ObscuraServer(obscura) as server, McpProcess(binary, timeout + 15) as mcp:
+            mcp.initialize()
+            opened = mcp.call("browser_open", {
                 "session_id": "g04",
                 "cdp_url": server.endpoint,
                 "headless": True,
-            }
-            fetch = {
+            }, timeout=60)
+            failure = _mcp_error(opened)
+            if failure:
+                return failure
+            reply = mcp.call("browser_fetch", {
                 "session_id": "g04",
                 "url": url,
                 "extraction_type": "text",
                 "main_content_only": False,
                 "timeout": int(timeout * 1000),
-            }
-            messages = [
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                    "protocolVersion": "2025-06-18", "capabilities": {},
-                    "clientInfo": {"name": "g04-corpus", "version": "1"}}},
-                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                    "name": "browser_open", "arguments": arguments}},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-                    "name": "browser_fetch", "arguments": fetch}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                    "name": "close_session", "arguments": {"session_id": "g04"}}},
-            ]
-            stdin = "\n".join(json.dumps(message) for message in messages) + "\n"
-            result = subprocess.run([binary, "mcp"], input=stdin, capture_output=True,
-                                    text=True, timeout=timeout + 60)
-            opened = _mcp_reply(result.stdout, 2)
-            if opened is None or _mcp_error(opened):
-                return _mcp_error(opened) if opened else {
-                    "error": "process",
-                    "message": (result.stderr or "mcp produced no browser_open reply")[-300:],
-                }
-            reply = _mcp_reply(result.stdout, 3)
-            if reply is None:
-                return {"error": "process",
-                        "message": (result.stderr or "mcp produced no browser_fetch reply")[-300:]}
+            }, timeout=timeout + 60)
             failure = _mcp_error(reply)
             if failure:
                 return failure
             structured = (reply.get("result") or {}).get("structuredContent") or {}
             chunks = structured.get("content") or []
             text = "".join(chunk for chunk in chunks if isinstance(chunk, str))
+            try:
+                mcp.call("close_session", {"session_id": "g04"}, timeout=10)
+            except TimeoutError:
+                pass
             return {"status": structured.get("status"), "final_url": structured.get("url"),
                     "text": text}
+    except TimeoutError:
+        return {"error": "timeout", "message": "harness timeout"}
     except subprocess.TimeoutExpired:
         return {"error": "timeout", "message": "harness timeout"}
     except (OSError, RuntimeError) as error:
