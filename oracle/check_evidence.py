@@ -47,6 +47,18 @@ def test_exists(reference: str) -> bool:
     return re.search(rf"\bfn {re.escape(name)}\s*\(", file.read_text(encoding="utf-8")) is not None
 
 
+def load_evidence() -> dict:
+    """EVIDENCE.json plus every docs/compat/evidence/*.json fragment.
+
+    Fragments let parallel branches add entries without editing the same file;
+    each fragment is {"entries": [...]} and duplicates are rejected by validate().
+    """
+    evidence = json.loads((COMPAT / "EVIDENCE.json").read_text(encoding="utf-8"))
+    for fragment in sorted((COMPAT / "evidence").glob("*.json")):
+        evidence["entries"].extend(json.loads(fragment.read_text(encoding="utf-8"))["entries"])
+    return evidence
+
+
 def validate(evidence: dict, known: dict[str, set[str]]) -> list[str]:
     problems, seen = [], set()
     for entry in evidence["entries"]:
@@ -104,7 +116,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    evidence = json.loads((COMPAT / "EVIDENCE.json").read_text(encoding="utf-8"))
+    evidence = load_evidence()
     known = inventory()
     problems = validate(evidence, known)
     if problems:
