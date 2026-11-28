@@ -45,17 +45,32 @@ pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
             return Some(challenge);
         }
     }
-    // The generic markers must match `detect_block`, or a page is reported as
-    // blocked and then judged to have no challenge, so the solver returns
-    // immediately and the caller still sees the interstitial.
-    let lowered = html.to_ascii_lowercase();
-    if lowered.contains("challenges.cloudflare.com/turnstile/v")
-        || lowered.contains("challenge-platform")
-        || lowered.contains("cf-chl-")
-    {
+    // Upstream: `script[src*="challenges.cloudflare.com/turnstile/v"]`.
+    // A Turnstile widget embedded in a form is not an interstitial; the
+    // caller treats it as already cleared, exactly like `_challenge_cleared`.
+    if script_src_contains(html, "challenges.cloudflare.com/turnstile/v") {
         return Some(CloudflareChallenge::Embedded);
     }
     None
+}
+
+/// Whether a `<script src=...>` tag contains `needle`. A plain substring test
+/// would also match preconnect hints and JavaScript string literals, and
+/// Cloudflare's Bot Fight Mode scripts live on ordinary pages.
+fn script_src_contains(html: &str, needle: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(position) = lower[from..].find(needle) {
+        let at = from + position;
+        if let Some(open) = lower[..at].rfind('<') {
+            let tag = &lower[open..at];
+            if tag.starts_with("<script") && !tag.contains('>') && tag.contains("src") {
+                return true;
+            }
+        }
+        from = at + needle.len();
+    }
+    false
 }
 
 /// Solve whatever challenge the page currently shows. `Ok` means no challenge
@@ -68,6 +83,15 @@ pub async fn solve_cloudflare(page: &BrowserPage, timeout_ms: f64) -> Result<(),
         let Some(challenge) = detect_cloudflare(&html) else {
             return Ok(());
         };
+        if challenge == CloudflareChallenge::Embedded {
+            // Upstream `_challenge_cleared` is true for "embedded" by
+            // definition: a Turnstile widget inside a form is not an
+            // interstitial. Press its checkbox once when the iframe has
+            // appeared (upstream waits up to 5 s) and return instead of
+            // retrying until the site's own form still contains the widget.
+            click_embedded_widget(page, timeout_ms).await?;
+            return Ok(());
+        }
         if attempt >= MAX_ATTEMPTS {
             return Err(BrowserError::Blocked(format!(
                 "Cloudflare {} challenge was not cleared",
@@ -112,6 +136,44 @@ pub async fn solve_cloudflare(page: &BrowserPage, timeout_ms: f64) -> Result<(),
         }
         wait_for_challenge_clear(page).await?;
     }
+}
+
+/// Press a Turnstile widget embedded in the page's own form. Upstream polls
+/// for the cross-origin iframe for 5 s and returns without an error when it
+/// never appears; the page is still a normal page.
+async fn click_embedded_widget(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+    for _ in 0..50 {
+        if let Some((x, y)) = widget_corner(page, CloudflareChallenge::Embedded).await? {
+            let point = PointerTarget::Point {
+                x: x + jitter(26.0),
+                y: y + jitter(25.0),
+            };
+            let _ = page
+                .run_actions(
+                    &[BrowserAction::Click {
+                        target: point,
+                        timeout_ms: timeout_ms.min(10_000.0),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        delay_ms: 150.0,
+                    }],
+                    false,
+                )
+                .await;
+            let _ = page
+                .run_actions(
+                    &[BrowserAction::WaitLoad {
+                        state: LoadState::NetworkIdle,
+                        timeout_ms: 5_000.0,
+                    }],
+                    false,
+                )
+                .await;
+            return Ok(());
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// Ten seconds of 100 ms polls, matching upstream's clearance wait.
@@ -196,21 +258,37 @@ mod tests {
             ),
             Some(CloudflareChallenge::Embedded)
         );
+        // A preconnect hint or a JavaScript literal is not a script tag.
+        assert_eq!(
+            detect_cloudflare(
+                r#"<link rel="preconnect" href="https://challenges.cloudflare.com/turnstile/v0">"#
+            ),
+            None
+        );
     }
 
     #[test]
-    fn generic_cloudflare_markers_are_recognised() {
-        // nowsecure.nl ships its own Turnstile page without a cType field; the
-        // solver must still treat it as a challenge or it returns immediately.
+    fn ordinary_cloudflare_scripts_are_not_a_challenge() {
+        // Bot Fight Mode injects this into normal pages of protected sites.
         assert_eq!(
             detect_cloudflare(
-                r#"<script src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x.js"></script>"#
+                r#"<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>"#
             ),
-            Some(CloudflareChallenge::Embedded)
+            None
         );
         assert_eq!(
             detect_cloudflare(r#"<div id="cf-chl-widget-abc"></div>"#),
-            Some(CloudflareChallenge::Embedded)
+            None
+        );
+    }
+
+    #[test]
+    fn a_real_interstitial_carries_the_upstream_ctype() {
+        assert_eq!(
+            detect_cloudflare(
+                r#"<div id="cf-chl-widget"></div><script>window._cf_chl_opt={};</script><script>{cType: 'managed'}</script>"#
+            ),
+            Some(CloudflareChallenge::Managed)
         );
     }
 

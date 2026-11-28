@@ -1150,10 +1150,41 @@ impl BrowserPage {
                 "unsupported navigation URL scheme".into(),
             ));
         }
-        // A navigation timeout is a single deadline for both the CDP command
-        // acknowledgment and the subsequent load events. Otherwise a stalled
-        // Page.navigate can spend the transport's full fixed timeout before
-        // the configured navigation timeout even starts.
+        // Upstream `StealthyFetcher.fetch` retries the whole navigation up to
+        // `retries` (3) times when `page.goto` raises, so one timeout on the
+        // load event is not the end of a fetch. A *load* timeout after the
+        // document committed is the common cold-cache case (a tracker request
+        // keeps the event pending); retrying once on the same tab lets the
+        // cached navigation finish, which is what upstream's second attempt
+        // does. Two attempts also stay inside the corpus' per-URL budget.
+        let mut attempt = 0;
+        loop {
+            match self.navigate_once(url, navigation_timeout, referrer).await {
+                Ok(()) => return Ok(()),
+                Err(BrowserError::Timeout(command))
+                    if command == "Page.loadEventFired" && attempt == 0 =>
+                {
+                    attempt += 1;
+                    // Upstream `retry_delay` (1 s). Stop the stuck load first so
+                    // the next Page.navigate is not rejected as ERR_ABORTED.
+                    let _ = self.raw("Page.stopLoading", json!({})).await;
+                    sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// One navigation attempt. Each attempt owns a fresh deadline for the
+    /// command acknowledgment and the subsequent load events; otherwise a
+    /// stalled Page.navigate can spend the transport's full fixed timeout
+    /// before the configured navigation timeout even starts.
+    async fn navigate_once(
+        &self,
+        url: &str,
+        navigation_timeout: Duration,
+        referrer: Option<&str>,
+    ) -> Result<(), BrowserError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(navigation_timeout)
             .ok_or_else(|| BrowserError::InvalidArgument("navigation timeout too large".into()))?;
@@ -1175,24 +1206,75 @@ impl BrowserPage {
         if let Some(error) = result.get("errorText").and_then(Value::as_str) {
             return Err(BrowserError::Protocol(error.into()));
         }
+        // `Page.loadEventFired` carries no frame or loader identity. Matching
+        // only `parentId` let the new tab's own about:blank commit (or a late
+        // old-document load event) satisfy the wait, so the caller read a
+        // half-parsed document and could miss the navigation's
+        // Network.responseReceived. Correlate with the loader Page.navigate
+        // reported: the commit is the frameNavigated whose loaderId matches.
+        // An empty loader id means the document was served by a worker; it
+        // cannot identify the commit, so fall back to the frame event.
+        let expected_loader = result
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .filter(|loader| !loader.is_empty())
+            .map(str::to_owned);
         let wait = async {
-            let mut main_frame_navigated = false;
+            let mut committed = false;
             loop {
                 match receiver.recv().await {
                     Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
-                        if event.method == "Page.frameNavigated"
-                            && event.params.pointer("/frame/parentId").is_none()
-                        {
-                            main_frame_navigated = true;
-                        }
-                        if event.method == "Page.navigatedWithinDocument" {
-                            return Ok(());
-                        }
-                        if event.method == "Page.loadEventFired" && main_frame_navigated {
-                            return Ok(());
+                        match event.method.as_str() {
+                            "Page.frameNavigated" => {
+                                let frame = event.params.get("frame");
+                                let loader = frame
+                                    .and_then(|frame| frame.get("loaderId"))
+                                    .and_then(Value::as_str);
+                                let same_loader = match (expected_loader.as_deref(), loader) {
+                                    (Some(expected), Some(actual)) => expected == actual,
+                                    // Browsers that omit loader ids (and mock
+                                    // CDP servers) keep the old behaviour.
+                                    _ => true,
+                                };
+                                if same_loader
+                                    && event.params.pointer("/frame/parentId").is_none()
+                                {
+                                    committed = true;
+                                }
+                            }
+                            "Page.lifecycleEvent" => {
+                                let frame = event.params.get("frameId").and_then(Value::as_str);
+                                let loader = event.params.get("loaderId").and_then(Value::as_str);
+                                let name = event
+                                    .params
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                // Only the document we navigated to can report
+                                // its load; a stale about:blank lifecycle event
+                                // belongs to a different loader.
+                                let same_loader = match (expected_loader.as_deref(), loader) {
+                                    (Some(expected), Some(actual)) => expected == actual,
+                                    _ => true,
+                                };
+                                if committed
+                                    && same_loader
+                                    && frame == Some(self.main_frame.as_str())
+                                    && name == "load"
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            "Page.navigatedWithinDocument" => return Ok(()),
+                            "Page.loadEventFired" if committed => return Ok(()),
+                            _ => {}
                         }
                         self.observe_network(&event).await;
                     }
+                    // The transport drops high-volume events it does not use
+                    // (Network.dataReceived and *ExtraInfo), so a lag here
+                    // means a genuinely overloaded tab. It cannot be replayed;
+                    // the loader-matched commit above still bounds the wait.
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return Err(BrowserError::Disconnected),
                 }
@@ -1216,6 +1298,26 @@ impl BrowserPage {
     /// Document HTML; `include_shadow` serializes open shadow roots as
     /// declarative `<template shadowrootmode>` (upstream `pierce_shadow`).
     pub async fn source_with_shadow(&self, include_shadow: bool) -> Result<String, BrowserError> {
+        // DOM node ids belong to one document. A page that replaces its document
+        // between DOM.getDocument and DOM.getOuterHTML (a client-side redirect
+        // right after load, as ocw.mit.edu does) invalidates the root id. That is
+        // a race, not a fetch failure: resolve the new root and read again.
+        let mut attempt = 0;
+        loop {
+            match self.outer_html_once(include_shadow).await {
+                Ok(html) => return Ok(html),
+                Err(BrowserError::Protocol(message))
+                    if attempt < 2 && is_stale_node_error(&message) =>
+                {
+                    attempt += 1;
+                    sleep(Duration::from_millis(50 * attempt)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn outer_html_once(&self, include_shadow: bool) -> Result<String, BrowserError> {
         let document = self
             .connection
             .send_typed(
@@ -2006,16 +2108,40 @@ fn sanitized_api_body(raw: &str, mime_type: Option<&str>) -> Option<String> {
     }
 }
 
+/// True when a DOM command named a node from a document that has since been
+/// replaced. Only this specific race is retried; other protocol errors are
+/// returned unchanged.
+fn is_stale_node_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("could not find node with given id")
+        || lower.contains("no node with given id")
+        || lower.contains("node with given id does not belong to the document")
+}
+
 pub fn detect_block(
     body: &str,
     status: Option<u16>,
     headers: &BTreeMap<String, String>,
 ) -> Option<BlockKind> {
     let lower = body.to_ascii_lowercase();
-    if lower.contains("cf-chl-")
-        || lower.contains("/cdn-cgi/challenge-platform/")
+    // A Cloudflare-protected site injects `/cdn-cgi/challenge-platform/`
+    // scripts (Bot Fight Mode's jsd/main.js) into ordinary pages, and any form
+    // can embed Turnstile. Those URLs alone are not evidence of an
+    // interstitial: upstream only looks at the challenge's own cType field and
+    // returns the page. The markers below belong to the challenge document.
+    let challenged = matches!(status, Some(403 | 429 | 503));
+    let ctype = [
+        "ctype: 'non-interactive'",
+        "ctype: 'managed'",
+        "ctype: 'interactive'",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if ctype
+        || lower.contains("_cf_chl_opt")
+        || (lower.contains("<title>just a moment") && lower.contains("cloudflare"))
         || lower.contains("checking your browser before accessing")
-        || (lower.contains("just a moment") && lower.contains("cloudflare"))
+        || (challenged && (lower.contains("challenge-platform") || lower.contains("cf-chl-")))
         || (status == Some(403)
             && headers.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("server")
@@ -2024,11 +2150,13 @@ pub fn detect_block(
     {
         return Some(BlockKind::CloudflareChallenge);
     }
-    if lower.contains("g-recaptcha")
+    let captcha_widget = lower.contains("g-recaptcha")
         || lower.contains("h-captcha")
-        || lower.contains("verify you are human")
-        || lower.contains("hcaptcha.com/1/api.js")
-    {
+        || lower.contains("hcaptcha.com/1/api.js");
+    let captcha_prompt = lower.contains("verify you are human")
+        || lower.contains("please verify you are a human")
+        || lower.contains("checking if the site connection is secure");
+    if captcha_widget && (captcha_prompt || challenged) {
         return Some(BlockKind::Captcha);
     }
     None
@@ -2518,16 +2646,74 @@ mod tests {
             None
         );
         assert_eq!(
-            detect_block("Just a moment... Cloudflare", Some(403), &BTreeMap::new()),
+            detect_block(
+                "<title>Just a moment...</title> Cloudflare",
+                Some(403),
+                &BTreeMap::new()
+            ),
             Some(BlockKind::CloudflareChallenge)
         );
         assert_eq!(
             detect_block(
-                "<script src='https://hcaptcha.com/1/api.js'></script>",
-                None,
+                "<script src='https://hcaptcha.com/1/api.js'></script>\
+                 <p>Verify you are human</p>",
+                Some(403),
                 &BTreeMap::new()
             ),
             Some(BlockKind::Captcha)
+        );
+    }
+
+    #[test]
+    fn a_cloudflare_protected_article_is_not_a_challenge() {
+        // Bot Fight Mode injects this exact script into ordinary pages.
+        let article = r#"<html><head><title>NIH research news</title>
+            <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+            </head><body><main><h1>National Institutes of Health</h1>
+            <p>A substantial article body that must be returned as-is.</p>
+            </main></body></html>"#;
+        assert_eq!(detect_block(article, Some(200), &BTreeMap::new()), None);
+        // An embedded Turnstile form widget is a page control, not an
+        // interstitial, even though upstream calls this flavour "embedded".
+        let form = r#"<html><body><h1>Contact the Census Bureau</h1>
+            <p>Office hours, addresses and telephone numbers for the public.</p>
+            <form><script src="https://challenges.cloudflare.com/turnstile/v0/api.js">
+            </script></form></body></html>"#;
+        assert_eq!(detect_block(form, Some(200), &BTreeMap::new()), None);
+        let recaptcha_form = r#"<html><body><article><h1>Sign up</h1>
+            <p>Create an account to receive the monthly newsletter.</p></article>
+            <form><div class="g-recaptcha"></div></form></body></html>"#;
+        assert_eq!(
+            detect_block(recaptcha_form, Some(200), &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_real_interstitial_is_still_blocked() {
+        let managed = r#"<html><head><title>Just a moment...</title></head>
+            <body><script>window._cf_chl_opt={cvId:'3'};</script>
+            <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
+            <div id="cf-chl-widget-abc"></div></body></html>"#;
+        assert_eq!(
+            detect_block(managed, Some(403), &BTreeMap::new()),
+            Some(BlockKind::CloudflareChallenge)
+        );
+        // Interactive/managed pages can answer 200 but carry the cType field
+        // upstream reads to pick the solve path.
+        assert_eq!(
+            detect_block(
+                "<script>{cType: 'managed'}</script>",
+                Some(200),
+                &BTreeMap::new()
+            ),
+            Some(BlockKind::CloudflareChallenge)
+        );
+        let body_only = r#"<html><body><div id="cf-chl-widget"></div>
+            <script>window._cf_chl_opt={};</script></body></html>"#;
+        assert_eq!(
+            detect_block(body_only, Some(200), &BTreeMap::new()),
+            Some(BlockKind::CloudflareChallenge)
         );
     }
 }

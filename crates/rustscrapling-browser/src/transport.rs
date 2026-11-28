@@ -55,6 +55,24 @@ pub struct CdpEvent {
     pub params: Value,
 }
 
+const EVENT_BUFFER: usize = 4096;
+
+/// Events that are delivered for every response chunk but are not part of any
+/// consumer here. A page with a few hundred subresources emits thousands of
+/// them, and a fixed-capacity broadcast channel silently drops the oldest
+/// events when the reader falls behind — including the navigation's own
+/// `Network.responseReceived`. Dropping them at the transport keeps the events
+/// the network and page monitors actually replay.
+const UNUSED_EVENTS: &[&str] = &[
+    "Network.dataReceived",
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceivedExtraInfo",
+    "Network.webSocketFrameReceived",
+    "Network.webSocketFrameSent",
+    "Network.webSocketFrameError",
+    "Network.eventSourceMessageReceived",
+];
+
 pub(crate) struct Connection {
     writer: Mutex<Writer>,
     pending: Mutex<Pending>,
@@ -85,7 +103,7 @@ impl Connection {
             .await
             .map_err(|e| BrowserError::Io(e.to_string()))?;
         let (writer, mut reader) = websocket.split();
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
         let this = Arc::new(Self {
             writer: Mutex::new(writer),
             pending: Mutex::new(HashMap::new()),
@@ -118,6 +136,9 @@ impl Connection {
                         let _ = sender.send(outcome);
                     }
                 } else if let Ok(event) = serde_json::from_value::<CdpEvent>(value) {
+                    if UNUSED_EVENTS.contains(&event.method.as_str()) {
+                        continue;
+                    }
                     if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some()
                         && (event.method.starts_with("Page.")
                             || event.method.starts_with("Target."))
