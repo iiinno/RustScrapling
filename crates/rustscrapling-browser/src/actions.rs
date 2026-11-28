@@ -1694,9 +1694,10 @@ impl BrowserPage {
     }
 
     /// TEMPORARY (D-017): after a stalled capture, report whether the page
-    /// still renders and whether a forced paint, activation or navigation
-    /// lets a capture through. Removed once the cause is fixed and recorded.
+    /// still renders and whether clearing emulation, resizing the window or
+    /// forcing a paint lets a capture through. Removed with the fix.
     async fn diagnose_stalled_screenshot(&self, args: &Value, frames: &str) -> String {
+        const GET_WINDOW: &str = "Browser.getWindowForTarget";
         let clip = args.get("clip").map(Value::to_string).unwrap_or_default();
         let mut report = vec![format!("pre_capture={frames} clip={clip}")];
         let (browser, _) = self.probe_cdp("Target.getTargets", json!({})).await;
@@ -1721,21 +1722,50 @@ impl BrowserPage {
             Err(_) => report.push("page=unavailable".into()),
         }
         report.push(format!("post_stall_raf={}", self.probe_frames().await));
+        let params = json!({ "targetId": self.target_id });
+        let (state, window) = self.probe_cdp(GET_WINDOW, params).await;
+        let window_id = window.get("windowId").and_then(Value::as_u64);
+        let bounds = window.get("bounds").cloned().unwrap_or_default();
+        report.push(format!("window={state} bounds={bounds}"));
+        let clear = self
+            .raw("Emulation.clearDeviceMetricsOverride", json!({}))
+            .await;
+        report.push(match clear {
+            Ok(_) => self.probe_capture("after_clear_emulation", args).await,
+            Err(error) => format!("after_clear_emulation=error({})", action_message(error)),
+        });
+        let emulation = json!({"width": 1920, "height": 1080, "deviceScaleFactor": 1,
+            "mobile": false, "screenWidth": 1920, "screenHeight": 1080});
+        let reapply = self
+            .raw("Emulation.setDeviceMetricsOverride", emulation)
+            .await;
+        report.push(match reapply {
+            Ok(_) => self.probe_capture("after_reapply_emulation", args).await,
+            Err(error) => format!("after_reapply_emulation=error({})", action_message(error)),
+        });
+        if let Some(window_id) = window_id {
+            let bounds = json!({ "windowId": window_id,
+                "bounds": { "width": 1920, "height": 1080 } });
+            let resized = self.raw("Browser.setWindowBounds", bounds).await;
+            report.push(match resized {
+                Ok(_) => self.probe_capture("after_window_resize", args).await,
+                Err(error) => format!("after_window_resize=error({})", action_message(error)),
+            });
+        } else {
+            report.push("after_window_resize=no_window".into());
+        }
+        let fixed = json!({"width": 1920, "height": 1080, "deviceScaleFactor": 1,
+            "mobile": false, "screenWidth": 1920, "screenHeight": 1080,
+            "dontSetVisibleSize": true});
+        let fixed_override = self.raw("Emulation.setDeviceMetricsOverride", fixed).await;
+        report.push(match fixed_override {
+            Ok(_) => self.probe_capture("after_dont_set_visible_size", args).await,
+            Err(error) => format!("after_dont_set_visible_size=error({})", action_message(error)),
+        });
         let paint = "function() { document.body.dataset.rsxShot = String(performance.now()); document.body.style.outlineColor = '#123456'; return true; }";
         let _ = self.world_call(paint, &[], true).await;
         let _ = self.probe_frames().await;
         report.push(self.probe_capture("after_paint", args).await);
-        let front = Duration::from_secs(3);
-        let _ = tokio::time::timeout(front, self.raw("Page.bringToFront", json!({}))).await;
-        report.push(self.probe_capture("after_bring_to_front", args).await);
-        let params = json!({ "url": "about:blank" });
-        let navigate = self.raw("Page.navigate", params).await;
-        if navigate.is_err() {
-            report.push("navigate=failed".into());
-        } else {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            report.push(self.probe_capture("after_navigate", args).await);
-        }
         report.join(" ")
     }
 
