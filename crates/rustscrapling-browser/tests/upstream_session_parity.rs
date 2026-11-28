@@ -69,8 +69,7 @@ async fn launch_any() -> Option<(BrowserClient, &'static str)> {
 
 /// A page that only exists so the browser has a JavaScript realm before the
 /// timezone read-back (Obscura creates its V8 runtime on navigation).
-const PAGE_FOR_TIMEZONE: &str =
-    "<!doctype html><html><body><p>timezone probe</p></body></html>";
+const PAGE_FOR_TIMEZONE: &str = "<!doctype html><html><body><p>timezone probe</p></body></html>";
 
 async fn serve(html: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -130,7 +129,11 @@ fn session_defaults_and_launch_arguments_match_upstream() {
     assert_eq!(identity.timezone_id.as_deref(), Some("Asia/Tokyo"));
     assert_eq!(
         identity.user_agent,
-        Some(rustscrapling_browser::fingerprint_for(0).user_agent.to_owned())
+        Some(
+            rustscrapling_browser::fingerprint_for(0)
+                .user_agent
+                .to_owned()
+        )
     );
 }
 
@@ -194,9 +197,12 @@ async fn timezone_override_is_verified_against_the_page() {
     };
     let port = serve(PAGE_FOR_TIMEZONE).await;
     let page = client.open_page(false).await.expect("open page");
-    page.navigate(&format!("http://127.0.0.1:{port}/timezone"), Duration::from_secs(20))
-        .await
-        .expect("navigate before applying the timezone");
+    page.navigate(
+        &format!("http://127.0.0.1:{port}/timezone"),
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("navigate before applying the timezone");
     let result = page
         .apply_settings(&PageSettings {
             timezone_id: Some("Pacific/Kiritimati".into()),
@@ -244,9 +250,12 @@ async fn obscura_rejects_the_timezone_it_does_not_emulate() {
         .await
         .expect("launch Obscura");
     let page = client.open_page(false).await.expect("open page");
-    page.navigate(&format!("http://127.0.0.1:{port}/timezone"), Duration::from_secs(20))
-        .await
-        .expect("navigate before applying the timezone");
+    page.navigate(
+        &format!("http://127.0.0.1:{port}/timezone"),
+        Duration::from_secs(20),
+    )
+    .await
+    .expect("navigate before applying the timezone");
     let error = page
         .apply_settings(&PageSettings {
             timezone_id: Some("Pacific/Kiritimati".into()),

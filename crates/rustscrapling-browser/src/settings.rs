@@ -449,7 +449,10 @@ impl BrowserPage {
     /// `Etc/UTC`).
     async fn verify_timezone(&self, requested: &str) -> Result<(), BrowserError> {
         let actual = self.resolved_timezone().await?;
-        if actual.as_deref().is_some_and(|zone| timezone_names_agree(requested, zone)) {
+        if actual
+            .as_deref()
+            .is_some_and(|zone| timezone_names_agree(requested, zone))
+        {
             return Ok(());
         }
         let reported = actual.clone().unwrap_or_else(|| "<unavailable>".into());
@@ -465,13 +468,18 @@ impl BrowserPage {
             })
             .expect("three unrelated probe zones leave one free");
         let set = |zone: &str| {
-            self.raw("Emulation.setTimezoneOverride", json!({ "timezoneId": zone }))
+            self.raw(
+                "Emulation.setTimezoneOverride",
+                json!({ "timezoneId": zone }),
+            )
         };
         set(probe).await.map_err(|error| {
             BrowserError::InvalidArgument(format!("Invalid timezone ID '{requested}': {error}"))
         })?;
         let probed = self.resolved_timezone().await?;
-        let honoured = probed.as_deref().is_some_and(|zone| timezone_names_agree(probe, zone));
+        let honoured = probed
+            .as_deref()
+            .is_some_and(|zone| timezone_names_agree(probe, zone));
         // Do not leave the probe zone behind on a browser that accepts it.
         set(requested).await.map_err(|error| {
             BrowserError::InvalidArgument(format!("Invalid timezone ID '{requested}': {error}"))

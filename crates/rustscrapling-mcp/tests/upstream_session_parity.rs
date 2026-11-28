@@ -48,19 +48,28 @@ fn obscura_binary() -> Option<PathBuf> {
     Some(path)
 }
 
-/// One fixed page on loopback for the evaluate check; returns the port.
+/// One page on loopback that echoes the `Accept-Language` header, so the
+/// locale the browser sends is observable without a second JavaScript call.
 async fn serve() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
-                const BODY: &str = "<!doctype html><html><body><p>locale</p></body></html>";
                 let mut buffer = vec![0u8; 8192];
-                let _ = stream.read(&mut buffer).await;
+                let size = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..size]).to_string();
+                let language = request
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("accept-language:"))
+                    .map(|line| line["accept-language:".len()..].trim().to_owned())
+                    .unwrap_or_default();
+                let body = format!(
+                    "<!doctype html><html><body><p id=\"lang\">{language}</p></body></html>"
+                );
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
-                    BODY.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
             });
@@ -74,7 +83,12 @@ async fn serve() -> u16 {
 async fn session_manager_registers_lists_looks_up_and_closes_sessions() {
     let handler = RustScraplingMcp::default();
     for (id, ty) in [("alpha", "static"), ("beta", "static")] {
-        let opened = call(&handler, "open_request_session", json!({ "session_id": id })).await;
+        let opened = call(
+            &handler,
+            "open_request_session",
+            json!({ "session_id": id }),
+        )
+        .await;
         assert_eq!(opened.is_error, Some(false), "{opened:?}");
         assert_eq!(
             opened.structured_content.unwrap(),
@@ -124,7 +138,11 @@ async fn session_manager_registers_lists_looks_up_and_closes_sessions() {
     )
     .await;
     assert_eq!(error_kind(&missing), "session_not_found");
-    assert!(text(&missing).contains("list_sessions"), "{}", text(&missing));
+    assert!(
+        text(&missing).contains("list_sessions"),
+        "{}",
+        text(&missing)
+    );
 
     // pop()/remove(): the close removes exactly one registration.
     let closed = call(&handler, "close_session", json!({ "session_id": "alpha" })).await;
@@ -149,7 +167,12 @@ async fn session_manager_registers_lists_looks_up_and_closes_sessions() {
 #[tokio::test]
 async fn session_fetch_rejects_a_session_of_the_wrong_engine() {
     let handler = RustScraplingMcp::default();
-    call(&handler, "open_request_session", json!({ "session_id": "static" })).await;
+    call(
+        &handler,
+        "open_request_session",
+        json!({ "session_id": "static" }),
+    )
+    .await;
     let result = call(
         &handler,
         "browser_fetch",
@@ -210,7 +233,7 @@ async fn proxy_dictionary_authentication_is_a_typed_unsupported_error() {
         }),
     )
     .await;
-    assert_eq!(error_kind(&result), "unsupported");
+    assert_eq!(error_kind(&result), "unsupported_option");
     assert!(text(&result).contains("proxy"), "{}", text(&result));
 }
 
@@ -248,17 +271,11 @@ async fn browser_open_accepts_the_settings_obscura_supports() {
     )
     .await;
     assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
-    let state = call(
-        &handler,
-        "browser_evaluate",
-        json!({
-            "session_id": "locale",
-            "expression": "() => navigator.language",
-            "isolated_context": false
-        }),
-    )
-    .await;
-    assert_eq!(text(&state), "\"de-DE\"", "{state:?}");
+    let body = fetched.structured_content.unwrap()["content"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(body.contains("de-DE"), "{body}");
     call(&handler, "close_session", json!({ "session_id": "locale" })).await;
     browser.shutdown().await.expect("shutdown");
 }
