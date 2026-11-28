@@ -72,6 +72,7 @@ pub(super) async fn fetch(
     url: &Url,
     headers: &HeaderMap,
     body: Option<&[u8]>,
+    pinned: Option<&[std::net::IpAddr]>,
 ) -> Result<HttpResponse, HttpError> {
     let host = url
         .host_str()
@@ -79,10 +80,19 @@ pub(super) async fn fetch(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no port"))?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
-        .collect();
+    // Dial the addresses the destination guard checked when it pinned them
+    // (D-023); a second resolution here would reopen DNS rebinding. A literal
+    // host is still resolved, which yields that literal.
+    let addrs: Vec<SocketAddr> = match pinned {
+        Some(addresses) => addresses
+            .iter()
+            .map(|address| SocketAddr::new(*address, port))
+            .collect(),
+        None => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
+            .collect(),
+    };
     let addr = addrs
         .iter()
         .find(|addr| addr.is_ipv4())

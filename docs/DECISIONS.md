@@ -198,3 +198,16 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 監査上限（1000件/20MiB）を上げたぶん、長時間セッションのメモリ上限が増える。
 - 証拠：`crates/rustscrapling-mcp/tests/upstream_session_manager.rs`（レジストリ意味論、`close_all_sessions`、Chromeの`DOMStorage`経路）、`crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate`（Obscuraの代替経路とorigin拒否）、`crates/rustscrapling-mcp/src/session_manager.rs`の単体テスト。
 - 戻し方：`SessionManager`の利用を`HashMap`へ戻し、`browser_state`モジュールと呼び出し2箇所（`storage_domain_unavailable`の分岐）を削除する。
+## D-023 HTTP/MCPの内部宛先検査を接続時点まで固定し、秘匿情報と悪意ある応答を回帰テストで拘束（2026-11-29、`agent/security`）
+
+- 問題：
+  1. D-014の内部宛先拒否は「名前解決→判定」のあと、HTTPスタックが同じ名前をもう一度解決して接続していた。DNS再解決TOCTOU（DNS rebinding）で、公開として検査した名前が内部アドレスへ接続されうる。リダイレクト先も同じ穴を持ち、HTTP/3の自前実装はさらに別に名前解決していた。
+  2. 秘匿情報の出力面が未検証だった。とくに`list_sessions`はCDPセッションの`settings`に`cdp_url`（queryにトークンを持ちうる）を載せて返しており、本家`_session_settings`（CDPセッションは`{}`を返す）と差異があった。エラー・応答にプロキシ資格情報、`Authorization`、`Cookie`、URL userinfo、トークン風queryが出ないこともテストで固定されていなかった。
+  3. 巨大ヘッダ・無制限リダイレクト・圧縮爆弾（gzip/brotli/zstd）・不正chunked・遅延応答が、メモリと時間の上限内で型付きエラーになることを確かめていなかった。
+- 決定：
+  1. `HttpOptions`に`block_internal_destinations`・`allowed_internal_hosts`・`destination_resolver`を追加する。`HttpClient`は宛先を**1回だけ**解決して判定し、通ったアドレスを`guard::DestinationPins`へ固定する。クライアントの全接続は`wreq::dns::Resolve`実装としてこの固定表を参照するので、接続時の再解決は起きない（検査したアドレス＝接続するアドレス）。検査範囲は初回要求（`block_internal_destinations`時）と全リダイレクトhop（`safe_redirects`または同フラグ時）。HTTP/3も固定済みアドレスへ接続する。許可ホスト（`allowed_internal_hosts`）も解決と固定は行い、内部判定だけ免除する（許可ホストが別の内部アドレスへrebindする経路も塞ぐ）。
+  2. MCPは`RuntimeBackend::guard_options`で`NetworkPolicy`を`HttpOptions`へ渡す。既存の事前検査はメッセージとhintのために残すが、権威ある判定は接続時点の固定表を持つHTTP層。
+  3. CDPセッションの`settings`は本家どおり空を返す（`browser_session_settings`）。プロキシ資格情報・`Authorization`・`Cookie`・URL userinfo・トークン風queryはエラー・ログ・セッション設定に出さない。
+- 互換影響：`safe_redirects`の意味は不変（内部アドレスへのリダイレクトを拒否）。`block_private`時に明示許可ホスト（`--allow-internal-host`）自身へのリダイレクトは許可される（同一ホストの遷移は明示許可の範囲）。`follow_redirects=true`でも`block_internal_destinations`時はクライアントがhopを自前で検査する。成功応答の`url`は本家どおり要求URLを返す（呼び出し元自身の入力であり、エラー・履歴・セッション設定には出さない）。
+- 証拠（テストID）：`crates/rustscrapling-http/tests/dns_rebinding.rs::checked_addresses_are_the_dialled_addresses`、`::a_public_answer_is_pinned_and_never_replaced_by_the_rebound_one`、`::internal_answers_are_refused_before_any_connection`、`::redirects_to_rebound_names_are_refused_before_connecting`、`::clients_without_the_policy_do_not_pin_or_check`、`crates/rustscrapling-http/tests/secret_redaction.rs`、`crates/rustscrapling-http/tests/hostile_inputs.rs`、`crates/rustscrapling-mcp/tests/security_redaction.rs`、`crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests`。
+- 戻し方：`HttpClient`の`pins`と`.dns_resolver(pins)`登録、`check_hop`呼び出し、`quic::fetch`の`pinned`引数を外し、`browser_session_settings`のCDP分岐を削除する。
