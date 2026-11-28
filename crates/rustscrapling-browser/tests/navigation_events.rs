@@ -15,7 +15,7 @@ const SESSION: &str = "race-session";
 /// `Page.navigate`; all other commands are answered from the match below.
 async fn serve<F>(events: F) -> String
 where
-    F: FnOnce() -> Vec<Value> + Send + 'static,
+    F: Fn() -> Vec<Value> + Send + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());

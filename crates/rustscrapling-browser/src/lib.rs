@@ -1236,8 +1236,7 @@ impl BrowserPage {
                                     // CDP servers) keep the old behaviour.
                                     _ => true,
                                 };
-                                if same_loader
-                                    && event.params.pointer("/frame/parentId").is_none()
+                                if same_loader && event.params.pointer("/frame/parentId").is_none()
                                 {
                                     committed = true;
                                 }
