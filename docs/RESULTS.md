@@ -37,7 +37,7 @@ G-06の残項目「fixture外入力でのスコア一致」を、seed付きで�
 | other | 14/14 | 15/15 | 14/14 |
 | **合計** | **118/117** | **123/123** | **118/121** |
 
-Chromeのbrowser経路は前回の110/124から123/124（本計測は123/123）へ回復した。主な修正はD-021のとおり。
+Chromeのbrowser経路はRust 110→123（本計測は本家123と同数）へ回復した。主な修正はD-021のとおり。
 
 - 9件のCloudflare誤判定（openalex.org、biorxiv.org、nih.gov、census.gov、nist.gov、noaa.gov、techcrunch.com、wired.comほか）は、通常ページに注入される`/cdn-cgi/challenge-platform/scripts/jsd/main.js`をチャレンジと見なしていた。本文の可視文字が500字以上ならチャレンジ扱いせず、本家と同じくページを返す。
 - asahi.comの`Page.loadEventFired`待ちは、document commit後のload timeoutを同一タブで1回再遷移する（本家のretry相当）ことで解消した。
@@ -45,7 +45,7 @@ Chromeのbrowser経路は前回の110/124から123/124（本計測は123/123）�
 - crates.io/quotes.toscrape.com/scrollの本文不足は、load後に50ms静穏（最大500ms）待ってからDOMを読むことで解消した（crates.ioの本文は32→847字）。
 - ocw.mit.eduの`Could not find node with given id`は、DOM再解決の再試行で解消した。
 
-Chromeの残差はgovernmentのnih.gov 1件（Rustは`Page.loadEventFired` 61秒でtimeout、本家は32.6秒で成功）。直前の計測`ff731cf`ではgovernment 23/23・合計119/124で、同じURLが通っており、低速ページの再試行差でカテゴリ差は再現しない。Obscuraは118/121で、w3.org/datatrackerのCloudflare 403（stealth差）、scrapingcourseのJS描画差、Obscuraの`Page.navigate`固定20秒timeoutとloadイベント差が残る。詳細と戻し方はD-021。
+カテゴリ差として残るのはgovernmentのnih.gov 1件（Rustは`Page.loadEventFired` 61秒でtimeout、本家は32.6秒で成功）。直前の計測`ff731cf`ではgovernment 23/23・合計119/124で、同じURLが通っており、低速ページの再試行差でカテゴリ差は再現しない。個別にはasahi.comのstatus 0も残るが、newsは本家のHacker News 503で同数になった。Obscuraは118/121で、w3.org/datatrackerのCloudflare 403（stealth差）、scrapingcourseのJS描画差、Obscuraの`Page.navigate`固定20秒timeoutとloadイベント差が残る。詳細と戻し方はD-021。
 
 ## 2026-11-28 G-07 実在ページ45件での本文抽出評価（`agent/extract`）
 
