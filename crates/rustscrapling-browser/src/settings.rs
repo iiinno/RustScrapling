@@ -12,7 +12,9 @@ use crate::{BrowserError, BrowserPage};
 /// Upstream `DEFAULT_ARGS` + `STEALTH_ARGS` (scrapling/engines/constants.py at the
 /// pinned commit), used for every browser RustScrapling launches itself. All
 /// launches use a fresh throwaway profile, so `--password-store=basic` never
-/// weakens a persistent user profile.
+/// weakens a persistent user profile. The one deliberate omission is
+/// `--run-all-compositor-stages-before-draw`; D-020 records why it wedges
+/// `Page.captureScreenshot` on Chrome 155/156.
 pub const UPSTREAM_LAUNCH_ARGS: &[&str] = &[
     "--no-pings",
     "--no-first-run",
@@ -68,7 +70,11 @@ pub const UPSTREAM_LAUNCH_ARGS: &[&str] = &[
     "--disable-offer-upload-credit-cards",
     "--disable-background-timer-throttling",
     "--disable-new-content-rendering-timeout",
-    "--run-all-compositor-stages-before-draw",
+    // `--run-all-compositor-stages-before-draw` is deliberately not passed:
+    // it makes the compositor defer drawing until every pipeline stage is
+    // ready, and on a loaded CI host a stage can stay incomplete forever, so
+    // no frame is ever presented. `Page.captureScreenshot` then waits for a
+    // presented surface and never returns (D-020).
     "--disable-client-side-phishing-detection",
     "--disable-backgrounding-occluded-windows",
     "--disable-layer-tree-host-memory-pressure",

@@ -153,3 +153,18 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - `<html>`のclassがchrome語を含むページ（mdBookの`sidebar-visible`、MediaWikiの`...-sidebar`）では`has_excluded_ancestor`が全候補を除外し`<body>`フォールバックになる。保持率は高いが抽出範囲はページ全体になる。
   - 外部CSSで隠した要素は判定できない（名前・属性・インラインstyleで分かる範囲のみ）。
 - 戻し方：`best_content_node`の一覧判定ブロック、`sanitize::chrome_names`、`aside`の条件を削除し、`bench/eval_extraction.py`の`--real`を外す。
+
+## D-020 スクリーンショットが返らない停止の原因（合成フラグと要素撮影の本家一致）（2026-11-28）
+
+- 問題：CIの実Chromeジョブ（「Real Chrome E2E / localhost only」「Chrome for Testing 155/156 matrix」）で `browser_screenshot` が断続的に失敗した。要素指定では `CDP operation timed out: Timeout 30000ms exceeded; capturing element screenshot`、`ref` 無しのページ撮影でも `Timeout 30000ms exceeded.`（`runtime.rs` の `browser_get_and_session_if_chrome_is_available`）。再現率は同一テストの連続12ラウンドで2〜3回（約25%）。
+- 調査（一時計測。失敗時のみ動くプローブで、タイムアウト値もテストも変えていない）：
+  - 停止したセッションでも `Target.getTargets`（ブラウザプロセス）と `Page.getLayoutMetrics`（レンダラ主スレッド）は即答する。`visibilityState=visible`、`hasFocus=true`、`requestAnimationFrame` も返る。
+  - それでも `Page.captureScreenshot` は応答しない。clip無し、`captureBeyondViewport: false`、遷移後の about:blank、`Emulation.clearDeviceMetricsOverride`、`Browser.setWindowBounds` での1920x1080リサイズ、`dontSetVisibleSize`、強制再描画、`Page.bringToFront` のどれでも回復しない。
+  - `Page.startScreencast` を3秒動かしても `Page.screencastFrame` が1枚も来ず、同一ブラウザに作った新規タブも撮影できない。
+  - つまりページ・CDP・エミュレーションではなく、ブラウザの表示合成がフレームを1枚も提示していない。`Page.captureScreenshot` は提示済みの面をコピーするため、応答が永久に来ない。Chromium側の既知不具合と同類（crbug 578475983 / microsoft/playwright#43685：保留中のスナップショットがウィジェット破棄時に失敗しない、microsoft/playwright#44327：面がまだ無い間にコピー要求が捨てられる）。
+  - 起動引数を与えるMCPセッションだけが失敗し、素の `LaunchOptions`（追加引数なし）で起動する `rustscrapling-browser` の実Chrome試験は同じランナーで一度も失敗していない。
+- 決定：
+  1. `UPSTREAM_LAUNCH_ARGS` から `--run-all-compositor-stages-before-draw` を外す（D-010/D-011の引数一致からの意図的な逸脱）。このフラグは合成の全段階が揃うまで描画を保留するため、負荷の高いランナーで1段階が完了しないとフレームが永遠に提示されない。外した状態で12ラウンド連続とChrome 155/156マトリクスが全緑、戻すと12ラウンド中2〜3回失敗する。
+  2. 要素撮影を本家Playwrightの `screenshotElement` / `takeScreenshot` に合わせる。要素の矩形を外側へ整数丸め（`enclosingIntRect`）し、`window.innerWidth`/`innerHeight` に収まる場合は `captureBeyondViewport: false` で撮る（本家は収まる場合にのみfalseを送る）。撮影前に `document.fonts.ready` を待つ。
+- 証拠：run 46159613858（フラグ有り、commit 64d1a00）は12ラウンド中3回失敗、診断は `pre_capture=since_frame=8ms ... capture_beyond_off=stalled(10001ms)`、`after_screencast=no_frame fresh_tab=error(Page.captureScreenshot)`。run 46161978634（フラグ有り、commit f7c0b1d）は2/12失敗。run 46162846543（フラグ無し、commit 3e1181c）は「Real Chrome E2E」12ラウンド全緑・「Chrome for Testing 155/156」全緑。最終コミットでの3回連続の実行IDは report.md に記録する。
+- 戻し方：`UPSTREAM_LAUNCH_ARGS` に `--run-all-compositor-stages-before-draw` を戻し、`element_screenshot` の整数丸め・`box_exceeds_viewport`・`wait_for_fonts` を削除する。ただし戻すと約25%の確率で撮影が返らなくなる。
