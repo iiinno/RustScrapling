@@ -376,7 +376,10 @@ impl StdioMcp {
             "clientInfo": {"name": "g02-matrix", "version": "1.0"}
         });
         let reply = server.request("initialize", initialize);
-        assert!(reply["result"]["capabilities"]["tools"].is_object(), "{reply}");
+        assert!(
+            reply["result"]["capabilities"]["tools"].is_object(),
+            "{reply}"
+        );
         let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         server.send(notification);
         server
@@ -441,7 +444,9 @@ fn http_exchange(
 ) -> (u16, String, String) {
     let payload = body.to_string();
     let mut stream = TcpStream::connect(address).expect("connect to the MCP server");
-    stream.set_read_timeout(Some(Duration::from_secs(180))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(180)))
+        .unwrap();
     let mut request = format!("POST /mcp HTTP/1.1\r\nHost: {host}\r\n");
     request.push_str("Content-Type: application/json\r\n");
     request.push_str("Accept: application/json, text/event-stream\r\n");
@@ -703,7 +708,10 @@ fn exercise_http_and_session_tools<C: Tools>(client: &mut C, origin: &Origin) {
     let sessioned = client.call_tool("session_make_request", request);
     assert_eq!(sessioned["isError"], false, "{sessioned}");
     let content = &sessioned["structuredContent"]["content"][0];
-    assert!(text_of(content).contains("marker /session-request"), "{sessioned}");
+    assert!(
+        text_of(content).contains("marker /session-request"),
+        "{sessioned}"
+    );
 
     let listed = client.call_tool("list_sessions", json!({}));
     assert_eq!(listed["isError"], false, "{listed}");
@@ -778,7 +786,10 @@ fn exercise_browser_tools<C: Tools>(client: &mut C, origin: &Origin, obscura: &O
     let extract = json!({"session_id": "g02-browser"});
     let extracted = client.call_tool("browser_extract", extract);
     assert_eq!(extracted["isError"], false, "{extracted}");
-    assert!(mcp_text(&extracted).contains("/browser-page"), "{extracted}");
+    assert!(
+        mcp_text(&extracted).contains("/browser-page"),
+        "{extracted}"
+    );
 
     let expression = json!({"session_id": "g02-browser", "expression": "1 + 1"});
     let evaluated = client.call_tool("browser_evaluate", expression);
@@ -941,14 +952,7 @@ fn cli_single_shot_operations_and_typed_errors() {
     let posted = root.join("extract-post.txt");
     let posted_arg = posted.to_str().unwrap();
     let echo = echo_url.as_str();
-    let extract = [
-        "extract",
-        "post",
-        echo,
-        posted_arg,
-        "--data",
-        "g02-extract",
-    ];
+    let extract = ["extract", "post", echo, posted_arg, "--data", "g02-extract"];
     let receipt = json_ok(&run_cli(&extract, &state));
     assert_eq!(receipt["schema_version"], 1);
     let written = std::fs::read_to_string(&posted).unwrap();
@@ -1034,14 +1038,7 @@ fn select_with_storage(state: &Path, target: &str, storage: &str) -> Output {
 /// Relocates the element saved by `select_with_storage` in another process.
 fn relocate_from_storage(state: &Path, target: &str, storage: &str) -> Value {
     let relocated = run_cli(
-        &[
-            "relocate",
-            target,
-            "--id",
-            "g02",
-            "--storage-file",
-            storage,
-        ],
+        &["relocate", target, "--id", "g02", "--storage-file", storage],
         state,
     );
     json_ok(&relocated)
