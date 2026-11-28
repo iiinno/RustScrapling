@@ -4,6 +4,9 @@ name: G-09 fuzz (1 hour per target)
 # libFuzzer + AddressSanitizer で回す。手動起動のみ。クラッシュ入力とログは
 # artifact に残す(公開先は無い)。
 on:
+  # `fuzz/**` へのpushで起動(1時間)。workflow_dispatch は登録後に秒数を変えて使う。
+  push:
+    branches: ["fuzz/**"]
   workflow_dispatch:
     inputs:
       seconds:
@@ -39,11 +42,11 @@ jobs:
           mkdir -p "fuzz/corpus/${{ matrix.target }}" fuzz-out
           set -o pipefail
           cargo +nightly fuzz run ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}" -- \
-            -max_total_time=${{ inputs.seconds }} -timeout=30 -rss_limit_mb=2048 \
+            -max_total_time=${{ inputs.seconds || '3600' }} -timeout=30 -rss_limit_mb=2048 \
             -print_final_stats=1 2>&1 | tail -n 400 | tee "fuzz-out/${{ matrix.target }}.log"
       - name: Record SHA
         if: always()
-        run: echo "${{ github.sha }} ${{ matrix.target }} seconds=${{ inputs.seconds }}" >> "fuzz-out/${{ matrix.target }}.log"
+        run: echo "${{ github.sha }} ${{ matrix.target }} seconds=${{ inputs.seconds || '3600' }}" >> "fuzz-out/${{ matrix.target }}.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
