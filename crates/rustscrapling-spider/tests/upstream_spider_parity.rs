@@ -613,7 +613,10 @@ fn request_fingerprint_preserves_falsy_json_bodies() {
         serde_json::json!(0),
         serde_json::json!(""),
     ] {
-        let body = SpiderRequest::new(url).method("POST").json(payload).unwrap();
+        let body = SpiderRequest::new(url)
+            .method("POST")
+            .json(payload)
+            .unwrap();
         assert_ne!(
             body.update_fingerprint(options),
             empty.update_fingerprint(options)
@@ -632,7 +635,10 @@ fn request_fingerprint_include_kwargs_uses_session_arguments() {
     // Upstream `test_fingerprint_include_kwargs_uses_kwarg_values`.
     let one = SpiderRequest::new("https://example.com").session_kwarg("timeout", 1);
     let two = SpiderRequest::new("https://example.com").session_kwarg("timeout", 2);
-    assert_ne!(one.update_fingerprint(kwargs), two.update_fingerprint(kwargs));
+    assert_ne!(
+        one.update_fingerprint(kwargs),
+        two.update_fingerprint(kwargs)
+    );
     // Upstream `test_fingerprint_include_kwargs_handles_non_primitive_values`
     // without the opaque object Rust does not have: two equal mappings match,
     // a different mapping does not.
@@ -642,7 +648,10 @@ fn request_fingerprint_include_kwargs_uses_session_arguments() {
         .session_kwarg("proxies", serde_json::json!({"http": "p1"}));
     let p2 = SpiderRequest::new("https://example.com")
         .session_kwarg("proxies", serde_json::json!({"http": "p2"}));
-    assert_eq!(p1.update_fingerprint(kwargs), p1_again.update_fingerprint(kwargs));
+    assert_eq!(
+        p1.update_fingerprint(kwargs),
+        p1_again.update_fingerprint(kwargs)
+    );
     assert_ne!(p1.update_fingerprint(kwargs), p2.update_fingerprint(kwargs));
     // Upstream folds `data` and `json` into the body only, so a kwarg with
     // either name cannot change the identity on its own.
@@ -864,7 +873,10 @@ fn configure_sessions_honors_an_override_and_wraps_failures() {
     // Upstream `SessionConfigurationError(f"Error in {cls}.configure_sessions(): {e}")`.
     let failing = SessionParser::new("Broken").failing("boom");
     let error = configured_sessions(&failing).unwrap_err();
-    assert_eq!(error.to_string(), "Error in Broken.configure_sessions(): boom");
+    assert_eq!(
+        error.to_string(),
+        "Error in Broken.configure_sessions(): boom"
+    );
     assert!(matches!(error, SessionConfigError::Configure { .. }));
 
     // Upstream `f"{cls}.configure_sessions() did not add any sessions"`.
@@ -950,7 +962,10 @@ async fn session_set_routes_requests_by_sid_and_counts_them() {
         .await
         .unwrap_err();
     assert_eq!(unknown, SpiderFetchError::UnknownSession("missing".into()));
-    assert!(unknown.to_string().contains("configure_sessions"), "{unknown}");
+    assert!(
+        unknown.to_string().contains("configure_sessions"),
+        "{unknown}"
+    );
     // A default that is not registered is refused when the set is built.
     assert!(SessionSet::new(vec![("only".to_string(), default.clone())], "default").is_err());
 }

@@ -1216,10 +1216,8 @@ fn content_spider_parse_uses_the_upstream_markdown_pipeline() {
     // main_content_only)`を呼ぶ。既定の変換器は同じ移植関数を使うので、
     // 出力はoracleの本家出力と一致する。
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let html = std::fs::read_to_string(
-        root.join("fixtures/oracle/convertor/markdown.html"),
-    )
-    .unwrap();
+    let html =
+        std::fs::read_to_string(root.join("fixtures/oracle/convertor/markdown.html")).unwrap();
     let spider = ContentSpider::with_upstream_markdown(
         "content",
         spec(&["https://example.com/"], &["example.com"]),

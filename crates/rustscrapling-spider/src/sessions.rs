@@ -249,10 +249,16 @@ impl std::fmt::Display for SessionConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Configure { spider, message } => {
-                write!(formatter, "Error in {spider}.configure_sessions(): {message}")
+                write!(
+                    formatter,
+                    "Error in {spider}.configure_sessions(): {message}"
+                )
             }
             Self::NoSessions { spider } => {
-                write!(formatter, "{spider}.configure_sessions() did not add any sessions")
+                write!(
+                    formatter,
+                    "{spider}.configure_sessions() did not add any sessions"
+                )
             }
         }
     }
@@ -314,10 +320,7 @@ impl SessionSet {
     /// Build one fetcher per [`SessionSpec`] with a platform factory. The
     /// factory receives the registered id and the session type, so a caller can
     /// construct a static or browser engine (or a deterministic mock in tests).
-    pub fn build<F>(
-        manager: &SessionManager<SessionSpec>,
-        mut build: F,
-    ) -> Result<Self, String>
+    pub fn build<F>(manager: &SessionManager<SessionSpec>, mut build: F) -> Result<Self, String>
     where
         F: FnMut(&str, SessionSpec) -> Result<Arc<dyn Fetcher>, String>,
     {
@@ -327,8 +330,8 @@ impl SessionSet {
             .to_owned();
         let mut sessions = Vec::with_capacity(manager.len());
         for (id, spec) in manager.iter() {
-            let fetcher = build(id, *spec)
-                .map_err(|error| format!("building session '{id}': {error}"))?;
+            let fetcher =
+                build(id, *spec).map_err(|error| format!("building session '{id}': {error}"))?;
             sessions.push((id.to_owned(), fetcher));
         }
         Self::new(sessions, default_session_id).map_err(|error| error.to_string())

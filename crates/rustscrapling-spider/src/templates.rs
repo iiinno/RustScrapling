@@ -253,13 +253,13 @@ pub(super) async fn resolve_seeds(
 use super::crawl_with_parser_and_control;
 use super::page_links;
 use super::AddOptions;
-use super::SessionManager;
-use super::SessionSpec;
 use super::CrawlControl;
 use super::CrawlItem;
 use super::CrawlStats;
 use super::CrawlSummary;
 use super::ParseFuture;
+use super::SessionManager;
+use super::SessionSpec;
 use super::SpiderEvent;
 use super::SpiderOutput;
 use super::SpiderParser;
@@ -440,7 +440,10 @@ impl TemplateBase {
         let mut sessions = SessionManager::new();
         self.session_declarations(&mut sessions)?;
         if sessions.is_empty() {
-            let message = format!("{}.configure_sessions() did not add any sessions", self.name);
+            let message = format!(
+                "{}.configure_sessions() did not add any sessions",
+                self.name
+            );
             return Err(message);
         }
         self.sessions = sessions;

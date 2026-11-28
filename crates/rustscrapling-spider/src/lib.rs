@@ -544,8 +544,11 @@ impl SpiderRequest {
     /// like upstream, where it is not a session kwarg.
     pub fn update_fingerprint(&self, options: FingerprintOptions) -> String {
         let merged = self.merged_url();
-        let url = canonical_url(merged.as_deref().unwrap_or(&self.url), options.keep_fragments)
-            .unwrap_or_else(|| self.url.clone());
+        let url = canonical_url(
+            merged.as_deref().unwrap_or(&self.url),
+            options.keep_fragments,
+        )
+        .unwrap_or_else(|| self.url.clone());
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"rustscrapling-spider-fingerprint-v1\0");
         let mut field = |value: &[u8]| {
@@ -948,7 +951,11 @@ pub trait SpiderParser: Send + Sync {
     /// [`SessionSet::build`] and pass that as the crawl [`Fetcher`].
     fn configure_sessions(&self, manager: &mut SessionManager<SessionSpec>) -> Result<(), String> {
         manager
-            .add(DEFAULT_SESSION, SessionSpec::static_session(), AddOptions::new())
+            .add(
+                DEFAULT_SESSION,
+                SessionSpec::static_session(),
+                AddOptions::new(),
+            )
             .map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -2437,7 +2444,10 @@ where
             // `sid` means the default session of `configure_sessions`.
             if let Some(session) = parser.and_then(|parser| parser.request_session(&request)) {
                 stats.update(|summary| {
-                    *summary.sessions_requests_count.entry(session.clone()).or_insert(0) += 1;
+                    *summary
+                        .sessions_requests_count
+                        .entry(session.clone())
+                        .or_insert(0) += 1;
                 });
             }
             if spec.obey_robots && !robots_allowed(&url, fetcher, &mut robot_cache).await {
@@ -2979,13 +2989,21 @@ mod tests {
             "Wed, 21 Oct 2015 07:28:00 GMT",
         ] {
             headers.insert("rEtRy-AfTeR".into(), obsolete.into());
-            assert_eq!(retry_after_value(&headers), Some(Duration::ZERO), "{obsolete}");
+            assert_eq!(
+                retry_after_value(&headers),
+                Some(Duration::ZERO),
+                "{obsolete}"
+            );
         }
         headers.insert("rEtRy-AfTeR".into(), "Wed, 21 Oct 2015 07:28:00 GMT".into());
         assert_eq!(retry_after_value(&headers), Some(Duration::ZERO));
         let far = std::time::SystemTime::now() + Duration::from_secs(2 * 86_400);
         headers.insert("rEtRy-AfTeR".into(), httpdate::fmt_http_date(far));
-        assert_eq!(retry_after_value(&headers), None, "more than 24 hours ahead");
+        assert_eq!(
+            retry_after_value(&headers),
+            None,
+            "more than 24 hours ahead"
+        );
     }
 
     struct RetryAfterFetcher(Mutex<Vec<Instant>>);

@@ -2527,10 +2527,7 @@ mod timestamp_tests {
             "1970-01-01T00:00:00.000000+00:00"
         );
         let leap = UNIX_EPOCH + Duration::new(1_709_164_800, 123_456_000);
-        assert_eq!(
-            rfc3339_micros(leap),
-            "2024-02-29T00:00:00.123456+00:00"
-        );
+        assert_eq!(rfc3339_micros(leap), "2024-02-29T00:00:00.123456+00:00");
         // Last second of a non-leap year, and the first second of the next one.
         assert_eq!(
             rfc3339_micros(UNIX_EPOCH + Duration::new(1_704_067_199, 999_999_000)),
