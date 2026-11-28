@@ -2354,41 +2354,52 @@ mod network_tests {
     #[test]
     fn request_ids_never_shift_and_eviction_count_is_exact() {
         let mut history = NetworkHistory::default();
-        for index in 0..140 {
+        // Upstream keeps 1000 records (`_network.py`), so overflow starts at 1001.
+        for index in 0..MAX_NETWORK_RECORDS + 12 {
             history.append([record(index, None)]).unwrap();
         }
-        assert_eq!(history.entries.len(), 128);
+        assert_eq!(history.entries.len(), MAX_NETWORK_RECORDS);
         assert_eq!(history.dropped_count, 12);
         assert_eq!(history.entries.front().unwrap().id, 13);
-        assert_eq!(history.entries.back().unwrap().id, 140);
+        assert_eq!(
+            history.entries.back().unwrap().id,
+            (MAX_NETWORK_RECORDS + 12) as u64
+        );
         assert!(history.get(1).is_none());
         assert_eq!(
             history.get(13).unwrap().request_id.as_deref(),
             Some("cdp-12")
         );
-        history.append([record(140, None)]).unwrap();
+        history
+            .append([record(MAX_NETWORK_RECORDS + 12, None)])
+            .unwrap();
         assert_eq!(history.entries.front().unwrap().id, 14);
-        assert_eq!(history.entries.back().unwrap().id, 141);
+        assert_eq!(
+            history.entries.back().unwrap().id,
+            (MAX_NETWORK_RECORDS + 13) as u64
+        );
         assert_eq!(history.dropped_count, 13);
     }
 
     #[test]
     fn total_body_limit_is_enforced_without_reassigning_ids() {
         let mut history = NetworkHistory::default();
-        for index in 0..20 {
-            history
-                .append([record(index, Some("x".repeat(64 * 1024)))])
-                .unwrap();
+        // A body at the per-record limit is kept; the 20 MiB total is upstream's
+        // `MAX_TOTAL_BODY_BYTES`, so 22 MiB of bodies evicts the oldest two.
+        let body = "x".repeat(MAX_NETWORK_BODY_BYTES);
+        for index in 0..22 {
+            history.append([record(index, Some(body.clone()))]).unwrap();
         }
-        assert_eq!(history.body_bytes, 1024 * 1024);
-        assert_eq!(history.entries.len(), 16);
-        assert_eq!(history.dropped_count, 4);
-        assert_eq!(history.entries.front().unwrap().id, 5);
+        assert_eq!(history.body_bytes, MAX_NETWORK_TOTAL_BODY_BYTES);
+        assert_eq!(history.entries.len(), 20);
+        assert_eq!(history.dropped_count, 2);
+        assert_eq!(history.entries.front().unwrap().id, 3);
         history
-            .append([record(20, Some("x".repeat(MAX_NETWORK_BODY_BYTES + 1)))])
+            .append([record(22, Some("x".repeat(MAX_NETWORK_BODY_BYTES + 1)))])
             .unwrap();
-        assert_eq!(history.body_bytes, 1024 * 1024);
-        assert!(history.get(21).unwrap().body.is_none());
+        assert_eq!(history.entries.len(), 21);
+        assert_eq!(history.body_bytes, MAX_NETWORK_TOTAL_BODY_BYTES);
+        assert!(history.get(23).unwrap().body.is_none());
     }
 
     #[test]

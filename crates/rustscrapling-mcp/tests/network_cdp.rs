@@ -23,7 +23,7 @@ fn content(result: &CallToolResult) -> &Value {
 }
 
 #[tokio::test]
-async fn response_bodies_are_redacted_and_ids_survive_evictions() {
+async fn response_bodies_are_redacted_and_ids_stay_stable_across_pages() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let body_calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -252,7 +252,9 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         assert_eq!(invalid.is_error, Some(true));
     }
 
-    // Seventy document + XHR pairs exceed the 128-entry per-session cap.
+    // Seventy document + XHR pairs stay inside upstream's 1000-record history.
+    // Eviction and ID stability under overflow are covered by the
+    // `NetworkHistory` unit tests in `backend.rs`.
     for number in 3..=70 {
         let fetched = call(
             &mcp,
@@ -264,7 +266,7 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         .await;
         assert_eq!(fetched.is_error, Some(false), "fetch {number}: {fetched:?}");
     }
-    let after_eviction = call(
+    let after_many_pages = call(
         &mcp,
         "browser_network_requests",
         json!({
@@ -272,16 +274,13 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         }),
     )
     .await;
-    assert_eq!(content(&after_eviction)["dropped_count"], 12);
-    let retained_id = content(&after_eviction)["requests"][0]["id"]
+    assert_eq!(content(&after_many_pages)["dropped_count"], 0);
+    let retained_id = content(&after_many_pages)["requests"][0]["id"]
         .as_u64()
         .unwrap();
-    assert!(
-        retained_id > second_id,
-        "evicted ID must never be reassigned"
-    );
-    assert_eq!(content(&after_eviction)["has_more"], true);
-    let evicted = call(
+    assert_eq!(retained_id, first_id, "IDs must never be reassigned");
+    assert_eq!(content(&after_many_pages)["has_more"], true);
+    let still_retained = call(
         &mcp,
         "browser_network_request",
         json!({
@@ -290,9 +289,9 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
     )
     .await;
     assert_eq!(
-        evicted.is_error,
-        Some(true),
-        "evicted request should be unavailable"
+        still_retained.is_error,
+        Some(false),
+        "the first recorded request is still inside the history: {still_retained:?}"
     );
     let last_page = call(
         &mcp,
@@ -302,12 +301,13 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         }),
     )
     .await;
+    // 70 navigations x one recorded XHR; `include_static` stays false.
     assert_eq!(
         content(&last_page)["requests"].as_array().unwrap().len(),
-        64
+        70
     );
     assert_eq!(content(&last_page)["has_more"], false);
-    assert_eq!(content(&last_page)["dropped_count"], 12);
+    assert_eq!(content(&last_page)["dropped_count"], 0);
     let beyond_last = call(
         &mcp,
         "browser_network_requests",
