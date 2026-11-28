@@ -128,7 +128,10 @@ fn cli_main_group_prints_help_and_usage_errors_like_upstream() {
     let (code, stdout, stderr) = run(&[]);
     assert_eq!(code, 0, "{stderr}");
     for command in ["extract", "install", "mcp", "shell"] {
-        assert!(stdout.contains(command), "help is missing {command}: {stdout}");
+        assert!(
+            stdout.contains(command),
+            "help is missing {command}: {stdout}"
+        );
     }
 
     let (code, stdout, stderr) = run(&["--help"]);
@@ -147,7 +150,10 @@ fn cli_extract_group_prints_its_help_without_a_subcommand() {
     let (code, stdout, stderr) = run(&["extract"]);
     assert_eq!(code, 0, "{stderr}");
     for command in ["get", "post", "put", "delete", "fetch"] {
-        assert!(stdout.contains(command), "help is missing {command}: {stdout}");
+        assert!(
+            stdout.contains(command),
+            "help is missing {command}: {stdout}"
+        );
     }
 
     let (code, _, stderr) = run(&["extract", "no-such-command"]);
@@ -174,7 +180,11 @@ fn cli_install_keeps_the_upstream_force_flag_and_reports_a_plan() {
         let plan: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
         assert!(plan["dry_run"].as_bool().unwrap_or(false), "{plan}");
         assert_eq!(plan["checksum_source"], "pinned", "{plan}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no side effects");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "no side effects"
+        );
     }
 
     let (code, stdout, stderr) = run(&["install", "--help"]);
@@ -231,7 +241,10 @@ fn serve_mcp(extra: &[&str]) -> (std::process::Child, String) {
         if stderr.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        if let Some(url) = line.split_whitespace().find(|word| word.starts_with("http://")) {
+        if let Some(url) = line
+            .split_whitespace()
+            .find(|word| word.starts_with("http://"))
+        {
             let address = url.trim_end_matches("/mcp").to_owned();
             // Keep the pipe open and drained: a closed stderr would make the
             // server's own progress lines fail.
@@ -288,7 +301,9 @@ fn cli_mcp_http_honours_no_auth_and_allowed_hosts() {
 /// accepts debug/info/warning/error/critical/fatal, case-insensitively.
 #[test]
 fn cli_shell_runs_code_and_accepts_upstream_loglevels() {
-    let levels = ["debug", "info", "warning", "error", "critical", "fatal", "DEBUG", "Warning"];
+    let levels = [
+        "debug", "info", "warning", "error", "critical", "fatal", "DEBUG", "Warning",
+    ];
     for level in levels {
         let (code, stdout, stderr) = run(&["shell", "-L", level, "-c", "help"]);
         assert_eq!(code, 0, "{level}: {stderr}");
@@ -394,7 +409,11 @@ fn cli_post_and_put_keep_falsy_json_bodies() {
             "#b",
         ]);
         assert_eq!(code, 0, "{raw}: {stderr}");
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), expected, "{raw}");
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap().trim(),
+            expected,
+            "{raw}"
+        );
     }
 
     // No `--json` leaves the body out of the request.
@@ -495,9 +514,15 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
     assert_eq!(code, 1, "{stderr}");
     let error = error_envelope(&stderr);
     assert!(error["error"]["kind"].is_string(), "{error}");
-    assert!(!out.exists(), "a failed fetch must not write the output file");
+    assert!(
+        !out.exists(),
+        "a failed fetch must not write the output file"
+    );
 
-    let unsupported = [("--dns-over-https", "unsupported"), ("--block-ads", "unsupported")];
+    let unsupported = [
+        ("--dns-over-https", "unsupported"),
+        ("--block-ads", "unsupported"),
+    ];
     for (flag, kind) in unsupported {
         let (code, _, stderr) = run(&["extract", "fetch", "http://127.0.0.1:9/", &out_text, flag]);
         assert_eq!(code, 1, "{flag}: {stderr}");
@@ -539,7 +564,10 @@ fn flatten_accumulates_nested_results_like_upstream() {
     let page = Selector::new(&dom, root).expect("page selector");
     let blocks = Selectors::new(page.css("div").expect("divs"));
     assert_eq!(blocks.css("p").expect("css flatten").len(), 1);
-    assert_eq!(blocks.xpath(".//span", &[]).expect("xpath flatten").len(), 1);
+    assert_eq!(
+        blocks.xpath(".//span", &[]).expect("xpath flatten").len(),
+        1
+    );
     assert_eq!(blocks.xpath(".//missing", &[]).expect("empty").len(), 0);
 
     let nested = parse_html(
@@ -565,7 +593,10 @@ fn flatten_accumulates_nested_results_like_upstream() {
 #[test]
 fn convert_response_parts_build_a_parse_ready_selector() {
     let upstream_page = b"<html>\n  <head><title>Test page</title></head>\n  <body>\n    <!-- hidden comment -->\n    <h1>Hello</h1>\n    <a href=\"/next\">Next</a>\n  </body>\n</html>";
-    let headers = vec![("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned())];
+    let headers = vec![(
+        "Content-Type".to_owned(),
+        "text/html; charset=utf-8".to_owned(),
+    )];
     let response = FetchResponse {
         status: 200,
         final_url: "http://example.com/page".to_owned(),
