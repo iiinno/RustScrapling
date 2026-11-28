@@ -8,10 +8,10 @@
 | mcp_tool | 16 | 9 | 7 | 0 | 0 |
 | action | 12 | 12 | 0 | 0 | 0 |
 | cli | 10 | 7 | 3 | 0 | 0 |
-| module_function | 30 | 1 | 1 | 0 | 28 |
-| method | 196 | 6 | 0 | 0 | 190 |
-| inherited_method | 130 | 0 | 0 | 0 | 130 |
-| **合計** | 394 | 35 | 11 | 0 | 348 |
+| module_function | 30 | 1 | 2 | 0 | 27 |
+| method | 196 | 53 | 7 | 2 | 134 |
+| inherited_method | 130 | 4 | 0 | 0 | 126 |
+| **合計** | 394 | 86 | 19 | 2 | 287 |
 
 | 種別 | ID | 判定 | Rust | テスト | 備考 |
 | --- | --- | --- | --- | --- | --- |
@@ -54,10 +54,71 @@
 | cli | `CLI.put` | verified | rustscrapling extract put | `extract_command.rs::extract_matches_pinned_upstream_cli_outputs` |  |
 | cli | `CLI.shell` | partial | rustscrapling shell | `shell_command.rs::uncurl_matches_upstream_curl_parser_oracle`<br>`shell_command.rs::fetch_select_extract_and_history_loop`<br>`shell_command.rs::errors_are_typed_and_scripts_from_stdin_work` | Command language instead of IPython (no arbitrary Python evaluation). |
 | module_function | `scrapling.core.shell.show_page_in_browser` | partial | shell `view` | `shell_command.rs::errors_are_typed_and_scripts_from_stdin_work` | Writes a private temp file; opens $BROWSER only when set. |
+| module_function | `scrapling.core.translator.css_to_xpath` | partial | rustscrapling_select::translator::css_to_xpath | `upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output` | 型/universal/#id/.class/属性の存在・=・*=・4結合子・::text/::attr・カンマ結合を cssselect 形式で出力。擬似クラスや ^=/$=/~=/|= は型付きエラー。 |
 | module_function | `scrapling.spiders.throttle.parse_retry_after` | verified | rustscrapling-spider Retry-After parsing | `lib.rs::retry_after_seconds_and_http_date_are_bounded` |  |
+| method | `Selector.__contains__` | verified | rustscrapling_select::public_selector::Selector::contains | `upstream_selector_parity.rs::getitem_and_contains_read_attributes` |  |
+| method | `Selector.__getitem__` | verified | rustscrapling_select::public_selector::Selector::getitem | `upstream_selector_parity.rs::getitem_and_contains_read_attributes` | テキスト選択では TypeError 相当の型付きエラー。 |
+| method | `Selector.__init__` | partial | rustscrapling_dom::libxml_backend::parse_html + rustscrapling_select::public_selector::Selector::new | `upstream_selector_parity.rs::initialization_parses_content_and_keeps_comments` | content(str)/keep_comments/root(document) を確認。url/encoding/huge_tree/adaptive/storage 引数は未対応。 |
+| method | `Selector.attrib` | partial | rustscrapling_select::public_selector::Attributes | `upstream_selector_parity.rs::attrib_reads_attributes_in_document_order` | 読み取り専用ビュー（get/contains/iter/len）。AttributesHandler の更新・search_values・json は別項目。 |
+| method | `Selector.below_elements` | verified | rustscrapling_select::public_selector::Selector::below_elements | `upstream_selector_parity.rs::below_elements_lists_descendants` | XPath `.//*` 相当（自身を含まない）。 |
+| method | `Selector.body` | partial | rustscrapling_select::public_selector::Selector::body | `upstream_selector_parity.rs::body_returns_the_attached_raw_body` | str の raw body を `with_body` で保持する形のみ。bytes body は未対応。 |
+| method | `Selector.children` | verified | rustscrapling_select::public_selector::Selector::children | `upstream_selector_parity.rs::parent_children_and_siblings_navigation` |  |
 | method | `Selector.css` | verified | rustscrapling_select::css::css | `stage1_fixtures.rs::stage1_compat_fixtures` |  |
+| method | `Selector.find` | verified | rustscrapling_select::public_selector::Selector::find | `upstream_selector_parity.rs::find_all_matches_class_tokens`<br>`upstream_selector_parity.rs::find_all_matches_values_needing_css_escapes` |  |
+| method | `Selector.find_all` | verified | rustscrapling_select::public_selector::Selector::find_all | `upstream_selector_parity.rs::find_all_matches_class_tokens`<br>`upstream_selector_parity.rs::find_all_keeps_filtering_on_a_blank_class`<br>`upstream_selector_parity.rs::find_all_matches_values_needing_css_escapes`<br>`upstream_selector_parity.rs::find_all_without_arguments_is_a_type_error` | class の複数トークン・空 class・CSS エスケープを要する属性値を上流テストどおり確認。 |
+| method | `Selector.find_ancestor` | verified | rustscrapling_select::public_selector::Selector::find_ancestor | `upstream_selector_parity.rs::find_ancestor_matches_upstream_cases` |  |
 | method | `Selector.find_by_regex` | verified | rustscrapling_select::text_search::find_by_regex | `stage2_fixtures.rs::find_results_match_oracle` |  |
+| method | `Selector.find_by_regex@overload:1152` | verified | rustscrapling_select::text_search::find_by_regex | `upstream_selector_parity.rs::find_by_regex_first_and_all` | first_match=true を確認。 |
+| method | `Selector.find_by_regex@overload:1161` | verified | rustscrapling_select::text_search::find_by_regex | `upstream_selector_parity.rs::find_by_regex_first_and_all` | first_match=false を確認。 |
 | method | `Selector.find_by_text` | verified | rustscrapling_select::text_search::find_by_text | `stage2_fixtures.rs::find_results_match_oracle` |  |
+| method | `Selector.find_by_text@overload:1084` | verified | rustscrapling_select::text_search::find_by_text | `upstream_selector_parity.rs::find_by_text_first_and_all` | first_match=true（単一結果）を確認。 |
+| method | `Selector.find_by_text@overload:1094` | verified | rustscrapling_select::text_search::find_by_text | `upstream_selector_parity.rs::find_by_text_first_and_all` | first_match=false（全件）を確認。 |
 | method | `Selector.find_similar` | verified | rustscrapling_adaptive::find_similar | `stage2_fixtures.rs::find_results_match_oracle`<br>`stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle` |  |
+| method | `Selector.get` | verified | rustscrapling_select::public_selector::Selector::get | `upstream_selector_parity.rs::get_and_getall_serialise_the_node` | 要素は outer HTML、テキスト結果は文字列。 |
+| method | `Selector.get_all_text` | verified | rustscrapling_select::public_selector::Selector::get_all_text | `upstream_selector_parity.rs::get_all_text_keeps_interleaved_text_nodes`<br>`upstream_selector_parity.rs::get_all_text_keeps_text_after_comment`<br>`upstream_selector_parity.rs::get_all_text_honours_separator_ignore_tags_and_valid_values` | separator/strip/ignore_tags/valid_values と、コメント後ろの tail テキストを確認。 |
+| method | `Selector.getall` | verified | rustscrapling_select::public_selector::Selector::getall | `upstream_selector_parity.rs::get_and_getall_serialise_the_node` | 1要素の Vec を返す。 |
+| method | `Selector.has_class` | verified | rustscrapling_select::public_selector::Selector::has_class | `upstream_selector_parity.rs::has_class_checks_class_tokens` |  |
+| method | `Selector.html_content` | verified | rustscrapling_dom::serialize::outer_html | `upstream_selector_parity.rs::html_content_serialises_like_lxml` | lxml tostring(method="html", with_tail=False) 相当。テキスト/属性エスケープ、void要素、script/style の生テキストを確認。 |
+| method | `Selector.iterancestors` | verified | rustscrapling_select::public_selector::Selector::iterancestors | `upstream_selector_parity.rs::iterancestors_matches_upstream_cases` | 上流 tests/parser/test_ancestor_navigation.py のアサーションを移植。 |
+| method | `Selector.json` | verified | rustscrapling_select::public_selector::Selector::json | `upstream_selector_parity.rs::json_parses_text_and_body` | テキスト選択・raw body の双方を確認。不正 JSON は型付きエラー。 |
+| method | `Selector.next` | verified | rustscrapling_select::public_selector::Selector::next | `upstream_selector_parity.rs::next_and_previous_walk_element_siblings` |  |
+| method | `Selector.parent` | verified | rustscrapling_select::public_selector::Selector::parent | `upstream_selector_parity.rs::parent_children_and_siblings_navigation` | テキスト選択は lxml smart string と同じく直前ノード/コンテナを親にする。 |
+| method | `Selector.path` | verified | rustscrapling_select::public_selector::Selector::path | `upstream_selector_parity.rs::path_lists_ancestors_nearest_first` |  |
+| method | `Selector.prettify` | unsupported | rustscrapling_select::public_selector::Selector::prettify |  | lxml の pretty_print=True 相当の整形出力が未実装。呼ぶと PublicSelectorError::Unsupported を返し、成功を装わない。 |
+| method | `Selector.previous` | verified | rustscrapling_select::public_selector::Selector::previous | `upstream_selector_parity.rs::next_and_previous_walk_element_siblings` |  |
+| method | `Selector.re` | verified | rustscrapling_select::public_selector::Selector::re | `upstream_selector_parity.rs::re_and_re_first_match_upstream_examples` |  |
+| method | `Selector.re_first` | verified | rustscrapling_select::public_selector::Selector::re_first | `upstream_selector_parity.rs::re_and_re_first_match_upstream_examples` |  |
 | method | `Selector.relocate` | verified | rustscrapling_adaptive::relocate | `stage2_fixtures.rs::oracle_database_relocates`<br>`stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle` |  |
+| method | `Selector.relocate@overload:513` | partial | rustscrapling_adaptive::scoring::relocate | `stage2_fixtures.rs::oracle_database_relocates`<br>`stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle` | overload の戻り値型（Selectors / HtmlElement list）の区別は select クレートに無く、適応エンジンと CLI 経由で確認。 |
+| method | `Selector.relocate@overload:518` | partial | rustscrapling_adaptive::scoring::relocate | `stage2_fixtures.rs::oracle_database_relocates`<br>`stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle` | overload の戻り値型（Selectors / HtmlElement list）の区別は select クレートに無く、適応エンジンと CLI 経由で確認。 |
+| method | `Selector.retrieve` | partial | rustscrapling_adaptive::storage::SqliteStorage::retrieve | `stage2_fixtures.rs::oracle_database_relocates` | identifier による取得と relocate まで確認。Selector からの適応エントリは未提供。 |
+| method | `Selector.save` | unsupported | rustscrapling_adaptive::storage::SqliteStorage::save_element |  | 適応ストレージへの保存APIはあるが、Selector 単位の適応エントリ（storage 注入）が select クレートに無く、専用テストも無いため未対応として扱う。 |
+| method | `Selector.siblings` | verified | rustscrapling_select::public_selector::Selector::siblings | `upstream_selector_parity.rs::parent_children_and_siblings_navigation` |  |
+| method | `Selector.tag` | verified | rustscrapling_select::public_selector::Selector::tag | `upstream_selector_parity.rs::tag_and_text_follow_lxml` | テキスト・属性結果は lxml と同じ `#text`。 |
+| method | `Selector.text` | verified | rustscrapling_select::public_selector::Selector::text | `upstream_selector_parity.rs::tag_and_text_follow_lxml` | lxml の `.text`（最初のテキスト子）を返す。TextHandler 自体は別項目。 |
+| method | `Selector.urljoin` | partial | rustscrapling_select::public_selector::urljoin | `upstream_selector_parity.rs::urljoin_resolves_relative_urls` | http(s) の相対解決（ドットセグメント除去）のみ。IDN・既定ポート正規化・query/fragment の全組み合わせは未確認。 |
 | method | `Selector.xpath` | verified | rustscrapling_select::xpath::xpath | `stage1_fixtures.rs::stage1_compat_fixtures` |  |
+| method | `Selectors.__getitem__` | verified | rustscrapling_select::public_selector::Selectors::getitem | `upstream_selector_parity.rs::selectors_index_slice_and_properties` |  |
+| method | `Selectors.__getitem__@overload:1217` | verified | rustscrapling_select::public_selector::Selectors::getitem | `upstream_selector_parity.rs::selectors_index_slice_and_properties` | 整数インデックス（負値含む）。 |
+| method | `Selectors.__getitem__@overload:1221` | verified | rustscrapling_select::public_selector::Selectors::getitem_slice | `upstream_selector_parity.rs::selectors_index_slice_and_properties` | スライス。 |
+| method | `Selectors.css` | verified | rustscrapling_select::public_selector::Selectors::css | `upstream_selector_parity.rs::selectors_css_and_xpath_flatten` | 各要素の結果を平坦化。 |
+| method | `Selectors.filter` | verified | rustscrapling_select::public_selector::Selectors::filter | `upstream_selector_parity.rs::selectors_search_and_filter` | 上流 tests/parser/test_selectors_filter.py のアサーションを移植。 |
+| method | `Selectors.first` | verified | rustscrapling_select::public_selector::Selectors::first | `upstream_selector_parity.rs::selectors_index_slice_and_properties` |  |
+| method | `Selectors.get` | verified | rustscrapling_select::public_selector::Selectors::get | `upstream_selector_parity.rs::selectors_get_and_getall` |  |
+| method | `Selectors.get@overload:1348` | verified | rustscrapling_select::public_selector::Selectors::get | `upstream_selector_parity.rs::selectors_get_and_getall` | 引数無し（None を返し得る）。 |
+| method | `Selectors.get@overload:1351` | verified | rustscrapling_select::public_selector::Selectors::get_or | `upstream_selector_parity.rs::selectors_get_and_getall` | 既定値付き（現状は &str 既定値のみ）。 |
+| method | `Selectors.getall` | verified | rustscrapling_select::public_selector::Selectors::getall | `upstream_selector_parity.rs::selectors_get_and_getall` |  |
+| method | `Selectors.last` | verified | rustscrapling_select::public_selector::Selectors::last | `upstream_selector_parity.rs::selectors_index_slice_and_properties` |  |
+| method | `Selectors.length` | verified | rustscrapling_select::public_selector::Selectors::length | `upstream_selector_parity.rs::selectors_index_slice_and_properties` |  |
+| method | `Selectors.re` | verified | rustscrapling_select::public_selector::Selectors::re | `upstream_selector_parity.rs::selectors_re_and_re_first_flatten` |  |
+| method | `Selectors.re_first` | verified | rustscrapling_select::public_selector::Selectors::re_first | `upstream_selector_parity.rs::selectors_re_and_re_first_flatten` |  |
+| method | `Selectors.search` | verified | rustscrapling_select::public_selector::Selectors::search | `upstream_selector_parity.rs::selectors_search_and_filter` |  |
+| method | `Selectors.xpath` | verified | rustscrapling_select::public_selector::Selectors::xpath | `upstream_selector_parity.rs::selectors_css_and_xpath_flatten` | 各要素の結果を平坦化。 |
+| method | `SelectorsGeneration.generate_css_selector` | verified | rustscrapling_select::generate::generate_css_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。 |
+| method | `SelectorsGeneration.generate_full_css_selector` | verified | rustscrapling_select::generate::generate_full_css_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。 |
+| method | `SelectorsGeneration.generate_full_xpath_selector` | verified | rustscrapling_select::generate::generate_full_xpath_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。 |
+| method | `SelectorsGeneration.generate_xpath_selector` | verified | rustscrapling_select::generate::generate_xpath_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | generate.rs は SelectorsGeneration._general_selection の移植。上流 tests/parser/test_selector_generation.py の期待値を移植し、生成セレクタで再選択できることも確認。 |
+| inherited_method | `Selector.generate_css_selector` | verified | rustscrapling_select::generate::generate_css_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。 |
+| inherited_method | `Selector.generate_full_css_selector` | verified | rustscrapling_select::generate::generate_full_css_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。 |
+| inherited_method | `Selector.generate_full_xpath_selector` | verified | rustscrapling_select::generate::generate_full_xpath_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。 |
+| inherited_method | `Selector.generate_xpath_selector` | verified | rustscrapling_select::generate::generate_xpath_selector | `generate.rs::generation_cases_from_scrapling_tests`<br>`upstream_selector_parity.rs::generated_selectors_keep_id_shortcuts` | SelectorsGeneration から継承する4プロパティ。同じ生成関数とテストで確認。 |

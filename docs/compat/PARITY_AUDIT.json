@@ -839,7 +839,14 @@
       "line": 339,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 229,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -851,7 +858,14 @@
       "line": 395,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 369,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -869,6 +883,12 @@
           "line": 203,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-dom/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 346,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -888,6 +908,18 @@
           "line": 92,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/css.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 296,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 698,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -901,7 +933,14 @@
       "line": 799,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 572,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -913,7 +952,14 @@
       "line": 701,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 493,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -925,7 +971,14 @@
       "line": 427,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 396,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1173,9 +1226,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -1189,7 +1260,14 @@
       "line": 284,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 455,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1201,7 +1279,20 @@
       "line": 476,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 425,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 758,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1213,7 +1304,14 @@
       "line": 379,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 266,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1225,7 +1323,14 @@
       "line": 348,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 241,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1237,7 +1342,14 @@
       "line": 420,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 384,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1249,7 +1361,14 @@
       "line": 924,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 430,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1261,7 +1380,14 @@
       "line": 444,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 408,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1279,6 +1405,12 @@
           "line": 199,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-dom/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 326,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -1292,7 +1424,14 @@
       "line": 438,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 404,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1304,7 +1443,14 @@
       "line": 364,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 257,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1316,7 +1462,14 @@
       "line": 456,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 414,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1328,7 +1481,20 @@
       "line": 940,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1340,7 +1506,20 @@
       "line": 956,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 615,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 714,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1440,7 +1619,14 @@
       "line": 414,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 357,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1452,7 +1638,14 @@
       "line": 265,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 214,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1476,6 +1669,12 @@
           "line": 251,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-dom/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 221,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -1489,7 +1688,20 @@
       "line": 334,
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 275,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 841,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": [],
@@ -1502,6 +1714,18 @@
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 311,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 686,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
         {
           "crate": "rustscrapling-select",
           "line": 839,
@@ -2640,9 +2864,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/core/custom_types.py",
@@ -2654,7 +2896,20 @@
       "line": 115,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 425,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 758,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2664,7 +2919,14 @@
       "line": 121,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 430,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2674,7 +2936,20 @@
       "line": 128,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2684,7 +2959,20 @@
       "line": 139,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2694,7 +2982,20 @@
       "line": 148,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2704,7 +3005,20 @@
       "line": 184,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 615,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 714,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2744,7 +3058,20 @@
       "line": 231,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2754,7 +3081,20 @@
       "line": 249,
       "rust_crate_candidate": "rustscrapling-dom",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 615,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 714,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/core/custom_types.py",
       "status": "unverified",
       "test_ids": []
@@ -2791,9 +3131,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/core/custom_types.py",
@@ -2859,9 +3217,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/core/custom_types.py",
@@ -3141,6 +3517,12 @@
           "source": "crates/rustscrapling-http/src/lib.rs"
         },
         {
+          "crate": "rustscrapling-select",
+          "line": 249,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
           "crate": "rustscrapling-spider",
           "line": 411,
           "qualified_symbol_unknown": true,
@@ -3240,9 +3622,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/fetchers/requests.py",
@@ -3311,9 +3711,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/fetchers/requests.py",
@@ -3424,7 +3842,14 @@
       "line": 265,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 214,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3435,6 +3860,12 @@
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 221,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
         {
           "crate": "rustscrapling-dom",
           "line": 251,
@@ -3457,7 +3888,14 @@
       "line": 284,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 455,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3467,7 +3905,20 @@
       "line": 334,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 275,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 841,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3477,7 +3928,14 @@
       "line": 339,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 229,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3487,7 +3945,14 @@
       "line": 348,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 241,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3498,6 +3963,12 @@
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 249,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
         {
           "crate": "rustscrapling-http",
           "line": 311,
@@ -3520,7 +3991,14 @@
       "line": 364,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 257,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3530,7 +4008,14 @@
       "line": 379,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 266,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3541,6 +4026,12 @@
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 326,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
         {
           "crate": "rustscrapling-dom",
           "line": 199,
@@ -3557,7 +4048,14 @@
       "line": 395,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 369,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3568,6 +4066,12 @@
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 346,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
         {
           "crate": "rustscrapling-dom",
           "line": 203,
@@ -3584,7 +4088,14 @@
       "line": 414,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 357,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3594,7 +4105,14 @@
       "line": 420,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 384,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3604,7 +4122,14 @@
       "line": 427,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 396,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3614,7 +4139,14 @@
       "line": 438,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 404,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3624,7 +4156,14 @@
       "line": 444,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 408,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3634,7 +4173,14 @@
       "line": 456,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 414,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3647,9 +4193,27 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         },
         {
           "crate": "rustscrapling-browser",
@@ -3685,7 +4249,20 @@
       "line": 476,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 425,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 758,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3752,6 +4329,18 @@
           "line": 92,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/css.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 296,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 698,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -3764,6 +4353,18 @@
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 311,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 686,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
         {
           "crate": "rustscrapling-select",
           "line": 839,
@@ -3780,7 +4381,14 @@
       "line": 701,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 493,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3790,7 +4398,14 @@
       "line": 799,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 572,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3827,7 +4442,14 @@
       "line": 924,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 430,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3837,7 +4459,20 @@
       "line": 940,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -3847,7 +4482,20 @@
       "line": 956,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 615,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 714,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4009,6 +4657,18 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-select",
+          "line": 311,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 686,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
           "line": 839,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/xpath.rs"
@@ -4029,6 +4689,18 @@
           "line": 92,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/css.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 296,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 698,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/parser.py",
@@ -4040,7 +4712,20 @@
       "line": 1290,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 584,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 706,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4050,7 +4735,20 @@
       "line": 1308,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 615,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 714,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4060,7 +4758,14 @@
       "line": 1330,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 727,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4070,7 +4775,14 @@
       "line": 1340,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 734,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4083,9 +4795,27 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         },
         {
           "crate": "rustscrapling-browser",
@@ -4124,9 +4854,27 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         },
         {
           "crate": "rustscrapling-browser",
@@ -4165,9 +4913,27 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         },
         {
           "crate": "rustscrapling-browser",
@@ -4203,7 +4969,20 @@
       "line": 1361,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 425,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 758,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4213,7 +4992,14 @@
       "line": 1369,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 665,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4223,7 +5009,14 @@
       "line": 1374,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 669,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4233,7 +5026,14 @@
       "line": 1379,
       "rust_crate_candidate": "rustscrapling-select",
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 661,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        }
+      ],
       "source": "scrapling/parser.py",
       "status": "unverified",
       "test_ids": []
@@ -4453,6 +5253,18 @@
           "line": 169,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-http/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 99,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 656,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/spiders/scheduler.py",
@@ -4571,9 +5383,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/spiders/session.py",
@@ -5110,9 +5940,27 @@
         },
         {
           "crate": "rustscrapling-select",
-          "line": 23,
+          "line": 53,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/lib.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 78,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 421,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
+        },
+        {
+          "crate": "rustscrapling-select",
+          "line": 747,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/public_selector.rs"
         }
       ],
       "source": "scrapling/cli.py",
@@ -5203,7 +6051,14 @@
       "id": "scrapling.core.translator.css_to_xpath",
       "line": 132,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-select",
+          "line": 45,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-select/src/translator.rs"
+        }
+      ],
       "source": "scrapling/core/translator.py",
       "status": "unverified",
       "test_ids": []
