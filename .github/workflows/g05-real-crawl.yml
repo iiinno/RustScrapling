@@ -200,6 +200,56 @@ jobs:
               print(f"- could not read the echo response: {error}")
           print()
           PY
+      - name: "Diagnostic: TLS/HTTP2 fingerprint of each client (tls.peet.ws)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: |
+          # www.w3.org answers 403 (Cloudflare "Just a moment...") to every
+          # Chrome profile and 200 to the Firefox profile. This reports the
+          # fingerprint each client actually presents, so the difference is
+          # measured instead of guessed.
+          echo "### TLS/HTTP2 fingerprint as seen by tls.peet.ws" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" | tee -a "$GITHUB_STEP_SUMMARY"
+          for profile in chrome_147 firefox_135; do
+            printf 'start_urls = ["https://tls.peet.ws/api/all"]\nmax_pages = 1\nmax_depth = 0\n' \
+              > "$RUNNER_TEMP/fp-spec.toml"
+            target/release/rustscrapling crawl "$RUNNER_TEMP/fp-spec.toml" \
+              --out "$RUNNER_TEMP/fp-$profile.ndjson" > /dev/null 2>&1 || true
+          done
+          "$RUNNER_TEMP/upstream-venv/bin/python" - <<'PY' > "$RUNNER_TEMP/fp-upstream.json" 2>/dev/null || true
+          import json
+          from curl_cffi import requests
+          response = requests.get("https://tls.peet.ws/api/all", impersonate="chrome", timeout=30)
+          print(json.dumps(response.json()))
+          PY
+          python3 -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          base = pathlib.Path(os.environ.get("RUNNER_TEMP", "."))
+          def summarize(name, body):
+              try:
+                  data = json.loads(body) if isinstance(body, str) else body
+              except Exception as error:  # noqa: BLE001 - diagnostic output only
+                  print(f"- {name}: could not read the reply ({error})")
+                  return
+              tls = data.get("tls") or {}
+              http2 = data.get("http2") or {}
+              print(f"- **{name}**: ja3 `{tls.get('ja3_hash')}`, ja4 `{tls.get('ja4')}`, "
+                    f"peetprint `{tls.get('peetprint_hash')}`, "
+                    f"akamai-h2 `{http2.get('akamai_fingerprint_hash')}`")
+              print(f"  - http2 settings: {json.dumps(http2.get('sent_frames'))[:300]}")
+              print(f"  - akamai h2: {http2.get('akamai_fingerprint')}"[:400])
+          for profile in ("chrome_147", "firefox_135"):
+              path = base / f"fp-{profile}.ndjson"
+              try:
+                  record = json.loads(path.read_text().splitlines()[0])
+                  summarize(f"Rust {profile}", record.get("content") or "")
+              except Exception as error:  # noqa: BLE001
+                  print(f"- Rust {profile}: no reply ({error})")
+          try:
+              summarize("upstream curl_cffi chrome", (base / "fp-upstream.json").read_text())
+          except Exception as error:  # noqa: BLE001
+              print(f"- upstream: no reply ({error})")
+          print()
+          PY
       - name: "Diagnostic: www.w3.org status per emulation profile (2 URLs, 4 profiles)"
         if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
         run: |
@@ -210,9 +260,9 @@ jobs:
           for profile in default chrome_147 chrome_142 chrome_131 firefox_135; do
             for url in "https://www.w3.org/" "https://www.w3.org/TR/html52/"; do
               if [ "$profile" = default ]; then
-                out="$(target/release/rustscrapling get "$url" --format json 2>/dev/null || true)"
+                out="$(target/release/rustscrapling get "$url" --format json 2>&1 || true)"
               else
-                out="$(target/release/rustscrapling get "$url" --impersonate "$profile" --format json 2>/dev/null || true)"
+                out="$(target/release/rustscrapling get "$url" --impersonate "$profile" --format json 2>&1 || true)"
               fi
               line="$(printf '%s' "$out" | python3 -B -c '
           import json, sys
