@@ -1,7 +1,7 @@
 //! MCP runtime using the integrated HTTP, extraction and CDP libraries.
 //! Every unsupported upstream option is rejected instead of silently ignored.
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -9,8 +9,8 @@ use std::{
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use rustscrapling_browser::{
-    detect_block, BrowserAction, BrowserClient, BrowserPage, ElementState, LaunchOptions,
-    LoadState, MouseButton, NetworkRecord, PageSettings, PointerTarget,
+    detect_block, BrowserAction, BrowserClient, BrowserOriginState, BrowserPage, ElementState,
+    LaunchOptions, LoadState, MouseButton, NetworkRecord, PageSettings, PointerTarget,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
 use rustscrapling_http::{
@@ -19,6 +19,9 @@ use rustscrapling_http::{
 use serde_json::{json, Map, Value};
 use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
+
+use crate::browser_state;
+use crate::session_manager::{AddOptions, SessionManager};
 
 #[derive(Debug)]
 pub struct BackendError {
@@ -29,7 +32,7 @@ pub struct BackendError {
 type Outcome = Result<CallToolResult, BackendError>;
 
 impl BackendError {
-    fn new(kind: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &str, message: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
             message: message.into(),
@@ -72,9 +75,12 @@ struct Session {
     engine: Engine,
 }
 
-const MAX_NETWORK_RECORDS: usize = 128;
-const MAX_NETWORK_BODY_BYTES: usize = 64 * 1024;
-const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 1024 * 1024;
+const MAX_NETWORK_RECORDS: usize = 1000;
+// Upstream keeps up to 1 MiB per body and 20 MiB in total (`_network.py`).
+// The CDP capture layer in `rustscrapling-browser` truncates smaller bodies
+// before they reach this history (see docs/DECISIONS.md D-022).
+const MAX_NETWORK_BODY_BYTES: usize = 1024 * 1024;
+const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 20 * 1024 * 1024;
 // MCP JSON numbers must round-trip safely through JavaScript-based clients.
 const MAX_SAFE_NETWORK_ID: u64 = (1_u64 << 53) - 1;
 
@@ -183,7 +189,8 @@ pub struct NetworkPolicy {
 
 #[derive(Default)]
 pub struct RuntimeBackend {
-    sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
+    /// Upstream `SessionManager`: the process-wide session table.
+    sessions: Mutex<SessionManager<Arc<Mutex<Session>>>>,
     policy: NetworkPolicy,
 }
 impl RuntimeBackend {
@@ -294,7 +301,9 @@ impl RuntimeBackend {
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Mutex<Session>>, BackendError> {
-        self.sessions.lock().await.get(id).cloned().ok_or_else(|| {
+        self.sessions.lock().await.get(id).cloned().map_err(|_| {
+            // Upstream MCP `_get_session` wording; the registry's own
+            // message lists the available IDs for `SessionManager` callers.
             BackendError::new(
                 "session_not_found",
                 format!("Session '{id}' not found. Use list_sessions to see active sessions."),
@@ -315,65 +324,62 @@ impl RuntimeBackend {
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_owned());
         let mut sessions = self.sessions.lock().await;
-        if sessions.contains_key(&id) {
-            return Err(BackendError::new(
-                "duplicate_session",
-                format!("Session '{id}' already exists. Use a different ID or close the existing session first."),
-            ));
-        }
-        sessions.insert(
-            id.clone(),
-            Arc::new(Mutex::new(Session {
-                created_at: chrono::Utc::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
-                settings,
-                engine,
-            })),
-        );
+        // Upstream `SessionManager.add`: duplicate IDs are an error, and the
+        // first registration becomes the default session.
+        sessions
+            .add(
+                id.clone(),
+                Arc::new(Mutex::new(Session {
+                    created_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+                    settings,
+                    engine,
+                })),
+                AddOptions::new(),
+            )
+            .map_err(|_| {
+                BackendError::new(
+                    "duplicate_session",
+                    format!("Session '{id}' already exists. Use a different ID or close the existing session first."),
+                )
+            })?;
         Ok(structured(json!({"session_id":id,"session_type":ty})))
     }
     async fn list_sessions(&self) -> Outcome {
-        let entries: Vec<(String, Arc<Mutex<Session>>)> = self
-            .sessions
-            .lock()
-            .await
+        let sessions = self.sessions.lock().await;
+        let entries: Vec<(String, Arc<Mutex<Session>>)> = sessions
             .iter()
-            .map(|(name, s)| (name.clone(), s.clone()))
+            .map(|(name, session)| (name.to_owned(), Arc::clone(session)))
             .collect();
+        drop(sessions);
         let mut results = Vec::with_capacity(entries.len());
         for (id, entry) in entries {
             let s = entry.lock().await;
             results.push(json!({"session_id":id,"session_type":match s.engine {Engine::Http(_) => "static", _ => "stealthy"},
                 "created_at":s.created_at,"is_alive":true,"settings":s.settings}));
         }
-        // Upstream lists sessions in creation order and wraps the list as
+        // Upstream lists sessions in registration order and wraps the list as
         // `{"result": [...]}` (its declared outputSchema).
-        results.sort_by(|a, b| {
-            (a["created_at"].as_str(), a["session_id"].as_str())
-                .cmp(&(b["created_at"].as_str(), b["session_id"].as_str()))
-        });
         Ok(structured(json!({ "result": results })))
     }
     async fn close_session(&self, args: &Map<String, Value>) -> Outcome {
         let id = required(args, "session_id")?;
         let mut sessions = self.sessions.lock().await;
-        let entry = sessions.get(id).ok_or_else(|| {
-            BackendError::new(
-                "session_not_found",
-                format!("Session '{id}' not found. Use list_sessions to see active sessions."),
-            )
-        })?;
-        if Arc::strong_count(entry) > 1 {
-            return Err(BackendError::new(
-                "session_busy",
-                "Session has active operations; retry after they finish",
-            ));
+        const BUSY: &str = "Session has active operations; retry after they finish";
+        let busy = || BackendError::new("session_busy", BUSY);
+        match sessions.get(id) {
+            Ok(entry) if Arc::strong_count(entry) > 1 => return Err(busy()),
+            Ok(_) => {}
+            Err(_) => {
+                return Err(BackendError::new(
+                    "session_not_found",
+                    format!("Session '{id}' not found. Use list_sessions to see active sessions."),
+                ))
+            }
         }
-        let entry = sessions.remove(id).expect("session checked above");
+        let entry = sessions.pop(id).map_err(|_| busy())?;
         drop(sessions);
-        let session = Arc::try_unwrap(entry)
-            .map_err(|_| BackendError::new("session_busy", "Session has active operations"))?
-            .into_inner();
+        let session = Arc::try_unwrap(entry).map_err(|_| busy())?.into_inner();
         if let Engine::Browser { client, page, .. } = session.engine {
             let closed = (*page).close().await;
             (*client).shutdown().await?;
@@ -382,6 +388,41 @@ impl RuntimeBackend {
         Ok(structured(
             json!({"session_id":id,"message":format!("Session '{id}' closed successfully.")}),
         ))
+    }
+
+    /// Upstream `SessionManager.close()`: close every registered session and
+    /// reset the registry (including its `started` flag).
+    pub async fn close_all_sessions(&self) -> Outcome {
+        let drained = self.sessions.lock().await.drain();
+        let mut closed = Vec::with_capacity(drained.len());
+        let mut failure = None;
+        for (id, entry) in drained {
+            let session = match Arc::try_unwrap(entry) {
+                Ok(session) => session.into_inner(),
+                Err(_) => {
+                    // Keep closing the rest; report the first failure at the end.
+                    failure.get_or_insert_with(|| {
+                        BackendError::new(
+                            "session_busy",
+                            format!("Session '{id}' has active operations"),
+                        )
+                    });
+                    continue;
+                }
+            };
+            if let Engine::Browser { client, page, .. } = session.engine {
+                let closed_page = (*page).close().await;
+                let shutdown = (*client).shutdown().await;
+                if let Err(error) = shutdown.and(closed_page) {
+                    failure.get_or_insert_with(|| error.into());
+                }
+            }
+            closed.push(id);
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(structured(json!({"closed":closed,"count":closed.len()}))),
+        }
     }
 
     async fn open_http(&self, args: &Map<String, Value>) -> Outcome {
@@ -1011,9 +1052,28 @@ impl RuntimeBackend {
                 "Call browser_fetch before saving localStorage state",
             ));
         }
-        client.save_state_file_for_page(page, &path).await?;
+        let mut local_storage_via = "cdp";
+        match client.save_state_file_for_page(page, &path).await {
+            Ok(()) => {}
+            Err(error) if browser_state::storage_domain_unavailable(&error) => {
+                // Obscura v0.2.7 has no `DOMStorage` domain and returns no
+                // storage key for the main frame. Read the active origin's
+                // localStorage through `Runtime.evaluate` instead of failing.
+                let Some((origin, items)) = browser_state::read_local_storage(page).await? else {
+                    return Err(no_local_storage());
+                };
+                let mut state = client.save_state().await?;
+                state.origins.push(BrowserOriginState {
+                    origin,
+                    local_storage: items,
+                });
+                browser_state::write_state(&path, &state)?;
+                local_storage_via = "runtime_evaluate";
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(structured(
-            json!({"saved":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","note":"Only the active top-level origin is saved; IndexedDB is unsupported"}),
+            json!({"saved":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","local_storage_via":local_storage_via,"note":"Only the active top-level origin is saved; IndexedDB is unsupported"}),
         ))
     }
     async fn browser_load_state(&self, args: &Map<String, Value>) -> Outcome {
@@ -1026,9 +1086,56 @@ impl RuntimeBackend {
                 "Expected browser session",
             ));
         };
-        client.restore_state_file_for_page(page, &path).await?;
+        let mut local_storage_via = "cdp";
+        match client.restore_state_file_for_page(page, &path).await {
+            Ok(()) => {}
+            Err(error) if browser_state::storage_domain_unavailable(&error) => {
+                // Same fallback for the restore side: cookies through
+                // `Storage.setCookies`, localStorage through `Runtime.evaluate`.
+                let state = browser_state::read_state(&path)?;
+                if !matches!(state.version, 1 | 2)
+                    || (state.version == 1 && !state.origins.is_empty())
+                {
+                    return Err(BackendError::new(
+                        "invalid_arguments",
+                        "unsupported browser state version",
+                    ));
+                }
+                if state.origins.len() > 1 {
+                    return Err(BackendError::new(
+                        "invalid_arguments",
+                        "only one active top-level origin can be restored",
+                    ));
+                }
+                // Refuse an origin mismatch before any cookie or storage change.
+                if let Some(origin) = state.origins.first() {
+                    let Some(current) = browser_state::read_origin(page).await? else {
+                        return Err(no_local_storage());
+                    };
+                    if current != origin.origin {
+                        return Err(BackendError::new(
+                            "invalid_arguments",
+                            "saved localStorage origin differs from the current page origin",
+                        ));
+                    }
+                }
+                let mut cookies = state.clone();
+                cookies.origins.clear();
+                client.restore_state(&cookies).await?;
+                if let Some(origin) = state.origins.first() {
+                    browser_state::replace_local_storage(
+                        page,
+                        &origin.origin,
+                        &origin.local_storage,
+                    )
+                    .await?;
+                }
+                local_storage_via = "runtime_evaluate";
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(structured(
-            json!({"loaded":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","note":"v1 files restore cookies only; IndexedDB is unsupported; reload page to use restored state"}),
+            json!({"loaded":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","local_storage_via":local_storage_via,"note":"v1 files restore cookies only; IndexedDB is unsupported; reload page to use restored state"}),
         ))
     }
     async fn browser_screenshot(&self, args: &Map<String, Value>) -> Outcome {
@@ -1296,6 +1403,15 @@ fn network_info(id: u64, record: &NetworkRecord) -> Value {
         "resource_type": record.resource_type.as_deref().unwrap_or("other").to_ascii_lowercase(),
         "status": record.status.unwrap_or(0),
     })
+}
+
+/// Upstream `save_state`/`load_state` need an HTTP(S) document; Playwright
+/// reports the same condition for an unopened or non-HTTP page.
+fn no_local_storage() -> BackendError {
+    BackendError::new(
+        "invalid_arguments",
+        "localStorage requires an HTTP(S) top-level page",
+    )
 }
 
 /// State is a credential-bearing file. MCP callers can address only a safe
@@ -2238,41 +2354,52 @@ mod network_tests {
     #[test]
     fn request_ids_never_shift_and_eviction_count_is_exact() {
         let mut history = NetworkHistory::default();
-        for index in 0..140 {
+        // Upstream keeps 1000 records (`_network.py`), so overflow starts at 1001.
+        for index in 0..MAX_NETWORK_RECORDS + 12 {
             history.append([record(index, None)]).unwrap();
         }
-        assert_eq!(history.entries.len(), 128);
+        assert_eq!(history.entries.len(), MAX_NETWORK_RECORDS);
         assert_eq!(history.dropped_count, 12);
         assert_eq!(history.entries.front().unwrap().id, 13);
-        assert_eq!(history.entries.back().unwrap().id, 140);
+        assert_eq!(
+            history.entries.back().unwrap().id,
+            (MAX_NETWORK_RECORDS + 12) as u64
+        );
         assert!(history.get(1).is_none());
         assert_eq!(
             history.get(13).unwrap().request_id.as_deref(),
             Some("cdp-12")
         );
-        history.append([record(140, None)]).unwrap();
+        history
+            .append([record(MAX_NETWORK_RECORDS + 12, None)])
+            .unwrap();
         assert_eq!(history.entries.front().unwrap().id, 14);
-        assert_eq!(history.entries.back().unwrap().id, 141);
+        assert_eq!(
+            history.entries.back().unwrap().id,
+            (MAX_NETWORK_RECORDS + 13) as u64
+        );
         assert_eq!(history.dropped_count, 13);
     }
 
     #[test]
     fn total_body_limit_is_enforced_without_reassigning_ids() {
         let mut history = NetworkHistory::default();
-        for index in 0..20 {
-            history
-                .append([record(index, Some("x".repeat(64 * 1024)))])
-                .unwrap();
+        // A body at the per-record limit is kept; the 20 MiB total is upstream's
+        // `MAX_TOTAL_BODY_BYTES`, so 22 MiB of bodies evicts the oldest two.
+        let body = "x".repeat(MAX_NETWORK_BODY_BYTES);
+        for index in 0..22 {
+            history.append([record(index, Some(body.clone()))]).unwrap();
         }
-        assert_eq!(history.body_bytes, 1024 * 1024);
-        assert_eq!(history.entries.len(), 16);
-        assert_eq!(history.dropped_count, 4);
-        assert_eq!(history.entries.front().unwrap().id, 5);
+        assert_eq!(history.body_bytes, MAX_NETWORK_TOTAL_BODY_BYTES);
+        assert_eq!(history.entries.len(), 20);
+        assert_eq!(history.dropped_count, 2);
+        assert_eq!(history.entries.front().unwrap().id, 3);
         history
-            .append([record(20, Some("x".repeat(MAX_NETWORK_BODY_BYTES + 1)))])
+            .append([record(22, Some("x".repeat(MAX_NETWORK_BODY_BYTES + 1)))])
             .unwrap();
-        assert_eq!(history.body_bytes, 1024 * 1024);
-        assert!(history.get(21).unwrap().body.is_none());
+        assert_eq!(history.entries.len(), 21);
+        assert_eq!(history.body_bytes, MAX_NETWORK_TOTAL_BODY_BYTES);
+        assert!(history.get(23).unwrap().body.is_none());
     }
 
     #[test]
