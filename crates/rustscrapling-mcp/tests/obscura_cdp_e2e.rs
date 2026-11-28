@@ -242,7 +242,11 @@ async fn state_roundtrips_through_runtime_evaluate() {
     )
     .await;
     assert_eq!(seeded.is_error, Some(false), "{seeded:?}");
-    assert!(text(&seeded).contains("obscura_session=private"), "{}", text(&seeded));
+    assert!(
+        text(&seeded).contains("obscura_session=private"),
+        "{}",
+        text(&seeded)
+    );
 
     let saved = call(
         &handler,
@@ -305,7 +309,11 @@ async fn state_roundtrips_through_runtime_evaluate() {
     )
     .await;
     assert_eq!(changed.is_error, Some(false), "{changed:?}");
-    assert!(text(&changed).contains("changed-token"), "{}", text(&changed));
+    assert!(
+        text(&changed).contains("changed-token"),
+        "{}",
+        text(&changed)
+    );
 
     let loaded = call(
         &handler,

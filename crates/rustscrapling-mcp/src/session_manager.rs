@@ -190,13 +190,13 @@ impl<S> SessionManager<S> {
     }
 
     /// Upstream `fetch()`'s first line: `request.sid` if set, else the default.
-    pub fn resolve(&self, id: Option<&str>) -> Result<(&str, &S), SessionManagerError> {
+    pub fn resolve(&self, id: Option<&str>) -> Result<(String, &S), SessionManagerError> {
         let id = match id {
             Some(id) => id,
             None => self.default_session_id()?,
         };
         let session = self.get(id)?;
-        Ok((id, session))
+        Ok((id.to_owned(), session))
     }
 
     pub fn is_lazy(&self, id: &str) -> bool {
@@ -272,7 +272,9 @@ mod tests {
         assert_eq!(manager.default_session_id(), Ok("one"));
         manager.pop("one").unwrap();
         assert_eq!(manager.default_session_id(), Ok("two"));
-        manager.add("three", 3, AddOptions::new().as_default()).unwrap();
+        manager
+            .add("three", 3, AddOptions::new().as_default())
+            .unwrap();
         assert_eq!(manager.default_session_id(), Ok("three"));
     }
 

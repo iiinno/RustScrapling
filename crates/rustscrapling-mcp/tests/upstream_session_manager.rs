@@ -100,8 +100,10 @@ fn session_manager_registers_defaults_looks_up_and_pops() {
     );
 
     // fetch()'s `request.sid or default_session_id` resolution.
-    assert_eq!(manager.resolve(Some("beta")), Ok(("beta", &2)));
-    assert_eq!(manager.resolve(None), Ok(("gamma", &3)));
+    let (id, session) = manager.resolve(Some("beta")).unwrap();
+    assert_eq!((id.as_str(), session), ("beta", &2));
+    let (id, session) = manager.resolve(None).unwrap();
+    assert_eq!((id.as_str(), session), ("gamma", &3));
 
     // pop() returns the session and moves the default to the next registration.
     assert_eq!(manager.pop("gamma"), Ok(3));
@@ -165,7 +167,12 @@ async fn close_all_sessions_empties_the_registry() {
     let backend = Arc::new(RuntimeBackend::new());
     let handler = RustScraplingMcp::with_backend(Arc::clone(&backend));
     for id in ["alpha", "beta"] {
-        let opened = call(&handler, "open_request_session", json!({ "session_id": id })).await;
+        let opened = call(
+            &handler,
+            "open_request_session",
+            json!({ "session_id": id }),
+        )
+        .await;
         assert_eq!(opened.is_error, Some(false), "{opened:?}");
     }
     let closed = backend.close_all_sessions().await.expect("close all");
@@ -182,7 +189,12 @@ async fn close_all_sessions_empties_the_registry() {
     assert_eq!(again.structured_content.unwrap()["count"], json!(0));
 
     // The registry still works after close(): start-then-close is not one-shot.
-    let reopened = call(&handler, "open_request_session", json!({ "session_id": "gamma" })).await;
+    let reopened = call(
+        &handler,
+        "open_request_session",
+        json!({ "session_id": "gamma" }),
+    )
+    .await;
     assert_eq!(reopened.is_error, Some(false), "{reopened:?}");
     call(&handler, "close_session", json!({ "session_id": "gamma" })).await;
 }
@@ -193,7 +205,12 @@ async fn close_all_sessions_empties_the_registry() {
 async fn mcp_sessions_keep_registration_order_and_typed_lookups() {
     let handler = RustScraplingMcp::default();
     for id in ["zeta", "alpha", "mike"] {
-        let opened = call(&handler, "open_request_session", json!({ "session_id": id })).await;
+        let opened = call(
+            &handler,
+            "open_request_session",
+            json!({ "session_id": id }),
+        )
+        .await;
         assert_eq!(opened.is_error, Some(false), "{opened:?}");
     }
     let listed = call(&handler, "list_sessions", json!({})).await;
@@ -212,7 +229,11 @@ async fn mcp_sessions_keep_registration_order_and_typed_lookups() {
     )
     .await;
     assert_eq!(error_kind(&missing), "session_not_found");
-    assert!(text(&missing).contains("list_sessions"), "{}", text(&missing));
+    assert!(
+        text(&missing).contains("list_sessions"),
+        "{}",
+        text(&missing)
+    );
     for id in ["zeta", "alpha", "mike"] {
         call(&handler, "close_session", json!({ "session_id": id })).await;
     }
@@ -316,7 +337,10 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
     )
     .await;
     assert_eq!(saved.is_error, Some(false), "{saved:?}");
-    assert_eq!(saved.structured_content.unwrap()["local_storage_via"], json!("cdp"));
+    assert_eq!(
+        saved.structured_content.unwrap()["local_storage_via"],
+        json!("cdp")
+    );
     let written = std::fs::read_to_string(dir.join("chrome.json")).expect("state file");
     assert!(written.contains("initial-token"), "{written}");
     assert!(written.contains("state_session"), "{written}");
@@ -338,7 +362,11 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
     )
     .await;
     assert_eq!(changed.is_error, Some(false), "{changed:?}");
-    assert!(text(&changed).contains("changed-token"), "{}", text(&changed));
+    assert!(
+        text(&changed).contains("changed-token"),
+        "{}",
+        text(&changed)
+    );
 
     let loaded = call(
         &handler,
@@ -347,7 +375,10 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
     )
     .await;
     assert_eq!(loaded.is_error, Some(false), "{loaded:?}");
-    assert_eq!(loaded.structured_content.unwrap()["local_storage_via"], json!("cdp"));
+    assert_eq!(
+        loaded.structured_content.unwrap()["local_storage_via"],
+        json!("cdp")
+    );
     let restored = call(
         &handler,
         "browser_evaluate",

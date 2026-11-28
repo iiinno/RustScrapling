@@ -9999,7 +9999,7 @@
       "test_ids": []
     }
   ],
-  "rust_backend_sha256": "69e58b14b9ed68751c51ab06ea3825d7d1b54fa461269a0c3a28e1748f42ee27",
+  "rust_backend_sha256": "f0d441c962869dec28416ab2a33c6b35ed226f46e6ba6fae2bef300ab40dcb52",
   "rust_catalog_sha256": "e0eebf4fc8388e22903f11a0963b0bdd09b6dd6f91f3f1b5972b1fd35fbbca3c",
   "schema_version": 1,
   "unrecognized_executor_action_branches": [],

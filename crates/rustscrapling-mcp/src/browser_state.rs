@@ -162,7 +162,7 @@ pub(crate) fn read_state(path: &Path) -> Result<BrowserState, BackendError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc_o_nofollow());
     }
-    let mut file = options.open(path).map_err(state_io)?;
+    let file = options.open(path).map_err(state_io)?;
     if !file.metadata().map_err(state_io)?.is_file() {
         return Err(BackendError::new(
             "invalid_arguments",
@@ -170,10 +170,8 @@ pub(crate) fn read_state(path: &Path) -> Result<BrowserState, BackendError> {
         ));
     }
     let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_STATE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(state_io)?;
+    let mut limited = file.take(MAX_STATE_BYTES as u64 + 1);
+    limited.read_to_end(&mut bytes).map_err(state_io)?;
     if bytes.len() > MAX_STATE_BYTES {
         return Err(BackendError::new(
             "invalid_arguments",

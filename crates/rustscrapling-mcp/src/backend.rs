@@ -301,19 +301,14 @@ impl RuntimeBackend {
     }
 
     async fn session(&self, id: &str) -> Result<Arc<Mutex<Session>>, BackendError> {
-        self.sessions
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .map_err(|_| {
-                // Upstream MCP `_get_session` wording; the registry's own
-                // message lists the available IDs for `SessionManager` callers.
-                BackendError::new(
-                    "session_not_found",
-                    format!("Session '{id}' not found. Use list_sessions to see active sessions."),
-                )
-            })
+        self.sessions.lock().await.get(id).cloned().map_err(|_| {
+            // Upstream MCP `_get_session` wording; the registry's own
+            // message lists the available IDs for `SessionManager` callers.
+            BackendError::new(
+                "session_not_found",
+                format!("Session '{id}' not found. Use list_sessions to see active sessions."),
+            )
+        })
     }
     async fn add_session(
         &self,
