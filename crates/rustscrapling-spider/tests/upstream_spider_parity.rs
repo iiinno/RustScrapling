@@ -1506,7 +1506,9 @@ impl Loopback {
 
     fn hits(&self, path: &str) -> usize {
         let seen = self.seen.lock().unwrap();
-        seen.iter().filter(|request| request.as_str() == path).count()
+        seen.iter()
+            .filter(|request| request.as_str() == path)
+            .count()
     }
 
     /// Wait until `path` was requested at least `count` times.
@@ -1658,7 +1660,9 @@ async fn forced_stop_keeps_inflight_requests_for_the_next_run() {
     assert_eq!(server.wait_for("/fast", 1), 1);
     assert_eq!(summary.successful, 1);
 
-    let resumed = crawl(&spec, Arc::clone(&fetcher), |_| Ok(())).await.unwrap();
+    let resumed = crawl(&spec, Arc::clone(&fetcher), |_| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(
         server.wait_for("/slow", 2),
         2,
