@@ -24,6 +24,11 @@ jobs:
           ref: 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0
           path: upstream-scrapling
           persist-credentials: false
+      - name: Reject leftover merge conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<<|>>>>>>>) ' -- . ':!*.lock'; then
+            echo "::error::merge conflict markers found"; exit 1
+          fi
       - name: Run dependency-free source inventory regression tests
         run: python3 -m unittest discover -s tests -p test_m0_inventory.py -v
       - name: Ensure pinned upstream inventory is reproducible
