@@ -226,12 +226,13 @@ async fn redirects_to_rebound_names_are_refused_before_connecting() {
 #[tokio::test]
 async fn clients_without_the_policy_do_not_pin_or_check() {
     let dns = RebindingDns::new(vec![socket("127.0.0.1", 9)]);
+    let resolver: Arc<dyn DestinationResolver> = Arc::clone(&dns);
     let client = HttpClient::new(HttpOptions {
         direct: true,
         impersonate: None,
         retries: 0,
         follow_redirects: false,
-        destination_resolver: Some(Arc::clone(&dns)),
+        destination_resolver: Some(resolver),
         ..HttpOptions::default()
     })
     .unwrap();
