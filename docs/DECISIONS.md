@@ -126,7 +126,6 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 手順：このPCではcargoを実行しないため、`lock/**` ブランチと `.github/workflows/lock-update.yml` でCIにCargo.lockを更新させる。
 - 戻し方：ci.ymlの `--ignore` を外す。
 
-<<<<<<< HEAD
 ## D-017 `timezone_id`は適用結果を読み戻して確認する（2026-11-28、agent/session）
 
 - 問題：ブラウザ層の既定はObscura v0.2.7。`obscura-cdp`の`emulation`ドメインは`setTimezoneOverride`を`Ok({})`で返して何もしないため、`timezone_id`指定が成功したように見えていた（同じく`setFocusEmulationEnabled`もno-op）。
@@ -134,7 +133,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 互換影響：Obscuraで`timezone_id`を渡すと、以前は無言で無視されたが今後はtyped error。Chromeでは従来どおり適用される。`Runtime.enable`は送らない。
 - 証拠：`crates/rustscrapling-browser/tests/upstream_session_parity.rs`（Obscura/Chromeで読み戻し、Obscuraのtyped error）、`crates/rustscrapling-mcp/tests/upstream_session_parity.rs`（`browser_open`の`browser_protocol`）。
 - 戻し方：`verify_timezone`呼び出しと`resolved_timezone`を外す。
-=======
+
 ## D-018 実在ページでのG-07評価と、chrome判定・一覧ページ選択の修正（2026-11-28、`agent/extract`）
 
 - 問題：G-07は自作8ページでしか測っておらず、実在ページでの本文欠落を検出できなかった。ライセンスを確認した45ページ（Wikipedia/ポータル・Python/Rustドキュメント・MDN・RFC・PyPI・政府サイト等）で本家`main_content_only`と比較したところ、Rust独自抽出は次の4種で95%を下回った。
@@ -154,4 +153,3 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - `<html>`のclassがchrome語を含むページ（mdBookの`sidebar-visible`、MediaWikiの`...-sidebar`）では`has_excluded_ancestor`が全候補を除外し`<body>`フォールバックになる。保持率は高いが抽出範囲はページ全体になる。
   - 外部CSSで隠した要素は判定できない（名前・属性・インラインstyleで分かる範囲のみ）。
 - 戻し方：`best_content_node`の一覧判定ブロック、`sanitize::chrome_names`、`aside`の条件を削除し、`bench/eval_extraction.py`の`--real`を外す。
->>>>>>> agent/extract
