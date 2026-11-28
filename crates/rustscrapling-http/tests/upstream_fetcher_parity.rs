@@ -133,12 +133,9 @@ async fn verbs_and_arguments_match_the_upstream_fetcher() {
     .unwrap();
     assert_eq!(response.status, 200);
 
-    let response = Fetcher::put(
-        &format!("{base}/put"),
-        RequestArgs::text_body("a=1&a=2"),
-    )
-    .await
-    .unwrap();
+    let response = Fetcher::put(&format!("{base}/put"), RequestArgs::text_body("a=1&a=2"))
+        .await
+        .unwrap();
     assert_eq!(response.status, 200);
 
     let response = Fetcher::delete(&format!("{base}/delete"), RequestArgs::default())
@@ -264,7 +261,10 @@ fn parser_config_matches_configure_and_display_config() {
     assert_eq!(display.remove("huge_tree"), Some(json!(true)));
     assert_eq!(display.remove("keep_comments"), Some(json!(false)));
     assert_eq!(display.remove("adaptive"), Some(json!(false)));
-    assert_eq!(display.remove("storage"), Some(json!("SQLiteStorageSystem")));
+    assert_eq!(
+        display.remove("storage"),
+        Some(json!("SQLiteStorageSystem"))
+    );
     assert_eq!(display.remove("storage_args"), Some(json!(null)));
     assert_eq!(display.remove("adaptive_domain"), Some(json!("")));
 
@@ -277,7 +277,10 @@ fn parser_config_matches_configure_and_display_config() {
     config.configure_many(kwargs).unwrap();
     assert_eq!(config.display_config()["adaptive"], json!(true));
     assert_eq!(config.display_config()["keep_comments"], json!(true));
-    assert_eq!(config.display_config()["adaptive_domain"], json!("configured.test"));
+    assert_eq!(
+        config.display_config()["adaptive_domain"],
+        json!("configured.test")
+    );
     assert_eq!(config.response_url("https://real.test/"), "configured.test");
 
     assert!(matches!(
@@ -306,7 +309,9 @@ async fn stealthy_headers_add_the_google_referer_and_keep_request_overrides() {
         ..FetcherConfig::default()
     };
     let args = RequestArgs::default().with_header("x-session", "two");
-    Fetcher::send("GET", &base, args, config.clone()).await.unwrap();
+    Fetcher::send("GET", &base, args, config.clone())
+        .await
+        .unwrap();
 
     let stealthy = RequestArgs::default().without_stealthy_headers();
     Fetcher::send("GET", &base, stealthy, config).await.unwrap();

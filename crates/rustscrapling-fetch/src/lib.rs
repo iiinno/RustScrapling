@@ -21,7 +21,7 @@ pub type BrowserFuture<'a> =
 
 pub mod response;
 
-pub use response::{Selected, Response, ResponseError, ResponseInit};
+pub use response::{Response, ResponseError, ResponseInit, Selected};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {

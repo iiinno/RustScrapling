@@ -26,7 +26,8 @@
 //!   an impersonation profile is selected.
 
 use crate::{
-    ErrorKind, HttpClient, HttpError, HttpOptions, HttpRequest, HttpResponse, Protocol, ProxyRotator,
+    ErrorKind, HttpClient, HttpError, HttpOptions, HttpRequest, HttpResponse, Protocol,
+    ProxyRotator,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -305,10 +306,12 @@ impl ParserConfig {
 }
 
 fn as_bool(key: &str, value: &Value) -> Result<bool, ParserConfigError> {
-    value.as_bool().ok_or_else(|| ParserConfigError::InvalidValue {
-        key: key.into(),
-        expected: "a boolean",
-    })
+    value
+        .as_bool()
+        .ok_or_else(|| ParserConfigError::InvalidValue {
+            key: key.into(),
+            expected: "a boolean",
+        })
 }
 
 fn as_opt_bool(key: &str, value: &Value) -> Result<Option<bool>, ParserConfigError> {
@@ -356,11 +359,7 @@ fn as_storage_args(
 
 /// The deprecation message of the pre-0.2.99 `BaseFetcher.__init__`, which does
 /// nothing else. `Fetcher(*args, **kwargs)` upstream therefore only logs this.
-pub fn legacy_init_warning(
-    class: &str,
-    args: &[String],
-    kwargs: &[(String, String)],
-) -> String {
+pub fn legacy_init_warning(class: &str, args: &[String], kwargs: &[(String, String)]) -> String {
     let mut args_str = args.join(", ");
     if !args_str.is_empty() {
         args_str.push_str(", ");
@@ -497,9 +496,7 @@ impl FetcherConfig {
                 "client certificates (cert=) are not supported by this client",
             ));
         }
-        if self.proxy_rotator.is_some()
-            && (self.proxy.is_some() || !self.proxies.is_empty())
-        {
+        if self.proxy_rotator.is_some() && (self.proxy.is_some() || !self.proxies.is_empty()) {
             return Err(HttpError::new(
                 ErrorKind::InvalidRequest,
                 "Cannot use 'proxy_rotator' together with 'proxy' or 'proxies'. \
@@ -514,7 +511,10 @@ impl FetcherConfig {
         }
         let mut proxies = BTreeMap::new();
         for (scheme, url) in &self.proxies {
-            proxies.insert(scheme.clone(), with_proxy_auth(url, self.proxy_auth.as_ref()));
+            proxies.insert(
+                scheme.clone(),
+                with_proxy_auth(url, self.proxy_auth.as_ref()),
+            );
         }
         let proxy = self
             .proxy
@@ -813,11 +813,10 @@ mod tests {
             ("opt".to_string(), FormValue::None),
             ("a b".to_string(), FormValue::from("x y")),
         ];
-        let decoded: Vec<(String, String)> = url::form_urlencoded::parse(
-            encode_form(&pairs).as_bytes(),
-        )
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
+        let decoded: Vec<(String, String)> =
+            url::form_urlencoded::parse(encode_form(&pairs).as_bytes())
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
         assert_eq!(
             decoded,
             vec![

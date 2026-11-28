@@ -97,7 +97,13 @@ const NESTED: &str = r#"
 "#;
 
 fn page() -> Response {
-    Response::new(ResponseInit::new("https://example.com", PAGE.as_bytes(), 200, "OK")).unwrap()
+    Response::new(ResponseInit::new(
+        "https://example.com",
+        PAGE.as_bytes(),
+        200,
+        "OK",
+    ))
+    .unwrap()
 }
 
 fn element(items: &[Selected], index: usize) -> &Response {
@@ -319,10 +325,7 @@ fn iterancestors_order_matches_upstream() {
     );
     assert!(tags.contains(&"body"));
     assert!(tags.contains(&"html"));
-    assert_eq!(
-        target.iterancestors()[0].attribute("id"),
-        Some("level4")
-    );
+    assert_eq!(target.iterancestors()[0].attribute("id"), Some("level4"));
 
     let card = target
         .find_ancestor(|ancestor| ancestor.has_class("card"))
@@ -331,7 +334,12 @@ fn iterancestors_order_matches_upstream() {
     assert!(target
         .find_ancestor(|ancestor| ancestor.has_class("nonexistent-class"))
         .is_none());
-    assert_eq!(target.find_ancestor(|_| true).map(|ancestor| ancestor.tag()), Some("p"));
+    assert_eq!(
+        target
+            .find_ancestor(|_| true)
+            .map(|ancestor| ancestor.tag()),
+        Some("p")
+    );
 }
 
 #[test]
@@ -355,7 +363,11 @@ fn generated_selectors_round_trip() {
     assert_eq!(element(&selected, 0).text(), "Hello");
 
     let xpath_full = target.generate_full_xpath_selector().unwrap();
-    assert_eq!(xpath_full.matches("@id='target'").count(), 1, "{xpath_full}");
+    assert_eq!(
+        xpath_full.matches("@id='target'").count(),
+        1,
+        "{xpath_full}"
+    );
     assert_eq!(xpath_full.matches("@id='main'").count(), 1, "{xpath_full}");
     let selected = page.xpath(&xpath_full).unwrap();
     assert_eq!(selected.len(), 1);
@@ -365,7 +377,8 @@ fn generated_selectors_round_trip() {
     assert!(!target.generate_xpath_selector().unwrap().is_empty());
 
     // test_full_path_selector_mixed_id_and_no_id
-    let html = r#"<html><body><div id="wrapper"><section><p>Text</p></section></div></body></html>"#;
+    let html =
+        r#"<html><body><div id="wrapper"><section><p>Text</p></section></div></body></html>"#;
     let page = Response::new(ResponseInit::new(
         "https://example.com",
         html.as_bytes(),
@@ -374,9 +387,7 @@ fn generated_selectors_round_trip() {
     ))
     .unwrap();
     let paragraph = page.css("p").unwrap();
-    let css_full = element(&paragraph, 0)
-        .generate_full_css_selector()
-        .unwrap();
+    let css_full = element(&paragraph, 0).generate_full_css_selector().unwrap();
     assert!(css_full.contains("#wrapper"), "{css_full}");
     assert_eq!(page.css(&css_full).unwrap().len(), 1);
 }
@@ -466,8 +477,7 @@ fn the_declared_charset_decodes_accented_text() {
         attempts: 1,
         http3_attempted: false,
     };
-    let response =
-        Response::from_http("GET", &body, Vec::new(), &ParserConfig::default()).unwrap();
+    let response = Response::from_http("GET", &body, Vec::new(), &ParserConfig::default()).unwrap();
     assert_eq!(response.encoding, "iso-8859-15");
     assert_eq!(response.get_all_text(AllTextOptions::default()), "Bürger");
 }
@@ -486,8 +496,7 @@ fn cookies_come_from_set_cookie_headers() {
         attempts: 1,
         http3_attempted: false,
     };
-    let response =
-        Response::from_http("GET", &body, Vec::new(), &ParserConfig::default()).unwrap();
+    let response = Response::from_http("GET", &body, Vec::new(), &ParserConfig::default()).unwrap();
     assert_eq!(
         response.cookies,
         vec![
