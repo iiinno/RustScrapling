@@ -43,7 +43,7 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let cookies = Arc::new(Mutex::new(vec![
-        json!({"name":"sid","value":"initial","domain":"example.test","path":"/"}),
+        json!({"name":"sid","value":"initial","domain":"example.test","path":"/","expires":-1,"size":12,"session":true,"priority":"Medium"}),
     ]));
     let local_storage = Arc::new(Mutex::new(vec![
         ("token".to_owned(), "sensitive-initial".to_owned()),
@@ -211,7 +211,7 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
                 }
                 "DOMStorage.getDOMStorageItems" => {
                     let key = params["storageId"]["storageKey"].as_str().unwrap();
-                    assert_eq!(params["storageId"]["isLocalStorage"], true);
+                    assert_eq!(params["storageId"]["isLocalStorage"].as_bool(), Some(true));
                     if key == "http://example.test/" {
                         json!({"entries":*server_local_storage.lock().await})
                     } else {
@@ -429,6 +429,11 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
     // Playwright's shape: cookies + origins[].localStorage, no Rust-only field.
     assert!(first.get("version").is_none(), "{first}");
     assert_eq!(first["cookies"][0]["name"], "sid");
+    assert_eq!(first["cookies"][0]["expires"], -1);
+    // Playwright's cookie shape: CDP-only fields are not carried over.
+    for field in ["size", "session", "priority", "sourceScheme"] {
+        assert!(first["cookies"][0].get(field).is_none(), "{field}: {first}");
+    }
     assert_eq!(first["origins"][0]["origin"], "http://example.test");
     let items = first["origins"][0]["localStorage"].as_array().unwrap();
     assert!(

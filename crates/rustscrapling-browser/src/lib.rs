@@ -1190,12 +1190,13 @@ impl BrowserClient {
             .connection
             .send("Storage.getCookies", json!({}), None)
             .await?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .map(|cookies| cookies.iter().map(playwright_cookie).collect())
+            .unwrap_or_default();
         Ok(BrowserState {
-            cookies: result
-                .get("cookies")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+            cookies,
             origins: Vec::new(),
         })
     }
@@ -1559,6 +1560,29 @@ pub fn check_cdp_endpoint(endpoint: &str, allowed_hosts: Option<&str>) -> Result
             "cdp_url host {host} is not loopback; add it to RUSTSCRAPLING_CDP_ALLOWED_HOSTS to allow it"
         ))
     }
+}
+
+/// Playwright's `Cookie` shape. CDP adds `size`, `session`, `priority`,
+/// `sameParty`, `sourceScheme` and `sourcePort`; upstream's `storage_state`
+/// writes none of them, and `partitionKey` is the top-level site as a string
+/// rather than CDP's object.
+fn playwright_cookie(cookie: &Value) -> Value {
+    let mut normalized = serde_json::Map::new();
+    for field in [
+        "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite",
+    ] {
+        if let Some(value) = cookie.get(field) {
+            normalized.insert(field.to_owned(), value.clone());
+        }
+    }
+    if let Some(top_level_site) = cookie
+        .get("partitionKey")
+        .and_then(|partition| partition.get("topLevelSite"))
+        .and_then(Value::as_str)
+    {
+        normalized.insert("partitionKey".to_owned(), json!(top_level_site));
+    }
+    Value::Object(normalized)
 }
 
 impl Drop for BrowserClient {
@@ -2400,8 +2424,14 @@ impl BrowserPage {
         outcome
     }
 
-    /// This origin's IndexedDB in Playwright's shape. CDP has no IndexedDB
-    /// domain, so this is the same in-page mechanism Playwright uses.
+    /// This origin's IndexedDB in Playwright's shape.
+    ///
+    /// Chrome's experimental CDP `IndexedDB` domain can enumerate a database
+    /// (`requestDatabaseNames`/`requestDatabase`/`requestData`) but has no
+    /// command that writes a record, and `requestData` hands back
+    /// `Runtime.RemoteObject` values. Collection and restore therefore both run
+    /// through the page's own IndexedDB API, which is also what Playwright's
+    /// injected storage script does.
     async fn collect_indexed_db(&self) -> Result<Vec<Value>, BrowserError> {
         let value = self
             .evaluate_expression(state::INDEXED_DB_COLLECT_SCRIPT, None, true)
