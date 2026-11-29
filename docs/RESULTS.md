@@ -583,3 +583,12 @@ G-10の合格条件は24時間連続。hosted runnerの6時間上限のため本
 - `convert_response`はPlan 1.2のScrapy対象外に合わせunsupported(`scrapling_response`と一貫)。
 - **D-035**: verified基準の明文化、状態ファイル/URL伏字/CfT/IPython/fingerprintの差分承認、認証付きproxyとIndexedDBの実装判断、`init_script`実装判断、`page_action`/`page_setup`対象外判断を記録。
 - 残りはpartial 22件(W2 parser・W3 browser/MCP・W4設計へ分割済み。仕分けは`_workspace/agent-kit/reports/partial-survey/report.md`)。
+
+## 2026-11-30 W5: セキュリティレビューとG-01完成(verified 387/394、partial 0)
+
+- **W5セキュリティレビュー(GLM 5.3、high 0/medium 2/low 5)**: `_workspace/agent-kit/reports/w5-security-review/report.md`。指摘は全対応:
+  - M-1(THREAT_MODEL陳腐化): IndexedDB実装・認証付きproxy実装へ更新。uidゲートの再試行は参照ミス時のみに限定(`PeerGate`の3値化)。
+  - M-2(ローカル文書タブの外部送信ゼロに直接証拠なし): モックCDPでabort分岐を実行(`failRequest` 6件固定、破壊確認で`left:0/right:6`で落ちることを実証)、実Chrome E2Eで要求行カウント=不増を固定(`agent/w5-medium`)。
+  - low(資格情報proxy×ガード拒否・`Fetch`非有効化・非HTML本文の厳格decode): 試験追加と、非HTMLを寛容decodeへ(上流`convertor.py`の規則に一致、`agent/u3-binary`)。
+- **EVIDENCE最終状態: verified 387 / partial 0 / unsupported 7(全てPlan 1.2対象外・D-035記録) / unmapped 0**。第2〜5波の全実装単位(21単位・子エージェント22本)を統合。
+- G-01を**PASS判定**(所有者委任判断、基準はD-035に明文化)。台帳の他ゲートはG-10(24h soak実行中)を残しPASS。
