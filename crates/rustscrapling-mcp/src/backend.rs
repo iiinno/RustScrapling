@@ -2,7 +2,7 @@
 //! Every unsupported upstream option is rejected instead of silently ignored.
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -981,9 +981,9 @@ impl RuntimeBackend {
     async fn launch_chrome(
         &self,
         args: &Map<String, Value>,
-        path: &PathBuf,
+        path: &Path,
     ) -> Result<BrowserClient, BackendError> {
-        let mut launch = LaunchOptions::new(path.clone());
+        let mut launch = LaunchOptions::new(path.to_path_buf());
         launch.headless = opt_bool(args, "headless", true)?;
         if self.policy.block_private {
             launch.net_guard = Some(self.browser_net_guard());
@@ -1037,7 +1037,7 @@ impl RuntimeBackend {
     async fn launch_obscura(
         &self,
         args: &Map<String, Value>,
-        path: &PathBuf,
+        path: &Path,
     ) -> Result<BrowserClient, BackendError> {
         for key in ["block_webrtc", "allow_webgl", "hide_canvas", "real_chrome"] {
             if args.get(key).is_some_and(|value| !value.is_null()) {
@@ -1049,7 +1049,7 @@ impl RuntimeBackend {
                 ));
             }
         }
-        let mut launch = ObscuraOptions::new(path.clone());
+        let mut launch = ObscuraOptions::new(path.to_path_buf());
         match args.get("proxy").filter(|value| !value.is_null()) {
             None => {}
             Some(Value::String(proxy)) => launch.proxy = Some(proxy.clone()),
