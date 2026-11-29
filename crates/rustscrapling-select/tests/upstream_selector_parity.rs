@@ -320,11 +320,24 @@ fn body_returns_the_attached_raw_body() {
 // -------------------------------------------------------------- prettify
 
 #[test]
-fn prettify_reports_unsupported() {
+fn prettify_returns_the_lxml_html_dump() {
+    // Expected value from the pinned upstream call
+    // (`tostring(root, encoding="utf-8", pretty_print=True, method="html",
+    // with_tail=False).strip()`, lxml 6.2.0 / libxml2 2.14.6).
     let dom = parse("<div><p>x</p></div>");
-    let pretty = first(&dom, "div").prettify();
-    assert!(matches!(pretty, Err(PublicSelectorError::Unsupported(_))));
+    assert_eq!(
+        first(&dom, "div").prettify().unwrap(),
+        "<div><p>x</p></div>"
+    );
     assert_eq!(first(&dom, "p::text").prettify().unwrap(), "x");
+
+    // Blocks with several element children get libxml2's formatting newlines
+    // (and none of lxml's indentation: the HTML printer only breaks lines).
+    let dom = parse("<div><p>a</p><p>b</p></div>");
+    assert_eq!(
+        first(&dom, "div").prettify().unwrap(),
+        "<div>\n<p>a</p>\n<p>b</p>\n</div>"
+    );
 }
 
 // ------------------------------------------------------------- has_class

@@ -623,9 +623,44 @@ fn get_serialises_elements_like_upstream() {
     let headings = list.css("h3").unwrap();
     assert_eq!(element(&headings, 0).get(), "<h3>Product 1</h3>");
 
-    // prettify needs lxml's pretty printer and says so instead of faking it.
-    let pretty = list.prettify();
-    assert!(matches!(pretty, Err(ResponseError::Unsupported(_))));
+    // prettify is lxml's `pretty_print=True` dump: the source indentation is
+    // part of the parsed text nodes, so only the printer's own newlines are
+    // asserted here; the exact string is covered by
+    // `prettify_serialises_a_compact_page_like_lxml` and by
+    // `rustscrapling-select`'s prettify fixture.
+    let pretty = list.prettify().expect("prettify");
+    assert!(
+        pretty.starts_with("<div class=\"product-list\">"),
+        "{pretty}"
+    );
+    assert!(pretty.contains("<h3>Product 1</h3>"), "{pretty}");
+    assert!(pretty.ends_with("</div>"), "{pretty}");
+    assert!(pretty.contains('\n'), "{pretty}");
+    assert_ne!(pretty, outer);
+}
+
+#[test]
+fn prettify_serialises_a_compact_page_like_lxml() {
+    // Expected value from the pinned upstream call
+    // (`tostring(root, encoding="utf-8", pretty_print=True, method="html",
+    // with_tail=False).strip()` with lxml 6.2.0 / libxml2 2.14.6).
+    let page = Response::new(ResponseInit::new(
+        "https://example.com",
+        b"<html><body><div class=\"p\"><p>a</p><p>b</p></div></body></html>",
+        200,
+        "OK",
+    ))
+    .unwrap();
+    let block = page.css("div").unwrap();
+    let block = element(&block, 0);
+    assert_eq!(
+        block.prettify().expect("prettify"),
+        "<div class=\"p\">\n<p>a</p>\n<p>b</p>\n</div>"
+    );
+
+    // Text results are their own string, as upstream returns `str(root)`.
+    let texts = page.css("p::text").unwrap();
+    assert_eq!(texts[0].as_text(), Some("a"));
 }
 
 // ------------------------------------------------------- find_similar

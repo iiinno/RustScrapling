@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use rusqlite::{types::ValueRef, Connection};
 use rustscrapling_dom::{Dom, NodeId};
+use rustscrapling_select::AdaptiveStorage;
 
 use crate::dict::{element_to_dict, ElementDict};
 
@@ -38,6 +39,7 @@ pub fn base_url(url: Option<&str>) -> String {
     }
 }
 
+#[derive(Debug)]
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
     base: String,
@@ -115,6 +117,21 @@ impl SqliteStorage {
     }
 }
 
+/// The implementation `Selector.save` reaches through
+/// `rustscrapling_select::AdaptiveStorage`; it writes the same row as
+/// `save_element`/`save_dict`.
+impl AdaptiveStorage for SqliteStorage {
+    fn save_fingerprint(
+        &self,
+        dom: &Dom,
+        element: NodeId,
+        identifier: &str,
+    ) -> std::result::Result<(), String> {
+        self.save_element(dom, element, identifier)
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +183,47 @@ mod tests {
             .unwrap()
             .expect("stored text dict");
         assert_eq!(text_back.to_json(), dict.to_json());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `Selector.save` reaches this storage through
+    /// `rustscrapling_select::AdaptiveStorage`; the row must be the same one
+    /// `save_element` writes, so files stay interchangeable with upstream.
+    #[test]
+    fn selector_save_writes_the_save_element_row() {
+        use rustscrapling_select::Selector;
+
+        let path = std::env::temp_dir().join(format!(
+            "rustscrapling-storage-selector-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let html = "<html><body><div><article class=\"product p2\" data-id=\"2\">\
+                    <h3><a href=\"/p/2\">Second</a></h3></article></div></body></html>";
+        let dom = parse_html(html, &CompatOptions::default()).unwrap();
+        let root = dom.document_element().unwrap();
+        let el = match css(&dom, root, "article").unwrap()[0] {
+            Selection::Element(id) => id,
+            _ => unreachable!(),
+        };
+        let storage = SqliteStorage::open(&path, Some("https://example.com/shop")).unwrap();
+        let page = Selector::new(&dom, root).unwrap().with_storage(&storage);
+        let article = Selector::new(&dom, el).unwrap();
+
+        page.save(&article, "prod").unwrap();
+        let through_selector = storage.retrieve("prod").unwrap().expect("stored dict");
+        assert_eq!(
+            through_selector.to_json(),
+            element_to_dict(&dom, el).to_json()
+        );
+
+        storage.save_element(&dom, el, "prod_direct").unwrap();
+        let through_storage = storage
+            .retrieve("prod_direct")
+            .unwrap()
+            .expect("stored dict");
+        assert_eq!(through_storage.to_json(), through_selector.to_json());
 
         let _ = std::fs::remove_file(&path);
     }

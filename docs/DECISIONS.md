@@ -410,3 +410,18 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 互換影響：既存呼び出しは`dns_over_https: None`で不変。DoH設定時は全名前解決がDoH経由になり、失敗はDnsエラー（フォールバックなし）。endpointのホストだけはブートストラップとしてシステム解決を1回使う（ブラウザと同じ）。TTLは適用せず、クライアントの生存期間キャッシュとする（既存のpin表と同じ）。
 - 証拠：run `46216837587`・`46218601169`（条件別プローブとTLS拡張一覧）、`crates/rustscrapling-http/tests/doh.rs`（DoH使用時の接続、未設定時の失敗、DoH失敗時の非フォールバック、同時指定拒否、loopback以外のhttp拒否）、`crates/rustscrapling-http/tests/fingerprint_headers.rs`。最終CI runは統合時に追記する。
 - 戻し方：`HttpOptions.dns_over_https`、`DohResolver`と`doh.rs`、`DestinationPins.resolver`/`set_resolver`、`HttpClient.resolver`、`guarded`と`check_hop`のDoH条件、2つの試験を外す。
+
+## D-028 lxml HTML pretty printer の移植と Selector.save の storage 注入（2026-11-30、`agent/g01-unsupported`）
+
+- 対象: `docs/compat/EVIDENCE.md` で unsupported だった `Selector.prettify`、`Response.prettify`、`Selector.save`。上流 pin は `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`。
+- 上流の呼び出しは `tostring(root, encoding=self.encoding, pretty_print=True, method="html", with_tail=False)`（`scrapling/parser.py` の `prettify`）で、`tostring` は **`lxml.etree`** から import している。`lxml.html.tostring` は直列化後の文字列から `<meta http-equiv="Content-Type" ...>` を正規表現で削るため、同じ関数ではない。移植先もこの差を区別し、fixture 生成にも `lxml.etree.tostring` を使う。
+- libxml2 の HTML ダンパ（`htmlNodeDumpFormatOutput`, `format=1`）は **改行だけを挿し、インデントはしない**。よって「prettify はインデントされた HTML を返す」という前提は誤りで、Rust 側も改行だけを出す。規則は libxml2 2.14.6 のコードをそのまま写した（`crates/rustscrapling-select/src/pretty.rs`）。
+  - 非 inline 要素で、子が 1 個より多く、先頭・末尾の子がテキストでないとき、開始タグ直後と終了タグ直前に改行。
+  - 要素の次きょうだいが要素のとき、その要素が非 inline なら改行。
+  - `p` で始まるタグ（`p`/`pre`/`param`/`plaintext`）は上記の開始・終了側の改行から除外。libxml2 の `cur->name[0] != 'p'` と同じ条件。
+  - HTML4 のタグ表に無いタグ（`article`・`section`・`main`・`template` など）は inline 扱いになり、自分の改行条件を持たない。
+- 属性の出力も libxml2 の `htmlAttrDumpOutput` に合わせた。`&`・`<`・`>` は実体参照へ、`"` はそのまま残し、値に `"` があり `'` が無ければ単引用符で囲む。`href`・`action`・`src` と `a` の `name` は `xmlURIEscapeStr` と同じ規則（空白・制御文字・非 ASCII バイトを `%XX`）。HTML 属性だけの例外として `<!-- ... -->` と `&{...}` は無変換、boolean 属性と値なし属性は名前だけ、空文字の値は `name=""`。
+- 既知の乖離（本件の範囲外、既存 `rustscrapling_dom::serialize::outer_html` 側）: 既存の非整形直列化は属性値を `&`・`<`・`>`・`"` すべて実体参照にし、URI 属性のパーセントエンコードも行わない。lxml の `get()` は prettify と同じダンパなので、この 2 点は `get()` と `prettify()` で差が出る入力がある（値に `&`・`<`・`>`・`"` を含む属性、`href` などに空白や非 ASCII）。EVIDENCE の `Selector.get` 行の是正は別作業とする。
+- `Selector.save` は上流 `StorageSystemMixin.save(element, identifier)`。select クレートに `AdaptiveStorage` trait（`save_fingerprint`）を置き、`Selector::with_storage` で注入する。`rustscrapling-adaptive` が `SqliteStorage` に実装する（adaptive は select に依存済みなので循環しない）。ストレージ未注入は上流の `RuntimeError` 文言を `PublicSelectorError::Adaptive` で返し、テキスト結果は親要素、属性結果は所有要素として保存する。
+- fixture: `crates/rustscrapling-select/tests/prettify_oracle.py` が lxml 6.2.0（libxml2 2.14.6）で `tests/fixtures/prettify.json` を生成し、`upstream_prettify_parity.rs` が 47 個の要素で比較する。fixture に生成時の lxml/libxml2 バージョンを記録した。要素間の空白テキストの扱いはパーサ依存（lxml の `remove_blank_text` と libxml2 の `no_blanks`）なので、fixture の HTML はタグ間に空白を置かない。
+- 戻し方: `crates/rustscrapling-select/src/pretty.rs` と `tests/{prettify_oracle.py,fixtures/prettify.json,upstream_prettify_parity.rs,selector_save.rs}` を削除し、`public_selector.rs` の `AdaptiveStorage`・`ADAPTIVE_DISABLED_MESSAGE`・`prettify`/`save` 実装、`adaptive/src/storage.rs` の `impl AdaptiveStorage for SqliteStorage`（と `#[derive(Debug)]`）、`fetch/src/response.rs` の `prettify` を元の unsupported に戻す。
