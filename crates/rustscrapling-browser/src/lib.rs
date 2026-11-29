@@ -494,13 +494,13 @@ impl NetworkCapture {
         {
             self.pending_request_bodies.push_back(id.to_owned());
         }
+        let bytes = body.as_ref().map_or(0, |body| body.len());
         let recorded = RecordedRequest {
             request_id: id.to_owned(),
             method,
             headers: sanitized_request_headers(raw_headers),
-            body: body.clone(),
+            body,
         };
-        let bytes = body.map_or(0, |body| body.len());
         self.requests.push_back(recorded);
         self.request_bytes = self.request_bytes.saturating_add(bytes);
         self.trim_requests();
@@ -588,13 +588,10 @@ impl NetworkCapture {
             .requests
             .iter_mut()
             .rev()
-            .find(|entry| entry.request_id == id)
-            .and_then(|entry| {
-                if entry.body.is_some() {
-                    return None;
-                }
+            .find(|entry| entry.request_id == id && entry.body.is_none())
+            .map(|entry| {
                 entry.body = Some(body.clone());
-                Some(body.len())
+                body.len()
             });
         if let Some(bytes) = stored {
             self.request_bytes = self.request_bytes.saturating_add(bytes);

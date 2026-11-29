@@ -344,7 +344,10 @@ async fn response_bodies_are_redacted_and_ids_stay_stable_across_pages() {
     )
     .await;
     assert_eq!(
-        content(&redacted_path)["requests"].as_array().unwrap().len(),
+        content(&redacted_path)["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
         0
     );
     let all = serde_json::to_string(content(&last_page)).unwrap();
