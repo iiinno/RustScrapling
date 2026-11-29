@@ -9963,7 +9963,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-select",
-          "line": 1569,
+          "line": 1567,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/translator.rs"
         }
