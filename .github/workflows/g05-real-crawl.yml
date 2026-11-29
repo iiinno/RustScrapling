@@ -266,15 +266,18 @@ jobs:
               fi
               line="$(printf '%s' "$out" | python3 -B -c '
           import json, sys
+          raw = sys.stdin.read()
           try:
-              data = json.load(sys.stdin)
+              data = json.loads(raw)
           except Exception:
               data = {}
           error = data.get("error") or {}
           status = data.get("status")
           if status is None and error:
-              status = f"{error.get('kind')}: {error.get('message')}"
-          print(status or "no response", data.get("protocol") or "")
+              status = str(error.get("kind")) + ": " + str(error.get("message"))
+          if status is None and not error:
+              status = " ".join(raw.split())[:120] or "no output"
+          print(status, data.get("protocol") or "")
           ' 2>/dev/null || echo "no response")"
               echo "| $profile | $url | $line |" | tee -a "$GITHUB_STEP_SUMMARY"
             done
