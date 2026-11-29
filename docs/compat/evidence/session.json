@@ -14,7 +14,7 @@
         "crates/rustscrapling-browser/tests/additional_args_mock.rs::unsupported_options_are_refused_before_anything_is_applied",
         "crates/rustscrapling-browser/src/lib.rs::the_record_cap_follows_max_recorded_requests"
       ],
-      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。`block_ads` は本家と同じく利用者の `blocked_domains` と組み込み広告ドメイン表の和を取る(`resolve_blocked_domains`)。`record_requests`/`max_recorded_requests` は `capture_network`(取得の有無)と `max_recorded_requests`(既定1000、0は型付きエラー)に対応する。`additional_args` は Playwright のコンテキストオプションのうち CDP で表現できる13キーだけを `parse_additional_args` が受理し、残りは `AdditionalArgsError::Unsupported`(ブラウザ層)で名前付きに拒否する。MCP の `additional_args` 引数の配線は別担当。"
+      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。`block_ads` は本家と同じく利用者の `blocked_domains` と組み込み広告ドメイン表の和を取る(`resolve_blocked_domains`)。`record_requests`/`max_recorded_requests` は `capture_network`(取得の有無)と `max_recorded_requests`(既定1000、0は型付きエラー)に対応する。`additional_args` は Playwright のコンテキストオプションのうち CDP で表現できる13キーだけを `parse_additional_args` が受理し、残りは `AdditionalArgsError::Unsupported`(ブラウザ層)で名前付きに拒否する。MCP の `additional_args` 引数の配線は別担当。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、`init_script`=W3実装予定(実装までGA判定はしない)。"
     },
     {
       "kind": "method",
@@ -48,7 +48,7 @@
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream",
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page"
       ],
-      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する（`block_ads`・`additional_args`・`max_recorded_requests` も同じ層）。"
+      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する（`block_ads`・`additional_args`・`max_recorded_requests` も同じ層）。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、`init_script`=W3実装予定(実装までGA判定はしない)。"
     },
     {
       "kind": "method",
@@ -268,18 +268,25 @@
     {
       "kind": "module_function",
       "id": "scrapling.engines.toolbelt.fingerprints.get_os_name",
-      "level": "unsupported",
-      "rust": "(なし)",
-      "tests": [],
-      "notes": "Rust は実OSを判定して fingerprint を選ばない。Fingerprint 表から seed で決定的に選ぶ設計(同一seedで同一identity)。"
+      "level": "verified",
+      "rust": "fingerprint_for(seed) / FINGERPRINTS (crates/rustscrapling-browser/src/settings.rs)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::the_same_seed_selects_the_same_identity",
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::selection_never_depends_on_the_host_os",
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::every_selectable_identity_is_a_desktop_identity"
+      ],
+      "notes": "上流は platform.system() で実 OS を判定し、その OS に矛盾しない UA を生成する（デスクトップ OS に Android/Mobile を出さない、未知 OS は全対応 OS へフォールバック）。Rust は OS を読まず seed だけで identity を選び、同一 seed はラップ後もスレッドを跨いでも同一 identity を再現する。表の全行がデスクトップ platform（Windows/macOS/Linux）で、モバイル Client Hint（?1）を持たないことを試験で固定。OS ごとの出し分け自体は行わない設計差。"
     },
     {
       "kind": "module_function",
       "id": "scrapling.engines.toolbelt.fingerprints.driven_browser_version",
-      "level": "unsupported",
-      "rust": "(なし。Browser.getVersion は headless UA 補正にのみ使用)",
-      "tests": [],
-      "notes": "patchright の browsers.json を読む処理に相当するものは無い。UA 表は Chrome 149/Firefox 151/Safari 26 を固定で持つ。"
+      "level": "verified",
+      "rust": "fingerprint_for / Fingerprint / FINGERPRINTS (crates/rustscrapling-browser/src/settings.rs)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::table_versions_match_the_pinned_upstream",
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::the_selected_identity_never_contradicts_itself"
+      ],
+      "notes": "上流は patchright の browsers.json から駆動 Chromium の major を読み、browser_mode の UA を `Chrome/{driven}.0.0.0` に書き換える（読めない場合は MINIMUM_VERSION=149 以上）。Rust は patchright を起動しないため駆動バージョンの読み取りは持たず、代わりに固定表の Chrome major を pin の MINIMUM_VERSION（149）に固定し、UA・Sec-CH-UA・impersonate を常にその major で揃える。pin の書き換えを適用しても表の UA は変化しない（冪等）ことを試験で固定。実起動ブラウザのバージョンには追従しない。"
     },
     {
       "kind": "module_function",

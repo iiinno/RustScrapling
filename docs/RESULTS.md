@@ -567,3 +567,19 @@ G-10の合格条件は24時間連続。hosted runnerの6時間上限のため本
 
 - 統合`5ec654a`で全workflow緑(RustScrapling verification push/PR・Windows build・G-06・G-13)。
 - ゲート判定(所有者委任): **G-03・G-04・G-11・G-12をPASS**、G-10は24h実行中、G-01はPARTIAL継続(verified 357/394・partial 29・unsupported 8)。判断記録は`docs/DECISIONS.md`(G-11残余承認・G-01対象外判断・G-12実機承認・D-028〜D-033)。
+
+## 2026-11-30 第2波統合: G-01残作業の開片(verified 357→365)
+
+| 担当 | 最終SHA | CI run | 要点 |
+| --- | --- | --- | --- |
+| args-wiring2 | `849fbbb` | 46243150152 | MCP `additional_args`実動作化(拒否は起動前)、CLI `--dns-over-https`をChromium起動フラグへ(Obscuraは名前付き拒否・Chrome primary)。EVIDENCEのmcp 3行+cli行を更新 |
+| fp-determinism | `f58b46c` | 46238990379 | fingerprint表の決定性・整合・pin一致試験(399行)。unsupported 2件をverifiedへ昇格 |
+| w1-showpage | `7d9ca89` | 46240756448 | `view`が`$BROWSER`未設定でも既定ブラウザで開く(xdg-open/open、失敗は握って続行、引数は自前生成パスのみ) |
+| w1-selector | `35ac94f` | 46241304838(5/6、parityは統合時再生成) | `Selector.attrib`が`AttributesHandler`相当に、`body`がstr/bytes区別に。fetchの生body空文字化バグ修正 |
+| w1-logger | `e3e9741` | 46241448601 | `asctime`をローカル時刻へ(localtime_r/localtime_s、libcはlock既存)。TZ固定の決定的試験 |
+| w1-docs(調査) | — | — | stale 2行(CLI.install/CLI.shell)をverified化、#17/#26はpartial維持と判定、9 kwarg配置表とverified基準・差分承認の下書き |
+
+- EVIDENCE: **verified 365 / partial 22 / unsupported 7 / unmapped 0**。行の適用は統合時に親が実施(check_evidence.py・audit_parity.pyの--checkとM0テスト14件緑)。
+- `convert_response`はPlan 1.2のScrapy対象外に合わせunsupported(`scrapling_response`と一貫)。
+- **D-035**: verified基準の明文化、状態ファイル/URL伏字/CfT/IPython/fingerprintの差分承認、認証付きproxyとIndexedDBの実装判断、`init_script`実装判断、`page_action`/`page_setup`対象外判断を記録。
+- 残りはpartial 22件(W2 parser・W3 browser/MCP・W4設計へ分割済み。仕分けは`_workspace/agent-kit/reports/partial-survey/report.md`)。

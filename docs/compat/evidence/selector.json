@@ -163,12 +163,13 @@
     {
       "kind": "method",
       "id": "Selector.attrib",
-      "level": "partial",
-      "rust": "rustscrapling_select::public_selector::Attributes",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::attrib, rustscrapling_select::text_handler::AttributesHandler",
       "tests": [
-        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::attrib_reads_attributes_in_document_order"
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::attrib_reads_attributes_in_document_order",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::attrib_search_values_and_json_string_match_upstream"
       ],
-      "notes": "読み取り専用ビュー(get/contains/iter/len)で、lxml の属性順を保つ。AttributesHandler の更新・search_values・json は属性ハンドラ側の項目で、この項目の対象外。"
+      "notes": "上流 parser.py:339 と同じく AttributesHandler を返す。属性順は lxml の属性順、テキスト結果は空ハンドラ（json_string は b\"{}\"）。search_values/json_string/get/__getitem__/__iter__/__len__/__contains__ は AttributesHandler 側で verified（upstream_text_parity.rs）。上流の __attributes キャッシュは持たず毎回構築するが、読み取り専用なので結果は同じ。"
     },
     {
       "kind": "method",
@@ -183,12 +184,15 @@
     {
       "kind": "method",
       "id": "Selector.body",
-      "level": "partial",
-      "rust": "rustscrapling_select::public_selector::Selector::body",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::body, rustscrapling_select::public_selector::RawBody, rustscrapling_fetch::response::Response::selector",
       "tests": [
-        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::body_returns_the_attached_raw_body"
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::body_returns_the_attached_raw_body",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::body_keeps_byte_content_as_bytes",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::body_prefers_the_attached_body_over_the_element_text",
+        "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::selector_view_carries_the_raw_response_bytes"
       ],
-      "notes": "str の raw body を with_body で保持する形のみ。bytes body は未対応(Response.body は bytes を返す)。"
+      "notes": "上流 parser.py:358 は _raw_body（content の型そのまま）を返し、テキスト結果は \"\"。Rust は RawBody(Text/Bytes) で str|bytes を区別し、with_body は &str と &[u8] を受ける。json() は bytes を UTF-8 で復号し、不正なら PublicSelectorError::Decode（上流 UnicodeDecodeError）。Response 由来の Selector は convertor.py:112 と同じく常に bytes。Selector(content=bytes, encoding=...) の構築経路そのものは Selector.__init__（partial #20）側の残作業。"
     },
     {
       "kind": "method",

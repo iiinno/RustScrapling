@@ -117,13 +117,15 @@
     {
       "kind": "module_function",
       "id": "scrapling.core.utils._utils.setup_logger",
-      "level": "partial",
+      "level": "verified",
       "rust": "crates/rustscrapling-cli/src/logging.rs::setup_logger",
       "tests": [
         "crates/rustscrapling-cli/src/logging.rs::setup_logger_defaults_to_info_and_is_idempotent",
-        "crates/rustscrapling-cli/src/logging.rs::records_use_the_upstream_formatter_and_level_names"
+        "crates/rustscrapling-cli/src/logging.rs::records_use_the_upstream_formatter_and_level_names",
+        "crates/rustscrapling-cli/src/logging.rs::timestamp_is_rendered_from_the_local_time_zone",
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_logger_asctime_follows_the_process_time_zone"
       ],
-      "notes": "既定レベル INFO・1度だけ構成・`[%Y-%m-%d %H:%M:%S] LEVEL: message` を stderr に出す点を本家と同じく持つ。ただし asctime は依存を増やさないため UTC で、本家のローカル時刻とは時差だけ異なる。ハンドラ追加や書式変更のための API は持たない（部分）。"
+      "notes": "logging.getLogger(\"scrapling\") 相当のプロセス共通ロガーを持ち、既定 INFO・1度だけ構成・`[%Y-%m-%d %H:%M:%S] LEVEL: message` を stderr に出す点は本家と同じ。asctime は本家の logging.Formatter（record.created を time.localtime で整形）と同じく実行環境のローカル時刻で、Unix は TZ／/etc/localtime、Windows は OS 設定に従う（C ライブラリの localtime_r/localtime_s を使用）。差分試験は子プロセスに TZ=XXX-9（UTC+9）と TZ=XXX+5（UTC-5）を与え、出力の asctime が各ゾーンのローカル時刻と一致し UTC 時刻とは一致しないことを確認。Python の Logger オブジェクト（handlers の追加・書式変更 API）は持たず、レベル差し替えはスレッド単位の set_logger/reset_logger で表現する（構造差のみ）。"
     },
     {
       "kind": "module_function",
@@ -172,12 +174,10 @@
     {
       "kind": "module_function",
       "id": "scrapling.integrations.scrapy.convert_response",
-      "level": "partial",
-      "rust": "rustscrapling_fetch::FetchResponse (final_url/status/headers/body, text()) + rustscrapling_select::public_selector::Selector::with_url/with_body",
-      "tests": [
-        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::convert_response_parts_build_a_parse_ready_selector"
-      ],
-      "notes": "Scrapy の Response が持つ url/body/status/headers は FetchResponse が保持し、Selector::with_url/with_body で解析可能な Selector を作れる（css と urljoin を本家テストの期待値で確認）。一方 cookies（Set-Cookie 行の解析）、reason、method、meta、request_headers、encoding を1つに束ねた Response 型、selector_config（keep_comments など）の受け渡し、Scrapy の型を受ける専用アダプタは Rust 側に無い（部分）。"
+      "level": "unsupported",
+      "rust": "なし (ScrapyのResponse型を受ける専用アダプタ)",
+      "tests": [],
+      "notes": "Plan 1.2（`docs/PLAN_GA_CONTRACT.md` §1.2）が `integrations/scrapy.py` のScrapy接続を明示的に対象外とする。同じ判断の `scrapling_response` と一貫させる。RustにScrapy統合クレートは無く、成功を装わない。判断記録は D-035。"
     },
     {
       "kind": "module_function",

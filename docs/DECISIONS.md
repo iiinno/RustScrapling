@@ -505,3 +505,29 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - ラダーが Chrome へ切り替えたときの `additional_args` 再適用は、実 Chrome と Obscura の両方が要る E2E でしか観測できない（`ladder_fallback.rs` は Chrome が無い環境で skip）。決定2のコードパスは通るが、効果の表明はしていない。
   - DoH が実際に Cloudflare へ問い合わせているかは観測していない（起動フラグが argv に入ることと、その状態でページが取れることまで）。
 - 戻し方：`backend.rs` の `additional_args()` と `open_configured_page` の適用、`Engine::Browser.additional_args` と `escalate_session` の挿入、`RuntimeBackend.dns_over_https`/`with_dns_over_https`/`resolve_browser_plan` の `chrome_only`、`launch_chrome` のフラグ追加、`launch_obscura` の拒否、`DNS_OVER_HTTPS_FLAG`、CLI の `with_dns_over_https` 呼び出し、3つの試験と2つの CLI 試験、`tests/additional_args_cdp.rs` を外す。
+
+## D-035 verifiedの判定基準の明文化とG-01差分承認、残る実装判断（所有者委任、2026-11-30）
+
+所有者委任に基づき、`verified` の基準を明文化し、上流との差が安全側の意図的設計であるものを承認一覧に収録し、残る実装の方向を決定する。
+
+### verified の判定基準
+
+`verified` は、固定pinの公開機能について、上流の意味がRustの公開入口（ライブラリAPI・CLI・MCPのいずれか）で実行でき、同一SHAのCIで緑の差分試験が「上流と同じ意味」を示す状態をいう。関数名・型名・モジュール配置・同期/非同期の一致は要求しない。各EVIDENCE行は上流の公開引数・公開戻り値・失敗時の意味を、**1) 実装+試験 / 2) 型付き拒否（エラー種別と副作用なしを試験で固定）/ 3) Plan 1.2対象外（DECISIONS明記）** のいずれかに必ず分類する。未分類の引数が残る行はverifiedにしない（`partial`）。
+
+### 差分承認（安全側の意図的設計）
+
+1. **状態ファイル**: 上流は任意パスへ書き、既存ファイルを上書きする。Rustは`RUSTSCRAPLING_STATE_DIR`配下の単純ファイル名のみ、`create_new`・0600・4MiB以下・symlink追従なし。状態ファイルは資格情報を含むため、上書き・任意パス・symlink追従を許すと既存資格情報の破壊に使える。承認。**形式のPlaywright互換（読み書き）と複数originは実装する（W3）**。
+2. **URL伏字**: 上流は生URLを保持し`url_pattern`がクエリに一致する。Rustはquery/fragment/userinfoを伏せる。トークン漏えい防止のため承認し、**生URLを非公開・非serializeのフィールドで保持してフィルタだけに使う変更はW3で実装する**。
+3. **Chrome for Testing**: 上流は`playwright install`。RustはSHA-256固定CfTをユーザー領域へ導入しOSパッケージを変えない。再現可能性のため承認。
+4. **IPython shell**: Plan 1.2の明示対象外。探索機能はRustの対話コンソールで満たす（対応表 `docs/COMPAT.md`:40）。
+5. **固定fingerprint表**: 上流はbrowserforgeのランダム生成・実OS判定・browsers.json追従。Rustはseed決定性の固定表（8行）。CIの安定と依存削減のため承認。決定性・整合・pin一致の試験は `agent/fp-determinism` で統合済み。
+
+### 残る実装判断
+
+- **認証付きbrowser proxy**: 実装する（W3、CDP `Fetch.authRequired`経由）。実装後GLM 5.3によるセキュリティ検品を必須とする。
+- **IndexedDB（browser_save_state/load_state）**: 実装を目指す（W4）。設計の結果、不当に大きいと判明した場合はこの節の追記で差分承認に切り替える。
+- **`convert_response`**: Plan 1.2のScrapy対象外に合わせてunsupported（`scrapling_response`と一貫）。
+- **`page_action`/`page_setup`**: 上流MCP自身が`_EXCLUDED_FETCH_KEYS`で除外し、Python callableの注入はPlan 1.2の対象外隣接として対象外。
+- **`init_script`**: 実装する（W3、CDP `Page.addScriptToEvaluateOnNewDocument`相当。上流MCPも除外しているためCLI/ライブラリ入口で提供）。
+- **`user_data_dir`**: D-010の承認済み差分（使い捨てprofile）のまま。
+- **9 kwargの配置**: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`extra_args`、`dns_over_https`=CLI起動フラグ実装済み（D-034）。各行のnotesに反映する。
