@@ -149,28 +149,36 @@
     {
       "kind": "mcp_tool",
       "id": "browser_save_state",
-      "level": "partial",
-      "rust": "RuntimeBackend::browser_save_state (CDP DOMStorage, Runtime.evaluate fallback)",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_save_state (Playwright storage_state, local-document tabs)",
       "tests": [
         "crates/rustscrapling-mcp/tests/mock_cdp.rs::state_roundtrip_and_screenshots_via_mock_cdp",
         "crates/rustscrapling-browser/src/lib.rs::state_writes_are_private_and_never_overwrite_or_follow_links",
+        "crates/rustscrapling-browser/src/state.rs::a_written_file_is_the_playwright_shape_and_round_trips",
+        "crates/rustscrapling-browser/src/state.rs::an_encoded_indexed_db_value_is_refused_by_name",
         "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_roundtrips_through_dom_storage_on_chrome",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_restores_multiple_origins_and_indexed_db_on_chrome",
         "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate"
       ],
-      "notes": "Cookie と保存時点の active origin の localStorage を Playwright 互換 JSON で保存する。`DOMStorage`/`Storage.getStorageKeyForFrame` が無いエンジン(Obscura v0.2.7)では `Runtime.evaluate` へ自動で切り替え、応答の `local_storage_via` が経路を示す。IndexedDB・他 origin・sessionStorage は保存しない(IndexedDB は非対応のまま)。既存ファイルは上書きしない(create_new)。"
+      "notes": "Playwright の `storage_state` 形 `{cookies, origins:[{origin, localStorage, indexedDB}]}` で、cookie とセッションが commit した全 origin の localStorage/IndexedDB を保存する(sessionStorage は保存しない)。`DOMStorage` は frame が表示中の origin しか扱えないため、他の origin はローカル文書タブ(`Fetch.fulfillRequest` で空文書、他の要求は Abort)で読み、外部へは送らない。IndexedDB は CDP の `IndexedDB` ドメインに書き込みコマンドが無いためページ内 API で収集し、JSON 非表現値と Playwright の `*Encoded` は型付き拒否(無言の欠落なし)。`DOMStorage`/`Storage.getStorageKeyForFrame` が無いエンジン(Obscura v0.2.7)では `Runtime.evaluate` へ切り替え、応答の `local_storage_via` が経路を示す。既存ファイルは上書きしない(create_new)。"
     },
     {
       "kind": "mcp_tool",
       "id": "browser_load_state",
-      "level": "partial",
-      "rust": "RuntimeBackend::browser_load_state (CDP DOMStorage, Runtime.evaluate fallback)",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_load_state (Playwright storage_state, local-document tabs)",
       "tests": [
         "crates/rustscrapling-mcp/tests/mock_cdp.rs::state_roundtrip_and_screenshots_via_mock_cdp",
         "crates/rustscrapling-browser/src/lib.rs::malicious_state_files_are_refused",
+        "crates/rustscrapling-browser/src/state.rs::a_playwright_file_is_read_field_for_field",
+        "crates/rustscrapling-browser/src/state.rs::legacy_rust_files_are_still_read",
+        "crates/rustscrapling-browser/src/state.rs::unknown_and_conflicting_fields_are_refused",
+        "crates/rustscrapling-browser/src/state.rs::restore_targets_must_be_canonical_http_origins",
         "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_roundtrips_through_dom_storage_on_chrome",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_restores_multiple_origins_and_indexed_db_on_chrome",
         "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate"
       ],
-      "notes": "Cookie と 1 つの active origin の localStorage を復元する(CDP の `DOMStorage`、無いエンジンでは `Runtime.evaluate`)。origin が現在のページと違う場合は cookie も localStorage も変更せずに拒否する。v1 ファイルは cookie のみ、IndexedDB を含むファイルは型付きエラー。"
+      "notes": "Playwright の `storage_state`(cookie と origins の localStorage/IndexedDB)を復元する。全 origin を canonical http(s) として副作用の前に検証し(canonical 化・重複拒否・64 origin/4096 item/4 MiB 上限)、cookie → active origin → ローカル文書タブの順に置換する。`indexedDB` 非空もページ内 API で復元し、`*Encoded` は型付き拒否。旧 Rust 形式(version 1/2, `local_storage`)も読む(origins が無ければ localStorage は触らない)。ストレージドメインの無いエンジンでは自 origin のみ復元し、複数 origin のファイルは何も変更せず型付き拒否。"
     },
     {
       "kind": "mcp_tool",

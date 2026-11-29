@@ -531,3 +531,9 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - **`init_script`**: 実装する（W3、CDP `Page.addScriptToEvaluateOnNewDocument`相当。上流MCPも除外しているためCLI/ライブラリ入口で提供）。
 - **`user_data_dir`**: D-010の承認済み差分（使い捨てprofile）のまま。
 - **9 kwargの配置**: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`extra_args`、`dns_over_https`=CLI起動フラグ実装済み（D-034）。各行のnotesに反映する。
+
+### D-035追記: 状態ファイルの形式とIndexedDBの実装判断(2026-11-30、`agent/w33-state`)
+
+- **IndexedDB(browser_save_state/load_state)**: 実装した。Chrome 159のCDP `IndexedDB`ドメインは列挙のみ(`requestDatabaseNames`/`requestDatabase`/`requestData`、値は`Runtime.RemoteObject`)でレコードを書くコマンドが無いため、収集・復元ともページ内IndexedDB APIで行う(Playwrightの注入`storageScript.ts`と同じ方式)。**差分**: JSONで表せない値(`Date`/`Map`/`Blob`/型付き配列/循環)とPlaywrightの`keyEncoded`/`valueEncoded`は型付き拒否(上流は前者を`*Encoded`で往復させる)。空の`indexedDB`は書かない(`[]`は「DB無し」の主張になるため)。
+- **複数origin**: `DOMStorage`はframeが表示中のoriginしか扱えないため、上流`set_storage_state`と同じくローカル文書タブへナビゲートする。文書は`Fetch.fulfillRequest`で返し、そのタブの他の要求はAbortするので外部へは送らない。**差分**: 復元対象はcanonicalなhttp(s) originのみ(上流は任意のURL文字列を`goto`する)。CDP経路ではorigin不一致の拒否をやめた(上流は全originを置換する)。Obscuraの`Runtime.evaluate`フォールバックは自originのみで、不一致は従来どおり拒否する。
+- 状態ファイルの防御(`create_new`・0600・4MiB・`O_NOFOLLOW`・state dir単純名)はD-035承認のまま維持。形式はPlaywright `storage_state`(`{cookies, origins:[{origin, localStorage, indexedDB}]}`、cookie 7フィールド+`partitionKey`)で、旧Rust形式は読み取りのみ後方互換。
