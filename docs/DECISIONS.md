@@ -345,3 +345,24 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - staticは`flask.palletsprojects.com`がRust HTTPクライアントに429を返す回があり（本家curl_cffiは200）、同一SHAでも116/117と117/117の幅がある。HTTP fingerprintの差で、今回の対象外。
   - `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
 - 戻し方：`raw_within`と`navigation_command_budget`の利用、`navigate_once`のlifecycle commitとreadyStateポーリング、`BrowserLadder`と`fallback_note`、`bench/compare_corpus.py`のfallback分岐と`--chrome`、`bench/diagnose_browser.py --trace`、`g04-corpus.yml`のObscura診断ステップをそれぞれ外す。
+
+## D-028 G-03の外部ボット検知ページを実Chromeで測り、CI artifactとして残す（2026-11-29、`agent/g03-external`）
+
+- 問題：G-03の残りは「外部検証サイト（ボット検知ページ）での記録」だけ。開発コンテナはTLS終端プロキシ配下で外部サイトへ直接出られず、検知判定を手元で測れない。CIには実ブラウザのジョブ（`chrome-e2e`／`chrome-matrix`）があるが、外部サイトへは出ない。
+- 調査：
+  1. 製品経路のChrome起動は、CLI（`crates/rustscrapling-cli/src/browser_adapter.rs`）とMCP（`crates/rustscrapling-mcp/src/backend.rs`）が`upstream_launch_args(headless)`（Playwrightの`chromiumSwitches()` + Scraplingの`DEFAULT_ARGS`/`STEALTH_ARGS`）と`PageSettings`（`headless`の`HeadlessChrome`補正・1920x1080 viewport・Google referrer）を適用する。素の`BrowserClient::launch`はこれらを付けない。
+  2. 同一ランナー・同一Chrome for Testing 156.0.8078.80で、素の起動（run `46217593065`）と製品経路（run `46218295580`）を1回ずつ測った。`navigator.webdriver`は前者true・後者false、UAは前者`HeadlessChrome/156.0.0.0`・後者`Chrome/156.0.0.0`、bot.sannysoft.comの「WebDriver (New)」は前者`present (failed)`・後者`missing (passed)`、browserscan.net/bot-detectionは前者`Robot`・後者`Normal`、nowsecure.nlは前者Cloudflareのinterstitial（45,243字）・後者`NOWSECURE BY NODRIVER`（181,234字）だった。素の起動の値は製品の検知状態ではないため、製品経路で測る。
+- 決定：
+  1. `bench/bot_detection_targets.json`に6ページを固定する。scrapingcourseの`cloudflare-challenge`／`antibot-challenge`とnowsecure.nl（`Plan.md`8.3が確認先として挙げる）、bot.sannysoft.com・browserscan.net/bot-detection・bot-detector.rebrowser.net（`docs/STEALTH.md`の計測手順）。すべて`bench/corpus.toml`の`category="bot-challenge"`かつ`allowed_for_testing=true`。除外はcreepjs・pixelscan（Workerを多用する重い指紋ページで、6ページを1回ずつ開く方針に対し1ページの計算量が大きい）。1ページ1ナビゲーション、再試行・再読込なし、同一ホストへ最大2回。
+  2. `crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`（`#[ignore]`）が製品と同じ起動引数・`PageSettings`で実Chrome（headless）を起動する。記録順は navigate → 6秒待機 → `source()`（`DOM.getOuterHTML`のみ、`Runtime.enable`を送らない）→ `screenshot()` → `evaluate()`（ここで初めて`Runtime.enable`）で、本文と画像はRuntimeを汚す前の状態を残す。1ページごとに`<id>.json`・`<id>.html`・`<id>.png.b64`を書き、最後に`results.json`へ集約する。指紋フラグは`docs/STEALTH.md`の検出点（`navigator.webdriver`、UA/UA-CH、languages、timezone、plugins/mimeTypes、`window.chrome`、WebGL vendor/renderer、`Notification.permission`、`window.cdc_*`・`__playwright`・`__puppeteer`の痕跡、iframeの`contentWindow`）に対応させる。navigateが全滅したときだけテストを失敗させ、サイト側の拒否は記録して緑のまま残す。`RUSTSCRAPLING_EXTERNAL_DETECTION_OUT`未設定なら何もせず戻るので、既存の`--ignored`ジョブ（`chrome-e2e`／`chrome-matrix`）は外部へ出ない。
+  3. `.github/workflows/g03-external-detection.yml`（`workflow_dispatch`と`agent/g03-external`へのpush）だけが`rustscrapling install`でChrome for Testingを導入してこのテストを実行し、`scripts/external_detection.sh`がPNGを復号して`summary.md`を作り、`g03-external-detection-<sha>` artifactに`results.json`・`<id>.json`・`<id>.html`・`<id>.png`・`summary.md`・`chrome-version.txt`・`commit.txt`を残す。ブラウザ操作はRust本体のブラウザAPIのみで、Playwright等の別実装では開かない。
+- 互換影響：なし。新規テスト・新規ワークフロー・新規データのみで、`crates/`のコード、依存、`Cargo.lock`は変更しない。
+- 証拠（テストID・計測）：
+  - 計測: run `46218295580`（commit `62e2794`、artifact `g03-external-detection-62e2794…`）。6/6ページでnavigate成功、`navigator.webdriver`は全ページ`false`、sannysoftに`failed`セルなし、browserscanは`Test Results: Normal`、nowsecure.nlは`NOWSECURE BY NODRIVER`、scrapingcourseの2ページはCloudflareのinterstitial（`Just a moment`）のまま。rebrowserの内訳は🟢`navigatorWebdriver`／`viewport`／`pwInitScripts`／`mobileEmulation`／`documentInterception`／`popupBlocking`／`cdpBindingGlobals`／`workerConsistency`／`nativeTampering`／`bypassCsp`、🟡`useragent`／`headless`、🔴`runtimeEnableLeak`／`platformMismatch`／`ipcFloodingProtection`／`storagePartitioning`。
+  - 素の起動との対比: run `46217593065`（commit `bdf46d6`、同じ6ページ）。
+  - 回帰: 既存ジョブは`RUSTSCRAPLING_EXTERNAL_DETECTION_OUT`が無いため`skip: RUSTSCRAPLING_EXTERNAL_DETECTION_OUT is not set`で戻る（run `46218295487`の`Real Chrome E2E`／`chrome-matrix`）。
+- 残る差：
+  - rebrowserの`runtimeEnableLeak`は製品経路でも🔴。この実行で`Runtime.enable`を送るのは`source()`・`screenshot()`の後の`evaluate()`だけで、ページ側の検査は読み込み後3.3msに走っているため、原因はこのテストの読み取りではない。`platformMismatch`（UAはLinux・`navigator.userAgentData`は未設定）、`headless`🟡、`ipcFloodingProtection`、`storagePartitioning`も含め、原因の特定と修正は別作業。
+  - UA-CH（`navigator.userAgentData`）が未設定のまま（`PageSettings`は`Network.setUserAgentOverride`のみで`userAgentMetadata`を渡さない）。`docs/STEALTH.md`の「`Sec-CH-UA*`とUAの整合：未実装」と同じ残件。
+  - `window.outerWidth/Height`が1280x960（`--window-size=1280,960`）で、`screen`は1920x1080（`Emulation.setDeviceMetricsOverride`）と食い違う。
+- 戻し方：`.github/workflows/g03-external-detection.yml`、`scripts/external_detection.sh`、`bench/bot_detection_targets.json`、`crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`を削除し、このエントリを外す。
