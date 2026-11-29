@@ -12,6 +12,7 @@ use rustscrapling_browser::{
     detect_block, parse_additional_args, AdditionalArgs, AdditionalArgsError, BrowserAction,
     BrowserClient, BrowserOriginState, BrowserPage, ElementState, InitScript, LaunchOptions,
     LoadState, MouseButton, NetworkRecord, ObscuraOptions, PageSettings, PointerTarget,
+    ProxyConfig,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
 use rustscrapling_fetch::{ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason};
@@ -41,12 +42,6 @@ impl BackendError {
             message: message.into(),
             hint: "Check tool arguments and available backends".into(),
         }
-    }
-    fn unsupported(option: &str) -> Self {
-        Self::new(
-            "unsupported_option",
-            format!("'{option}' cannot yet be honored by the Rust backend"),
-        )
     }
 }
 impl From<rustscrapling_http::HttpError> for BackendError {
@@ -187,6 +182,11 @@ enum Engine {
         /// page as well (D-034). Deep in `settings` they cannot travel:
         /// `list_sessions` reports the scalar settings upstream reports.
         additional_args: Value,
+        /// The validated proxy this session was opened with, if any. It is a
+        /// launch option, so the fallback engine of the ladder needs it too;
+        /// it is kept out of `settings` because a credential must never be
+        /// reported back (`Debug` on `ProxyConfig` redacts it, D-035).
+        proxy: Option<ProxyConfig>,
     },
 }
 
@@ -1031,14 +1031,27 @@ impl RuntimeBackend {
         // Parse now, so a refused option names itself before a browser is
         // launched; `open_configured_page` parses it again to apply it.
         additional_args(args)?;
+        // Upstream `PlaywrightConfig.__post_init__` validates the proxy before
+        // anything starts.
+        let proxy = browser_proxy(args)?;
         let pinned = if let Some(cdp) = opt_str(args, "cdp_url")? {
+            if proxy.is_some() {
+                return Err(BackendError::new(
+                    "unsupported_option",
+                    "'proxy' cannot be applied to a browser reached over 'cdp_url': an attached browser keeps the egress it was started with",
+                ));
+            }
             Some(BrowserSource::Endpoint(cdp.to_owned()))
         } else {
             opt_str(args, "executable_path")?.map(|path| BrowserSource::Chrome(PathBuf::from(path)))
         };
+        // Proxy credentials are answered over the CDP `Fetch` domain, which
+        // only Chrome in this port implements (D-035); Obscura is skipped
+        // rather than started and refused, like `dns_over_https` (D-034).
+        let credentials = proxy.as_ref().is_some_and(ProxyConfig::has_credentials);
         resolve_browser_plan(
             pinned,
-            !opt_bool(args, "headless", true)? || self.dns_over_https,
+            credentials || !opt_bool(args, "headless", true)? || self.dns_over_https,
             obscura_executable(),
             default_chrome(),
         )
@@ -1049,6 +1062,7 @@ impl RuntimeBackend {
         &self,
         args: &Map<String, Value>,
         source: &BrowserSource,
+        proxy: Option<&ProxyConfig>,
     ) -> Result<BrowserClient, BackendError> {
         match source {
             BrowserSource::Endpoint(cdp) => {
@@ -1067,8 +1081,8 @@ impl RuntimeBackend {
                     .await?
                     .with_init_script(self.init_script.clone()))
             }
-            BrowserSource::Chrome(path) => self.launch_chrome(args, path).await,
-            BrowserSource::Obscura(path) => self.launch_obscura(args, path).await,
+            BrowserSource::Chrome(path) => self.launch_chrome(args, path, proxy).await,
+            BrowserSource::Obscura(path) => self.launch_obscura(args, path, proxy).await,
         }
     }
 
@@ -1076,31 +1090,14 @@ impl RuntimeBackend {
         &self,
         args: &Map<String, Value>,
         path: &Path,
+        proxy: Option<&ProxyConfig>,
     ) -> Result<BrowserClient, BackendError> {
         let mut launch = LaunchOptions::new(path.to_path_buf());
         launch.headless = opt_bool(args, "headless", true)?;
         if self.policy.block_private {
             launch.net_guard = Some(self.browser_net_guard());
         }
-        match args.get("proxy").filter(|value| !value.is_null()) {
-            None => {}
-            Some(Value::String(proxy)) => launch.proxy = Some(proxy.clone()),
-            Some(Value::Object(proxy)) => {
-                if proxy.get("username").is_some() || proxy.get("password").is_some() {
-                    return Err(BackendError::unsupported("authenticated browser proxy"));
-                }
-                let server = proxy.get("server").and_then(Value::as_str).ok_or_else(|| {
-                    BackendError::new("invalid_arguments", "proxy dictionary needs 'server'")
-                })?;
-                launch.proxy = Some(server.to_owned());
-            }
-            Some(_) => {
-                return Err(BackendError::new(
-                    "invalid_arguments",
-                    "proxy must be a URL or a dictionary",
-                ))
-            }
-        }
+        apply_proxy(&mut launch, proxy);
         launch
             .extra_args
             .extend(rustscrapling_browser::upstream_launch_args(launch.headless));
@@ -1141,6 +1138,7 @@ impl RuntimeBackend {
         &self,
         args: &Map<String, Value>,
         path: &Path,
+        proxy: Option<&ProxyConfig>,
     ) -> Result<BrowserClient, BackendError> {
         let mut chrome_only: Vec<&str> = Vec::new();
         for key in ["block_webrtc", "allow_webgl", "hide_canvas", "real_chrome"] {
@@ -1159,25 +1157,17 @@ impl RuntimeBackend {
                 ),
             ));
         }
+        if proxy.is_some_and(ProxyConfig::has_credentials) {
+            // Obscura v0.2.7 has no `Fetch.authRequired`, so the credential
+            // could only be dropped: name the engine instead.
+            return Err(BackendError::new(
+                "unsupported_option",
+                "'proxy' with a username/password needs Chrome (pass 'executable_path'): the Obscura build has no CDP proxy-auth hook",
+            ));
+        }
         let mut launch = ObscuraOptions::new(path.to_path_buf());
-        match args.get("proxy").filter(|value| !value.is_null()) {
-            None => {}
-            Some(Value::String(proxy)) => launch.proxy = Some(proxy.clone()),
-            Some(Value::Object(proxy)) => {
-                if proxy.get("username").is_some() || proxy.get("password").is_some() {
-                    return Err(BackendError::unsupported("authenticated browser proxy"));
-                }
-                let server = proxy.get("server").and_then(Value::as_str).ok_or_else(|| {
-                    BackendError::new("invalid_arguments", "proxy dictionary needs 'server'")
-                })?;
-                launch.proxy = Some(server.to_owned());
-            }
-            Some(_) => {
-                return Err(BackendError::new(
-                    "invalid_arguments",
-                    "proxy must be a URL or a dictionary",
-                ))
-            }
+        if let Some(proxy) = proxy {
+            launch.proxy = Some(proxy.server().to_owned());
         }
         if self.policy.block_private {
             launch.net_guard = Some(self.browser_net_guard());
@@ -1240,10 +1230,17 @@ impl RuntimeBackend {
         // engine answers instead and the note travels with the next fetch.
         let mut note = None;
         let mut fallback = plan.fallback.clone();
-        let client = match self.launch_browser(args, &plan.primary).await {
+        // Parsed once: the ladder's second engine needs the same proxy, and a
+        // credential must not be re-read from the caller's JSON.
+        let proxy = browser_proxy(args)?;
+        let client = match self
+            .launch_browser(args, &plan.primary, proxy.as_ref())
+            .await
+        {
             Ok(client) => client,
             Err(primary_error) => match plan.fallback.as_ref() {
-                Some(secondary) => match self.launch_browser(args, secondary).await {
+                Some(secondary) => match self.launch_browser(args, secondary, proxy.as_ref()).await
+                {
                     Ok(client) => {
                         note = Some(FallbackNote {
                             browser: secondary.label().to_owned(),
@@ -1278,6 +1275,7 @@ impl RuntimeBackend {
                 fallback,
                 note,
                 additional_args: args.get("additional_args").cloned().unwrap_or(Value::Null),
+                proxy,
             },
             settings,
             "stealthy",
@@ -1373,8 +1371,12 @@ impl RuntimeBackend {
         args: &Map<String, Value>,
         source: &BrowserSource,
     ) -> Result<Capture, CaptureFailure> {
+        // A proxy the caller asked for and upstream would refuse is their
+        // request, not a page defect: another engine must not accept it.
+        let proxy = browser_proxy(args)
+            .map_err(|error| CaptureFailure::new(error, FallbackReason::Error, false))?;
         let client = self
-            .launch_browser(args, source)
+            .launch_browser(args, source, proxy.as_ref())
             .await
             .map_err(|error| CaptureFailure::new(error, FallbackReason::Unavailable, true))?;
         let page = match Self::open_configured_page(&client, args).await {
@@ -1477,10 +1479,11 @@ impl RuntimeBackend {
         args: &Map<String, Value>,
         primary: Fetched,
     ) -> Result<(Fetched, Option<FallbackNote>), BackendError> {
-        let (secondary, settings, additional_args) = {
+        let (secondary, settings, additional_args, proxy) = {
             let Engine::Browser {
                 fallback,
                 additional_args,
+                proxy,
                 ..
             } = &session.engine
             else {
@@ -1489,7 +1492,12 @@ impl RuntimeBackend {
             let Some(secondary) = fallback.clone() else {
                 return Ok((primary, None));
             };
-            (secondary, session.settings.clone(), additional_args.clone())
+            (
+                secondary,
+                session.settings.clone(),
+                additional_args.clone(),
+                proxy.clone(),
+            )
         };
         let Some(reason) = ladder_page_reason(primary.status.unwrap_or(0), primary.body.as_bytes())
             .or_else(|| challenge_reason(&primary))
@@ -1503,7 +1511,10 @@ impl RuntimeBackend {
         if !additional_args.is_null() {
             launch_args.insert("additional_args".to_owned(), additional_args);
         }
-        let client = match self.launch_browser(&launch_args, &secondary).await {
+        let client = match self
+            .launch_browser(&launch_args, &secondary, proxy.as_ref())
+            .await
+        {
             Ok(client) => client,
             Err(_) => return Ok((primary, None)),
         };
@@ -2871,6 +2882,27 @@ fn challenge_reason(fetched: &Fetched) -> Option<FallbackReason> {
         .map(|_| FallbackReason::Blocked)
 }
 
+/// Upstream `PlaywrightConfig.__post_init__` → `construct_proxy_dict`: the
+/// proxy is validated before a browser starts, and a rejected value names the
+/// reason without echoing the value (it may carry a credential).
+fn browser_proxy(args: &Map<String, Value>) -> Result<Option<ProxyConfig>, BackendError> {
+    match args.get("proxy").filter(|value| !value.is_null()) {
+        None => Ok(None),
+        Some(value) => rustscrapling_browser::construct_proxy_dict(value)
+            .map(Some)
+            .map_err(|error| BackendError::new("invalid_arguments", error.to_string())),
+    }
+}
+
+/// Hand a validated proxy to a Chrome launch: the server goes on the command
+/// line, the credentials stay in memory for the CDP auth response.
+fn apply_proxy(launch: &mut LaunchOptions, proxy: Option<&ProxyConfig>) {
+    if let Some(proxy) = proxy {
+        launch.proxy = Some(proxy.server().to_owned());
+        launch.proxy_auth = proxy.auth();
+    }
+}
+
 /// The launch arguments a session was opened with, kept for a later engine
 /// switch (`browser_session_settings` stores exactly these keys).
 fn session_launch_args(settings: &Value) -> Map<String, Value> {
@@ -3420,6 +3452,106 @@ mod network_tests {
     }
 }
 
+/// D-035: the proxy reaches the launch as two separate values — a
+/// credential-free `--proxy-server` and an in-memory `ProxyAuth` — and never
+/// through the session settings a caller can read back.
+#[cfg(test)]
+mod proxy_launch_tests {
+    use super::*;
+
+    const MARKER: &str = "launch-marker-3d7a";
+
+    #[test]
+    fn a_validated_proxy_becomes_a_server_and_an_in_memory_credential() {
+        let args = json!({
+            "proxy": {
+                "server": "socks5://proxy.example.com:1080",
+                "username": "fixture-user",
+                "password": MARKER,
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let proxy = browser_proxy(&args).unwrap().expect("a proxy");
+        let mut launch = LaunchOptions::new("/chrome");
+        apply_proxy(&mut launch, Some(&proxy));
+        assert_eq!(
+            launch.proxy.as_deref(),
+            Some("socks5://proxy.example.com:1080")
+        );
+        // The command line carries no credential.
+        assert!(!launch.proxy.as_deref().unwrap().contains('@'));
+        assert!(!launch.proxy.as_deref().unwrap().contains(MARKER));
+        let auth = launch.proxy_auth.as_ref().expect("credentials");
+        assert_eq!(auth.username(), "fixture-user");
+        assert_eq!(auth.password(), MARKER);
+        // `Debug` on the launch options is what a caller logs.
+        let rendered = format!("{launch:?}");
+        assert!(!rendered.contains(MARKER), "{rendered}");
+        assert!(!rendered.contains("fixture-user"), "{rendered}");
+    }
+
+    #[test]
+    fn a_proxy_without_credentials_leaves_the_auth_hook_off() {
+        let args = json!({"proxy": "http://proxy.example.com:8080"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let proxy = browser_proxy(&args).unwrap().expect("a proxy");
+        let mut launch = LaunchOptions::new("/chrome");
+        apply_proxy(&mut launch, Some(&proxy));
+        assert_eq!(
+            launch.proxy.as_deref(),
+            Some("http://proxy.example.com:8080")
+        );
+        assert!(launch.proxy_auth.is_none());
+    }
+
+    /// `list_sessions` reports `Session.settings`; a credential must not be
+    /// reachable from it.
+    #[test]
+    fn session_settings_never_carry_the_proxy() {
+        let args = json!({
+            "session_id": "s",
+            "headless": true,
+            "locale": "de-DE",
+            "proxy": {
+                "server": "http://proxy.example.com:8080",
+                "username": "fixture-user",
+                "password": MARKER,
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let settings = browser_session_settings(&args).unwrap();
+        let rendered = settings.to_string();
+        assert!(!rendered.contains(MARKER), "{rendered}");
+        assert!(!rendered.contains("fixture-user"), "{rendered}");
+        assert!(settings.get("proxy").is_none(), "{rendered}");
+    }
+
+    /// A refused proxy names the reason and never echoes the value.
+    #[test]
+    fn a_refused_proxy_is_paraphrased() {
+        let args = json!({"proxy": {"server": 9, "password": MARKER}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let error = browser_proxy(&args).expect_err("server must be a string");
+        assert_eq!(error.kind, "invalid_arguments");
+        assert!(!error.message.contains(MARKER), "{error:?}");
+        let args = json!({"proxy": "invalid-proxy-format"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let error = browser_proxy(&args).expect_err("urlparse cannot read it");
+        assert_eq!(error.kind, "invalid_arguments");
+        assert!(error.message.contains("Invalid proxy string"), "{error:?}");
+    }
+}
+
 #[cfg(test)]
 mod destination_policy_tests {
     use super::{
@@ -3526,7 +3658,7 @@ mod destination_policy_tests {
         let args = json!({"cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc"});
         let plan = exposed.browser_plan(args.as_object().unwrap()).unwrap();
         let error = exposed
-            .launch_browser(args.as_object().unwrap(), &plan.primary)
+            .launch_browser(args.as_object().unwrap(), &plan.primary, None)
             .await
             .err()
             .expect("cdp_url is not guardable");
@@ -3671,7 +3803,7 @@ mod destination_policy_tests {
         let backend = RuntimeBackend::new().with_dns_over_https(true);
         let args = json!({}).as_object().unwrap().clone();
         let error = backend
-            .launch_obscura(&args, &PathBuf::from("/obscura"))
+            .launch_obscura(&args, &PathBuf::from("/obscura"), None)
             .await
             .err()
             .expect("Obscura cannot route DNS through DoH");

@@ -15,6 +15,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::keys::{self, KeyDescription};
+use crate::proxy::ProxyAuth;
 use crate::transport::Connection;
 use crate::{BrowserError, BrowserPage};
 
@@ -235,6 +236,17 @@ pub(crate) struct MonitorState {
     /// While set, paused requests of a disabled resource type are failed as
     /// blocked by the client; all others continue unchanged.
     pub(crate) block_paused_requests: bool,
+    /// Whether `Fetch.enable` is currently sent for this page, so the domain
+    /// is enabled once and disabled only when the last user is gone.
+    pub(crate) fetch_enabled: bool,
+    /// Proxy credentials a `Fetch.authRequired` challenge is answered with.
+    /// `None` leaves challenges to the browser (no interception is on).
+    pub(crate) proxy_auth: Option<ProxyAuth>,
+    /// Interception counters, read back through
+    /// `BrowserPage::interception_counts`.
+    pub(crate) auth_challenges: u64,
+    pub(crate) credentials_provided: u64,
+    pub(crate) requests_paused: u64,
 }
 
 pub(crate) struct PageMonitor {
@@ -378,6 +390,63 @@ pub(crate) fn spawn_monitor(
                         shared.changed.notify_waiters();
                     });
                 }
+                // A proxy that asks for credentials: answer with the launch's
+                // `proxy.username`/`password` (what Playwright does inside the
+                // browser). Without credentials a challenge is cancelled, so
+                // the request fails instead of waiting for an answer that
+                // never comes. The values are sent only in this response.
+                "Fetch.authRequired" => {
+                    let Some(request) = event
+                        .params
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let source = event
+                        .params
+                        .pointer("/authChallenge/source")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let auth = {
+                        let mut state = shared.lock();
+                        state.auth_challenges += 1;
+                        let auth = state.proxy_auth.clone();
+                        if auth.is_some() && source == "Proxy" {
+                            state.credentials_provided += 1;
+                        }
+                        auth
+                    };
+                    let auth_challenge_response = match (&auth, source.as_str()) {
+                        (Some(auth), "Proxy") => json!({
+                            "response": "ProvideCredentials",
+                            "username": auth.username(),
+                            "password": auth.password(),
+                        }),
+                        // A site challenge is not the proxy's: cancelling is
+                        // what a browser without stored credentials does, and
+                        // it keeps the request from hanging.
+                        _ => json!({ "response": "CancelAuth" }),
+                    };
+                    let Some(connection) = weak.upgrade() else {
+                        break;
+                    };
+                    let session = session_id.clone();
+                    tokio::spawn(async move {
+                        let _ = connection
+                            .send(
+                                "Fetch.continueWithAuth",
+                                json!({
+                                    "requestId": request,
+                                    "authChallengeResponse": auth_challenge_response,
+                                }),
+                                Some(&session),
+                            )
+                            .await;
+                    });
+                }
                 "Fetch.requestPaused" => {
                     let Some(request) = event
                         .params
@@ -387,6 +456,7 @@ pub(crate) fn spawn_monitor(
                     else {
                         continue;
                     };
+                    shared.lock().requests_paused += 1;
                     let block = shared.lock().block_paused_requests
                         && event
                             .params

@@ -13,6 +13,7 @@ pub mod installed;
 mod keys;
 mod net_guard;
 mod options;
+mod proxy;
 mod settings;
 mod transport;
 
@@ -30,6 +31,7 @@ pub use options::{
     parse_additional_args, AdditionalArgs, AdditionalArgsError, Geolocation,
     SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
 };
+pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
     DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
@@ -55,8 +57,13 @@ pub struct LaunchOptions {
     pub chrome_path: PathBuf,
     pub headless: bool,
     /// Chromium command-line proxy URI (host:port or scheme://host:port).
-    /// Authenticated proxies require an external proxy adaptor for now.
+    /// Chrome cannot carry credentials on this switch, so a proxy that needs
+    /// them also sets [`Self::proxy_auth`].
     pub proxy: Option<String>,
+    /// Credentials for [`Self::proxy`], supplied over CDP
+    /// (`Fetch.authRequired` → `Fetch.continueWithAuth`) instead of the
+    /// command line, where any process of this user could read them.
+    pub proxy_auth: Option<ProxyAuth>,
     pub extra_args: Vec<String>,
     /// D-027 destination guard. When set, the browser is launched behind a
     /// loopback checking proxy that is its only egress, and a caller-supplied
@@ -73,6 +80,7 @@ impl LaunchOptions {
             chrome_path: chrome_path.into(),
             headless: true,
             proxy: None,
+            proxy_auth: None,
             extra_args: Vec::new(),
             net_guard: None,
             init_script: None,
@@ -712,6 +720,10 @@ pub struct BrowserClient {
     net_guard: Option<RunningNetGuard>,
     /// Upstream `init_script`, registered on every page this client opens.
     init_script: Option<InitScript>,
+    /// Proxy credentials every page of this client answers a
+    /// `Fetch.authRequired` challenge with. `None` leaves the `Fetch` domain
+    /// off, so ordinary proxying costs no interception.
+    proxy_auth: Option<ProxyAuth>,
 }
 
 impl BrowserClient {
@@ -724,14 +736,18 @@ impl BrowserClient {
                 options.chrome_path.display()
             )));
         }
-        if options.proxy.as_ref().is_some_and(|proxy| {
-            proxy.contains('@')
-                || proxy
-                    .chars()
-                    .any(|ch| ch.is_control() || ch.is_whitespace())
-        }) {
+        validate_proxy(options.proxy.as_deref())?;
+        if options.proxy_auth.is_some() && options.proxy.is_none() {
             return Err(BrowserError::InvalidArgument(
-                "proxy must be a non-authenticated host:port or proxy URL".into(),
+                "proxy credentials need a proxy server to answer for".into(),
+            ));
+        }
+        if options.proxy_auth.is_some() && options.net_guard.is_some() {
+            // The guard is the browser's only egress and needs no credential;
+            // a credential that answered for a different proxy would be a
+            // second egress the guard cannot police.
+            return Err(BrowserError::InvalidArgument(
+                "a destination guard cannot be combined with a proxy credential".into(),
             ));
         }
         if options.net_guard.is_some() {
@@ -818,6 +834,7 @@ impl BrowserClient {
             owned_profile: Some(profile),
             net_guard,
             init_script: options.init_script,
+            proxy_auth: options.proxy_auth,
         })
     }
 
@@ -909,6 +926,9 @@ impl BrowserClient {
             owned_profile: Some(profile),
             net_guard,
             init_script: options.init_script,
+            // Obscura has no `Fetch.authRequired` hook, so its options carry
+            // no credentials; the MCP layer refuses one instead of dropping it.
+            proxy_auth: None,
         })
     }
 
@@ -933,6 +953,7 @@ impl BrowserClient {
             owned_profile: None,
             net_guard: None,
             init_script: None,
+            proxy_auth: None,
         })
     }
 
@@ -943,6 +964,14 @@ impl BrowserClient {
     /// `_initialize_context`), so an attached browser is no exception.
     pub fn with_init_script(mut self, script: Option<InitScript>) -> Self {
         self.init_script = script;
+        self
+    }
+
+    /// Answer `Fetch.authRequired` on every page of an attached browser with
+    /// these proxy credentials (upstream Playwright does this inside the
+    /// browser; over CDP it is the `Fetch` domain).
+    pub fn with_proxy_auth(mut self, auth: Option<ProxyAuth>) -> Self {
+        self.proxy_auth = auth;
         self
     }
 
@@ -1002,6 +1031,16 @@ impl BrowserClient {
             _monitor_guard: monitor_guard,
         };
         page.raw("Page.enable", json!({})).await?;
+        // Upstream's Playwright answers the proxy's `407` inside the browser.
+        // Over CDP that is the `Fetch` domain, so it is enabled here — before
+        // this page can navigate — and only when the launch carried proxy
+        // credentials: an ordinary proxy never sees an interception.
+        if let Some(auth) = &self.proxy_auth {
+            if let Err(error) = page.enable_proxy_auth(auth.clone()).await {
+                let _ = page.close().await;
+                return Err(error);
+            }
+        }
         // Upstream registers `init_script` on the context before any page
         // navigates (`_base.py`: `ctx.add_init_script(path=...)`); the CDP
         // command is per page, so it is sent here, before the caller can
@@ -1529,9 +1568,86 @@ struct StorageContext {
     storage_key: String,
 }
 
+/// How much CDP interception one page has done.
+///
+/// `Fetch.enable` is only sent for a resource block (upstream
+/// `disable_resources`) or for proxy credentials. Chrome refuses an empty
+/// pattern list together with `handleAuthRequests` ("Can't specify empty
+/// patterns with handleAuth set", measured in CI), so a credential makes the
+/// domain pause every request and the page monitor continue it — the cost
+/// Playwright pays too. `requests_paused` measures that cost, and
+/// `auth_challenges`/`credentials_provided` prove the hook ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterceptionCounts {
+    /// `Fetch.authRequired` events seen.
+    pub auth_challenges: u64,
+    /// Of those, the ones answered with the launch's proxy credentials.
+    pub credentials_provided: u64,
+    /// `Fetch.requestPaused` events seen.
+    pub requests_paused: u64,
+}
+
 impl BrowserPage {
     pub fn target_id(&self) -> &str {
         &self.target_id
+    }
+
+    /// Interception counters for this page (D-027 measurement and the proxy
+    /// auth regression test).
+    pub fn interception_counts(&self) -> InterceptionCounts {
+        let state = self.monitor.lock();
+        InterceptionCounts {
+            auth_challenges: state.auth_challenges,
+            credentials_provided: state.credentials_provided,
+            requests_paused: state.requests_paused,
+        }
+    }
+
+    /// Answer proxy authentication challenges with `auth`
+    /// (upstream Playwright's `proxy.username`/`password`).
+    ///
+    /// The credentials stay in this process: they reach Chrome only inside the
+    /// `Fetch.continueWithAuth` response to a challenge the proxy itself sent.
+    pub async fn enable_proxy_auth(&self, auth: ProxyAuth) -> Result<(), BrowserError> {
+        self.monitor.lock().proxy_auth = Some(auth);
+        self.sync_fetch_interception().await
+    }
+
+    /// One `Fetch.enable` for both interception users, so neither can reset
+    /// the other's state: `Fetch.enable` replaces the pattern list and the
+    /// `handleAuthRequests` flag wholesale, and `Fetch.disable` clears both.
+    pub(crate) async fn sync_fetch_interception(&self) -> Result<(), BrowserError> {
+        let (block, auth, was_enabled) = {
+            let state = self.monitor.lock();
+            (
+                state.block_paused_requests,
+                state.proxy_auth.is_some(),
+                state.fetch_enabled,
+            )
+        };
+        if !block && !auth {
+            if !was_enabled {
+                return Ok(());
+            }
+            self.raw("Fetch.disable", json!({})).await?;
+            self.monitor.lock().fetch_enabled = false;
+            return Ok(());
+        }
+        // Chrome refuses an empty pattern list while `handleAuthRequests` is
+        // set ("Can't specify empty patterns with handleAuth set"), so the
+        // domain has to pause every request and the page monitor continues
+        // each one; Playwright enables the same pattern for auth. The paused
+        // requests are counted (`requests_paused`) rather than hidden.
+        self.raw(
+            "Fetch.enable",
+            json!({
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": auth,
+            }),
+        )
+        .await?;
+        self.monitor.lock().fetch_enabled = true;
+        Ok(())
     }
 
     async fn raw(&self, method: &str, params: Value) -> Result<Value, BrowserError> {
@@ -3079,6 +3195,9 @@ extern "C" {
     fn _exit(status: std::os::raw::c_int) -> !;
 }
 
+/// The `--proxy-server` value itself must be credential-free: it is a command
+/// line, readable by every process of this user. Credentials travel separately
+/// ([`LaunchOptions::proxy_auth`]) and are answered over CDP.
 fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
     if proxy.is_some_and(|proxy| {
         proxy.contains('@')
@@ -3087,7 +3206,7 @@ fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
                 .any(|ch| ch.is_control() || ch.is_whitespace())
     }) {
         return Err(BrowserError::InvalidArgument(
-            "proxy must be a non-authenticated host:port or proxy URL".into(),
+            "proxy must be a host:port or proxy URL without credentials; pass them as username/password".into(),
         ));
     }
     Ok(())
