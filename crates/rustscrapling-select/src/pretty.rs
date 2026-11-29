@@ -427,7 +427,7 @@ fn comment_end(text: &str, start: usize) -> Option<usize> {
 /// blanks are skipped: unreserved ASCII, `@` and `URI_SAFE` stay, every other
 /// byte is percent-encoded (UTF-8 bytes one by one, uppercase hex).
 fn uri_escape(value: &str) -> String {
-    let trimmed = value.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    let trimmed = value.trim_start_matches([' ', '\t', '\n', '\r']);
     let mut out = String::with_capacity(trimmed.len());
     for &byte in trimmed.as_bytes() {
         let keep = byte.is_ascii_alphanumeric()
