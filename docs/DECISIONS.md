@@ -374,7 +374,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 互換影響：ブラウザ層の network 記録が最大 20 MiB/ページまで保持しうる（upstream と同じ上限）。`--block-ads` は 1 ナビゲーションあたり 14,000 弱の URL パターンを `Network.setBlockedURLs` へ送る（ドメインごとに 4 パターン）。Obscura が `Network.setBlockedURLs` を実装しているかは未確認で、未実装なら型付きエラーになる（成功を装わない）。MCP の `additional_args` 引数は別担当のため、MCP からは引き続き typed unsupported のまま。
 - 証拠：`crates/rustscrapling-browser/tests/ad_domains.rs`（pin 由来の 3,526 件と `AD_DOMAINS` の一致、和集合・重複排除、14,000 パターンの生成）、`crates/rustscrapling-browser/tests/additional_args_mock.rs`（13 キーの CDP コマンド列、空なら無送信、未対応キーは適用前に拒否）、`crates/rustscrapling-browser/src/lib.rs::tests::the_record_cap_follows_max_recorded_requests`、`crates/rustscrapling-browser/tests/block_ads_chrome_e2e.rs`（実 Chrome: 3,526 件を適用し、`localhost` の画像だけがブロックされ 127.0.0.1 の画像は読める）、`crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_fetch_matches_the_upstream_option_surface_and_typed_errors`（`--block-ads` が unsupported でないこと）。`python3 oracle/ad_domains_oracle.py --upstream <pin>` が一覧の一致を検査する。
 - 戻し方：`extract.rs` の `block_ads` 分岐、`crates/rustscrapling-browser/src/ad_domains.rs` と `options.rs`、`fixtures/oracle/ad_domains_v05.txt`、`oracle/ad_domains_oracle.py`、`lib.rs` の `max_records`/`set_max_recorded_requests`/`BrowserGetOptions::max_recorded_requests` と上限定数（128/64 KiB/1 MiB へ戻す）、EVIDENCE の該当行を戻す。
-## D-028 G-03の外部ボット検知ページを実Chromeで測り、CI artifactとして残す（2026-11-29、`agent/g03-external`）
+## D-029 G-03の外部ボット検知ページを実Chromeで測り、CI artifactとして残す（2026-11-29、`agent/g03-external`）
 
 - 問題：G-03の残りは「外部検証サイト（ボット検知ページ）での記録」だけ。開発コンテナはTLS終端プロキシ配下で外部サイトへ直接出られず、検知判定を手元で測れない。CIには実ブラウザのジョブ（`chrome-e2e`／`chrome-matrix`）があるが、外部サイトへは出ない。
 - 調査：
@@ -394,7 +394,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - UA-CH（`navigator.userAgentData`）が未設定のまま（`PageSettings`は`Network.setUserAgentOverride`のみで`userAgentMetadata`を渡さない）。`docs/STEALTH.md`の「`Sec-CH-UA*`とUAの整合：未実装」と同じ残件。
   - `window.outerWidth/Height`が1280x960（`--window-size=1280,960`）で、`screen`は1920x1080（`Emulation.setDeviceMetricsOverride`）と食い違う。
 - 戻し方：`.github/workflows/g03-external-detection.yml`、`scripts/external_detection.sh`、`bench/bot_detection_targets.json`、`crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`を削除し、このエントリを外す。
-## D-028 staticのflask 429はヘッダではなくwreqのTLS拡張1個の差。http層にDoHリゾルバを追加（2026-11-29、`agent/http-fingerprint`）
+## D-030 staticのflask 429はヘッダではなくwreqのTLS拡張1個の差。http層にDoHリゾルバを追加（2026-11-29、`agent/http-fingerprint`）
 
 - 問題：G-04 staticの`flask.palletsprojects.com`がRustだけ429（本文は`Just a moment...`の16字）になり、同一SHAでも116/117と117/117の幅が出る。本家curl_cffiは同じrunnerから200。D-025/D-026ではHTTP fingerprint差として残していた。
 - 調査（`bench/probe_static_fingerprint.py`、run `46216837587`と再実行`46218601169`。同一runner・同一URLを条件別に3〜5回）：
@@ -411,7 +411,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 証拠：run `46216837587`・`46218601169`（条件別プローブとTLS拡張一覧）、`crates/rustscrapling-http/tests/doh.rs`（DoH使用時の接続、未設定時の失敗、DoH失敗時の非フォールバック、同時指定拒否、loopback以外のhttp拒否）、`crates/rustscrapling-http/tests/fingerprint_headers.rs`。最終CI runは統合時に追記する。
 - 戻し方：`HttpOptions.dns_over_https`、`DohResolver`と`doh.rs`、`DestinationPins.resolver`/`set_resolver`、`HttpClient.resolver`、`guarded`と`check_hop`のDoH条件、2つの試験を外す。
 
-## D-028 lxml HTML pretty printer の移植と Selector.save の storage 注入（2026-11-30、`agent/g01-unsupported`）
+## D-031 lxml HTML pretty printer の移植と Selector.save の storage 注入（2026-11-30、`agent/g01-unsupported`）
 
 - 対象: `docs/compat/EVIDENCE.md` で unsupported だった `Selector.prettify`、`Response.prettify`、`Selector.save`。上流 pin は `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`。
 - 上流の呼び出しは `tostring(root, encoding=self.encoding, pretty_print=True, method="html", with_tail=False)`（`scrapling/parser.py` の `prettify`）で、`tostring` は **`lxml.etree`** から import している。`lxml.html.tostring` は直列化後の文字列から `<meta http-equiv="Content-Type" ...>` を正規表現で削るため、同じ関数ではない。移植先もこの差を区別し、fixture 生成にも `lxml.etree.tostring` を使う。
@@ -425,7 +425,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - `Selector.save` は上流 `StorageSystemMixin.save(element, identifier)`。select クレートに `AdaptiveStorage` trait（`save_fingerprint`）を置き、`Selector::with_storage` で注入する。`rustscrapling-adaptive` が `SqliteStorage` に実装する（adaptive は select に依存済みなので循環しない）。ストレージ未注入は上流の `RuntimeError` 文言を `PublicSelectorError::Adaptive` で返し、テキスト結果は親要素、属性結果は所有要素として保存する。
 - fixture: `crates/rustscrapling-select/tests/prettify_oracle.py` が lxml 6.2.0（libxml2 2.14.6）で `tests/fixtures/prettify.json` を生成し、`upstream_prettify_parity.rs` が 47 個の要素で比較する。fixture に生成時の lxml/libxml2 バージョンを記録した。要素間の空白テキストの扱いはパーサ依存（lxml の `remove_blank_text` と libxml2 の `no_blanks`）なので、fixture の HTML はタグ間に空白を置かない。
 - 戻し方: `crates/rustscrapling-select/src/pretty.rs` と `tests/{prettify_oracle.py,fixtures/prettify.json,upstream_prettify_parity.rs,selector_save.rs}` を削除し、`public_selector.rs` の `AdaptiveStorage`・`ADAPTIVE_DISABLED_MESSAGE`・`prettify`/`save` 実装、`adaptive/src/storage.rs` の `impl AdaptiveStorage for SqliteStorage`（と `#[derive(Debug)]`）、`fetch/src/response.rs` の `prettify` を元の unsupported に戻す。
-## D-028 既定ブラウザのObscura+ChromeフォールバックをCLIとMCPの取得経路に配線する（2026-11-30、`agent/ladder-wiring`）
+## D-032 既定ブラウザのObscura+ChromeフォールバックをCLIとMCPの取得経路に配線する（2026-11-30、`agent/ladder-wiring`）
 
 - 問題：`BrowserLadder`（D-026）は`rustscrapling-fetch`にあり、`bench/compare_corpus.py`は同じ判断をPython側で写していた。CLIの`fetch`/`stealth`/`auto`/`shell`とMCPの`browser_open`/`browser_fetch`/`browser_fetch_once`は単一エンジン（CLIは既定Obscura、MCPは既定Chrome）しか起動せず、Obscuraが拒否・薄い本文・起動不能のときにChromeへ切り替わらなかった。G-04の125/120はbench側の実装で得た数字で、製品経路の既定は未配線だった。
 - 決定：
@@ -445,7 +445,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - CLIのlane決定: `crates/rustscrapling-cli/src/browser_adapter.rs::tests::a_pinned_engine_is_used_alone`、`::the_default_lane_ladders_obscura_onto_chrome`。
   - 決定的なE2E（起動できないprimary＝実行ビットの無い通常ファイル）: `crates/rustscrapling-cli/tests/browser_ladder.rs::an_unstartable_primary_is_recorded_as_a_chrome_fallback`、`::a_pinned_engine_is_never_switched`、`crates/rustscrapling-mcp/tests/ladder_fallback.rs::a_primary_that_cannot_start_falls_back_to_chrome`。どれもChromeが無い環境ではskipする。
 - 戻し方：`BrowserLane`（`browser_adapter.rs`）と`network.rs`/`daemon.rs`/`shell.rs`の利用、MCPの`BrowserPlan`/`launch_obscura`/`capture_with_ladder`/`escalate_session`と`Engine::Browser`の`fallback`/`note`、`record_note`、`rustscrapling-fetch`の`ladder_page_reason`/`ladder_page_improves`/`FallbackNote::to_protocol`を外し、`default_chrome()`の`RUSTSCRAPLING_CHROME_PATH`と`crates/rustscrapling-mcp`の`rustscrapling-fetch`依存（`Cargo.toml`と`Cargo.lock`）を削る。
-## D-028 G-10の24時間連続はジョブ境界で状態を受け渡すchainで測り、境界の資源増加を機械判定する（2026-11-30、`agent/g10-chain`）
+## D-033 G-10の24時間連続はジョブ境界で状態を受け渡すchainで測り、境界の資源増加を機械判定する（2026-11-30、`agent/g10-chain`）
 
 - 問題：G-10（24時間連続の耐久）がPARTIAL。証跡は`g10-soak.yml`の5.5時間（run 46178194836、19,803秒・32,505サイクル・失敗0、最大RSS 24.1MiB）で、GitHub-hosted runnerの1ジョブ上限6時間のため、24時間を1ジョブでは測れない。「24h実施場所は所有者判断」で方法が決まっていなかった。
 - 調査：既存の`bench/soak.py`は1プロセスの中で「サイクル番号・サンプル列・レイテンシ・失敗数」を持ち、作業ディレクトリは`mkdtemp`（プロセス終了で消える）だった。段をまたぐには、(a) 何を状態として持ち越すか、(b) 持ち越したことをどう確かめるか、(c) 段の切れ目で資源が増えていないことをどう機械判定するか、が未定義だった。

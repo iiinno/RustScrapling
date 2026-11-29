@@ -9,9 +9,9 @@
 | action | 12 | 12 | 0 | 0 | 0 |
 | cli | 10 | 7 | 3 | 0 | 0 |
 | module_function | 30 | 19 | 8 | 3 | 0 |
-| method | 196 | 180 | 12 | 4 | 0 |
-| inherited_method | 130 | 126 | 0 | 4 | 0 |
-| **合計** | 394 | 354 | 29 | 11 | 0 |
+| method | 196 | 182 | 12 | 2 | 0 |
+| inherited_method | 130 | 127 | 0 | 3 | 0 |
+| **合計** | 394 | 357 | 29 | 8 | 0 |
 
 | 種別 | ID | 判定 | Rust | テスト | 備考 |
 | --- | --- | --- | --- | --- | --- |
@@ -168,7 +168,7 @@
 | method | `Selector.next` | verified | rustscrapling_select::public_selector::Selector::next | `upstream_selector_parity.rs::next_and_previous_walk_element_siblings` |  |
 | method | `Selector.parent` | verified | rustscrapling_select::public_selector::Selector::parent | `upstream_selector_parity.rs::parent_children_and_siblings_navigation` | テキスト選択は lxml smart string と同じく直前ノード/コンテナを親にする。 |
 | method | `Selector.path` | verified | rustscrapling_select::public_selector::Selector::path | `upstream_selector_parity.rs::path_lists_ancestors_nearest_first` |  |
-| method | `Selector.prettify` | unsupported | rustscrapling_select::public_selector::Selector::prettify |  | lxml の pretty_print=True 相当の整形出力が未実装。呼ぶと PublicSelectorError::Unsupported を返し、成功を装わない。 |
+| method | `Selector.prettify` | verified | rustscrapling_select::public_selector::Selector::prettify | `upstream_prettify_parity.rs::prettify_matches_the_upstream_html_printer`<br>`upstream_selector_parity.rs::prettify_returns_the_lxml_html_dump`<br>`upstream_response_parity.rs::prettify_serialises_a_compact_page_like_lxml` | libxml2 2.14.6 の HTML ダンパ(format=1)を crates/rustscrapling-select/src/pretty.rs に移植。改行のみでインデントはしない(libxml2 の規則)。fixture は tests/prettify_oracle.py が lxml 6.2.0/libxml2 2.14.6 で生成し、47 要素で一致。テキスト結果は自身の文字列。 |
 | method | `Selector.previous` | verified | rustscrapling_select::public_selector::Selector::previous | `upstream_selector_parity.rs::next_and_previous_walk_element_siblings` |  |
 | method | `Selector.re` | verified | rustscrapling_select::public_selector::Selector::re | `upstream_selector_parity.rs::re_and_re_first_match_upstream_examples` |  |
 | method | `Selector.re_first` | verified | rustscrapling_select::public_selector::Selector::re_first | `upstream_selector_parity.rs::re_and_re_first_match_upstream_examples` |  |
@@ -176,7 +176,7 @@
 | method | `Selector.relocate@overload:513` | partial | rustscrapling_adaptive::scoring::relocate | `stage2_fixtures.rs::oracle_database_relocates`<br>`stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle` | overload の戻り値型(Selectors / HtmlElement list)の区別は select クレートに無く、また scoring/storage は adaptive クレートにあり select は adaptive に依存できない(循環)。要素単位の relocate 入口は rustscrapling_fetch::response::Response::relocate として提供し、適応エンジンと CLI 経由で意味を確認している。 |
 | method | `Selector.relocate@overload:518` | partial | rustscrapling_adaptive::scoring::relocate | `stage2_fixtures.rs::oracle_database_relocates`<br>`stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle` | 513 と同じ理由。Rust の Selector 単体には relocate が無く、fetch の Response::relocate と adaptive/CLI のテストで意味を確認している。 |
 | method | `Selector.retrieve` | partial | rustscrapling_adaptive::storage::SqliteStorage::retrieve | `stage2_fixtures.rs::oracle_database_relocates` | identifier による取得と relocate まで adaptive 側で確認。Selector からの適応エントリは提供していない(select は adaptive に依存できない)。fetch の Response::retrieve は配線済み。 |
-| method | `Selector.save` | unsupported | rustscrapling_adaptive::storage::SqliteStorage::save_element |  | 適応ストレージへの保存APIはあるが、Selector 単位の適応エントリ(storage 注入)が select クレートに無く、専用テストも無いため未対応として扱う。fetch の Response::save は配線済み。 |
+| method | `Selector.save` | verified | rustscrapling_select::public_selector::Selector::save | `selector_save.rs::save_forwards_the_element_and_identifier`<br>`selector_save.rs::save_without_storage_raises_the_upstream_runtime_error`<br>`selector_save.rs::save_of_a_text_result_uses_its_parent_element`<br>`selector_save.rs::save_of_an_attribute_result_uses_the_owner_element`<br>`selector_save.rs::save_surfaces_storage_failures`<br>`selector_save.rs::selectors_returned_by_css_keep_the_injected_storage`<br>`storage.rs::selector_save_writes_the_save_element_row` | 適応ストレージは rustscrapling_select::AdaptiveStorage を Selector::with_storage で注入し、SqliteStorage が実装する(上流 StorageSystemMixin.save 相当)。storage 未注入は上流と同じ RuntimeError 文言を型付き PublicSelectorError::Adaptive で返す。テキスト結果は親要素、属性結果は所有要素として保存し、SQLite の行は既存 save_element と同一。 |
 | method | `Selector.siblings` | verified | rustscrapling_select::public_selector::Selector::siblings | `upstream_selector_parity.rs::parent_children_and_siblings_navigation` |  |
 | method | `Selector.tag` | verified | rustscrapling_select::public_selector::Selector::tag | `upstream_selector_parity.rs::tag_and_text_follow_lxml` | テキスト・属性結果は lxml と同じ `#text`。 |
 | method | `Selector.text` | verified | rustscrapling_select::public_selector::Selector::text | `upstream_selector_parity.rs::tag_and_text_follow_lxml` | lxml の `.text`（最初のテキスト子）を返す。TextHandler 自体は別項目。 |
@@ -352,7 +352,7 @@
 | inherited_method | `Response.next` | verified | rustscrapling_fetch::response::Response::next | `upstream_response_parity.rs::navigation_matches_the_upstream_tests` | 次の要素兄弟。 |
 | inherited_method | `Response.parent` | verified | rustscrapling_fetch::response::Response::parent | `upstream_response_parity.rs::navigation_matches_the_upstream_tests` | 文書要素の上はNone。 |
 | inherited_method | `Response.path` | verified | rustscrapling_fetch::response::Response::path | `upstream_response_parity.rs::navigation_matches_the_upstream_tests` | iterancestorsと同じ並び。 |
-| inherited_method | `Response.prettify` | unsupported | rustscrapling_fetch::response::Response::prettify | `upstream_response_parity.rs::get_serialises_elements_like_upstream` | lxml の pretty_print=True 相当の整形出力が未実装。要素では ResponseError::Unsupported を返して成功を装わない(テキスト結果は自身の文字列を返す)。 |
+| inherited_method | `Response.prettify` | verified | rustscrapling_fetch::response::Response::prettify | `upstream_response_parity.rs::get_serialises_elements_like_upstream`<br>`upstream_response_parity.rs::prettify_serialises_a_compact_page_like_lxml` | Response.prettify は rustscrapling_select::pretty::pretty_html へ配線(要素)。テキスト結果は自身の文字列を返す。期待値は上流同じ呼び出しの lxml 6.2.0/libxml2 2.14.6 出力。 |
 | inherited_method | `Response.previous` | verified | rustscrapling_fetch::response::Response::previous | `upstream_response_parity.rs::navigation_matches_the_upstream_tests` | 前の要素兄弟。 |
 | inherited_method | `Response.re` | verified | rustscrapling_fetch::response::Response::re | `upstream_response_parity.rs::json_attributes_and_regex_match_upstream` | Pythonのre.findallと同じくグループを平坦化（("10","99")）。 |
 | inherited_method | `Response.re_first` | verified | rustscrapling_fetch::response::Response::re_first | `upstream_response_parity.rs::json_attributes_and_regex_match_upstream` | 最初の一致、無ければNone。 |

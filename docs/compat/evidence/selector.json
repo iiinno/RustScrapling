@@ -193,9 +193,14 @@
     {
       "kind": "method",
       "id": "Selector.prettify",
-      "level": "unsupported",
+      "level": "verified",
       "rust": "rustscrapling_select::public_selector::Selector::prettify",
-      "notes": "lxml の pretty_print=True 相当の整形出力が未実装。呼ぶと PublicSelectorError::Unsupported を返し、成功を装わない。"
+      "notes": "libxml2 2.14.6 の HTML ダンパ(format=1)を crates/rustscrapling-select/src/pretty.rs に移植。改行のみでインデントはしない(libxml2 の規則)。fixture は tests/prettify_oracle.py が lxml 6.2.0/libxml2 2.14.6 で生成し、47 要素で一致。テキスト結果は自身の文字列。",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_prettify_parity.rs::prettify_matches_the_upstream_html_printer",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::prettify_returns_the_lxml_html_dump",
+        "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::prettify_serialises_a_compact_page_like_lxml"
+      ]
     },
     {
       "kind": "method",
@@ -358,9 +363,18 @@
     {
       "kind": "method",
       "id": "Selector.save",
-      "level": "unsupported",
-      "rust": "rustscrapling_adaptive::storage::SqliteStorage::save_element",
-      "notes": "適応ストレージへの保存APIはあるが、Selector 単位の適応エントリ(storage 注入)が select クレートに無く、専用テストも無いため未対応として扱う。fetch の Response::save は配線済み。"
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selector::save",
+      "notes": "適応ストレージは rustscrapling_select::AdaptiveStorage を Selector::with_storage で注入し、SqliteStorage が実装する(上流 StorageSystemMixin.save 相当)。storage 未注入は上流と同じ RuntimeError 文言を型付き PublicSelectorError::Adaptive で返す。テキスト結果は親要素、属性結果は所有要素として保存し、SQLite の行は既存 save_element と同一。",
+      "tests": [
+        "crates/rustscrapling-select/tests/selector_save.rs::save_forwards_the_element_and_identifier",
+        "crates/rustscrapling-select/tests/selector_save.rs::save_without_storage_raises_the_upstream_runtime_error",
+        "crates/rustscrapling-select/tests/selector_save.rs::save_of_a_text_result_uses_its_parent_element",
+        "crates/rustscrapling-select/tests/selector_save.rs::save_of_an_attribute_result_uses_the_owner_element",
+        "crates/rustscrapling-select/tests/selector_save.rs::save_surfaces_storage_failures",
+        "crates/rustscrapling-select/tests/selector_save.rs::selectors_returned_by_css_keep_the_injected_storage",
+        "crates/rustscrapling-adaptive/src/storage.rs::selector_save_writes_the_save_element_row"
+      ]
     },
     {
       "kind": "method",
