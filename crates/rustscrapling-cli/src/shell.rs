@@ -20,7 +20,6 @@ use rustscrapling_adaptive::find_similar;
 use rustscrapling_dom::libxml_backend::{parse_html, CompatOptions};
 use rustscrapling_dom::{Dom, NodeId};
 use rustscrapling_extract::compat::{convert_content, render_elements, ContentFormat};
-use rustscrapling_fetch::BrowserBackend;
 use rustscrapling_http::{decode_body, HttpClient, HttpOptions, HttpRequest};
 use rustscrapling_select::css::css;
 use rustscrapling_select::generate::{generate_css_selector, generate_xpath_selector};
