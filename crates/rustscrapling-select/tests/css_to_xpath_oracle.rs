@@ -31,7 +31,11 @@ fn css_to_xpath_matches_pinned_cssselect_output() {
     );
 
     let cases = expected["cases"].as_array().unwrap();
-    assert!(cases.len() >= 150, "fixture corpus shrank to {}", cases.len());
+    assert!(
+        cases.len() >= 150,
+        "fixture corpus shrank to {}",
+        cases.len()
+    );
 
     let mut failures = Vec::new();
     let mut translated = 0;
@@ -42,15 +46,15 @@ fn css_to_xpath_matches_pinned_cssselect_output() {
             Some(want) => match css_to_xpath(css) {
                 Ok(got) if got == want => translated += 1,
                 Ok(got) => failures.push(format!("{css:?}\n  got  {got:?}\n  want {want:?}")),
-                Err(error) => failures.push(format!("{css:?}\n  got  error {error}\n  want {want:?}")),
+                Err(error) => {
+                    failures.push(format!("{css:?}\n  got  error {error}\n  want {want:?}"))
+                }
             },
             None => {
                 let want = case["error"].as_str().unwrap();
                 rejected += 1;
                 match css_to_xpath(css) {
-                    Ok(got) => failures.push(format!(
-                        "{css:?}\n  got  {got:?}\n  want {want}"
-                    )),
+                    Ok(got) => failures.push(format!("{css:?}\n  got  {got:?}\n  want {want}")),
                     Err(error) => {
                         let same_category = match want {
                             "SelectorSyntaxError" => matches!(error, SelectError::Syntax(_)),
@@ -58,9 +62,7 @@ fn css_to_xpath_matches_pinned_cssselect_output() {
                             other => panic!("unknown error kind {other}"),
                         };
                         if !same_category {
-                            failures.push(format!(
-                                "{css:?}\n  got  {error}\n  want {want}"
-                            ));
+                            failures.push(format!("{css:?}\n  got  {error}\n  want {want}"));
                         }
                     }
                 }

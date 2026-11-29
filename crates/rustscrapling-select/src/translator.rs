@@ -268,9 +268,7 @@ fn scan_string(chars: &[char], start: usize) -> Result<(String, usize)> {
                 position += 1;
                 break;
             }
-            Some(&character)
-                if matches!(character, '\n' | '\r' | '\u{c}') =>
-            {
+            Some(&character) if matches!(character, '\n' | '\r' | '\u{c}') => {
                 return syntax(format!("Invalid string at {start}"))
             }
             Some(&'\\') => match chars.get(position + 1) {
@@ -332,7 +330,9 @@ fn tokenize(query: &str) -> Result<Vec<Token>> {
             continue;
         }
         if let Some(end) = scan_number(&chars, position) {
-            tokens.push(Token::Number(chars[position..end].iter().copied().collect()));
+            tokens.push(Token::Number(
+                chars[position..end].iter().copied().collect(),
+            ));
             position = end;
             continue;
         }
@@ -558,9 +558,7 @@ impl Parser {
                 Token::Hash(_) => {
                     let value = match self.bump() {
                         Token::Hash(value) => value,
-                        other => {
-                            return syntax(format!("Expected hash, got {}", describe(&other)))
-                        }
+                        other => return syntax(format!("Expected hash, got {}", describe(&other))),
                     };
                     result = Tree::Hash(Box::new(result), value);
                 }
@@ -602,7 +600,10 @@ impl Parser {
                     }
                     let ident = self.next_ident()?;
                     let name = ident.to_ascii_lowercase();
-                    if matches!(name.as_str(), "first-line" | "first-letter" | "before" | "after") {
+                    if matches!(
+                        name.as_str(),
+                        "first-line" | "first-letter" | "before" | "after"
+                    ) {
                         // CSS 2.1 pseudo-elements may keep a single colon.
                         pseudo_element = Some(PseudoElement::Simple(name));
                         continue;
@@ -650,10 +651,7 @@ impl Parser {
                                 ));
                             }
                             if !next.is_delim(')') {
-                                return syntax(format!(
-                                    "Expected ')', got {}",
-                                    describe(&next)
-                                ));
+                                return syntax(format!("Expected ')', got {}", describe(&next)));
                             }
                             result = Tree::Negation(Box::new(result), Box::new(argument));
                         }
@@ -681,10 +679,7 @@ impl Parser {
             }
         }
         if self.position == selector_start {
-            return syntax(format!(
-                "Expected selector, got {}",
-                describe(&self.peek())
-            ));
+            return syntax(format!("Expected selector, got {}", describe(&self.peek())));
         }
         Ok((result, pseudo_element))
     }
@@ -698,7 +693,11 @@ impl Parser {
             let next = self.bump();
             let is_argument = matches!(
                 &next,
-                Token::Ident(_) | Token::Str(_) | Token::Number(_) | Token::Delim('+') | Token::Delim('-')
+                Token::Ident(_)
+                    | Token::Str(_)
+                    | Token::Number(_)
+                    | Token::Delim('+')
+                    | Token::Delim('-')
             );
             if is_argument {
                 arguments.push(next);
@@ -808,9 +807,7 @@ impl Parser {
             } else {
                 let delimiter = match next {
                     Token::Delim(delimiter) => delimiter,
-                    other => {
-                        return syntax(format!("Operator expected, got {}", describe(&other)))
-                    }
+                    other => return syntax(format!("Operator expected, got {}", describe(&other))),
                 };
                 let mapped = match delimiter {
                     '^' => AttrOp::Prefix,
@@ -832,7 +829,10 @@ impl Parser {
         let value = match self.bump() {
             Token::Ident(value) | Token::Str(value) => value,
             other => {
-                return syntax(format!("Expected string or ident, got {}", describe(&other)))
+                return syntax(format!(
+                    "Expected string or ident, got {}",
+                    describe(&other)
+                ))
             }
         };
         self.skip_whitespace();
@@ -897,9 +897,8 @@ fn is_safe_name(name: &str) -> bool {
     if !matches!(first, Some(character) if character.is_ascii_alphabetic() || character == '_') {
         return false;
     }
-    characters.all(|character| {
-        character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
-    })
+    characters
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-'))
 }
 
 /// `is_non_whitespace`: non-empty and without any CSS whitespace.
@@ -1199,9 +1198,8 @@ fn pseudo(xpath: &mut XPathExpr, name: &str) -> Result<()> {
             let element = xpath.element.clone();
             xpath.add_condition(&format!("count(following-sibling::{}) = 0", element));
         }
-        "only-child" => xpath.add_condition(
-            "count(preceding-sibling::*) = 0 and count(following-sibling::*) = 0",
-        ),
+        "only-child" => xpath
+            .add_condition("count(preceding-sibling::*) = 0 and count(following-sibling::*) = 0"),
         "only-of-type" => {
             check_of_type(xpath, "only-of-type")?;
             let element = xpath.element.clone();
@@ -1211,9 +1209,9 @@ fn pseudo(xpath: &mut XPathExpr, name: &str) -> Result<()> {
             ));
         }
         "empty" => xpath.add_condition("not(*) and not(string-length())"),
-        "link" => xpath.add_condition(
-            "@href and (name(.) = 'a' or name(.) = 'link' or name(.) = 'area')",
-        ),
+        "link" => {
+            xpath.add_condition("@href and (name(.) = 'a' or name(.) = 'link' or name(.) = 'area')")
+        }
         // CSS states an XPath 1.0 expression cannot observe.
         "visited" | "hover" | "active" | "focus" | "target" => xpath.add_condition("0"),
         "checked" => xpath.add_condition(
@@ -1629,11 +1627,11 @@ mod tests {
             translate("p:not(.a)"),
             "descendant-or-self::p[not(@class and contains(concat(' ', normalize-space(@class), ' '), ' a '))]"
         );
+        assert_eq!(translate("div:has(> a)"), "descendant-or-self::div[./a]");
         assert_eq!(
-            translate("div:has(> a)"),
-            "descendant-or-self::div[./a]"
+            translate("p:contains(x)"),
+            "descendant-or-self::p[contains(., 'x')]"
         );
-        assert_eq!(translate("p:contains(x)"), "descendant-or-self::p[contains(., 'x')]");
         assert_eq!(translate("p:is(.a, .b)"),
             "descendant-or-self::p[(@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')) or (@class and contains(concat(' ', normalize-space(@class), ' '), ' b '))]");
     }
@@ -1650,7 +1648,13 @@ mod tests {
 
     #[test]
     fn unsupported_syntax_is_a_typed_error() {
-        for query in ["", "p:visible", "p::before", "*:first-of-type", "p:not(a b)"] {
+        for query in [
+            "",
+            "p:visible",
+            "p::before",
+            "*:first-of-type",
+            "p:not(a b)",
+        ] {
             assert!(css_to_xpath(query).is_err(), "{query} should fail");
         }
         assert!(matches!(
