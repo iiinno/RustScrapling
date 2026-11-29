@@ -5,10 +5,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::browser_adapter::CdpBackend;
+use crate::browser_adapter::BrowserLane;
 use crate::daemon;
 use clap::{Args, ValueEnum};
-use std::sync::Arc;
 
 use rustscrapling_daemon::{
     DaemonClient, FetchRequest as DaemonFetchRequest, FetchResult as DaemonFetchResult,
@@ -270,21 +269,22 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
         let mut fetcher = Fetcher::new(client, FetchPolicy::default());
-        let mut launched = None;
-        if let Some(backend) = CdpBackend::new(
+        // Obscura is the default browser and Chrome the fallback; an explicit
+        // engine flag pins the run to that engine alone.
+        let lane = BrowserLane::open(
             options.chrome_path.clone(),
             options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
-        ) {
-            launched = Some(Arc::clone(&backend));
-            fetcher = fetcher.with_browser(backend);
+        );
+        if let Some(lane) = &lane {
+            fetcher = fetcher.with_browser(lane.backend());
         }
         let outcome = fetcher.fetch(HttpRequest::get(target), tier).await;
-        // Close the browser before the runtime goes away, so its throwaway
-        // profile is deleted while the child handles are still valid.
-        if let Some(backend) = launched {
-            backend.shutdown().await;
+        // Close the browsers before the runtime goes away, so their throwaway
+        // profiles are deleted while the child handles are still valid.
+        if let Some(lane) = lane {
+            lane.shutdown().await;
         }
         outcome.map_err(|e| {
             error(

@@ -1,7 +1,7 @@
 //! CLI lifecycle for the authenticated, loopback-only shared fetch service.
 //! No token is ever placed in command-line arguments or stdout.
 
-use crate::browser_adapter::CdpBackend;
+use crate::browser_adapter::BrowserLane;
 use clap::{Args, Subcommand};
 use rustscrapling_daemon::{DaemonClient, DaemonConfig, DaemonError, DaemonServer};
 use rustscrapling_fetch::{FetchOptions, Fetcher};
@@ -188,8 +188,8 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     };
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
-    if let Some(browser) = CdpBackend::new(None, None, None, None) {
-        fetcher = fetcher.with_browser(browser);
+    if let Some(browser) = BrowserLane::open(None, None, None, None) {
+        fetcher = fetcher.with_browser(browser.backend());
     }
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
     // stay alive for the next (the same core the MCP server runs).

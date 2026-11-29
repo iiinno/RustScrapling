@@ -31,7 +31,7 @@ use rustscrapling_select::xpath::xpath;
 use rustscrapling_select::Selection;
 use serde_json::{json, Value};
 
-use crate::browser_adapter::CdpBackend;
+use crate::browser_adapter::BrowserLane;
 use crate::curl::{parse_cookie_string, parse_curl, shlex_split, CurlRequest};
 use crate::logging;
 
@@ -103,7 +103,7 @@ pub struct Shell {
     current: Option<usize>,
     chrome_path: Option<PathBuf>,
     cdp_url: Option<String>,
-    browser: Option<Arc<CdpBackend>>,
+    browser: Option<Arc<BrowserLane>>,
 }
 
 /// Options shared by the HTTP shortcuts (`get`, `post`, `put`, `delete`).
@@ -356,7 +356,7 @@ impl Shell {
         let url = url.ok_or_else(|| usage("a URL is required"))?;
         if self.browser.is_none() {
             self.browser =
-                CdpBackend::new(self.chrome_path.clone(), None, self.cdp_url.clone(), None);
+                BrowserLane::open(self.chrome_path.clone(), None, self.cdp_url.clone(), None);
         }
         let browser = self.browser.clone().ok_or_else(|| {
             fail(
@@ -365,9 +365,10 @@ impl Shell {
                 "Pass --chrome-path or --cdp-url, or set RUSTSCRAPLING_OBSCURA_PATH / RUSTSCRAPLING_CHROME_PATH",
             )
         })?;
+        let backend = browser.backend();
         let response = self
             .runtime
-            .block_on(async move { browser.fetch(&url, headed).await })
+            .block_on(async move { backend.fetch(&url, headed).await })
             .map_err(|e| {
                 let kind = match e.kind {
                     rustscrapling_fetch::FetchErrorKind::Blocked => "blocked",
