@@ -13,7 +13,7 @@ use rustscrapling_fetch::response::{
 use rustscrapling_http::fetcher::ParserConfig;
 use rustscrapling_http::{Fetcher as HttpFetcher, HttpResponse, RequestArgs};
 use rustscrapling_select::public_selector::{
-    FindFilter, PublicSelectorError, Selector as PublicSelector,
+    FindFilter, PublicSelectorError, RawBody, Selector as PublicSelector,
 };
 use rustscrapling_select::text_search::{FindByRegexOpts, FindByTextOpts};
 use serde_json::{json, Value};
@@ -154,6 +154,38 @@ fn reply(body: &[u8], extra: &str) -> Vec<u8> {
     .into_bytes();
     bytes.extend_from_slice(body);
     bytes
+}
+
+#[test]
+fn selector_view_carries_the_raw_response_bytes() {
+    // Upstream keeps the fetched `content` on `Response._raw_body`
+    // (`engines/toolbelt/convertor.py`), so the `Selector` view of a response
+    // reports bytes, including a payload that is not valid UTF-8.
+    let response = Response::new(ResponseInit::new(
+        "https://example.com/api",
+        b"{\"ok\": true}",
+        200,
+        "OK",
+    ))
+    .unwrap();
+    assert_eq!(response.body(), b"{\"ok\": true}");
+    let selector = response.selector().expect("selector view");
+    assert_eq!(selector.body(), RawBody::Bytes(b"{\"ok\": true}"));
+    assert_eq!(selector.json().expect("JSON body")["ok"], Value::Bool(true));
+
+    let binary = Response::new(ResponseInit::new(
+        "https://example.com/binary",
+        b"\xff\xferaw",
+        200,
+        "OK",
+    ))
+    .unwrap();
+    let selector = binary.selector().expect("selector view");
+    assert_eq!(selector.body(), RawBody::Bytes(b"\xff\xferaw"));
+    assert!(matches!(
+        selector.json(),
+        Err(PublicSelectorError::Decode(_))
+    ));
 }
 
 #[test]

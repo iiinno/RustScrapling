@@ -13,8 +13,8 @@ pub mod translator;
 pub mod xpath;
 
 pub use public_selector::{
-    AdaptiveStorage, Attributes, FindFilter, PublicSelectorError, RegexOptions, RegexPattern,
-    Selector, Selectors, TextOptions, ADAPTIVE_DISABLED_MESSAGE,
+    AdaptiveStorage, Attributes, FindFilter, PublicSelectorError, RawBody, RegexOptions,
+    RegexPattern, Selector, Selectors, TextOptions, ADAPTIVE_DISABLED_MESSAGE,
 };
 pub use translator::css_to_xpath;
 

@@ -11,11 +11,12 @@ use rustscrapling_select::generate::{
     generate_xpath_selector,
 };
 use rustscrapling_select::public_selector::Selectors;
+use rustscrapling_select::text_handler::JsonValue;
 use rustscrapling_select::text_search::{
     find_by_regex, find_by_text, FindByRegexOpts, FindByTextOpts,
 };
 use rustscrapling_select::{
-    css_to_xpath, FindFilter, PublicSelectorError, RegexOptions, RegexPattern, Selector,
+    css_to_xpath, FindFilter, PublicSelectorError, RawBody, RegexOptions, RegexPattern, Selector,
     TextOptions,
 };
 
@@ -277,19 +278,87 @@ fn urljoin_matches_python_urllib_urljoin() {
 fn attrib_reads_attributes_in_document_order() {
     let dom = parse(PRODUCTS);
     let products = page(&dom).css("article.product").expect("products");
-    let ids: Vec<&str> = products
-        .iter()
-        .map(|product| product.attrib().get("data-id").expect("data-id"))
-        .collect();
+    let mut ids = Vec::new();
+    for product in products.iter() {
+        let attrib = product.attrib();
+        ids.push(attrib.get("data-id").expect("data-id").as_str().to_owned());
+    }
     assert_eq!(ids, ["1", "2", "3"]);
 
     let attrib = products[0].attrib();
     assert_eq!(attrib.len(), 2);
-    assert!(attrib.contains("class"));
-    let names: Vec<&str> = attrib.iter().map(|(name, _)| *name).collect();
+    assert!(attrib.contains_key("class"));
+    let names: Vec<&str> = attrib.keys().collect();
     assert_eq!(names, ["class", "data-id"]);
 
-    assert!(first(&dom, "h3::text").attrib().is_empty());
+    // Text results carry upstream's empty handler, whose JSON is `{}`.
+    let text = first(&dom, "h3::text").attrib();
+    assert!(text.is_empty());
+    assert_eq!(text.json_string(), b"{}".to_vec());
+}
+
+#[test]
+fn attrib_search_values_and_json_string_match_upstream() {
+    // tests/parser/test_attributes_handler.py and
+    // tests/parser/test_general.py::test_attribute_operations, run on the
+    // pinned upstream (lxml 6.2.0, orjson 3.13.0).
+    let html = concat!(
+        "<html><body><div id=\"main\" class=\"container active\"",
+        " data-config='{\"theme\": \"dark\", \"version\": 2.5}' data-empty=\"\"",
+        " data-number=\"42\" title=\"Main Container\">",
+        "<p>Content</p></div></body></html>"
+    );
+    let dom = parse(html);
+    let element = first(&dom, "#main");
+    let attrib = element.attrib();
+
+    assert_eq!(attrib.get("id").expect("id").as_str(), "main");
+    assert_eq!(attrib.get("data-empty").expect("data-empty").as_str(), "");
+    assert!(attrib.get("nonexistent").is_none());
+    assert_eq!(attrib.len(), 6);
+
+    // `search_values` is an exact match by default, a substring match with
+    // `partial=True`, and case-sensitive either way.
+    let exact: Vec<Vec<String>> = attrib
+        .search_values("42", false)
+        .map(|found| found.keys().map(str::to_owned).collect())
+        .collect();
+    assert_eq!(exact, [vec!["data-number".to_owned()]]);
+    assert!(attrib.search_values("4", false).next().is_none());
+    assert!(attrib.search_values("MAIN", false).next().is_none());
+    let partial: Vec<Vec<String>> = attrib
+        .search_values("4", true)
+        .map(|found| found.keys().map(str::to_owned).collect())
+        .collect();
+    assert_eq!(partial, [vec!["data-number".to_owned()]]);
+    let classes: Vec<String> = attrib
+        .search_values("container", true)
+        .flat_map(|found| found.keys().map(str::to_owned).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(classes, ["class"]);
+
+    // `json_string` is the compact UTF-8 JSON of the attribute mapping, in
+    // document order.
+    let encoded = String::from_utf8(attrib.json_string()).expect("UTF-8 JSON");
+    assert_eq!(
+        encoded,
+        concat!(
+            r#"{"id":"main","class":"container active","#,
+            r#""data-config":"{\"theme\": \"dark\", \"version\": 2.5}","#,
+            r#""data-empty":"","data-number":"42","#,
+            r#""title":"Main Container"}"#,
+        )
+    );
+
+    // An attribute value is a `TextHandler`, so `attrib[key].json()` parses a
+    // JSON-valued attribute.
+    let config = attrib.get("data-config").expect("data-config");
+    let parsed = config.json().expect("JSON attribute");
+    assert_eq!(
+        parsed.get("theme").and_then(JsonValue::as_str),
+        Some("dark")
+    );
+    assert_eq!(parsed.get("version").and_then(JsonValue::as_f64), Some(2.5));
 }
 
 // --------------------------------------------------------- html_content
@@ -312,9 +381,51 @@ fn html_content_serialises_like_lxml() {
 fn body_returns_the_attached_raw_body() {
     let dom = parse("<html><body><p>x</p></body></html>");
     let page = page(&dom).with_body("<html><body><p>x</p></body></html>");
-    assert_eq!(page.body(), "<html><body><p>x</p></body></html>");
-    assert_eq!(first(&dom, "p").body(), "");
-    assert_eq!(first(&dom, "p::text").body(), "");
+    assert_eq!(
+        page.body(),
+        RawBody::Text("<html><body><p>x</p></body></html>")
+    );
+    assert_eq!(first(&dom, "p").body(), RawBody::Text(""));
+    assert_eq!(first(&dom, "p::text").body(), RawBody::Text(""));
+}
+
+#[test]
+fn body_keeps_byte_content_as_bytes() {
+    // `parser.py` stores the exact `content` argument on `_raw_body`, so a
+    // `bytes` body stays bytes, including one that is not UTF-8.
+    let dom = parse("<html><body><p>x</p></body></html>");
+    let binary: &[u8] = b"\x80\x81\xff";
+    let view = page(&dom).with_body(binary);
+    assert_eq!(view.body(), RawBody::Bytes(binary));
+    assert!(view.body().has_content());
+    assert_eq!(page(&dom).body(), RawBody::Text(""));
+    assert_eq!(
+        first(&dom, "p::text").with_body(binary).body(),
+        RawBody::Text("")
+    );
+
+    // `json()` decodes a bytes body as UTF-8, as upstream's `handler.decode()`
+    // call does, and refuses one that is not UTF-8 where upstream raises
+    // `UnicodeDecodeError`.
+    let json_bytes: &[u8] = br#"{"a": [1, 2]}"#;
+    let view = page(&dom).with_body(json_bytes);
+    assert_eq!(view.json().expect("JSON body")["a"][1].as_u64(), Some(2));
+    let invalid = page(&dom).with_body(binary);
+    assert!(matches!(
+        invalid.json(),
+        Err(PublicSelectorError::Decode(_))
+    ));
+}
+
+#[test]
+fn body_prefers_the_attached_body_over_the_element_text() {
+    // `json()` reads the raw body first, then the element text, then the
+    // collected text (`parser.py`).
+    let dom = parse("<html><body><p>{&quot;a&quot;: 1}</p></body></html>");
+    let view = page(&dom).with_body("{\"a\": 2}");
+    assert_eq!(view.json().expect("body JSON")["a"].as_u64(), Some(2));
+    let text = first(&dom, "p");
+    assert_eq!(text.json().expect("element JSON")["a"].as_u64(), Some(1));
 }
 
 // -------------------------------------------------------------- prettify
