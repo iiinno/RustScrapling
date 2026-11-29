@@ -92,13 +92,15 @@ impl SpiderLogLevel {
         }
     }
 
-    /// The closest standard level to a raw `levelno`, like `LogCounterHandler`.
+    /// The standard level a raw `levelno` falls into, chosen the way
+    /// `LogCounterHandler.emit` buckets a record: `>= 50` critical, `>= 40`
+    /// error, `>= 30` warning, `>= 20` info, everything else debug.
     pub const fn from_severity(severity: u8) -> Self {
         match severity {
-            0..=10 => Self::Debug,
-            20 => Self::Info,
-            30 => Self::Warning,
-            40 => Self::Error,
+            0..=19 => Self::Debug,
+            20..=29 => Self::Info,
+            30..=39 => Self::Warning,
+            40..=49 => Self::Error,
             _ => Self::Critical,
         }
     }
