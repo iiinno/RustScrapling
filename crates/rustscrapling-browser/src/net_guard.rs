@@ -828,6 +828,11 @@ fn peer_gate(_stream: &TcpStream) -> PeerGate {
 }
 
 /// Whether the peer of `stream` runs as the user that owns this process.
+///
+/// Only the uid-gate regression test reads this verdict directly; the guard
+/// itself uses [`peer_gate`], which also distinguishes a definite other-user
+/// refusal from a transient `/proc/net/tcp` miss.
+#[cfg(all(test, target_os = "linux"))]
 fn peer_is_same_user(stream: &TcpStream) -> bool {
     matches!(peer_gate(stream), PeerGate::SameUser)
 }
