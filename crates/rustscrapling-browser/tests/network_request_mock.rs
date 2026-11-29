@@ -247,4 +247,5 @@ async fn request_headers_and_bodies_are_captured_redacted_and_never_leak_urls() 
     assert!(!rendered.contains("private-cookie"));
     assert!(!rendered.contains("private-key"));
     assert!(!format!("{history:?}").contains("raw-secret"));
+    mock.abort();
 }

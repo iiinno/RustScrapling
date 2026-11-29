@@ -180,6 +180,16 @@ pub struct NetworkRecord {
 }
 
 impl NetworkRecord {
+    /// A record with only its published URL set, for callers that rebuild a
+    /// history without a CDP session (tests, replay fixtures). The filter-only
+    /// raw URL stays unset, so `url_pattern` matches the redacted URL.
+    pub fn from_url(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
+
     /// The URL upstream matches `url_pattern` against: `NetworkRecorder.search`
     /// runs the caller's regex over the raw `record.url`, which still carries
     /// the query string. Rust's public `url` is redacted (D-035), so filtering

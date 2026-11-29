@@ -3241,18 +3241,14 @@ mod network_tests {
     use super::*;
 
     fn record(index: usize, body: Option<String>) -> NetworkRecord {
-        NetworkRecord {
-            method: Some("GET".into()),
-            url: format!("https://example.test/api/{index}"),
-            status: Some(200),
-            resource_type: Some("XHR".into()),
-            headers: BTreeMap::new(),
-            failed: None,
-            request_id: Some(format!("cdp-{index}")),
-            mime_type: Some("application/json".into()),
-            body,
-            ..Default::default()
-        }
+        let mut record = NetworkRecord::from_url(format!("https://example.test/api/{index}"));
+        record.method = Some("GET".into());
+        record.status = Some(200);
+        record.resource_type = Some("XHR".into());
+        record.request_id = Some(format!("cdp-{index}"));
+        record.mime_type = Some("application/json".into());
+        record.body = body;
+        record
     }
 
     #[test]

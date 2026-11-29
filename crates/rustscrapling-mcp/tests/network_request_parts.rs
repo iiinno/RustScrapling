@@ -231,4 +231,5 @@ async fn request_parts_are_returned_and_url_pattern_matches_the_raw_url() {
     assert!(message.contains("invalid_arguments"), "{message}");
     assert!(message.contains("part"), "{message}");
     assert!(!message.contains("raw-secret"), "{message}");
+    mock.abort();
 }
