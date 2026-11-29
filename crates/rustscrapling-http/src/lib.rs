@@ -779,7 +779,10 @@ impl HttpClient {
         // A client that must refuse internal destinations validates every hop,
         // so it has to walk redirects itself even when only the first request is
         // covered by the policy (`follow_redirects=true` acts like `safe`).
-        let guarded = self.options.safe_redirects || self.options.block_internal_destinations;
+        // DoH also needs every hop resolved and pinned, so it walks them too.
+        let guarded = self.options.safe_redirects
+            || self.options.block_internal_destinations
+            || self.options.dns_over_https.is_some();
         if !(self.options.follow_redirects && guarded) {
             return self.request_hop(request, false).await;
         }
