@@ -573,7 +573,19 @@ fn serve_cdp(
         let Some(method) = message["method"].as_str().map(str::to_owned) else {
             continue;
         };
-        log.lock().expect("CDP log").push(method.clone());
+        // The browser path calls JS for two different reasons: the solver
+        // measures the widget, and a `wait_selector` counts matches. Tag the
+        // selector query so the test can see which came first.
+        let declaration = message["params"]["functionDeclaration"]
+            .as_str()
+            .unwrap_or_default();
+        let query = method == "Runtime.callFunctionOn" && declaration.contains("__rsx.query");
+        let entry = if query {
+            format!("{method}(query)")
+        } else {
+            method.clone()
+        };
+        log.lock().expect("CDP log").push(entry);
         let url = message["params"]["url"].as_str().unwrap_or_default();
         let result = match method.as_str() {
             "Target.createTarget" => serde_json::json!({"targetId": "mock-tab"}),
@@ -609,10 +621,17 @@ fn serve_cdp(
             "Runtime.evaluate" => {
                 serde_json::json!({"result": {"type": "string", "value": "complete"}})
             }
-            // The solver's `widget_corner`: a Turnstile box at (120, 240).
-            "Runtime.callFunctionOn" => serde_json::json!({"result": {
-                "type": "object", "value": {"x": 120.0, "y": 240.0}
-            }}),
+            // The solver's `widget_corner` sees a Turnstile box at (120, 240);
+            // a `wait_selector` count sees exactly one match.
+            "Runtime.callFunctionOn" => {
+                let value = if query {
+                    serde_json::json!([1, true])
+                } else {
+                    serde_json::json!({"x": 120.0, "y": 240.0})
+                };
+                serde_json::json!({"result": {"type": "object", "value": value}})
+            }
+            "DOM.querySelector" => serde_json::json!({"nodeId": 7}),
             "Page.getLayoutMetrics" => serde_json::json!({
                 "cssContentSize": {"width": 1280.0, "height": 960.0},
                 "cssLayoutViewport": {
@@ -758,6 +777,34 @@ fn extract_fetch_solve_cloudflare_runs_the_browser_solver() {
     assert!(
         count(&methods, "DOM.getOuterHTML") >= 2,
         "the solver did not re-read the document: {methods:?}"
+    );
+
+    // Upstream solves before `wait_selector`, so the caller's selector is waited
+    // for on the settled page. The solver's click therefore precedes the first
+    // selector query, and the run still saves the ordinary page.
+    let (waited, output, methods) = run(
+        "selector",
+        &["--solve-cloudflare", "--wait-selector", "#probe"],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}\nCDP: {methods:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_to_string(&waited)
+        .unwrap()
+        .contains("Cleared page"));
+    let solved_at = methods
+        .iter()
+        .position(|seen| seen == "Input.dispatchMouseEvent")
+        .unwrap_or_else(|| panic!("the solver never clicked: {methods:?}"));
+    let waited_at = methods
+        .iter()
+        .position(|seen| seen == "Runtime.callFunctionOn(query)")
+        .unwrap_or_else(|| panic!("--wait-selector never ran: {methods:?}"));
+    assert!(
+        solved_at < waited_at,
+        "the selector was waited for on the challenge page: {methods:?}"
     );
 
     // Without the flag the challenge page is a typed refusal, never a success.
