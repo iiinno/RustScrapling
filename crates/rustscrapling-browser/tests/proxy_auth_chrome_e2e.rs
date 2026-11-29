@@ -206,9 +206,11 @@ async fn chrome_answers_a_proxy_challenge_with_the_launch_credentials() {
     let counts = page.interception_counts();
     assert!(counts.auth_challenges >= 1, "{counts:?}");
     assert!(counts.credentials_provided >= 1, "{counts:?}");
-    // `Fetch` is enabled for the challenge only: no request is paused, so the
-    // page pays no interception round trip (measured, not assumed).
-    assert_eq!(counts.requests_paused, 0, "{counts:?}");
+    // Chrome refuses `handleAuthRequests` with an empty pattern list ("Can't
+    // specify empty patterns with handleAuth set", measured here), so the
+    // domain pauses every request and the monitor continues it. The count is
+    // asserted, not assumed: a page that stopped pausing would show zero.
+    assert!(counts.requests_paused >= 1, "{counts:?}");
 
     // The credentials never reach a diagnostic surface.
     let history = client.commands().await.join("\n");

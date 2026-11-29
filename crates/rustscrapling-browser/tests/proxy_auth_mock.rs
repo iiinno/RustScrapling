@@ -21,10 +21,12 @@ const USER: &str = "fixture-proxy-user";
 /// Every command the mock received, in order.
 type Log = Arc<Mutex<Vec<Value>>>;
 
-/// Answers the CDP calls `open_page` makes, and (optionally) plays a proxy
-/// authentication challenge right after `Fetch.enable` is acknowledged.
+/// Answers the CDP calls `open_page` makes, and after `Fetch.enable` is
+/// acknowledged either plays a proxy authentication challenge
+/// (`challenge_source`) or pauses one request (`pause`).
 async fn mock_cdp(
     challenge_source: Option<&'static str>,
+    pause: bool,
     log: Log,
     ready: mpsc::UnboundedSender<()>,
 ) -> String {
@@ -60,6 +62,24 @@ async fn mock_cdp(
                                     "origin": "http://fixture.invalid",
                                     "scheme": "basic",
                                     "realm": "fixture",
+                                },
+                            },
+                        });
+                        ws.send(Message::Text(event.to_string().into()))
+                            .await
+                            .unwrap();
+                        let _ = ready.send(());
+                    }
+                    if pause {
+                        let event = json!({
+                            "method": "Fetch.requestPaused",
+                            "sessionId": session,
+                            "params": {
+                                "requestId": "mock-paused",
+                                "resourceType": "Script",
+                                "request": {
+                                    "url": "http://fixture.invalid/app.js",
+                                    "method": "GET",
                                 },
                             },
                         });
@@ -129,7 +149,7 @@ async fn credentials_without_a_proxy_server_are_refused() {
 async fn proxy_credentials_are_supplied_only_in_the_auth_response() {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
-    let endpoint = mock_cdp(Some("Proxy"), log.clone(), ready_tx).await;
+    let endpoint = mock_cdp(Some("Proxy"), false, log.clone(), ready_tx).await;
 
     let client = BrowserClient::connect(&endpoint)
         .await
@@ -145,14 +165,19 @@ async fn proxy_credentials_are_supplied_only_in_the_auth_response() {
     let counts = page.interception_counts();
     assert_eq!(counts.auth_challenges, 1, "{counts:?}");
     assert_eq!(counts.credentials_provided, 1, "{counts:?}");
-    // An empty pattern list pauses nothing, so credentials cost the page no
-    // `requestPaused` round trip.
+    // The mock sent no paused request, so the counter stays at zero here.
     assert_eq!(counts.requests_paused, 0, "{counts:?}");
 
     let enable = find(&log, "Fetch.enable");
     assert_eq!(enable.len(), 1, "{enable:?}");
     assert_eq!(enable[0]["params"]["handleAuthRequests"], json!(true));
-    assert_eq!(enable[0]["params"]["patterns"], json!([]));
+    // Chrome refuses `handleAuthRequests` with an empty pattern list
+    // ("Can't specify empty patterns with handleAuth set"), so every request
+    // is paused and continued while the hook is on.
+    assert_eq!(
+        enable[0]["params"]["patterns"],
+        json!([{"urlPattern": "*", "requestStage": "Request"}])
+    );
 
     let answers = find(&log, "Fetch.continueWithAuth");
     assert_eq!(answers.len(), 1, "{answers:?}");
@@ -196,7 +221,7 @@ async fn proxy_credentials_are_supplied_only_in_the_auth_response() {
 async fn a_site_challenge_is_cancelled_and_sends_no_credential() {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
-    let endpoint = mock_cdp(Some("Server"), log.clone(), ready_tx).await;
+    let endpoint = mock_cdp(Some("Server"), false, log.clone(), ready_tx).await;
 
     let client = BrowserClient::connect(&endpoint)
         .await
@@ -220,12 +245,40 @@ async fn a_site_challenge_is_cancelled_and_sends_no_credential() {
     let _ = page.close().await;
 }
 
+/// A paused request is continued while the auth hook is on: the pattern list
+/// Chrome requires for `handleAuthRequests` must not stall the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_request_is_continued_while_the_auth_hook_is_on() {
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
+    let endpoint = mock_cdp(None, true, log.clone(), ready_tx).await;
+
+    let client = BrowserClient::connect(&endpoint)
+        .await
+        .unwrap()
+        .with_proxy_auth(Some(ProxyAuth::new(USER, MARKER)));
+    let page = client.open_page(false).await.unwrap();
+    ready_rx.recv().await.expect("the mock paused a request");
+    wait_for("the request to be continued", || {
+        !find(&log, "Fetch.continueRequest").is_empty()
+    })
+    .await;
+
+    let continued = find(&log, "Fetch.continueRequest");
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert_eq!(continued[0]["params"]["requestId"], json!("mock-paused"));
+    assert_eq!(page.interception_counts().requests_paused, 1);
+    // Continuing a request never carries the credential.
+    assert!(!serde_json::to_string(&continued).unwrap().contains(MARKER));
+    let _ = page.close().await;
+}
+
 /// An ordinary proxy (no credentials) never enables the `Fetch` domain.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proxy_without_credentials_leaves_the_fetch_domain_off() {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, _ready_rx) = mpsc::unbounded_channel();
-    let endpoint = mock_cdp(None, log.clone(), ready_tx).await;
+    let endpoint = mock_cdp(None, false, log.clone(), ready_tx).await;
 
     let client = BrowserClient::connect(&endpoint).await.unwrap();
     let page = client.open_page(false).await.unwrap();
@@ -245,7 +298,7 @@ async fn a_proxy_without_credentials_leaves_the_fetch_domain_off() {
 async fn resource_blocking_and_proxy_auth_share_one_fetch_enable() {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, _ready_rx) = mpsc::unbounded_channel();
-    let endpoint = mock_cdp(None, log.clone(), ready_tx).await;
+    let endpoint = mock_cdp(None, false, log.clone(), ready_tx).await;
 
     let client = BrowserClient::connect(&endpoint)
         .await
@@ -258,16 +311,23 @@ async fn resource_blocking_and_proxy_auth_share_one_fetch_enable() {
 
     let enables = find(&log, "Fetch.enable");
     assert_eq!(enables.len(), 3, "{enables:?}");
-    // 1: auth only (no pattern), 2: block only, 3: auth again after the block
-    // was switched off.
-    assert_eq!(enables[0]["params"]["patterns"], json!([]));
+    // 1: auth only, 2: block, 3: auth again after the block was switched off.
+    // The pattern list is the same everywhere: Chrome rejects an empty one
+    // together with `handleAuthRequests`.
+    assert_eq!(
+        enables[0]["params"]["patterns"],
+        json!([{"urlPattern": "*", "requestStage": "Request"}])
+    );
     assert_eq!(enables[0]["params"]["handleAuthRequests"], json!(true));
     assert_eq!(
         enables[1]["params"]["patterns"],
         json!([{"urlPattern": "*", "requestStage": "Request"}])
     );
     assert_eq!(enables[1]["params"]["handleAuthRequests"], json!(true));
-    assert_eq!(enables[2]["params"]["patterns"], json!([]));
+    assert_eq!(
+        enables[2]["params"]["patterns"],
+        json!([{"urlPattern": "*", "requestStage": "Request"}])
+    );
     assert_eq!(enables[2]["params"]["handleAuthRequests"], json!(true));
     // The credentials are never touched by either switch.
     assert!(find(&log, "Fetch.continueWithAuth").is_empty());

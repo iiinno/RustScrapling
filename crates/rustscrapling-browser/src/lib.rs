@@ -1358,10 +1358,12 @@ struct StorageContext {
 /// How much CDP interception one page has done.
 ///
 /// `Fetch.enable` is only sent for a resource block (upstream
-/// `disable_resources`) or for proxy credentials. With credentials alone the
-/// pattern list is empty, so no request is paused: `requests_paused` staying
-/// at zero is the measurement that the auth hook costs the page no
-/// round trip, and `auth_challenges` proves the hook actually ran.
+/// `disable_resources`) or for proxy credentials. Chrome refuses an empty
+/// pattern list together with `handleAuthRequests` ("Can't specify empty
+/// patterns with handleAuth set", measured in CI), so a credential makes the
+/// domain pause every request and the page monitor continue it — the cost
+/// Playwright pays too. `requests_paused` measures that cost, and
+/// `auth_challenges`/`credentials_provided` prove the hook ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InterceptionCounts {
     /// `Fetch.authRequired` events seen.
@@ -1418,17 +1420,17 @@ impl BrowserPage {
             self.monitor.lock().fetch_enabled = false;
             return Ok(());
         }
-        // An empty pattern list pauses nothing: the domain is enabled for the
-        // auth challenge only, so a page with credentials pays no extra
-        // `requestPaused` round trip per subresource.
-        let patterns = if block {
-            json!([{"urlPattern": "*", "requestStage": "Request"}])
-        } else {
-            json!([])
-        };
+        // Chrome refuses an empty pattern list while `handleAuthRequests` is
+        // set ("Can't specify empty patterns with handleAuth set"), so the
+        // domain has to pause every request and the page monitor continues
+        // each one; Playwright enables the same pattern for auth. The paused
+        // requests are counted (`requests_paused`) rather than hidden.
         self.raw(
             "Fetch.enable",
-            json!({"patterns": patterns, "handleAuthRequests": auth}),
+            json!({
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": auth,
+            }),
         )
         .await?;
         self.monitor.lock().fetch_enabled = true;
