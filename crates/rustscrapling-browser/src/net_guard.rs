@@ -842,7 +842,13 @@ fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
         octets[0],
         peer.port()
     );
-    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let table = match std::fs::read_to_string("/proc/net/tcp") {
+        Ok(table) => table,
+        Err(error) => {
+            eprintln!("net_guard: /proc/net/tcp read failed for {key}: {error}");
+            return None;
+        }
+    };
     for line in table.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         // sl, local_address, rem_address, st, tx_queue:rx_queue,
@@ -852,6 +858,10 @@ fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
         }
         return fields[7].parse().ok();
     }
+    eprintln!(
+        "net_guard: uid row not found for {key} among {} tcp rows",
+        table.lines().count().saturating_sub(1)
+    );
     None
 }
 
