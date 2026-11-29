@@ -207,6 +207,21 @@ async fn doh_answers_are_the_addresses_that_are_dialled() {
 }
 
 #[tokio::test]
+async fn doh_answers_still_obey_the_internal_policy_when_it_is_enabled() {
+    let questions = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = doh_server(questions.clone(), false).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hosts = Arc::new(Mutex::new(Vec::new()));
+    let url = origin(hits.clone(), hosts.clone()).await;
+    let mut settings = options(Some(endpoint));
+    settings.block_internal_destinations = true;
+    let client = HttpClient::new(settings).unwrap();
+    let error = client.get(url).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Blocked, "{error}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn without_doh_the_same_name_does_not_reach_the_origin() {
     let hits = Arc::new(AtomicUsize::new(0));
     let hosts = Arc::new(Mutex::new(Vec::new()));

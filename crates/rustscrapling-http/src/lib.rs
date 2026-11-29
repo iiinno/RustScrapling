@@ -726,6 +726,10 @@ impl HttpClient {
         if !policy && !safe_redirect && self.options.dns_over_https.is_none() {
             return Ok(());
         }
+        // DoH needs this hop resolved and pinned even when the internal-address
+        // policy is off; the refusal below belongs only to the policy and to
+        // safe redirects.
+        let enforce = policy || safe_redirect;
         let host = guard::normalize_host(
             url.host_str()
                 .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?,
@@ -744,7 +748,7 @@ impl HttpClient {
         };
         // A literal address has nothing to re-resolve, so the check is final.
         if let Ok(address) = host.parse::<std::net::IpAddr>() {
-            if !allowed && is_internal_address(address) {
+            if enforce && !allowed && is_internal_address(address) {
                 return Err(refusal());
             }
             return Ok(());
@@ -755,7 +759,8 @@ impl HttpClient {
             let message = format!("could not resolve {host}");
             return Err(HttpError::new(ErrorKind::Dns, message));
         }
-        if !allowed
+        if enforce
+            && !allowed
             && addresses
                 .iter()
                 .any(|address| is_internal_address(address.ip()))
