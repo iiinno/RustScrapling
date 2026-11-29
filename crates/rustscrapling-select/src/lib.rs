@@ -14,7 +14,7 @@ pub mod xpath;
 
 pub use public_selector::{
     AdaptiveStorage, Attributes, FindFilter, PublicSelectorError, RawBody, RegexOptions,
-    RegexPattern, Selector, Selectors, TextOptions, ADAPTIVE_DISABLED_MESSAGE,
+    RegexPattern, RelocateElement, Selector, Selectors, TextOptions, ADAPTIVE_DISABLED_MESSAGE,
 };
 pub use translator::css_to_xpath;
 
