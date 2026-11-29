@@ -268,7 +268,7 @@ fn scan_string(chars: &[char], start: usize) -> Result<(String, usize)> {
                 position += 1;
                 break;
             }
-            Some(&character) if matches!(character, '\n' | '\r' | '\u{c}') => {
+            Some(&('\n' | '\r' | '\u{c}')) => {
                 return syntax(format!("Invalid string at {start}"))
             }
             Some(&'\\') => match chars.get(position + 1) {
