@@ -32,7 +32,7 @@ fn a_plain_proxy_string_becomes_the_playwright_dictionary() {
 fn proxy_string_userinfo_becomes_username_and_password() {
     let user = "fixture-user";
     let fixture_pw = "fixture-pw-7a2f";
-    let url = format!("http://{user}:{}@proxy.example.com:8080", fixture_pw);
+    let url = format!("http://{user}:{fixture_pw}@proxy.example.com:8080");
     let config = config(json!(url));
     assert_eq!(config.server(), "http://proxy.example.com:8080");
     assert_eq!(config.username(), user);
@@ -46,7 +46,7 @@ fn proxy_string_userinfo_becomes_username_and_password() {
 /// `test_proxy_dict_input`: a dictionary is returned as it was given.
 #[test]
 fn a_proxy_dictionary_round_trips() {
-    let password = "fixture-pw-7a2f";
+    let fixture_pw = "fixture-pw-7a2f";
     let config = config(json!({
         "server": "http://proxy.example.com:8080",
         "username": "fixture-user",
@@ -176,22 +176,22 @@ fn userinfo_is_split_like_urlparse() {
     let encoded_user = "a%40b";
     let encoded_pass = "p%3Ass-9c1d";
     let url = format!("http://{encoded_user}:{encoded_pass}@h:8080/path?q=1");
-    let config = config(json!(url));
-    assert_eq!(config.username(), encoded_user);
-    assert_eq!(config.password().expose(), encoded_pass);
-    assert_eq!(config.server(), "http://h:8080");
+    let encoded = config(json!(url));
+    assert_eq!(encoded.username(), encoded_user);
+    assert_eq!(encoded.password().expose(), encoded_pass);
+    assert_eq!(encoded.server(), "http://h:8080");
 
     // A user name without a password: `urlparse` leaves the password `None`.
-    let config = config(json!("http://fixture-user@h"));
-    assert_eq!(config.username(), "fixture-user");
-    assert_eq!(config.password().expose(), "");
+    let user_only = config(json!("http://fixture-user@h"));
+    assert_eq!(user_only.username(), "fixture-user");
+    assert_eq!(user_only.password().expose(), "");
 
     // A password with no user name.
     let only_pass = "pw-only-4b7e";
     let url = format!("http://:{only_pass}@h");
-    let config = config(json!(url));
-    assert_eq!(config.username(), "");
-    assert_eq!(config.password().expose(), only_pass);
+    let pass_only = config(json!(url));
+    assert_eq!(pass_only.username(), "");
+    assert_eq!(pass_only.password().expose(), only_pass);
 
     // The host is lowercased, as `urlparse().hostname` does.
     assert_eq!(
