@@ -50,7 +50,7 @@ pub struct FetchResponse {
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
-        self.status == 403 || self.status == 429 || is_challenge(&self.body)
+        blocked_page(self.status, &self.body)
     }
     pub fn success(&self) -> bool {
         (200..300).contains(&self.status) && !self.blocked()
@@ -326,7 +326,8 @@ pub enum FallbackReason {
 }
 
 impl FallbackReason {
-    fn label(self) -> &'static str {
+    /// The word this reason carries in a `protocol` note.
+    pub fn label(self) -> &'static str {
         match self {
             Self::Blocked => "blocked",
             Self::ThinContent => "thin_content",
@@ -385,6 +386,14 @@ impl FallbackNote {
         })
     }
 
+    /// Render this note into a `protocol` value, keeping the transport name in
+    /// `base` (e.g. `CDP`) when there is one. Callers that own the browser
+    /// themselves — the MCP executor — record a switch in the same field the
+    /// CLI receipt prints.
+    pub fn to_protocol(&self, base: Option<&str>) -> String {
+        self.render(base)
+    }
+
     fn render(&self, base: Option<&str>) -> String {
         let mut value = match base {
             Some(base) if !base.is_empty() => base.to_owned(),
@@ -406,6 +415,31 @@ impl FallbackNote {
 pub fn fallback_note(response: &FetchResponse) -> Option<FallbackNote> {
     let protocol = response.protocol.as_deref()?;
     FallbackNote::from_protocol(protocol)
+}
+
+/// Whether a captured page is worth a second engine, and why.
+///
+/// This is the rule [`BrowserLadder`] applies, exposed for callers that own the
+/// browser session themselves (the MCP executor navigates one long-lived page
+/// and cannot hand the ladder a [`BrowserBackend`]). A refused or challenged
+/// page escalates as [`FallbackReason::Blocked`]; a document too thin to be an
+/// article escalates as [`FallbackReason::ThinContent`].
+pub fn ladder_page_reason(status: u16, body: &[u8]) -> Option<FallbackReason> {
+    if blocked_page(status, body) {
+        Some(FallbackReason::Blocked)
+    } else if visible_text_len(body).is_some_and(|visible| visible < MIN_USEFUL_TEXT) {
+        Some(FallbackReason::ThinContent)
+    } else {
+        None
+    }
+}
+
+/// Whether the second engine's page should replace the primary's: it is a
+/// usable page, or it carries more of the document than the primary's did.
+pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bool {
+    usable_page(fallback.0, fallback.1)
+        || visible_text_len(fallback.1).unwrap_or_default()
+            > visible_text_len(primary.1).unwrap_or_default()
 }
 
 /// Two browsers in priority order, used as a single [`BrowserBackend`].
@@ -479,9 +513,10 @@ impl BrowserBackend for BrowserLadder {
                 // Both answered: keep the fallback when it is usable or simply
                 // carries more of the document than the challenged page did.
                 (Ok(primary), Ok(mut page)) => {
-                    let improved = usable_page(&page)
-                        || visible_text_len(&page.body).unwrap_or_default()
-                            > visible_text_len(&primary.body).unwrap_or_default();
+                    let improved = ladder_page_improves(
+                        (page.status, &page.body),
+                        (primary.status, &primary.body),
+                    );
                     if !improved {
                         return Ok(primary);
                     }
@@ -516,19 +551,18 @@ impl BrowserBackend for BrowserLadder {
 
 /// The defect that makes a primary browser result worth a second engine.
 fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
-    if response.blocked() {
-        Some(FallbackReason::Blocked)
-    } else if needs_browser(response) {
-        Some(FallbackReason::ThinContent)
-    } else {
-        None
-    }
+    ladder_page_reason(response.status, &response.body)
 }
 
 /// A page a caller can work with: not a refusal, and not a JavaScript shell.
-fn usable_page(response: &FetchResponse) -> bool {
-    !response.blocked()
-        && visible_text_len(&response.body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
+fn usable_page(status: u16, body: &[u8]) -> bool {
+    !blocked_page(status, body)
+        && visible_text_len(body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
+}
+
+/// A refusal: a 403/429 status or a challenge document.
+fn blocked_page(status: u16, body: &[u8]) -> bool {
+    status == 403 || status == 429 || is_challenge(body)
 }
 
 fn ladder_error_reason(kind: FetchErrorKind) -> Option<FallbackReason> {
@@ -952,8 +986,40 @@ mod tests {
             reason: FallbackReason::ThinContent,
             primary_status: Some(200),
         };
-        let rendered = note.render(Some("CDP"));
-        assert_eq!(FallbackNote::from_protocol(&rendered), Some(note));
+        let rendered = note.to_protocol(Some("CDP"));
+        assert_eq!(FallbackNote::from_protocol(&rendered), Some(note.clone()));
         assert!(FallbackNote::from_protocol("CDP (h2)").is_none());
+        assert_eq!(FallbackReason::Blocked.label(), "blocked");
+    }
+
+    /// The MCP executor owns its browser and applies the same policy through
+    /// these two functions; they must agree with the ladder's own decisions.
+    #[test]
+    fn session_owners_share_the_ladder_policy() {
+        assert_eq!(
+            ladder_page_reason(403, b"<html><body><p>refused</p></body></html>"),
+            Some(FallbackReason::Blocked)
+        );
+        assert_eq!(
+            ladder_page_reason(200, &challenge()),
+            Some(FallbackReason::Blocked)
+        );
+        assert_eq!(
+            ladder_page_reason(200, &shell()),
+            Some(FallbackReason::ThinContent)
+        );
+        assert_eq!(ladder_page_reason(200, &article()), None);
+        // JSON is never judged by length, so it never escalates on thinness.
+        assert_eq!(ladder_page_reason(200, br#"{"total":0}"#), None);
+        let prose = article();
+        let interstitial = challenge();
+        assert!(ladder_page_improves(
+            (200, prose.as_slice()),
+            (403, interstitial.as_slice())
+        ));
+        assert!(!ladder_page_improves(
+            (403, interstitial.as_slice()),
+            (200, prose.as_slice())
+        ));
     }
 }
