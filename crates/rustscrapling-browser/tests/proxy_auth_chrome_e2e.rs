@@ -221,13 +221,22 @@ async fn chrome_answers_a_proxy_challenge_with_the_launch_credentials() {
     // The proxy is the browser's only egress here, so Chrome's own telemetry
     // requests are in the log too; only the document is asserted.
     let heads = fixture.heads.lock().unwrap().clone();
-    let document = heads
+    let documents: Vec<&String> = heads
         .iter()
-        .find(|head| head.contains("GET http://proxy-auth-fixture.invalid/ HTTP/1.1"))
-        .expect("the document reached the proxy");
+        .filter(|head| head.contains("GET http://proxy-auth-fixture.invalid/ HTTP/1.1"))
+        .collect();
+    assert!(!documents.is_empty(), "the document reached the proxy");
+    // The first attempt is anonymous (the proxy answers 407) and the retry
+    // carries the credential the CDP answer supplied.
     assert!(
-        document.contains("Proxy-Authorization: Basic "),
-        "{document:?}"
+        !documents[0].contains("Proxy-Authorization"),
+        "{documents:?}"
+    );
+    assert!(
+        documents
+            .iter()
+            .any(|head| head.contains("Proxy-Authorization: Basic ")),
+        "{documents:?}"
     );
     assert!(heads.iter().all(|head| !head.contains(MARKER)), "{heads:?}");
     let _ = page.close().await;
