@@ -513,8 +513,10 @@ impl BrowserBackend for BrowserLadder {
                 // Both answered: keep the fallback when it is usable or simply
                 // carries more of the document than the challenged page did.
                 (Ok(primary), Ok(mut page)) => {
-                    let improved =
-                        ladder_page_improves((page.status, &page.body), (primary.status, &primary.body));
+                    let improved = ladder_page_improves(
+                        (page.status, &page.body),
+                        (primary.status, &primary.body),
+                    );
                     if !improved {
                         return Ok(primary);
                     }
