@@ -449,13 +449,13 @@ impl Response {
         Ok(nodes.into_iter().map(|id| self.view(id)).collect())
     }
 
-    /// The selector view of this node, which is where the filter vocabulary
-    /// of `find`/`find_all` and the serialiser come from.
-    fn public_selector(&self) -> Result<PublicSelector<'_>, ResponseError> {
-        let body = std::str::from_utf8(&self.body).unwrap_or_default();
+    /// The `Selector` view of this node: the filter vocabulary of
+    /// `find`/`find_all`, the serialiser, and the raw body upstream keeps on
+    /// `_raw_body`, which is always the response bytes.
+    pub fn selector(&self) -> Result<PublicSelector<'_>, ResponseError> {
         Ok(PublicSelector::new(self.dom.as_ref(), self.root)?
             .with_url(&self.url)
-            .with_body(body))
+            .with_body(self.body.as_slice()))
     }
 
     /// `Selector.find_all`: tag names, tag-name lists, attribute mappings,
@@ -465,7 +465,7 @@ impl Response {
         filters: &[FindFilter<'_>],
         keywords: &[(&str, &str)],
     ) -> Result<Vec<Self>, ResponseError> {
-        let selector = self.public_selector()?;
+        let selector = self.selector()?;
         Ok(selector
             .find_all(filters, keywords)?
             .into_iter()

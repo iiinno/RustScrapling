@@ -8,8 +8,13 @@
 //! adaptive storage is injected through [`AdaptiveStorage`], so `prettify` and
 //! `save` return upstream-shaped results; operations that still have no Rust
 //! implementation return a typed error instead of pretending to succeed.
+//!
+//! `attrib` returns upstream's [`AttributesHandler`] and `body` returns the raw
+//! `str` or `bytes` the selector was built from, both as `parser.py` does.
 
-use crate::{css, text_search::py_strip, xpath, SelectError, SelectionNode};
+use crate::{
+    css, text_handler::AttributesHandler, text_search::py_strip, xpath, SelectError, SelectionNode,
+};
 use regex::{Regex, RegexBuilder};
 use rustscrapling_dom::libxml_backend::html_entity_codepoint;
 use rustscrapling_dom::serialize::outer_html;
@@ -24,6 +29,9 @@ pub enum PublicSelectorError {
     Key(String),
     Index,
     Value(String),
+    /// A `bytes` body is not UTF-8, where upstream's `json()` raises
+    /// `UnicodeDecodeError`.
+    Decode(String),
     Regex(regex::Error),
     /// The upstream operation has no Rust implementation yet; the message
     /// names the missing part instead of returning a fabricated result.
@@ -40,6 +48,7 @@ impl std::fmt::Display for PublicSelectorError {
             Self::Key(key) => write!(f, "missing attribute: {key}"),
             Self::Index => write!(f, "selector index out of range"),
             Self::Value(message) => write!(f, "value error: {message}"),
+            Self::Decode(message) => write!(f, "unicode decode error: {message}"),
             Self::Regex(error) => write!(f, "{error}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
             Self::Adaptive(message) => write!(f, "adaptive: {message}"),
@@ -93,11 +102,15 @@ pub struct Selector<'dom> {
     dom: &'dom Dom,
     node: SelectionNode,
     url: &'dom str,
-    raw_body: &'dom str,
+    raw_body: RawBody<'dom>,
     storage: Option<&'dom dyn AdaptiveStorage>,
 }
 
-/// Read-only view of an element's attributes, in document order.
+/// Read-only borrowed view of an element's attributes, in document order.
+///
+/// `Selector::attrib` returns the upstream-shaped
+/// [`AttributesHandler`] instead; this view is kept for callers that already
+/// hold it and does not build handlers.
 #[derive(Clone, Debug)]
 pub struct Attributes<'dom> {
     entries: Vec<(&'dom str, &'dom str)>,
@@ -127,6 +140,51 @@ impl<'dom> Attributes<'dom> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// The raw body a `Selector` carries: upstream's `str | bytes`.
+///
+/// Upstream stores the exact `content` it was built from on `_raw_body`, so a
+/// `str` content stays text and a `bytes` content (every fetched response)
+/// stays bytes. Text results carry `""` either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawBody<'dom> {
+    /// A `str` content, which upstream hands to the parser as text.
+    Text(&'dom str),
+    /// A `bytes` content, which upstream only decodes when asked.
+    Bytes(&'dom [u8]),
+}
+
+impl<'dom> RawBody<'dom> {
+    /// `bool(body)`: whether the selector carries a body at all.
+    pub fn has_content(&self) -> bool {
+        match self {
+            Self::Text(text) => !text.is_empty(),
+            Self::Bytes(bytes) => !bytes.is_empty(),
+        }
+    }
+
+    /// The body text: `str` contents unchanged, `bytes` contents decoded as
+    /// UTF-8, which is what upstream's `json()` does before parsing. A body
+    /// that is not UTF-8 fails where upstream raises `UnicodeDecodeError`.
+    pub fn decode(&self) -> std::result::Result<&'dom str, std::str::Utf8Error> {
+        match self {
+            Self::Text(text) => Ok(text),
+            Self::Bytes(bytes) => std::str::from_utf8(bytes),
+        }
+    }
+}
+
+impl<'dom> From<&'dom str> for RawBody<'dom> {
+    fn from(value: &'dom str) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl<'dom> From<&'dom [u8]> for RawBody<'dom> {
+    fn from(value: &'dom [u8]) -> Self {
+        Self::Bytes(value)
     }
 }
 
@@ -202,7 +260,7 @@ impl<'dom> Selector<'dom> {
             dom,
             node: SelectionNode::Node(id),
             url: "",
-            raw_body: "",
+            raw_body: RawBody::Text(""),
             storage: None,
         })
     }
@@ -212,9 +270,14 @@ impl<'dom> Selector<'dom> {
         Self { url, ..self }
     }
 
-    /// Attach the raw response body `body()` and `json()` see first.
-    pub fn with_body(self, raw_body: &'dom str) -> Self {
-        Self { raw_body, ..self }
+    /// Attach the raw response body `body()` and `json()` see first. A `str`
+    /// body stays text and a `&[u8]` body stays bytes, as upstream keeps the
+    /// `content` it was constructed with.
+    pub fn with_body(self, raw_body: impl Into<RawBody<'dom>>) -> Self {
+        Self {
+            raw_body: raw_body.into(),
+            ..self
+        }
     }
 
     /// Attach the adaptive storage `save` writes to. Upstream keeps the
@@ -267,14 +330,19 @@ impl<'dom> Selector<'dom> {
         }
     }
 
-    pub fn attrib(&self) -> Attributes<'dom> {
-        let mut entries = Vec::new();
-        if let Some(id) = self.element_id() {
-            for (key, value) in &self.dom.node(id).attrs {
-                entries.push((key.as_str(), value.as_str()));
-            }
-        }
-        Attributes { entries }
+    /// `Selector.attrib`: upstream's `AttributesHandler` over the element's
+    /// attributes, in document order. Text results have an empty handler.
+    pub fn attrib(&self) -> AttributesHandler {
+        let Some(id) = self.element_id() else {
+            return AttributesHandler::default();
+        };
+        AttributesHandler::new(
+            self.dom
+                .node(id)
+                .attrs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
     }
 
     /// lxml `tostring(..., method="html", with_tail=False)`; text results
@@ -286,10 +354,12 @@ impl<'dom> Selector<'dom> {
         }
     }
 
-    /// The raw body attached with `with_body`; empty for text results.
-    pub fn body(&self) -> &'dom str {
+    /// `Selector.body`: the raw body attached with `with_body`, which is the
+    /// exact `str` or `bytes` content upstream keeps on `_raw_body`. Text
+    /// results return `""`.
+    pub fn body(&self) -> RawBody<'dom> {
         if self.is_text() {
-            return "";
+            return RawBody::Text("");
         }
         self.raw_body
     }
@@ -504,8 +574,10 @@ impl<'dom> Selector<'dom> {
         let text = self.text();
         let source = if self.is_text() {
             text
-        } else if !self.raw_body.is_empty() {
+        } else if self.raw_body.has_content() {
             self.raw_body
+                .decode()
+                .map_err(|error| PublicSelectorError::Decode(error.to_string()))?
         } else if !text.is_empty() {
             text
         } else {

@@ -22,6 +22,7 @@ fn category(error: PublicSelectorError) -> String {
         PublicSelectorError::Key(_) => "KeyError",
         PublicSelectorError::Index => "IndexError",
         PublicSelectorError::Value(_) => "ValueError",
+        PublicSelectorError::Decode(_) => "UnicodeDecodeError",
         PublicSelectorError::Regex(_) => "RegexError",
         PublicSelectorError::Unsupported(_) => "Unsupported",
         // `save` is the only adaptive entry here; upstream raises RuntimeError

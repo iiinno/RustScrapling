@@ -649,10 +649,13 @@ fn convert_response_parts_build_a_parse_ready_selector() {
     let selector = Selector::new(&dom, root)
         .expect("page selector")
         .with_url(&response.final_url)
-        .with_body(&text);
+        .with_body(text.as_str());
     let mut headings = selector.css("h1").expect("css");
     assert_eq!(headings.remove(0).text(), "Hello");
     assert_eq!(selector.urljoin("/next"), "http://example.com/next");
     let links = selector.css("a").expect("css");
-    assert_eq!(links[0].attrib().get("href"), Some("/next"));
+    assert_eq!(
+        links[0].attrib().get("href").map(|href| href.as_str()),
+        Some("/next")
+    );
 }
