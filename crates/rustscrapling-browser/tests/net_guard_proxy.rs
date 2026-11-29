@@ -476,6 +476,18 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
         held.push(stream);
     }
 
+    // The ceiling is only observable once the listener has accepted and
+    // registered every held connection, so wait for that instead of racing
+    // the accept loop under CI load.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy.active_connections() < rustscrapling_browser::MAX_CONCURRENT_CONNECTIONS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "held connections were not all registered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     // The refusal only becomes observable once the listener has accepted the
     // held connections, so probe with a complete request and a bounded retry.
     let mut refusal = None;
@@ -504,7 +516,16 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
     drop(held);
     // Slots are released when the held connections are gone: a normal request
     // is served again (502 here — nothing listens on port 9 — but not 503).
-    // The release happens in the relay task, so retry briefly.
+    // The release happens in the relay task, so wait for the ceiling to
+    // actually drop before probing.
+    let release_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy.active_connections() >= rustscrapling_browser::MAX_CONCURRENT_CONNECTIONS {
+        assert!(
+            std::time::Instant::now() < release_deadline,
+            "the ceiling did not drop after the held connections closed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let mut served = None;
     for _ in 0..100 {
         let mut after = TcpStream::connect(("127.0.0.1", proxy.port()))
