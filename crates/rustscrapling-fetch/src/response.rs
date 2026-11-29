@@ -10,9 +10,12 @@
 //! (`rustscrapling-extract`), which already hold the Scrapling semantics, so a
 //! `Response` reaches the same results as the upstream class.
 //!
-//! Recorded as `partial` in `docs/compat/`:
-//!
-//! * `follow` builds a spider `Request`, which belongs to the spiders crate.
+//! `follow` is upstream `Response.follow` (`custom.py:108`): it returns the
+//! description of the next request ([`FollowRequest`]) instead of the spiders
+//! crate `Request` type, which `rustscrapling-spider` builds from it with
+//! `TryFrom`. The request this response came from is kept in
+//! [`Response::request`] ([`RequestContext`]), the way upstream stores the
+//! crawler's `Request` on `response.request`.
 
 use regex::{Regex, RegexBuilder};
 use rustscrapling_adaptive::{
@@ -47,6 +50,9 @@ pub enum ResponseError {
     Parse(String),
     /// A selector was malformed or produced an unusable value.
     Select(SelectError),
+    /// `follow` was called on a response without `response.request`, or with
+    /// session arguments whose shape upstream's `follow` cannot handle.
+    Follow(String),
     /// The public selector layer refused the expression.
     Public(PublicSelectorError),
     Regex(regex::Error),
@@ -67,6 +73,7 @@ impl std::fmt::Display for ResponseError {
         match self {
             Self::Parse(message) => write!(f, "could not parse the response body: {message}"),
             Self::Select(error) => write!(f, "{error}"),
+            Self::Follow(message) => write!(f, "follow: {message}"),
             Self::Public(error) => write!(f, "{error}"),
             Self::Regex(error) => write!(f, "{error}"),
             Self::Url(error) => write!(f, "{error}"),
@@ -138,6 +145,98 @@ impl Selected {
     }
 }
 
+/// Upstream `custom.py:_NON_INHERITABLE_KWARGS`: the session arguments
+/// `Response.follow` never copies from the previous request, so a followed
+/// link is a plain `GET` unless they are passed again.
+pub const NON_INHERITABLE_FOLLOW_KWARGS: [&str; 6] =
+    ["method", "data", "json", "params", "files", "multipart"];
+
+/// The upstream `response.request`: the request that produced this response,
+/// which is where `follow` takes the session id, the callback, the priority,
+/// the metadata and the session arguments from.
+///
+/// The crawler sets it (upstream does so in `SessionManager.fetch`); a response
+/// built from a standalone fetch has none, and `follow` then refuses, as
+/// upstream raises `TypeError("This response has no request set yet.")`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestContext {
+    pub url: String,
+    pub sid: String,
+    pub callback: Option<String>,
+    pub priority: i32,
+    pub meta: Meta,
+    /// Upstream `Request._session_kwargs`: every session argument of the
+    /// request, with `headers` and `cookies` among them.
+    pub session_kwargs: BTreeMap<String, Value>,
+}
+
+/// The arguments of `Response.follow`, in the order of the upstream signature.
+///
+/// Empty `sid` and `callback` and `priority: None` mean "inherit from the
+/// previous request"; `dont_filter` is never inherited.
+#[derive(Clone, Debug)]
+pub struct FollowOptions {
+    pub sid: String,
+    pub callback: Option<String>,
+    pub priority: Option<i32>,
+    pub dont_filter: bool,
+    /// Merged over the response metadata, the call winning.
+    pub meta: Meta,
+    /// Set the response URL as `referer` and turn `google_search` off.
+    pub referer_flow: bool,
+    /// The upstream `**kwargs`: session arguments for the new request. They
+    /// override the inherited ones of the same name.
+    pub session_kwargs: BTreeMap<String, Value>,
+}
+
+impl Default for FollowOptions {
+    fn default() -> Self {
+        Self {
+            sid: String::new(),
+            callback: None,
+            priority: None,
+            dont_filter: false,
+            meta: BTreeMap::new(),
+            referer_flow: true,
+            session_kwargs: BTreeMap::new(),
+        }
+    }
+}
+
+/// The request `Response.follow` produces: the upstream `Request` fields plus
+/// the session arguments it would carry, which the spiders crate turns into a
+/// `SpiderRequest` (`TryFrom<FollowRequest> for SpiderRequest`).
+#[derive(Clone, PartialEq)]
+pub struct FollowRequest {
+    pub url: String,
+    pub sid: String,
+    pub callback: Option<String>,
+    pub priority: i32,
+    pub dont_filter: bool,
+    pub meta: Meta,
+    /// Upstream `Request._session_kwargs` of the followed request, including
+    /// the `headers`/`extra_headers` upstream's `referer_flow` writes and the
+    /// `google_search=False` it sets for browser sessions.
+    pub session_kwargs: BTreeMap<String, Value>,
+}
+
+impl std::fmt::Debug for FollowRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FollowRequest")
+            .field("url", &"<redacted>")
+            .field("sid", &self.sid)
+            .field("callback", &self.callback)
+            .field("priority", &self.priority)
+            .field("dont_filter", &self.dont_filter)
+            .field("meta_keys", &self.meta.keys().collect::<Vec<_>>())
+            .field(
+                "session_kwarg_names",
+                &self.session_kwargs.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
 /// Arguments of `Selector.get_all_text`.
 #[derive(Clone, Copy, Debug)]
 pub struct AllTextOptions<'a> {
@@ -197,6 +296,9 @@ pub struct Response {
     pub history: Vec<Response>,
     pub meta: Meta,
     pub encoding: String,
+    /// The request that produced this response (upstream `response.request`),
+    /// which `follow` inherits from. `None` until a crawler attaches it.
+    pub request: Option<RequestContext>,
     /// `adaptive=`, `storage=` and `storage_args=` of the selector config, which
     /// `save`/`retrieve` need.
     pub adaptive: AdaptiveConfig,
@@ -309,6 +411,7 @@ impl Response {
             history: init.history,
             meta: init.meta,
             encoding: init.encoding.to_owned(),
+            request: None,
             adaptive: adaptive_config(&init.config),
             body: Arc::new(init.content.to_vec()),
             dom: Arc::new(dom),
@@ -357,6 +460,7 @@ impl Response {
             history: Vec::new(),
             meta: BTreeMap::new(),
             encoding,
+            request: None,
             adaptive: adaptive_config(config),
             body: Arc::new(response.body.clone()),
             dom: Arc::new(dom),
@@ -701,6 +805,66 @@ impl Response {
         Ok(Url::parse(&self.url)?.join(relative_url)?.into())
     }
 
+    /// Attach the request that produced this response (upstream sets
+    /// `response.request` in `SessionManager.fetch`).
+    pub fn with_request(mut self, request: RequestContext) -> Self {
+        self.request = Some(request);
+        self
+    }
+
+    /// `Response.follow`: the next request, ready to be yielded from a parser.
+    ///
+    /// The session arguments of `self.request` are inherited except the ones
+    /// in [`NON_INHERITABLE_FOLLOW_KWARGS`], inherited `headers`/`extra_headers`
+    /// lose `content-length`, `referer_flow` writes the response URL as
+    /// `referer` into both and turns `google_search` off, then the call's own
+    /// session arguments override the inherited ones.
+    pub fn follow(
+        &self,
+        url: &str,
+        options: FollowOptions,
+    ) -> Result<FollowRequest, ResponseError> {
+        let request = self
+            .request
+            .as_ref()
+            .ok_or_else(|| ResponseError::Follow("This response has no request set yet.".into()))?;
+        let mut session_kwargs: BTreeMap<String, Value> = BTreeMap::new();
+        for (name, value) in &request.session_kwargs {
+            if NON_INHERITABLE_FOLLOW_KWARGS.contains(&name.as_str()) {
+                continue;
+            }
+            let value = if matches!(name.as_str(), "headers" | "extra_headers") {
+                without_content_length(name, value)?
+            } else {
+                value.clone()
+            };
+            session_kwargs.insert(name.clone(), value);
+        }
+        // Upstream `{**inherited, **kwargs}`: the call wins.
+        session_kwargs.extend(options.session_kwargs);
+        if options.referer_flow {
+            set_referer(&mut session_kwargs, "headers", &self.url)?;
+            set_referer(&mut session_kwargs, "extra_headers", &self.url)?;
+            session_kwargs.insert("google_search".into(), Value::Bool(false));
+        }
+        // Upstream `{**(self.meta or {}), **(meta or {})}`: response meta first.
+        let mut meta = self.meta.clone();
+        meta.extend(options.meta);
+        Ok(FollowRequest {
+            url: self.urljoin(url)?,
+            sid: if options.sid.is_empty() {
+                request.sid.clone()
+            } else {
+                options.sid
+            },
+            callback: options.callback.or_else(|| request.callback.clone()),
+            priority: options.priority.unwrap_or(request.priority),
+            dont_filter: options.dont_filter,
+            meta,
+            session_kwargs,
+        })
+    }
+
     /// `Selector.parent`, `None` above the document element.
     pub fn parent(&self) -> Option<Self> {
         self.element_parent().map(|id| self.view(id))
@@ -819,6 +983,51 @@ fn adaptive_config(config: &ParserConfig) -> AdaptiveConfig {
             .as_ref()
             .and_then(|args| args.get("storage_file"))
             .map(PathBuf::from),
+    }
+}
+
+/// Upstream `follow` re-builds an inherited `headers`/`extra_headers` mapping
+/// without `content-length`, which a plain `GET` would send as the previous
+/// request's body length. A falsy value is kept as-is (Python's truthiness
+/// test skips it); a truthy non-mapping is an error upstream too.
+fn without_content_length(name: &str, value: &Value) -> Result<Value, ResponseError> {
+    match value {
+        Value::Object(headers) => Ok(Value::Object(
+            headers
+                .iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("content-length"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )),
+        Value::Null | Value::Bool(false) => Ok(value.clone()),
+        Value::String(text) if text.is_empty() => Ok(value.clone()),
+        Value::Array(items) if items.is_empty() => Ok(value.clone()),
+        Value::Number(number) if number.as_f64() == Some(0.0) => Ok(value.clone()),
+        other => Err(ResponseError::Follow(format!(
+            "`{name}` should be a mapping but got {other}"
+        ))),
+    }
+}
+
+/// Upstream `referer_flow`: `headers["referer"] = self.url`, and the same for
+/// the browser-only `extra_headers`, so the next request states where the link
+/// came from.
+fn set_referer(
+    session_kwargs: &mut BTreeMap<String, Value>,
+    name: &str,
+    url: &str,
+) -> Result<(), ResponseError> {
+    let entry = session_kwargs
+        .entry(name.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    match entry {
+        Value::Object(headers) => {
+            headers.insert("referer".into(), Value::String(url.to_owned()));
+            Ok(())
+        }
+        other => Err(ResponseError::Follow(format!(
+            "`{name}` should be a mapping to set the referer but got {other}"
+        ))),
     }
 }
 
