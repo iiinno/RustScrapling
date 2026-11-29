@@ -326,12 +326,27 @@ async fn response_bodies_are_redacted_and_ids_stay_stable_across_pages() {
         &mcp,
         "browser_network_requests",
         json!({
-            "session_id":"network","url_pattern":"/api/70$","limit":1
+            "session_id":"network","url_pattern":r"/api/70\?token=raw-secret$","limit":1
         }),
     )
     .await;
     assert_eq!(content(&only_last)["requests"].as_array().unwrap().len(), 1);
     assert_eq!(content(&only_last)["has_more"], false);
+    // Upstream `NetworkRecorder.search` matches `url_pattern` against the raw
+    // `record.url`, which still carries the query string, so a pattern anchored
+    // at the redacted path matches nothing.
+    let redacted_path = call(
+        &mcp,
+        "browser_network_requests",
+        json!({
+            "session_id":"network","url_pattern":"api/70$","limit":1
+        }),
+    )
+    .await;
+    assert_eq!(
+        content(&redacted_path)["requests"].as_array().unwrap().len(),
+        0
+    );
     let all = serde_json::to_string(content(&last_page)).unwrap();
     assert!(!all.contains("raw-secret"));
     assert!(!all.contains("private-cookie"));
