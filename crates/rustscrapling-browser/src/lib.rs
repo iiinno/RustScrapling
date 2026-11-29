@@ -8,6 +8,7 @@
 mod actions;
 mod ad_domains;
 pub mod cloudflare;
+pub mod init_script;
 pub mod installed;
 mod keys;
 mod net_guard;
@@ -20,6 +21,7 @@ pub use actions::{
 };
 pub use ad_domains::{ad_domains, resolve_blocked_domains, AD_DOMAINS};
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
+pub use init_script::{InitScript, InitScriptError, INIT_SCRIPT_CDP_METHOD};
 pub use net_guard::{
     AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RelayLimits, RunningNetGuard,
     SystemResolver, MAX_CONCURRENT_CONNECTIONS, RELAY_IDLE_TIMEOUT, RELAY_MAX_LIFETIME,
@@ -60,6 +62,9 @@ pub struct LaunchOptions {
     /// loopback checking proxy that is its only egress, and a caller-supplied
     /// `proxy` is refused (it would resolve destinations itself).
     pub net_guard: Option<NetGuard>,
+    /// Upstream `init_script`: a JavaScript file run in every new document
+    /// before the document's own scripts.
+    pub init_script: Option<InitScript>,
 }
 
 impl LaunchOptions {
@@ -70,6 +75,7 @@ impl LaunchOptions {
             proxy: None,
             extra_args: Vec::new(),
             net_guard: None,
+            init_script: None,
         }
     }
 }
@@ -93,6 +99,10 @@ pub struct ObscuraOptions {
     /// loopback proxy, and `--allow-private-network` is implied because the
     /// proxy itself is loopback (a caller-supplied `proxy` is refused).
     pub net_guard: Option<NetGuard>,
+    /// Upstream `init_script`. Obscura v0.2.7 implements the same CDP command
+    /// Chrome does (`addScriptToEvaluateOnNewDocument`), so the script is
+    /// registered per page here too, never silently dropped.
+    pub init_script: Option<InitScript>,
 }
 
 impl ObscuraOptions {
@@ -103,6 +113,7 @@ impl ObscuraOptions {
             stealth: true,
             allow_private_network: true,
             net_guard: None,
+            init_script: None,
         }
     }
 }
@@ -486,6 +497,8 @@ pub struct BrowserClient {
     /// D-027 egress guard, when this client was launched with one. Dropping it
     /// stops the checking proxy with the client.
     net_guard: Option<RunningNetGuard>,
+    /// Upstream `init_script`, registered on every page this client opens.
+    init_script: Option<InitScript>,
 }
 
 impl BrowserClient {
@@ -591,6 +604,7 @@ impl BrowserClient {
             owned_child: Some(child),
             owned_profile: Some(profile),
             net_guard,
+            init_script: options.init_script,
         })
     }
 
@@ -681,6 +695,7 @@ impl BrowserClient {
             owned_child: Some(child),
             owned_profile: Some(profile),
             net_guard,
+            init_script: options.init_script,
         })
     }
 
@@ -704,7 +719,18 @@ impl BrowserClient {
             owned_child: None,
             owned_profile: None,
             net_guard: None,
+            init_script: None,
         })
+    }
+
+    /// Register `init_script` on every page this client opens, for a client
+    /// that attaches to a browser somebody else started ([`Self::connect`] has
+    /// no launch options to carry it). Upstream applies `init_script` to the
+    /// context it creates for a `cdp_url` connection too (`_base.py`
+    /// `_initialize_context`), so an attached browser is no exception.
+    pub fn with_init_script(mut self, script: Option<InitScript>) -> Self {
+        self.init_script = script;
+        self
     }
 
     /// Browser-level DevTools WebSocket, suitable for attaching a second client.
@@ -763,6 +789,27 @@ impl BrowserClient {
             _monitor_guard: monitor_guard,
         };
         page.raw("Page.enable", json!({})).await?;
+        // Upstream registers `init_script` on the context before any page
+        // navigates (`_base.py`: `ctx.add_init_script(path=...)`); the CDP
+        // command is per page, so it is sent here, before the caller can
+        // navigate this one. A refusal is reported, never skipped: a session
+        // that silently lost its script would look like success.
+        if let Some(script) = &self.init_script {
+            if let Err(error) = page
+                .raw(INIT_SCRIPT_CDP_METHOD, json!({ "source": script.source() }))
+                .await
+            {
+                // A page that lost the session's script must not be handed
+                // back, and the half-configured target must not stay open.
+                let _ = page.close().await;
+                return Err(match error {
+                    BrowserError::Protocol(message) => BrowserError::Protocol(format!(
+                        "init_script: {INIT_SCRIPT_CDP_METHOD} was refused: {message}"
+                    )),
+                    other => other,
+                });
+            }
+        }
         page.raw("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
             .await?;
         // Like Playwright/patchright: keep document.hasFocus() and focus

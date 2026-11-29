@@ -9,6 +9,7 @@ use crate::browser_adapter::BrowserLane;
 use crate::daemon;
 use clap::{Args, ValueEnum};
 
+use rustscrapling_browser::InitScript;
 use rustscrapling_daemon::{
     DaemonClient, FetchRequest as DaemonFetchRequest, FetchResult as DaemonFetchResult,
     FetchTier as DaemonTier,
@@ -78,6 +79,40 @@ pub struct RequestOptions {
     /// Attach to an existing browser-level CDP websocket (ws://.../devtools/browser/...).
     #[arg(long)]
     pub cdp_url: Option<String>,
+    /// JavaScript file run in every page this run creates, before the page's
+    /// own scripts (upstream `init_script`). An absolute path; read once, so a
+    /// file that changes later does not change this run.
+    #[arg(long, value_name = "PATH")]
+    pub init_script: Option<PathBuf>,
+}
+
+/// Validate `--init-script` before a browser is started, so a bad path is an
+/// argument error rather than a browser error (upstream
+/// `PlaywrightConfig.__post_init__` validates the same way).
+fn browser_init_script(options: &RequestOptions) -> Result<Option<InitScript>, String> {
+    let Some(path) = &options.init_script else {
+        return Ok(None);
+    };
+    InitScript::from_path(path).map(Some).map_err(|refusal| {
+        error(
+            "invalid_arguments",
+            &refusal.to_string(),
+            "Pass `--init-script` an absolute path to a readable JavaScript file",
+        )
+    })
+}
+
+/// A browser-tier option has no meaning on an HTTP-only command; refusing it is
+/// better than returning a page the caller thinks was scripted.
+fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
+    if options.init_script.is_some() {
+        return Err(error(
+            "invalid_arguments",
+            "--init-script needs a browser tier",
+            "Use `rustscrapling fetch`, `rustscrapling stealth` or `rustscrapling auto`",
+        ));
+    }
+    Ok(())
 }
 
 fn transport_options(args: &RequestOptions) -> HttpOptions {
@@ -124,6 +159,9 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.obscura_path.is_none()
         && options.cdp_url.is_none()
         && options.data.is_none()
+        // The daemon owns its browser, so a per-command script cannot travel in
+        // its typed request: use the direct path instead of dropping it.
+        && options.init_script.is_none()
 }
 
 async fn request_via_daemon(
@@ -151,6 +189,7 @@ async fn request_via_daemon(
 }
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
+    refuse_browser_only_options(options)?;
     if options.timeout == 0 {
         return Err(error(
             "invalid_request",
@@ -240,6 +279,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
+    // Upstream validates `init_script` while the config is built, so a bad path
+    // fails before any browser starts.
+    let init_script = browser_init_script(options)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -276,6 +318,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
+            init_script,
         );
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
@@ -346,6 +389,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
 /// Accept a local file (or stdin) without a network round-trip, while
 /// keeping `md URL` on the exact same extraction and output contract.
 pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String> {
+    refuse_browser_only_options(options)?;
     if target.starts_with("http://") || target.starts_with("https://") {
         return run_request("GET", target, options);
     }

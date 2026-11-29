@@ -8,7 +8,7 @@
 //! successful `apply_settings` must mean the page really reports the zone.
 
 use rustscrapling_browser::{
-    BrowserClient, BrowserError, LaunchOptions, ObscuraOptions, PageSettings,
+    BrowserClient, BrowserError, InitScript, LaunchOptions, ObscuraOptions, PageSettings,
     DISABLED_RESOURCE_TYPES,
 };
 use serde_json::json;
@@ -347,4 +347,56 @@ async fn navigation_returns_rendered_dom_and_final_url() {
     assert_eq!(title, json!("Session parity"));
     page.close().await.expect("close page");
     client.shutdown().await.expect("shutdown");
+}
+
+/// `StealthySession.__init__(init_script=...)`: upstream reads the file while
+/// the config is built and registers it on the context, so every new document
+/// runs it before the document's own scripts. The page appends its own marker,
+/// so the observed order proves the script ran first rather than merely ran.
+const PAGE_FOR_INIT_SCRIPT: &str = "<!doctype html><html><body><p>init probe</p><script>\
+window.__order = (window.__order || '') + 'page;';</script></body></html>";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_script_runs_before_every_document() {
+    let path = std::env::temp_dir().join(format!("rustscrapling-init-{}.js", std::process::id()));
+    std::fs::write(
+        &path,
+        "window.__order = (window.__order || '') + 'init;';\n",
+    )
+    .expect("write the script");
+    let script = InitScript::from_path(&path).expect("valid init script");
+    let launched = if let Some(binary) = obscura_binary() {
+        let mut options = ObscuraOptions::new(binary);
+        options.init_script = Some(script);
+        BrowserClient::launch_obscura(options)
+            .await
+            .map(|client| (client, "obscura"))
+    } else if let Some(binary) = chrome_binary() {
+        let mut options = LaunchOptions::new(binary);
+        options.init_script = Some(script);
+        BrowserClient::launch(options)
+            .await
+            .map(|client| (client, "chrome"))
+    } else {
+        eprintln!("No browser available; set RUSTSCRAPLING_OBSCURA_PATH or Chrome");
+        std::fs::remove_file(&path).ok();
+        return;
+    };
+    let (client, kind) = launched.unwrap_or_else(|error| panic!("{error}"));
+    let port = serve(PAGE_FOR_INIT_SCRIPT).await;
+    let page = client.open_page(false).await.expect("open page");
+    // A second navigation is a new document: the script must run again there.
+    for round in 1..=2 {
+        page.navigate(
+            &format!("http://127.0.0.1:{port}/probe?round={round}"),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{kind} navigation {round} failed: {error}"));
+        let observed = page.evaluate("window.__order").await.expect("evaluate");
+        assert_eq!(observed, json!("init;page;"), "{kind} round {round}");
+    }
+    page.close().await.expect("close page");
+    client.shutdown().await.expect("shutdown");
+    std::fs::remove_file(&path).ok();
 }

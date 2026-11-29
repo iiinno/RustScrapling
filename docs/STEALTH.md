@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | `navigator.webdriver` | Playwright 既定の `--disable-blink-features=AutomationControlled` | 同じスイッチを発行（`PLAYWRIGHT_SWITCHES`） | 同等 | 未計測 |
 | CDP の `Runtime.enable` 痕跡 | patchright は `Runtime.enable` を送らない | 送らない（DECISIONS D-007）。評価は `DOM.resolveNode` 経由 | 同等 | 未計測 |
-| `addScriptToEvaluateOnNewDocument` の痕跡 | patchright は使わない | 使わない（`Page.addScriptToEvaluateOnNewDocument` を呼ばない） | 同等 | 未計測 |
+| `addScriptToEvaluateOnNewDocument` の痕跡 | patchright は使わない | 既定では送らない。利用者が `init_script` を指定したときだけ、上流 `ctx.add_init_script` と同じく全ページに 1 回送る（`InitScript`/`BrowserClient::open_page`） | 同等 | 未計測 |
 | console API の差し替え痕跡 | 差し替えない | 差し替えない | 同等 | 未計測 |
 | isolated world の露出 | patchright 相当の分離 | utility world で評価（`__rustscrapling_utility__`） | 同等 | 未計測 |
 | headless UA の `HeadlessChrome` | UA から `HeadlessChrome` を除去 | 除去する（`settings.rs`） | 同等 | 未計測 |

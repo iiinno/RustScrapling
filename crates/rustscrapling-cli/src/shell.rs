@@ -355,8 +355,13 @@ impl Shell {
         }
         let url = url.ok_or_else(|| usage("a URL is required"))?;
         if self.browser.is_none() {
-            self.browser =
-                BrowserLane::open(self.chrome_path.clone(), None, self.cdp_url.clone(), None);
+            self.browser = BrowserLane::open(
+                self.chrome_path.clone(),
+                None,
+                self.cdp_url.clone(),
+                None,
+                None,
+            );
         }
         let browser = self.browser.clone().ok_or_else(|| {
             fail(
