@@ -42,8 +42,11 @@
 //! Linux loopback is shared by every user of the host, so the listen address
 //! alone does not identify the browser the guard was started for:
 //!
-//! - Every accepted connection is checked with `SO_PEERCRED` (Linux); a
-//!   different uid cannot forge it. Other platforms have no equivalent here
+//! - Every accepted connection is checked against the owner of the peer's own
+//!   socket (`/proc/net/tcp` on Linux: the `uid` column of the socket whose
+//!   local address is the peer we accepted). Linux does not implement
+//!   `SO_PEERCRED` for TCP — it answers with an all-zero `ucred` — so the table
+//!   lookup is the working equivalent. Other platforms have none here
 //!   (documented in `docs/THREAT_MODEL.md`).
 //! - [`NetGuard::with_proxy_token`] additionally requires a per-guard random
 //!   token in `Proxy-Authorization` (407 otherwise). Only clients that can
@@ -736,14 +739,12 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 /// Whether the peer of `stream` runs as the user that owns this process.
 ///
-/// `SO_PEERCRED` is filled by the kernel when the connection is established,
-/// so a client cannot claim another uid. A failed lookup refuses the
-/// connection (fail closed).
+/// A failed lookup refuses the connection (fail closed).
 #[cfg(target_os = "linux")]
 fn peer_is_same_user(stream: &TcpStream) -> bool {
-    match peer_uid(stream) {
-        Some(uid) => uid == current_uid(),
-        None => false,
+    match stream.peer_addr() {
+        Ok(peer) => peer_socket_uid(peer) == Some(current_uid()),
+        Err(_) => false,
     }
 }
 
@@ -760,58 +761,41 @@ fn current_uid() -> u32 {
     unsafe { getuid() }
 }
 
-/// The uid of the process that connected to `stream`.
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &TcpStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-
-    const SOL_SOCKET: std::os::raw::c_int = 1;
-    // `SO_PEERCRED` is 17 on every Linux architecture except MIPS (18).
-    const SO_PEERCRED: std::os::raw::c_int = 17;
-
-    // Filled by the kernel; only `uid` is read, and the whole struct has to be
-    // present because `struct ucred` is what `SO_PEERCRED` writes.
-    #[allow(dead_code)]
-    #[repr(C)]
-    struct Credentials {
-        pid: std::os::raw::c_int,
-        uid: u32,
-        gid: u32,
-    }
-
-    let mut credentials = Credentials {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut length = std::mem::size_of::<Credentials>() as std::os::raw::c_uint;
-    // SAFETY: the descriptor is owned by `stream`, and the buffer and its
-    // length describe the same `Credentials` value.
-    let result = unsafe {
-        getsockopt(
-            stream.as_raw_fd(),
-            SOL_SOCKET,
-            SO_PEERCRED,
-            std::ptr::from_mut(&mut credentials).cast(),
-            &mut length,
-        )
-    };
-    (result == 0 && length as usize == std::mem::size_of::<Credentials>())
-        .then_some(credentials.uid)
-}
-
 // Declared directly instead of through the `libc` crate: adding a dependency
-// would change `Cargo.lock` for two functions that libc already links.
+// would change `Cargo.lock` for one function that libc already links.
 #[cfg(target_os = "linux")]
 extern "C" {
-    fn getsockopt(
-        socket: std::os::raw::c_int,
-        level: std::os::raw::c_int,
-        name: std::os::raw::c_int,
-        value: *mut std::os::raw::c_void,
-        length: *mut std::os::raw::c_uint,
-    ) -> std::os::raw::c_int;
     fn getuid() -> u32;
+}
+
+/// Owner uid of the socket whose *local* address is `peer`.
+///
+/// Linux does not implement `SO_PEERCRED` for TCP sockets (it answers with an
+/// all-zero `ucred`), so the peer's own socket is looked up in `/proc/net/tcp`:
+/// its `local_address` is the loopback address and ephemeral port we accepted,
+/// and its `uid` column is the uid that created it. The guard only listens on
+/// `127.0.0.1`, so an IPv6 peer cannot be one of its clients.
+#[cfg(target_os = "linux")]
+fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
+    let SocketAddr::V4(peer) = peer else {
+        return None;
+    };
+    let octets = peer.ip().octets();
+    let key = format!(
+        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
+        octets[3], octets[2], octets[1], octets[0], peer.port()
+    );
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // sl, local_address, rem_address, st, tx_queue:rx_queue,
+        // tr:tm->when, retrnsmt, uid, ...
+        if fields.len() < 8 || fields[1] != key.as_str() {
+            continue;
+        }
+        return fields[7].parse().ok();
+    }
+    None
 }
 
 /// `host` without IPv6 brackets, trailing dot or uppercase.
@@ -1208,8 +1192,18 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let client = TcpStream::connect(address).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
-        assert_eq!(peer_uid(&server), Some(current_uid()));
+        let peer = server.peer_addr().unwrap();
+        assert_eq!(
+            peer_socket_uid(peer),
+            Some(current_uid()),
+            "the peer socket in /proc/net/tcp belongs to this user"
+        );
         assert!(peer_is_same_user(&server));
+        assert_eq!(
+            peer_socket_uid(SocketAddr::from(([127, 0, 0, 1], 1))),
+            None,
+            "a port with no socket has no owner"
+        );
         drop(client);
     }
 }
