@@ -13,7 +13,9 @@
 use std::collections::BTreeSet;
 
 /// The 3526 domains upstream blocks when `block_ads` is set.
-pub const AD_DOMAINS: [&str; 3526] = [
+/// `static`, not `const`: the table is read in place, never copied
+/// (clippy::large_const_arrays).
+pub static AD_DOMAINS: [&str; 3526] = [
     "101com.com",
     "180hits.de",
     "180searchassistant.com",

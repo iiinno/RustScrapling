@@ -82,7 +82,9 @@ def render_rust(domains: list[str]) -> str:
     lines += [
         "",
         f"/// The {len(domains)} domains upstream blocks when `block_ads` is set.",
-        f"pub const AD_DOMAINS: [&str; {len(domains)}] = [",
+        "/// `static`, not `const`: the table is read in place, never copied",
+        "/// (clippy::large_const_arrays).",
+        f"pub static AD_DOMAINS: [&str; {len(domains)}] = [",
     ]
     lines += [f'    "{domain}",' for domain in domains]
     lines += [
