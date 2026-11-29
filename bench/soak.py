@@ -257,9 +257,16 @@ class Soak:
         self.binary = str(args.binary.resolve())
         work = pathlib.Path(args.work_dir) if args.work_dir else pathlib.Path(tempfile.mkdtemp(prefix="rs-soak-"))
         self.work = work.resolve()
+        # The daemon refuses a state directory that other users can read, and the
+        # browser-state directory must stay 0700 as well (both by design). A work
+        # directory created by CI (`mkdir -p work`) is 0755, and an artifact
+        # round trip drops the mode, so the two private directories are created
+        # and enforced here. This is the soak's own directory, never the work
+        # directory itself.
+        self.daemon = self.work / "daemon"
         self.states = self.work / "states"
         self.tmp = self.work / "tmp"
-        self.state_file = self.work / "daemon.json"
+        self.state_file = self.daemon / "daemon.json"
         self.checkpoint_path = pathlib.Path(args.checkpoint).resolve() if args.checkpoint else None
         self.out_path = pathlib.Path(args.out).resolve()
         self.summary_path = pathlib.Path(args.summary_out).resolve() if args.summary_out else None
@@ -284,6 +291,7 @@ class Soak:
         self.handoff: dict | None = None
         self.recovery: dict = {}
         self.after_stop: dict = {}
+        self.aborted: str | None = None
         self.out = None
         self.env = dict(os.environ, RUSTSCRAPLING_STATE_DIR=str(self.states), TMPDIR=str(self.tmp))
         self.base = ""
@@ -316,8 +324,11 @@ class Soak:
 
     # ---- setup ----------------------------------------------------------
     def prepare(self) -> None:
-        for directory in (self.work, self.states, self.tmp):
+        self.work.mkdir(parents=True, exist_ok=True)
+        for directory in (self.daemon, self.states):
             directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+        self.tmp.mkdir(parents=True, exist_ok=True)
         recovery = {"abandoned_profiles": 0, "stale_daemon_state": False,
                     "carried_state_files": len(list(self.states.glob("*.json"))),
                     "carried_checkpoint": self.resuming}
@@ -376,7 +387,7 @@ class Soak:
         return ["--state-file", str(self.state_file)]
 
     def learning_db_bytes(self) -> int:
-        return sum(p.stat().st_size for p in self.work.glob(DB_FILES_GLOB) if p.is_file())
+        return sum(p.stat().st_size for p in self.daemon.glob(DB_FILES_GLOB) if p.is_file())
 
     def temp_profiles(self) -> int:
         return len(list(self.tmp.glob("rustscrapling-cdp-*")))
@@ -519,6 +530,8 @@ class Soak:
     def body(self) -> None:
         started = time.monotonic()
         try:
+            if self.aborted:
+                return
             while time.monotonic() - started < self.args.duration:
                 self.cycle += 1
                 self.cycle_once()
@@ -563,6 +576,8 @@ class Soak:
 
     def verdict(self) -> tuple[list[str], dict, dict]:
         reasons: list[str] = []
+        if self.aborted:
+            reasons.append(self.aborted)
         if self.failure_count:
             reasons.append(f"{self.failure_count} failed operations")
         if self.boundary is not None and not self.boundary["ok"]:
@@ -615,6 +630,7 @@ class Soak:
             "latency_p50_s": p50,
             "latency_max_s": top,
             "recovery": self.recovery,
+            "aborted": self.aborted,
             "handoff": self.handoff,
             "boundary": self.boundary,
             "chain": {
@@ -680,7 +696,13 @@ class Soak:
         self.seg_mono = time.monotonic()
         self.prepare()
         self.start_daemon()
-        if self.resuming:
+        if self.daemon_pid() is None:
+            # Every later operation would fail the same way; do not burn a
+            # five-hour segment on it.
+            self.aborted = "the daemon did not start, so the segment was aborted before its first cycle"
+            self.log(self.aborted)
+            self.event("abort", reason=self.aborted)
+        elif self.resuming:
             self.handoff_probe()
         self.body()
         server.shutdown()

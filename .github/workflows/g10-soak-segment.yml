@@ -100,11 +100,13 @@ jobs:
         if: always()
         run: |
           present=no
-          if [ -e work/daemon.json ]; then present=yes; fi
-          rm -f work/daemon.json
+          for candidate in work/daemon/daemon.json work/daemon.json; do
+            if [ -e "$candidate" ]; then present=yes; fi
+          done
+          rm -f work/daemon/daemon.json work/daemon.json
           echo "daemon state file left by the soak: $present" >> "$GITHUB_STEP_SUMMARY"
           if [ "$present" = yes ]; then
-            echo "::error::the soak did not remove work/daemon.json; it holds the IPC token and was stripped"
+            echo "::error::the soak did not remove its daemon state file; it holds the IPC token and was stripped"
           fi
       - name: Report token-like strings in the artifact payload
         if: always()
