@@ -29,6 +29,7 @@ fn parse_with_comments(html: &str) -> Dom {
         html,
         &CompatOptions {
             keep_comments: true,
+            ..CompatOptions::default()
         },
     )
     .expect("parse HTML")

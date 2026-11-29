@@ -93,32 +93,32 @@
 | `TextHandler.lower` | `scrapling/core/custom_types.py:95` | `rustscrapling-dom` | `crates/rustscrapling-select/src/text_handler.rs:595` | 未検証 |
 | `TextHandler.sort` | `scrapling/core/custom_types.py:100` | `rustscrapling-dom` | `crates/rustscrapling-select/src/text_handler.rs:600` | 未検証 |
 | `TextHandler.clean` | `scrapling/core/custom_types.py:104` | `rustscrapling-dom` | `crates/rustscrapling-select/src/text_handler.rs:612` | 未検証 |
-| `TextHandler.get` | `scrapling/core/custom_types.py:112` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:783`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-fetch/src/response.rs:487` (ほか) | 未検証 |
-| `TextHandler.getall` | `scrapling/core/custom_types.py:115` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:495`, `crates/rustscrapling-select/src/public_selector.rs:568`, `crates/rustscrapling-select/src/public_selector.rs:903` (ほか) | 未検証 |
-| `TextHandler.json` | `scrapling/core/custom_types.py:121` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:683`, `crates/rustscrapling-select/src/public_selector.rs:573`, `crates/rustscrapling-select/src/text_handler.rs:657` (ほか) | 未検証 |
-| `TextHandler.re@overload:128` | `scrapling/core/custom_types.py:128` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:659`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
-| `TextHandler.re@overload:139` | `scrapling/core/custom_types.py:139` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:659`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
-| `TextHandler.re` | `scrapling/core/custom_types.py:148` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:659`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
-| `TextHandler.re_first` | `scrapling/core/custom_types.py:184` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:673`, `crates/rustscrapling-select/src/public_selector.rs:760`, `crates/rustscrapling-select/src/public_selector.rs:859` (ほか) | 未検証 |
+| `TextHandler.get` | `scrapling/core/custom_types.py:112` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:783`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-fetch/src/response.rs:497` (ほか) | 未検証 |
+| `TextHandler.getall` | `scrapling/core/custom_types.py:115` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:505`, `crates/rustscrapling-select/src/public_selector.rs:568`, `crates/rustscrapling-select/src/public_selector.rs:903` (ほか) | 未検証 |
+| `TextHandler.json` | `scrapling/core/custom_types.py:121` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:693`, `crates/rustscrapling-select/src/public_selector.rs:573`, `crates/rustscrapling-select/src/text_handler.rs:657` (ほか) | 未検証 |
+| `TextHandler.re@overload:128` | `scrapling/core/custom_types.py:128` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:669`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
+| `TextHandler.re@overload:139` | `scrapling/core/custom_types.py:139` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:669`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
+| `TextHandler.re` | `scrapling/core/custom_types.py:148` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:669`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
+| `TextHandler.re_first` | `scrapling/core/custom_types.py:184` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:683`, `crates/rustscrapling-select/src/public_selector.rs:760`, `crates/rustscrapling-select/src/public_selector.rs:859` (ほか) | 未検証 |
 | `TextHandlers.__getitem__@overload:218` | `scrapling/core/custom_types.py:218` | `rustscrapling-dom` | — | 未検証 |
 | `TextHandlers.__getitem__@overload:222` | `scrapling/core/custom_types.py:222` | `rustscrapling-dom` | — | 未検証 |
 | `TextHandlers.__getitem__` | `scrapling/core/custom_types.py:225` | `rustscrapling-dom` | — | 未検証 |
-| `TextHandlers.re` | `scrapling/core/custom_types.py:231` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:659`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
-| `TextHandlers.re_first` | `scrapling/core/custom_types.py:249` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:673`, `crates/rustscrapling-select/src/public_selector.rs:760`, `crates/rustscrapling-select/src/public_selector.rs:859` (ほか) | 未検証 |
-| `TextHandlers.get` | `scrapling/core/custom_types.py:272` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:783`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-fetch/src/response.rs:487` (ほか) | 未検証 |
+| `TextHandlers.re` | `scrapling/core/custom_types.py:231` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:669`, `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851` (ほか) | 未検証 |
+| `TextHandlers.re_first` | `scrapling/core/custom_types.py:249` | `rustscrapling-dom` | `crates/rustscrapling-fetch/src/response.rs:683`, `crates/rustscrapling-select/src/public_selector.rs:760`, `crates/rustscrapling-select/src/public_selector.rs:859` (ほか) | 未検証 |
+| `TextHandlers.get` | `scrapling/core/custom_types.py:272` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:783`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-fetch/src/response.rs:497` (ほか) | 未検証 |
 | `TextHandlers.extract` | `scrapling/core/custom_types.py:278` | `rustscrapling-dom` | `crates/rustscrapling-extract/src/lib.rs:42`, `crates/rustscrapling-select/src/text_handler.rs:652`, `crates/rustscrapling-select/src/text_handler.rs:828` (ほか) | 未検証 |
 | `AttributesHandler.__init__` | `scrapling/core/custom_types.py:292` | `rustscrapling-dom` | — | 未検証 |
-| `AttributesHandler.get` | `scrapling/core/custom_types.py:307` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:783`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-fetch/src/response.rs:487` (ほか) | 未検証 |
+| `AttributesHandler.get` | `scrapling/core/custom_types.py:307` | `rustscrapling-dom` | `crates/rustscrapling-browser/src/lib.rs:783`, `crates/rustscrapling-daemon/src/protocol.rs:34`, `crates/rustscrapling-fetch/src/response.rs:497` (ほか) | 未検証 |
 | `AttributesHandler.search_values` | `scrapling/core/custom_types.py:311` | `rustscrapling-dom` | `crates/rustscrapling-select/src/text_handler.rs:970` | 未検証 |
 | `AttributesHandler.json_string` | `scrapling/core/custom_types.py:325` | `rustscrapling-dom` | `crates/rustscrapling-select/src/text_handler.rs:986` | 未検証 |
 | `AttributesHandler.__getitem__` | `scrapling/core/custom_types.py:329` | `rustscrapling-dom` | — | 未検証 |
 | `AttributesHandler.__iter__` | `scrapling/core/custom_types.py:332` | `rustscrapling-dom` | — | 未検証 |
 | `AttributesHandler.__len__` | `scrapling/core/custom_types.py:335` | `rustscrapling-dom` | — | 未検証 |
 | `AttributesHandler.__contains__` | `scrapling/core/custom_types.py:344` | `rustscrapling-dom` | — | 未検証 |
-| `SelectorsGeneration.generate_css_selector` | `scrapling/core/mixins.py:66` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:81`, `crates/rustscrapling-fetch/src/response.rs:785` | 未検証 |
-| `SelectorsGeneration.generate_full_css_selector` | `scrapling/core/mixins.py:73` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:85`, `crates/rustscrapling-fetch/src/response.rs:790` | 未検証 |
-| `SelectorsGeneration.generate_xpath_selector` | `scrapling/core/mixins.py:80` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:89`, `crates/rustscrapling-fetch/src/response.rs:795` | 未検証 |
-| `SelectorsGeneration.generate_full_xpath_selector` | `scrapling/core/mixins.py:87` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:93`, `crates/rustscrapling-fetch/src/response.rs:800` | 未検証 |
+| `SelectorsGeneration.generate_css_selector` | `scrapling/core/mixins.py:66` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:81`, `crates/rustscrapling-fetch/src/response.rs:795` | 未検証 |
+| `SelectorsGeneration.generate_full_css_selector` | `scrapling/core/mixins.py:73` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:85`, `crates/rustscrapling-fetch/src/response.rs:800` | 未検証 |
+| `SelectorsGeneration.generate_xpath_selector` | `scrapling/core/mixins.py:80` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:89`, `crates/rustscrapling-fetch/src/response.rs:805` | 未検証 |
+| `SelectorsGeneration.generate_full_xpath_selector` | `scrapling/core/mixins.py:87` | `rustscrapling-select` | `crates/rustscrapling-select/src/generate.rs:93`, `crates/rustscrapling-fetch/src/response.rs:810` | 未検証 |
 | `StealthySession.__init__` | `scrapling/engines/_browsers/_stealth.py:39` | `rustscrapling-browser` | — | 未検証 |
 | `StealthySession.start` | `scrapling/engines/_browsers/_stealth.py:83` | `rustscrapling-browser` | `crates/rustscrapling-browser/src/net_guard.rs:387`, `crates/rustscrapling-daemon/src/service.rs:543`, `crates/rustscrapling-mcp/src/session_manager.rs:221` (ほか) | 未検証 |
 | `StealthySession.fetch` | `scrapling/engines/_browsers/_stealth.py:231` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:922`, `crates/rustscrapling-fetch/src/lib.rs:205`, `crates/rustscrapling-http/src/quic.rs:81` | 未検証 |
@@ -127,8 +127,8 @@
 | `AsyncStealthySession.fetch` | `scrapling/engines/_browsers/_stealth.py:553` | `rustscrapling-browser` | `crates/rustscrapling-daemon/src/service.rs:922`, `crates/rustscrapling-fetch/src/lib.rs:205`, `crates/rustscrapling-http/src/quic.rs:81` | 未検証 |
 | `FetcherSession.__init__` | `scrapling/engines/static.py:678` | `rustscrapling-http` | — | 未検証 |
 | `Response.__init__` | `scrapling/engines/toolbelt/custom.py:44` | `rustscrapling-fetch` | — | 未検証 |
-| `Response.body` | `scrapling/engines/toolbelt/custom.py:88` | `rustscrapling-fetch` | `crates/rustscrapling-fetch/src/response.rs:368`, `crates/rustscrapling-http/src/lib.rs:411`, `crates/rustscrapling-select/src/public_selector.rs:360` (ほか) | 未検証 |
-| `Response.markdown` | `scrapling/engines/toolbelt/custom.py:92` | `rustscrapling-fetch` | `crates/rustscrapling-fetch/src/response.rs:578`, `crates/rustscrapling-extract/src/lib.rs:82` | 未検証 |
+| `Response.body` | `scrapling/engines/toolbelt/custom.py:88` | `rustscrapling-fetch` | `crates/rustscrapling-fetch/src/response.rs:378`, `crates/rustscrapling-http/src/lib.rs:411`, `crates/rustscrapling-select/src/public_selector.rs:360` (ほか) | 未検証 |
+| `Response.markdown` | `scrapling/engines/toolbelt/custom.py:92` | `rustscrapling-fetch` | `crates/rustscrapling-fetch/src/response.rs:588`, `crates/rustscrapling-extract/src/lib.rs:82` | 未検証 |
 | `Response.follow` | `scrapling/engines/toolbelt/custom.py:108` | `rustscrapling-fetch` | `crates/rustscrapling-spider/src/templates.rs:599` | 未検証 |
 | `BaseFetcher.__init__` | `scrapling/engines/toolbelt/custom.py:193` | `rustscrapling-fetch` | — | 未検証 |
 | `BaseFetcher.display_config` | `scrapling/engines/toolbelt/custom.py:206` | `rustscrapling-fetch` | `crates/rustscrapling-http/src/fetcher.rs:221` | 未検証 |
@@ -146,45 +146,45 @@
 | `Selector.__init__` | `scrapling/parser.py:92` | `rustscrapling-select` | — | 未検証 |
 | `Selector.__getitem__` | `scrapling/parser.py:191` | `rustscrapling-select` | — | 未検証 |
 | `Selector.__contains__` | `scrapling/parser.py:196` | `rustscrapling-select` | — | 未検証 |
-| `Selector.tag` | `scrapling/parser.py:265` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:318`, `crates/rustscrapling-fetch/src/response.rs:392` | 未検証 |
+| `Selector.tag` | `scrapling/parser.py:265` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:318`, `crates/rustscrapling-fetch/src/response.rs:402` | 未検証 |
 | `Selector.text` | `scrapling/parser.py:274` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:325`, `crates/rustscrapling-dom/src/lib.rs:251`, `crates/rustscrapling-fetch/src/lib.rs:60` (ほか) | 未検証 |
-| `Selector.get_all_text` | `scrapling/parser.py:284` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:600`, `crates/rustscrapling-fetch/src/response.rs:619` | 未検証 |
-| `Selector.urljoin` | `scrapling/parser.py:334` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:418`, `crates/rustscrapling-select/src/public_selector.rs:986`, `crates/rustscrapling-fetch/src/response.rs:700` | 未検証 |
-| `Selector.attrib` | `scrapling/parser.py:339` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:335`, `crates/rustscrapling-fetch/src/response.rs:402` | 未検証 |
-| `Selector.html_content` | `scrapling/parser.py:348` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:350`, `crates/rustscrapling-fetch/src/response.rs:500` | 未検証 |
-| `Selector.body` | `scrapling/parser.py:358` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:360`, `crates/rustscrapling-fetch/src/response.rs:368`, `crates/rustscrapling-http/src/lib.rs:411` (ほか) | 未検証 |
-| `Selector.prettify` | `scrapling/parser.py:364` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:369`, `crates/rustscrapling-fetch/src/response.rs:506` | 未検証 |
-| `Selector.has_class` | `scrapling/parser.py:379` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:409`, `crates/rustscrapling-fetch/src/response.rs:417` | 未検証 |
-| `Selector.parent` | `scrapling/parser.py:389` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:469`, `crates/rustscrapling-dom/src/lib.rs:199`, `crates/rustscrapling-fetch/src/response.rs:705` | 未検証 |
-| `Selector.below_elements` | `scrapling/parser.py:395` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:512`, `crates/rustscrapling-fetch/src/response.rs:716` | 未検証 |
-| `Selector.children` | `scrapling/parser.py:403` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:489`, `crates/rustscrapling-dom/src/lib.rs:203`, `crates/rustscrapling-fetch/src/response.rs:727` (ほか) | 未検証 |
-| `Selector.siblings` | `scrapling/parser.py:414` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:500`, `crates/rustscrapling-fetch/src/response.rs:736` | 未検証 |
-| `Selector.iterancestors` | `scrapling/parser.py:420` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:527`, `crates/rustscrapling-fetch/src/response.rs:749` | 未検証 |
-| `Selector.find_ancestor` | `scrapling/parser.py:427` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:539`, `crates/rustscrapling-fetch/src/response.rs:759` | 未検証 |
-| `Selector.path` | `scrapling/parser.py:438` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:547`, `crates/rustscrapling-fetch/src/response.rs:766` | 未検証 |
-| `Selector.next` | `scrapling/parser.py:444` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:551`, `crates/rustscrapling-fetch/src/response.rs:771` | 未検証 |
-| `Selector.previous` | `scrapling/parser.py:456` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:557`, `crates/rustscrapling-fetch/src/response.rs:778` | 未検証 |
+| `Selector.get_all_text` | `scrapling/parser.py:284` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:600`, `crates/rustscrapling-fetch/src/response.rs:629` | 未検証 |
+| `Selector.urljoin` | `scrapling/parser.py:334` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:418`, `crates/rustscrapling-select/src/public_selector.rs:986`, `crates/rustscrapling-fetch/src/response.rs:710` | 未検証 |
+| `Selector.attrib` | `scrapling/parser.py:339` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:335`, `crates/rustscrapling-fetch/src/response.rs:412` | 未検証 |
+| `Selector.html_content` | `scrapling/parser.py:348` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:350`, `crates/rustscrapling-fetch/src/response.rs:510` | 未検証 |
+| `Selector.body` | `scrapling/parser.py:358` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:360`, `crates/rustscrapling-fetch/src/response.rs:378`, `crates/rustscrapling-http/src/lib.rs:411` (ほか) | 未検証 |
+| `Selector.prettify` | `scrapling/parser.py:364` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:369`, `crates/rustscrapling-fetch/src/response.rs:516` | 未検証 |
+| `Selector.has_class` | `scrapling/parser.py:379` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:409`, `crates/rustscrapling-fetch/src/response.rs:427` | 未検証 |
+| `Selector.parent` | `scrapling/parser.py:389` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:469`, `crates/rustscrapling-dom/src/lib.rs:199`, `crates/rustscrapling-fetch/src/response.rs:715` | 未検証 |
+| `Selector.below_elements` | `scrapling/parser.py:395` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:512`, `crates/rustscrapling-fetch/src/response.rs:726` | 未検証 |
+| `Selector.children` | `scrapling/parser.py:403` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:489`, `crates/rustscrapling-dom/src/lib.rs:203`, `crates/rustscrapling-fetch/src/response.rs:737` (ほか) | 未検証 |
+| `Selector.siblings` | `scrapling/parser.py:414` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:500`, `crates/rustscrapling-fetch/src/response.rs:746` | 未検証 |
+| `Selector.iterancestors` | `scrapling/parser.py:420` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:527`, `crates/rustscrapling-fetch/src/response.rs:759` | 未検証 |
+| `Selector.find_ancestor` | `scrapling/parser.py:427` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:539`, `crates/rustscrapling-fetch/src/response.rs:769` | 未検証 |
+| `Selector.path` | `scrapling/parser.py:438` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:547`, `crates/rustscrapling-fetch/src/response.rs:776` | 未検証 |
+| `Selector.next` | `scrapling/parser.py:444` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:551`, `crates/rustscrapling-fetch/src/response.rs:781` | 未検証 |
+| `Selector.previous` | `scrapling/parser.py:456` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:557`, `crates/rustscrapling-fetch/src/response.rs:788` | 未検証 |
 | `Selector.get` | `scrapling/parser.py:467` | `rustscrapling-select` | `crates/rustscrapling-select/src/lib.rs:56`, `crates/rustscrapling-select/src/public_selector.rs:120`, `crates/rustscrapling-select/src/public_selector.rs:564` (ほか) | 未検証 |
 | `Selector.getall` | `scrapling/parser.py:476` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:568`, `crates/rustscrapling-select/src/public_selector.rs:903`, `crates/rustscrapling-select/src/text_handler.rs:647` (ほか) | 未検証 |
-| `Selector.relocate@overload:513` | `scrapling/parser.py:513` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:337`, `crates/rustscrapling-fetch/src/response.rs:538` | 未検証 |
-| `Selector.relocate@overload:518` | `scrapling/parser.py:518` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:337`, `crates/rustscrapling-fetch/src/response.rs:538` | 未検証 |
-| `Selector.relocate` | `scrapling/parser.py:522` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:337`, `crates/rustscrapling-fetch/src/response.rs:538` | 未検証 |
+| `Selector.relocate@overload:513` | `scrapling/parser.py:513` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:337`, `crates/rustscrapling-fetch/src/response.rs:548` | 未検証 |
+| `Selector.relocate@overload:518` | `scrapling/parser.py:518` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:337`, `crates/rustscrapling-fetch/src/response.rs:548` | 未検証 |
+| `Selector.relocate` | `scrapling/parser.py:522` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:337`, `crates/rustscrapling-fetch/src/response.rs:548` | 未検証 |
 | `Selector.css` | `scrapling/parser.py:571` | `rustscrapling-select` | `crates/rustscrapling-select/src/css.rs:92`, `crates/rustscrapling-select/src/public_selector.rs:439`, `crates/rustscrapling-select/src/public_selector.rs:843` (ほか) | 未検証 |
 | `Selector.xpath` | `scrapling/parser.py:631` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:454`, `crates/rustscrapling-select/src/public_selector.rs:831`, `crates/rustscrapling-select/src/xpath.rs:839` (ほか) | 未検証 |
-| `Selector.find_all` | `scrapling/parser.py:701` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:638`, `crates/rustscrapling-fetch/src/response.rs:463` | 未検証 |
-| `Selector.find` | `scrapling/parser.py:799` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:717`, `crates/rustscrapling-fetch/src/response.rs:478`, `crates/rustscrapling-spider/src/templates.rs:1096` | 未検証 |
-| `Selector.save` | `scrapling/parser.py:888` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:389`, `crates/rustscrapling-fetch/src/response.rs:554` | 未検証 |
-| `Selector.retrieve` | `scrapling/parser.py:909` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/storage.rs:89`, `crates/rustscrapling-fetch/src/response.rs:570` | 未検証 |
-| `Selector.json` | `scrapling/parser.py:924` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:573`, `crates/rustscrapling-select/src/text_handler.rs:657`, `crates/rustscrapling-fetch/src/response.rs:683` (ほか) | 未検証 |
+| `Selector.find_all` | `scrapling/parser.py:701` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:638`, `crates/rustscrapling-fetch/src/response.rs:473` | 未検証 |
+| `Selector.find` | `scrapling/parser.py:799` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:717`, `crates/rustscrapling-fetch/src/response.rs:488`, `crates/rustscrapling-spider/src/templates.rs:1096` | 未検証 |
+| `Selector.save` | `scrapling/parser.py:888` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:389`, `crates/rustscrapling-fetch/src/response.rs:564` | 未検証 |
+| `Selector.retrieve` | `scrapling/parser.py:909` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/storage.rs:89`, `crates/rustscrapling-fetch/src/response.rs:580` | 未検証 |
+| `Selector.json` | `scrapling/parser.py:924` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:573`, `crates/rustscrapling-select/src/text_handler.rs:657`, `crates/rustscrapling-fetch/src/response.rs:693` (ほか) | 未検証 |
 | `Selector.re` | `scrapling/parser.py:940` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:729`, `crates/rustscrapling-select/src/public_selector.rs:851`, `crates/rustscrapling-select/src/text_handler.rs:663` (ほか) | 未検証 |
 | `Selector.re_first` | `scrapling/parser.py:956` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs:760`, `crates/rustscrapling-select/src/public_selector.rs:859`, `crates/rustscrapling-select/src/text_handler.rs:682` (ほか) | 未検証 |
-| `Selector.find_similar` | `scrapling/parser.py:1022` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:437`, `crates/rustscrapling-fetch/src/response.rs:518` | 未検証 |
-| `Selector.find_by_text@overload:1084` | `scrapling/parser.py:1084` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:116`, `crates/rustscrapling-fetch/src/response.rs:435` | 未検証 |
-| `Selector.find_by_text@overload:1094` | `scrapling/parser.py:1094` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:116`, `crates/rustscrapling-fetch/src/response.rs:435` | 未検証 |
-| `Selector.find_by_text` | `scrapling/parser.py:1103` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:116`, `crates/rustscrapling-fetch/src/response.rs:435` | 未検証 |
-| `Selector.find_by_regex@overload:1152` | `scrapling/parser.py:1152` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:171`, `crates/rustscrapling-fetch/src/response.rs:443` | 未検証 |
-| `Selector.find_by_regex@overload:1161` | `scrapling/parser.py:1161` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:171`, `crates/rustscrapling-fetch/src/response.rs:443` | 未検証 |
-| `Selector.find_by_regex` | `scrapling/parser.py:1169` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:171`, `crates/rustscrapling-fetch/src/response.rs:443` | 未検証 |
+| `Selector.find_similar` | `scrapling/parser.py:1022` | `rustscrapling-select` | `crates/rustscrapling-adaptive/src/scoring.rs:437`, `crates/rustscrapling-fetch/src/response.rs:528` | 未検証 |
+| `Selector.find_by_text@overload:1084` | `scrapling/parser.py:1084` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:116`, `crates/rustscrapling-fetch/src/response.rs:445` | 未検証 |
+| `Selector.find_by_text@overload:1094` | `scrapling/parser.py:1094` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:116`, `crates/rustscrapling-fetch/src/response.rs:445` | 未検証 |
+| `Selector.find_by_text` | `scrapling/parser.py:1103` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:116`, `crates/rustscrapling-fetch/src/response.rs:445` | 未検証 |
+| `Selector.find_by_regex@overload:1152` | `scrapling/parser.py:1152` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:171`, `crates/rustscrapling-fetch/src/response.rs:453` | 未検証 |
+| `Selector.find_by_regex@overload:1161` | `scrapling/parser.py:1161` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:171`, `crates/rustscrapling-fetch/src/response.rs:453` | 未検証 |
+| `Selector.find_by_regex` | `scrapling/parser.py:1169` | `rustscrapling-select` | `crates/rustscrapling-select/src/text_search.rs:171`, `crates/rustscrapling-fetch/src/response.rs:453` | 未検証 |
 | `Selectors.__getitem__@overload:1217` | `scrapling/parser.py:1217` | `rustscrapling-select` | — | 未検証 |
 | `Selectors.__getitem__@overload:1221` | `scrapling/parser.py:1221` | `rustscrapling-select` | — | 未検証 |
 | `Selectors.__getitem__` | `scrapling/parser.py:1224` | `rustscrapling-select` | — | 未検証 |

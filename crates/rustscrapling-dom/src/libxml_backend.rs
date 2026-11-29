@@ -1,11 +1,14 @@
 //! Compat-mode parser: libxml2 (the same engine and version as the
 //! lxml copy bundled with the oracle) building the arena DOM.
 //!
-//! Parser options mirror Scrapling's `parser.py`:
+//! Parser options mirror Scrapling's `parser.py` `Selector.__init__`:
 //! `recover=True, remove_blank_text=True, remove_comments=(not keep_comments),
-//! encoding="utf-8", huge_tree=True`.
-//! NUL bytes are removed from the input first, as lxml refuses them and
-//! Scrapling input is expected to be cleaned the same way.
+//! encoding=encoding, huge_tree=huge_tree, compact=True, default_doctype=True`,
+//! with the upstream signature defaults (`keep_comments=False`,
+//! `huge_tree=True`, `encoding="utf-8"`). `parse_selector_content` reproduces
+//! the constructor-level content handling on top: NUL bytes are removed, a
+//! `str` content is stripped and always parsed as UTF-8, and a `bytes`
+//! content is handed to libxml2 with the encoding label unchanged.
 //!
 //! The tree walk uses the raw libxml2 structures through the `libxml`
 //! crate's public bindings. The safe wrapper allocates a vector and
@@ -41,32 +44,190 @@ pub fn html_entity_codepoint(name: &str) -> Option<u32> {
     }
 }
 
-#[derive(Default)]
+/// The parser options of upstream `Selector.__init__` (`parser.py`).
+///
+/// The defaults mirror the upstream signature: comments dropped,
+/// `huge_tree=True`, encoding `"utf-8"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompatOptions {
     pub keep_comments: bool,
+    /// Upstream `huge_tree=True` by default, which lifts libxml2's resource
+    /// limits (parse depth, text node length) "to protect from possible
+    /// memory exhaustion". `huge_tree=False` re-enables them, so a recovered
+    /// parse of a document beyond the limits comes back truncated.
+    pub huge_tree: bool,
+    /// The encoding label upstream hands to `lxml.etree.HTMLParser` for
+    /// `bytes` content, `"utf-8"` by default. libxml2 applies its own rules
+    /// to the label (BOM detection, meta charset, iconv). `None` is upstream
+    /// `encoding=None`: libxml2 auto-detects.
+    pub encoding: Option<String>,
 }
 
-pub fn parse_html(input: &str, opts: &CompatOptions) -> Result<Dom, String> {
-    // Byte-level NUL removal: NUL is a single byte in UTF-8, and the
-    // common case (no NUL present) avoids copying the input entirely.
-    let cleaned: std::borrow::Cow<'_, [u8]> = if input.as_bytes().contains(&0) {
-        std::borrow::Cow::Owned(input.bytes().filter(|b| *b != 0).collect())
+impl Default for CompatOptions {
+    fn default() -> Self {
+        Self {
+            keep_comments: false,
+            huge_tree: true,
+            encoding: Some("utf-8".to_owned()),
+        }
+    }
+}
+
+impl CompatOptions {
+    /// Override the encoding label, keeping the other options.
+    pub fn with_encoding(mut self, encoding: Option<String>) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    /// Override `huge_tree`, keeping the other options.
+    pub fn with_huge_tree(mut self, huge_tree: bool) -> Self {
+        self.huge_tree = huge_tree;
+        self
+    }
+}
+
+/// The `content` argument of upstream `Selector.__init__`: `str | bytes`.
+///
+/// The two kinds differ upstream in how they reach the parser, so they stay
+/// distinct instead of collapsing into one byte string:
+///
+/// * a `str` is stripped and always parsed as UTF-8; the `encoding` label
+///   does not apply (verified against the pinned oracle: a `str` content
+///   with `encoding="ascii"`, `"cp1252"` or `"utf-16"` still parses its
+///   non-ASCII text correctly);
+/// * `bytes` go to libxml2 unchanged (except NUL removal) with the encoding
+///   label, which decides BOM handling, meta charset and decoding.
+#[derive(Clone, Copy, Debug)]
+pub enum SelectorContent<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> From<&'a str> for SelectorContent<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl<'a> From<&'a [u8]> for SelectorContent<'a> {
+    fn from(value: &'a [u8]) -> Self {
+        Self::Bytes(value)
+    }
+}
+
+/// The failures of the upstream `Selector.__init__` content path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectorInitError {
+    /// Upstream raises `LookupError` before parsing when the encoding label
+    /// is not a known codec (`unknown encoding: '...'`).
+    UnknownEncoding(String),
+    /// libxml2 could not produce a document even with recovery on.
+    Parse(String),
+}
+
+impl std::fmt::Display for SelectorInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownEncoding(label) => write!(f, "unknown encoding: '{label}'"),
+            Self::Parse(message) => write!(f, "libxml2 parse failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for SelectorInitError {}
+
+/// Parse content the way upstream `Selector(content, encoding=..., huge_tree=...)`
+/// does, including the constructor-level preprocessing (`parser.py`):
+///
+/// * a `str` content is stripped, its NUL bytes removed, and an empty result
+///   parses `<html/>`; the encoding label is ignored and the text is parsed
+///   as UTF-8;
+/// * a `bytes` content has its NUL bytes removed, and an empty result parses
+///   `<html/>`; the encoding label goes to libxml2, and an unknown label is
+///   the `SelectorInitError::UnknownEncoding` analog of upstream
+///   `LookupError` instead of a silent fallback;
+/// * `huge_tree` selects between the upstream default (limits lifted) and
+///   libxml2's resource limits, as `HTMLParser(huge_tree=False)` does.
+///
+/// The `root=None and content=None` upstream `ValueError` has no Rust
+/// representation: [`SelectorContent`] makes an absent content
+/// unrepresentable.
+pub fn parse_selector_content(
+    content: SelectorContent<'_>,
+    opts: &CompatOptions,
+) -> Result<Dom, SelectorInitError> {
+    match content {
+        SelectorContent::Text(text) => {
+            // `content.strip().replace("\x00", "") or "<html/>"`, then lxml
+            // always parses a `str` as UTF-8 whatever the `encoding` label is.
+            let body = py_strip(text).replace('\u{0}', "");
+            let body: &str = if body.is_empty() { "<html/>" } else { &body };
+            let options = opts.clone().with_encoding(Some("utf-8".to_owned()));
+            parse_html(body, &options).map_err(SelectorInitError::Parse)
+        }
+        SelectorContent::Bytes(bytes) => {
+            // An empty label is falsy upstream: `HTMLParser(encoding="")`
+            // parses like `encoding=None`, so it is not a lookup error.
+            let label = opts
+                .encoding
+                .as_deref()
+                .filter(|label| !label.trim().is_empty());
+            if let Some(label) = label {
+                validate_encoding_label(label)?;
+            }
+            parse_html_bytes(
+                bytes,
+                &opts.clone().with_encoding(label.map(str::to_owned)),
+            )
+            .map_err(SelectorInitError::Parse)
+        }
+    }
+}
+
+/// Parse raw `bytes` the way upstream hands `bytes` content to the parser:
+/// NUL bytes removed, empty input replaced by `<html/>`, encoding label and
+/// `huge_tree` passed through to libxml2.
+pub fn parse_html_bytes(input: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
+    let cleaned = remove_nul_bytes(input);
+    let body: &[u8] = if cleaned.is_empty() {
+        b"<html/>"
     } else {
-        std::borrow::Cow::Borrowed(input.as_bytes())
+        &cleaned
     };
+    parse_bytes(body, opts)
+}
+
+/// Byte-level NUL removal, shared by the `str` and `bytes` paths. The common
+/// case (no NUL present) avoids copying the input entirely.
+fn remove_nul_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if input.contains(&0) {
+        std::borrow::Cow::Owned(
+            input
+                .iter()
+                .copied()
+                .filter(|byte| *byte != 0)
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
+}
+
+fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
     let parser = Parser::default_html();
     let options = ParserOptions {
         recover: true,
         no_error: true,
         no_warning: true,
         no_blanks: true,
-        huge: true,
-        encoding: Some("utf-8"),
+        huge: opts.huge_tree,
+        encoding: opts.encoding.as_deref(),
         ..Default::default()
     };
     let doc = parser
-        .parse_string_with_options(cleaned, options)
-        .map_err(|e| format!("libxml2 parse failed: {:?}", e))?;
+        .parse_string_with_options(body, options)
+        .map_err(|e| format!("libxml2 parse failed: {e:?}"))?;
     let mut dom = Dom::new();
     unsafe {
         let doc_ptr = doc.doc_ptr() as *mut xmlNode;
@@ -79,6 +240,34 @@ pub fn parse_html(input: &str, opts: &CompatOptions) -> Result<Dom, String> {
         }
     }
     Ok(dom)
+}
+
+/// Python `str.strip()`: Unicode whitespace plus the C0 file/group/record/
+/// unit separators, which Python's `str.isspace()` also counts as space.
+fn py_strip(value: &str) -> &str {
+    value.trim_matches(|character: char| {
+        character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+    })
+}
+
+/// Validate an encoding label the way the pinned upstream does before
+/// parsing: lxml looks the name up in Python's codec registry and raises
+/// `LookupError` for unknown names, so an unparseable label is an error,
+/// never a silent fallback. Labels are compared after Python-style
+/// normalization (lowercase, underscores for hyphens); the WHATWG label set
+/// (`encoding_rs`) approximates the codecs the oracle's libxml2 accepts.
+/// A label Python accepts but WHATWG does not (e.g. `cp932`) is a known
+/// divergence and surfaces as [`SelectorInitError::UnknownEncoding`].
+fn validate_encoding_label(label: &str) -> Result<(), SelectorInitError> {
+    let normalized = label.trim().to_ascii_lowercase().replace('_', "-");
+    if encoding_rs::Encoding::for_label(normalized.as_bytes()).is_none() {
+        return Err(SelectorInitError::UnknownEncoding(label.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn parse_html(input: &str, opts: &CompatOptions) -> Result<Dom, String> {
+    parse_bytes(&remove_nul_bytes(input.as_bytes()), opts)
 }
 
 unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_comments: bool) {

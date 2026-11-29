@@ -32,7 +32,14 @@ fn document(fixture: &Value, name: &str) -> Dom {
     let entry = &fixture["documents"][name];
     let html = entry["html"].as_str().expect("document html");
     let keep_comments = entry["keep_comments"].as_bool().expect("keep_comments");
-    parse_html(html, &CompatOptions { keep_comments }).expect("parse fixture HTML")
+    parse_html(
+        html,
+        &CompatOptions {
+            keep_comments,
+            ..CompatOptions::default()
+        },
+    )
+    .expect("parse fixture HTML")
 }
 
 fn page(dom: &Dom) -> Selector<'_> {

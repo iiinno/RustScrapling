@@ -1,0 +1,472 @@
+{
+ "generator": "oracle/gen_selector_init.py",
+ "upstream": "95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0",
+ "lxml_version": "6.2.0",
+ "libxml2_version": "2.14.6",
+ "cases": [
+  {
+   "id": "str-plain",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>hello</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "hello",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-utf8-nonascii",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>café 日本語</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café 日本語",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-nul-removed",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>a\u0000b</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "ab",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-nul-only",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "\u0000",
+   "error": null,
+   "root_tag": "html",
+   "p_text": null,
+   "counts": {
+    "html": 1
+   }
+  },
+  {
+   "id": "str-whitespace-only",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "   \n\t ",
+   "error": null,
+   "root_tag": "html",
+   "p_text": null,
+   "counts": {
+    "html": 1
+   }
+  },
+  {
+   "id": "str-empty",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "",
+   "error": null,
+   "root_tag": "html",
+   "p_text": null,
+   "counts": {
+    "html": 1
+   }
+  },
+  {
+   "id": "str-stripped",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "  <p>x</p>\n\t",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "x",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-encoding-ignored-ascii",
+   "encoding": "ascii",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>café</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-encoding-ignored-cp1252",
+   "encoding": "cp1252",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>café €</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café €",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-encoding-ignored-utf16",
+   "encoding": "utf-16",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>café</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "str-meta-charset-ignored",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<html><head><meta charset=\"iso-8859-1\"></head><body><p>café</p></body></html>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "head": 1,
+    "meta": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-utf8-nonascii",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+Y2Fmw6kg5pel5pys6KqePC9wPg==",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café 日本語",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-nul-removed",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+YQBiPC9wPg==",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "ab",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-empty",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "",
+   "error": null,
+   "root_tag": "html",
+   "p_text": null,
+   "counts": {
+    "html": 1
+   }
+  },
+  {
+   "id": "bytes-nul-only",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "AA==",
+   "error": null,
+   "root_tag": "html",
+   "p_text": null,
+   "counts": {
+    "html": 1
+   }
+  },
+  {
+   "id": "bytes-cp1252-declared",
+   "encoding": "cp1252",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+Y2Fm6TwvcD4=",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-windows-1252-alias",
+   "encoding": "windows-1252",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+Y2Fm6TwvcD4=",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-shift-jis-declared",
+   "encoding": "shift_jis",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+k/qWe4zqPC9wPg==",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "日本語",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-cp1252-default",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+Y2Fm6TwvcD4=",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "caf�",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-shift-jis-default",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+k/qWe4zqPC9wPg==",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "���{��",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-bom-utf8",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "77u/PHA+Y2Fmw6k8L3A+",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-bom-utf8-forced-cp1252",
+   "encoding": "cp1252",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "77u/PHA+Y2Fmw6k8L3A+",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "cafÃ©",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "bytes-meta-charset-utf8",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PGh0bWw+PGhlYWQ+PG1ldGEgY2hhcnNldD0idXRmLTgiPjwvaGVhZD48Ym9keT48cD5jYWbDqTwvcD48L2JvZHk+PC9odG1sPg==",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "café",
+   "counts": {
+    "html": 1,
+    "head": 1,
+    "meta": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "huge-tree-depth-300-huge",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div>x</div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": null,
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "div": 300
+   }
+  },
+  {
+   "id": "huge-tree-false-normal",
+   "encoding": "utf-8",
+   "huge_tree": false,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>x</p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "x",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "comments-dropped-default",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "str",
+   "value": "<p>x<!--c--></p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "x",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "comments-kept",
+   "encoding": "utf-8",
+   "huge_tree": true,
+   "keep_comments": true,
+   "kind": "str",
+   "value": "<p>x<!--c--></p>",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "x",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "error-unknown-label",
+   "encoding": "not-a-codec",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+eDwvcD4=",
+   "error": "LookupError",
+   "message": "unknown encoding: 'b'not-a-codec''"
+  },
+  {
+   "id": "error-empty-label",
+   "encoding": "",
+   "huge_tree": true,
+   "keep_comments": false,
+   "kind": "bytes",
+   "b64": "PHA+eDwvcD4=",
+   "error": null,
+   "root_tag": "html",
+   "p_text": "x",
+   "counts": {
+    "html": 1,
+    "body": 1,
+    "p": 1
+   }
+  },
+  {
+   "id": "record-missing-content-valueerror",
+   "kind": "unrepresentable",
+   "error": "ValueError",
+   "message": "Selector class needs HTML content, or root arguments to work"
+  },
+  {
+   "id": "record-wrong-content-typeerror",
+   "kind": "unrepresentable",
+   "error": "TypeError",
+   "message": "content argument must be str or bytes, got <class 'int'>"
+  }
+ ]
+}

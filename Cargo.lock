@@ -2469,9 +2469,12 @@ dependencies = [
 name = "rustscrapling-dom"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "encoding_rs",
  "html5ever 0.39.0",
  "libxml",
  "markup5ever 0.39.0",
+ "serde_json",
 ]
 
 [[package]]

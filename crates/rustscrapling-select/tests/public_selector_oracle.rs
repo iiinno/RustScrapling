@@ -361,6 +361,7 @@ fn compare_fixture(fixture_text: &str, oracle_variable: &str, results_variable: 
         let html = document["html"].as_str().unwrap();
         let options = CompatOptions {
             keep_comments: document["keep_comments"].as_bool().unwrap_or(false),
+            ..CompatOptions::default()
         };
         let dom = parse_html(html, &options).expect("synthetic fixture parses");
         let outcome = match execute(&dom, case) {
