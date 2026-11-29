@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::browser_state;
 use crate::session_manager::{AddOptions, SessionManager};
+use crate::validate::{self, ConfigModel};
 
 #[derive(Debug)]
 pub struct BackendError {
@@ -532,12 +533,7 @@ impl RuntimeBackend {
         settings: Value,
         ty: &str,
     ) -> Outcome {
-        let id = args
-            .get("session_id")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_owned());
+        let id = session_id_from(args);
         let mut sessions = self.sessions.lock().await;
         // Upstream `SessionManager.add`: duplicate IDs are an error, and the
         // first registration becomes the default session.
@@ -551,13 +547,35 @@ impl RuntimeBackend {
                 })),
                 AddOptions::new(),
             )
-            .map_err(|_| {
-                BackendError::new(
-                    "duplicate_session",
-                    format!("Session '{id}' already exists. Use a different ID or close the existing session first."),
-                )
-            })?;
+            .map_err(|_| duplicate_session(&id))?;
         Ok(structured(json!({"session_id":id,"session_type":ty})))
+    }
+
+    /// Upstream `StealthySession.start` / `AsyncStealthySession.start` refuse a
+    /// second start of the same session *before* touching a browser
+    /// (`RuntimeError("Session has been already started")`). The registry is
+    /// this port's session table, so a `session_id` that is already registered
+    /// is refused here, before any launch: a browser never starts only to be
+    /// thrown away. `add_session` keeps the same check under the lock for the
+    /// registration itself, so a concurrent race still reports a duplicate
+    /// instead of replacing a session.
+    async fn reject_registered_session_id(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<(), BackendError> {
+        // A generated ID cannot collide with a registered one.
+        if args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.is_empty())
+        {
+            return Ok(());
+        }
+        let id = session_id_from(args);
+        if self.sessions.lock().await.contains(&id) {
+            return Err(duplicate_session(&id));
+        }
+        Ok(())
     }
     async fn list_sessions(&self) -> Outcome {
         let sessions = self.sessions.lock().await;
@@ -1153,6 +1171,11 @@ impl RuntimeBackend {
     }
 
     async fn browser_open(&self, args: &Map<String, Value>) -> Outcome {
+        // Upstream `AsyncStealthySession.__init__` validates the options and
+        // `start()` refuses an already-started session; both happen before a
+        // browser is touched.
+        validate::validate(args, ConfigModel::Stealth)?;
+        self.reject_registered_session_id(args).await?;
         self.check_browser_launch(args)?;
         let plan = self.browser_plan(args)?;
         // A primary that cannot start is recorded, not fatal: the fallback
@@ -2094,6 +2117,27 @@ fn default_state_dir() -> PathBuf {
     std::env::temp_dir().join("rustscrapling-browser-states")
 }
 
+/// The ID a session is registered under: the caller's `session_id`, else the
+/// random 12-character hex ID upstream generates.
+fn session_id_from(args: &Map<String, Value>) -> String {
+    args.get("session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_owned())
+}
+
+/// Upstream MCP's duplicate-ID refusal: the session already exists, so a second
+/// `browser_open` must not start another browser for it.
+fn duplicate_session(id: &str) -> BackendError {
+    BackendError::new(
+        "duplicate_session",
+        format!(
+            "Session '{id}' already exists. Use a different ID or close the existing session first."
+        ),
+    )
+}
+
 fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, BackendError> {
     args.get(key)
         .and_then(Value::as_str)
@@ -2215,7 +2259,11 @@ async fn fetch_on_page(
     args: &Map<String, Value>,
 ) -> Result<Fetched, BackendError> {
     let url = required(args, "url")?;
-    let timeout_ms = number(args, "timeout", 30000.0)?;
+    // Upstream `StealthConfig.__post_init__` raises the request timeout to 60 s
+    // when `solve_cloudflare` is set, and the navigation uses that value.
+    let solves_cloudflare = opt_bool(args, "solve_cloudflare", false)?;
+    let timeout_ms =
+        validate::fetch_timeout_ms(number(args, "timeout", 30000.0)?, solves_cloudflare);
     let mut headers = BTreeMap::new();
     if let Some(extra) = args.get("extra_headers").filter(|value| !value.is_null()) {
         for (name, value) in extra.as_object().ok_or_else(|| {
@@ -2308,7 +2356,7 @@ async fn fetch_on_page(
                 )
                 .await;
         }
-        if opt_bool(args, "solve_cloudflare", false)? {
+        if solves_cloudflare {
             solve_cloudflare(page, timeout_ms).await?;
         }
         let wait = number(args, "wait", 0.0)?;
@@ -3080,10 +3128,16 @@ mod cloudflare_tests {
     }
 }
 
+/// Upstream `browser_fetch_once` builds a stealth session, so it runs
+/// `validate(params, StealthConfig)`; `browser_fetch` runs `validate_fetch` on
+/// the keys it overrides. Both refuse the removed `capture_xhr` option and any
+/// wrong-typed config field before a browser exists.
 fn browser_options(args: &Map<String, Value>, once: bool) -> Result<(), BackendError> {
-    let _ = once;
-    opt_bool(args, "solve_cloudflare", false)?;
-    Ok(())
+    if once {
+        validate::validate(args, ConfigModel::Stealth)
+    } else {
+        validate::validate_fetch(args, ConfigModel::Stealth)
+    }
 }
 /// `RUSTSCRAPLING_OBSCURA_PATH`, else `obscura` on PATH: the same default the
 /// CLI uses as its primary engine.

@@ -19,6 +19,7 @@ mod backend;
 mod browser_state;
 pub mod http_transport;
 pub mod session_manager;
+mod validate;
 pub use backend::{BackendError, CallLimits, NetworkPolicy, RuntimeBackend};
 pub use session_manager::{AddOptions, SessionManager, SessionManagerError, StartReport};
 
@@ -282,6 +283,14 @@ impl RustScraplingMcp {
                 None,
             ));
         };
+        // Upstream `validate`/`validate_fetch` refuse the removed `capture_xhr`
+        // option before anything else, with a message that names its
+        // replacement; the input schema only knows it as an unknown key.
+        if validate::validates_fetch_options(name) {
+            if let Err(error) = validate::reject_removed_fetch_option(&arguments) {
+                return Ok(typed_error(&error.kind, &error.message, &error.hint));
+            }
+        }
         if let Err(reason) = validate_args(tool, &arguments) {
             return Ok(typed_error(
                 "invalid_arguments",

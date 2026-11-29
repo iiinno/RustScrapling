@@ -271,3 +271,182 @@ async fn browser_open_accepts_the_settings_obscura_supports() {
     call(&handler, "close_session", json!({ "session_id": "locale" })).await;
     browser.shutdown().await.expect("shutdown");
 }
+
+/// A mock CDP browser that answers what `browser_open` and `browser_fetch`
+/// need and counts the WebSocket clients that connected to it, so a test can
+/// tell whether a second browser was started.
+async fn counting_mock_cdp() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&connections);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut socket) = accept_async(stream).await else {
+                    return;
+                };
+                let mut last_url = "about:blank".to_owned();
+                while let Some(Ok(message)) = socket.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                        return;
+                    };
+                    let method = command["method"].as_str().unwrap_or_default().to_owned();
+                    let result = match method.as_str() {
+                        "Target.createTarget" => json!({"targetId": "mock-tab"}),
+                        "Target.attachToTarget" => json!({"sessionId": "mock-session"}),
+                        "Page.navigate" => {
+                            last_url = command["params"]["url"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            json!({})
+                        }
+                        "Page.getFrameTree" => json!({"frameTree": {"frame": {"url": last_url}}}),
+                        "DOM.getDocument" => json!({"root": {
+                            "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                            "localName": "", "nodeValue": ""
+                        }}),
+                        "DOM.getOuterHTML" => json!({"outerHTML": "<html><body><main><p>Mock CDP \
+                            page for the session start gate, with enough visible text that the \
+                            ladder keeps it as the answer.</p></main></body></html>"}),
+                        _ => json!({}),
+                    };
+                    if socket
+                        .send(Message::Text(
+                            json!({"id": command["id"], "result": result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if method == "Page.navigate" {
+                        for event in [
+                            json!({"method":"Network.responseReceived","sessionId":"mock-session","params":{
+                                "requestId":"doc","type":"Document","response":{
+                                    "url":last_url,"status":200,"mimeType":"text/html",
+                                    "headers":{"Content-Type":"text/html"}}}}),
+                            json!({"method":"Page.frameNavigated","sessionId":"mock-session","params":{
+                                "frame":{"id":"main","url":last_url}}}),
+                            json!({"method":"Page.loadEventFired","sessionId":"mock-session","params":{"timestamp":1}}),
+                        ] {
+                            if socket
+                                .send(Message::Text(event.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (endpoint, connections)
+}
+
+/// `AsyncStealthySession.start`/`StealthySession.start` refuse a second start
+/// with `RuntimeError("Session has been already started")` and touch nothing,
+/// so a duplicate `session_id` must be refused *before* a second browser
+/// starts. The mock counts CDP clients: a launch would add one.
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_open_rejects_a_duplicate_session_before_launching_a_second_browser() {
+    use std::sync::atomic::Ordering;
+    let (endpoint, connections) = counting_mock_cdp().await;
+    let handler = RustScraplingMcp::default();
+    let opened = call(
+        &handler,
+        "browser_open",
+        json!({"session_id": "dup", "cdp_url": endpoint}),
+    )
+    .await;
+    assert_eq!(opened.is_error, Some(false), "{opened:?}");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+    let duplicate = call(
+        &handler,
+        "browser_open",
+        json!({"session_id": "dup", "cdp_url": endpoint}),
+    )
+    .await;
+    assert_eq!(error_kind(&duplicate), "duplicate_session");
+    assert!(text(&duplicate).contains("'dup'"), "{}", text(&duplicate));
+    // The refused call never reached the endpoint: no second launch happened.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a duplicate browser_open must not start another browser"
+    );
+
+    // The registered session is untouched and still serves a fetch.
+    let fetched = call(
+        &handler,
+        "browser_fetch",
+        json!({"session_id": "dup", "url": "http://example.test/", "extraction_type": "text"}),
+    )
+    .await;
+    assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
+    call(&handler, "close_session", json!({"session_id": "dup"})).await;
+}
+
+/// `close()` resets the session to not-started, so `start()` succeeds again
+/// (upstream `_base.py`: `playwright = None`, `_is_alive = False`). In this
+/// port the registration is the started session: closing it frees the ID.
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_open_after_close_session_starts_a_new_session() {
+    use std::sync::atomic::Ordering;
+    let (endpoint, connections) = counting_mock_cdp().await;
+    let handler = RustScraplingMcp::default();
+    let opened = call(
+        &handler,
+        "browser_open",
+        json!({"session_id": "again", "cdp_url": endpoint}),
+    )
+    .await;
+    assert_eq!(opened.is_error, Some(false), "{opened:?}");
+    let closed = call(&handler, "close_session", json!({"session_id": "again"})).await;
+    assert_eq!(closed.is_error, Some(false), "{closed:?}");
+
+    let reopened = call(
+        &handler,
+        "browser_open",
+        json!({"session_id": "again", "cdp_url": endpoint}),
+    )
+    .await;
+    assert_eq!(reopened.is_error, Some(false), "{reopened:?}");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    // The re-started session owns a fresh page that still fetches.
+    let fetched = call(
+        &handler,
+        "browser_fetch",
+        json!({"session_id": "again", "url": "http://example.test/next", "extraction_type": "text"}),
+    )
+    .await;
+    assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
+    let body = fetched.structured_content.unwrap()["content"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(body.contains("Mock CDP page"), "{body}");
+    call(&handler, "close_session", json!({"session_id": "again"})).await;
+}
