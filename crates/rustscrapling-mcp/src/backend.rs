@@ -2769,7 +2769,10 @@ mod destination_policy_tests {
             // Public: the same decision has to leave ordinary destinations
             // alone, or every guarded fetch would fail.
             (IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), false),
-            (IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()), false),
+            (
+                IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()),
+                false,
+            ),
             (IpAddr::V6("2001:4860:4860::8888".parse().unwrap()), false),
         ];
         for (address, internal) in cases {

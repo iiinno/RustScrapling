@@ -699,8 +699,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Standard padded base64 (only used for the proxy credential).
 fn base64(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let first = u32::from(chunk[0]);
@@ -971,7 +970,8 @@ async fn dial(
             break;
         }
         let target = SocketAddr::new(address.ip(), port);
-        match tokio::time::timeout(remaining.min(CONNECT_TIMEOUT), TcpStream::connect(target)).await {
+        match tokio::time::timeout(remaining.min(CONNECT_TIMEOUT), TcpStream::connect(target)).await
+        {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
@@ -997,16 +997,8 @@ async fn relay(client: TcpStream, upstream: TcpStream, limits: RelayLimits) {
     let (client_read, client_write) = client.into_split();
     let (upstream_read, upstream_write) = upstream.into_split();
     let activity = Arc::new(AtomicU64::new(0));
-    let mut to_upstream = Box::pin(pump(
-        client_read,
-        upstream_write,
-        Arc::clone(&activity),
-    ));
-    let mut to_client = Box::pin(pump(
-        upstream_read,
-        client_write,
-        Arc::clone(&activity),
-    ));
+    let mut to_upstream = Box::pin(pump(client_read, upstream_write, Arc::clone(&activity)));
+    let mut to_client = Box::pin(pump(upstream_read, client_write, Arc::clone(&activity)));
     let started = Instant::now();
     let mut last_activity = Instant::now();
     let mut seen = 0u64;
@@ -1159,7 +1151,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_started_token_guard_accepts_only_its_generated_credential() {
-        let guard = NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback())).with_proxy_token();
+        let guard =
+            NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback())).with_proxy_token();
         assert!(format!("{guard:?}").contains("require_token: true"));
         let proxy = guard.start().await.unwrap();
         // The endpoint carries the credential; the Chrome address never does.
@@ -1174,7 +1167,9 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_eq!(token.len(), 64, "32 random bytes as hex");
-        assert!(proxy.endpoint().ends_with(&format!("@127.0.0.1:{}", proxy.port())));
+        assert!(proxy
+            .endpoint()
+            .ends_with(&format!("@127.0.0.1:{}", proxy.port())));
         // `Debug` must not print the secret.
         let debug = format!("{proxy:?}");
         assert!(!debug.contains(&token), "{debug}");
@@ -1189,7 +1184,10 @@ mod tests {
         assert_ne!(first, second);
         // RFC 4648 test vector: the header has to be standard base64 so
         // reqwest/wreq clients accept it.
-        assert_eq!(base64(b"Aladdin:open sesame"), "QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+        assert_eq!(
+            base64(b"Aladdin:open sesame"),
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
         let token = GuardToken::random();
         assert!(token.header.starts_with("Basic "));
         assert!(!format!("{token:?}").contains(&token.secret));

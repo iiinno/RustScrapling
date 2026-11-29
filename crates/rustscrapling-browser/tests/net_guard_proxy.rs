@@ -9,7 +9,9 @@
 //! number, so the port cannot mask which address was dialled (Linux treats all
 //! of `127.0.0.0/8` as local, which is where these suites run).
 
-use rustscrapling_browser::{BrowserClient, DestinationResolver, GuardResolving, LaunchOptions, NetGuard, RelayLimits};
+use rustscrapling_browser::{
+    BrowserClient, DestinationResolver, GuardResolving, LaunchOptions, NetGuard, RelayLimits,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,11 +96,8 @@ async fn echo(ip: &str) -> SocketAddr {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let mut chunk = [0u8; 1024];
-                while let Ok(Ok(count)) = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    stream.read(&mut chunk),
-                )
-                .await
+                while let Ok(Ok(count)) =
+                    tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk)).await
                 {
                     if count == 0 || stream.write_all(&chunk[..count]).await.is_err() {
                         return;
@@ -405,8 +404,7 @@ impl DestinationResolver for ManyAddressesResolver {
 /// Standard base64, written independently of the guard's encoder so the test
 /// does not prove the encoder against itself.
 fn base64(input: &str) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = input.as_bytes();
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
@@ -544,9 +542,7 @@ async fn a_silent_tunnel_is_closed_by_the_idle_budget() {
         .await
         .unwrap();
     stream
-        .write_all(
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream.port()).as_bytes(),
-        )
+        .write_all(format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream.port()).as_bytes())
         .await
         .unwrap();
     assert_eq!(status_of(&read_head(&mut stream).await), 200);
@@ -572,9 +568,7 @@ async fn a_busy_tunnel_survives_the_idle_budget() {
         .await
         .unwrap();
     stream
-        .write_all(
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream.port()).as_bytes(),
-        )
+        .write_all(format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", upstream.port()).as_bytes())
         .await
         .unwrap();
     assert_eq!(status_of(&read_head(&mut stream).await), 200);
@@ -736,9 +730,15 @@ async fn a_token_guard_requires_its_own_credential() {
     let authorization = format!("Proxy-Authorization: Basic {}", base64(&credentials));
 
     // No credential, and a wrong one, are refused before any check or dial.
-    for header in [String::new(), "Proxy-Authorization: Basic d3Jvbmc6d3Jvbmc=\r\n".to_owned()] {
+    for header in [
+        String::new(),
+        "Proxy-Authorization: Basic d3Jvbmc6d3Jvbmc=\r\n".to_owned(),
+    ] {
         for target in [
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n{header}\r\n", allowed.address.port()),
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\n{header}\r\n",
+                allowed.address.port()
+            ),
             format!(
                 "GET http://127.0.0.2:{}/steal HTTP/1.1\r\nHost: 127.0.0.2\r\n{header}\r\n",
                 leak.address.port()
@@ -798,9 +798,7 @@ async fn a_token_guard_requires_its_own_credential() {
         )
         .await
         .unwrap();
-    assert!(read_to_end(&mut forwarded)
-        .await
-        .contains("allowed-origin"));
+    assert!(read_to_end(&mut forwarded).await.contains("allowed-origin"));
     assert!(
         !allowed
             .last_head()
