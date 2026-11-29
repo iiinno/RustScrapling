@@ -39,12 +39,7 @@ fn tag_fingerprint(dom: &Dom, element: NodeId) -> String {
 }
 
 impl AdaptiveStorage for TestStorage {
-    fn save_fingerprint(
-        &self,
-        dom: &Dom,
-        element: NodeId,
-        identifier: &str,
-    ) -> Result<(), String> {
+    fn save_fingerprint(&self, dom: &Dom, element: NodeId, identifier: &str) -> Result<(), String> {
         if let Some(message) = self.failure {
             return Err(message.to_owned());
         }
@@ -54,10 +49,7 @@ impl AdaptiveStorage for TestStorage {
         Ok(())
     }
 
-    fn retrieve_fingerprint(
-        &self,
-        identifier: &str,
-    ) -> Result<Option<String>, String> {
+    fn retrieve_fingerprint(&self, identifier: &str) -> Result<Option<String>, String> {
         if let Some(message) = self.failure {
             return Err(message.to_owned());
         }
@@ -145,7 +137,10 @@ fn retrieve_returns_the_stored_fingerprint_and_none_for_unknown() {
     page.save(&article, "first-product").expect("save");
 
     let stored = page.retrieve("first-product").expect("retrieve");
-    assert_eq!(stored.as_deref(), Some(tag_fingerprint(&dom, article.element_id().expect("element")).as_str()));
+    assert_eq!(
+        stored.as_deref(),
+        Some(tag_fingerprint(&dom, article.element_id().expect("element")).as_str())
+    );
     assert!(page.retrieve("unknown").expect("retrieve").is_none());
 }
 
@@ -192,10 +187,18 @@ fn relocate_with_an_element_finds_and_wraps_the_matches() {
         storage.fingerprint_calls.borrow().as_slice(),
         &[article.element_id().expect("element")]
     );
-    let (scope, fingerprint, percentage) =
-        storage.relocate_calls.borrow().iter().next().expect("call").clone();
+    let (scope, fingerprint, percentage) = storage
+        .relocate_calls
+        .borrow()
+        .iter()
+        .next()
+        .expect("call")
+        .clone();
     assert_eq!(scope, page.element_id().expect("page element"));
-    assert_eq!(fingerprint, tag_fingerprint(&dom, article.element_id().expect("element")));
+    assert_eq!(
+        fingerprint,
+        tag_fingerprint(&dom, article.element_id().expect("element"))
+    );
     assert_eq!(percentage, 40);
 }
 
@@ -212,8 +215,13 @@ fn relocate_with_a_fingerprint_dict_passes_the_json_through() {
         .expect("relocate");
 
     assert_eq!(matches.len(), 2);
-    let (scope, passed, percentage) =
-        storage.relocate_calls.borrow().iter().next().expect("call").clone();
+    let (scope, passed, percentage) = storage
+        .relocate_calls
+        .borrow()
+        .iter()
+        .next()
+        .expect("call")
+        .clone();
     assert_eq!(scope, page.element_id().expect("page element"));
     assert_eq!(passed, fingerprint);
     assert_eq!(percentage, 75);
@@ -244,7 +252,8 @@ fn relocate_below_threshold_returns_no_results() {
     // no candidates at all.
     let dom_empty = parse_html("<html><body></body></html>", &CompatOptions::default()).unwrap();
     let storage = TestStorage::default();
-    let page_empty = Selector::new(&dom_empty, dom_empty.document_element().unwrap()).unwrap()
+    let page_empty = Selector::new(&dom_empty, dom_empty.document_element().unwrap())
+        .unwrap()
         .with_storage(&storage);
 
     let matches = page_empty

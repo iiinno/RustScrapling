@@ -99,10 +99,8 @@ pub trait AdaptiveStorage: std::fmt::Debug {
     /// Upstream `StorageSystemMixin.retrieve(identifier)`: the fingerprint
     /// stored under `identifier` as the same JSON the storage row holds, or
     /// `None` when the identifier is unknown.
-    fn retrieve_fingerprint(
-        &self,
-        identifier: &str,
-    ) -> std::result::Result<Option<String>, String>;
+    fn retrieve_fingerprint(&self, identifier: &str)
+        -> std::result::Result<Option<String>, String>;
 
     /// Upstream `_StorageTools.element_to_dict(element)` serialised: the
     /// fingerprint of a DOM node, in the JSON form [`Self::relocate`] and
@@ -154,12 +152,9 @@ pub enum RelocateElement<'a> {
 /// upstream's `save` reaches the parent before storing.
 fn adaptive_element(element: &Selector<'_>) -> Result<NodeId> {
     match &element.node {
-        SelectionNode::Node(id) if element.is_text() => element
-            .dom
-            .parent(*id)
-            .ok_or_else(|| {
-                PublicSelectorError::Adaptive("the text node has no parent element".into())
-            }),
+        SelectionNode::Node(id) if element.is_text() => element.dom.parent(*id).ok_or_else(|| {
+            PublicSelectorError::Adaptive("the text node has no parent element".into())
+        }),
         SelectionNode::Node(id) => Ok(*id),
         SelectionNode::Attribute(owner, _) => Ok(*owner),
     }
@@ -504,7 +499,9 @@ impl<'dom> Selector<'dom> {
         };
         let scope = self.relocate_scope();
         match element {
-            RelocateElement::Dict(fingerprint) => self.relocate_with(storage, scope, fingerprint, percentage),
+            RelocateElement::Dict(fingerprint) => {
+                self.relocate_with(storage, scope, fingerprint, percentage)
+            }
             RelocateElement::Element(target) => {
                 let node = adaptive_element(target)?;
                 let fingerprint = storage

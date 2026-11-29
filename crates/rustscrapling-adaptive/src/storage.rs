@@ -287,9 +287,7 @@ mod tests {
 
         // relocate from the stored JSON finds the element again in the same
         // tree, both from the dict and from the element itself.
-        let from_dict = page
-            .relocate(RelocateElement::Dict(&stored), 40)
-            .unwrap();
+        let from_dict = page.relocate(RelocateElement::Dict(&stored), 40).unwrap();
         assert_eq!(from_dict.len(), 1);
         assert_eq!(from_dict[0].element_id(), Some(el));
 
