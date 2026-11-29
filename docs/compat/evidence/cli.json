@@ -98,9 +98,11 @@
       "rust": "rustscrapling extract fetch (crates/rustscrapling-cli/src/extract.rs::fetch_browser)",
       "tests": [
         "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_fetch_matches_the_upstream_option_surface_and_typed_errors",
-        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_renders_javascript_with_real_chrome"
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_renders_javascript_with_real_chrome",
+        "crates/rustscrapling-browser/tests/ad_domains.rs::the_builtin_ad_list_matches_the_pinned_upstream_checkout",
+        "crates/rustscrapling-browser/tests/ad_domains.rs::block_ads_unions_the_caller_list_with_the_builtin_domains"
       ],
-      "notes": "`--executable-path`（未指定なら SCRAPLING_EXECUTABLE_PATH）、`--extra-headers`、`--wait`、`--wait-selector`、`--real-chrome/--no-real-chrome`、`--pierce-shadow`、`--network-idle`、`--disable-resources`、`--headless`、`--block-webrtc`、`--solve-cloudflare`、`--allow-webgl`、`--hide-canvas` を受け付ける。実Chromeでの描画・`-s`・`--ai-targeted` は chrome-matrix ジョブの実Chromeテストで確認。`--dns-over-https` と `--block-ads` は型付き unsupported を返し、成功を装わない。"
+      "notes": "`--executable-path`（未指定なら SCRAPLING_EXECUTABLE_PATH）、`--extra-headers`、`--wait`、`--wait-selector`、`--real-chrome/--no-real-chrome`、`--pierce-shadow`、`--network-idle`、`--disable-resources`、`--headless`、`--block-webrtc`、`--solve-cloudflare`、`--allow-webgl`、`--hide-canvas` を受け付ける。実Chromeでの描画・`-s`・`--ai-targeted` は chrome-matrix ジョブの実Chromeテストで確認。`--block-ads` は本家の組み込み広告ドメイン表（約3,500件、`fixtures/oracle/ad_domains_v05.txt`）を `blocked_domains` として送る（本家 `block_ads=True` と同じ合成）。`--dns-over-https` は型付き unsupported を返し、成功を装わない。"
     },
     {
       "kind": "module_function",

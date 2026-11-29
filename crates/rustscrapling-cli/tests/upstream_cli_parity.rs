@@ -522,16 +522,32 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
         "a failed fetch must not write the output file"
     );
 
-    let unsupported = [
-        ("--dns-over-https", "unsupported"),
-        ("--block-ads", "unsupported"),
-    ];
+    let unsupported = [("--dns-over-https", "unsupported")];
     for (flag, kind) in unsupported {
         let (code, _, stderr) = run(&["extract", "fetch", "http://127.0.0.1:9/", &out_text, flag]);
         assert_eq!(code, 1, "{flag}: {stderr}");
         assert_eq!(error_envelope(&stderr)["error"]["kind"], kind, "{flag}");
         assert!(!out.exists(), "{flag} wrote a file");
     }
+    // Upstream `--block-ads` reaches the fetcher as `block_ads=True`; the port
+    // sends the union of the built-in list through `blocked_domains`, so the
+    // flag is accepted and whatever fails is not the option itself.
+    let (code, _, stderr) = run(&[
+        "extract",
+        "fetch",
+        "http://127.0.0.1:9/",
+        &out_text,
+        "--block-ads",
+        "--executable-path",
+        "/nonexistent/chrome-for-testing",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert_ne!(
+        error_envelope(&stderr)["error"]["kind"],
+        "unsupported",
+        "{stderr}"
+    );
+    assert!(!out.exists(), "--block-ads wrote a file");
     std::fs::remove_dir_all(dir).ok();
 }
 

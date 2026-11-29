@@ -151,7 +151,7 @@ struct BrowserArgs {
     dns_over_https: bool,
     #[arg(long, overrides_with = "dns_over_https")]
     no_dns_over_https: bool,
-    /// Block known ad domains (not implemented: typed error when enabled).
+    /// Block requests to known ad and tracker domains (default: false).
     #[arg(long, overrides_with = "no_block_ads")]
     block_ads: bool,
     #[arg(long, overrides_with = "block_ads")]
@@ -342,9 +342,7 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
     if pair(args.dns_over_https, args.no_dns_over_https, false) {
         return Err(unsupported("--dns-over-https"));
     }
-    if pair(args.block_ads, args.no_block_ads, false) {
-        return Err(unsupported("--block-ads"));
-    }
+    let block_ads = pair(args.block_ads, args.no_block_ads, false);
     let (extra_headers, _) = parse_header_lines(&args.extra_headers, false)
         .map_err(|e| error("invalid_arguments", e, "See --help"))?;
     let server = RustScraplingMcp::default();
@@ -392,6 +390,13 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
     }
     if !extra_headers.is_empty() {
         fetch["extra_headers"] = object(extra_headers);
+    }
+    // Upstream `__build_browser_kwargs` passes `block_ads` to the fetcher, whose
+    // config unions `blocked_domains` with the built-in list
+    // (`PlaywrightConfig.__post_init__`); the fetch call receives the union.
+    if block_ads {
+        let domains = rustscrapling_browser::resolve_blocked_domains(None, true);
+        fetch["blocked_domains"] = json!(domains);
     }
     let result = call(&server, "browser_fetch", fetch).await;
     let _ = call(&server, "close_session", json!({"session_id": "extract"})).await;

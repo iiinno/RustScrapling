@@ -140,7 +140,9 @@ async fn text_api_bodies_are_bounded_and_scoped_to_the_page_session() {
                     finished("api-secret", 50),
                     finished("api-base64", 8),
                     finished("binary", 10),
-                    finished("huge", 65537),
+                    // Upstream `MAX_BODY_BYTES` is 1 MiB, so the oversized body
+                    // is the first length above it.
+                    finished("huge", 1024 * 1024 + 1),
                     finished("auth", 10),
                     finished("auth-header", 10),
                     json!({"method":"Network.loadingFailed","sessionId":"page-a","params":{
