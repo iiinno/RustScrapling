@@ -9,13 +9,9 @@
 //! default, a thread-local override (the analogue of the context variable) and
 //! a token that restores the previous level.
 //!
-//! `asctime` is rendered in the process's local time zone, like upstream:
-//! `logging.Formatter` formats `record.created` with `time.localtime`, so the
-//! timestamp follows `TZ`/`/etc/localtime` on Unix and the Windows time-zone
-//! settings. This port asks the C library for the broken-down local time
-//! (`localtime_r`/`localtime_s`) instead of carrying a time-zone database; the
-//! `libc` binding was already in the dependency graph, so nothing new is
-//! linked or added to `Cargo.lock`.
+//! `asctime` is rendered in the process's local time zone, like upstream's
+//! `time.localtime` (`TZ`/`/etc/localtime`, or the Windows setting); see
+//! [`timestamp`].
 
 use std::cell::Cell;
 use std::fmt::{Display, Formatter};
@@ -170,8 +166,14 @@ fn format_line(timestamp: &str, level: Level, message: &str) -> String {
     format!("[{timestamp}] {}: {message}", level.name())
 }
 
-/// `%Y-%m-%d %H:%M:%S` for a Unix timestamp, in the local time zone
-/// (`time.localtime`, which is what `logging.Formatter` renders `asctime` from).
+/// `%Y-%m-%d %H:%M:%S` for a Unix timestamp, in the local time zone.
+///
+/// `logging.Formatter` renders `asctime` by formatting `record.created` with
+/// `time.localtime`, so upstream's timestamp follows `TZ`/`/etc/localtime` on
+/// Unix and the Windows time-zone setting. This port asks the C library for the
+/// same broken-down local time (`localtime_r`/`localtime_s`) instead of
+/// carrying a time-zone database, and only falls back to its own UTC
+/// arithmetic when no C localtime exists or it rejects the timestamp.
 fn timestamp(now: SystemTime) -> String {
     let seconds = now
         .duration_since(UNIX_EPOCH)
