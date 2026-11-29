@@ -263,14 +263,18 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
                     // argument; the IndexedDB scripts are the only ones this
                     // test runs.
                     let script = params["arguments"][0]["value"].as_str().unwrap();
-                    if script.contains("indexedDB.databases") {
-                        server_indexed_db_calls.lock().await.push(message.clone());
-                        json!({"result":{"value":{"databases":[]}}})
-                    } else {
+                    // The restore script also lists `indexedDB.databases()`
+                    // before deleting them, so `deleteDatabase` identifies it.
+                    if script.contains("deleteDatabase") {
                         server_indexed_db_calls
                             .lock()
                             .await
                             .push(params["arguments"][1]["value"].clone());
+                        json!({"result":{"value":Value::Null}})
+                    } else if script.contains("indexedDB.databases") {
+                        server_indexed_db_calls.lock().await.push(message.clone());
+                        json!({"result":{"value":{"databases":[]}}})
+                    } else {
                         json!({"result":{"value":Value::Null}})
                     }
                 }

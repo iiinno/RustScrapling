@@ -177,7 +177,6 @@ async fn local_browser_navigation_reuse_external_connection_and_shadow_dom() {
     );
     browser.restore_state(&state).await.unwrap();
 
-
     let external = BrowserClient::connect(&endpoint).await.unwrap();
     let page = external.open_page(true).await.unwrap();
     page.navigate(
