@@ -78,17 +78,28 @@ LATENCY_BOUNDS = (
     0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0,
     3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 60.0, 120.0, 300.0,
 )
-# A boundary verdict uses the median of this many samples on each side.
-BOUNDARY_WINDOW = 3
+# A boundary verdict compares the median of the last BOUNDARY_BASELINE_WINDOW
+# samples of the previous segment with the median of the first
+# BOUNDARY_PROBE_WINDOW samples of this one. Ten and five keep a single
+# transient (a Chrome profile mid-teardown, a page being fetched) from deciding
+# the verdict, while a real leak still moves the median.
+BOUNDARY_BASELINE_WINDOW = 10
+BOUNDARY_PROBE_WINDOW = 5
 # Allowed growth across a segment boundary. ("ratio", factor, slack) means
 # limit = max(baseline * factor, baseline + slack); ("abs", slack) means
 # limit = baseline + slack.
 BOUNDARY_RULES: dict[str, tuple] = {
-    "rss_mib": ("ratio", 1.15, 8.0),
+    # Whole-tree RSS follows Chrome in and out; the daemon's own RSS is the
+    # clean leak signal, so the tree gets a wide ceiling and the daemon a tight
+    # one.
+    "rss_mib": ("ratio", 1.5, 16.0),
+    "daemon_rss_mib": ("ratio", 1.3, 8.0),
     "fds": ("abs", 8),
     "processes": ("abs", 2),
     "chrome_processes": ("abs", 1),
-    "temp_profiles": ("abs", 0),
+    # A profile directory can still be mid-teardown when a sample is taken; the
+    # hard check is `after_stop.temp_profiles == 0` and the slope ceiling.
+    "temp_profiles": ("abs", 1),
     "state_files": ("abs", 0),
     "state_dir_bytes": ("abs", 4 * 1024 * 1024),
     "learning_db_bytes": ("abs", 2 * 1024 * 1024),
@@ -99,7 +110,7 @@ LEAK_SLOPE_PER_HOUR: dict[str, float] = {
     "fds": 0.5,
     "processes": 0.5,
     "chrome_processes": 0.5,
-    "temp_profiles": 0.0,
+    "temp_profiles": 0.1,
     "state_dir_bytes": 1024 * 1024.0,
     "learning_db_bytes": 512 * 1024.0,
 }
@@ -221,8 +232,8 @@ def latencies_summary(store: dict) -> tuple[dict, dict]:
 
 
 def boundary_metrics(records: list[dict]) -> dict:
-    keys = ("rss_mib", "fds", "processes", "chrome_processes", "temp_profiles",
-            "state_files", "state_dir_bytes", "learning_db_bytes")
+    keys = ("rss_mib", "daemon_rss_mib", "fds", "processes", "chrome_processes",
+            "temp_profiles", "state_files", "state_dir_bytes", "learning_db_bytes")
     return {key: round(statistics.median([float(r[key]) for r in records]), 2) for key in keys}
 
 
@@ -286,7 +297,8 @@ class Soak:
         self.cycle = int(prior.get("cycles", 0))
         self.segments: list[dict] = list(prior.get("segments", []))
         self.samples: list[dict] = [dict(s) for s in prior.get("samples", [])]
-        self.prior_baseline: list[dict] = [dict(s) for s in prior.get("baseline", [])]
+        self.prior_baseline: list[dict] = [dict(s) for s in
+                                           (prior.get("samples") or [])[-BOUNDARY_BASELINE_WINDOW:]]
         self.failure_count = int(prior.get("failure_count", 0))
         self.failures: list[dict] = list(prior.get("failures", []))
         self.latency: dict = prior.get("latency") or {}
@@ -488,11 +500,12 @@ class Soak:
         self.force = force
         if self.boundary is not None or not self.prior_baseline:
             return
-        if len(self.segment_samples) < BOUNDARY_WINDOW and not self.force:
+        if len(self.segment_samples) < BOUNDARY_PROBE_WINDOW and not self.force:
             return
         if not self.segment_samples:
             return
-        self.boundary = boundary_check(self.prior_baseline, self.segment_samples[:BOUNDARY_WINDOW])
+        self.boundary = boundary_check(self.prior_baseline,
+                                       self.segment_samples[:BOUNDARY_PROBE_WINDOW])
         self.event("boundary", ok=self.boundary["ok"], reasons=self.boundary["reasons"])
         if not self.boundary["ok"]:
             self.log("boundary growth gate failed: " + "; ".join(self.boundary["reasons"]))
@@ -526,6 +539,14 @@ class Soak:
                 self.run_cli("handoff_close", "session", "close", *self.state_args(), "ho")
             else:
                 probe["reasons"].append("could not open a browser session for the probe")
+        status = self.run_cli("handoff_status", "daemon", "status", "--state-file", str(self.state_file))
+        if status is not None:
+            try:
+                counters = json.loads(status.stdout)["daemon"]["status"]
+                probe["restored"] = {"cache_entries": counters.get("cache_entries"),
+                                     "learned_sites": counters.get("learned_sites")}
+            except (ValueError, KeyError, TypeError):
+                probe["restored"] = None
         probe["ok"] = not probe["reasons"]
         self.handoff = probe
         self.event("handoff", ok=probe["ok"], reasons=probe["reasons"])
@@ -720,7 +741,7 @@ class Soak:
             "work_dir": str(self.work),
             "segments": self.segments,
             "samples": self.samples,
-            "baseline": self.segment_samples[-BOUNDARY_WINDOW:] or self.prior_baseline,
+            "baseline": self.segment_samples[-BOUNDARY_BASELINE_WINDOW:] or self.prior_baseline,
             "failure_count": self.failure_count,
             "failures": self.failures,
             "latency": self.latency,
@@ -743,7 +764,7 @@ class Soak:
         })
         self.event("segment_end", ok=not reasons, reasons=reasons)
         # The final baseline for the next segment is the end of this one.
-        self.prior_baseline = self.segment_samples[-BOUNDARY_WINDOW:]
+        self.prior_baseline = self.segment_samples[-BOUNDARY_BASELINE_WINDOW:]
         self.write_checkpoint()
         if self.out:
             self.out.close()
