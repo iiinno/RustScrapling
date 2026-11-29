@@ -827,11 +827,6 @@ fn peer_gate(_stream: &TcpStream) -> PeerGate {
     PeerGate::SameUser
 }
 
-/// Whether the peer of `stream` runs as the user that owns this process.
-fn peer_is_same_user(stream: &TcpStream) -> bool {
-    matches!(peer_gate(stream), PeerGate::SameUser)
-}
-
 #[cfg(target_os = "linux")]
 fn current_uid() -> u32 {
     // SAFETY: `getuid` has no preconditions and cannot fail.
@@ -990,7 +985,7 @@ async fn read_head(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "request head timed out",
-                ))
+                ));
             }
         };
         if count == 0 {
@@ -1289,7 +1284,7 @@ mod tests {
             Some(current_uid()),
             "the peer socket in /proc/net/tcp belongs to this user"
         );
-        assert!(peer_is_same_user(&server));
+        assert!(matches!(peer_gate(&server), PeerGate::SameUser));
         assert_eq!(
             peer_socket_uid(SocketAddr::from(([127, 0, 0, 1], 1))),
             None,

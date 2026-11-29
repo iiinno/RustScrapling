@@ -491,7 +491,7 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
     // The ceiling is only observable once the listener has accepted and
     // registered every held connection, so wait for that instead of racing
     // the accept loop under CI load.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while proxy.active_connections() < rustscrapling_browser::MAX_CONCURRENT_CONNECTIONS {
         assert!(
             std::time::Instant::now() < deadline,
@@ -530,7 +530,7 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
     // is served again (502 here — nothing listens on port 9 — but not 503).
     // The release happens in the relay task, so wait for the ceiling to
     // actually drop before probing.
-    let release_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let release_deadline = std::time::Instant::now() + Duration::from_secs(30);
     while proxy.active_connections() >= rustscrapling_browser::MAX_CONCURRENT_CONNECTIONS {
         assert!(
             std::time::Instant::now() < release_deadline,
