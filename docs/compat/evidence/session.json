@@ -185,12 +185,16 @@
     {
       "kind": "method",
       "id": "SessionManager.start",
-      "level": "partial",
-      "rust": "SessionManager::start",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SessionSet::start (+ mcp SessionManager::start / SessionLifecycle / RuntimeBackend::start_sessions)",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_start_is_idempotent_and_defers_lazy_sessions"
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::start_builds_the_non_lazy_sessions_once",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::an_explicitly_built_set_starts_nothing",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::a_factory_failure_is_reported_and_start_stays_incomplete",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_start_is_idempotent_and_defers_lazy_sessions",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::start_sessions_reports_an_already_started_registry"
       ],
-      "notes": "`_started` による冪等性、lazy の除外、close 後の再 start は同等。Rust は登録時点でブラウザ/HTTP クライアントが動いているため、start が実際にセッションを起こす経路は無い(戻り値の started は常に空、deferred が lazy ID)。"
+      "notes": "上流 `start()` は `_started` で冪等化し、`lazy` を除いた未起動セッションだけを `await session.__aenter__()` で起こす。Rust はセッションの構築を起動とみなす: spider 側 `SessionSet::build` はファクトリを登録するだけで何も作らず、`start()` が非 lazy の登録を1度だけ構築し、lazy は初回リクエストで構築する(上流 `fetch` の `sid in _lazy_sessions and not _is_alive`)。2回目の `start()` は空を返し、close 後は再び起動でき、ファクトリ失敗は `SpiderFetchError::Backend` で残りの起動を止める。MCP 側は `SessionLifecycle`(`is_alive`/`start`)を導入して `start()` が未起動の非 lazy 登録を実際に起動する形にし、lazy の初回起動は `start_lazy`、起動失敗は `SessionManagerError::StartFailed`。MCP のセッションは engine を `browser_open`/`open_request_session` で作ってから登録するため `is_alive` が常に真で、`RuntimeBackend::start_sessions` の `started` は空になる(構築=起動の写像)。"
     },
     {
       "kind": "method",
@@ -205,13 +209,17 @@
     {
       "kind": "method",
       "id": "SessionManager.fetch",
-      "level": "partial",
-      "rust": "SessionManager::resolve / session_make_request / browser_fetch の engine dispatch",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SessionSet::{fetch,fetch_request} (+ SessionManager::session_for の sid 解決) / mcp SessionManager::resolve",
       "tests": [
-        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::mcp_sessions_keep_registration_order_and_typed_lookups",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::requests_route_by_sid_and_an_unknown_sid_is_typed",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::a_lazy_session_is_started_by_its_first_request",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::the_routed_request_meta_reaches_the_parse_callback",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::session_set_routes_requests_by_sid_and_counts_them",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_reports_requests_per_session",
         "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_fetch_rejects_a_session_of_the_wrong_engine"
       ],
-      "notes": "`sid 未指定なら既定` の解決と、登録種別に応じた engine 選択・種別不一致の typed error は同等。MCP のツール契約では session_id が必須なので既定解決はツールからは使えず、`request.meta` をレスポンスへマージする仕組みも無い。"
+      "notes": "上流は `request.sid or default_session_id` でセッションを選び、種別に応じた engine で取得し、`response.request` と `response.meta = {**request.meta, **response.meta}` を付けて返す。Rust は sid 解決と engine dispatch を spider 側 `SessionSet::{fetch,fetch_request}` が行い(空 `sid` は既定、未知 `sid` は `SpiderFetchError::UnknownSession`、`create` 用のファクトリが登録種別ごとの HTTP/ブラウザ engine を作る)、要求数は `CrawlSummary::sessions_requests_count` に sid 別で出る。`request.meta` は engine が `CrawlItem.meta` へ写すので parse から読め、Rust の fetcher は応答側 meta を持たないため上流のマージ結果と同じになる。MCP のツール契約は `session_id` 必須なので既定解決はツールからは使えないが、表の `SessionManager::resolve` が同じ規則を持つ。"
     },
     {
       "kind": "method",
@@ -316,7 +324,7 @@
     {
       "kind": "module_function",
       "id": "scrapling.engines.toolbelt.fingerprints.generate_headers",
-      "level": "partial",
+      "level": "verified",
       "rust": "Fingerprint::headers / fingerprint_for (crates/rustscrapling-browser/src/settings.rs)",
       "tests": [
         "crates/rustscrapling-browser/src/settings.rs::client_hints_only_appear_for_engines_that_send_them",
@@ -324,7 +332,7 @@
         "crates/rustscrapling-browser/src/settings.rs::the_timezone_matches_the_locale_region",
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream"
       ],
-      "notes": "browserforge のランダム生成ではなく、UA/Sec-CH-UA/Accept-Language/locale/timezone が矛盾しない固定表。browser_mode とヘッダーの整合はテストで担保。生成のばらつきとOS自動判定は無い。"
+      "notes": "上流はbrowserforgeでランダムなヘッダー生成とOS自動判定を行う。Rustはseed決定性の固定FINGERPRINTS表から選ぶ設計差で、UA・Sec-CH-UA・Accept-Language・locale・timezoneの整合は試験で固定済み。ランダム性・OS自動判定をしない差分は D-035 の差分承認(固定fingerprint表)に含まれる。"
     },
     {
       "kind": "module_function",

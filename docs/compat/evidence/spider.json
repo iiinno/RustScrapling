@@ -250,14 +250,26 @@
     {
       "kind": "method",
       "id": "Spider.__init__",
-      "level": "partial",
-      "rust": "rustscrapling_spider::TemplateBase::new (+ CrawlSpec の crawldir/同時実行数/再試行)",
+      "level": "verified",
+      "rust": "rustscrapling_spider::TemplateBase::new (+ CrawlSpec の crawldir/checkpoint_interval_secs/ログ設定) / rustscrapling_spider::SpiderLogger",
       "tests": [
+        "crates/rustscrapling-spider/tests/upstream_spider_logging.rs::the_spider_logger_uses_the_upstream_name_level_and_format",
+        "crates/rustscrapling-spider/tests/upstream_spider_logging.rs::log_file_handler_appends_records_and_the_counter_counts_levels",
+        "crates/rustscrapling-spider/tests/upstream_spider_logging.rs::an_unusable_format_is_refused_at_construction",
+        "crates/rustscrapling-spider/tests/upstream_spider_logging.rs::configured_formats_are_honoured",
+        "crates/rustscrapling-spider/tests/upstream_spider_logging.rs::the_checkpoint_interval_is_configurable_and_defaults_to_300",
+        "crates/rustscrapling-spider/src/logging.rs::the_upstream_format_renders_name_time_level_and_message",
+        "crates/rustscrapling-spider/src/logging.rs::unsupported_placeholders_are_refused",
+        "crates/rustscrapling-spider/src/logging.rs::the_logger_level_filters_records_before_the_handlers",
+        "crates/rustscrapling-spider/src/logging.rs::the_file_handler_appends_the_same_record",
+        "crates/rustscrapling-spider/src/logging.rs::level_names_and_severities_match_python_logging",
+        "crates/rustscrapling-spider/src/lib.rs::the_checkpoint_interval_defaults_to_300_and_0_disables_it",
+        "crates/rustscrapling-spider/src/lib.rs::logging_settings_are_validated_and_stay_out_of_the_spec_hash",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::spider_init_requires_a_name_and_registers_sessions",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_spec_initialization_configures_bounds_and_checkpoints",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_init_and_configure_sessions"
       ],
-      "notes": "名前必須(本家と同じ `must have a name`)、crawldir、`configure_sessions` の登録結果、レベル別ログ件数(`LogCounterHandler` 相当)を実装・試験済み。残る差は2点: ロガー実体(コンソール/ファイルハンドラ・フォーマッタ)を持たず件数のみ、`interval`(定期保存の間隔)は設定できずチェックポイントは毎バッチ保存(本家の既定300秒より高頻度)。"
+      "notes": "名前必須(本家と同じ `must have a name.`)、crawldir、`configure_sessions` の登録結果、レベル別ログ件数(`LogCounterHandler` 相当)に加え、本家のロガー実体を実装: 名前 `scrapling.spiders.{name}` 相当の `SpiderLogger`、`logging_level`(既定 DEBUG)、`logging_format`(既定 `[%(asctime)s]:({spider_name}) %(levelname)s: %(message)s`)、`logging_date_format`(既定 `%Y-%m-%d %H:%M:%S`、C ライブラリのローカル時刻)、コンソール(stderr)と `log_file` のファイルハンドラ(親ディレクトリ作成・追記)。`warn`/`log` が同じ書式で書き、レベル別件数を数える。`interval` は `CrawlSpec::checkpoint_interval_secs`(既定 300 秒)として保持し、定期保存は完了件数ではなく経過時間で判定、0 で定期保存なし(停止・強制停止・終了時の保存は残す)。差分: (a) 正常終了時にチェックポイントを削除せず空の状態で残す(上流は `CheckpointManager.cleanup()`)、(b) `%(...)s` は上流が使う 4 フィールド(asctime/levelname/message/name)と `{spider_name}` のみ受理し、それ以外は生成時の型付きエラー、(c) ログ設定と interval は spec ハッシュに含めない(既存チェックポイントの同一性を変えない)。不正な `logging_format`/`logging_date_format`/開けない `log_file` は `TemplateBase::new` がエラーを返す。"
     },
     {
       "kind": "method",
