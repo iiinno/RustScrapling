@@ -343,6 +343,16 @@ class Soak:
                 # work directory is uploaded as an artifact.
                 if self.remove_daemon_state():
                     recovery["stale_daemon_state"] = True
+        # `actions/download-artifact` keeps the executable bit but not 0600, so a
+        # carried learning database arrives as 0644. The daemon refuses a state
+        # database other users can read (by design), so restore the private mode
+        # on the files this soak owns before starting it.
+        normalized = 0
+        for entry in list(self.daemon.glob("daemon.json*")) + list(self.states.glob("*.json")):
+            if entry.is_file() and entry.stat().st_mode & 0o077:
+                os.chmod(entry, 0o600)
+                normalized += 1
+        recovery["normalized_modes"] = normalized
         self.recovery = recovery
         self.out = self.out_path.open("a" if self.resuming else "w")
         if recovery["abandoned_profiles"] or recovery["stale_daemon_state"]:
