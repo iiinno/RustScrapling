@@ -148,10 +148,6 @@ fn extract_rejects_unknown_extensions_and_bodies_on_get_without_writing() {
             "invalid_arguments",
         ),
         (
-            vec!["fetch", "http://127.0.0.1:9/", "out.md", "--block-ads"],
-            "unsupported",
-        ),
-        (
             vec!["fetch", "http://127.0.0.1:9/", "out.md", "--dns-over-https"],
             "unsupported",
         ),
@@ -166,6 +162,19 @@ fn extract_rejects_unknown_extensions_and_bodies_on_get_without_writing() {
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["error"]["kind"], kind, "{args:?}");
     }
+    // --block-ads is implemented, so it must not be refused before the browser
+    // is reached: whatever fails here (no Chrome in this job), it is not the
+    // option. The applied domain set is checked by the browser crate tests.
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .arg("extract")
+        .args(["fetch", "http://127.0.0.1:9/", "out.md", "--block-ads"])
+        .env("SCRAPLING_EXECUTABLE_PATH", "/nonexistent/block-ads-chrome")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "--block-ads");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_ne!(error["error"]["kind"], "unsupported", "{error}");
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         0,

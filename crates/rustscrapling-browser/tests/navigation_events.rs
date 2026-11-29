@@ -151,6 +151,7 @@ async fn a_data_received_burst_does_not_evict_the_document_response() {
                 capture_network: true,
                 settings: None,
                 referrer: None,
+                max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
             },
         )
         .await
@@ -310,6 +311,7 @@ async fn a_top_level_response_with_an_unexpected_type_keeps_its_status() {
                 capture_network: true,
                 settings: None,
                 referrer: None,
+                max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
             },
         )
         .await

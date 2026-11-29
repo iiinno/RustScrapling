@@ -4,13 +4,17 @@
       "kind": "method",
       "id": "StealthySession.__init__",
       "level": "verified",
-      "rust": "PageSettings / LaunchOptions / ObscuraOptions (crates/rustscrapling-browser/src/settings.rs, lib.rs) と MCP browser_open の引数",
+      "rust": "PageSettings / LaunchOptions / ObscuraOptions / AdditionalArgs (crates/rustscrapling-browser/src/settings.rs, lib.rs, options.rs) と MCP browser_open の引数",
       "tests": [
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream",
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
-        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::obscura_applies_the_emulation_it_supports"
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::obscura_applies_the_emulation_it_supports",
+        "crates/rustscrapling-browser/tests/ad_domains.rs::block_ads_unions_the_caller_list_with_the_builtin_domains",
+        "crates/rustscrapling-browser/tests/additional_args_mock.rs::every_supported_option_reaches_the_page",
+        "crates/rustscrapling-browser/tests/additional_args_mock.rs::unsupported_options_are_refused_before_anything_is_applied",
+        "crates/rustscrapling-browser/src/lib.rs::the_record_cap_follows_max_recorded_requests"
       ],
-      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。"
+      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。`block_ads` は本家と同じく利用者の `blocked_domains` と組み込み広告ドメイン表の和を取る(`resolve_blocked_domains`)。`record_requests`/`max_recorded_requests` は `capture_network`(取得の有無)と `max_recorded_requests`(既定1000、0は型付きエラー)に対応する。`additional_args` は Playwright のコンテキストオプションのうち CDP で表現できる13キーだけを `parse_additional_args` が受理し、残りは `AdditionalArgsError::Unsupported`(ブラウザ層)で名前付きに拒否する。MCP の `additional_args` 引数の配線は別担当。"
     },
     {
       "kind": "method",
@@ -44,7 +48,7 @@
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream",
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page"
       ],
-      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する。"
+      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する（`block_ads`・`additional_args`・`max_recorded_requests` も同じ層）。"
     },
     {
       "kind": "method",

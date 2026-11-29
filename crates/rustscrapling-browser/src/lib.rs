@@ -6,20 +6,27 @@
 //! Only the explicitly requested `evaluate` operation enables Runtime.
 
 mod actions;
+mod ad_domains;
 pub mod cloudflare;
 pub mod installed;
 mod keys;
 mod net_guard;
+mod options;
 mod settings;
 mod transport;
 
 pub use actions::{
     ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
 };
+pub use ad_domains::{ad_domains, resolve_blocked_domains, AD_DOMAINS};
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
 pub use net_guard::{
     AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RelayLimits, RunningNetGuard,
     SystemResolver, MAX_CONCURRENT_CONNECTIONS, RELAY_IDLE_TIMEOUT, RELAY_MAX_LIFETIME,
+};
+pub use options::{
+    parse_additional_args, AdditionalArgs, AdditionalArgsError, Geolocation,
+    SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
 };
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
@@ -109,6 +116,9 @@ pub struct BrowserGetOptions {
     pub settings: Option<PageSettings>,
     /// Navigation referrer (upstream `google_search` uses Google's).
     pub referrer: Option<String>,
+    /// Upstream `max_recorded_requests`: how many network responses the page
+    /// keeps while `record_requests`/`capture_network` is on.
+    pub max_recorded_requests: usize,
 }
 
 impl Default for BrowserGetOptions {
@@ -118,6 +128,7 @@ impl Default for BrowserGetOptions {
             capture_network: true,
             settings: None,
             referrer: None,
+            max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
         }
     }
 }
@@ -142,17 +153,25 @@ pub struct NetworkRecord {
     pub body: Option<String>,
 }
 
-const MAX_NETWORK_RECORDS: usize = 128;
+/// Upstream `max_recorded_requests` default (`_browsers/_validators.py`).
+/// `record_requests` is the on/off switch and is not a separate limit here:
+/// `capture_network`/`open_page(true)` plays that part.
+pub const UPSTREAM_MAX_RECORDED_REQUESTS: usize = 1000;
+/// Upstream `MAX_BODY_BYTES` (`_browsers/_network.py`): one response body.
+pub const UPSTREAM_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Upstream `MAX_TOTAL_BODY_BYTES` (`_browsers/_network.py`): all bodies.
+pub const UPSTREAM_MAX_TOTAL_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_NETWORK_BODY_BYTES: usize = UPSTREAM_MAX_BODY_BYTES;
+const MAX_NETWORK_TOTAL_BODY_BYTES: usize = UPSTREAM_MAX_TOTAL_BODY_BYTES;
 /// Document responses kept outside the bounded ring, so a burst of
 /// sub-resource events (Obscura reports them all at once after load) cannot
 /// evict the navigation's own status and headers.
 const MAX_DOCUMENT_RECORDS: usize = 16;
-const MAX_NETWORK_BODY_BYTES: usize = 64 * 1024;
-const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 1024 * 1024;
 
-#[derive(Default)]
 struct NetworkCapture {
     records: VecDeque<NetworkRecord>,
+    /// Ring capacity, upstream `max_recorded_requests`.
+    max_records: usize,
     /// Document responses, oldest first. Cleared at the start of every
     /// navigation like `records`, but never evicted by sub-resource traffic.
     documents: VecDeque<NetworkRecord>,
@@ -168,7 +187,35 @@ struct NetworkCapture {
     ready: VecDeque<String>,
 }
 
+impl Default for NetworkCapture {
+    fn default() -> Self {
+        Self {
+            records: VecDeque::new(),
+            max_records: UPSTREAM_MAX_RECORDED_REQUESTS,
+            documents: VecDeque::new(),
+            navigation_url: None,
+            methods: VecDeque::new(),
+            finished: HashSet::new(),
+            sensitive: HashSet::new(),
+            ready: VecDeque::new(),
+        }
+    }
+}
+
 impl NetworkCapture {
+    /// Drop the oldest response and the per-request state only it owned.
+    fn evict_oldest(&mut self) {
+        if let Some(old) = self
+            .records
+            .pop_front()
+            .and_then(|record| record.request_id)
+        {
+            self.finished.remove(&old);
+            self.sensitive.remove(&old);
+            self.ready.retain(|ready| ready != &old);
+        }
+    }
+
     fn clear(&mut self) {
         self.records.clear();
         self.documents.clear();
@@ -193,7 +240,7 @@ impl NetworkCapture {
                     .and_then(Value::as_str)
                     .filter(|method| method.len() <= 32);
                 if let (Some(id), Some(method)) = (id, method) {
-                    if self.methods.len() >= MAX_NETWORK_RECORDS * 4 {
+                    if self.methods.len() >= self.max_records.max(1) * 4 {
                         self.methods.pop_front();
                     }
                     self.methods.push_back((id.to_owned(), method.to_owned()));
@@ -250,12 +297,8 @@ impl NetworkCapture {
                         self.sensitive.insert(id.to_owned());
                     }
                 }
-                if self.records.len() == MAX_NETWORK_RECORDS {
-                    if let Some(old) = self.records.pop_front().and_then(|r| r.request_id) {
-                        self.finished.remove(&old);
-                        self.sensitive.remove(&old);
-                        self.ready.retain(|ready| ready != &old);
-                    }
+                while self.records.len() >= self.max_records.max(1) {
+                    self.evict_oldest();
                 }
                 let mut record = record_network(event);
                 record.method = id.and_then(|id| {
@@ -328,16 +371,8 @@ impl NetworkCapture {
                         return;
                     }
                 }
-                if self.records.len() == MAX_NETWORK_RECORDS {
-                    if let Some(old) = self
-                        .records
-                        .pop_front()
-                        .and_then(|record| record.request_id)
-                    {
-                        self.finished.remove(&old);
-                        self.sensitive.remove(&old);
-                        self.ready.retain(|ready| ready != &old);
-                    }
+                while self.records.len() >= self.max_records.max(1) {
+                    self.evict_oldest();
                 }
                 let mut record = record_network(event);
                 record.method = id.and_then(|id| {
@@ -762,6 +797,8 @@ impl BrowserClient {
         if options.capture_network && !tab.network_enabled {
             tab.raw("Network.enable", json!({})).await?;
         }
+        tab.set_max_recorded_requests(options.max_recorded_requests)
+            .await?;
         tab.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
             .await?;
         let body = tab.source().await?;
@@ -2008,6 +2045,32 @@ impl BrowserPage {
         self.network.lock().await.records.iter().cloned().collect()
     }
 
+    /// Upstream `max_recorded_requests` (`_network.py` `NetworkRecorder`): how
+    /// many responses this page keeps. Upstream rejects a value below 1 with
+    /// `ValueError("max_requests must be greater than zero.")`; the port answers
+    /// with a typed `InvalidArgument` and leaves the ring unchanged.
+    pub async fn set_max_recorded_requests(
+        &self,
+        max_recorded_requests: usize,
+    ) -> Result<(), BrowserError> {
+        if max_recorded_requests == 0 {
+            return Err(BrowserError::InvalidArgument(
+                "max_recorded_requests must be greater than zero".into(),
+            ));
+        }
+        let mut capture = self.network.lock().await;
+        capture.max_records = max_recorded_requests;
+        while capture.records.len() > max_recorded_requests {
+            capture.evict_oldest();
+        }
+        Ok(())
+    }
+
+    /// The ring capacity in force, for callers that report the recording range.
+    pub async fn max_recorded_requests(&self) -> usize {
+        self.network.lock().await.max_records
+    }
+
     /// Search captured textual API response bodies (case-sensitive).
     pub async fn search_network_bodies(&self, needle: &str) -> Vec<NetworkRecord> {
         if needle.is_empty() || needle.len() > 256 {
@@ -2894,7 +2957,9 @@ mod tests {
     #[test]
     fn network_history_is_bounded_and_old_ids_are_not_reused() {
         let mut capture = NetworkCapture::default();
-        for number in 0..(MAX_NETWORK_RECORDS + 30) {
+        let capacity = capture.max_records;
+        assert_eq!(capacity, UPSTREAM_MAX_RECORDED_REQUESTS);
+        for number in 0..(capacity + 30) {
             capture.observe(&CdpEvent {
                 method: "Network.responseReceived".into(),
                 session_id: Some("session-a".into()),
@@ -2911,9 +2976,9 @@ mod tests {
                 params: json!({"requestId":format!("id-{number}"),"encodedDataLength":12}),
             });
         }
-        assert_eq!(capture.records.len(), MAX_NETWORK_RECORDS);
+        assert_eq!(capture.records.len(), capacity);
         assert!(capture.documents.len() <= MAX_DOCUMENT_RECORDS);
-        assert_eq!(capture.ready.len(), MAX_NETWORK_RECORDS);
+        assert_eq!(capture.ready.len(), capacity);
         assert!(!capture.finished.contains("id-0"));
         assert_eq!(
             capture.records.front().unwrap().request_id.as_deref(),
@@ -2935,7 +3000,7 @@ mod tests {
                     "url":"http://example.test/api","status":200,"mimeType":"text/plain"
                 }}),
             });
-            capture.store_body(&id, "a".repeat(60 * 1024));
+            capture.store_body(&id, "a".repeat(MAX_NETWORK_BODY_BYTES));
         }
         let used: usize = capture
             .records
@@ -2956,7 +3021,28 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .len(),
-            60 * 1024
+            MAX_NETWORK_BODY_BYTES
+        );
+    }
+
+    #[test]
+    fn the_record_cap_follows_max_recorded_requests() {
+        let mut capture = NetworkCapture::default();
+        // A smaller cap keeps only the newest responses, like upstream's
+        // `max_requests`; a zero cap never empties the ring into a loop.
+        capture.max_records = 2;
+        for number in 0..5 {
+            capture.observe(&CdpEvent {
+                method: "Network.responseReceived".into(),
+                session_id: Some("session-a".into()),
+                params: json!({"requestId":format!("id-{number}"),"type":"XHR",
+                    "response":{"url":format!("https://example.test/{number}"),"status":200,"headers":{}}}),
+            });
+        }
+        assert_eq!(capture.records.len(), 2);
+        assert_eq!(
+            capture.records.front().unwrap().request_id.as_deref(),
+            Some("id-3")
         );
     }
 
@@ -2991,7 +3077,7 @@ mod tests {
             "Document",
             "https://example.test/".into(),
         ));
-        for number in 0..(MAX_NETWORK_RECORDS * 3) {
+        for number in 0..(capture.max_records * 3) {
             capture.observe(&response(
                 format!("img-{number}"),
                 "Image",
