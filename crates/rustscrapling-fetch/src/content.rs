@@ -1,11 +1,18 @@
 //! Acceptance rules for an acquired document.
 //!
-//! A response is a success only when its body can be decoded with the charset
-//! the source declared and it carries visible content. Browser tiers hand back
-//! text that CDP already decoded, so only the HTTP tier resolves the charset.
-//! Decoding for acceptance is strict; callers that print text keep the
-//! upstream `Response.text` default (replacement characters for undecodable
-//! bytes) through [`crate::FetchResponse::text`].
+//! A response is a success only when it carries usable content. Browser tiers
+//! hand back text that CDP already decoded, so only the HTTP tier resolves the
+//! charset.
+//!
+//! Decoding is strict for a document this layer then parses and judges as HTML:
+//! a page whose bytes do not match its declared charset is not a usable page.
+//! Every other body (PDF, CSV, an arbitrary download) is decoded the way
+//! upstream treats it -- `ResponseFactory._extract_encoding` reads only the
+//! `Content-Type` charset and defaults to UTF-8, `Selector.body` keeps the raw
+//! bytes for binary and non-HTML requests, and text templates decode with
+//! `errors="replace"` -- so an undecodable non-document body is not a failed
+//! acquisition. Callers that print text keep the upstream `Response.text`
+//! default (replacement characters) through [`crate::FetchResponse::text`].
 
 use crate::{blocked_page, is_challenge, FetchError, FetchErrorKind, FetchResponse, FetchTier};
 use encoding_rs::{Encoding, UTF_8};
@@ -64,7 +71,49 @@ impl<'a> ContentInput<'a> {
         matches!(self.tier, FetchTier::Browser | FetchTier::Headed)
     }
 
-    /// Decode without replacement characters. A browser has already applied HTTP encoding.
+    /// Whether the body is a document this layer parses and judges as HTML.
+    ///
+    /// Upstream parses every response it builds as HTML (the `Content-Type`
+    /// only decides which body it keeps), but the strict decode below is only
+    /// meaningful for a document we are about to extract from. A download that
+    /// merely happens to sit in the HTML tier's response is not one.
+    fn html_document(&self) -> bool {
+        self.browser_dom()
+            || self.content_type().to_ascii_lowercase().contains("html")
+            || looks_html(self.body)
+    }
+
+    /// The encoding the source declared: BOM, then the `Content-Type` charset,
+    /// then (for a document) an HTML `<meta>` label. Upstream
+    /// `ResponseFactory._extract_encoding` (convertor.py:64-68) reads the
+    /// header parameter first and falls back to UTF-8, and an unknown label is
+    /// a `LookupError` while the parser is built, before any body is read.
+    fn source_encoding(&self) -> Result<(&'static Encoding, usize), FetchError> {
+        if let Some((encoding, skip)) = Encoding::for_bom(self.body) {
+            return Ok((encoding, skip));
+        }
+        let label = match charset_parameter(self.content_type()) {
+            Some(label) => Some(label),
+            None if self.html_document() => html_charset(self.body),
+            None => None,
+        };
+        let encoding = match label {
+            Some(label) => Encoding::for_label(label.as_bytes()).ok_or_else(|| {
+                self.failure(FetchErrorKind::DecodeFailed, "Unsupported declared charset")
+            })?,
+            None => UTF_8,
+        };
+        Ok((encoding, 0))
+    }
+
+    /// Decode the body for acceptance.
+    ///
+    /// A browser has already applied HTTP encoding, so its DOM must be UTF-8.
+    /// A document must match its declared charset without replacement
+    /// characters. Anything else keeps whatever upstream does with the bytes:
+    /// the body stays a successful download even when it is not text
+    /// (`application/pdf`, an image) or when a text file declares no charset
+    /// and is not UTF-8.
     pub fn decode_source(&self) -> Result<String, FetchError> {
         if self.browser_dom() {
             return std::str::from_utf8(self.body)
@@ -73,35 +122,20 @@ impl<'a> ContentInput<'a> {
                     self.failure(FetchErrorKind::DecodeFailed, "Browser DOM is not UTF-8")
                 });
         }
-        let (encoding, skip) = if let Some((encoding, skip)) = Encoding::for_bom(self.body) {
-            (encoding, skip)
-        } else {
-            let label = charset_parameter(self.content_type()).or_else(|| {
-                if self.content_type().to_ascii_lowercase().contains("html")
-                    || looks_html(self.body)
-                {
-                    html_charset(self.body)
-                } else {
-                    None
-                }
-            });
-            let encoding = match label {
-                Some(label) => Encoding::for_label(label.as_bytes()).ok_or_else(|| {
-                    self.failure(FetchErrorKind::DecodeFailed, "Unsupported declared charset")
-                })?,
-                None => UTF_8,
-            };
-            (encoding, 0)
-        };
-        encoding
-            .decode_without_bom_handling_and_without_replacement(&self.body[skip..])
-            .map(|text| text.into_owned())
-            .ok_or_else(|| {
-                self.failure(
-                    FetchErrorKind::DecodeFailed,
-                    "Body does not match its declared charset",
-                )
-            })
+        let (encoding, skip) = self.source_encoding()?;
+        let bytes = &self.body[skip..];
+        if let Some(text) = encoding.decode_without_bom_handling_and_without_replacement(bytes) {
+            return Ok(text.into_owned());
+        }
+        if self.html_document() {
+            return Err(self.failure(
+                FetchErrorKind::DecodeFailed,
+                "Body does not match its declared charset",
+            ));
+        }
+        // Non-document body: upstream keeps the raw bytes and decodes text
+        // callers with replacement, so the acquisition still succeeded.
+        Ok(encoding.decode_without_bom_handling(bytes).0.into_owned())
     }
 
     fn is_html(&self, source: &str) -> bool {
@@ -424,6 +458,29 @@ mod tests {
         let error = ContentInput::from(&body).decode_source().unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::DecodeFailed);
         assert_eq!(error.status, Some(200));
+    }
+
+    #[test]
+    fn non_document_body_keeps_a_lenient_decode() {
+        let body = response(
+            b"%PDF-1.4\n%\x93\x8c\x8b\n1 0 obj\n".to_vec(),
+            "application/pdf",
+        );
+        let input = ContentInput::from(&body);
+        assert!(input.defect().is_none());
+        assert!(input.decode_source().unwrap().starts_with("%PDF-1.4"));
+    }
+
+    #[test]
+    fn declared_windows_1252_is_used_for_a_non_document_body() {
+        let body = response(
+            b"name,city\nJos\xe9,M\xfcnchen\n".to_vec(),
+            "text/csv; charset=windows-1252",
+        );
+        assert_eq!(
+            ContentInput::from(&body).decode_source().unwrap(),
+            "name,city\nJos\u{e9},M\u{fc}nchen\n"
+        );
     }
 
     #[test]
