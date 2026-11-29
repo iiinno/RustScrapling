@@ -174,18 +174,26 @@ impl DestinationResolver for DohResolver {
                         (Ok(v4), Ok(v6)) => {
                             addresses.extend(v4);
                             addresses.extend(v6);
-                            if addresses.is_empty() {
-                                return Err(HttpError::new(
-                                    ErrorKind::Dns,
-                                    format!("DNS-over-HTTPS returned no addresses for {host}"),
-                                ));
-                            }
                         }
-                        (Ok(v4), Err(_)) if !v4.is_empty() => addresses.extend(v4),
-                        (Err(_), Ok(v6)) if !v6.is_empty() => addresses.extend(v6),
-                        (Ok(v4), Err(error)) if v4.is_empty() => return Err(error),
-                        (Err(error), Ok(_)) => return Err(error),
+                        (Ok(v4), Err(error)) => {
+                            if v4.is_empty() {
+                                return Err(error);
+                            }
+                            addresses.extend(v4);
+                        }
+                        (Err(error), Ok(v6)) => {
+                            if v6.is_empty() {
+                                return Err(error);
+                            }
+                            addresses.extend(v6);
+                        }
                         (Err(error), Err(_)) => return Err(error),
+                    }
+                    if addresses.is_empty() {
+                        return Err(HttpError::new(
+                            ErrorKind::Dns,
+                            format!("DNS-over-HTTPS returned no addresses for {host}"),
+                        ));
                     }
                     resolver.remember(&host, &addresses);
                     addresses

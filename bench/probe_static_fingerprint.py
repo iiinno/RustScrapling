@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Diagnose the static-mode 429 that only the Rust client sees.
 
+Second run: keep the full TLS cipher/extension lists so the dependency-side
+difference can be named instead of guessed.
+
 The G-04 corpus records `https://flask.palletsprojects.com/...` as 429 for
 RustScrapling and 200 for upstream Scrapling in one run out of two. The body is
 16 characters (`error code: 1015`, Cloudflare's rate-limit page), so something
