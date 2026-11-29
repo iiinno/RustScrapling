@@ -187,6 +187,10 @@ def peet_fingerprint(binary: str, python: str, source: str) -> dict:
             "ja4": tls.get("ja4"),
             "peetprint": tls.get("peetprint_hash"),
             "akamai_h2": http2.get("akamai_fingerprint_hash"),
+            "cipher_count": len(tls.get("ciphers") or []),
+            "ciphers": tls.get("ciphers"),
+            "extension_count": len(tls.get("extensions") or []),
+            "extensions": [entry.get("name") for entry in tls.get("extensions") or []],
             "header_order": headers,
             "sent_frames": http2.get("sent_frames"),
         }

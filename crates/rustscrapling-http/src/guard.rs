@@ -72,15 +72,33 @@ pub fn normalize_host(host: &str) -> String {
 ///
 /// Entries only ever contain addresses that passed the destination check, so
 /// reusing one is never weaker than re-resolving the name.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct DestinationPins {
     pins: Arc<RwLock<HashMap<String, Arc<Vec<SocketAddr>>>>>,
+    /// Resolver for names this client has not pinned yet. The system resolver
+    /// by default; `HttpOptions::dns_over_https` replaces it so every lookup,
+    /// not just the guarded ones, goes through the DoH endpoint.
+    resolver: Arc<dyn DestinationResolver>,
     /// Optional per-request trace: a pinned name is answered without a lookup,
     /// and a name that has to be resolved is timed here (G-05 diagnosis).
     trace: Option<crate::metrics::Tracer>,
 }
 
+impl Default for DestinationPins {
+    fn default() -> Self {
+        Self {
+            pins: Arc::default(),
+            resolver: Arc::new(SystemResolver),
+            trace: None,
+        }
+    }
+}
+
 impl DestinationPins {
+    pub(crate) fn set_resolver(&mut self, resolver: Arc<dyn DestinationResolver>) {
+        self.resolver = resolver;
+    }
+
     pub(crate) fn set_tracer(&mut self, trace: crate::metrics::Tracer) {
         self.trace = Some(trace);
     }
@@ -125,19 +143,20 @@ impl wreq::dns::Resolve for DestinationPins {
             let addresses: wreq::dns::Addrs = Box::new(pinned.as_ref().clone().into_iter());
             return Box::pin(std::future::ready(Ok(addresses)));
         }
-        // No checked address for this name: resolve it now. Callers that
-        // require a guard always pin first, so this path only serves names the
-        // policy does not cover (a proxy configured by the operator's
-        // environment) and unchecked clients.
+        // No checked address for this name: resolve it now through the
+        // client's resolver. Callers that require a guard always pin first,
+        // so this path only serves names the policy does not cover (a proxy
+        // configured by the operator's environment) and unchecked clients.
         type BoxError = Box<dyn std::error::Error + Send + Sync>;
         let host = name.as_str().to_owned();
         let trace = self.trace.clone();
+        let resolver = Arc::clone(&self.resolver);
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
+            let addresses: Vec<SocketAddr> = resolver
+                .resolve(&host, 0u16)
                 .await
-                .map_err(|error| Box::new(error) as BoxError)?
-                .collect();
+                .map_err(|error| Box::new(error) as BoxError)?;
             if let Some(trace) = &trace {
                 trace.resolved(&host, started.elapsed(), false, addresses.len());
             }

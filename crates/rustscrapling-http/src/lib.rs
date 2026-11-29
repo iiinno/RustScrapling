@@ -18,6 +18,7 @@ use wreq::redirect::Policy;
 use wreq::{Client, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
+mod doh;
 mod guard;
 mod metrics;
 mod quic;
@@ -25,6 +26,7 @@ mod quic;
 pub mod fetcher;
 pub mod proxy_rotation;
 
+pub use doh::DohResolver;
 pub use fetcher::{
     encode_form, Fetcher, FetcherConfig, FetcherSession, FollowRedirects, FormData, FormValue,
     ParserConfig, RequestArgs,
@@ -263,6 +265,13 @@ pub struct HttpOptions {
     /// resolver; tests inject a resolver that rebinds to reproduce DNS
     /// rebinding deterministically.
     pub destination_resolver: Option<Arc<dyn DestinationResolver>>,
+    /// RFC 8484 DNS-over-HTTPS endpoint, e.g.
+    /// `https://cloudflare-dns.com/dns-query`. When set, every name the client
+    /// resolves goes through this endpoint and a failed lookup is a typed
+    /// error, never a system-DNS fallback. The endpoint's own host is
+    /// bootstrapped by the system resolver once, as browsers do. Cannot be
+    /// combined with `destination_resolver`.
+    pub dns_over_https: Option<String>,
 }
 
 impl Default for HttpOptions {
@@ -294,6 +303,7 @@ impl Default for HttpOptions {
             block_internal_destinations: false,
             allowed_internal_hosts: Vec::new(),
             destination_resolver: None,
+            dns_over_https: None,
         }
     }
 }
@@ -449,12 +459,15 @@ pub struct HttpClient {
     /// Addresses that passed the destination check, and the resolver every
     /// client of this instance uses (D-023).
     pins: guard::DestinationPins,
+    /// The resolver the destination check and the pin fallback both use.
+    resolver: Arc<dyn DestinationResolver>,
     /// Opt-in per-request tracing (`RUSTSCRAPLING_HTTP_TRACE`). `None` adds no
     /// work to the request path.
     trace: Option<metrics::Tracer>,
 }
 
-/// The production resolver, used when `HttpOptions::destination_resolver` is unset.
+/// The production resolver, used when neither a DoH endpoint nor a test
+/// resolver is configured.
 const SYSTEM_RESOLVER: SystemResolver = SystemResolver;
 
 impl HttpClient {
@@ -523,6 +536,22 @@ impl HttpClient {
                  the proxy would resolve the destination instead of the checked addresses",
             ));
         }
+        if options.destination_resolver.is_some() && options.dns_over_https.is_some() {
+            return Err(HttpError::new(
+                ErrorKind::InvalidRequest,
+                "choose one resolver: destination_resolver or dns_over_https",
+            ));
+        }
+        let resolver: Arc<dyn DestinationResolver> =
+            match (&options.destination_resolver, &options.dns_over_https) {
+                (Some(resolver), _) => Arc::clone(resolver),
+                (None, Some(endpoint)) => Arc::new(doh::DohResolver::with_timeouts(
+                    endpoint,
+                    options.connect_timeout,
+                    options.timeout,
+                )?),
+                (None, None) => Arc::new(SYSTEM_RESOLVER),
+            };
 
         let proxy_urls = options.proxy_rotator.as_ref().map(|r| r.urls().to_vec());
         let urls: Vec<Option<&str>> = match &proxy_urls {
@@ -534,12 +563,18 @@ impl HttpClient {
         let limit = options.max_redirects.unwrap_or(100).min(100);
         let trace = metrics::Tracer::from_env();
         let mut pins = guard::DestinationPins::default();
+        pins.set_resolver(Arc::clone(&resolver));
         if let Some(trace) = trace.clone() {
             pins.set_tracer(trace);
         }
         // Redirect hops are walked by `request` whenever a hop needs the
         // destination check; otherwise the transport follows them itself.
-        let guarded = options.safe_redirects || options.block_internal_destinations;
+        // A DoH endpoint turns every hop into a checked hop: the pin table is
+        // what makes DoH answers the addresses actually dialled, including
+        // HTTP/3, and a redirect must not reopen a system lookup.
+        let guarded = options.safe_redirects
+            || options.block_internal_destinations
+            || options.dns_over_https.is_some();
         for url in urls {
             let mut builder = Client::builder()
                 .timeout(options.timeout)
@@ -617,16 +652,14 @@ impl HttpClient {
             options,
             clients: Arc::new(clients),
             pins,
+            resolver,
             trace,
         })
     }
 
     /// The resolver the destination check uses.
     fn resolver(&self) -> &dyn DestinationResolver {
-        self.options
-            .destination_resolver
-            .as_deref()
-            .unwrap_or(&SYSTEM_RESOLVER)
+        self.resolver.as_ref()
     }
 
     /// Whether `host` is exempt from the internal-address verdict.
@@ -686,7 +719,7 @@ impl HttpClient {
     async fn check_hop(&self, url: &Url, redirect: bool) -> Result<(), HttpError> {
         let policy = self.options.block_internal_destinations;
         let safe_redirect = redirect && self.options.safe_redirects;
-        if !policy && !safe_redirect {
+        if !policy && !safe_redirect && self.options.dns_over_https.is_none() {
             return Ok(());
         }
         let host = guard::normalize_host(

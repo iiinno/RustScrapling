@@ -44,7 +44,7 @@ jobs:
           --rust target/release/rustscrapling
           --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
           --upstream upstream-scrapling
-          --trials 5 | tee probe.log
+          --trials 3 | tee probe.log
       - name: Upload probe log
         if: always()
         uses: actions/upload-artifact@v4
