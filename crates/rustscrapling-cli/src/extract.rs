@@ -164,6 +164,7 @@ struct BrowserArgs {
     block_webrtc: bool,
     #[arg(long, overrides_with = "block_webrtc")]
     allow_webrtc: bool,
+    /// Solve Cloudflare challenges (default: False).
     #[arg(long, overrides_with = "no_solve_cloudflare")]
     solve_cloudflare: bool,
     #[arg(long, overrides_with = "solve_cloudflare")]
@@ -393,6 +394,12 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
         "network_idle": pair(args.network_idle, args.no_network_idle, false),
         "disable_resources": pair(args.disable_resources, args.enable_resources, false),
         "pierce_shadow": pair(args.pierce_shadow, args.no_pierce_shadow, false),
+        // Upstream `extract fetch` forwards `--solve-cloudflare` to
+        // `StealthyFetcher`, which runs `_cloudflare_solver` after the page is
+        // stable and raises the request timeout to 60 s. The floor is applied by
+        // the executor (`validate::fetch_timeout_ms`), and the solver itself is
+        // the browser crate's `cloudflare::solve_cloudflare`, so the flag only
+        // has to reach `browser_fetch`.
         "solve_cloudflare": pair(args.solve_cloudflare, args.no_solve_cloudflare, false),
     });
     if args.wait > 0 {

@@ -338,3 +338,606 @@ fn extract_fetch_accepts_dns_over_https_with_real_chrome() {
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "DoH launch");
     std::fs::remove_dir_all(dir).ok();
 }
+
+// ---------------------------------------------------------------------------
+// `--solve-cloudflare`, without a browser.
+//
+// Upstream `extract fetch` forwards `solve_cloudflare` to `StealthyFetcher`,
+// whose `fetch` runs `_cloudflare_solver(page)` after the page is stable and
+// raises the request timeout to 60 s (`StealthConfig.__post_init__`). The CLI
+// therefore has to put the flag into `browser_fetch`, and the MCP executor has
+// to run the browser crate's solver — a flag that is accepted but not connected
+// would report a challenge page as a success.
+//
+// The test below drives the real `rustscrapling extract fetch` binary against a
+// stand-in Chrome that reports a loopback CDP endpoint. The CDP server is
+// scripted: it serves a Cloudflare interstitial for the first `DOM.getOuterHTML`
+// and an ordinary page afterwards, and records every CDP method. A solved run
+// writes the ordinary page; an unflagged run is a typed `blocked` error, never
+// a saved challenge page.
+
+#[cfg(unix)]
+const CHALLENGE_PAGE: &str = "<html><head><title>Just a moment...</title></head><body>\
+<div id=\"cf-chl-widget\"><p>Verifying you are human</p></div>\
+<script>window._cf_chl_opt={};window.__cf={cType: 'managed'};</script></body></html>";
+
+#[cfg(unix)]
+const CLEARED_PAGE: &str = "<html><head><title>Cleared</title></head><body><main>\
+<h1>Cleared page</h1><p>the challenge was solved</p></main></body></html>";
+
+/// RFC 6455 `Sec-WebSocket-Accept` for a client key.
+#[cfg(unix)]
+fn websocket_accept(key: &str) -> String {
+    let mut data = key.as_bytes().to_vec();
+    data.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64(&sha1(&data))
+}
+
+#[cfg(unix)]
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in message.chunks(64) {
+        let mut words = [0u32; 80];
+        for (index, word) in block.chunks(4).enumerate() {
+            words[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for index in 16..80 {
+            words[index] =
+                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
+                    .rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (index, word) in words.iter().enumerate() {
+            let (mixed, constant) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(mixed)
+                .wrapping_add(e)
+                .wrapping_add(constant)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut digest = [0u8; 20];
+    for (index, word) in state.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+#[cfg(unix)]
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in data.chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let packed = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                let value = (packed >> (18 - 6 * index)) & 0x3f;
+                encoded.push(ALPHABET[value as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
+/// One unmasked server frame holding a complete message.
+#[cfg(unix)]
+fn write_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x80 | opcode);
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame)?;
+    writer.flush()
+}
+
+/// One client frame. `tokio-tungstenite` always masks and never fragments the
+/// short CDP messages this test sends.
+#[cfg(unix)]
+fn read_frame<R: Read>(reader: &mut R) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).ok()?;
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let mut length = u64::from(head[1] & 0x7f);
+    if length == 126 {
+        let mut wide = [0u8; 2];
+        reader.read_exact(&mut wide).ok()?;
+        length = u64::from(u16::from_be_bytes(wide));
+    } else if length == 127 {
+        let mut wide = [0u8; 8];
+        reader.read_exact(&mut wide).ok()?;
+        length = u64::from_be_bytes(wide);
+    }
+    if length > 1 << 20 {
+        return None;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        reader.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0u8; usize::try_from(length).ok()?];
+    reader.read_exact(&mut payload).ok()?;
+    if masked {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+/// Answer one CDP connection: the commands the CLI's browser path sends, the
+/// Cloudflare page on the first `DOM.getOuterHTML`, and the settled page after.
+#[cfg(unix)]
+fn serve_cdp(
+    stream: std::net::TcpStream,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    page_action: String,
+) {
+    use std::io::BufRead;
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = std::io::BufReader::new(stream);
+    let mut key = String::new();
+    loop {
+        let mut line = String::new();
+        if reader
+            .read_line(&mut line)
+            .map(|read| read == 0)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                key = value.trim().to_owned();
+            }
+        }
+    }
+    if key.is_empty() {
+        return;
+    }
+    let accept = websocket_accept(&key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if writer
+        .write_all(handshake.as_bytes())
+        .and_then(|()| writer.flush())
+        .is_err()
+    {
+        return;
+    }
+    let mut navigated = String::from("about:blank");
+    let mut document_reads = 0usize;
+    while let Some((opcode, payload)) = read_frame(&mut reader) {
+        match opcode {
+            0x8 => {
+                let _ = write_frame(&mut writer, 0x8, &[]);
+                return;
+            }
+            0x9 => {
+                let _ = write_frame(&mut writer, 0xa, &payload);
+                continue;
+            }
+            // Only text frames carry CDP messages here.
+            0x1 => {}
+            _ => continue,
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&payload) else {
+            return;
+        };
+        let Some(method) = message["method"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        // The browser path calls JS for two different reasons: the solver
+        // measures the widget, and a `wait_selector` counts matches. Tag the
+        // selector query so the test can see which came first.
+        let declaration = message["params"]["functionDeclaration"]
+            .as_str()
+            .unwrap_or_default();
+        let query = method == "Runtime.callFunctionOn" && declaration.contains("__rsx.query");
+        let entry = if query {
+            format!("{method}(query)")
+        } else {
+            method.clone()
+        };
+        log.lock().expect("CDP log").push(entry);
+        let url = message["params"]["url"].as_str().unwrap_or_default();
+        let result = match method.as_str() {
+            "Target.createTarget" => serde_json::json!({"targetId": "mock-tab"}),
+            "Target.attachToTarget" => serde_json::json!({"sessionId": "mock-session"}),
+            "Browser.getVersion" => serde_json::json!({
+                "protocolVersion": "1.3",
+                "product": "Chrome/140.0.0.0",
+                "revision": "@mock",
+                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/140.0.0.0 Safari/537.36",
+                "jsVersion": "14.0"
+            }),
+            "Page.navigate" => {
+                navigated = url.to_owned();
+                serde_json::json!({"frameId": "mock-tab", "loaderId": "nav-loader"})
+            }
+            "Page.getFrameTree" => serde_json::json!({"frameTree": {"frame": {
+                "id": "mock-tab", "loaderId": "nav-loader", "url": navigated.clone()
+            }}}),
+            "DOM.getDocument" => serde_json::json!({"root": {
+                "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                "localName": "", "nodeValue": ""
+            }}),
+            "DOM.getOuterHTML" => {
+                document_reads += 1;
+                let html = if document_reads == 1 {
+                    CHALLENGE_PAGE
+                } else {
+                    page_action.as_str()
+                };
+                serde_json::json!({"outerHTML": html})
+            }
+            "Page.createIsolatedWorld" => serde_json::json!({"executionContextId": 7}),
+            "Runtime.evaluate" => {
+                serde_json::json!({"result": {"type": "string", "value": "complete"}})
+            }
+            // The solver's `widget_corner` sees a Turnstile box at (120, 240);
+            // a `wait_selector` count sees exactly one match.
+            "Runtime.callFunctionOn" => {
+                let value = if query {
+                    serde_json::json!([1, true])
+                } else {
+                    serde_json::json!({"x": 120.0, "y": 240.0})
+                };
+                serde_json::json!({"result": {"type": "object", "value": value}})
+            }
+            "DOM.querySelector" => serde_json::json!({"nodeId": 7}),
+            "Page.getLayoutMetrics" => serde_json::json!({
+                "cssContentSize": {"width": 1280.0, "height": 960.0},
+                "cssLayoutViewport": {
+                    "pageX": 0.0, "pageY": 0.0, "clientWidth": 1280.0, "clientHeight": 960.0
+                }
+            }),
+            _ => serde_json::json!({}),
+        };
+        let response = serde_json::json!({"id": message["id"], "result": result});
+        if write_frame(&mut writer, 0x1, response.to_string().as_bytes()).is_err() {
+            return;
+        }
+        if method != "Page.navigate" {
+            continue;
+        }
+        for event in [
+            serde_json::json!({"method": "Page.frameNavigated", "sessionId": "mock-session",
+                "params": {"frame": {"id": "mock-tab", "loaderId": "nav-loader",
+                    "url": navigated.clone()}}}),
+            serde_json::json!({"method": "Page.lifecycleEvent", "sessionId": "mock-session",
+                "params": {"frameId": "mock-tab", "loaderId": "nav-loader", "name": "commit"}}),
+            serde_json::json!({"method": "Page.loadEventFired", "sessionId": "mock-session",
+                "params": {"timestamp": 0}}),
+            serde_json::json!({"method": "Page.lifecycleEvent", "sessionId": "mock-session",
+                "params": {"frameId": "mock-tab", "loaderId": "nav-loader", "name": "load"}}),
+            serde_json::json!({"method": "Page.lifecycleEvent", "sessionId": "mock-session",
+                "params": {"frameId": "mock-tab", "loaderId": "nav-loader",
+                    "name": "networkIdle"}}),
+        ] {
+            if write_frame(&mut writer, 0x1, event.to_string().as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A CDP endpoint for one `extract fetch` run, plus the method log.
+#[cfg(unix)]
+fn mock_cdp(page_action: &str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a mock CDP port");
+    let port = listener.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let shared = std::sync::Arc::clone(&log);
+    let page_action = page_action.to_owned();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let log = std::sync::Arc::clone(&shared);
+            let page_action = page_action.clone();
+            std::thread::spawn(move || serve_cdp(stream, log, page_action));
+        }
+    });
+    (port, log)
+}
+
+/// A stand-in browser: it writes the CDP endpoint where Chrome writes
+/// `DevToolsActivePort` and stays alive until the CLI kills it.
+#[cfg(unix)]
+fn stand_in_browser(dir: &std::path::Path, port: u16) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("stand-in-browser.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             profile=''\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --user-data-dir=*) profile=\"${{arg#--user-data-dir=}}\" ;;\n\
+               esac\n\
+             done\n\
+             [ -n \"$profile\" ] || exit 2\n\
+             printf '%s\\n%s\\n' '{port}' '/devtools/browser/mock' > \"$profile/DevToolsActivePort\"\n\
+             exec sleep 600\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn the_mock_websocket_handshake_matches_rfc6455() {
+    // The example from RFC 6455 section 1.3.
+    assert_eq!(
+        websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_fetch_solve_cloudflare_runs_the_browser_solver() {
+    let dir = std::env::temp_dir().join(format!("rs-extract-cf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (port, log) = mock_cdp(CLEARED_PAGE);
+    let browser = stand_in_browser(&dir, port);
+    let url = "http://127.0.0.1:9/";
+    let run = |name: &str, flags: &[&str]| {
+        log.lock().unwrap().clear();
+        let out = dir.join(format!("{name}.html"));
+        let mut args = vec![
+            "extract".to_owned(),
+            "fetch".to_owned(),
+            url.to_owned(),
+            out.to_string_lossy().into_owned(),
+            "--executable-path".to_owned(),
+            browser.to_string_lossy().into_owned(),
+            "--headless".to_owned(),
+        ];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let methods = log.lock().unwrap().clone();
+        (out, output, methods)
+    };
+    let count = |methods: &[String], method: &str| {
+        methods
+            .iter()
+            .filter(|seen| seen.as_str() == method)
+            .count()
+    };
+
+    // With the flag the solver clears the interstitial, so the settled page is
+    // what the command saves.
+    let (solved, output, methods) = run("solved", &["--solve-cloudflare"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nCDP: {methods:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let solved = std::fs::read_to_string(&solved).unwrap();
+    assert!(solved.contains("Cleared page"), "{solved}");
+    assert!(!solved.contains("Verifying you are human"), "{solved}");
+    assert!(
+        count(&methods, "Page.createIsolatedWorld") >= 1
+            && count(&methods, "Input.dispatchMouseEvent") >= 2,
+        "the browser-layer solver never ran: {methods:?}"
+    );
+    assert!(
+        count(&methods, "DOM.getOuterHTML") >= 2,
+        "the solver did not re-read the document: {methods:?}"
+    );
+
+    // Upstream solves before `wait_selector`, so the caller's selector is waited
+    // for on the settled page. The solver's click therefore precedes the first
+    // selector query, and the run still saves the ordinary page.
+    let (waited, output, methods) = run(
+        "selector",
+        &["--solve-cloudflare", "--wait-selector", "#probe"],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}\nCDP: {methods:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_to_string(&waited)
+        .unwrap()
+        .contains("Cleared page"));
+    let solved_at = methods
+        .iter()
+        .position(|seen| seen == "Input.dispatchMouseEvent")
+        .unwrap_or_else(|| panic!("the solver never clicked: {methods:?}"));
+    let waited_at = methods
+        .iter()
+        .position(|seen| seen == "Runtime.callFunctionOn(query)")
+        .unwrap_or_else(|| panic!("--wait-selector never ran: {methods:?}"));
+    assert!(
+        solved_at < waited_at,
+        "the selector was waited for on the challenge page: {methods:?}"
+    );
+
+    // Without the flag the challenge page is a typed refusal, never a success.
+    let unflagged: [(&str, &[&str]); 2] =
+        [("default", &[]), ("no-solve", &["--no-solve-cloudflare"])];
+    for (name, flags) in unflagged {
+        let (out, output, methods) = run(name, flags);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "blocked", "{name}: {error}");
+        assert!(!out.exists(), "{name} wrote a file");
+        assert_eq!(
+            count(&methods, "Page.createIsolatedWorld"),
+            0,
+            "{name}: the solver ran without the flag: {methods:?}"
+        );
+        assert_eq!(
+            count(&methods, "Input.dispatchMouseEvent"),
+            0,
+            "{name}: the solver clicked without the flag: {methods:?}"
+        );
+        assert_eq!(
+            count(&methods, "DOM.getOuterHTML"),
+            1,
+            "{name}: unexpected extra document reads: {methods:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Real Chrome (opt-in): `--solve-cloudflare` must not disturb an ordinary page.
+/// Upstream runs `_cloudflare_solver` only when a challenge is present, so a
+/// plain document is returned unchanged.
+#[test]
+#[ignore = "requires Chrome; set RUSTSCRAPLING_CHROME_FOR_TESTING"]
+fn extract_fetch_solve_cloudflare_returns_an_ordinary_page_with_real_chrome() {
+    let chrome = std::env::var("RUSTSCRAPLING_CHROME_FOR_TESTING")
+        .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let page = "<html><body><main><p id=probe>ordinary page</p></main></body></html>";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("rs-extract-cf-chrome-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("ordinary.txt");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "extract",
+            "fetch",
+            &format!("http://127.0.0.1:{port}/"),
+            out.to_str().unwrap(),
+            "--solve-cloudflare",
+            "--executable-path",
+            &chrome,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "ordinary page");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Real Chrome (opt-in): an interstitial that never clears is a typed
+/// `blocked` error from the solver itself — the challenge page is never saved
+/// and the flag never turns a failure into a success. `--solve-cloudflare`
+/// retries twice with the upstream clearance wait, so this test takes ~25 s.
+#[test]
+#[ignore = "requires Chrome; set RUSTSCRAPLING_CHROME_FOR_TESTING"]
+fn extract_fetch_solve_cloudflare_reports_an_unsolved_challenge_with_real_chrome() {
+    let chrome = std::env::var("RUSTSCRAPLING_CHROME_FOR_TESTING")
+        .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let page = "<html><head><title>Just a moment...</title></head><body>\
+                        <p>Verifying you are human</p>\
+                        <script>window._cf_chl_opt={};window.__cf={cType: 'managed'};</script>\
+                        </body></html>";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("rs-extract-cf-stuck-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("stuck.html");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "extract",
+            "fetch",
+            &format!("http://127.0.0.1:{port}/"),
+            out.to_str().unwrap(),
+            "--solve-cloudflare",
+            "--timeout",
+            "5000",
+            "--executable-path",
+            &chrome,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "blocked", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not cleared"),
+        "the browser-layer solver did not run: {error}"
+    );
+    assert!(!out.exists(), "the challenge page was saved");
+    std::fs::remove_dir_all(dir).ok();
+}

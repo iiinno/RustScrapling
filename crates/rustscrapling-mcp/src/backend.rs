@@ -2392,17 +2392,21 @@ async fn fetch_on_page(
             referrer.as_deref(),
         )
         .await?;
-        // Upstream: both waits are best effort ("continue if the wait fails").
+        // Upstream: the stability waits are best effort ("continue if the wait
+        // fails"). `_wait_for_page_stability` runs once after `page.goto`, then
+        // again after the Cloudflare solver.
         if opt_bool(args, "network_idle", false)? {
-            let _ = page
-                .run_actions(
-                    &[BrowserAction::WaitLoad {
-                        state: LoadState::NetworkIdle,
-                        timeout_ms,
-                    }],
-                    false,
-                )
-                .await;
+            best_effort_network_idle(page, timeout_ms).await;
+        }
+        // Upstream `StealthySession.fetch` solves before `page_action` and
+        // `wait_selector`, so a caller's selector is waited for on the settled
+        // page, not on the interstitial the solver is about to clear.
+        if solves_cloudflare {
+            solve_cloudflare(page, timeout_ms).await?;
+            // "Make sure the page is fully loaded after the captcha".
+            if opt_bool(args, "network_idle", false)? {
+                best_effort_network_idle(page, timeout_ms).await;
+            }
         }
         if let Some(selector) = opt_str(args, "wait_selector")? {
             let state = match opt_str(args, "wait_selector_state")?.unwrap_or("attached") {
@@ -2427,9 +2431,6 @@ async fn fetch_on_page(
                     false,
                 )
                 .await;
-        }
-        if solves_cloudflare {
-            solve_cloudflare(page, timeout_ms).await?;
         }
         let wait = number(args, "wait", 0.0)?;
         if wait > 0.0 {
@@ -3093,6 +3094,20 @@ async fn solve_cloudflare(page: &BrowserPage, timeout_ms: f64) -> Result<(), Bac
         }
         wait_for_challenge_clear(page).await?;
     }
+}
+
+/// Upstream `_wait_for_page_stability`'s `network_idle` branch, which logs and
+/// continues when the wait fails.
+async fn best_effort_network_idle(page: &BrowserPage, timeout_ms: f64) {
+    let _ = page
+        .run_actions(
+            &[BrowserAction::WaitLoad {
+                state: LoadState::NetworkIdle,
+                timeout_ms,
+            }],
+            false,
+        )
+        .await;
 }
 
 /// Ten seconds of 100 ms polls, matching upstream's clearance wait.
