@@ -483,12 +483,7 @@ impl BrowserClient {
                 )));
             }
         }
-        let net_guard = start_net_guard(
-            &options.net_guard,
-            options.proxy.as_deref(),
-            GuardAuth::PeerUid,
-        )
-        .await?;
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
         let profile = private_temp_dir().await?;
         let mut cmd = Command::new(&options.chrome_path);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
@@ -577,12 +572,7 @@ impl BrowserClient {
             )));
         }
         validate_proxy(options.proxy.as_deref())?;
-        let net_guard = start_net_guard(
-            &options.net_guard,
-            options.proxy.as_deref(),
-            GuardAuth::Token,
-        )
-        .await?;
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
         let profile = private_temp_dir().await?;
         let storage = profile.join("storage");
         if let Err(error) = tokio::fs::create_dir(&storage).await {
@@ -616,10 +606,11 @@ impl BrowserClient {
             cmd.arg("--proxy").arg(proxy);
         }
         if let Some(guard) = &net_guard {
-            // Obscura takes the proxy URL (credential included) through
-            // `OBSCURA_PROXY`: its own CLI documents that a `--proxy` flag is
-            // visible to every local user in `/proc/<pid>/cmdline`.
-            cmd.env("OBSCURA_PROXY", guard.endpoint());
+            // `endpoint()` carries credentials only for a guard started with
+            // `with_proxy_token`; the launch path above does not, because the
+            // pinned Obscura build does not send `Proxy-Authorization` for
+            // plain-http requests (D-027).
+            cmd.arg("--proxy").arg(guard.endpoint());
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2493,39 +2484,25 @@ fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
     Ok(())
 }
 
-/// Which credential check a launched browser's guard uses.
-///
-/// Chrome's `--proxy-server` cannot carry proxy credentials, so a Chrome
-/// launch relies on the peer-uid gate; Obscura accepts an authenticated proxy
-/// URL and gets a per-guard token as well.
-#[derive(Clone, Copy, Debug)]
-enum GuardAuth {
-    PeerUid,
-    Token,
-}
-
 /// Start the D-027 egress guard for a launch.
 ///
 /// A caller-supplied proxy is refused in combination with the guard: the proxy
 /// resolves the destination itself, so the checked addresses would not be the
-/// ones dialled (D-024).
+/// ones dialled (D-024). The launched browsers use the guard's peer-owner gate:
+/// Chrome's `--proxy-server` cannot carry credentials, and the pinned Obscura
+/// build does not send `Proxy-Authorization` for plain-http requests (see
+/// `docs/DECISIONS.md` D-027). [`NetGuard::with_proxy_token`] stays available
+/// for callers whose client can send proxy credentials.
 async fn start_net_guard(
     guard: &Option<NetGuard>,
     proxy: Option<&str>,
-    auth: GuardAuth,
 ) -> Result<Option<RunningNetGuard>, BrowserError> {
     match guard {
         None => Ok(None),
         Some(_) if proxy.is_some() => Err(BrowserError::InvalidArgument(
             "a destination guard cannot be combined with a proxy: the proxy would resolve the destination itself".into(),
         )),
-        Some(guard) => {
-            let guard = match auth {
-                GuardAuth::PeerUid => guard.clone(),
-                GuardAuth::Token => guard.clone().with_proxy_token(),
-            };
-            Ok(Some(guard.start().await?))
-        }
+        Some(guard) => Ok(Some(guard.clone().start().await?)),
     }
 }
 
