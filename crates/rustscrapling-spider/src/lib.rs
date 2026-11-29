@@ -418,6 +418,39 @@ pub struct CrawlItem {
     pub meta: serde_json::Map<String, serde_json::Value>,
 }
 
+impl CrawlItem {
+    /// The response upstream hands to a callback: the page body and URL with
+    /// `origin` attached as `response.request`, so `Response::follow` can build
+    /// the next request from the same context upstream uses.
+    ///
+    /// The crawl item keeps only the page, so the caller passes the request the
+    /// page came from (`SpiderParser::parse_response` receives it). The body is
+    /// parsed into the arena DOM once, as `Response::new` does.
+    pub fn response(
+        &self,
+        origin: &SpiderRequest,
+    ) -> Result<rustscrapling_fetch::response::Response, SpiderFetchError> {
+        let status = self.status.ok_or(SpiderFetchError::InvalidRequest(
+            "the page has no response status to build a response from",
+        ))?;
+        let mut init = rustscrapling_fetch::response::ResponseInit::new(
+            &self.url,
+            self.body.as_deref().unwrap_or_default().as_bytes(),
+            status,
+            "",
+        );
+        init.method = &origin.method;
+        init.meta = self
+            .meta
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        rustscrapling_fetch::response::Response::new(init)
+            .map(|response| response.with_request(origin.follow_context()))
+            .map_err(|error| SpiderFetchError::Backend(error.to_string()))
+    }
+}
+
 /// A follow-up URL yielded from a custom spider parser. Relative URLs are
 /// resolved against the final fetched URL; all normal crawl limits apply.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -842,6 +875,187 @@ impl SpiderRequest {
     }
 }
 
+/// Upstream `response.request`: the context `Response.follow` inherits the
+/// session id, callback, priority, metadata and session arguments from.
+///
+/// The spider models `headers`, `cookies`, `method`, `params` and the body as
+/// fields, while upstream keeps `headers` and `cookies` among
+/// `Request._session_kwargs` (where `follow` inherits them). They are folded
+/// back into the mapping here; `method`, the body and `params` stay out, which
+/// is what upstream `_NON_INHERITABLE_KWARGS` drops anyway. A `headers` or
+/// `cookies` entry already present in `session_kwargs` is kept verbatim: a
+/// session-aware request that set it explicitly owns that value.
+impl SpiderRequest {
+    pub fn follow_context(&self) -> rustscrapling_fetch::response::RequestContext {
+        let mut session_kwargs = self.session_kwargs.clone();
+        if !self.headers.is_empty() && !session_kwargs.contains_key("headers") {
+            session_kwargs.insert("headers".into(), header_object(&self.headers));
+        }
+        if !self.cookies.is_empty() && !session_kwargs.contains_key("cookies") {
+            session_kwargs.insert("cookies".into(), header_object(&self.cookies));
+        }
+        rustscrapling_fetch::response::RequestContext {
+            url: self.url.clone(),
+            sid: self.sid.clone(),
+            callback: self.callback.clone(),
+            priority: self.priority,
+            meta: self
+                .meta
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            session_kwargs,
+        }
+    }
+}
+
+fn header_object(headers: &BTreeMap<String, String>) -> serde_json::Value {
+    serde_json::Value::Object(
+        headers
+            .iter()
+            .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+            .collect(),
+    )
+}
+
+/// Build the spider request upstream `Response.follow` returns.
+///
+/// The session arguments of the followed request are mapped back onto the
+/// fields the spider models (`headers`, `cookies`, `method`, `params`, the
+/// body); everything else (`extra_headers`, `google_search`, `proxy`,
+/// `timeout`, `files`, `multipart`, …) stays in `session_kwargs` for a
+/// session-aware fetcher, which `AutoFetcher` refuses with a typed error
+/// instead of silently fetching without it. A value whose shape upstream's
+/// transport could interpret but the spider cannot is refused rather than
+/// dropped.
+impl TryFrom<rustscrapling_fetch::response::FollowRequest> for SpiderRequest {
+    type Error = SpiderFetchError;
+
+    fn try_from(
+        follow: rustscrapling_fetch::response::FollowRequest,
+    ) -> Result<Self, SpiderFetchError> {
+        let rustscrapling_fetch::response::FollowRequest {
+            url,
+            sid,
+            callback,
+            priority,
+            dont_filter,
+            meta,
+            mut session_kwargs,
+        } = follow;
+        let mut request = SpiderRequest::new(url);
+        request.sid = sid;
+        request.callback = callback;
+        request.priority = priority;
+        request.dont_filter = dont_filter;
+        request.meta = meta.into_iter().collect();
+        if let Some(method) = take_string(&mut session_kwargs, "method")? {
+            request.method = method;
+        }
+        if let Some(headers) = take_string_map(&mut session_kwargs, "headers")? {
+            request.headers = headers;
+        }
+        if let Some(cookies) = take_string_map(&mut session_kwargs, "cookies")? {
+            request.cookies = cookies;
+        }
+        if let Some(params) = take_object(&mut session_kwargs, "params")? {
+            request.params = params.into_iter().collect();
+        }
+        // Upstream `json=` wins over `data=` when both are given.
+        if let Some(payload) = session_kwargs.remove("json") {
+            request.body = Some(serde_json::to_vec(&payload).map_err(|error| {
+                SpiderFetchError::Backend(format!(
+                    "cannot serialize the followed json body: {error}"
+                ))
+            })?);
+        } else if let Some(payload) = session_kwargs.remove("data") {
+            request.body = Some(follow_body(payload)?);
+        }
+        request.session_kwargs = session_kwargs;
+        Ok(request)
+    }
+}
+
+fn take_string(
+    kwargs: &mut BTreeMap<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<String>, SpiderFetchError> {
+    match kwargs.remove(name) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(SpiderFetchError::InvalidRequest(
+            "a followed request argument has an unsupported shape",
+        )),
+    }
+}
+
+fn take_object(
+    kwargs: &mut BTreeMap<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, SpiderFetchError> {
+    match kwargs.remove(name) {
+        None => Ok(None),
+        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(SpiderFetchError::InvalidRequest(
+            "a followed request argument has an unsupported shape",
+        )),
+    }
+}
+
+fn take_string_map(
+    kwargs: &mut BTreeMap<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<BTreeMap<String, String>>, SpiderFetchError> {
+    let Some(map) = take_object(kwargs, name)? else {
+        return Ok(None);
+    };
+    let mut pairs = BTreeMap::new();
+    for (key, value) in map {
+        match value {
+            serde_json::Value::String(value) => {
+                pairs.insert(key, value);
+            }
+            _ => {
+                return Err(SpiderFetchError::InvalidRequest(
+                    "followed request headers and cookies must be strings",
+                ))
+            }
+        }
+    }
+    Ok(Some(pairs))
+}
+
+/// Upstream `data=`: a string is the body verbatim, a mapping is URL-encoded
+/// the way the transport layer would send it.
+fn follow_body(payload: serde_json::Value) -> Result<Vec<u8>, SpiderFetchError> {
+    match payload {
+        serde_json::Value::String(text) => Ok(text.into_bytes()),
+        serde_json::Value::Object(map) => {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (name, value) in map {
+                match value {
+                    serde_json::Value::String(text) => serializer.append_pair(&name, &text),
+                    serde_json::Value::Number(number) => {
+                        serializer.append_pair(&name, &number.to_string())
+                    }
+                    serde_json::Value::Bool(flag) => {
+                        serializer.append_pair(&name, if flag { "True" } else { "False" })
+                    }
+                    _ => {
+                        return Err(SpiderFetchError::InvalidRequest(
+                            "a followed form body only takes string, number or boolean values",
+                        ))
+                    }
+                };
+            }
+            Ok(serializer.finish().into_bytes())
+        }
+        _ => Err(SpiderFetchError::InvalidRequest(
+            "a followed request body must be a string or a mapping",
+        )),
+    }
+}
+
 /// Query values upstream `urlencode` would render: scalars as their text form,
 /// arrays as one pair per item. Anything else is refused by
 /// [`SpiderRequest::merged_url`] instead of being sent as an invented string.
@@ -901,6 +1115,20 @@ pub trait SpiderParser: Send + Sync {
     /// originating request asked for (upstream `Request.callback`); `None`
     /// is the default `parse`. `page.meta` carries the request metadata.
     fn parse<'a>(&'a self, page: &'a CrawlItem) -> ParseFuture<'a>;
+
+    /// Upstream hands a callback a `Response` that carries the request which
+    /// produced it. A crawl item keeps only the page, so this hook adds the
+    /// request: a parser that follows links overrides it, builds the response
+    /// with [`CrawlItem::response`] and yields
+    /// `SpiderRequest::try_from(response.follow(url, options)?)`.
+    fn parse_response<'a>(
+        &'a self,
+        page: &'a CrawlItem,
+        request: &'a SpiderRequest,
+    ) -> ParseFuture<'a> {
+        let _ = request;
+        self.parse(page)
+    }
 
     /// Upstream `on_error(request, error)`: called with `page.error` set when
     /// fetching failed or `parse` returned an error. May yield follow-ups.
@@ -2759,8 +2987,8 @@ where
                             links: Vec::new(),
                             error: Some(err),
                             body: None,
-                            callback: request.callback,
-                            meta: request.meta,
+                            callback: request.callback.clone(),
+                            meta: request.meta.clone(),
                         },
                         None,
                         false,
@@ -2801,7 +3029,7 @@ where
                 {
                     // Upstream: an exception in a callback goes to
                     // `on_error(request, error)` and the crawl continues.
-                    match parser.parse(&item).await {
+                    match parser.parse_response(&item, &request).await {
                         Ok(outputs) => outputs,
                         Err(error) => {
                             stats.update(|summary| summary.parse_errors += 1);
