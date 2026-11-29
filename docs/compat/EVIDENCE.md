@@ -8,10 +8,10 @@
 | mcp_tool | 16 | 10 | 6 | 0 | 0 |
 | action | 12 | 12 | 0 | 0 | 0 |
 | cli | 10 | 9 | 1 | 0 | 0 |
-| module_function | 30 | 23 | 5 | 2 | 0 |
+| module_function | 30 | 24 | 4 | 2 | 0 |
 | method | 196 | 184 | 10 | 2 | 0 |
 | inherited_method | 130 | 127 | 0 | 3 | 0 |
-| **合計** | 394 | 365 | 22 | 7 | 0 |
+| **合計** | 394 | 366 | 21 | 7 | 0 |
 
 | 種別 | ID | 判定 | Rust | テスト | 備考 |
 | --- | --- | --- | --- | --- | --- |
@@ -64,7 +64,7 @@
 | module_function | `scrapling.cli.put` | verified | rustscrapling extract put (crates/rustscrapling-cli/src/extract.rs::run) | `upstream_cli_parity.rs::cli_post_and_put_keep_falsy_json_bodies`<br>`extract_command.rs::extract_matches_pinned_upstream_cli_outputs` | post と同じ `-j/--json`・`-d/--data` と共通HTTPオプションを受け付け、JSON本文は値のまま送る（本家 put と同じ）。スカラーの `-j` は post と同じく直列化した `data` として送る。 |
 | module_function | `scrapling.cli.shell` | verified | rustscrapling shell (crates/rustscrapling-cli/src/shell.rs::run) | `upstream_cli_parity.rs::cli_shell_runs_code_and_accepts_upstream_loglevels`<br>`shell_command.rs::fetch_select_extract_and_history_loop`<br>`shell_command.rs::errors_are_typed_and_scripts_from_stdin_work` | `-c/--code` で評価して終了し、`-L/--loglevel` は debug/info/warning/error/critical/fatal を大文字小文字を問わず受け付け（既定 debug）、未知の値は使用法エラー（終了コード2）。本家は IPython で Python を評価するが、Rust は同じ探索ループ（get/post/put/delete/fetch/load、css/xpath/find-text/re/similar/selector-gen、text/md/html、uncurl/curl2fetcher）を小さなコマンド言語で提供する。 |
 | module_function | `scrapling.core.shell.show_page_in_browser` | verified | shell `view` | `shell_command.rs::errors_are_typed_and_scripts_from_stdin_work`<br>`shell_command.rs::view_opens_the_default_browser_when_browser_is_unset` | Writes a private temp file, then opens $BROWSER or the platform default browser (xdg-open with a display on Linux, open on macOS); a launcher that cannot be started is logged and the saved path is still reported, as upstream webbrowser.open does. |
-| module_function | `scrapling.core.translator.css_to_xpath` | partial | rustscrapling_select::translator::css_to_xpath | `upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output` | 型/universal/#id/.class/属性の存在・=・*=・4結合子・::text/::attr・カンマ結合を cssselect 形式で出力。擬似クラスと ^=/$=/~=/|= は型付きエラー。 |
+| module_function | `scrapling.core.translator.css_to_xpath` | verified | rustscrapling_select::translator::css_to_xpath | `css_to_xpath_oracle.rs::css_to_xpath_matches_pinned_cssselect_output`<br>`upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output`<br>`translator.rs::combinators_and_attributes_match_cssselect` | cssselect 1.5.0 の HTMLTranslator（トークナイザ・セレクタ解析・XPath 式構築）の移植に、Scrapling の ::text/::attr() を加えた。oracle/css_to_xpath_oracle.py が pin の translator から記録した 151 ケース（変換 121・エラー 30）と、XPath 文字列の完全一致および上流の例外分類（SelectorSyntaxError/ExpressionError）を CI で比較する。 |
 | module_function | `scrapling.core.utils._utils.clean_spaces` | verified | rustscrapling_select::text_search::clean_spaces | `upstream_cli_parity.rs::clean_spaces_matches_the_upstream_cleaning_table`<br>`text_search.rs::clean_semantics` | `__CLEANING_TABLE__`（タブ→空白、改行と復帰を削除）と連続空白の圧縮を移植し、strip しない点も本家どおり。TextHandler.clean() はこの後に strip する。 |
 | module_function | `scrapling.core.utils._utils.flatten` | verified | rustscrapling_select::public_selector::Selectors::css/xpath/re (+ TextHandlers::re) | `upstream_cli_parity.rs::flatten_accumulates_nested_results_like_upstream`<br>`upstream_selector_parity.rs::selectors_css_and_xpath_flatten`<br>`upstream_text_parity.rs::text_handler_re` | 独立関数としては公開せず、本家が flatten を呼ぶ箇所（parser.py の Selectors.css/xpath/re と core/custom_types.py の TextHandlers.re）で Iterator::flatten / extend により平坦化する。平坦化後の件数と内容が本家と同じことを確認。 |
 | module_function | `scrapling.core.utils._utils.reset_logger` | verified | crates/rustscrapling-cli/src/logging.rs::reset_logger | `logging.rs::set_logger_and_reset_logger_restore_the_previous_level` | set_logger が置き換えた前のレベルへ戻す。入れ子の差し替えを内側から順に戻す場合も含めて確認。 |

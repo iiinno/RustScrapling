@@ -612,12 +612,14 @@
     {
       "kind": "module_function",
       "id": "scrapling.core.translator.css_to_xpath",
-      "level": "partial",
+      "level": "verified",
       "rust": "rustscrapling_select::translator::css_to_xpath",
       "tests": [
-        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output"
+        "crates/rustscrapling-select/tests/css_to_xpath_oracle.rs::css_to_xpath_matches_pinned_cssselect_output",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::css_to_xpath_matches_cssselect_output",
+        "crates/rustscrapling-select/src/translator.rs::combinators_and_attributes_match_cssselect"
       ],
-      "notes": "型/universal/#id/.class/属性の存在・=・*=・4結合子・::text/::attr・カンマ結合を cssselect 形式で出力。擬似クラスと ^=/$=/~=/|= は型付きエラー。"
+      "notes": "cssselect 1.5.0 の HTMLTranslator（トークナイザ・セレクタ解析・XPath 式構築）の移植に、Scrapling の ::text/::attr() を加えた。oracle/css_to_xpath_oracle.py が pin の translator から記録した 151 ケース（変換 121・エラー 30）と、XPath 文字列の完全一致および上流の例外分類（SelectorSyntaxError/ExpressionError）を CI で比較する。"
     }
   ]
 }
