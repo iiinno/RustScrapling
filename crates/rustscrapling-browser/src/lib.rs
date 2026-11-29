@@ -507,7 +507,7 @@ impl NetworkCapture {
             };
             self.request_bytes = self
                 .request_bytes
-                .saturating_sub(dropped.body.map_or(0, String::len));
+                .saturating_sub(dropped.body.map_or(0, |body| body.len()));
         }
     }
 
