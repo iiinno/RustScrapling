@@ -563,7 +563,11 @@ impl HttpClient {
         let limit = options.max_redirects.unwrap_or(100).min(100);
         let trace = metrics::Tracer::from_env();
         let mut pins = guard::DestinationPins::default();
-        pins.set_resolver(Arc::clone(&resolver));
+        // A test resolver is only consulted by `check_hop`, as before; DoH is
+        // also the fallback for names the connector dials without a pin.
+        if options.dns_over_https.is_some() {
+            pins.set_resolver(Arc::clone(&resolver));
+        }
         if let Some(trace) = trace.clone() {
             pins.set_tracer(trace);
         }
