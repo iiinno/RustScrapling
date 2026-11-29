@@ -15,17 +15,22 @@ use url::Url;
 
 mod cache;
 mod links;
+mod logging;
 mod scheduler;
 mod sessions;
 mod templates;
 pub use links::{canonical_url, LinkExtractor, LinkExtractorConfig, ProcessFn, IGNORED_EXTENSIONS};
+pub use logging::{
+    format_timestamp, LogFormat, SpiderLogLevel, SpiderLogger, DEFAULT_DATE_FORMAT,
+    DEFAULT_LOGGING_FORMAT,
+};
 pub use scheduler::{
     CrawlStrategy, FingerprintOptions, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
     SchedulerSnapshot,
 };
 pub use sessions::{
     configured_sessions, AddOptions, SessionConfigError, SessionError, SessionKind, SessionManager,
-    SessionSet, SessionSpec, DEFAULT_SESSION,
+    SessionSet, SessionSpec, SessionStartReport, DEFAULT_SESSION,
 };
 pub use templates::*;
 
@@ -185,6 +190,16 @@ fn default_concurrency() -> usize {
 fn default_max_depth() -> usize {
     2
 }
+/// Upstream `Spider.__init__(interval=300.0)`.
+fn default_checkpoint_interval_secs() -> f64 {
+    300.0
+}
+fn default_logging_format() -> String {
+    DEFAULT_LOGGING_FORMAT.to_string()
+}
+fn default_logging_date_format() -> String {
+    DEFAULT_DATE_FORMAT.to_string()
+}
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -250,6 +265,27 @@ pub struct CrawlSpec {
     /// `max_blocked_retries`, whose default is 3). 0 keeps the previous
     /// behaviour of never retrying, so existing specifications are unchanged.
     pub max_blocked_retries: u32,
+    /// Seconds between periodic checkpoint saves (upstream `Spider.interval`,
+    /// default 300). 0 turns the periodic save off, and the pause/stop/final
+    /// saves still happen; negative values are refused, like
+    /// `CheckpointManager`.
+    ///
+    /// Not serialized: it changes when state is written, never which crawl the
+    /// state belongs to, so existing checkpoint hashes stay valid.
+    #[serde(default = "default_checkpoint_interval_secs", skip_serializing)]
+    pub checkpoint_interval_secs: f64,
+    /// Upstream `Spider.logging_level` (default `DEBUG`); see [`SpiderLogger`].
+    #[serde(default, skip_serializing)]
+    pub logging_level: SpiderLogLevel,
+    /// Upstream `Spider.logging_format`.
+    #[serde(default = "default_logging_format", skip_serializing)]
+    pub logging_format: String,
+    /// Upstream `Spider.logging_date_format`.
+    #[serde(default = "default_logging_date_format", skip_serializing)]
+    pub logging_date_format: String,
+    /// Upstream `Spider.log_file`: every record is appended there too.
+    #[serde(default, skip_serializing)]
+    pub log_file: Option<PathBuf>,
 }
 
 impl Default for CrawlSpec {
@@ -277,6 +313,11 @@ impl Default for CrawlSpec {
             fp_keep_fragments: false,
             crawl_strategy: CrawlStrategy::Bfs,
             max_blocked_retries: 0,
+            checkpoint_interval_secs: default_checkpoint_interval_secs(),
+            logging_level: SpiderLogLevel::default(),
+            logging_format: default_logging_format(),
+            logging_date_format: default_logging_date_format(),
+            log_file: None,
         }
     }
 }
@@ -313,6 +354,18 @@ impl CrawlSpec {
         if self.max_pages == 0 || self.max_pages > 1_000_000 {
             return Err("max_pages must be 1..=1000000".into());
         }
+        // Upstream `CheckpointManager`: a negative interval is a `ValueError`,
+        // and a non-finite one cannot schedule anything.
+        if !self.checkpoint_interval_secs.is_finite() || self.checkpoint_interval_secs < 0.0 {
+            return Err("Checkpoints interval must be equal or greater than 0.".into());
+        }
+        // Upstream `logging_formatter.format(...)` raises on an unknown
+        // placeholder, so a specification cannot carry an unusable format.
+        LogFormat::new(
+            self.logging_format.clone(),
+            self.logging_date_format.clone(),
+        )
+        .map_err(|error| format!("invalid logging configuration: {error}"))?;
         // Rust's regex engine has no catastrophic backtracking; still bound
         // untrusted specifications so compilation cannot exhaust memory.
         for (name, patterns) in [
@@ -2040,6 +2093,15 @@ fn persist(spec: &CrawlSpec, progress: &Progress) -> Result<(), String> {
     }
 }
 
+/// Upstream `CrawlerEngine._is_checkpoint_time`: the periodic save needs a
+/// crawldir, an interval above zero, and an interval that has elapsed.
+fn checkpoint_due(spec: &CrawlSpec, since_last: Duration) -> bool {
+    if spec.crawldir.is_none() || spec.checkpoint_interval_secs == 0.0 {
+        return false;
+    }
+    since_last.as_secs_f64() >= spec.checkpoint_interval_secs
+}
+
 /// Write the current frontier so a paused or interrupted crawl can resume.
 /// `visited` holds completed requests only; the scheduler snapshot keeps every
 /// dispatched-but-unfinished request in the queue, so the next run fetches
@@ -2454,7 +2516,11 @@ where
     // maxima against 5.9 s of summed request time, and the measured wall clock
     // matched the wave maxima, not the sum.
     let mut batch = FuturesUnordered::new();
-    let mut completed_since_persist = 0usize;
+    // Upstream `CrawlerEngine._last_checkpoint_time`: set when the crawl
+    // starts (after a restore) and again on every save, so the periodic
+    // checkpoint follows elapsed time rather than a completed-request count.
+    let mut last_checkpoint = Instant::now();
+    let mut completed = 0usize;
     loop {
         // A pause stops new dispatches and drains what is already in flight, so
         // every started request still reports its result; a forced stop ends the
@@ -2642,7 +2708,7 @@ where
         let Some(outcome) = batch.next().await else {
             // The pipeline is empty and nothing is queued: record the last
             // completed requests before leaving.
-            if !spec.development_mode && completed_since_persist > 0 {
+            if !spec.development_mode && completed > 0 {
                 persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
             }
             break;
@@ -2851,9 +2917,11 @@ where
                 }
             }
         }
-        completed_since_persist += 1;
-        if !spec.development_mode && completed_since_persist >= spec.concurrency.max(1) {
-            completed_since_persist = 0;
+        completed += 1;
+        // Upstream saves on a timer (`_is_checkpoint_time`), not once per batch
+        // of completed requests.
+        if !spec.development_mode && checkpoint_due(spec, last_checkpoint.elapsed()) {
+            last_checkpoint = Instant::now();
             persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
         }
         if control.force_stop() {
@@ -4514,5 +4582,94 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// Upstream `Spider.__init__(interval=300.0)` and
+    /// `CrawlerEngine._is_checkpoint_time`: the periodic save needs a crawldir,
+    /// a positive interval, and enough elapsed time.
+    #[test]
+    fn the_checkpoint_interval_defaults_to_300_and_0_disables_it() {
+        let spec = CrawlSpec::default();
+        assert_eq!(spec.checkpoint_interval_secs, 300.0);
+        assert_eq!(spec.logging_level, SpiderLogLevel::Debug);
+        assert_eq!(spec.logging_format, DEFAULT_LOGGING_FORMAT);
+
+        let checkpointed = CrawlSpec {
+            crawldir: Some(PathBuf::from("/tmp/rustscrapling-interval-test")),
+            ..CrawlSpec::default()
+        };
+        assert!(!checkpoint_due(&checkpointed, Duration::from_secs(299)));
+        assert!(checkpoint_due(&checkpointed, Duration::from_secs(300)));
+        assert!(checkpoint_due(&checkpointed, Duration::from_secs(301)));
+
+        // Upstream `interval == 0` turns the periodic save off entirely.
+        let off = CrawlSpec {
+            checkpoint_interval_secs: 0.0,
+            ..checkpointed.clone()
+        };
+        assert!(!checkpoint_due(&off, Duration::from_secs(100_000)));
+
+        // Without a crawldir the checkpoint system is disabled.
+        let no_dir = CrawlSpec {
+            checkpoint_interval_secs: 1.0,
+            ..CrawlSpec::default()
+        };
+        assert!(!checkpoint_due(&no_dir, Duration::from_secs(100)));
+
+        // A negative or non-finite interval is refused, like upstream
+        // `CheckpointManager.__init__`.
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            let spec = CrawlSpec {
+                start_urls: vec!["https://example.org/".into()],
+                checkpoint_interval_secs: invalid,
+                ..CrawlSpec::default()
+            };
+            let error = spec.validate().unwrap_err();
+            assert!(
+                error.contains("Checkpoints interval must be equal or greater than 0."),
+                "{error}"
+            );
+        }
+        // A specification able to save periodically passes validation.
+        let spec = CrawlSpec {
+            start_urls: vec!["https://example.org/".into()],
+            checkpoint_interval_secs: 0.0,
+            ..CrawlSpec::default()
+        };
+        assert!(spec.validate().is_ok());
+    }
+
+    /// A `logging_format` upstream's `Formatter` would reject cannot be
+    /// configured, and the interval is not part of the checkpoint identity.
+    #[test]
+    fn logging_settings_are_validated_and_stay_out_of_the_spec_hash() {
+        let spec = CrawlSpec {
+            start_urls: vec!["https://example.org/".into()],
+            logging_format: "%(process)d %(message)s".into(),
+            ..CrawlSpec::default()
+        };
+        let error = spec.validate().unwrap_err();
+        assert!(error.contains("invalid logging configuration"), "{error}");
+
+        let baseline = CrawlSpec {
+            start_urls: vec!["https://example.org/".into()],
+            ..CrawlSpec::default()
+        };
+        let changed = CrawlSpec {
+            checkpoint_interval_secs: 1.0,
+            logging_level: SpiderLogLevel::Error,
+            logging_format: "%(message)s".into(),
+            logging_date_format: "%Y/%m/%d %H:%M:%S".into(),
+            log_file: Some(PathBuf::from("/tmp/spider.log")),
+            ..baseline.clone()
+        };
+        assert_eq!(spec_hash(&baseline).unwrap(), spec_hash(&changed).unwrap());
+        // Reading a specification still takes the settings from TOML.
+        let parsed = CrawlSpec::from_toml(
+            "start_urls = [\"https://example.org/\"]\ncheckpoint_interval_secs = 0.0\nlogging_level = \"warning\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.checkpoint_interval_secs, 0.0);
+        assert_eq!(parsed.logging_level, SpiderLogLevel::Warning);
     }
 }

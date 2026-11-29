@@ -23,7 +23,7 @@ use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
 
 use crate::browser_state;
-use crate::session_manager::{AddOptions, SessionManager};
+use crate::session_manager::{AddOptions, SessionLifecycle, SessionManager};
 use crate::validate::{self, ConfigModel};
 
 #[derive(Debug)]
@@ -311,6 +311,23 @@ struct InternalAddressPolicy;
 impl rustscrapling_browser::AddressPolicy for InternalAddressPolicy {
     fn is_internal(&self, address: std::net::IpAddr) -> bool {
         rustscrapling_http::is_internal_address(address)
+    }
+}
+
+/// Upstream reads `session._is_alive` and starts with
+/// `await session.__aenter__()`.
+///
+/// The MCP backend hands a session its engine when the tool opens it
+/// (`browser_open` launches the browser, `open_request_session` builds the
+/// client), and only then registers it, so a registered session is alive by
+/// construction and there is nothing left for `start()` to launch.
+impl SessionLifecycle for Arc<Mutex<Session>> {
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -633,6 +650,28 @@ impl RuntimeBackend {
         Ok(structured(
             json!({"session_id":id,"message":format!("Session '{id}' closed successfully.")}),
         ))
+    }
+
+    /// Upstream `SessionManager.start()`: start every registration that is not
+    /// `lazy` and not alive, once, and report what was started and deferred.
+    ///
+    /// The MCP tool set creates a session's engine in `browser_open` /
+    /// `open_request_session`, before `add_session` registers it, so every
+    /// registration already reports alive and `started` stays empty. The
+    /// deferral upstream expresses with `lazy` lives in the spider-side
+    /// `SessionSet`, which builds a session on `start` or on its first request.
+    pub async fn start_sessions(&self) -> Outcome {
+        let report = self
+            .sessions
+            .lock()
+            .await
+            .start()
+            .map_err(|error| BackendError::new("session_start_failed", error.to_string()))?;
+        Ok(structured(json!({
+            "started": report.started,
+            "deferred": report.deferred,
+            "is_started": true,
+        })))
     }
 
     /// Upstream `SessionManager.close()`: close every registered session and

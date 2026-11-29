@@ -285,20 +285,57 @@ pub fn configured_sessions(
     Ok(manager)
 }
 
+/// What `SessionSet::start` did, the Rust counterpart of the loop in upstream
+/// `SessionManager.start()`: the sessions it started and the `lazy` ones it
+/// left for their first request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStartReport {
+    /// Registrations whose fetcher was built by this call.
+    pub started: Vec<String>,
+    /// `lazy` registrations the call skipped.
+    pub deferred: Vec<String>,
+}
+
+type SessionFactory = dyn Fn(&str, SessionSpec) -> Result<Arc<dyn Fetcher>, String> + Send + Sync;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Routes every request to the fetcher registered under the session id, like
 /// upstream `SessionManager.fetch`.
 ///
 /// `request.sid` wins; an empty `sid` uses the default session. An unknown
 /// `sid` fails with [`SpiderFetchError::UnknownSession`] instead of silently
 /// falling back, because upstream raises too.
+///
+/// Upstream keeps session *objects* and starts them with `__aenter__`; this set
+/// keeps either already built fetchers ([`SessionSet::new`]) or a factory plus
+/// the registered [`SessionSpec`]s ([`SessionSet::build`]). Building a fetcher
+/// is the Rust form of starting one, so the timing matches upstream:
+///
+/// * [`SessionSet::start`] builds every non-`lazy` registration once
+///   (upstream `SessionManager.start`),
+/// * a `lazy` registration is built when its first request arrives (upstream
+///   `SessionManager.fetch`'s `if sid in self._lazy_sessions and not
+///   session._is_alive`),
+/// * both are idempotent and thread-safe: a fetcher is built at most once.
 pub struct SessionSet {
     default_session_id: String,
-    sessions: Vec<(String, Arc<dyn Fetcher>)>,
+    /// Registration order, with the spec a factory builds from.
+    registrations: Vec<(String, SessionSpec)>,
+    lazy: Vec<String>,
+    built: Mutex<BTreeMap<String, Arc<dyn Fetcher>>>,
+    factory: Option<Arc<SessionFactory>>,
+    started: Mutex<bool>,
     counts: Arc<Mutex<BTreeMap<String, usize>>>,
 }
 
 impl SessionSet {
-    /// Build from already constructed fetchers, keeping insertion order.
+    /// Build from already constructed fetchers, keeping insertion order. The
+    /// fetchers are ready to use, so `start` has nothing left to start.
     pub fn new(
         sessions: Vec<(String, Arc<dyn Fetcher>)>,
         default_session_id: impl Into<String>,
@@ -310,31 +347,56 @@ impl SessionSet {
                 available: sessions.into_iter().map(|(id, _)| id).collect(),
             });
         }
+        let mut built = BTreeMap::new();
+        let mut registrations = Vec::with_capacity(sessions.len());
+        for (id, fetcher) in sessions {
+            built.insert(id.clone(), fetcher);
+            // No factory, so the spec is never used; the kind is only a label.
+            registrations.push((id, SessionSpec::static_session()));
+        }
         Ok(Self {
             default_session_id,
-            sessions,
+            registrations,
+            lazy: Vec::new(),
+            built: Mutex::new(built),
+            factory: None,
+            started: Mutex::new(false),
             counts: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
-    /// Build one fetcher per [`SessionSpec`] with a platform factory. The
+    /// Register one fetcher per [`SessionSpec`] with a platform factory. The
     /// factory receives the registered id and the session type, so a caller can
     /// construct a static or browser engine (or a deterministic mock in tests).
-    pub fn build<F>(manager: &SessionManager<SessionSpec>, mut build: F) -> Result<Self, String>
+    ///
+    /// Nothing is constructed here: upstream's `SessionManager.start` (or the
+    /// first request for a `lazy` session) decides when a session starts.
+    pub fn build<F>(manager: &SessionManager<SessionSpec>, factory: F) -> Result<Self, String>
     where
-        F: FnMut(&str, SessionSpec) -> Result<Arc<dyn Fetcher>, String>,
+        F: Fn(&str, SessionSpec) -> Result<Arc<dyn Fetcher>, String> + Send + Sync + 'static,
     {
         let default_session_id = manager
             .default_session_id()
             .map_err(|error| error.to_string())?
             .to_owned();
-        let mut sessions = Vec::with_capacity(manager.len());
+        let mut registrations = Vec::with_capacity(manager.len());
+        let mut lazy = Vec::new();
         for (id, spec) in manager.iter() {
-            let fetcher =
-                build(id, *spec).map_err(|error| format!("building session '{id}': {error}"))?;
-            sessions.push((id.to_owned(), fetcher));
+            if manager.is_lazy(id) {
+                lazy.push(id.to_owned());
+            }
+            registrations.push((id.to_owned(), *spec));
         }
-        Self::new(sessions, default_session_id).map_err(|error| error.to_string())
+        let factory: Arc<SessionFactory> = Arc::new(factory);
+        Ok(Self {
+            default_session_id,
+            registrations,
+            lazy,
+            built: Mutex::new(BTreeMap::new()),
+            factory: Some(factory),
+            started: Mutex::new(false),
+            counts: Arc::new(Mutex::new(BTreeMap::new())),
+        })
     }
 
     pub fn default_session_id(&self) -> &str {
@@ -342,30 +404,99 @@ impl SessionSet {
     }
 
     pub fn session_ids(&self) -> Vec<String> {
-        self.sessions.iter().map(|(id, _)| id.clone()).collect()
+        self.registrations
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Whether the registration asked for `lazy=True` (upstream
+    /// `_lazy_sessions`).
+    pub fn is_lazy(&self, id: &str) -> bool {
+        self.lazy.iter().any(|lazy| lazy == id)
+    }
+
+    /// Session ids whose fetcher has been built (started).
+    pub fn started_sessions(&self) -> Vec<String> {
+        lock(&self.built).keys().cloned().collect()
+    }
+
+    /// Whether [`SessionSet::start`] ran to completion.
+    pub fn is_started(&self) -> bool {
+        *lock(&self.started)
+    }
+
+    /// Upstream `SessionManager.start`: start every session that is not `lazy`
+    /// and not running yet, once. A second call does nothing.
+    ///
+    /// A factory failure is reported as [`SpiderFetchError::Backend`] because
+    /// upstream propagates the exception out of `start()` the same way.
+    pub fn start(&self) -> Result<SessionStartReport, SpiderFetchError> {
+        let mut started = lock(&self.started);
+        if *started {
+            return Ok(SessionStartReport::default());
+        }
+        let mut report = SessionStartReport {
+            started: Vec::new(),
+            deferred: self.lazy.clone(),
+        };
+        for (id, _) in &self.registrations {
+            // Drop the guard before `build_one` takes it again.
+            let already_built = lock(&self.built).contains_key(id);
+            if self.is_lazy(id) || already_built {
+                continue;
+            }
+            self.build_one(id)?;
+            report.started.push(id.clone());
+        }
+        *started = true;
+        Ok(report)
     }
 
     /// Requests dispatched per session id. The crawl engine reports the same
     /// numbers through `CrawlSummary::sessions_requests_count`, which is the
     /// authoritative counter for a run.
     pub fn request_counts(&self) -> BTreeMap<String, usize> {
-        match self.counts.lock() {
-            Ok(counts) => counts.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        lock(&self.counts).clone()
     }
 
-    fn session_for(&self, sid: &str) -> Result<&Arc<dyn Fetcher>, SpiderFetchError> {
+    fn build_one(&self, id: &str) -> Result<Arc<dyn Fetcher>, SpiderFetchError> {
+        let Some(factory) = &self.factory else {
+            return Err(SpiderFetchError::UnknownSession(id.to_owned()));
+        };
+        let Some(spec) = self
+            .registrations
+            .iter()
+            .find(|(name, _)| name == id)
+            .map(|(_, spec)| spec)
+        else {
+            return Err(SpiderFetchError::UnknownSession(id.to_owned()));
+        };
+        let mut built = lock(&self.built);
+        // Another thread may have started the same session meanwhile.
+        if let Some(fetcher) = built.get(id) {
+            return Ok(Arc::clone(fetcher));
+        }
+        let fetcher = factory(id, *spec).map_err(SpiderFetchError::Backend)?;
+        built.insert(id.to_owned(), Arc::clone(&fetcher));
+        Ok(fetcher)
+    }
+
+    fn session_for(&self, sid: &str) -> Result<Arc<dyn Fetcher>, SpiderFetchError> {
         let id = if sid.is_empty() {
             self.default_session_id.as_str()
         } else {
             sid
         };
-        self.sessions
-            .iter()
-            .find(|(name, _)| name == id)
-            .map(|(_, fetcher)| fetcher)
-            .ok_or_else(|| SpiderFetchError::UnknownSession(id.to_owned()))
+        if !self.registrations.iter().any(|(name, _)| name == id) {
+            return Err(SpiderFetchError::UnknownSession(id.to_owned()));
+        }
+        // Upstream `fetch` starts a `lazy` session on its first request; an
+        // already constructed set answers from `built`.
+        if let Some(fetcher) = lock(&self.built).get(id) {
+            return Ok(Arc::clone(fetcher));
+        }
+        self.build_one(id)
     }
 
     fn record(&self, sid: &str) {
@@ -374,10 +505,7 @@ impl SessionSet {
         } else {
             sid.to_owned()
         };
-        let mut counts = match self.counts.lock() {
-            Ok(counts) => counts,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut counts = lock(&self.counts);
         *counts.entry(id).or_insert(0) += 1;
     }
 }

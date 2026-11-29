@@ -21,7 +21,9 @@ pub mod http_transport;
 pub mod session_manager;
 mod validate;
 pub use backend::{BackendError, CallLimits, NetworkPolicy, RuntimeBackend};
-pub use session_manager::{AddOptions, SessionManager, SessionManagerError, StartReport};
+pub use session_manager::{
+    AddOptions, SessionLifecycle, SessionManager, SessionManagerError, StartReport,
+};
 
 /// Tool definitions: the pinned upstream server's live `tools/list` catalog
 /// (title, description, input/output JSON Schema and annotations), stored
