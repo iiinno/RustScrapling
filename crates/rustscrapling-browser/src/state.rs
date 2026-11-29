@@ -431,9 +431,11 @@ pub async fn read_state_file(path: &Path) -> Result<BrowserState, BrowserError> 
     }
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
+    // `tokio::fs::OpenOptions` has Unix-inherent `custom_flags`/`mode`;
+    // importing `std::os::unix::fs::OpenOptionsExt` as well is unused (clippy
+    // `-D unused-imports` under rustc 1.100.1).
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc_o_nofollow());
     }
     let file = options
@@ -474,7 +476,6 @@ pub async fn write_state_file(path: &Path, state: &BrowserState) -> Result<(), B
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options
