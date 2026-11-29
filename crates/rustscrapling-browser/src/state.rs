@@ -60,7 +60,8 @@ pub struct BrowserOriginState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_storage: Vec<LocalStorageItem>,
     /// Playwright `OriginState.indexedDB`: databases, object stores and records.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// `rename_all = "camelCase"` would spell this `indexedDb`.
+    #[serde(rename = "indexedDB", default, skip_serializing_if = "Vec::is_empty")]
     pub indexed_db: Vec<Value>,
 }
 

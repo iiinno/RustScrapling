@@ -554,7 +554,9 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
     let handler = RustScraplingMcp::default();
 
     // Write a token and an IndexedDB record at one origin.
-    const SEED: &str = "async marker => {
+    // `browser_evaluate` takes a JSON object as `arg` (upstream's contract).
+    const SEED: &str = "async arg => {
+        const marker = arg.marker;
         localStorage.setItem('token', marker);
         await new Promise((resolve, reject) => {
             const open = indexedDB.open('auth', 1);
@@ -604,7 +606,7 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
         let seeded = call(
             &handler,
             "browser_evaluate",
-            json!({"session_id": "state-multi", "expression": SEED, "arg": marker}),
+            json!({"session_id": "state-multi", "expression": SEED, "arg": {"marker": marker}}),
         )
         .await;
         assert_eq!(seeded.is_error, Some(false), "{seeded:?}");
