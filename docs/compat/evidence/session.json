@@ -19,13 +19,15 @@
     {
       "kind": "method",
       "id": "StealthySession.start",
-      "level": "partial",
-      "rust": "BrowserClient::launch / launch_obscura / connect + open_page",
+      "level": "verified",
+      "rust": "BrowserClient::launch / launch_obscura / connect + open_page + RuntimeBackend::reject_registered_session_id（二重 start 拒否）",
       "tests": [
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
-        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url"
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_rejects_a_duplicate_session_before_launching_a_second_browser",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_after_close_session_starts_a_new_session"
       ],
-      "notes": "ブラウザ起動・接続とページ生成は同等。Rust は persistent context を持たず client ごとに使い捨て profile を使う。二重 start の RuntimeError に相当する状態は無い(開始メソッド自体が無い)。"
+      "notes": "上流の同期 `start()`（`_stealth.py:84-113`）の写像で、内容は `AsyncStealthySession.start` と同じ。起動・接続・ページ生成は同等、二重 start はブラウザ起動前の `duplicate_session` として拒否し、close 後の同 ID 再 open は成功する。persistent context は持たず（D-010）、`_is_alive` ゲートはセッション表の登録有無で表す。差分は `AsyncStealthySession.start` と同じ（close 後の fetch が `session_not_found` になる）。"
     },
     {
       "kind": "method",
@@ -53,12 +55,14 @@
     {
       "kind": "method",
       "id": "AsyncStealthySession.start",
-      "level": "partial",
-      "rust": "BrowserClient::launch / launch_obscura / connect + open_page",
+      "level": "verified",
+      "rust": "BrowserClient::launch / launch_obscura / connect + open_page + RuntimeBackend::reject_registered_session_id（二重 start 拒否）",
       "tests": [
-        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page"
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_rejects_a_duplicate_session_before_launching_a_second_browser",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_after_close_session_starts_a_new_session"
       ],
-      "notes": "StealthySession.start と同じく起動・接続は同等。非同期専用の開始状態や二重 start ガードは持たない。"
+      "notes": "上流 `start()` は未起動なら playwright を起こしてコンテキストを作り `_is_alive=True`、起動済みならブラウザに触れず `RuntimeError(\"Session has been already started\")`。Rust は構築時に接続とページ生成まで行うので、MCP のセッション表（`SessionManager` の登録）を開始状態として写像した。同じ `session_id` の 2 回目の `browser_open` はブラウザ起動前に `duplicate_session` で拒否され、CDP 接続は増えない（接続数を数えるモックで固定）。`close_session` は登録を外すので、同じ ID で再び `browser_open` でき（上流の close 後 start）、その新セッションから fetch できる。差分: 上流 `close()` はオブジェクトを残して `_is_alive=False` にし、以後の fetch は `RuntimeError(\"Context manager has been closed\")` になるが、Rust は登録を削除するため以後の fetch は `session_not_found`。persistent context を持たず使い捨て profile を使う点は D-010 のとおり。Rust は非同期実装のみなので `StealthySession.start` と同じ実装・同じ試験に写像される。"
     },
     {
       "kind": "method",
@@ -246,24 +250,34 @@
     {
       "kind": "module_function",
       "id": "scrapling.engines._browsers._validators.validate_fetch",
-      "level": "partial",
-      "rust": "MCP fetch_on_page / open_configured_page の引数検証、PageSettings",
+      "level": "verified",
+      "rust": "crates/rustscrapling-mcp/src/validate.rs::validate_fetch（browser_fetch の入口）+ fetch_on_page の上書き適用",
       "tests": [
-        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
-        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_rejects_the_timezone_obscura_ignores"
+        "crates/rustscrapling-mcp/src/validate.rs::every_model_field_accepts_its_upstream_value_and_refuses_the_wrong_type",
+        "crates/rustscrapling-mcp/src/validate.rs::unknown_keys_are_ignored_like_msgspec_and_removed_options_are_refused",
+        "crates/rustscrapling-mcp/src/validate.rs::solve_cloudflare_raises_the_request_timeout_to_sixty_seconds",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::the_removed_capture_xhr_option_is_refused_by_name",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::out_of_range_config_values_are_refused_before_the_browser",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
       ],
-      "notes": "fetch 上書きの検証とセッション既定へのフォールバックは実装。msgspec の型モデルは無く、未知キーや capture_xhr の除去エラーは再現していない。"
+      "notes": "上流 `validate_fetch(method_kwargs, session, model)` の写像。上流の規則は (1) `capture_xhr` の即時 TypeError、(2) 呼び出しが上書きしたキーだけを `StealthConfig` で検証し、残りはセッションの値を使うこと。Rust は `browser_fetch` の入口で、渡されたキーだけを 39 フィールドの表で検証し（検証しないキーはページに残るセッション設定がそのまま効く）、`capture_xhr` は上流と同じ文面 `capture_xhr was removed; use record_requests=True and session.network.` で拒否する。値が `false` でも拒否する（上流はキーの存在だけを見る）。`StealthConfig.__post_init__` の `solve_cloudflare` 時 60 秒下限も適用し、ナビゲーション timeout に反映する。上流 MCP は `browser_fetch` の全 12 キーを既定値込みで渡すため、既定値はセッション値ではなくスキーマ既定が使われる（Rust も同じ）。"
     },
     {
       "kind": "module_function",
       "id": "scrapling.engines._browsers._validators.validate",
-      "level": "partial",
-      "rust": "PageSettings 適用時の timezone/locale/cookie/header 検証 + MCP 引数検証",
+      "level": "verified",
+      "rust": "crates/rustscrapling-mcp/src/validate.rs::validate（browser_open / browser_fetch_once の入口）+ PageSettings 適用時の timezone/locale/cookie 検証",
       "tests": [
-        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::timezone_override_is_verified_against_the_page",
+        "crates/rustscrapling-mcp/src/validate.rs::the_field_table_is_the_pinned_upstream_model",
+        "crates/rustscrapling-mcp/src/validate.rs::every_model_field_accepts_its_upstream_value_and_refuses_the_wrong_type",
+        "crates/rustscrapling-mcp/src/validate.rs::field_ranges_match_the_pinned_msgspec_annotations",
+        "crates/rustscrapling-mcp/src/validate.rs::cookies_and_proxies_keep_their_upstream_shapes",
+        "crates/rustscrapling-mcp/src/validate.rs::optional_fields_accept_null_but_required_fields_do_not",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::the_removed_capture_xhr_option_is_refused_by_name",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::out_of_range_config_values_are_refused_before_the_browser",
         "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
       ],
-      "notes": "不正な timezone/locale/cookie/sameSite/blocked_domains は typed error。範囲・型の msgspec 相当(max_pages 1..50 等)はフィールドごとに実装しており、1つの汎用 validate 関数には集約していない。"
+      "notes": "上流 `validate(params, model)` の写像。msgspec モデルの代わりに pin の `PlaywrightConfig` 35 + `StealthConfig` 4 の全 39 フィールドを型・範囲・null 可否の表で持ち、`browser_open` / `browser_fetch_once` の入口で同じ受理・拒否（`invalid_arguments`、文面は上流の `Invalid argument type: ...` 接頭辞）を適用する。`max_pages` 1..50、`retries` 1..10、`max_recorded_requests` ≥1、`wait`/`timeout`/`retry_delay` ≥0、`wait_selector_state` は attached/detached/hidden/visible、`cookies` は `SetCookieParam` の形、`proxy` は URL・文字列辞書・文字列タプル、未知キーは msgspec 同様に無視する。`page_action`/`page_setup`/`proxy_rotator` は Python callable / `ProxyRotator` で MCP から表現できないため `unsupported_option` として名前を返す。`__post_init__` のうち `block_ads` の広告ドメイン併合は `rustscrapling_browser::resolve_blocked_domains`、`cdp_url` のスキームは `check_cdp_endpoint`、`init_script`/`executable_path` の実在検査は起動時の型付きエラーが担う。上流 MCP のツール引数に無いキー（`max_pages`、`init_script`、`page_action` 等 9 kwarg を含む）は、Rust では `tools.json` の入力スキーマに無いため `unknown argument` として型付きで拒否し、黙って無視しない。"
     },
     {
       "kind": "module_function",
