@@ -783,15 +783,20 @@ async fn a_token_guard_requires_its_own_credential() {
                 leak.address.port()
             ),
         ] {
+            let target_line = target.lines().next().unwrap_or_default().to_owned();
             let mut stream = TcpStream::connect(("127.0.0.1", proxy.port()))
                 .await
                 .unwrap();
             stream.write_all(target.as_bytes()).await.unwrap();
             let response = read_head(&mut stream).await;
-            assert_eq!(status_of(&response), 407, "{response}");
+            assert_eq!(
+                status_of(&response),
+                407,
+                "unauthenticated case {header:?} → {target_line}: {response}"
+            );
             assert!(
                 response.contains("Proxy-Authenticate: Basic"),
-                "a 407 has to challenge: {response}"
+                "a 407 has to challenge ({header:?} → {target_line}): {response}"
             );
         }
     }

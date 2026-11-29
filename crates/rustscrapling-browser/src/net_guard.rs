@@ -461,8 +461,18 @@ impl NetGuard {
     async fn serve(self: Arc<Self>, mut stream: TcpStream, limits: RelayLimits) {
         // Linux loopback is shared by every user of the host: only the uid
         // that owns the guard may use it. Unforgeable, and checked before the
-        // request is even read.
-        if !peer_is_same_user(&stream) {
+        // request is even read. `/proc/net/tcp` is generated per read and a
+        // heavily loaded runner can transiently fail to report a just-accepted
+        // socket, so the lookup is re-read a bounded number of times before
+        // the gate closes: fail-closed stands, transient table misses do not.
+        let mut same_user = peer_is_same_user(&stream);
+        let mut uid_lookups = 0;
+        while !same_user && uid_lookups < 3 {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            uid_lookups += 1;
+            same_user = peer_is_same_user(&stream);
+        }
+        if !same_user {
             respond(&mut stream, 403).await;
             return;
         }
