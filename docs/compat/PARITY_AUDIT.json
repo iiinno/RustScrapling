@@ -4296,7 +4296,7 @@
         },
         {
           "crate": "rustscrapling-spider",
-          "line": 556,
+          "line": 558,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/logging.rs"
         }
