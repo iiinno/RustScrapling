@@ -1896,9 +1896,7 @@ impl RuntimeBackend {
         // buffer so repeated MCP reads never assign new IDs to the same event.
         network.append(page.take_network().await)?;
         let matches = |r: &NetworkRecord| {
-            pattern
-                .as_ref()
-                .is_none_or(|p| p.is_match(r.filter_url()))
+            pattern.as_ref().is_none_or(|p| p.is_match(r.filter_url()))
                 && (include_static
                     || r.status.is_some_and(|status| status >= 400)
                     || r.resource_type.as_deref() == Some("XHR")

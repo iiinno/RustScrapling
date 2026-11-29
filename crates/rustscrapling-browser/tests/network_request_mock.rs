@@ -86,7 +86,12 @@ async fn request_headers_and_bodies_are_captured_redacted_and_never_leak_urls() 
                             "X-Api-Key":"private-key"
                         }}),
                     ),
-                    received("document", "Document", "http://example.test/home?token=raw-secret", "text/html"),
+                    received(
+                        "document",
+                        "Document",
+                        "http://example.test/home?token=raw-secret",
+                        "text/html",
+                    ),
                     sent(
                         "api-json",
                         "http://example.test/api/1?token=raw-secret",
@@ -98,7 +103,12 @@ async fn request_headers_and_bodies_are_captured_redacted_and_never_leak_urls() 
                         "postData":"{\"user\":\"safe\",\"access_token\":\"raw-secret\",\"note\":\"Bearer hidden\"}"
                         }),
                     ),
-                    received("api-json", "XHR", "http://example.test/api/1?token=raw-secret", "application/json"),
+                    received(
+                        "api-json",
+                        "XHR",
+                        "http://example.test/api/1?token=raw-secret",
+                        "application/json",
+                    ),
                     finished("api-json"),
                     sent(
                         "form",
@@ -119,7 +129,12 @@ async fn request_headers_and_bodies_are_captured_redacted_and_never_leak_urls() 
                         },"hasPostData":true
                         }),
                     ),
-                    received("upload", "Fetch", "http://example.test/upload", "application/json"),
+                    received(
+                        "upload",
+                        "Fetch",
+                        "http://example.test/upload",
+                        "application/json",
+                    ),
                     finished("upload"),
                     sent(
                         "binary",
