@@ -529,7 +529,9 @@ impl NetworkCapture {
             return;
         };
         self.request_bytes = self.request_bytes.saturating_sub(body.len());
-        if self.recorded_request_body_bytes().saturating_add(body.len())
+        if self
+            .recorded_request_body_bytes()
+            .saturating_add(body.len())
             > MAX_NETWORK_TOTAL_BODY_BYTES
         {
             return;
@@ -568,7 +570,9 @@ impl NetworkCapture {
     /// Attach a body fetched with `Network.getRequestPostData` to the ring and
     /// to the record the response already produced.
     fn store_request_body(&mut self, id: &str, body: String) {
-        let fits = self.recorded_request_body_bytes().saturating_add(body.len())
+        let fits = self
+            .recorded_request_body_bytes()
+            .saturating_add(body.len())
             <= MAX_NETWORK_TOTAL_BODY_BYTES;
         let stored = self
             .requests
@@ -2290,11 +2294,7 @@ impl BrowserPage {
         // flags them with `hasPostData`. Upstream's Playwright request always
         // carries the buffer, so ask CDP for it; a transport that does not
         // implement the command simply leaves the body absent.
-        let pending = self
-            .network
-            .lock()
-            .await
-            .take_pending_request_bodies();
+        let pending = self.network.lock().await.take_pending_request_bodies();
         for id in pending {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -3577,7 +3577,10 @@ mod tests {
             sanitized_request_body("Bearer secret", Some("text/plain")),
             None
         );
-        assert_eq!(sanitized_request_body(r#"{"a":1}"#, Some("image/png")), None);
+        assert_eq!(
+            sanitized_request_body(r#"{"a":1}"#, Some("image/png")),
+            None
+        );
         assert_eq!(sanitized_request_body(r#"{"a":1}"#, None), None);
         assert_eq!(
             sanitized_request_body(&"a".repeat(MAX_NETWORK_BODY_BYTES + 1), Some("text/plain")),
@@ -3599,7 +3602,9 @@ mod tests {
             record.filter_url(),
             "http://user:password@example.test/api/list?token=raw-secret#fragment"
         );
-        assert!(!serde_json::to_string(&record).unwrap().contains("raw-secret"));
+        assert!(!serde_json::to_string(&record)
+            .unwrap()
+            .contains("raw-secret"));
         assert!(!format!("{record:?}").contains("raw-secret"));
         // Anything that is not an absolute http(s) URL filters on the redacted
         // value, so a data: URL can never grow the record.
