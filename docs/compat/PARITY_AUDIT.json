@@ -5148,7 +5148,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 150,
+          "line": 184,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/content.rs"
         },
@@ -8118,7 +8118,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 150,
+          "line": 184,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/content.rs"
         },
@@ -9829,7 +9829,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 150,
+          "line": 184,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/content.rs"
         },
