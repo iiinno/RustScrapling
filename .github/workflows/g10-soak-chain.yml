@@ -139,6 +139,7 @@ jobs:
     with:
       index: "2"
       total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-1
       segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
       sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
       restart_every: ${{ needs.preflight.outputs.restart_every }}
@@ -150,6 +151,7 @@ jobs:
     with:
       index: "3"
       total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-2
       segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
       sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
       restart_every: ${{ needs.preflight.outputs.restart_every }}
@@ -161,6 +163,7 @@ jobs:
     with:
       index: "4"
       total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-3
       segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
       sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
       restart_every: ${{ needs.preflight.outputs.restart_every }}
@@ -172,6 +175,7 @@ jobs:
     with:
       index: "5"
       total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-4
       segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
       sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
       restart_every: ${{ needs.preflight.outputs.restart_every }}

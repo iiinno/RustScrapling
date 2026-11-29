@@ -15,6 +15,11 @@ on:
         description: "1始まりの段番号"
         type: string
         required: true
+      previous_artifact:
+        description: "前段の作業ディレクトリを入れたartifact名。段1は空"
+        type: string
+        required: false
+        default: ""
       total:
         description: "段数"
         type: string
@@ -68,12 +73,12 @@ jobs:
           echo "google-chrome: $(command -v google-chrome) ($(google-chrome --version 2>/dev/null || true))" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Restore the work directory carried by the previous segment
-        if: fromJSON(inputs.index) > 1
+        if: inputs.previous_artifact != ''
         uses: actions/download-artifact@v4
         with:
           # 見つからない場合は失敗させる。空の作業ディレクトリで黙って0から
           # やり直すと、24時間の連続性が壊れたことに気づけない。
-          name: g10-chain-work-${{ fromJSON(inputs.index) - 1 }}
+          name: ${{ inputs.previous_artifact }}
           path: work
       - name: Soak segment
         run: |
