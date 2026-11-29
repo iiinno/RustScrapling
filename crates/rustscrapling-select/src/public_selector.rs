@@ -78,8 +78,14 @@ type Result<T> = std::result::Result<T, PublicSelectorError>;
 /// It lives in this crate, and is implemented by `rustscrapling-adaptive` for
 /// its SQLite storage, because that crate already depends on this one; making
 /// the select crate depend on the storage implementation would close a
-/// dependency cycle. Implementors only have to write the fingerprint
-/// upstream's `_StorageTools.element_to_dict` produces.
+/// dependency cycle. Implementors write the fingerprint upstream's
+/// `_StorageTools.element_to_dict` produces and run upstream's
+/// `relocate`/`retrieve` on it.
+///
+/// Upstream keeps only the storage object on the `Selector`, and `relocate`
+/// scores the tree itself; in Rust the scoring engine lives in
+/// `rustscrapling-adaptive`, which depends on this crate, so the whole
+/// adaptive surface rides in through this one injected object.
 pub trait AdaptiveStorage: std::fmt::Debug {
     /// Store the fingerprint of `element` (a node of `dom`) under
     /// `identifier`.
@@ -89,6 +95,32 @@ pub trait AdaptiveStorage: std::fmt::Debug {
         element: NodeId,
         identifier: &str,
     ) -> std::result::Result<(), String>;
+
+    /// Upstream `StorageSystemMixin.retrieve(identifier)`: the fingerprint
+    /// stored under `identifier` as the same JSON the storage row holds, or
+    /// `None` when the identifier is unknown.
+    fn retrieve_fingerprint(
+        &self,
+        identifier: &str,
+    ) -> std::result::Result<Option<String>, String>;
+
+    /// Upstream `_StorageTools.element_to_dict(element)` serialised: the
+    /// fingerprint of a DOM node, in the JSON form [`Self::relocate`] and
+    /// [`Self::retrieve_fingerprint`] exchange.
+    fn fingerprint_json(&self, dom: &Dom, element: NodeId) -> std::result::Result<String, String>;
+
+    /// Upstream `Selector.relocate`: score every element below `scope`
+    /// against `fingerprint` (the JSON of [`Self::fingerprint_json`] or
+    /// [`Self::retrieve_fingerprint`]) and return the nodes tied at the
+    /// highest score when that score reaches `percentage`; empty when it
+    /// does not.
+    fn relocate(
+        &self,
+        dom: &Dom,
+        scope: NodeId,
+        fingerprint: &str,
+        percentage: i64,
+    ) -> std::result::Result<Vec<NodeId>, String>;
 }
 
 /// The message upstream raises when adaptive features are off
@@ -104,6 +136,33 @@ pub struct Selector<'dom> {
     url: &'dom str,
     raw_body: RawBody<'dom>,
     storage: Option<&'dom dyn AdaptiveStorage>,
+}
+
+/// The upstream `relocate(element=...)` argument: a `Selector`, which covers
+/// the `HtmlElement` overload, or a fingerprint dict as the JSON
+/// [`Selector::retrieve`] returns.
+#[derive(Clone, Debug)]
+pub enum RelocateElement<'a> {
+    /// The element to relocate, from this or any other parsed page.
+    Element(&'a Selector<'a>),
+    /// The fingerprint of the element, as the JSON `retrieve` returns.
+    Dict(&'a str),
+}
+
+/// The element a `save`/`relocate` fingerprint describes: a text result is
+/// its parent element and an attribute result its owner element, as
+/// upstream's `save` reaches the parent before storing.
+fn adaptive_element(element: &Selector<'_>) -> Result<NodeId> {
+    match &element.node {
+        SelectionNode::Node(id) if element.is_text() => element
+            .dom
+            .parent(*id)
+            .ok_or_else(|| {
+                PublicSelectorError::Adaptive("the text node has no parent element".into())
+            }),
+        SelectionNode::Node(id) => Ok(*id),
+        SelectionNode::Attribute(owner, _) => Ok(*owner),
+    }
 }
 
 /// Read-only borrowed view of an element's attributes, in document order.
@@ -307,6 +366,16 @@ impl<'dom> Selector<'dom> {
         }
     }
 
+    /// The subtree `relocate` searches: upstream runs XPath `.//*` from the
+    /// selector's root, so an element or text node is its own scope (a text
+    /// node has no element descendants and scores nothing) and an attribute
+    /// result keeps its owner element as the root.
+    fn relocate_scope(&self) -> NodeId {
+        match &self.node {
+            SelectionNode::Node(id) => *id,
+            SelectionNode::Attribute(owner, _) => *owner,
+        }
+    }
     pub fn is_text(&self) -> bool {
         match &self.node {
             SelectionNode::Node(id) => self.dom.node(*id).kind == NodeKind::Text,
@@ -392,18 +461,74 @@ impl<'dom> Selector<'dom> {
                 ADAPTIVE_DISABLED_MESSAGE.into(),
             ));
         };
-        let node = match &element.node {
-            SelectionNode::Node(id) if element.is_text() => {
-                element.dom.parent(*id).ok_or_else(|| {
-                    PublicSelectorError::Adaptive("the text node has no parent element".into())
-                })?
-            }
-            SelectionNode::Node(id) => *id,
-            SelectionNode::Attribute(owner, _) => *owner,
-        };
+        let node = adaptive_element(element)?;
         storage
             .save_fingerprint(element.dom, node, identifier)
             .map_err(PublicSelectorError::Adaptive)
+    }
+
+    /// `Selector.retrieve`: the fingerprint stored under `identifier`.
+    ///
+    /// Upstream returns the stored `Dict[str, Any]`; Rust returns the same
+    /// mapping as the JSON the storage row holds (what [`Selector::relocate`]
+    /// takes as [`RelocateElement::Dict`]), or `None` for an unknown
+    /// identifier. Without an injected storage this is the same typed
+    /// `RuntimeError` message as upstream.
+    pub fn retrieve(&self, identifier: &str) -> Result<Option<String>> {
+        let Some(storage) = self.storage else {
+            return Err(PublicSelectorError::Adaptive(
+                ADAPTIVE_DISABLED_MESSAGE.into(),
+            ));
+        };
+        storage
+            .retrieve_fingerprint(identifier)
+            .map_err(PublicSelectorError::Adaptive)
+    }
+
+    /// `Selector.relocate`: search this page (the subtree below the selector)
+    /// for the element `fingerprint` describes, returning the elements tied
+    /// at the highest matching score when it reaches `percentage`.
+    ///
+    /// Upstream takes a `Dict`, an `HtmlElement` or a `Selector`, and the two
+    /// overloads only pick the return wrapper (`list` vs `Selectors`); Rust
+    /// expresses the input as [`RelocateElement`] and both overloads as the
+    /// one `Vec<Selector>` return. Upstream calls this with the default
+    /// `percentage=40`. Like `save`, the engine is the injected storage
+    /// object, so a selector without `with_storage` gets the typed
+    /// `RuntimeError` message instead of upstream's storage-free success.
+    pub fn relocate(&self, element: RelocateElement<'_>, percentage: i64) -> Result<Vec<Self>> {
+        let Some(storage) = self.storage else {
+            return Err(PublicSelectorError::Adaptive(
+                ADAPTIVE_DISABLED_MESSAGE.into(),
+            ));
+        };
+        let scope = self.relocate_scope();
+        match element {
+            RelocateElement::Dict(fingerprint) => self.relocate_with(storage, scope, fingerprint, percentage),
+            RelocateElement::Element(target) => {
+                let node = adaptive_element(target)?;
+                let fingerprint = storage
+                    .fingerprint_json(target.dom, node)
+                    .map_err(PublicSelectorError::Adaptive)?;
+                self.relocate_with(storage, scope, &fingerprint, percentage)
+            }
+        }
+    }
+
+    fn relocate_with(
+        &self,
+        storage: &'dom dyn AdaptiveStorage,
+        scope: NodeId,
+        fingerprint: &str,
+        percentage: i64,
+    ) -> Result<Vec<Self>> {
+        let nodes = storage
+            .relocate(self.dom, scope, fingerprint, percentage)
+            .map_err(PublicSelectorError::Adaptive)?;
+        Ok(nodes
+            .into_iter()
+            .map(|id| self.wrap(SelectionNode::Node(id)))
+            .collect())
     }
 
     pub fn has_class(&self, class_name: &str) -> bool {

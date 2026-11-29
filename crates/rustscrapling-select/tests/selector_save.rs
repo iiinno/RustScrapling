@@ -40,6 +40,25 @@ impl AdaptiveStorage for Recording {
             .push((element, identifier.to_owned()));
         Ok(())
     }
+
+    // The save tests never call the retrieve/relocate half of the trait.
+    fn retrieve_fingerprint(&self, _identifier: &str) -> Result<Option<String>, String> {
+        Err("not used in the save tests".to_owned())
+    }
+
+    fn fingerprint_json(&self, _dom: &Dom, _element: NodeId) -> Result<String, String> {
+        Err("not used in the save tests".to_owned())
+    }
+
+    fn relocate(
+        &self,
+        _dom: &Dom,
+        _scope: NodeId,
+        _fingerprint: &str,
+        _percentage: i64,
+    ) -> Result<Vec<NodeId>, String> {
+        Err("not used in the save tests".to_owned())
+    }
 }
 
 fn parse() -> Dom {

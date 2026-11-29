@@ -117,9 +117,9 @@ impl SqliteStorage {
     }
 }
 
-/// The implementation `Selector.save` reaches through
-/// `rustscrapling_select::AdaptiveStorage`; it writes the same row as
-/// `save_element`/`save_dict`.
+/// The implementation `Selector.save`/`retrieve`/`relocate` reach through
+/// `rustscrapling_select::AdaptiveStorage`; it writes and reads the same rows
+/// as `save_element`/`retrieve`.
 impl AdaptiveStorage for SqliteStorage {
     fn save_fingerprint(
         &self,
@@ -129,6 +129,31 @@ impl AdaptiveStorage for SqliteStorage {
     ) -> std::result::Result<(), String> {
         self.save_element(dom, element, identifier)
             .map_err(|error| error.to_string())
+    }
+
+    fn retrieve_fingerprint(
+        &self,
+        identifier: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        self.retrieve(identifier)
+            .map(|stored| stored.map(|dict| dict.to_json()))
+            .map_err(|error| error.to_string())
+    }
+
+    fn fingerprint_json(&self, dom: &Dom, element: NodeId) -> std::result::Result<String, String> {
+        Ok(element_to_dict(dom, element).to_json())
+    }
+
+    fn relocate(
+        &self,
+        dom: &Dom,
+        scope: NodeId,
+        fingerprint: &str,
+        percentage: i64,
+    ) -> std::result::Result<Vec<NodeId>, String> {
+        let dict = crate::dict::ElementDict::from_json(fingerprint)
+            .ok_or_else(|| "invalid element fingerprint JSON".to_string())?;
+        Ok(crate::scoring::relocate(dom, scope, &dict, percentage))
     }
 }
 
@@ -224,6 +249,77 @@ mod tests {
             .unwrap()
             .expect("stored dict");
         assert_eq!(through_storage.to_json(), through_selector.to_json());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `Selector.retrieve` and `Selector.relocate` reach this storage through
+    /// the same trait as `save`: retrieve returns the row's JSON, relocate
+    /// runs the scoring engine on it, and an Element target fingerprints the
+    /// element exactly like `save` does.
+    #[test]
+    fn selector_retrieve_and_relocate_reach_the_same_rows() {
+        use rustscrapling_select::{RelocateElement, Selector};
+
+        let path = std::env::temp_dir().join(format!(
+            "rustscrapling-storage-relocate-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let html = "<html><body><div><article class=\"product p2\" data-id=\"2\">\
+                    <h3><a href=\"/p/2\">Second</a></h3></article></div></body></html>";
+        let dom = parse_html(html, &CompatOptions::default()).unwrap();
+        let root = dom.document_element().unwrap();
+        let el = match css(&dom, root, "article").unwrap()[0] {
+            Selection::Element(id) => id,
+            _ => unreachable!(),
+        };
+        let storage = SqliteStorage::open(&path, Some("https://example.com/shop")).unwrap();
+        let page = Selector::new(&dom, root).unwrap().with_storage(&storage);
+        let article = Selector::new(&dom, el).unwrap();
+
+        page.save(&article, "prod").unwrap();
+
+        // retrieve returns the same JSON the row holds.
+        let stored = page.retrieve("prod").unwrap().expect("stored dict");
+        assert_eq!(stored, element_to_dict(&dom, el).to_json());
+        assert!(page.retrieve("missing").unwrap().is_none());
+
+        // relocate from the stored JSON finds the element again in the same
+        // tree, both from the dict and from the element itself.
+        let from_dict = page
+            .relocate(RelocateElement::Dict(&stored), 40)
+            .unwrap();
+        assert_eq!(from_dict.len(), 1);
+        assert_eq!(from_dict[0].element_id(), Some(el));
+
+        let from_element = page
+            .relocate(RelocateElement::Element(&article), 40)
+            .unwrap();
+        assert_eq!(from_element.len(), 1);
+        assert_eq!(from_element[0].element_id(), Some(el));
+
+        // Below the threshold nothing is returned, as upstream returns [].
+        assert!(page
+            .relocate(RelocateElement::Dict(&stored), 101)
+            .unwrap()
+            .is_empty());
+
+        // A changed page still relocates the saved element: drop the class
+        // and the id, keep the shape.
+        let changed_html = "<html><body><section><div><article data-x=\"9\">\
+                            <h3><a href=\"/p/2\">Second</a></h3></article></div></section></body></html>";
+        let changed = parse_html(changed_html, &CompatOptions::default()).unwrap();
+        let changed_page = Selector::new(&changed, changed.document_element().unwrap())
+            .unwrap()
+            .with_storage(&storage);
+        let matches = changed_page
+            .relocate(RelocateElement::Dict(&stored), 40)
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0]
+            .html_content()
+            .contains("<a href=\"/p/2\">Second</a>"));
 
         let _ = std::fs::remove_file(&path);
     }
