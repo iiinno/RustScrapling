@@ -216,15 +216,19 @@ async fn chrome_answers_a_proxy_challenge_with_the_launch_credentials() {
     let history = client.commands().await.join("\n");
     assert!(!history.contains(MARKER), "{history}");
     assert!(!history.contains(USER), "{history}");
+    // The document reached the proxy, and the retry carried the credential as
+    // `Proxy-Authorization` (base64, so the plaintext marker is in no head).
+    // The proxy is the browser's only egress here, so Chrome's own telemetry
+    // requests are in the log too; only the document is asserted.
     let heads = fixture.heads.lock().unwrap().clone();
+    let document = heads
+        .iter()
+        .find(|head| head.contains("GET http://proxy-auth-fixture.invalid/ HTTP/1.1"))
+        .expect("the document reached the proxy");
     assert!(
-        heads
-            .iter()
-            .all(|head| head.contains("proxy-auth-fixture.invalid")),
-        "every request reached the proxy in absolute form: {heads:?}"
+        document.contains("Proxy-Authorization: Basic "),
+        "{document:?}"
     );
-    // `Proxy-Authorization` is base64 on the wire, so the plaintext marker is
-    // in no request head at all.
     assert!(heads.iter().all(|head| !head.contains(MARKER)), "{heads:?}");
     let _ = page.close().await;
     let _ = client.shutdown().await;
