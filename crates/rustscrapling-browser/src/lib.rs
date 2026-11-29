@@ -144,8 +144,9 @@ impl Default for BrowserGetOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct NetworkRecord {
+    /// Redacted URL: userinfo, query and fragment are removed (D-035).
     pub url: String,
     /// HTTP method from `Network.requestWillBeSent`, when observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +155,20 @@ pub struct NetworkRecord {
     pub resource_type: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub failed: Option<String>,
+    /// Request-side headers from `Network.requestWillBeSent`. Upstream
+    /// `request.all_headers()` is complete; this keeps only names that never
+    /// carry a credential (`sanitized_request_headers`), so every record here
+    /// is partial and the MCP part reports that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    /// Text request body (`request.postData`), credential-redacted and bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// Raw URL kept only for `url_pattern` matching. Never serialized, never
+    /// printed: `NetworkRecord::filter_url` is the only reader.
+    #[serde(skip)]
+    filter_url: Option<FilterOnlyUrl>,
+
     /// CDP request identifier, scoped to this page's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -162,6 +177,43 @@ pub struct NetworkRecord {
     /// Small textual XHR/Fetch response, with sensitive JSON fields redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+}
+
+impl NetworkRecord {
+    /// The URL upstream matches `url_pattern` against: `NetworkRecorder.search`
+    /// runs the caller's regex over the raw `record.url`, which still carries
+    /// the query string. Rust's public `url` is redacted (D-035), so filtering
+    /// has to use the raw value and nothing else may.
+    pub fn filter_url(&self) -> &str {
+        self.filter_url
+            .as_ref()
+            .map_or(self.url.as_str(), |raw| raw.0.as_str())
+    }
+}
+
+/// Raw request URL, kept for `url_pattern` matching only. `Debug` and the
+/// serde representation never contain the value.
+#[derive(Clone, PartialEq, Eq)]
+struct FilterOnlyUrl(String);
+
+impl std::fmt::Debug for FilterOnlyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Keep the raw URL only when it is an absolute http(s) URL of bounded length.
+/// Anything else (data:, file:, oversized) is filtered on the redacted URL, so
+/// a pathological URL can never grow the record or the regex input.
+fn filter_only_url(raw: &str) -> Option<FilterOnlyUrl> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(FilterOnlyUrl(raw.to_owned()))
 }
 
 /// Upstream `max_recorded_requests` default (`_browsers/_validators.py`).
@@ -191,11 +243,24 @@ struct NetworkCapture {
     /// (some service-worker/early-hints navigations), matching the URL keeps
     /// the status for the caller.
     navigation_url: Option<String>,
-    /// Request methods by CDP request id, bounded like the record list.
-    methods: VecDeque<(String, String)>,
+    /// Request-side data by CDP request id, bounded like the record list.
+    requests: VecDeque<RecordedRequest>,
+    /// Bytes held by `requests` bodies, capped by `MAX_NETWORK_TOTAL_BODY_BYTES`.
+    request_bytes: usize,
+    /// Requests CDP flagged `hasPostData` without sending the body. Their body
+    /// is fetched with `Network.getRequestPostData` on the next refresh.
+    pending_request_bodies: VecDeque<String>,
     finished: HashSet<String>,
     sensitive: HashSet<String>,
     ready: VecDeque<String>,
+}
+
+/// Request-side data from `Network.requestWillBeSent`.
+struct RecordedRequest {
+    request_id: String,
+    method: Option<String>,
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
 }
 
 impl Default for NetworkCapture {
@@ -205,7 +270,9 @@ impl Default for NetworkCapture {
             max_records: UPSTREAM_MAX_RECORDED_REQUESTS,
             documents: VecDeque::new(),
             navigation_url: None,
-            methods: VecDeque::new(),
+            requests: VecDeque::new(),
+            request_bytes: 0,
+            pending_request_bodies: VecDeque::new(),
             finished: HashSet::new(),
             sensitive: HashSet::new(),
             ready: VecDeque::new(),
@@ -231,7 +298,9 @@ impl NetworkCapture {
         self.records.clear();
         self.documents.clear();
         self.navigation_url = None;
-        self.methods.clear();
+        self.requests.clear();
+        self.request_bytes = 0;
+        self.pending_request_bodies.clear();
         self.finished.clear();
         self.sensitive.clear();
         self.ready.clear();
@@ -245,17 +314,6 @@ impl NetworkCapture {
             .filter(|id| !id.is_empty() && id.len() <= 128);
         match event.method.as_str() {
             "Network.requestWillBeSent" => {
-                let method = event
-                    .params
-                    .pointer("/request/method")
-                    .and_then(Value::as_str)
-                    .filter(|method| method.len() <= 32);
-                if let (Some(id), Some(method)) = (id, method) {
-                    if self.methods.len() >= self.max_records.max(1) * 4 {
-                        self.methods.pop_front();
-                    }
-                    self.methods.push_back((id.to_owned(), method.to_owned()));
-                }
                 // A redirect names the next navigation URL before its
                 // response arrives.
                 if event.params.get("redirectResponse").is_some() {
@@ -264,6 +322,8 @@ impl NetworkCapture {
                         self.navigation_url = Some(redact_network_url(url));
                     }
                 }
+                let Some(id) = id else { return };
+                self.record_request(id, event.params.get("request"));
             }
             "Page.frameNavigated" => {
                 if event.params.pointer("/frame/parentId").is_none() {
@@ -312,13 +372,9 @@ impl NetworkCapture {
                     self.evict_oldest();
                 }
                 let mut record = record_network(event);
-                record.method = id.and_then(|id| {
-                    self.methods
-                        .iter()
-                        .rev()
-                        .find(|(request, _)| request == id)
-                        .map(|(_, method)| method.clone())
-                });
+                if let Some(id) = id {
+                    self.attach_request(id, &mut record);
+                }
                 let navigation_response = record.resource_type.as_deref() == Some("Document")
                     || self
                         .navigation_url
@@ -386,16 +442,162 @@ impl NetworkCapture {
                     self.evict_oldest();
                 }
                 let mut record = record_network(event);
-                record.method = id.and_then(|id| {
-                    self.methods
-                        .iter()
-                        .rev()
-                        .find(|(request, _)| request == id)
-                        .map(|(_, method)| method.clone())
-                });
+                if let Some(id) = id {
+                    self.attach_request(id, &mut record);
+                }
                 self.records.push_back(record);
             }
             _ => {}
+        }
+    }
+
+    /// Store the request side of `Network.requestWillBeSent`: method, the
+    /// allow-listed and redacted headers, and the text body when CDP sent it.
+    fn record_request(&mut self, id: &str, request: Option<&Value>) {
+        let request = request.filter(|request| request.is_object());
+        let method = request
+            .and_then(|request| request.get("method"))
+            .and_then(Value::as_str)
+            .filter(|method| method.len() <= 32)
+            .map(str::to_owned);
+        let raw_headers = request.and_then(|request| request.get("headers"));
+        let content_type = request_content_type(raw_headers);
+        let body = request
+            .and_then(|request| request.get("postData"))
+            .and_then(Value::as_str)
+            .filter(|post| !post.is_empty())
+            .and_then(|post| sanitized_request_body(post, content_type.as_deref()));
+        // Upstream's `request.post_data_buffer` always carries the body;
+        // Chrome omits it for streams and large uploads, so the refresh loop
+        // asks for it separately (`Network.getRequestPostData`).
+        if body.is_none()
+            && content_type.as_deref().is_some_and(is_text_content_type)
+            && request
+                .and_then(|request| request.get("hasPostData"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && self.pending_request_bodies.len() < self.max_records.max(1) * 4
+            && !self
+                .pending_request_bodies
+                .iter()
+                .any(|pending| pending == id)
+        {
+            self.pending_request_bodies.push_back(id.to_owned());
+        }
+        let recorded = RecordedRequest {
+            request_id: id.to_owned(),
+            method,
+            headers: sanitized_request_headers(raw_headers),
+            body: body.clone(),
+        };
+        let bytes = body.map_or(0, |body| body.len());
+        self.requests.push_back(recorded);
+        self.request_bytes = self.request_bytes.saturating_add(bytes);
+        self.trim_requests();
+    }
+
+    /// Drop the oldest request-side entries past the count cap or the total
+    /// body budget, so a POST flood cannot grow this ring without bound.
+    fn trim_requests(&mut self) {
+        while self.requests.len() > self.max_records.max(1) * 4
+            || self.request_bytes > MAX_NETWORK_TOTAL_BODY_BYTES
+        {
+            let Some(dropped) = self.requests.pop_front() else {
+                break;
+            };
+            self.request_bytes = self
+                .request_bytes
+                .saturating_sub(dropped.body.map_or(0, String::len));
+        }
+    }
+
+    /// Copy the request side of `id` onto the record its response produced.
+    fn attach_request(&mut self, id: &str, record: &mut NetworkRecord) {
+        let Some(entry) = self
+            .requests
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id)
+        else {
+            return;
+        };
+        record.method = entry.method.clone();
+        record.request_headers = entry.headers.clone();
+        // Take the body so the ring and the record never hold two copies.
+        let body = entry.body.take();
+        let Some(body) = body else {
+            return;
+        };
+        self.request_bytes = self.request_bytes.saturating_sub(body.len());
+        if self.recorded_request_body_bytes().saturating_add(body.len())
+            > MAX_NETWORK_TOTAL_BODY_BYTES
+        {
+            return;
+        }
+        record.request_body = Some(body);
+    }
+
+    fn recorded_request_body_bytes(&self) -> usize {
+        self.records
+            .iter()
+            .filter_map(|record| record.request_body.as_ref())
+            .map(String::len)
+            .sum()
+    }
+
+    fn take_pending_request_bodies(&mut self) -> Vec<String> {
+        self.pending_request_bodies.drain(..).collect()
+    }
+
+    /// The request's own `Content-Type`, needed to decide whether a body
+    /// fetched after the fact can be shown as text.
+    fn request_content_type(&self, id: &str) -> Option<String> {
+        self.requests
+            .iter()
+            .rev()
+            .find(|entry| entry.request_id == id)
+            .and_then(|entry| {
+                entry
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, value)| value.clone())
+            })
+    }
+
+    /// Attach a body fetched with `Network.getRequestPostData` to the ring and
+    /// to the record the response already produced.
+    fn store_request_body(&mut self, id: &str, body: String) {
+        let fits = self.recorded_request_body_bytes().saturating_add(body.len())
+            <= MAX_NETWORK_TOTAL_BODY_BYTES;
+        let stored = self
+            .requests
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id)
+            .and_then(|entry| {
+                if entry.body.is_some() {
+                    return None;
+                }
+                entry.body = Some(body.clone());
+                Some(body.len())
+            });
+        if let Some(bytes) = stored {
+            self.request_bytes = self.request_bytes.saturating_add(bytes);
+            self.trim_requests();
+        }
+        if !fits {
+            return;
+        }
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| record.request_id.as_deref() == Some(id))
+        {
+            if record.request_body.is_none() {
+                record.request_body = Some(body);
+            }
         }
     }
 
@@ -2084,6 +2286,44 @@ impl BrowserPage {
                 self.network.lock().await.store_body(&id, body);
             }
         }
+        // Chrome omits `request.postData` for streams and large uploads and
+        // flags them with `hasPostData`. Upstream's Playwright request always
+        // carries the buffer, so ask CDP for it; a transport that does not
+        // implement the command simply leaves the body absent.
+        let pending = self
+            .network
+            .lock()
+            .await
+            .take_pending_request_bodies();
+        for id in pending {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let content_type = self.network.lock().await.request_content_type(&id);
+            let result = self
+                .connection
+                .send_with_timeout(
+                    "Network.getRequestPostData",
+                    json!({"requestId":id}),
+                    Some(&self.session_id),
+                    remaining,
+                )
+                .await;
+            let Ok(response) = result else {
+                continue;
+            };
+            let Some(raw) = response
+                .get("postData")
+                .and_then(Value::as_str)
+                .filter(|body| body.len() <= MAX_NETWORK_BODY_BYTES)
+            else {
+                continue;
+            };
+            if let Some(body) = sanitized_request_body(raw, content_type.as_deref()) {
+                self.network.lock().await.store_request_body(&id, body);
+            }
+        }
     }
 
     /// Snapshot of a page's bounded network history, including captured API bodies.
@@ -2302,12 +2542,11 @@ fn navigation_command_budget(navigation_timeout: Duration) -> Duration {
 fn record_network(event: &CdpEvent) -> NetworkRecord {
     let response = event.params.get("response").unwrap_or(&Value::Null);
     let request = event.params.get("request").unwrap_or(&Value::Null);
-    let url = response
+    let raw_url = response
         .get("url")
         .or_else(|| request.get("url"))
-        .and_then(Value::as_str)
-        .map(redact_network_url)
-        .unwrap_or_default();
+        .and_then(Value::as_str);
+    let url = raw_url.map(redact_network_url).unwrap_or_default();
     let status = response
         .get("status")
         .and_then(Value::as_f64)
@@ -2338,6 +2577,9 @@ fn record_network(event: &CdpEvent) -> NetworkRecord {
         url,
         status,
         headers,
+        request_headers: BTreeMap::new(),
+        request_body: None,
+        filter_url: raw_url.and_then(filter_only_url),
         resource_type: event
             .params
             .get("type")
@@ -2362,6 +2604,151 @@ fn record_network(event: &CdpEvent) -> NetworkRecord {
             .map(str::to_owned),
         body: None,
     }
+}
+
+/// Request header names that never carry a credential. Upstream returns
+/// `request.all_headers()` in full; every name outside this list is dropped
+/// instead of shown, because an unknown name (`X-Api-Key`) can carry one.
+const RECORDED_REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "connection",
+    "content-length",
+    "content-type",
+    "dnt",
+    "origin",
+    "pragma",
+    "priority",
+    "referer",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "x-requested-with",
+];
+
+/// Request-side headers, allow-listed by name and redacted by value.
+/// `Referer` goes through the same redaction as a recorded URL, since it can
+/// carry a query string with a token in it.
+fn sanitized_request_headers(headers: Option<&Value>) -> BTreeMap<String, String> {
+    let Some(headers) = headers.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            let allowed = RECORDED_REQUEST_HEADERS.contains(&lower.as_str())
+                || lower.starts_with("sec-ch-ua")
+                || lower.starts_with("sec-fetch-")
+                || lower == "sec-gpc";
+            if !allowed {
+                return None;
+            }
+            let value = value.as_str().filter(|value| value.len() <= 256)?;
+            let value = if lower == "referer" {
+                redact_network_url(value)
+            } else if credential_marker(value) {
+                "[REDACTED]".to_owned()
+            } else {
+                value.to_owned()
+            };
+            Some((name.clone(), value))
+        })
+        .collect()
+}
+
+fn request_content_type(headers: Option<&Value>) -> Option<String> {
+    headers
+        .and_then(Value::as_object)?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, value)| value.as_str())
+        .map(|value| value.to_ascii_lowercase())
+}
+
+/// Values that look like a credential are never shown. The markers mirror the
+/// ones the response-body scrubber treats as secrets.
+fn credential_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "bearer ",
+        "basic ",
+        "authorization:",
+        "set-cookie",
+        "password",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "session=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Upstream `ResponseFactory._text_content`: only bodies that can be shown as
+/// text are recorded at all.
+fn is_text_content_type(content_type: &str) -> bool {
+    let value = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    value.starts_with("text/")
+        || value.ends_with("+json")
+        || value.ends_with("+xml")
+        || matches!(
+            value.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/graphql"
+                | "application/x-www-form-urlencoded"
+        )
+}
+
+/// Upstream keeps `request.post_data_buffer` as raw bytes. Rust stores text, so
+/// the same rules as a captured response body apply: only text content types,
+/// bounded size, credential fields redacted.
+fn sanitized_request_body(raw: &str, content_type: Option<&str>) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_NETWORK_BODY_BYTES {
+        return None;
+    }
+    let content_type = content_type?.to_ascii_lowercase();
+    if !is_text_content_type(&content_type) {
+        return None;
+    }
+    let body = if content_type.contains("json") {
+        let mut parsed: Value = serde_json::from_str(raw).ok()?;
+        redact_json_values(&mut parsed);
+        serde_json::to_string(&parsed).ok()?
+    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+        redacted_form_body(raw)
+    } else if credential_marker(raw) {
+        // Plain text cannot be field-redacted safely; drop it whole.
+        return None;
+    } else {
+        raw.to_owned()
+    };
+    (body.len() <= MAX_NETWORK_BODY_BYTES).then_some(body)
+}
+
+/// Form fields are redacted by name and by value: a field whose name looks
+/// like a credential, or whose value does, loses its value and nothing else.
+fn redacted_form_body(raw: &str) -> String {
+    let mut pairs = Vec::new();
+    for pair in raw.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if is_sensitive_json_key(name) || credential_marker(value) {
+            pairs.push(format!("{name}=[REDACTED]"));
+        } else {
+            pairs.push(pair.to_owned());
+        }
+    }
+    pairs.join("&")
 }
 
 fn redact_network_url(raw: &str) -> String {
@@ -3110,6 +3497,155 @@ mod tests {
             "https://example.test/api"
         );
         assert!(sanitized_api_body("Bearer secret", Some("text/plain")).is_none());
+    }
+
+    #[test]
+    fn request_headers_keep_only_non_credential_names() {
+        let headers = sanitized_request_headers(Some(&json!({
+            "Accept": "application/json",
+            "Authorization": "Bearer raw-secret",
+            "Cookie": "sid=private-cookie",
+            "X-Api-Key": "private-key",
+            "Referer": "https://example.test/from?token=raw-secret#fragment",
+            "Sec-Fetch-Mode": "cors",
+            "User-Agent": "upstream-agent",
+            "X-Custom": "value",
+        })));
+        assert_eq!(
+            headers.get("Accept").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            headers.get("Sec-Fetch-Mode").map(String::as_str),
+            Some("cors")
+        );
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some("upstream-agent")
+        );
+        // A Referer can carry the same query string the URL redaction strips.
+        assert_eq!(
+            headers.get("Referer").map(String::as_str),
+            Some("https://example.test/from")
+        );
+        for absent in ["Authorization", "Cookie", "X-Api-Key", "X-Custom"] {
+            assert!(
+                !headers.contains_key(absent),
+                "{absent} must not be recorded"
+            );
+        }
+        let serialized = serde_json::to_string(&headers).unwrap();
+        assert!(!serialized.contains("raw-secret"));
+        assert!(!serialized.contains("private-cookie"));
+        assert!(!serialized.contains("private-key"));
+        // A credential-looking value is replaced even under a safe name.
+        let redacted = sanitized_request_headers(Some(&json!({"Accept":"Bearer hidden"})));
+        assert_eq!(
+            redacted.get("Accept").map(String::as_str),
+            Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn request_bodies_are_redacted_and_limited_to_text() {
+        let json_body = sanitized_request_body(
+            r#"{"user":"safe","access_token":"raw-secret","note":"Bearer hidden"}"#,
+            Some("application/json; charset=utf-8"),
+        )
+        .unwrap();
+        assert!(json_body.contains("safe"));
+        assert!(json_body.contains("[REDACTED]"));
+        assert!(!json_body.contains("raw-secret"));
+        assert!(!json_body.contains("Bearer hidden"));
+
+        let form = sanitized_request_body(
+            "user=safe&password=private&api_key=private-key&confirm=safe",
+            Some("application/x-www-form-urlencoded"),
+        )
+        .unwrap();
+        assert!(form.contains("user=safe"));
+        assert!(form.contains("password=[REDACTED]"));
+        assert!(form.contains("api_key=[REDACTED]"));
+        assert!(form.contains("confirm=safe"));
+        assert!(!form.contains("private"));
+
+        assert_eq!(
+            sanitized_request_body("hello", Some("text/plain")),
+            Some("hello".into())
+        );
+        assert_eq!(
+            sanitized_request_body("Bearer secret", Some("text/plain")),
+            None
+        );
+        assert_eq!(sanitized_request_body(r#"{"a":1}"#, Some("image/png")), None);
+        assert_eq!(sanitized_request_body(r#"{"a":1}"#, None), None);
+        assert_eq!(
+            sanitized_request_body(&"a".repeat(MAX_NETWORK_BODY_BYTES + 1), Some("text/plain")),
+            None
+        );
+    }
+
+    #[test]
+    fn url_pattern_filtering_uses_the_raw_url_without_exposing_it() {
+        let record = record_network(&CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("page-a".into()),
+            params: json!({"requestId":"api-1","type":"XHR","response":{
+                "url":"http://user:password@example.test/api/list?token=raw-secret#fragment",
+                "status":200,"mimeType":"application/json"}}),
+        });
+        assert_eq!(record.url, "http://example.test/api/list");
+        assert_eq!(
+            record.filter_url(),
+            "http://user:password@example.test/api/list?token=raw-secret#fragment"
+        );
+        assert!(!serde_json::to_string(&record).unwrap().contains("raw-secret"));
+        assert!(!format!("{record:?}").contains("raw-secret"));
+        // Anything that is not an absolute http(s) URL filters on the redacted
+        // value, so a data: URL can never grow the record.
+        let data = record_network(&CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("page-a".into()),
+            params: json!({"requestId":"data-1","type":"Image","response":{
+                "url":"data:image/png;base64,raw-secret","status":200}}),
+        });
+        assert_eq!(data.url, "data:[redacted]");
+        assert_eq!(data.filter_url(), "data:[redacted]");
+    }
+
+    #[test]
+    fn request_bodies_stay_inside_the_total_budget() {
+        // Upstream `MAX_TOTAL_BODY_BYTES` bounds response bodies; request
+        // bodies get their own copy of the same budget, and taking a body out
+        // of the request ring must not charge it twice.
+        let mut capture = NetworkCapture {
+            max_records: 4,
+            ..NetworkCapture::default()
+        };
+        for number in 0..6 {
+            let id = format!("post-{number}");
+            capture.observe(&CdpEvent {
+                method: "Network.requestWillBeSent".into(),
+                session_id: Some("page-a".into()),
+                params: json!({"requestId":id,"type":"XHR","request":{
+                    "method":"POST","url":"http://example.test/api",
+                    "headers":{"Content-Type":"text/plain"},"postData":"body"}}),
+            });
+            capture.observe(&CdpEvent {
+                method: "Network.responseReceived".into(),
+                session_id: Some("page-a".into()),
+                params: json!({"requestId":id,"type":"XHR","response":{
+                    "url":"http://example.test/api","status":200,"mimeType":"text/plain"}}),
+            });
+        }
+        // Every request keeps its ring entry; the response ring is capped at 4.
+        assert_eq!(capture.requests.len(), 6);
+        assert_eq!(capture.request_bytes, 0);
+        assert_eq!(capture.recorded_request_body_bytes(), 4 * 4);
+        assert!(capture
+            .records
+            .iter()
+            .all(|record| record.request_body.as_deref() == Some("body")));
     }
 
     #[test]

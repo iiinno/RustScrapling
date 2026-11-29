@@ -1896,7 +1896,9 @@ impl RuntimeBackend {
         // buffer so repeated MCP reads never assign new IDs to the same event.
         network.append(page.take_network().await)?;
         let matches = |r: &NetworkRecord| {
-            pattern.as_ref().is_none_or(|p| p.is_match(&r.url))
+            pattern
+                .as_ref()
+                .is_none_or(|p| p.is_match(r.filter_url()))
                 && (include_static
                     || r.status.is_some_and(|status| status >= 400)
                     || r.resource_type.as_deref() == Some("XHR")
@@ -1924,10 +1926,16 @@ impl RuntimeBackend {
     async fn network_request(&self, args: &Map<String, Value>) -> Outcome {
         let id = network_integer(args, "request_id", None, 1, MAX_SAFE_NETWORK_ID)?;
         let part = opt_str(args, "part")?.unwrap_or("summary");
-        if !matches!(part, "summary" | "response_headers" | "response_body") {
+        if !matches!(
+            part,
+            "summary" | "request_headers" | "request_body" | "response_headers" | "response_body"
+        ) {
             return Err(BackendError::new(
-                "unsupported_operation",
-                format!("'{part}' is not recorded by the CDP backend"),
+                "invalid_arguments",
+                format!(
+                    "'{part}' is not a request part; use summary, request_headers, request_body, \
+                     response_headers or response_body"
+                ),
             ));
         }
         let session = self.session(required(args, "session_id")?).await?;
@@ -1945,6 +1953,17 @@ impl RuntimeBackend {
         // Upstream NetworkRequestModel: {request_id, part, data, note}.
         let (data, note) = match part {
             "summary" => (network_info(id, record), Value::Null),
+            // Upstream `request.all_headers()` is complete; this layer stores
+            // only names that cannot carry a credential, so the part is always
+            // partial and says so, like upstream's `request_headers_partial`.
+            "request_headers" => (
+                json!(record.request_headers),
+                json!("Headers are partial; full headers unavailable."),
+            ),
+            "request_body" => match &record.request_body {
+                Some(body) => (json!(body), Value::Null),
+                None => (Value::Null, json!("Body is absent.")),
+            },
             "response_headers" => (
                 json!(record.headers),
                 // Only allow-listed, non-credential headers are recorded.
@@ -1959,12 +1978,9 @@ impl RuntimeBackend {
             },
             _ => unreachable!("part validated above"),
         };
-        match part {
-            "summary" | "response_headers" | "response_body" => Ok(structured(
-                json!({"request_id":id,"part":part,"data":data,"note":note}),
-            )),
-            _ => unreachable!("part validated above"),
-        }
+        Ok(structured(
+            json!({"request_id":id,"part":part,"data":data,"note":note}),
+        ))
     }
 }
 
@@ -3237,6 +3253,7 @@ mod network_tests {
             request_id: Some(format!("cdp-{index}")),
             mime_type: Some("application/json".into()),
             body,
+            ..Default::default()
         }
     }
 
