@@ -524,24 +524,23 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
 
     // Upstream `--dns-over-https` is a Chromium launch switch, so it is
     // accepted too; whatever fails here is not the option itself.
-    for flag in ["--dns-over-https"] {
-        let (code, _, stderr) = run(&[
-            "extract",
-            "fetch",
-            "http://127.0.0.1:9/",
-            &out_text,
-            flag,
-            "--executable-path",
-            "/nonexistent/chrome-for-testing",
-        ]);
-        assert_eq!(code, 1, "{flag}: {stderr}");
-        assert_ne!(
-            error_envelope(&stderr)["error"]["kind"],
-            "unsupported",
-            "{flag}: {stderr}"
-        );
-        assert!(!out.exists(), "{flag} wrote a file");
-    }
+    let flag = "--dns-over-https";
+    let (code, _, stderr) = run(&[
+        "extract",
+        "fetch",
+        "http://127.0.0.1:9/",
+        &out_text,
+        flag,
+        "--executable-path",
+        "/nonexistent/chrome-for-testing",
+    ]);
+    assert_eq!(code, 1, "{flag}: {stderr}");
+    assert_ne!(
+        error_envelope(&stderr)["error"]["kind"],
+        "unsupported",
+        "{flag}: {stderr}"
+    );
+    assert!(!out.exists(), "{flag} wrote a file");
     // Upstream `--block-ads` reaches the fetcher as `block_ads=True`; the port
     // sends the union of the built-in list through `blocked_domains`, so the
     // flag is accepted and whatever fails is not the option itself.
