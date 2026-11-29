@@ -345,3 +345,30 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - staticは`flask.palletsprojects.com`がRust HTTPクライアントに429を返す回があり（本家curl_cffiは200）、同一SHAでも116/117と117/117の幅がある。HTTP fingerprintの差で、今回の対象外。
   - `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
 - 戻し方：`raw_within`と`navigation_command_budget`の利用、`navigate_once`のlifecycle commitとreadyStateポーリング、`BrowserLadder`と`fallback_note`、`bench/compare_corpus.py`のfallback分岐と`--chrome`、`bench/diagnose_browser.py --trace`、`g04-corpus.yml`のObscura診断ステップをそれぞれ外す。
+## D-028 G-10の24時間連続はジョブ境界で状態を受け渡すchainで測り、境界の資源増加を機械判定する（2026-11-30、`agent/g10-chain`）
+
+- 問題：G-10（24時間連続の耐久）がPARTIAL。証跡は`g10-soak.yml`の5.5時間（run 46178194836、19,803秒・32,505サイクル・失敗0、最大RSS 24.1MiB）で、GitHub-hosted runnerの1ジョブ上限6時間のため、24時間を1ジョブでは測れない。「24h実施場所は所有者判断」で方法が決まっていなかった。
+- 調査：既存の`bench/soak.py`は1プロセスの中で「サイクル番号・サンプル列・レイテンシ・失敗数」を持ち、作業ディレクトリは`mkdtemp`（プロセス終了で消える）だった。段をまたぐには、(a) 何を状態として持ち越すか、(b) 持ち越したことをどう確かめるか、(c) 段の切れ目で資源が増えていないことをどう機械判定するか、が未定義だった。
+- 決定：
+  1. 1段5時間のジョブを5段つなぎ、合計90,000秒（25時間）を測る（`.github/workflows/g10-soak-chain.yml`＋`g10-soak-segment.yml`）。releaseバイナリは1回だけビルドし、artifactで各段へ配る。各段は新しいランナー（新しいVM）で動く。
+  2. 段をまたぐ状態は作業ディレクトリごとartifactで渡す：session state（`work/states/`）、daemonの学習キャッシュSQLite（`work/daemon/daemon.json.sqlite3`）、累積JSONL、チェックポイント（`work/checkpoint.json`）。チェックポイントはサイクル番号・累積サンプル列・レイテンシのヒストグラム・失敗数・境界判定の基準値を保持し、次段は`--work-dir`/`--checkpoint`/`--segment-index`で続きから再開する。時間軸`t`は段をまたいで累積する。
+  3. 段頭にhandoff probeを置く：新しいdaemonでブラウザセッションを開き、前段が残したstateファイルを`session load-state`に通し、`daemon status`で復元された`cache_entries`/`learned_sites`を記録する。stateファイルが無い・読めない・前段の完了記録が1つ前でない場合は不合格。
+  4. 段境界に増加判定（boundary gate）を置く：前段の最後10サンプルと当段の最初5サンプルの中央値を比べ、RSS（ツリー全体1.5倍/+16MiB、daemon単体1.3倍/+8MiB）・FD(+8)・プロセス(+2)・Chrome(+1)・一時プロファイル(+1)・stateファイル数(+0)・stateディレクトリ(+4MiB)・学習DB(+2MiB)を超えたら不合格。停止後の孤児プロセス・一時プロファイルは0を要求する（こちらが本体のリーク判定）。
+  5. G-10の適格性は実測値から`chain.g10_evidence`として出す（24時間・全5段完了・失敗0・境界ok・停止後が清潔・傾き上限内・handoff ok）。コマンドラインのフラグでは宣言できない。smoke（3段×5分）はこの判定を通らない。
+  6. 段の区切りは「20サイクルごとのdaemon再起動」と同じ扱いにする。sessionオブジェクトは段をまたがない（既存のsoakも20サイクルごとに捨てている）。chainが保証するのは状態の持続と資源の非増加であり、daemon無停止の連続性ではない。
+  7. daemonのstateファイルはIPCトークンを持つので、段末に必ず削除してartifactへ入れない。ワークフローも残存を検出したら`::error::`で記録し、残したままアップロードしない。段2以降は前段のartifactが無ければ開始しない（黙って0からやり直すと24時間の連続性が壊れたことに気づけない）。
+  8. chainではloopbackサイトのポートを`--port`で固定する（既定18767）。browser stateのlocalStorageはorigin単位で保存されるため、段ごとにephemeral portを引くと受け渡したstateを使えない。
+  9. 1ジョブ版`g10-soak.yml`は残す（5.5時間の比較と、chainを使わない再現用）。`bench/soak.py`の既存引数と出力キーの意味は変えない。
+- 互換影響：
+  - `bench/soak.py`は新しい引数（`--work-dir`/`--checkpoint`/`--summary-out`/`--segment-index`/`--segment-total`/`--port`）を足しただけで、引数なしの実行は従来どおり（一時ディレクトリ、サイクル0から、JSONLは切り詰め）。JSONLには`kind`と`segment`が増え、`latency_p50_s`はヒストグラムのバケット上端による近似になった。
+  - 学習DBサイズ（`learning_db_bytes`）と段境界の判定結果を全モードで採取する。`rss_mib`はプロセスツリー全体なので、Chromeの出入りで数十MiB動く（daemon単体の`daemon_rss_mib`を別に持つ）。
+  - 状態ディレクトリのモード：daemonは「他の利用者が読めるstateディレクトリ／状態DB」を型付きで拒否する。`actions/download-artifact`は0600を保持しないので、soakは自分が所有する`work/daemon/`と`work/states/`のモードを毎段0700/0600へ戻してから起動する。
+- 証拠：
+  - 短縮スモーク（3段×5分、`gh workflow run`のprofile=smoke相当を`soak-chain/**`へのpushで実行）run [46229049010](https://github.com/iiinno/RustScrapling/actions/runs/46229049010)：3段すべてsuccess、累積913秒・1,057サイクル・失敗0、段2/3のboundary ok（RSS 22.5→21.6MiB、FD 11→11、プロセス1→1、Chrome 0→0、state 1→1、学習DB 20,480→20,480バイト）、handoff probe ok（前段の`soak-710.json`を新しいdaemonでロード）、停止後0。`chain.g10_eligible=false`（24時間に満たないため。smokeはG-10の証跡にならない）。
+  - 途中で見つけて直した3件（いずれもスモークが捕まえた）：①作業ディレクトリが0755でdaemonのstateディレクトリ検査に落ち全操作が失敗（run 46218477082）、②`download-artifact`が戻した状態DBが0644でdaemonが起動前に終了（run 46221726016、diagnosticsのforeground probeで特定）、③loopbackのephemeral portでlocalStorageのoriginが変わり`load-state`が型付きで拒否（run 46223091645）。加えて、境界判定が1サンプルの一時的な揺れで落ちたため、10:5の中央値と寛容な上限に直した（run 46224898837）。
+  - 割った作業：`bench/soak.py`（chain再開・handoff probe・boundary gate・傾き判定・適格性判定）、`bench/soak_chain_report.py`（段サマリの集計）、`.github/workflows/g10-soak-chain.yml`と`g10-soak-segment.yml`。
+- 残る限界：
+  - 24時間フルは未実行（所有者の判断）。起動手順は`_workspace/agent-kit/reports/g10-chain/report.md`。
+  - soakのセッション経路は学習キャッシュへ行を書かないため、`learned_sites`/`cache_entries`は0のままで、行の復元そのものは検証していない（DBの持続とサイズ非増加のみ）。次段で確かめるにはdaemon経由のfetch（`--direct`なし）とETag/Last-Modifiedを返すloopbackサイトが必要。
+  - 段の境界でsessionオブジェクトは持続しない（決定6）。
+- 戻し方：`bench/soak.py`の`--work-dir`/`--checkpoint`/`--summary-out`/`--segment-*`/`--port`、handoff probe、boundary gate、`daemon_start_diagnostics`、`learning_db_bytes`の採取を外し、2つのワークフローと`bench/soak_chain_report.py`を削除する。1ジョブ版`g10-soak.yml`はそのまま動く。
