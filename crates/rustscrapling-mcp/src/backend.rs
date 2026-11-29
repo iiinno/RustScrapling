@@ -10,8 +10,8 @@ use std::{
 use rmcp::model::{CallToolResult, ContentBlock};
 use rustscrapling_browser::{
     detect_block, parse_additional_args, AdditionalArgs, AdditionalArgsError, BrowserAction,
-    BrowserClient, BrowserOriginState, BrowserPage, ElementState, LaunchOptions, LoadState,
-    MouseButton, NetworkRecord, ObscuraOptions, PageSettings, PointerTarget,
+    BrowserClient, BrowserOriginState, BrowserPage, ElementState, InitScript, LaunchOptions,
+    LoadState, MouseButton, NetworkRecord, ObscuraOptions, PageSettings, PointerTarget,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
 use rustscrapling_fetch::{ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason};
@@ -325,15 +325,28 @@ pub struct RuntimeBackend {
     /// expose the option; only the CLI's `extract fetch` has it), so the
     /// process owner sets it once instead of every tool call carrying it.
     dns_over_https: bool,
+    /// Upstream `init_script` for the browsers this server launches (D-035).
+    /// Upstream's per-fetch parameter set has no such field (`StealthFetchParams`
+    /// in `_browsers/_types.py`), so it is a launch setting of the server the
+    /// CLI owns, exactly like `dns_over_https`.
+    init_script: Option<InitScript>,
 }
 impl RuntimeBackend {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Route every launch's DNS through Cloudflare's DoH (D-034).
+    /// Upstream `dns_over_https`, for every launch's DNS (D-034).
     pub fn with_dns_over_https(mut self, enabled: bool) -> Self {
         self.dns_over_https = enabled;
+        self
+    }
+
+    /// Register `init_script` on every page of the sessions this server opens
+    /// (D-035). It arrives already validated and read, so a bad path fails
+    /// before a browser starts.
+    pub fn with_init_script(mut self, script: Option<InitScript>) -> Self {
+        self.init_script = script;
         self
     }
 
@@ -991,7 +1004,11 @@ impl RuntimeBackend {
                     ));
                 }
                 // Upstream: launch settings do not apply to an existing browser.
-                Ok(BrowserClient::connect(cdp).await?)
+                // `init_script` is the exception: upstream registers it on the
+                // context it creates, not on the browser it attaches to.
+                Ok(BrowserClient::connect(cdp)
+                    .await?
+                    .with_init_script(self.init_script.clone()))
             }
             BrowserSource::Chrome(path) => self.launch_chrome(args, path).await,
             BrowserSource::Obscura(path) => self.launch_obscura(args, path).await,
@@ -1030,6 +1047,7 @@ impl RuntimeBackend {
         launch
             .extra_args
             .extend(rustscrapling_browser::upstream_launch_args(launch.headless));
+        launch.init_script = self.init_script.clone();
         if self.dns_over_https {
             // Upstream appends this to the launch flags only when it launches
             // the browser; an attached browser keeps its own egress (D-034).
@@ -1107,6 +1125,7 @@ impl RuntimeBackend {
         if self.policy.block_private {
             launch.net_guard = Some(self.browser_net_guard());
         }
+        launch.init_script = self.init_script.clone();
         Ok(BrowserClient::launch_obscura(launch).await?)
     }
 

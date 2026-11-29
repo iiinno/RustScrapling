@@ -151,6 +151,10 @@ struct BrowserArgs {
     dns_over_https: bool,
     #[arg(long, overrides_with = "dns_over_https")]
     no_dns_over_https: bool,
+    /// JavaScript file run in every page of this session before the page's own
+    /// scripts (upstream `init_script`). An absolute path.
+    #[arg(long, value_name = "PATH")]
+    init_script: Option<std::path::PathBuf>,
     /// Block requests to known ad and tracker domains (default: false).
     #[arg(long, overrides_with = "no_block_ads")]
     block_ads: bool,
@@ -338,12 +342,25 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
     // Upstream `--dns-over-https` is a Chromium launch flag, not a fetcher
     // argument (`_base.py`), and the pinned MCP catalog has no field for it:
     // the option travels as a launch setting of the server this command owns.
+    // `--init-script` is a session keyword upstream's MCP catalog excludes for
+    // the same reason (`StealthFetchParams` has no field), so it travels the
+    // same way.
+    let init_script = match &args.init_script {
+        Some(path) => Some(rustscrapling_browser::InitScript::from_path(path).map_err(
+            |refusal| {
+                error(
+                    "invalid_arguments",
+                    refusal.to_string(),
+                    "Pass --init-script an absolute path to a readable JavaScript file",
+                )
+            },
+        )?),
+        None => None,
+    };
     let server = RustScraplingMcp::with_backend(std::sync::Arc::new(
-        rustscrapling_mcp::RuntimeBackend::new().with_dns_over_https(pair(
-            args.dns_over_https,
-            args.no_dns_over_https,
-            false,
-        )),
+        rustscrapling_mcp::RuntimeBackend::new()
+            .with_dns_over_https(pair(args.dns_over_https, args.no_dns_over_https, false))
+            .with_init_script(init_script),
     ));
     let mut open = json!({
         "session_id": "extract",

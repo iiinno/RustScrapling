@@ -32,5 +32,6 @@ for chrome in "$@"; do
   fi
   run cli-shell-fetch cargo test --locked -p rustscrapling-cli --test shell_command -- --ignored
   run cli-extract-fetch cargo test --locked -p rustscrapling-cli --test extract_command -- --ignored
+  run cli-init-script cargo test --locked -p rustscrapling-cli --test init_script_command -- --ignored
 done
 exit $status

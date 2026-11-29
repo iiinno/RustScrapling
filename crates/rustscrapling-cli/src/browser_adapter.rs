@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rustscrapling_browser::{BrowserClient, BrowserGetOptions, LaunchOptions, ObscuraOptions};
+use rustscrapling_browser::{
+    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions,
+};
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
     FetchTier,
@@ -118,18 +120,22 @@ pub struct BrowserLane {
 impl BrowserLane {
     /// Build the configured browsers. `None` means the deployment has no
     /// browser at all; callers keep their typed "browser unavailable" error.
+    /// `init_script` is the already-validated upstream `init_script`: every
+    /// page either engine opens runs it before the page's own scripts.
     pub fn open(
         chrome_path: Option<PathBuf>,
         obscura_path: Option<PathBuf>,
         endpoint: Option<String>,
         proxy: Option<String>,
+        init_script: Option<InitScript>,
     ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
-        let primary = CdpBackend::with_source(lane.primary.clone(), proxy.clone());
+        let primary =
+            CdpBackend::with_source(lane.primary.clone(), proxy.clone(), init_script.clone());
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
             Some(source) => {
-                let fallback = CdpBackend::with_source(source.clone(), proxy);
+                let fallback = CdpBackend::with_source(source.clone(), proxy, init_script);
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
                     primary,
@@ -159,15 +165,22 @@ impl BrowserLane {
 pub struct CdpBackend {
     source: BrowserSource,
     proxy: Option<String>,
+    /// Upstream `init_script`, applied to every page either engine opens.
+    init_script: Option<InitScript>,
     headless: Mutex<Option<BrowserClient>>,
     headed: Mutex<Option<BrowserClient>>,
 }
 
 impl CdpBackend {
-    fn with_source(source: BrowserSource, proxy: Option<String>) -> Arc<Self> {
+    fn with_source(
+        source: BrowserSource,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             source,
             proxy,
+            init_script,
             headless: Mutex::new(None),
             headed: Mutex::new(None),
         })
@@ -192,7 +205,9 @@ impl CdpBackend {
         let mut guard = slot.lock().await;
         if guard.is_none() {
             let client = match &self.source {
-                BrowserSource::Endpoint(url) => BrowserClient::connect(url).await,
+                BrowserSource::Endpoint(url) => BrowserClient::connect(url)
+                    .await
+                    .map(|client| client.with_init_script(self.init_script.clone())),
                 BrowserSource::Obscura(path) => {
                     if headed {
                         // Obscura has no visible window; a second launch would
@@ -201,6 +216,7 @@ impl CdpBackend {
                     }
                     let mut launch = ObscuraOptions::new(path);
                     launch.proxy = self.proxy.clone();
+                    launch.init_script = self.init_script.clone();
                     BrowserClient::launch_obscura(launch).await
                 }
                 BrowserSource::Chrome(path) => {
@@ -208,6 +224,7 @@ impl CdpBackend {
                     launch.headless = !headed;
                     launch.proxy = self.proxy.clone();
                     launch.extra_args = rustscrapling_browser::upstream_launch_args(!headed);
+                    launch.init_script = self.init_script.clone();
                     BrowserClient::launch(launch).await
                 }
             }
