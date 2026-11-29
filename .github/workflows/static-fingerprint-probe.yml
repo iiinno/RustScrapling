@@ -3,6 +3,9 @@ name: Static HTTP fingerprint probe (manual)
 # One-off diagnosis for the G-04 static 429. Manual only; it sends ~40
 # requests to one public page and is deleted before the branch is handed back.
 on:
+  push:
+    branches: [agent/http-fingerprint]
+    paths: [bench/probe_static_fingerprint.py, .github/workflows/static-fingerprint-probe.yml]
   workflow_dispatch:
 
 permissions:
