@@ -18,7 +18,8 @@ pub use actions::{
 };
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
 pub use net_guard::{
-    AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RunningNetGuard, SystemResolver,
+    AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RelayLimits, RunningNetGuard,
+    SystemResolver, MAX_CONCURRENT_CONNECTIONS, RELAY_IDLE_TIMEOUT, RELAY_MAX_LIFETIME,
 };
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
@@ -472,7 +473,22 @@ impl BrowserClient {
                 "proxy must be a non-authenticated host:port or proxy URL".into(),
             ));
         }
-        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
+        if options.net_guard.is_some() {
+            // D-027 review: a caller that passes `--proxy-server` (or a QUIC /
+            // bypass switch) through `extra_args` would otherwise disable the
+            // guard without an error.
+            if let Some(switch) = guard_overriding_switch(&options.extra_args) {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "extra_args may not override the destination guard's egress switches ({switch})"
+                )));
+            }
+        }
+        let net_guard = start_net_guard(
+            &options.net_guard,
+            options.proxy.as_deref(),
+            GuardAuth::PeerUid,
+        )
+        .await?;
         let profile = private_temp_dir().await?;
         let mut cmd = Command::new(&options.chrome_path);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
@@ -489,6 +505,13 @@ impl BrowserClient {
         if let Some(proxy) = &options.proxy {
             cmd.arg(format!("--proxy-server={proxy}"));
         }
+        // Extra switches go here and the guard's switches after them: Chrome
+        // keeps the last occurrence of a switch, so the guard wins a duplicate.
+        // `guard_overriding_switch` already refused the switches that would
+        // replace the proxy outright (D-027 review).
+        for arg in merge_feature_switches(&options.extra_args) {
+            cmd.arg(arg);
+        }
         if let Some(guard) = &net_guard {
             // D-027: the guard's loopback proxy is the browser's only egress.
             cmd.arg(format!("--proxy-server={}", guard.address()))
@@ -501,9 +524,6 @@ impl BrowserClient {
                 .arg("--dns-prefetch-disable")
                 .arg("--webrtc-ip-handling-policy=disable_non_proxied_udp")
                 .arg("--force-webrtc-ip-handling-policy");
-        }
-        for arg in merge_feature_switches(&options.extra_args) {
-            cmd.arg(arg);
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -557,7 +577,12 @@ impl BrowserClient {
             )));
         }
         validate_proxy(options.proxy.as_deref())?;
-        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
+        let net_guard = start_net_guard(
+            &options.net_guard,
+            options.proxy.as_deref(),
+            GuardAuth::Token,
+        )
+        .await?;
         let profile = private_temp_dir().await?;
         let storage = profile.join("storage");
         if let Err(error) = tokio::fs::create_dir(&storage).await {
@@ -591,7 +616,10 @@ impl BrowserClient {
             cmd.arg("--proxy").arg(proxy);
         }
         if let Some(guard) = &net_guard {
-            cmd.arg("--proxy").arg(guard.endpoint());
+            // Obscura takes the proxy URL (credential included) through
+            // `OBSCURA_PROXY`: its own CLI documents that a `--proxy` flag is
+            // visible to every local user in `/proc/<pid>/cmdline`.
+            cmd.env("OBSCURA_PROXY", guard.endpoint());
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2465,6 +2493,17 @@ fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
     Ok(())
 }
 
+/// Which credential check a launched browser's guard uses.
+///
+/// Chrome's `--proxy-server` cannot carry proxy credentials, so a Chrome
+/// launch relies on the peer-uid gate; Obscura accepts an authenticated proxy
+/// URL and gets a per-guard token as well.
+#[derive(Clone, Copy, Debug)]
+enum GuardAuth {
+    PeerUid,
+    Token,
+}
+
 /// Start the D-027 egress guard for a launch.
 ///
 /// A caller-supplied proxy is refused in combination with the guard: the proxy
@@ -2473,14 +2512,53 @@ fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
 async fn start_net_guard(
     guard: &Option<NetGuard>,
     proxy: Option<&str>,
+    auth: GuardAuth,
 ) -> Result<Option<RunningNetGuard>, BrowserError> {
     match guard {
         None => Ok(None),
         Some(_) if proxy.is_some() => Err(BrowserError::InvalidArgument(
             "a destination guard cannot be combined with a proxy: the proxy would resolve the destination itself".into(),
         )),
-        Some(guard) => Ok(Some(guard.clone().start().await?)),
+        Some(guard) => {
+            let guard = match auth {
+                GuardAuth::PeerUid => guard.clone(),
+                GuardAuth::Token => guard.clone().with_proxy_token(),
+            };
+            Ok(Some(guard.start().await?))
+        }
     }
+}
+
+/// Switches that would replace the guard's proxy in a Chrome launch.
+///
+/// `--no-proxy-server`, a PAC URL and auto-detect win over `--proxy-server` by
+/// Chrome's own precedence rules, so appending the guard's switches later
+/// cannot neutralise them; the rest are refused as well because no caller needs
+/// them behind a guard. WebRTC switches are *not* here: upstream's
+/// `block_webrtc` legitimately passes them, and the guard appends its own
+/// values afterwards, which is the one Chrome keeps.
+const GUARD_OVERRIDING_SWITCHES: &[&str] = &[
+    "--proxy-server",
+    "--proxy-bypass-list",
+    "--proxy-pac-url",
+    "--no-proxy-server",
+    "--proxy-auto-detect",
+    "--enable-quic",
+];
+
+/// The first `extra_args` switch that would override the destination guard.
+///
+/// Chrome keeps the last occurrence of a switch, so silently appending the
+/// guard's flags is not enough: a caller that passes `--proxy-server` would
+/// otherwise disable the guard without an error.
+fn guard_overriding_switch(args: &[String]) -> Option<&str> {
+    args.iter().find_map(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        GUARD_OVERRIDING_SWITCHES
+            .iter()
+            .any(|switch| name.eq_ignore_ascii_case(switch))
+            .then_some(name)
+    })
 }
 
 async fn private_temp_dir() -> Result<PathBuf, BrowserError> {

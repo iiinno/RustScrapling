@@ -2726,23 +2726,60 @@ mod destination_policy_tests {
 
     /// D-027: the browser guard judges a destination with the HTTP layer's own
     /// predicate, so the two paths cannot drift apart.
+    ///
+    /// `InternalAddressPolicy::is_internal` delegates to
+    /// `rustscrapling_http::is_internal_address`, so comparing the two calls is
+    /// *by design* not an independent oracle (the review of D-027 called it
+    /// tautological). What this test checks independently is the expected
+    /// verdict for each range, spelled out below; the exhaustive range coverage
+    /// belongs to the HTTP layer's own suite —
+    /// `crates/rustscrapling-http/tests/internal_addresses.rs`
+    /// (`ipv4_internal_ranges_are_refused`, `ipv6_internal_ranges_are_refused`)
+    /// — which both callers inherit through that one function. If the shared
+    /// predicate changes, this table fails even though both calls agree.
     #[test]
     fn the_browser_guard_classifies_with_the_http_rule() {
         let policy = InternalAddressPolicy;
-        for address in [
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        ] {
-            assert!(policy.is_internal(address), "{address}");
+        let cases: [(IpAddr, bool); 22] = [
+            // Internal: loopback, RFC1918, link-local metadata, CGNAT,
+            // documentation, benchmarking, reserved, broadcast, multicast,
+            // unspecified.
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), true),
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true),
+            (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), true),
+            (IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), true),
+            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), true),
+            // Internal IPv6: loopback, link-local, unique-local, deprecated
+            // site-local, documentation, and the ranges that embed an IPv4
+            // destination (mapped, NAT64, 6to4).
+            (IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), true),
+            ("fe80::1".parse().unwrap(), true),
+            ("fc00::1".parse().unwrap(), true),
+            ("fec0::1".parse().unwrap(), true),
+            ("2001:db8::1".parse().unwrap(), true),
+            ("::ffff:127.0.0.1".parse().unwrap(), true),
+            ("64:ff9b::7f00:1".parse().unwrap(), true),
+            ("2002:7f00:1::".parse().unwrap(), true),
+            // Public: the same decision has to leave ordinary destinations
+            // alone, or every guarded fetch would fail.
+            (IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), false),
+            (IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()), false),
+            (IpAddr::V6("2001:4860:4860::8888".parse().unwrap()), false),
+        ];
+        for (address, internal) in cases {
+            assert_eq!(policy.is_internal(address), internal, "{address}");
             assert_eq!(
-                policy.is_internal(address),
-                rustscrapling_http::is_internal_address(address)
+                rustscrapling_http::is_internal_address(address),
+                internal,
+                "{address} (HTTP layer)"
             );
         }
-        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
-        assert!(!policy.is_internal(public));
     }
 
     /// D-027: a refused destination becomes a policy refusal that names the

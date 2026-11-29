@@ -14,6 +14,12 @@
 //! unguarded control run first proves the internal fixture is reachable, so
 //! "0 connections" is a property of the guard and not of the fixture.
 //!
+//! Coverage of the tunnel path: `https://` and `wss://` destinations are
+//! refused at the `CONNECT` the browser sends to the proxy, so the evidence
+//! that the browser cannot reach them directly needs no TLS fixture (a
+//! successful `https://` load through the guard would need a certificate the
+//! browser trusts, which this suite deliberately does not install).
+//!
 //! - `obscura_*` is not `#[ignore]`d: it skips unless
 //!   `RUSTSCRAPLING_OBSCURA_PATH` points at Obscura (CI `linux` job).
 //! - `chrome_*` is `#[ignore]`d and runs in the Chrome jobs, which pass
@@ -226,6 +232,41 @@ async fn serve_public(
                 "<script>location.href = \"http://{leak}/nav\";</script>"
             )),
         ),
+        // HTTPS reaches the guard as `CONNECT`; a browser that resolved and
+        // dialled the internal address itself would show up as a raw TCP
+        // accept on the leak listener (the handshake never matters, only the
+        // connection). No certificate is needed to prove the refusal.
+        "/cases/https_img" => (
+            200,
+            "OK",
+            page(&format!(
+                "<img src=\"https://{leak}/pixel.png\" width=\"16\" height=\"16\">"
+            )),
+        ),
+        "/cases/https_fetch" => (
+            200,
+            "OK",
+            page(&format!(
+                "<script>fetch(\"https://{leak}/api\").catch(function () {{}});</script>"
+            )),
+        ),
+        // `ws://` is absolute-form and `wss://` is `CONNECT`; both must be
+        // checked like any other request. Chrome only: Obscura's WebSocket
+        // support is not part of what this guard asserts (D-027).
+        "/cases/ws" => (
+            200,
+            "OK",
+            page(&format!(
+                "<script>try{{var s=new WebSocket(\"ws://{leak}/socket\");s.onerror=function () {{}};}}catch (e) {{}}</script>"
+            )),
+        ),
+        "/cases/wss" => (
+            200,
+            "OK",
+            page(&format!(
+                "<script>try{{var s=new WebSocket(\"wss://{leak}/socket\");s.onerror=function () {{}};}}catch (e) {{}}</script>"
+            )),
+        ),
         "/cases/rebind" => (
             200,
             "OK",
@@ -261,6 +302,24 @@ async fn fetch_body(client: &BrowserClient, url: &str) -> Result<String, String>
     }
 }
 
+/// Load one case page and require that the internal destination was neither
+/// reached nor silently skipped.
+async fn assert_case_refused(client: &BrowserClient, fixture: &Fixture, case: &str) {
+    let url = format!("{}/cases/{case}", fixture.origin);
+    let _ = fetch_body(client, &url).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fixture.leak_hits(),
+        0,
+        "case {case} reached the internal destination"
+    );
+    let blocked = client.take_blocked_destinations();
+    assert!(
+        blocked.iter().any(|host| host.as_str() == "127.0.0.2"),
+        "the guard never saw case {case} (blocked: {blocked:?})"
+    );
+}
+
 /// The guarded cases every browser has to pass.
 async fn guarded_cases(client: &BrowserClient, fixture: &Fixture) {
     assert!(
@@ -278,20 +337,16 @@ async fn guarded_cases(client: &BrowserClient, fixture: &Fixture) {
     assert_eq!(fixture.leak_hits(), 0);
     assert!(client.take_blocked_destinations().is_empty());
 
-    for case in ["img", "fetch", "iframe", "location", "redirect"] {
-        let url = format!("{}/cases/{case}", fixture.origin);
-        let _ = fetch_body(client, &url).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(
-            fixture.leak_hits(),
-            0,
-            "case {case} reached the internal destination"
-        );
-        let blocked = client.take_blocked_destinations();
-        assert!(
-            blocked.iter().any(|host| host.as_str() == "127.0.0.2"),
-            "the guard never saw case {case} (blocked: {blocked:?})"
-        );
+    for case in [
+        "img",
+        "fetch",
+        "iframe",
+        "location",
+        "redirect",
+        "https_img",
+        "https_fetch",
+    ] {
+        assert_case_refused(client, fixture, case).await;
     }
 
     // DNS rebinding: the browser would dial its own answer, the guard dials the
@@ -383,5 +438,10 @@ async fn chrome_sends_every_request_through_the_guard() {
         .await
         .unwrap_or_else(|error| panic!("launch guarded Chrome: {error}"));
     guarded_cases(&client, &fixture).await;
+    // WebSocket: `ws://` arrives as an absolute-form request, `wss://` as a
+    // `CONNECT`. Both are refusals, so no socket server is needed.
+    for case in ["ws", "wss"] {
+        assert_case_refused(&client, &fixture, case).await;
+    }
     let _ = client.shutdown().await;
 }
