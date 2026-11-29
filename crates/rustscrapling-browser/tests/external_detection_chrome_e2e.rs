@@ -22,7 +22,7 @@
 //! 初めて `Runtime.enable` を送る）。本文とスクリーンショットは Runtime を
 //! 汚す前の状態で取る。
 
-use rustscrapling_browser::{BrowserClient, LaunchOptions};
+use rustscrapling_browser::{BrowserClient, LaunchOptions, PageSettings};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -181,17 +181,29 @@ async fn external_bot_detection_pages_are_recorded() {
 
     let mut options = LaunchOptions::new(chrome.clone());
     options.headless = true;
+    // 製品経路（CLI の browser_adapter と MCP の backend）と同じ起動引数を渡す。
+    // 素の `BrowserClient::launch` では `--disable-blink-features=AutomationControlled`
+    // が無く、`navigator.webdriver` が true のままになる（レポートの比較を参照）。
+    options.extra_args = rustscrapling_browser::upstream_launch_args(true);
     // CI ランナーに環境プロキシ設定が残っていても直接出られるようにする。
     options.extra_args.push("--no-proxy-server".into());
-    // 資格情報は保存しない（throwaway プロファイルは BrowserClient が作る）。
-    options.extra_args.push("--password-store=basic".into());
     if std::env::var_os("RUSTSCRAPLING_CHROME_TEST_NO_SANDBOX").is_some() {
         options.extra_args.push("--no-sandbox".into());
     }
+    let launch_args = options.extra_args.clone();
     let browser = BrowserClient::launch(options)
         .await
         .unwrap_or_else(|error| panic!("launch {}: {error}", chrome.display()));
     let page = browser.open_page(false).await.expect("open page");
+    // CLI の `get_options()` と同じページ設定（headless の UA 補正と viewport）。
+    let settings = PageSettings {
+        headless: true,
+        viewport: Some((1920, 1080)),
+        ..Default::default()
+    };
+    page.apply_settings(&settings)
+        .await
+        .expect("apply page settings");
 
     let mut records = Vec::new();
     let mut navigated = 0usize;
@@ -212,7 +224,10 @@ async fn external_bot_detection_pages_are_recorded() {
             "pass_markers": pass_markers,
         });
 
-        let navigation = page.navigate(url, NAVIGATION_TIMEOUT).await;
+        // upstream StealthyFetcher と同じく Google を referrer にする。
+        let navigation = page
+            .navigate_with_referrer(url, NAVIGATION_TIMEOUT, Some("https://www.google.com/"))
+            .await;
         match navigation {
             Ok(()) => {
                 navigated += 1;
@@ -298,6 +313,13 @@ async fn external_bot_detection_pages_are_recorded() {
         "targets_file": targets_path.display().to_string(),
         "chrome": chrome.display().to_string(),
         "headless": true,
+        "launch": "product (upstream_launch_args + PageSettings headless UA fix, 1920x1080)",
+        "launch_args": launch_args,
+        "settings": {
+            "headless": true,
+            "viewport": [1920, 1080],
+            "referrer": "https://www.google.com/",
+        },
         "pages": records.len(),
         "navigated": navigated,
         "records": records,
