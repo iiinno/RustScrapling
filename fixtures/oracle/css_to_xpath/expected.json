@@ -1,0 +1,618 @@
+{
+  "source": {
+    "scrapling_sha": "95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0",
+    "scrapling_translator_sha256": "d79a023ca8e821858be1525380a0b37d0542299b0da847edfed0fe921b5c1960",
+    "cssselect_version": "1.5.0",
+    "cssselect_sha256": {
+      "parser.py": "1606f51ce9ca4213f2460eafd9d640d87b3fe13c4a272739a0723de89d34985d",
+      "xpath.py": "680b6a92edaecf3cc1e73ddc47345281641f2508df2e4bad174d070940775cb6"
+    },
+    "prefix": "descendant-or-self::"
+  },
+  "cases": [
+    {
+      "css": "div",
+      "xpath": "descendant-or-self::div"
+    },
+    {
+      "css": "*",
+      "xpath": "descendant-or-self::*"
+    },
+    {
+      "css": "#main",
+      "xpath": "descendant-or-self::*[@id = 'main']"
+    },
+    {
+      "css": "#37signals",
+      "xpath": "descendant-or-self::*[@id = '37signals']"
+    },
+    {
+      "css": ".a",
+      "xpath": "descendant-or-self::*[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]"
+    },
+    {
+      "css": ".a-1",
+      "xpath": "descendant-or-self::*[@class and contains(concat(' ', normalize-space(@class), ' '), ' a-1 ')]"
+    },
+    {
+      "css": "div.a.b",
+      "xpath": "descendant-or-self::div[(@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')) and (@class and contains(concat(' ', normalize-space(@class), ' '), ' b '))]"
+    },
+    {
+      "css": "*.a",
+      "xpath": "descendant-or-self::*[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]"
+    },
+    {
+      "css": "DIV",
+      "xpath": "descendant-or-self::div"
+    },
+    {
+      "css": "P.FOO",
+      "xpath": "descendant-or-self::p[@class and contains(concat(' ', normalize-space(@class), ' '), ' FOO ')]"
+    },
+    {
+      "css": "#main.a",
+      "xpath": "descendant-or-self::*[(@id = 'main') and (@class and contains(concat(' ', normalize-space(@class), ' '), ' a '))]"
+    },
+    {
+      "css": "a[href]",
+      "xpath": "descendant-or-self::a[@href]"
+    },
+    {
+      "css": "[HREF]",
+      "xpath": "descendant-or-self::*[@href]"
+    },
+    {
+      "css": "a[href='/x']",
+      "xpath": "descendant-or-self::a[@href = '/x']"
+    },
+    {
+      "css": "a[href=\"/x\"]",
+      "xpath": "descendant-or-self::a[@href = '/x']"
+    },
+    {
+      "css": "a[href='']",
+      "xpath": "descendant-or-self::a[@href = '']"
+    },
+    {
+      "css": "[a=b]",
+      "xpath": "descendant-or-self::*[@a = 'b']"
+    },
+    {
+      "css": "a[href~=\"x\"]",
+      "xpath": "descendant-or-self::a[@href and contains(concat(' ', normalize-space(@href), ' '), ' x ')]"
+    },
+    {
+      "css": "e[class~='a b']",
+      "xpath": "descendant-or-self::e[0]"
+    },
+    {
+      "css": "e[class~='']",
+      "xpath": "descendant-or-self::e[0]"
+    },
+    {
+      "css": "a[href|='x']",
+      "xpath": "descendant-or-self::a[@href and (@href = 'x' or starts-with(@href, 'x-'))]"
+    },
+    {
+      "css": "a[href|='']",
+      "xpath": "descendant-or-self::a[@href and (@href = '' or starts-with(@href, '-'))]"
+    },
+    {
+      "css": "a[href^='x']",
+      "xpath": "descendant-or-self::a[@href and starts-with(@href, 'x')]"
+    },
+    {
+      "css": "a[href^='']",
+      "xpath": "descendant-or-self::a[0]"
+    },
+    {
+      "css": "a[href$='xy']",
+      "xpath": "descendant-or-self::a[@href and substring(@href, string-length(@href)-1) = 'xy']"
+    },
+    {
+      "css": "a[href$='']",
+      "xpath": "descendant-or-self::a[0]"
+    },
+    {
+      "css": "a[href*='x']",
+      "xpath": "descendant-or-self::a[@href and contains(@href, 'x')]"
+    },
+    {
+      "css": "a[href*='']",
+      "xpath": "descendant-or-self::a[0]"
+    },
+    {
+      "css": "a[href!='x']",
+      "xpath": "descendant-or-self::a[not(@href) or @href != 'x']"
+    },
+    {
+      "css": "a[href!='']",
+      "xpath": "descendant-or-self::a[@href != '']"
+    },
+    {
+      "css": "a[title=\"it's\"]",
+      "xpath": "descendant-or-self::a[@title = \"it's\"]"
+    },
+    {
+      "css": "a[title='a\\'b']",
+      "xpath": "descendant-or-self::a[@title = \"a'b\"]"
+    },
+    {
+      "css": "a[title='a\"b\\'c']",
+      "xpath": "descendant-or-self::a[@title = concat('a\"b',\"'\",'c')]"
+    },
+    {
+      "css": "svg|circle",
+      "xpath": "descendant-or-self::svg:circle"
+    },
+    {
+      "css": "svg|*",
+      "xpath": "descendant-or-self::svg:*"
+    },
+    {
+      "css": "*|div",
+      "xpath": "descendant-or-self::div"
+    },
+    {
+      "css": "|div",
+      "xpath": "descendant-or-self::div"
+    },
+    {
+      "css": "[ns|href]",
+      "xpath": "descendant-or-self::*[@ns:href]"
+    },
+    {
+      "css": "[*|href]",
+      "xpath": "descendant-or-self::*[@href]"
+    },
+    {
+      "css": "a[*|href^='x']",
+      "xpath": "descendant-or-self::a[@href and starts-with(@href, 'x')]"
+    },
+    {
+      "css": "[a|b]",
+      "xpath": "descendant-or-self::*[@a:b]"
+    },
+    {
+      "css": "div p",
+      "xpath": "descendant-or-self::div/descendant-or-self::*/p"
+    },
+    {
+      "css": "div > p",
+      "xpath": "descendant-or-self::div/p"
+    },
+    {
+      "css": "div + p",
+      "xpath": "descendant-or-self::div/following-sibling::*[(self::p) and (position() = 1)]"
+    },
+    {
+      "css": "div ~ p",
+      "xpath": "descendant-or-self::div/following-sibling::p"
+    },
+    {
+      "css": "div p > span + a ~ b",
+      "xpath": "descendant-or-self::div/descendant-or-self::*/p/span/following-sibling::*[(self::a) and (position() = 1)]/following-sibling::b"
+    },
+    {
+      "css": "p.a::text",
+      "xpath": "descendant-or-self::p[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]/text()"
+    },
+    {
+      "css": "div/*comment*/ p",
+      "xpath": "descendant-or-self::div/descendant-or-self::*/p"
+    },
+    {
+      "css": "h1, h2",
+      "xpath": "descendant-or-self::h1 | descendant-or-self::h2"
+    },
+    {
+      "css": "div > *",
+      "xpath": "descendant-or-self::div/*"
+    },
+    {
+      "css": "p:first-child",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = 0]"
+    },
+    {
+      "css": "p:last-child",
+      "xpath": "descendant-or-self::p[count(following-sibling::*) = 0]"
+    },
+    {
+      "css": "p:only-child",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = 0 and count(following-sibling::*) = 0]"
+    },
+    {
+      "css": "p:first-of-type",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::p) = 0]"
+    },
+    {
+      "css": "p:last-of-type",
+      "xpath": "descendant-or-self::p[count(following-sibling::p) = 0]"
+    },
+    {
+      "css": "p:only-of-type",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::p) = 0 and count(following-sibling::p) = 0]"
+    },
+    {
+      "css": "p:empty",
+      "xpath": "descendant-or-self::p[not(*) and not(string-length())]"
+    },
+    {
+      "css": "p:root",
+      "xpath": "descendant-or-self::p[not(parent::*)]"
+    },
+    {
+      "css": ":root",
+      "xpath": "descendant-or-self::*[not(parent::*)]"
+    },
+    {
+      "css": "p:FIRST-CHILD",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = 0]"
+    },
+    {
+      "css": ":scope > div",
+      "xpath": "descendant-or-self::*[position() = 1]/div"
+    },
+    {
+      "css": "p:nth-child(2)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = 1]"
+    },
+    {
+      "css": "p:nth-child(0)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = -1]"
+    },
+    {
+      "css": "p:nth-child(+2)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = 1]"
+    },
+    {
+      "css": "p:nth-child(- 2)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = -3]"
+    },
+    {
+      "css": "p:nth-child(2n)",
+      "xpath": "descendant-or-self::p[(count(preceding-sibling::*) +1) mod 2 = 0]"
+    },
+    {
+      "css": "p:nth-child(2n+1)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) mod 2 = 0]"
+    },
+    {
+      "css": "p:nth-child(2n-1)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) mod 2 = 0]"
+    },
+    {
+      "css": "p:nth-child(odd)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) mod 2 = 0]"
+    },
+    {
+      "css": "p:nth-child(even)",
+      "xpath": "descendant-or-self::p[(count(preceding-sibling::*) +1) mod 2 = 0]"
+    },
+    {
+      "css": "p:nth-child(3n)",
+      "xpath": "descendant-or-self::p[(count(preceding-sibling::*) +1) mod 3 = 0]"
+    },
+    {
+      "css": "p:nth-child(0n+5)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) = 4]"
+    },
+    {
+      "css": "p:nth-child(-n)",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p:nth-child(-n+3)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::*) <= 2]"
+    },
+    {
+      "css": "p:nth-child(-2n+4)",
+      "xpath": "descendant-or-self::p[(count(preceding-sibling::*) <= 3) and ((count(preceding-sibling::*) +1) mod -2 = 0)]"
+    },
+    {
+      "css": "p:nth-last-child(2)",
+      "xpath": "descendant-or-self::p[count(following-sibling::*) = 1]"
+    },
+    {
+      "css": "p:nth-of-type(1)",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::p) = 0]"
+    },
+    {
+      "css": "p:nth-of-type(2n)",
+      "xpath": "descendant-or-self::p[(count(preceding-sibling::p) +1) mod 2 = 0]"
+    },
+    {
+      "css": "p:nth-last-of-type(3n+2)",
+      "xpath": "descendant-or-self::p[(count(following-sibling::p) >= 1) and ((count(following-sibling::p) +2) mod 3 = 0)]"
+    },
+    {
+      "css": "p:not(.a)",
+      "xpath": "descendant-or-self::p[not(@class and contains(concat(' ', normalize-space(@class), ' '), ' a '))]"
+    },
+    {
+      "css": "p:not(:first-child)",
+      "xpath": "descendant-or-self::p[not(count(preceding-sibling::*) = 0)]"
+    },
+    {
+      "css": "p:not([href])",
+      "xpath": "descendant-or-self::p[not(@href)]"
+    },
+    {
+      "css": "p:not(*)",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p:is(.a, .b)",
+      "xpath": "descendant-or-self::p[(@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')) or (@class and contains(concat(' ', normalize-space(@class), ' '), ' b '))]"
+    },
+    {
+      "css": "p:where(.a)",
+      "xpath": "descendant-or-self::p[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]"
+    },
+    {
+      "css": "p:matches(.a)",
+      "xpath": "descendant-or-self::p[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]"
+    },
+    {
+      "css": "div:is(a, b)",
+      "xpath": "descendant-or-self::div[(self::a) or (self::b)]"
+    },
+    {
+      "css": "p:where(*)",
+      "xpath": "descendant-or-self::p"
+    },
+    {
+      "css": "p:is(*, .a)",
+      "xpath": "descendant-or-self::p"
+    },
+    {
+      "css": "div:has(a)",
+      "xpath": "descendant-or-self::div[descendant::a]"
+    },
+    {
+      "css": "div:has(> a)",
+      "xpath": "descendant-or-self::div[./a]"
+    },
+    {
+      "css": "div:has(+ p)",
+      "xpath": "descendant-or-self::div[following-sibling::*[(self::p) and (position() = 1)]]"
+    },
+    {
+      "css": "div:has(~ p)",
+      "xpath": "descendant-or-self::div[following-sibling::p]"
+    },
+    {
+      "css": "div:has(.a)",
+      "xpath": "descendant-or-self::div[descendant::*[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]]"
+    },
+    {
+      "css": "p:contains(x)",
+      "xpath": "descendant-or-self::p[contains(., 'x')]"
+    },
+    {
+      "css": "p:contains(\"x y\")",
+      "xpath": "descendant-or-self::p[contains(., 'x y')]"
+    },
+    {
+      "css": "p:lang(en)",
+      "xpath": "descendant-or-self::p[ancestor-or-self::*[@lang][1][starts-with(concat(translate(@lang, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '-'), 'en-')]]"
+    },
+    {
+      "css": "p:lang(EN)",
+      "xpath": "descendant-or-self::p[ancestor-or-self::*[@lang][1][starts-with(concat(translate(@lang, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '-'), 'en-')]]"
+    },
+    {
+      "css": "a:link",
+      "xpath": "descendant-or-self::a[@href and (name(.) = 'a' or name(.) = 'link' or name(.) = 'area')]"
+    },
+    {
+      "css": "input:checked",
+      "xpath": "descendant-or-self::input[(@selected and name(.) = 'option') or (@checked and (name(.) = 'input' or name(.) = 'command')and (@type = 'checkbox' or @type = 'radio'))]"
+    },
+    {
+      "css": "p:enabled",
+      "xpath": "descendant-or-self::p[\n        (\n            @href and (\n                name(.) = 'a' or\n                name(.) = 'link' or\n                name(.) = 'area'\n            )\n        ) or (\n            (\n                name(.) = 'command' or\n                name(.) = 'fieldset' or\n                name(.) = 'optgroup'\n            )\n            and not(@disabled)\n        ) or (\n            (\n                (name(.) = 'input' and @type != 'hidden') or\n                name(.) = 'button' or\n                name(.) = 'select' or\n                name(.) = 'textarea' or\n                name(.) = 'keygen'\n            )\n            and not (@disabled or ancestor::fieldset[@disabled])\n        ) or (\n            name(.) = 'option' and not(\n                @disabled or ancestor::optgroup[@disabled]\n            )\n        )\n        ]"
+    },
+    {
+      "css": "p:disabled",
+      "xpath": "descendant-or-self::p[\n        (\n            @disabled and\n            (\n                (name(.) = 'input' and @type != 'hidden') or\n                name(.) = 'button' or\n                name(.) = 'select' or\n                name(.) = 'textarea' or\n                name(.) = 'command' or\n                name(.) = 'fieldset' or\n                name(.) = 'optgroup' or\n                name(.) = 'option'\n            )\n        ) or (\n            (\n                (name(.) = 'input' and @type != 'hidden') or\n                name(.) = 'button' or\n                name(.) = 'select' or\n                name(.) = 'textarea'\n            )\n            and ancestor::fieldset[@disabled]\n        )\n        ]"
+    },
+    {
+      "css": "p:visited",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p:hover",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p:active",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p:focus",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p:target",
+      "xpath": "descendant-or-self::p[0]"
+    },
+    {
+      "css": "p::text",
+      "xpath": "descendant-or-self::p/text()"
+    },
+    {
+      "css": "a::attr(href)",
+      "xpath": "descendant-or-self::a/@href"
+    },
+    {
+      "css": "p::attr(CLASS)",
+      "xpath": "descendant-or-self::p/@CLASS"
+    },
+    {
+      "css": "*::text",
+      "xpath": "descendant-or-self::text()"
+    },
+    {
+      "css": "*::attr(href)",
+      "xpath": "descendant-or-self::*/@href"
+    },
+    {
+      "css": "div *::text",
+      "xpath": "descendant-or-self::div/descendant-or-self::text()"
+    },
+    {
+      "css": "div *::attr(href)",
+      "xpath": "descendant-or-self::div/descendant-or-self::*/@href"
+    },
+    {
+      "css": "p.a::text",
+      "xpath": "descendant-or-self::p[@class and contains(concat(' ', normalize-space(@class), ' '), ' a ')]/text()"
+    },
+    {
+      "css": "div > *::text",
+      "xpath": "descendant-or-self::div/*/text()"
+    },
+    {
+      "css": "p:nth-of-type(1) ::text",
+      "xpath": "descendant-or-self::p[count(preceding-sibling::p) = 0]/descendant-or-self::text()"
+    },
+    {
+      "css": "a::text",
+      "xpath": "descendant-or-self::a/text()"
+    },
+    {
+      "css": "#a\\.b",
+      "xpath": "descendant-or-self::*[@id = 'a.b']"
+    },
+    {
+      "css": "d\\69 v",
+      "xpath": "descendant-or-self::div"
+    },
+    {
+      "css": "p:contains(a\\62 c)",
+      "xpath": "descendant-or-self::p[contains(., 'abc')]"
+    },
+    {
+      "css": "",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": " ",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": ",",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p,",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p, ,q",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:not(a b)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "div:has(a b)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:not()",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:is(:scope)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p::text::attr(x)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:not(:not(a))",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "a::attr()",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "a::attr(x, y)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:nth-child(2n+1 of .a)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:nth-of-type(*)",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "a[href i]",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "|href]",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "[|href]",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p, )",
+      "error": "SelectorSyntaxError"
+    },
+    {
+      "css": "p:visible",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p::before",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p::unknown(1)",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p:unknown()",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "*:first-of-type",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "svg|*:nth-of-type(1)",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p:contains(2)",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p:contains()",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p:lang()",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p:nth-child()",
+      "error": "ExpressionError"
+    },
+    {
+      "css": "p:nth-child(x)",
+      "error": "ExpressionError"
+    }
+  ]
+}
