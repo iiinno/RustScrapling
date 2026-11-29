@@ -52,6 +52,9 @@ jobs:
       SEGMENT_SECONDS: ${{ inputs.segment_seconds }}
       SAMPLE_SECONDS: ${{ inputs.sample_seconds }}
       RESTART_EVERY: ${{ inputs.restart_every }}
+      # 段をまたいで同じoriginを保つ。browser stateのlocalStorageはorigin単位なので、
+      # 段ごとにephemeral portを引くと受け渡したstateを使えない。
+      LOOPBACK_PORT: "18767"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,6 +92,7 @@ jobs:
             --duration "$SEGMENT_SECONDS" \
             --sample "$SAMPLE_SECONDS" \
             --restart-every "$RESTART_EVERY" \
+            --port "$LOOPBACK_PORT" \
             --segment-index "$SEGMENT_INDEX" \
             --segment-total "$SEGMENT_TOTAL" \
             --work-dir work \

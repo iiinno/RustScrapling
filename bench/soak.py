@@ -33,7 +33,11 @@ Two modes:
        the boundary;
     4. never deletes the carried JSONL: records are appended, so one file covers
        the whole chain;
-    5. reports `chain.g10_evidence`, which is computed from measured values
+    5. uses `--port` so the loopback site keeps one origin across the chain: a
+       `storage-state` file records localStorage by origin, so a new random port
+       per segment would make the carried state unusable (and the handoff probe
+       fail for the wrong reason);
+    6. reports `chain.g10_evidence`, which is computed from measured values
        (cumulative duration, cycles, failures, boundary verdicts, clean stops,
        leak slopes) and cannot be declared by a command-line flag.
 
@@ -358,7 +362,7 @@ class Soak:
         if recovery["abandoned_profiles"] or recovery["stale_daemon_state"]:
             self.log(f"recovered from an unclean segment end: {recovery}")
         self.event("segment_start", recovered=recovery, resumed=self.resuming,
-                   expected_previous_segment=self.index - 1)
+                   origin=self.base, expected_previous_segment=self.index - 1)
 
     # ---- operations -----------------------------------------------------
     def run_cli(self, name: str, *argv: str, timeout: float = 120) -> subprocess.CompletedProcess | None:
@@ -685,6 +689,7 @@ class Soak:
             "latency_p50_s": p50,
             "latency_max_s": top,
             "recovery": self.recovery,
+            "origin": self.base,
             "aborted": self.aborted,
             "daemon_start_diagnostics": self.startup_diagnostics,
             "handoff": self.handoff,
@@ -746,7 +751,11 @@ class Soak:
         return 0
 
     def run(self) -> int:
-        server = Server(("127.0.0.1", 0), Site)
+        try:
+            server = Server(("127.0.0.1", self.args.port), Site)
+        except OSError as error:
+            self.log(f"cannot bind the loopback site on port {self.args.port}: {error}")
+            return 2
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{server.server_port}"
         self.seg_mono = time.monotonic()
@@ -781,6 +790,9 @@ def main() -> int:
     parser.add_argument("--duration", type=float, default=86400)
     parser.add_argument("--sample", type=float, default=30)
     parser.add_argument("--restart-every", type=int, default=20)
+    parser.add_argument("--port", type=int, default=0,
+                        help="loopback site port; a chain must use one fixed port so the "
+                             "carried browser state keeps the same origin")
     parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("soak.jsonl"))
     parser.add_argument("--work-dir", type=pathlib.Path,
                         help="persistent work directory; carry it to resume a chain")
