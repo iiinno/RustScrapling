@@ -157,6 +157,37 @@ async fn origin(hits: Arc<AtomicUsize>, hosts: Arc<Mutex<Vec<String>>>) -> Strin
     format!("http://doh-only.test:{port}/")
 }
 
+async fn redirecting_origin(hits: Arc<AtomicUsize>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                let request = read_request(&mut socket).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let first_line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let response = if first_line.starts_with("GET / ") {
+                    b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+                };
+                let _ = socket.write_all(&response).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let port = address.port();
+    format!("http://doh-only.test:{port}/")
+}
+
 fn options(doh: Option<String>) -> HttpOptions {
     HttpOptions {
         impersonate: None,
@@ -219,6 +250,27 @@ async fn doh_answers_still_obey_the_internal_policy_when_it_is_enabled() {
     let error = client.get(url).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Blocked, "{error}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn doh_clients_follow_redirects_and_keep_the_pinned_answer() {
+    let questions = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = doh_server(questions.clone(), false).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let url = redirecting_origin(hits.clone()).await;
+    let client = HttpClient::new(options(Some(endpoint))).unwrap();
+    let response = client.get(url).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert!(
+        response.final_url.ends_with("/next"),
+        "{}",
+        response.final_url
+    );
+    assert_eq!(response.body, b"ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    // Both hops are the same name, so the resolver cache answers the second
+    // check without another DoH query.
+    assert_eq!(questions.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
