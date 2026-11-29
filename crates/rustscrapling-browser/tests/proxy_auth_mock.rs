@@ -114,9 +114,11 @@ fn find(log: &Log, method: &str) -> Vec<Value> {
 async fn credentials_without_a_proxy_server_are_refused() {
     let mut launch = LaunchOptions::new(std::env::current_exe().unwrap());
     launch.proxy_auth = Some(ProxyAuth::new(USER, MARKER));
-    let error = BrowserClient::launch(launch)
-        .await
-        .expect_err("no proxy to answer for");
+    // `BrowserClient` is not `Debug`, so the refusal is matched, not unwrapped.
+    let error = match BrowserClient::launch(launch).await {
+        Ok(_) => panic!("credentials without a proxy server were accepted"),
+        Err(error) => error,
+    };
     assert!(error.to_string().contains("proxy"), "{error}");
     assert!(!error.to_string().contains(MARKER), "{error}");
 }
