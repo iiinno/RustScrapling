@@ -463,15 +463,23 @@ impl NetGuard {
         // that owns the guard may use it. Unforgeable, and checked before the
         // request is even read. `/proc/net/tcp` is generated per read and a
         // heavily loaded runner can transiently fail to report a just-accepted
-        // socket, so the lookup is re-read a bounded number of times before
-        // the gate closes: fail-closed stands, transient table misses do not.
-        let mut same_user = peer_is_same_user(&stream);
+        // socket, so a *miss* is re-read a bounded number of times before the
+        // gate closes; a definite other-uid match is refused at once.
+        // Fail-closed stands either way.
         let mut uid_lookups = 0;
-        while !same_user && uid_lookups < 3 {
-            tokio::time::sleep(Duration::from_millis(3)).await;
-            uid_lookups += 1;
-            same_user = peer_is_same_user(&stream);
-        }
+        let same_user = loop {
+            match peer_gate(&stream) {
+                PeerGate::SameUser => break true,
+                PeerGate::OtherUser => break false,
+                PeerGate::Unknown => {
+                    uid_lookups += 1;
+                    if uid_lookups >= 4 {
+                        break false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            }
+        };
         if !same_user {
             respond(&mut stream, 403).await;
             return;
@@ -790,22 +798,38 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-/// Whether the peer of `stream` runs as the user that owns this process.
-///
-/// A failed lookup refuses the connection (fail closed).
+/// The uid gate's verdict for a single lookup.
+enum PeerGate {
+    SameUser,
+    /// The peer's socket row carries another uid: a definite refusal.
+    OtherUser,
+    /// The peer's row was not found in `/proc/net/tcp` (or the peer address is
+    /// unavailable): a transient miss on a loaded host, worth one re-read.
+    Unknown,
+}
+
 #[cfg(target_os = "linux")]
-fn peer_is_same_user(stream: &TcpStream) -> bool {
-    match stream.peer_addr() {
-        Ok(peer) => peer_socket_uid(peer) == Some(current_uid()),
-        Err(_) => false,
+fn peer_gate(stream: &TcpStream) -> PeerGate {
+    let Ok(peer) = stream.peer_addr() else {
+        return PeerGate::Unknown;
+    };
+    match peer_socket_uid(peer) {
+        Some(uid) if uid == current_uid() => PeerGate::SameUser,
+        Some(_) => PeerGate::OtherUser,
+        None => PeerGate::Unknown,
     }
 }
 
 /// No portable peer-credential equivalent outside Linux; documented in
 /// `docs/THREAT_MODEL.md`.
 #[cfg(not(target_os = "linux"))]
-fn peer_is_same_user(_stream: &TcpStream) -> bool {
-    true
+fn peer_gate(_stream: &TcpStream) -> PeerGate {
+    PeerGate::SameUser
+}
+
+/// Whether the peer of `stream` runs as the user that owns this process.
+fn peer_is_same_user(stream: &TcpStream) -> bool {
+    matches!(peer_gate(stream), PeerGate::SameUser)
 }
 
 #[cfg(target_os = "linux")]
