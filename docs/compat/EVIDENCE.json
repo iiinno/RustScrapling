@@ -389,15 +389,19 @@
     {
       "kind": "cli",
       "id": "CLI.fetch",
-      "level": "partial",
+      "level": "verified",
       "rust": "rustscrapling extract fetch",
       "tests": [
-        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_renders_javascript_with_real_chrome",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs",
         "crates/rustscrapling-cli/tests/extract_command.rs::extract_rejects_unknown_extensions_and_bodies_on_get_without_writing",
         "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_passes_the_dns_over_https_launch_flag",
-        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_accepts_dns_over_https_with_real_chrome"
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_accepts_dns_over_https_with_real_chrome",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_solve_cloudflare_runs_the_browser_solver",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_solve_cloudflare_returns_an_ordinary_page_with_real_chrome",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_solve_cloudflare_reports_an_unsolved_challenge_with_real_chrome",
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_fetch_matches_the_upstream_option_surface_and_typed_errors"
       ],
-      "notes": "--dns-over-https is the upstream Chromium launch flag (`--dns-over-https-templates=https://cloudflare-dns.com/dns-query`), so it works wherever Chrome/Chromium is launched; a deployment with only Obscura reports a typed `browser_unavailable`/`unsupported_option` instead of pretending. --block-ads sends the built-in ~3,500 domain list as `blocked_domains`, which is what upstream's `block_ads=True` does."
+      "notes": "`--executable-path`（未指定なら SCRAPLING_EXECUTABLE_PATH）、`--extra-headers`、`--wait`、`--wait-selector`、`--real-chrome/--no-real-chrome`、`--pierce-shadow`、`--network-idle`、`--disable-resources`、`--headless`、`--block-webrtc`、`--allow-webgl`、`--hide-canvas`、`--solve-cloudflare/--no-solve-cloudflare` を受け付ける。`--solve-cloudflare` は本家 `cli.py` と同じ既定 False で、`browser_fetch` の `solve_cloudflare` としてブラウザ層の `cloudflare::solve_cloudflare`（cType 判定・ウィジェット座標クリック・最大2回）を動かし、本家 `_stealth.py` と同じく `wait_selector` より前に実行して解決後の安定待ちを1回入れる。本家 `StealthConfig.__post_init__` の60秒下限は executor（`validate::fetch_timeout_ms`）が適用する。本家 `_cloudflare_solver` は失敗時に例外を出さずチャレンジページを返すが、Rust は成功を装わない規約（D-021）で型付き `blocked` を返す。本家の再試行上限は3回（`__CF_MAX_SOLVE_ATTEMPTS__`）で Rust は2回。`--block-ads` は本家の組み込み広告ドメイン表（約3,500件、`fixtures/oracle/ad_domains_v05.txt`）を `blocked_domains` として送る（本家 `block_ads=True` と同じ合成）。`--dns-over-https` は上流と同じ Chromium 起動スイッチ（`--dns-over-https-templates=https://cloudflare-dns.com/dns-query`）で、Chrome/Chromium を起動する配置では効き、Obscura しか無い配置では型付き `browser_unavailable`/`unsupported_option` になる（成功を装わない）。"
     },
     {
       "kind": "cli",
