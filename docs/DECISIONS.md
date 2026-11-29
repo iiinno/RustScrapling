@@ -537,3 +537,8 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - **IndexedDB(browser_save_state/load_state)**: 実装した。Chrome 159のCDP `IndexedDB`ドメインは列挙のみ(`requestDatabaseNames`/`requestDatabase`/`requestData`、値は`Runtime.RemoteObject`)でレコードを書くコマンドが無いため、収集・復元ともページ内IndexedDB APIで行う(Playwrightの注入`storageScript.ts`と同じ方式)。**差分**: JSONで表せない値(`Date`/`Map`/`Blob`/型付き配列/循環)とPlaywrightの`keyEncoded`/`valueEncoded`は型付き拒否(上流は前者を`*Encoded`で往復させる)。空の`indexedDB`は書かない(`[]`は「DB無し」の主張になるため)。
 - **複数origin**: `DOMStorage`はframeが表示中のoriginしか扱えないため、上流`set_storage_state`と同じくローカル文書タブへナビゲートする。文書は`Fetch.fulfillRequest`で返し、そのタブの他の要求はAbortするので外部へは送らない。**差分**: 復元対象はcanonicalなhttp(s) originのみ(上流は任意のURL文字列を`goto`する)。CDP経路ではorigin不一致の拒否をやめた(上流は全originを置換する)。Obscuraの`Runtime.evaluate`フォールバックは自originのみで、不一致は従来どおり拒否する。
 - 状態ファイルの防御(`create_new`・0600・4MiB・`O_NOFOLLOW`・state dir単純名)はD-035承認のまま維持。形式はPlaywright `storage_state`(`{cookies, origins:[{origin, localStorage, indexedDB}]}`、cookie 7フィールド+`partitionKey`)で、旧Rust形式は読み取りのみ後方互換。
+
+### D-035追記2: 非HTML本文の受理と0バイトPDF(2026-11-30、`agent/u3-binary`)
+
+- 上流の本文デコード規則(pinの`convertor.py`: charsetはContent-Typeのみ・既定UTF-8、HTMLのみページDOMで他は生バイト、利用側は`errors="replace"`)に合わせ、U3受理層の厳格decodeは**文書(ブラウザDOM・text/html系・先頭HTML)に限定**し、非document(PDF/CSV/plain text)は寛容decodeで成功扱いとする。未知charsetラベルは本文種別を問わず`decode_failed`(上流`LookupError`相当)。
+- **0バイトのPDFは空本文規則のまま`empty`とする**(上流より厳しい)。空のPDF本文は取得しても意味が無く、D-021の「成功を装わない」規約に照らして安全側を取る。
