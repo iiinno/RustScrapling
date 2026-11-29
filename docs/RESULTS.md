@@ -1,5 +1,65 @@
 # RESULTS.md: 測定と検証の結果
 
+## 2026-11-29 G-04 再計測: 既定ブラウザObscuraを本家以上へ（static 117/117・Chrome 122/119・Obscura 125/120、`agent/obscura-gap`）
+
+環境はGitHub Actions `ubuntu-24.04`、直接通信（`proxy_env=false`）、Google Chrome 158.0.8127.36、Obscura v0.2.7。コード確定SHA`e7fd628`、本計測はworkflow run [46206597121](https://github.com/iiinno/RustScrapling/actions/runs/46206597121)。`bench/corpus.toml`の200件から`allowed_for_testing=false`の59件を除く141件に、従来と同じ機械的成功条件（許可status・`expected_text`・`min_text_chars`）を適用した。生データは`bench/results/g04_e7fd628.json`（カテゴリ別・disagreements・フォールバックした17件の一次記録・再実行の合計）。
+
+| カテゴリ | static Rust/本家 | browser (Chrome) Rust/本家 | browser (Obscura→Chrome) Rust/本家 | うちObscura単独 |
+| --- | --- | --- | --- | --- |
+| docs | 23/23 | 24/24 | 24/24 | 22 |
+| academic | 17/17 | 17/17 | 19/18 | 19 |
+| government | 23/23 | 23/23 | 23/23 | 22 |
+| news | 17/17 | 17/17 | 18/18 | 18 |
+| commerce | 7/7 | 7/7 | 7/7 | 7 |
+| js-rendered | 10/10 | 12/11 | 12/11 | 11 |
+| bot-challenge | 6/6 | 7/6 | 7/6 | 7 |
+| other | 14/14 | 15/14 | 15/13 | 14 |
+| **合計** | **117/117** | **122/119** | **125/120** | **120** |
+
+- 既定ブラウザのObscura経路は118/121（`16cd942`）から**125/120**へ上がり、8カテゴリすべてで本家以上になった。17件でChromeへ切り替え、うち5件が回復した。Obscura単独でも120で、前回の118を上回る。
+- staticは117/117で8カテゴリすべて同数。Chromeは122/119（js-rendered/bot-challenge/otherで本家以上、docs/academic/government/news/commerceは同数）。
+- 同じSHAの別実行（run [46201545021](https://github.com/iiinno/RustScrapling/actions/runs/46201545021)）はstatic 116/117・Chrome 126/125・Obscura 126/121だった。差はサイト側の状態で、`flask.palletsprojects.com`がRustのHTTPクライアントへ429を返した回（本家curl_cffiは200）、khanacademy/apnews/Hacker Newsの応答が実行間で変わったことによる。両方を`bench/results/g04_e7fd628.json`の`replicates`に残した。
+
+### Obscuraで取れず、Chromeへ切り替えた17件
+
+| 件 | URL | Obscuraの結果 | Chromeの結果 | 判定 |
+| --- | --- | --- | --- | --- |
+| docs-23 | www.w3.org/TR/html52/ | blocked（Cloudflare 403） | 200・42,315字 | 回復 |
+| docs-24 | datatracker.ietf.org/doc/html/rfc9110 | blocked（Cloudflare 403） | 200・467,706字 | 回復 |
+| other-04 | www.w3.org/ | blocked（Cloudflare 403） | 200・4,900字 | 回復 |
+| government-05 | www.nih.gov/ | timeout（30秒で`Page.navigate`） | 200・3,838字 | 回復 |
+| js-rendered-06 | www.scrapingcourse.com/javascript-rendering | 200・138字（描画不足） | 200・447字 | 回復 |
+| docs-12 | www.gnu.org/software/bash/manual/bash.html | timeout | timeout（60秒） | 変化なし |
+| academic-10 | www.ncbi.nlm.nih.gov/pmc/articles/PMC3159421 | 203 | 203 | 変化なし |
+| news-02 | www.reuters.com/ | 401 | 401 | 変化なし |
+| news-03 | apnews.com/ | blocked | blocked | 変化なし |
+| js-rendered-02 | quotes.toscrape.com/js-delayed/ | 200・91字 | 200・91字 | 変化なし |
+| js-rendered-03 | quotes.toscrape.com/scroll | 200・95字 | 200・95字 | 変化なし |
+| bot-challenge-01 | www.scrapingcourse.com/cloudflare-challenge | blocked | blocked | 変化なし |
+| bot-challenge-02 | www.scrapingcourse.com/antibot-challenge | blocked | blocked | 変化なし |
+| bot-challenge-04 | nowsecure.nl/ | 200・56字 | 200・56字 | 変化なし |
+| other-12 | www.npmjs.com/package/react | blocked | blocked | 変化なし |
+| other-13 | stackoverflow.com/questions/tagged/rust | blocked | blocked | 変化なし |
+| other-15 | archive.org/ | 200・93字 | 200・93字 | 変化なし |
+
+残る12件は、両エンジンが同じ結果（本物のチャレンジ、401/203、サイト側のtimeout、JS描画の不足）で、ブラウザを替えても取れない。ブラウザを替えて回復した5件は、いずれもObscuraのHTTPスタックのfingerprint（w3.org/datatracker）、`Page.navigate`の同期的な30秒（nih.gov）、JSエンジンの差（scrapingcourse）によるものだった（D-026）。
+
+### 直したこと（D-026）
+
+- transportの`send`が固定20秒で、呼び出し元の30秒navigation timeoutより先に`Page.navigate`を切っていた。ナビゲーションだけ「呼び出し元の予算+5秒」をtransportへ渡す。nih.govのObscura単独は初回30,005ms・直前試行665msと振れるが、timeout時はフォールバックのChromeが1.7秒で返す。
+- ObscuraはCloudflareチャレンジ文書で、`Page.frameNavigated`に別のloaderIdを載せ、lifecycleイベントには`Page.navigate`のloaderIdを載せる。frameNavigatedだけをcommitとみなしていたため、loadイベントが揃っていてもcommitせず、datatrackerが61秒で失敗していた。main frame + 同一loaderのlifecycle `commit`/`DOMContentLoaded`もcommitとして扱う。
+- それでもloadが来ない場合は、commit後750msから`document.readyState`を400ms間隔で評価し、`complete`（または`interactive`が2回連続）で完了とする。`Runtime.enable`は送らず、deadlineも延ばさない（`loading`のままなら従来どおりtimeout）。
+- `rustscrapling-fetch`に`BrowserLadder`（Obscura→Chrome）を追加。blocked/本文200字未満/timeout/起動失敗のときだけ2台目を1回試し、`FetchResponse::protocol`へ`fallback=chrome; reason=blocked; status=403`を記録する。Chromeが無い配置では従来どおり型付きエラー。
+- 計測側は、同じ判断をMCP経由のChrome再取得として実行し、`obscura_only_success`と`fallback`を別集計する。診断（`bench/diagnose_browser.py --trace`）はCDPのメソッド名・id・経過msとreadyState/本文長だけを出し、本文・ヘッダ・Cookieは出さない。
+
+### 残る差
+
+- apnews.comはObscuraでもChromeでもblocked（本家Patchrightは200）。Chrome経路でもPatchright相当のJSパッチが無いためで、fingerprint差として残る（D-021・D-026）。
+- gnu.orgのbash manualは両エンジン60秒timeout、reuters 401、ncbi PMC 203、dblp 202、gutenberg 503、nowsecure/scrapingcourse系のbot検証、npmjs/stackoverflowのCloudflareは、ObscuraでもChromeでも同じ結果（サイト側の制限）。
+- staticは`flask.palletsprojects.com`の429が実行間で出る（本家curl_cffiは200）。HTTPクライアントのfingerprint差で、今回の対象外。
+- `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
+
+
 ## 2026-11-29 G-13 再現ビルド（ビット同一）と新規環境での導入手順（`agent/g13`）
 
 環境：GitHub Actions `ubuntu-24.04`（`ImageOS: ubuntu24`）、Rust 1.100.1（commit-hash `20ddd0171`、両ビルドのmanifestに記録）。コード確定コミットは`748dcc8`。ワークフローは`.github/workflows/g13-reproducible.yml`（run `46185031509`、6ジョブすべてsuccess）と`.github/workflows/windows-build.yml`（run `46185031544`、success）。その後の変更は`README.md`と`docs/`だけで、ドキュメントを含む`4b5f7dc`でも同じreleaseバイナリ`555ff9eb…`が一致し、run `46186990277`（G-13）と`46186990455`（Windows）が緑だった。手順は[docs/REPRODUCIBLE_BUILDS.md](REPRODUCIBLE_BUILDS.md)にまとめた。

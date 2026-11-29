@@ -266,3 +266,25 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - Obscura：w3.org/datatrackerのCloudflare 403、scrapingcourseのJS描画差、`Page.navigate`固定20秒timeout、webscraperでのloadイベント不発。Obscura v0.2.7のCDP/エンジン側の制約で、Chrome経路のG-04判定とは分けて記録する。
   - `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
 - 戻し方：`detect_block`の可視文字判定と`solve_cloudflare`のembedded分岐、`navigate_once`のloader照合・retry・settle・navigate中のイベント消費、`take_network`のdocuments合流、`source_with_shadow`のnodeId再試行、`bench/compare_corpus.py`の`browser-obscura`、`g04-corpus.yml`のObscuraモードをそれぞれ外す。
+
+## D-026 既定ブラウザObscuraの取得: navigateの予算・load待ち・Chromeへの自動フォールバック（2026-11-29、`agent/obscura-gap`）
+
+- 問題：`16cd942`のG-04で、既定ブラウザObscuraは118/121（本家121）。負けは6件で、(a) w3.org・w3.org/TR/html52・datatracker.ietf.orgのCloudflare 403、(b) nih.govの`Page.navigate`が20.15秒でtransport timeout、(c) webscraper.ioの`Page.loadEventFired`不発、(d) scrapingcourseのJS描画不足（138字 vs 447字）だった。transportの`send`は固定20秒で、呼び出し元の30秒navigation timeoutより先に切れていた。
+- 調査（Obscura v0.2.7のソースとCI診断。診断は`bench/diagnose_browser.py --trace`でメソッド名・id・経過msだけを出す）：
+  1. Obscuraの`Page.navigate`は**同期的**で、`navigate_with_wait`が文書を解決してから応答し、その後にframeNavigated/lifecycle/loadをまとめてemitする。nih.govの初回は30,005msで応答し、こちらの30秒deadlineと競合していた（同じ実行の直前試行は665ms）。
+  2. datatrackerのCloudflareチャレンジ文書では、`Page.frameNavigated`が**別のloaderId**（about:blank側）を載せ、`Page.lifecycleEvent`（init/commit/DOMContentLoaded/load）は`Page.navigate`が返したloaderIdを載せる。frameNavigatedだけをcommitとみなしていたため、loadイベントが全部届いていてもcommitせず、60秒の再遷移まで進んで失敗していた。webscraperの`loadEventFired`不発も同じ型（commit未成立）。
+  3. w3.org/datatrackerの403はCloudflareがObscuraのHTTPスタック（reqwest/rustls）に返すもので、UA・`sec-ch-ua`・`sec-fetch-*`はChrome相当になっている。TLS/HTTP2のfingerprint差で、Rust側のヘッダ調整では解消しない。Chrome（Patchright相当のJSパッチあり）は同じURLを200で取得できる。
+  4. scrapingcourseの138字はObscuraのJS実行結果で、Chrome（447字）との差はエンジン側。
+- 決定：
+  1. **navigateの予算**：`Page.navigate`だけ`send_with_timeout`で「呼び出し元のnavigation timeout + 5秒」をtransportへ渡す（`navigation_command_budget`）。外側のdeadlineは従来どおり呼び出し元の予算で、延ばさない。固定20秒より長い予算を設定した場合だけ待てるようになる。
+  2. **load待ち**：main frame + `Page.navigate`のloaderIdが一致するlifecycle `commit`/`DOMContentLoaded`もcommitとして扱う（`frameNavigated`のloaderIdが食い違うサーバのため）。さらにcommit後750ms以内にmain frameの`load`が来ない場合、`Runtime.evaluate`で`document.readyState`を400ms間隔で読み、`complete`（または`interactive`が2回連続）で完了とする。`Runtime.enable`は送らない（D-007）。deadlineは延ばさず、`loading`のままなら従来どおりtimeout。
+  3. **Chromeへの自動フォールバック**：`rustscrapling-fetch`に`BrowserLadder`（`with_fallback(primary, primary_name, secondary, secondary_name)`）を追加。primaryが(1)チャレンジ/403/429、(2)可視文字200字未満の本文、(3)timeout・browser・transport・起動失敗、のいずれかならsecondaryを1回だけ試す。secondaryの結果は「使えるページ」か「本文が増えた」ときだけ採用し、`FetchResponse::protocol`へ`fallback=chrome; reason=blocked; status=403`の形で記録する（`fallback_note()`で読み戻せる）。応答型`FetchResponse`は他のcrateがリテラルで構築しているためフィールドを増やさない。Chromeが無い配置では従来どおりprimaryの型付きエラーのまま。
+  4. **計測**：`bench/compare_corpus.py --mode browser-obscura`は同じ判断をMCP経由のChrome再取得として実行し、`fallback`（切替回数）と`obscura_only_success`（Obscura単独の成功数）を別集計する。Obscuraの成功にフォールバックを混ぜない。`bench/diagnose_browser.py --trace`はCDPのメソッド名・id・経過msとreadyState/本文長を出力し、本文・ヘッダ・Cookieは出さない。
+- 互換影響：ブラウザ取得は、`load`が750ms来ないページで`Runtime.evaluate`が数回増える（Runtime.enableは送らない）。transportの待ち上限が「navigation timeout+5秒」になるが、外側deadlineで切る点は変わらない。`protocol`に`fallback=…`が付く応答があり、CLIのreceiptでは`http_version`欄に現れる。フォールバックの判断は本文の可視文字数（抽出器とは別の簡易カウント）で、200字未満を「薄い」とする従来のHTTP tierと同じ基準。
+- 証拠：`e7fd628`・G-04 run [46206597121](https://github.com/iiinno/RustScrapling/actions/runs/46206597121)（同一SHAの再実行は[46201545021](https://github.com/iiinno/RustScrapling/actions/runs/46201545021)）。static **117/117**、browser Chrome **122/119**、browser Obscura **125/120**（Obscura単独120・fallback 17件中5件が回復、8カテゴリすべて本家以上）。生データ`bench/results/g04_e7fd628.json`（`fallbacks`に17件の一次記録、`replicates`に再実行）。回帰テストは`crates/rustscrapling-browser/tests/navigation_ready_state.rs`（commit lifecycleのloader不一致、load不発からのreadyState完了、loadingのままのtimeout）、`crates/rustscrapling-browser/tests/navigation_timeout.rs`、`crates/rustscrapling-fetch/src/lib.rs`の`BrowserLadder`単体（blocked/thin/timeout/両方失敗/挑戦ページを成功にしない）、`src/lib.rs::tests::the_navigation_command_budget_follows_the_caller_and_beats_the_old_default`。
+- 残る差：
+  - apnews.com（Obscura/Chromeともblocked、本家は200）。Chrome経路でもPatchrightのJSパッチ相当が無いためで、G-04の判定では本家とのfingerprint差として残る。
+  - gnu.orgのbash manualは両エンジン60秒timeout、reuters 401、ncbi PMC 203、dblp 202、gutenberg 503、nowsecure/scrapingcourse系のbot検証、npmjs/stackoverflowのCloudflareは、ObscuraでもChromeでも同じ結果（サイト側の制限）。
+  - staticは`flask.palletsprojects.com`がRust HTTPクライアントに429を返す回があり（本家curl_cffiは200）、同一SHAでも116/117と117/117の幅がある。HTTP fingerprintの差で、今回の対象外。
+  - `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
+- 戻し方：`raw_within`と`navigation_command_budget`の利用、`navigate_once`のlifecycle commitとreadyStateポーリング、`BrowserLadder`と`fallback_note`、`bench/compare_corpus.py`のfallback分岐と`--chrome`、`bench/diagnose_browser.py --trace`、`g04-corpus.yml`のObscura診断ステップをそれぞれ外す。
