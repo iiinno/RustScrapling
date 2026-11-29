@@ -110,7 +110,8 @@ impl Mcp {
             json!({"protocolVersion":"2025-06-18","capabilities":{},
                    "clientInfo":{"name":"ladder-test","version":"1"}}),
         );
-        let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}});
+        let notification =
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}});
         writeln!(mcp.stdin, "{notification}").expect("write the initialized notification");
         mcp.stdin.flush().ok();
         mcp

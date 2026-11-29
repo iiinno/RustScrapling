@@ -397,9 +397,27 @@ mod tests {
     #[test]
     fn a_pinned_engine_is_used_alone() {
         for lane in [
-            lane_for(None, None, Some("ws://127.0.0.1:9222/devtools/browser/x".into()), path("/obscura"), path("/chrome")),
-            lane_for(path("/chrome"), None, None, path("/obscura"), path("/chrome")),
-            lane_for(None, path("/obscura"), None, path("/obscura"), path("/chrome")),
+            lane_for(
+                None,
+                None,
+                Some("ws://127.0.0.1:9222/devtools/browser/x".into()),
+                path("/obscura"),
+                path("/chrome"),
+            ),
+            lane_for(
+                path("/chrome"),
+                None,
+                None,
+                path("/obscura"),
+                path("/chrome"),
+            ),
+            lane_for(
+                None,
+                path("/obscura"),
+                None,
+                path("/obscura"),
+                path("/chrome"),
+            ),
         ] {
             let lane = lane.expect("an explicit engine is a lane");
             assert!(lane.fallback.is_none(), "{lane:?}");

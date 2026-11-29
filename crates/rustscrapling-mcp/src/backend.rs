@@ -14,9 +14,7 @@ use rustscrapling_browser::{
     PointerTarget,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
-use rustscrapling_fetch::{
-    ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason,
-};
+use rustscrapling_fetch::{ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason};
 use rustscrapling_http::{
     decode_body, CookieJar, HttpClient, HttpOptions, HttpRequest, HttpResponse,
 };
@@ -220,9 +218,7 @@ impl BrowserPlan {
     /// The engine name a note records; `none` when there is nothing to switch
     /// to (only used in messages).
     fn fallback_label(&self) -> &'static str {
-        self.fallback
-            .as_ref()
-            .map_or("none", BrowserSource::label)
+        self.fallback.as_ref().map_or("none", BrowserSource::label)
     }
 }
 
@@ -1190,10 +1186,7 @@ impl RuntimeBackend {
         }
         let (fetched, pending) = {
             let Engine::Browser {
-                client,
-                page,
-                note,
-                ..
+                client, page, note, ..
             } = &mut session.engine
             else {
                 unreachable!("the engine was checked above")
@@ -1241,7 +1234,8 @@ impl RuntimeBackend {
                     DEFAULT_PAGE_TIMEOUT_MS,
                 )
                 .await?;
-            let mut result = json!({"status":status.unwrap_or(0),"url":final_url,"content":[snapshot]});
+            let mut result =
+                json!({"status":status.unwrap_or(0),"url":final_url,"content":[snapshot]});
             record_note(&mut result, note.as_ref());
             return Ok(structured(result));
         }
@@ -1276,7 +1270,11 @@ impl RuntimeBackend {
             return Err(CaptureFailure::new(error, FallbackReason::Blocked, false));
         }
         if let Err(error) = client.shutdown().await {
-            return Err(CaptureFailure::new(error.into(), FallbackReason::Error, false));
+            return Err(CaptureFailure::new(
+                error.into(),
+                FallbackReason::Error,
+                false,
+            ));
         }
         let fetched = fetched.map_err(CaptureFailure::from_backend)?;
         if let Err(error) = check_challenge(&fetched.body, fetched.status) {
@@ -1298,7 +1296,9 @@ impl RuntimeBackend {
     ) -> Result<(Capture, Option<FallbackNote>), BackendError> {
         let primary = self.capture_once(args, &plan.primary).await;
         let Some(secondary) = plan.fallback.as_ref() else {
-            return primary.map(|capture| (capture, None)).map_err(|failure| failure.error);
+            return primary
+                .map(|capture| (capture, None))
+                .map_err(|failure| failure.error);
         };
         match primary {
             Ok(capture) => {
@@ -2131,7 +2131,10 @@ impl CaptureFailure {
             "blocked" => (FallbackReason::Blocked, true),
             "timeout" => (FallbackReason::Timeout, true),
             "browser_unavailable" => (FallbackReason::Unavailable, true),
-            "browser" | "browser_io" | "browser_protocol" | "browser_disconnected"
+            "browser"
+            | "browser_io"
+            | "browser_protocol"
+            | "browser_disconnected"
             | "transport" => (FallbackReason::Error, true),
             _ => (FallbackReason::Error, false),
         };
@@ -3027,7 +3030,11 @@ fn obscura_executable() -> Option<PathBuf> {
             return Some(executable);
         }
     }
-    let name = if cfg!(windows) { "obscura.exe" } else { "obscura" };
+    let name = if cfg!(windows) {
+        "obscura.exe"
+    } else {
+        "obscura"
+    };
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|dir| dir.join(name))
@@ -3218,11 +3225,11 @@ mod destination_policy_tests {
         BrowserSource, CallLimits, FallbackReason, Fetched, InternalAddressPolicy, NetworkPolicy,
         RuntimeBackend,
     };
-    use std::path::PathBuf;
     use rustscrapling_browser::AddressPolicy;
     use rustscrapling_http::HttpOptions;
     use serde_json::json;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     /// D-027: the browser guard judges a destination with the HTTP layer's own
@@ -3356,7 +3363,10 @@ mod destination_policy_tests {
         assert_eq!(headed.primary, BrowserSource::Chrome(chrome));
         assert!(headed.fallback.is_none());
         let missing = resolve_browser_plan(None, false, None, None);
-        assert_eq!(missing.err().map(|error| error.kind).as_deref(), Some("browser_unavailable"));
+        assert_eq!(
+            missing.err().map(|error| error.kind).as_deref(),
+            Some("browser_unavailable")
+        );
     }
 
     /// A challenged or thin page is exactly what the ladder retries on the
@@ -3380,10 +3390,7 @@ mod destination_policy_tests {
             "the MCP challenge check and the ladder must agree"
         );
         assert_eq!(
-            ladder_page_reason(
-                challenge.status.unwrap_or(0),
-                challenge.body.as_bytes()
-            ),
+            ladder_page_reason(challenge.status.unwrap_or(0), challenge.body.as_bytes()),
             Some(FallbackReason::Blocked)
         );
         let shell = capture(
