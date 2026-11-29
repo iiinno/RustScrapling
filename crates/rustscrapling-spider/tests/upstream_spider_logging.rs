@@ -110,20 +110,30 @@ fn an_unusable_format_is_refused_at_construction() {
         logging_format: "%(process)d %(message)s".to_string(),
         ..spec(None)
     };
-    let error = TemplateBase::new("demo", unsupported).unwrap_err();
+    // `TemplateBase` is not `Debug`, so the error is taken out by hand.
+    let error = match TemplateBase::new("demo", unsupported) {
+        Ok(_) => panic!("an unsupported logging_format must be refused"),
+        Err(error) => error,
+    };
     assert!(error.contains("logging_format"), "{error}");
 
     let bad_date = CrawlSpec {
         logging_date_format: "%Y-%m-%d %z".to_string(),
         ..spec(None)
     };
-    let error = TemplateBase::new("demo", bad_date).unwrap_err();
+    let error = match TemplateBase::new("demo", bad_date) {
+        Ok(_) => panic!("an unsupported logging_date_format must be refused"),
+        Err(error) => error,
+    };
     assert!(error.contains("logging_date_format"), "{error}");
 
     // An unreadable log file is reported instead of losing records silently.
     let dir = temp_dir("unreadable");
     std::fs::create_dir_all(&dir).unwrap();
-    let error = TemplateBase::new("demo", spec(Some(dir.clone()))).unwrap_err();
+    let error = match TemplateBase::new("demo", spec(Some(dir.clone()))) {
+        Ok(_) => panic!("an unreadable log_file must be refused"),
+        Err(error) => error,
+    };
     assert!(error.contains("log file"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
