@@ -26,6 +26,11 @@ const WORLD_NAME: &str = "__rustscrapling_utility__";
 const OBJECT_GROUP: &str = "rustscrapling-actions";
 /// Retry backoff used while waiting for actionability, in milliseconds.
 const BACKOFF_MS: [u64; 5] = [0, 20, 100, 100, 500];
+/// The only document a local-document page ever renders, base64 for
+/// `Fetch.fulfillRequest`. The data-URL icon makes Chrome skip its favicon
+/// request, so no second request exists to answer.
+const LOCAL_DOCUMENT_BODY: &str =
+    "PCFET0NUWVBFIGh0bWw+PGh0bWw+PGhlYWQ+PGxpbmsgcmVsPSJpY29uIiBocmVmPSJkYXRhOiwiPjwvaGVhZD48Ym9keT48L2JvZHk+PC9odG1sPg==";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseButton {
@@ -242,6 +247,12 @@ pub(crate) struct MonitorState {
     /// Proxy credentials a `Fetch.authRequired` challenge is answered with.
     /// `None` leaves challenges to the browser (no interception is on).
     pub(crate) proxy_auth: Option<ProxyAuth>,
+    /// While set, this page's documents come from `Fetch.fulfillRequest`:
+    /// only the top-level document of `local_origin` is served and every other
+    /// request is aborted before it can reach the network.
+    pub(crate) local_documents: bool,
+    /// The origin the next local document is committed at.
+    pub(crate) local_origin: Option<String>,
     /// Interception counters, read back through
     /// `BrowserPage::interception_counts`.
     pub(crate) auth_challenges: u64,
@@ -456,8 +467,16 @@ pub(crate) fn spawn_monitor(
                     else {
                         continue;
                     };
-                    shared.lock().requests_paused += 1;
-                    let block = shared.lock().block_paused_requests
+                    let (block_paused_requests, local_documents, local_origin) = {
+                        let mut state = shared.lock();
+                        state.requests_paused += 1;
+                        (
+                            state.block_paused_requests,
+                            state.local_documents,
+                            state.local_origin.clone(),
+                        )
+                    };
+                    let block = block_paused_requests
                         && event
                             .params
                             .get("resourceType")
@@ -465,15 +484,47 @@ pub(crate) fn spawn_monitor(
                             .is_some_and(|kind| {
                                 crate::settings::DISABLED_RESOURCE_TYPES.contains(&kind)
                             });
+                    // A local-document page is answered from this process only:
+                    // its navigation commits at the origin the caller asked for
+                    // and every other request is aborted, so a state file can
+                    // never steer the browser to a server.
+                    let serve = local_documents
+                        && local_origin.is_some_and(|origin| {
+                            event.params.get("resourceType").and_then(Value::as_str)
+                                == Some("Document")
+                                && event
+                                    .params
+                                    .pointer("/request/url")
+                                    .and_then(Value::as_str)
+                                    .and_then(|url| url::Url::parse(url).ok())
+                                    .is_some_and(|url| url.origin().ascii_serialization() == origin)
+                        });
+                    let abort = local_documents && !serve;
                     let Some(connection) = weak.upgrade() else {
                         break;
                     };
                     let session = session_id.clone();
                     tokio::spawn(async move {
-                        let (method, params) = if block {
+                        let (method, params) = if serve {
+                            (
+                                "Fetch.fulfillRequest",
+                                json!({
+                                    "requestId": request,
+                                    "responseCode": 200,
+                                    "responseHeaders": [
+                                        {"name": "Content-Type", "value": "text/html; charset=utf-8"},
+                                        {"name": "Cache-Control", "value": "no-store"},
+                                    ],
+                                    "body": LOCAL_DOCUMENT_BODY,
+                                }),
+                            )
+                        } else if abort || block {
                             (
                                 "Fetch.failRequest",
-                                json!({"requestId": request, "errorReason": "BlockedByClient"}),
+                                json!({
+                                    "requestId": request,
+                                    "errorReason": if abort { "Aborted" } else { "BlockedByClient" },
+                                }),
                             )
                         } else {
                             ("Fetch.continueRequest", json!({ "requestId": request }))
