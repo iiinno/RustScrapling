@@ -176,11 +176,8 @@ pub fn parse_selector_content(
             if let Some(label) = label {
                 validate_encoding_label(label)?;
             }
-            parse_html_bytes(
-                bytes,
-                &opts.clone().with_encoding(label.map(str::to_owned)),
-            )
-            .map_err(SelectorInitError::Parse)
+            parse_html_bytes(bytes, &opts.clone().with_encoding(label.map(str::to_owned)))
+                .map_err(SelectorInitError::Parse)
         }
     }
 }
@@ -202,13 +199,7 @@ pub fn parse_html_bytes(input: &[u8], opts: &CompatOptions) -> Result<Dom, Strin
 /// case (no NUL present) avoids copying the input entirely.
 fn remove_nul_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if input.contains(&0) {
-        std::borrow::Cow::Owned(
-            input
-                .iter()
-                .copied()
-                .filter(|byte| *byte != 0)
-                .collect(),
-        )
+        std::borrow::Cow::Owned(input.iter().copied().filter(|byte| *byte != 0).collect())
     } else {
         std::borrow::Cow::Borrowed(input)
     }

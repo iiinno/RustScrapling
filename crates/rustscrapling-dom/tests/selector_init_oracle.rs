@@ -93,10 +93,9 @@ fn selector_init_cases_match_the_pinned_oracle() {
                     Ok(_) => panic!("{id}: expected {class}, got a parsed document"),
                 };
                 match class {
-                    "LookupError" => assert!(
-                        error.starts_with("unknown encoding: '"),
-                        "{id}: {error}"
-                    ),
+                    "LookupError" => {
+                        assert!(error.starts_with("unknown encoding: '"), "{id}: {error}")
+                    }
                     other => panic!("{id}: unexpected oracle error class {other}"),
                 }
             }
@@ -137,8 +136,11 @@ fn huge_tree_false_enforces_the_libxml2_limits() {
     // values are recorded in fixtures/selector_init.json (300) and in the
     // W2 report (254 truncated).
     let deep = format!("{}x{}", "<div>".repeat(300), "</div>".repeat(300));
-    let huge = parse_selector_content(SelectorContent::Text(deep.as_str()), &CompatOptions::default())
-        .expect("huge tree parses completely");
+    let huge = parse_selector_content(
+        SelectorContent::Text(deep.as_str()),
+        &CompatOptions::default(),
+    )
+    .expect("huge tree parses completely");
     let limited = parse_selector_content(
         SelectorContent::Text(deep.as_str()),
         &CompatOptions {

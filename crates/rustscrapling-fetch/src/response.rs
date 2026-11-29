@@ -290,8 +290,9 @@ impl Response {
         // `str` content to UTF-8 and hands the bytes plus the `encoding` label
         // to `Selector`; an unknown label raises `LookupError` there, so it is
         // a typed error here instead of a silent fallback.
-        let text = decode_with_label(init.encoding, init.content)
-            .ok_or_else(|| ResponseError::Parse(format!("unknown encoding: '{}'", init.encoding)))?;
+        let text = decode_with_label(init.encoding, init.content).ok_or_else(|| {
+            ResponseError::Parse(format!("unknown encoding: '{}'", init.encoding))
+        })?;
         let dom = parse_html(
             &text,
             &CompatOptions {

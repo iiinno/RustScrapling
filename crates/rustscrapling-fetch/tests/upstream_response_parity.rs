@@ -590,8 +590,13 @@ fn huge_tree_selector_config_reaches_the_parser() {
     // `HTMLParser(huge_tree=...)`; the default lifts libxml2's depth limit
     // and `False` re-enables it, truncating a recovered parse.
     let deep = format!("{}x{}", "<div>".repeat(300), "</div>".repeat(300));
-    let response = Response::new(ResponseInit::new("https://example.com", deep.as_bytes(), 200, "OK"))
-        .unwrap();
+    let response = Response::new(ResponseInit::new(
+        "https://example.com",
+        deep.as_bytes(),
+        200,
+        "OK",
+    ))
+    .unwrap();
     assert_eq!(response.css("div").unwrap().len(), 300);
 
     let mut init = ResponseInit::new("https://example.com", deep.as_bytes(), 200, "OK");
