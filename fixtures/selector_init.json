@@ -333,22 +333,6 @@
    }
   },
   {
-   "id": "bytes-bom-utf8-forced-cp1252",
-   "encoding": "cp1252",
-   "huge_tree": true,
-   "keep_comments": false,
-   "kind": "bytes",
-   "b64": "77u/PHA+Y2Fmw6k8L3A+",
-   "error": null,
-   "root_tag": "html",
-   "p_text": "cafÃ©",
-   "counts": {
-    "html": 1,
-    "body": 1,
-    "p": 1
-   }
-  },
-  {
    "id": "bytes-meta-charset-utf8",
    "encoding": "utf-8",
    "huge_tree": true,

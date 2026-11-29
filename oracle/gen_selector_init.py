@@ -117,10 +117,11 @@ def main():
     # 2.14 (libxml2's own replacement), so the case is version-stable.
     add("bytes-cp1252-default", "<p>café</p>".encode("cp1252"))
     add("bytes-shift-jis-default", "<p>日本語</p>".encode("shift_jis"))
-    # A UTF-8 BOM is consumed when the label is UTF-8, and parsed as text when
-    # a different label is forced; both behaviours match on libxml2 2.9/2.14.
+    # A UTF-8 BOM is consumed when the label is UTF-8; both libxml2 2.9 (CI)
+    # and 2.14 (oracle) agree on that case. A BOM plus a forced non-UTF-8
+    # label is version-divergent (2.9 keeps the BOM bytes as text in a
+    # synthesized first <p>, 2.14 consumes it) and stays out of the fixture.
     add("bytes-bom-utf8", b"\xef\xbb\xbf<p>caf\xc3\xa9</p>")
-    add("bytes-bom-utf8-forced-cp1252", b"\xef\xbb\xbf<p>caf\xc3\xa9</p>", encoding="cp1252")
     # A meta charset that agrees with the label changes nothing.
     add("bytes-meta-charset-utf8",
         b'<html><head><meta charset="utf-8"></head><body><p>caf\xc3\xa9</p></body></html>')
