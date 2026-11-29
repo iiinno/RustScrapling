@@ -19,6 +19,11 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// net_guard tests observe `/proc/net/tcp` and share the loopback stack, so
+/// they are serialized: concurrent guards made the uid lookup racy and the
+/// connection accounting noisy on loaded CI runners.
+static SERIAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// A server that counts every accepted connection and answers one body.
 struct Server {
     address: SocketAddr,
@@ -174,6 +179,7 @@ fn status_of(head: &str) -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_tunnels_only_to_checked_addresses() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let allowed = serve("127.0.0.1", "allowed-origin").await;
     let leak = serve("127.0.0.2", "internal-origin").await;
     let guard = NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
@@ -216,6 +222,7 @@ async fn connect_tunnels_only_to_checked_addresses() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn absolute_form_requests_are_checked_and_forwarded_in_origin_form() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let allowed = serve("127.0.0.1", "allowed-origin").await;
     let leak = serve("127.0.0.2", "internal-origin").await;
     let guard = NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
@@ -261,6 +268,7 @@ async fn absolute_form_requests_are_checked_and_forwarded_in_origin_form() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebinding_name_is_resolved_once_and_the_checked_answer_is_dialled() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let checked = serve("127.0.0.1", "checked-answer").await;
     let leak = serve("127.0.0.2", "rebound-answer").await;
     // First query is the one the policy sees; later queries are the answers a
@@ -299,6 +307,7 @@ async fn a_rebinding_name_is_resolved_once_and_the_checked_answer_is_dialled() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn internal_answers_are_refused_before_any_connection() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let leak = serve("127.0.0.2", "internal-origin").await;
     let resolver = RebindingResolver::new(vec![IpAddr::from([127, 0, 0, 2])]);
     let guard = NetGuard::new(loopback_policy()).with_resolver(Arc::new(resolver.clone()));
@@ -325,6 +334,7 @@ async fn internal_answers_are_refused_before_any_connection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn malformed_and_unsupported_requests_are_refused_without_dialling() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let leak = serve("127.0.0.2", "internal-origin").await;
     let guard = NetGuard::new(loopback_policy());
     let proxy = guard.start().await.unwrap();
@@ -358,6 +368,7 @@ async fn malformed_and_unsupported_requests_are_refused_without_dialling() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_handle_stops_the_listener() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let guard = NetGuard::new(loopback_policy());
     let proxy = guard.start().await.unwrap();
     let port = proxy.port();
@@ -463,6 +474,7 @@ fn short_limits(idle: Duration) -> RelayLimits {
 /// and it recovers once the client side releases them.
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_beyond_the_ceiling_are_refused_and_released() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let leak = serve("127.0.0.2", "internal-origin").await;
     let guard = NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
     let proxy = guard.start().await.unwrap();
@@ -474,6 +486,18 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
             .await
             .unwrap();
         held.push(stream);
+    }
+
+    // The ceiling is only observable once the listener has accepted and
+    // registered every held connection, so wait for that instead of racing
+    // the accept loop under CI load.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy.active_connections() < rustscrapling_browser::MAX_CONCURRENT_CONNECTIONS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "held connections were not all registered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     // The refusal only becomes observable once the listener has accepted the
@@ -504,7 +528,16 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
     drop(held);
     // Slots are released when the held connections are gone: a normal request
     // is served again (502 here — nothing listens on port 9 — but not 503).
-    // The release happens in the relay task, so retry briefly.
+    // The release happens in the relay task, so wait for the ceiling to
+    // actually drop before probing.
+    let release_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proxy.active_connections() >= rustscrapling_browser::MAX_CONCURRENT_CONNECTIONS {
+        assert!(
+            std::time::Instant::now() < release_deadline,
+            "the ceiling did not drop after the held connections closed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let mut served = None;
     for _ in 0..100 {
         let mut after = TcpStream::connect(("127.0.0.1", proxy.port()))
@@ -532,6 +565,7 @@ async fn connections_beyond_the_ceiling_are_refused_and_released() {
 /// cannot park connections forever by connecting and staying silent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_silent_tunnel_is_closed_by_the_idle_budget() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let upstream = echo("127.0.0.1").await;
     let guard = NetGuard::new(loopback_policy())
         .with_allowed_hosts([String::from("127.0.0.1")])
@@ -558,6 +592,7 @@ async fn a_silent_tunnel_is_closed_by_the_idle_budget() {
 /// The idle budget must not cut a tunnel that is actually moving data.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_tunnel_survives_the_idle_budget() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let upstream = echo("127.0.0.1").await;
     let guard = NetGuard::new(loopback_policy())
         .with_allowed_hosts([String::from("127.0.0.1")])
@@ -594,6 +629,7 @@ async fn a_busy_tunnel_survives_the_idle_budget() {
 /// `answers × CONNECT_TIMEOUT`: the dial has one budget for the whole list.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dial_budget_bounds_a_long_answer_list() {
+    let _serial = SERIAL.acquire().await.unwrap();
     // TEST-NET-1/2/3 and a few private literals: nothing answers, so every
     // attempt would spend its own 30 second connect timeout without a budget.
     let answers: Vec<IpAddr> = (1..=6u8)
@@ -642,6 +678,7 @@ async fn the_dial_budget_bounds_a_long_answer_list() {
 /// even when the host is allowlisted (a fixture origin is `127.0.0.1:P`).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_guard_never_dials_its_own_listener() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let allowed = serve("127.0.0.1", "allowed-origin").await;
     let guard = NetGuard::new(loopback_policy()).with_allowed_hosts([String::from("127.0.0.1")]);
     let proxy = guard.start().await.unwrap();
@@ -682,6 +719,7 @@ async fn the_guard_never_dials_its_own_listener() {
 /// record (which would be reported as a successful empty page).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_newest_refusals_survive_a_flood_of_names() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let guard = NetGuard::new(loopback_policy()).with_resolver(Arc::new(ConstantResolver {
         answer: IpAddr::from([127, 0, 0, 2]),
     }));
@@ -713,6 +751,7 @@ async fn the_newest_refusals_survive_a_flood_of_names() {
 /// wrong credential ever reaches a destination.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_guard_requires_its_own_credential() {
+    let _serial = SERIAL.acquire().await.unwrap();
     let allowed = serve("127.0.0.1", "allowed-origin").await;
     let leak = serve("127.0.0.2", "internal-origin").await;
     let guard = NetGuard::new(loopback_policy())
