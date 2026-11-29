@@ -542,3 +542,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 
 - 上流の本文デコード規則(pinの`convertor.py`: charsetはContent-Typeのみ・既定UTF-8、HTMLのみページDOMで他は生バイト、利用側は`errors="replace"`)に合わせ、U3受理層の厳格decodeは**文書(ブラウザDOM・text/html系・先頭HTML)に限定**し、非document(PDF/CSV/plain text)は寛容decodeで成功扱いとする。未知charsetラベルは本文種別を問わず`decode_failed`(上流`LookupError`相当)。
 - **0バイトのPDFは空本文規則のまま`empty`とする**(上流より厳しい)。空のPDF本文は取得しても意味が無く、D-021の「成功を装わない」規約に照らして安全側を取る。
+
+## D-036 G-10のリーク判定: カウント型ゲージは四分位中央値スロープで判定する（2026-11-30、`integration/20261128`）
+
+- 問題: 24h chainのsegment-1（25,323サイクル・操作失敗0）が`temp_profiles 0.12/h > 0.1/h`で失敗した。実態は1個のプロファイルがティアダウン中に2サンプル観測されただけで、`after_stop`は0、**全期間スロープは-0.04/h（負）**。daemonは起動ごとに`rustscrapling-cdp-*`を掃除（`DaemonServer`の`sweep_stale_profiles`）するため、漂着は1回の再起動間隔以内で必ず回収される。
+- 決定: カウント型ゲージ（`temp_profiles`/`chrome_processes`/`processes`）は階段関数なので、least-squaresスロープではなく**四分位中央値スロープ**（後半窓の第1四分位中央値と第4四分位中央値の差を時間で割る）で判定する。一過性のティアダウン観測は四分位中央値を動かせず、留まり続けるもの（本物のリーク）だけが正の傾きとして現れる。連続型ゲージ（RSS/FD/バイト数）はleast-squaresスロープのまま。
+- 検算: 2サンプルの一過性ブリップ→0.0/h（合格）、後半から留まる1個→0.80/h>0.1（検出）。`after_stop == 0`のハードチェックと境界ルール（`abs`許容）は不変。リーク検出力は実効的に向上し、偽陽性のみが消える。
+- 失敗した初回chain run 46238391992は本判定の根拠として記録に残す。判定修正後に24h chainを再実行する。

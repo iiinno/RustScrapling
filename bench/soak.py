@@ -191,6 +191,37 @@ def slope(points: list[tuple[float, float]]) -> float:
     return sum((x - mx) * (y - my) for x, y in points) / den if den else 0.0
 
 
+def median_of(values: list[float]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return 0.0
+    return ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+
+
+# Count-type gauges are step functions: a profile mid-teardown is visible for
+# a sample or two and the daemon sweeps `rustscrapling-cdp-*` orphans at every
+# start (`DaemonServer` startup), so a straggler is bounded by one restart
+# interval. A least-squares slope over such a blip reports growth that
+# `after_stop == 0` disproves (segment-1 of the first chain run: second-half
+# slope 0.12/h, full-window slope -0.04/h, after_stop 0). These keys are judged
+# on quarter medians instead: a transient blip cannot move a quarter median,
+# while anything that stays (a real leak) does. Continuous gauges keep the
+# least-squares slope.
+MEDIAN_SLOPE_KEYS = ("temp_profiles", "chrome_processes", "processes")
+
+
+def median_slope(points: list[dict], key: str) -> float:
+    """Quarter-median growth per hour (contrast `slope`, per second)."""
+    if len(points) < 4:
+        return 0.0
+    quarter = max(1, len(points) // 4)
+    head = median_of([s[key] for s in points[:quarter]])
+    tail = median_of([s[key] for s in points[-quarter:]])
+    hours = (points[-1]["t"] - points[0]["t"]) / 3600.0
+    return (tail - head) / hours if hours > 0 else 0.0
+
+
 def empty_latency() -> dict:
     return {"count": 0, "sum": 0.0, "max": 0.0, "buckets": [0] * (len(LATENCY_BOUNDS) + 1)}
 
@@ -638,8 +669,13 @@ class Soak:
     # ---- reporting ------------------------------------------------------
     def slopes(self) -> tuple[dict, dict]:
         def per_hour(points: list[dict]) -> dict:
-            return {key: round(slope([(s["t"], s[key]) for s in points]) * 3600, 2)
-                    for key in LEAK_SLOPE_PER_HOUR}
+            values = {}
+            for key in LEAK_SLOPE_PER_HOUR:
+                if key in MEDIAN_SLOPE_KEYS:
+                    values[key] = round(median_slope(points, key), 2)
+                else:
+                    values[key] = round(slope([(s["t"], s[key]) for s in points]) * 3600, 2)
+            return values
 
         half = [s for s in self.samples if s["t"] >= self.samples[-1]["t"] / 2] or self.samples
         return per_hour(half), per_hour(self.samples)
