@@ -160,7 +160,7 @@ async fn additional_args_are_applied_after_the_session_settings() {
     assert_eq!(metrics.len(), 1, "{metrics:?}");
     assert_eq!(metrics[0]["width"], 800);
     assert_eq!(metrics[0]["height"], 600);
-    assert_eq!(metrics[0]["deviceScaleFactor"], 2);
+    assert_eq!(metrics[0]["deviceScaleFactor"], json!(2.0));
     assert_eq!(metrics[0]["mobile"], true);
     assert_eq!(metrics[0]["screenWidth"], 900);
     assert_eq!(metrics[0]["screenHeight"], 700);
@@ -207,8 +207,11 @@ async fn refused_additional_args_name_themselves_before_the_browser() {
             "unsupported_option",
             "storage_state",
         ),
+        // A supported key with a value this port cannot apply.
         (json!({"viewport": "big"}), "invalid_arguments", "viewport"),
-        (json!("viewport"), "invalid_arguments", "object"),
+        // A non-object never reaches the backend: the tool's own inputSchema
+        // rejects it first, still by name.
+        (json!("viewport"), "invalid_arguments", "additional_args"),
     ] {
         let result = call(
             &mcp,
