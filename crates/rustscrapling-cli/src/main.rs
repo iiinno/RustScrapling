@@ -10,6 +10,7 @@ mod extract;
 mod install;
 mod logging;
 mod network;
+mod open_browser;
 mod sessions;
 mod shell;
 
