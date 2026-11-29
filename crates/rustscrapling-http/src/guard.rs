@@ -75,9 +75,15 @@ pub fn normalize_host(host: &str) -> String {
 #[derive(Clone, Default)]
 pub(crate) struct DestinationPins {
     pins: Arc<RwLock<HashMap<String, Arc<Vec<SocketAddr>>>>>,
+    /// Optional per-request trace: a pinned name is answered without a lookup,
+    /// and a name that has to be resolved is timed here (G-05 diagnosis).
+    trace: Option<crate::metrics::Tracer>,
 }
 
 impl DestinationPins {
+    pub(crate) fn set_tracer(&mut self, trace: crate::metrics::Tracer) {
+        self.trace = Some(trace);
+    }
     /// Record the addresses `host` was checked as. Ports are cleared because
     /// the request's URI decides the port (`resolve` overrides them).
     ///
@@ -113,6 +119,9 @@ impl DestinationPins {
 impl wreq::dns::Resolve for DestinationPins {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         if let Some(pinned) = self.pinned(name.as_str()) {
+            if let Some(trace) = &self.trace {
+                trace.resolved(name.as_str(), std::time::Duration::ZERO, true, pinned.len());
+            }
             let addresses: wreq::dns::Addrs = Box::new(pinned.as_ref().clone().into_iter());
             return Box::pin(std::future::ready(Ok(addresses)));
         }
@@ -122,11 +131,16 @@ impl wreq::dns::Resolve for DestinationPins {
         // environment) and unchecked clients.
         type BoxError = Box<dyn std::error::Error + Send + Sync>;
         let host = name.as_str().to_owned();
+        let trace = self.trace.clone();
         Box::pin(async move {
+            let started = std::time::Instant::now();
             let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
                 .await
                 .map_err(|error| Box::new(error) as BoxError)?
                 .collect();
+            if let Some(trace) = &trace {
+                trace.resolved(&host, started.elapsed(), false, addresses.len());
+            }
             let addresses: wreq::dns::Addrs = Box::new(addresses.into_iter());
             Ok(addresses)
         })

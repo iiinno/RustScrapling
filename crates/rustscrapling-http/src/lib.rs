@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::redirect::Policy;
@@ -19,6 +19,7 @@ use wreq::{Client, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
 mod guard;
+mod metrics;
 mod quic;
 
 pub mod fetcher;
@@ -29,6 +30,7 @@ pub use fetcher::{
     ParserConfig, RequestArgs,
 };
 pub use guard::{normalize_host, DestinationResolver, Resolving, SystemResolver};
+pub use metrics::{TRACE_ENV, TRACE_HEADERS_ENV, TRACE_PROBE_ENV};
 pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -447,6 +449,9 @@ pub struct HttpClient {
     /// Addresses that passed the destination check, and the resolver every
     /// client of this instance uses (D-023).
     pins: guard::DestinationPins,
+    /// Opt-in per-request tracing (`RUSTSCRAPLING_HTTP_TRACE`). `None` adds no
+    /// work to the request path.
+    trace: Option<metrics::Tracer>,
 }
 
 /// The production resolver, used when `HttpOptions::destination_resolver` is unset.
@@ -527,7 +532,11 @@ impl HttpClient {
         let mut clients = Vec::with_capacity(urls.len());
         let env_ca_bundle = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from);
         let limit = options.max_redirects.unwrap_or(100).min(100);
-        let pins = guard::DestinationPins::default();
+        let trace = metrics::Tracer::from_env();
+        let mut pins = guard::DestinationPins::default();
+        if let Some(trace) = trace.clone() {
+            pins.set_tracer(trace);
+        }
         // Redirect hops are walked by `request` whenever a hop needs the
         // destination check; otherwise the transport follows them itself.
         let guarded = options.safe_redirects || options.block_internal_destinations;
@@ -608,6 +617,7 @@ impl HttpClient {
             options,
             clients: Arc::new(clients),
             pins,
+            trace,
         })
     }
 
@@ -633,6 +643,26 @@ impl HttpClient {
     /// uses exactly these.
     pub fn pinned_addresses(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
         self.pins.pinned_ips(host)
+    }
+
+    /// Whether per-request tracing is active for this client.
+    pub fn tracing(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    /// Aggregate of the per-request timings this client recorded, or `None`
+    /// when tracing is off (or nothing was requested). The per-request lines
+    /// themselves are in the file named by [`TRACE_ENV`].
+    pub fn trace_summary(&self) -> Option<serde_json::Value> {
+        let mut summary = self.trace.as_ref()?.summary()?;
+        summary["impersonate"] = match &self.options.impersonate {
+            Some(profile) => serde_json::Value::String(profile.clone()),
+            None => serde_json::Value::Null,
+        };
+        summary["stealthy_headers"] = serde_json::Value::Bool(self.options.stealthy_headers);
+        summary["protocol"] =
+            serde_json::to_value(self.options.protocol).unwrap_or(serde_json::Value::Null);
+        Some(summary)
     }
 
     /// Resolve `url`'s host, apply the destination policy and pin the checked
@@ -852,6 +882,7 @@ impl HttpClient {
                     &headers,
                     request.body.as_deref(),
                     pinned.as_deref(),
+                    self.trace.as_ref(),
                 ),
             )
             .await;
@@ -877,6 +908,24 @@ impl HttpClient {
             }
         }
         let mut last_error = None;
+        // Trace-only values. They are prepared once and are unused when tracing
+        // is off (`RUSTSCRAPLING_HTTP_TRACE`).
+        let host = url
+            .host_str()
+            .map(guard::normalize_host)
+            .unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let sent_headers = self
+            .trace
+            .as_ref()
+            .filter(|trace| trace.with_headers())
+            .map(|_| {
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            });
         for attempt in 1..=max_attempts {
             let index = self
                 .options
@@ -889,9 +938,18 @@ impl HttpClient {
             if let Some(ref body) = request.body {
                 builder = builder.body(body.clone());
             }
+            let started = Instant::now();
+            // The probe measures a separate connection, so its cost is reported
+            // next to the request instead of inside it. Opt-in only.
+            let probe = match &self.trace {
+                Some(trace) if trace.probes() => trace.probe(&host, port).await,
+                _ => None,
+            };
+            let sent = Instant::now();
 
             match builder.send().await {
                 Ok(response) => {
+                    let headers_at = Instant::now();
                     let status = response.status().as_u16();
                     if self.options.retry_on_status
                         && attempt < max_attempts
@@ -902,6 +960,8 @@ impl HttpClient {
                     }
                     let final_url = response.uri().to_string();
                     let http_version = format!("{:?}", response.version());
+                    let remote = response.remote_addr();
+                    let local = response.local_addr();
                     let content_length = response.content_length();
                     let mut response_headers = Vec::new();
                     for (name, value) in response.headers().iter() {
@@ -929,6 +989,26 @@ impl HttpClient {
                         }
                         body.extend_from_slice(&chunk);
                     }
+                    if let Some(trace) = &self.trace {
+                        trace.request(metrics::Attempt {
+                            method: request.method.as_str(),
+                            url: &url,
+                            started,
+                            sent,
+                            headers_at,
+                            finished: Instant::now(),
+                            status: Some(status),
+                            error: None,
+                            http_version: &http_version,
+                            attempts: attempt,
+                            bytes: body.len(),
+                            remote,
+                            local,
+                            sent_headers: sent_headers.as_deref(),
+                            probe,
+                            connect_ms: None,
+                        });
+                    }
                     return Ok(HttpResponse {
                         status,
                         final_url,
@@ -941,6 +1021,26 @@ impl HttpClient {
                 }
                 Err(err) => {
                     let error = HttpError::from_wreq(err);
+                    if let Some(trace) = &self.trace {
+                        trace.request(metrics::Attempt {
+                            method: request.method.as_str(),
+                            url: &url,
+                            started,
+                            sent,
+                            headers_at: Instant::now(),
+                            finished: Instant::now(),
+                            status: None,
+                            error: Some(error.kind.as_str()),
+                            http_version: "",
+                            attempts: attempt,
+                            bytes: 0,
+                            remote: None,
+                            local: None,
+                            sent_headers: None,
+                            probe,
+                            connect_ms: None,
+                        });
+                    }
                     let retry = matches!(
                         error.kind,
                         ErrorKind::Timeout

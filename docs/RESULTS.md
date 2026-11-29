@@ -433,3 +433,63 @@ GitHub Actions `ubuntu-24.04`、`.github/workflows/g10-soak.yml` run 46178194836
 | p50（ms） | browser_open 249、browser_fetch 37、http_request 12、cli_get 11 |
 
 G-10の合格条件は24時間連続。hosted runnerの6時間上限のため本結果は部分証跡。
+## 2026-11-29 G-05 再計測: 遅さの原因は接続ではなくクロールの待ち合わせだった（`agent/perf`）
+
+同じ150URL・並列8の比較（`bench/compare_real_crawl.py`、`.github/workflows/g05-real-crawl.yml`）で、前回FAILしたG-05の原因を要求単位で計測して特定し、直した。結論は**実ネットワークの接続ではなく、8件そろって全部終わるまで次を出さないバッチ待ち合わせ**だった。要求ごとの所要時間は前回の計測時点ですでにRustの方が速い。
+
+### 計測点を足した
+
+- `crates/rustscrapling-http`に、既定は無効の要求トレースを追加した（`RUSTSCRAPLING_HTTP_TRACE=<ファイル>`）。要求ごとに、DNS解決時間（固定表のヒットか再解決か）、TTFB、本文時間、合計、接続が新規か再利用か（同じ局所ソケットアドレスか）、ネゴシエートされたプロトコル（h1/h2/h3）、試行回数、応答バイト数をNDJSONで書く。`RUSTSCRAPLING_HTTP_TRACE_PROBE=1`では同一オリジンへの別接続でTCP接続とTLSハンドシェイクを測る。URLは資格情報・クエリ・フラグメントを落とし、`authorization`・`cookie`・`proxy-authorization`・`set-cookie`・`x-api-key`は書かない。
+- `bench/compare_real_crawl.py`は、Rustのトレースと本家`FetcherSession`の要求ごと実時間（どちらも接続・TLS・リダイレクト・再試行・本文全体を含む同じ範囲）をURL単位で突き合わせ、`per_request`節に分布と対比表を残す。CIはこのほかに、プローブ実行、送信ヘッダのlocalhost echo、`tls.peet.ws`でのTLS/HTTP2指紋、`www.w3.org`のプロファイル別statusを記録する。
+
+### 分かったこと（要求単位）
+
+修正前のコード（commit `6568554`、run `46196150522`）の計測:
+
+| 指標（150URL×5回=750要求） | Rust | 本家 |
+| --- | --- | --- |
+| 要求ごと total p50 / 平均 / p95 | **106.1ms / 316.4ms / 752.0ms** | 122.2ms / 597.6ms / 946.2ms |
+| 新規接続のTTFB p50（件数） | 112.6ms（577） | — |
+| 接続再利用のTTFB p50（件数） | 27.8ms（160） | — |
+| DNS解決 p50 / p95 | 1.4ms / 110.4ms | — |
+| プロトコル | h2 685・h1 65 | h2/h1（curl_cffiのネゴシエーション） |
+
+- 新規接続のTTFB（112.6ms）に対し再利用は27.8msで、**接続プールは効いている**。DNS（p50 1.4ms）とTCP/TLSプローブ（p50 10.8ms／12.2ms）も特別に遅くない。HTTP/3は既定（`Protocol::Auto`）では試さないため、QUICの待ち時間は発生していない。
+- 一方、同じ150URLの要求時間の合計/8は**5.93s**なのに実時間は**32.4〜34.7s**だった。バッチ（8件）ごとの最大値の和は**31.0s**で、実時間はこちらに一致する。**1件の遅い要求が他の7スロットを止めていた**（`nowsecure.nl`の19.6sが典型）。
+
+### 直したこと
+
+1. `crates/rustscrapling-spider`の`crawl`をバッチ待ち合わせからパイプラインへ変えた。1件終わるたびに枠を埋め直し、同時実行数・URL・per-host間隔・失敗の扱いは変えない。進行中要求は`scheduler`のスナップショットが保持するので、チェックポイントの意味論（D-019）は変えていない。ソフトなpauseは進行中を排出してから停止し、force_stopは即時停止する。
+2. robots.txtをホスト単位で先読みするようにした（待ち行列にあるホスト分を並列8で取得し、ホストごとに1回）。robots遵守時の追加時間はRust +57.7s（34.5→92.2s）から+26.5s（6.6→33.1s）に縮んだ。
+3. エミュレーションの`accept-encoding`を直した。wreqの伸張レイヤーが`zstd,gzip,deflate,br`を送っており、実際のChrome/Firefoxが送る`gzip, deflate, br, zstd`と順序も区切りも違っていた。wreq-utilの`emulation-compression`featureを有効にしてプロファイル本来の値を送る（追加クレートなし、`Cargo.lock`不変）。
+
+### 結果（commit `99b71f1`、run `46203171916`、2026-11-28T23:46Z開始・16分）
+
+| 構成 | Rust p50 / p95 | 本家 p50 / p95 | Rust 最大RSS | 本家 最大RSS | Rust 成功 | 本家 成功 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **gate計測**（per-host 1000ms、robots off、5回交互） | **6.634s** / 7.586s | **48.296s** / 54.770s | **52.0MiB** | 97.2MiB | 140（139〜140） | 141（139〜142） |
+| pacingなし（2回交互、診断） | 4.274s / — | 38.427s / — | 49.2MiB | 100.7MiB | 140 | 141 |
+| 本家1試行（3回交互、診断） | **6.125s** / 6.686s | 25.969s / 29.183s | 50.7MiB | 97.6MiB | 140 | 141 |
+| robots遵守（各1回、診断） | 33.102s | 54.769s | 54.5MiB | 100.6MiB | 138 | 141 |
+| プローブ（各1回、診断） | 7.936s | 29.029s | 49.8MiB | 94.4MiB | 141 | 141 |
+
+生データは`bench/results/g05_real_99b71f1.json`（gate）、`g05_real_99b71f1_no_pacing.json`、`g05_real_99b71f1_upstream_1attempt.json`、`g05_real_99b71f1_robots_on.json`、`g05_real_99b71f1_probe.json`。プローブ実行は別接続を張るため、その時間はgate判定に使わない。
+
+**G-05: PASS（実ネットワーク）。** 同一150URL・同一並列8・同一間隔で、Rust p50 6.634s／本家 p50 48.296s。本家の時間は同じURLでも窓により29〜82sまで動くので、試行数を揃えた「本家1試行」でも比べた（Rust 6.125s／本家25.969s、4.2倍）。成功数はRust 140（139〜140）／本家141（139〜142、ばらつき3が許容差）、URL単位の差は`www.w3.org`2件のみで、Rustが失敗したぶんは時間に含めたまま（落としていない）。
+
+**G-08: PASS（実ネットワーク）。** gate構成のRust最大RSSは52.0MiB（本家97.2MiB、上限256MiB）。全5構成で49.2〜54.5MiB。
+
+### `www.w3.org`の403はCloudflareのbot判定（TLS指紋）だった
+
+- Rustの403応答本文はCloudflareの`<title>Just a moment...</title>`（マネージドチャレンジ）。ヘッダやHTTP版の不一致ではない。
+- プロファイル別（同一runner・同時刻）では`chrome_147`・`chrome_142`・`chrome_131`が2件とも403、`firefox_135`は2件とも200。HTTP版はRustも本家もh2。
+- `tls.peet.ws`で見た指紋: Rustの`chrome_147`と`firefox_135`は同じja4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`（暗号16個）で、本家curl_cffiのChromeは`t13d1517h2_8daaf6152771_cb7bf5808d99`（17個）。HTTP/2指紋（akamai）は3者同一。
+- つまりwreq 0.16.3のプロファイルはChromeのClientHello（暗号集合とsignature_algorithms）を再現できておらず、Cloudflareは「Chrome」の申告と実体の不一致を弾いている。同じClientHelloはFirefoxとして通る。`accept-encoding`の不一致は直したが403は変わらなかった。
+- この差は依存クレート（wreq / wreq-util / btls）のプロファイル側にあり、正しいChromeの値をこの作業ツリーから推測して固定すると、現在通っているサイトを壊す危険の方が大きい。**残る既知差**として記録する。G-05の成功数判定（許容差3）には影響しない。
+
+### 限界 / 未確認
+
+- 実サイトの応答は窓で変わる。本家は同じ150URLでも29.0〜82.4sまで動いた（gate計測の5回は44.1〜54.9s）。1回の窓で一般化しない。
+- robots遵守は各1回だけ（Rust 33.1s/138、本家54.8s/141）。時間はRustが速いが成功数が3件少ないためgate規則ではFAIL判定。差の内訳は`www.w3.org`2件と`datatracker.ietf.org`で、いずれもRustがrobots.txtを取得できず（w3.orgのrobots.txt自体がCloudflareの403）「方針を確立できないときは拒否」に倒れたため（Rustの`robots_disallowed`は9件）。本家は取得できないrobots.txtを許可として扱う。robots遵守そのものの意味論の差で、gate構成（robots off）の判定には影響しない。
+- プローブは1回だけ。TCP/TLSの分布は毎回同じ傾向（p50 16〜17ms）だが、窓による差は未計測。
+- `www.w3.org`の403は原因を特定したが未解決（依存側のプロファイル修正待ち）。

@@ -290,3 +290,29 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - ブラウザE2E（Obscura：CI `linux`、Chrome：Chrome系ジョブの`--ignored`）：`browser/tests/net_guard_browser_e2e.rs::obscura_sends_every_request_through_the_guard`、`::chrome_sends_every_request_through_the_guard`（リダイレクト・`<img>`・`fetch()`・`<iframe>`・`location=`・DNSリバインディングの6ケースで内部側の受信0件、ガードが要求を観測したことも確認。ガード無しの対照実験で内部側に到達することを先に確かめる）
   - MCP配線：`mcp/src/backend.rs::destination_policy_tests::the_browser_guard_classifies_with_the_http_rule`、`::refused_browser_destinations_are_a_policy_error`、`::exposed_servers_refuse_an_unattachable_browser_endpoint`
 - 戻し方：`LaunchOptions`/`ObscuraOptions`の`net_guard`、`BrowserClient`の`net_guard`フィールドと`start_net_guard`、`net_guard.rs`、`RuntimeBackend::browser_net_guard`/`check_browser_guard`/`InternalAddressPolicy` と呼び出し5箇所を外す。
+## D-025 G-05の遅さはトランスポートではなくクロールの待ち合わせ: 要求単位の計測、パイプライン化、robots.txtの先読み、accept-encodingの修正（2026-11-29、`agent/perf`）
+
+- 問題：
+  1. G-05（同一150URL・並列8の完了時間が本家以下）が実ネットワークでFAILだった（Rust p50 34.494s／本家30.980s）。localhostではRustが6.5倍速いため、原因をプロセス外（DNS・接続・TLS・HTTP/2/3）と推定していたが、**計測点が無く**、どの段階が遅いのか確かめていなかった。推定のまま並列数や取得条件をいじると、G-05の比較条件そのものを変えてしまう。
+  2. `crawl`は「バッチ（`concurrency`件）を組み立て、全件終わるまで次を出さない」構造で、1件の遅い要求が他のスロットを止めていた。この待ち合わせは同時実行数を実質的に下げるが、ログにも統計にも出なかった。
+  3. robots.txtを取得ループの中でホストごとに逐次`await`しており、robots遵守時に115ホスト分の往復が直列に乗っていた（Rust +57.7s／本家 +35.2s）。
+  4. `www.w3.org`の2件だけRustが403（本家200）になり、原因（ヘッダ・指紋・HTTP版）が未特定だった。
+- 決定：
+  1. `crates/rustscrapling-http`に**既定無効**の要求トレースを入れる（`RUSTSCRAPLING_HTTP_TRACE=<path>`）。要求ごとにDNS解決時間（固定表ヒットか再解決か）、TTFB、本文時間、合計、接続が新規か再利用か（局所ソケットアドレスの一致）、プロトコル（h1/h2/h3）、試行回数、バイト数をNDJSONで書く。`RUSTSCRAPLING_HTTP_TRACE_PROBE=1`は同一オリジンへの**別接続**でTCP接続とTLSハンドシェイクを測る（診断専用で、その実行の時間はgate判定に使わない）。`RUSTSCRAPLING_HTTP_TRACE_HEADERS=1`は呼び出し元が明示したヘッダだけを足す。URLは資格情報・クエリ・フラグメントを落とし、`authorization`・`cookie`・`proxy-authorization`・`set-cookie`・`x-api-key`は書かない。トレースは`Option<Tracer>`で、無効時は要求経路に分岐が1つ増えるだけ。
+  2. `bench/compare_real_crawl.py`はRustのトレースと本家`FetcherSession`の要求ごと実時間を同じ範囲（接続・TLS・リダイレクト・再試行・本文全体）で対応づけ、`per_request`節（分布・URL別対比・status差と双方の拒否本文）に残す。CIはプローブ実行、送信ヘッダのlocalhost echo、`tls.peet.ws`のTLS/HTTP2指紋、`www.w3.org`のプロファイル別statusも採取する。
+  3. 計測結果（commit `6568554`、run `46196150522`）: 要求ごとtotal p50 106.1ms／平均316.4ms（本家122.2ms／597.6ms）で**Rustが速い**。新規接続TTFB p50 112.6msに対し再利用27.8ms、DNS p50 1.4ms、TCP/TLSプローブp50 10.8/12.2ms。同じ150URLの要求時間合計/8は5.93s、バッチごとの最大値の和は31.0s、実測32.4〜34.7s。→ 原因は**バッチ待ち合わせ**と判定。
+  4. `crawl`をパイプライン化する（1件終わるたびに枠を埋め直す）。同時実行数・URL・per-host間隔・失敗の扱いは変えない。進行中要求は`scheduler`のスナップショットが既に保持しているので、チェックポイントの意味論（D-019）はそのまま。ソフトなpauseは「新規配信を止めて進行中を排出してから停止」、force_stopは即時停止（`summary.paused`は従来どおりcrawldirがあるときtrue）。
+  5. robots.txtは待ち行列にあるホスト分を先に**並列で**取得し、ホスト単位でキャッシュする（`concurrency`で上限）。後から見つかったホストは従来どおり遅延取得。方針を確立できないとき拒否する規則は変えない。
+  6. `accept-encoding`をエミュレートしたブラウザ本来の値にする。wreqの伸張レイヤーが`zstd,gzip,deflate,br`を送っており、実際のChrome/Firefoxの`gzip, deflate, br, zstd`と違っていた。原因はwreq-utilのプロファイル表の値が`emulation-compression`feature配下にあり、この作業ツリーで無効だったこと。featureを有効にして直す（追加クレートなし、`Cargo.lock`不変）。
+  7. `www.w3.org`の403は**直さない**（原因は特定して記録する）。403の本文はCloudflareの`Just a moment...`（マネージドチャレンジ）で、`chrome_147/142/131`は全て403、`firefox_135`は2件とも200。`tls.peet.ws`のja4はRustのchrome/firefoxが同一の`t13d1516h2_8daaf6152771_d8a2da3f94cd`（暗号16個）、本家curl_cffiのChromeは`t13d1517h2_...cb7bf5808d99`（17個）で、HTTP/2指紋は3者同一。wreq 0.16.3のプロファイルがChromeのClientHello（暗号集合・signature_algorithms）を再現できていないことが原因で、正しい値をこのリポジトリから推測して`TlsOptions`へ固定すると、現在通っているサイトを壊す危険の方が大きい。依存側のプロファイル更新待ちとして残す。
+- 互換影響：
+  - `crawl`の結果順は「バッチ単位の完了順」から「1件ごとの完了順」になる（従来も同時実行数>1では順序保証なし）。`max_pages`の数え方、重複判定、robots判定、チェックポイント形式は不変。
+  - トレースは既定無効。有効時も出力は診断ファイルのみで、APIの意味は変えない。`HttpClient::trace_summary()`／`tracing()`を公開APIに追加した。
+  - `accept-encoding`がブラウザ相当の値に変わる（サーバから見た圧縮の交渉結果は同じ）。
+  - robots遵守時の取得数が増える可能性がある（先読みでホストごとの方針が早く確定する）。方針が取れないとき拒否する規則は不変。
+- 証拠（テストID・計測）：
+  - 計測: `bench/results/g05_real_99b71f1.json`（gate）、`_no_pacing`・`_upstream_1attempt`・`_robots_on`・`_probe`、run `46203171916`。`docs/RESULTS.md`の「2026-11-29 G-05 再計測」。
+  - パイプライン: `crates/rustscrapling-spider/tests/upstream_spider_parity.rs::forced_stop_keeps_inflight_requests_for_the_next_run`、`crates/rustscrapling-spider/src/lib.rs::tests::per_host_delay_applies_to_fetch_starts_not_batch_construction`。
+  - robots先読み: `crates/rustscrapling-spider/src/lib.rs::tests::robots_txt_is_prefetched_once_per_host_and_concurrently`、`::robots_request_rate_is_enforced_without_other_delay`、`::per_host_delay_survives_slow_batch_preparation`、`::robots_rules_cover_query_parameters`。
+  - トレース: `crates/rustscrapling-http/src/metrics.rs::tests::a_request_record_reports_dns_reuse_and_protocol`、`::sanitized_urls_never_carry_credentials_or_queries`、`::an_unused_tracer_has_no_summary`、`::percentiles_use_nearest_rank`。
+- 戻し方：`crawl_run`のループをバッチ待ち合わせへ戻し、`robot_cache`の先読みブロックを削り、`wreq-util`の`emulation-compression`featureを外し、`crates/rustscrapling-http/src/metrics.rs`と`HttpClient`の`trace`フィールド・`trace_summary`・`tracing`、`DestinationPins::set_tracer`、`quic::fetch`の`trace`引数を削除する。

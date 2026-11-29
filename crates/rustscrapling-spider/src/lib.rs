@@ -1592,6 +1592,43 @@ fn robots_permitted(rules: &[RobotsRule], path: &str) -> bool {
     matched.is_none_or(|rule| rule.allow)
 }
 
+/// The robots.txt URL of `url`'s origin, without query or fragment.
+fn robots_url(url: &Url) -> Url {
+    let mut robots = url.clone();
+    robots.set_path("/robots.txt");
+    robots.set_query(None);
+    robots.set_fragment(None);
+    robots
+}
+
+/// Fetch and parse one host's robots.txt.
+///
+/// If robot policy cannot be established while obedience is explicitly
+/// requested, the answer is `None`, which fails closed instead of ignoring it.
+async fn robots_policy(robots: &str, fetcher: &Arc<dyn Fetcher>) -> Option<RobotsPolicy> {
+    match fetcher.fetch(robots).await {
+        Ok(page) if page.status == 404 => Some(RobotsPolicy::default()),
+        Ok(page) if (200..300).contains(&page.status) => Some(parse_robots_policy(&page.body)),
+        _ => None,
+    }
+}
+
+/// Whether the cached robots policy of `url`'s origin permits the request.
+///
+/// RFC 9309 matches the request target, including any query component.
+/// Checking only `url.path()` can accidentally bypass a query-specific rule.
+fn robots_permitted_by(cache: &HashMap<String, Option<RobotsPolicy>>, url: &Url) -> bool {
+    let mut path = url.path().to_owned();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    cache
+        .get(&url.origin().ascii_serialization())
+        .and_then(Option::as_ref)
+        .is_some_and(|policy| robots_permitted(&policy.rules, &path))
+}
+
 async fn robots_allowed(
     url: &Url,
     fetcher: &Arc<dyn Fetcher>,
@@ -1599,30 +1636,10 @@ async fn robots_allowed(
 ) -> bool {
     let host_key = url.origin().ascii_serialization();
     if !cache.contains_key(&host_key) {
-        let mut robots = url.clone();
-        robots.set_path("/robots.txt");
-        robots.set_query(None);
-        robots.set_fragment(None);
-        let policy = match fetcher.fetch(robots.as_str()).await {
-            Ok(page) if page.status == 404 => Some(RobotsPolicy::default()),
-            Ok(page) if (200..300).contains(&page.status) => Some(parse_robots_policy(&page.body)),
-            // If robot policy cannot be established while obedience is
-            // explicitly requested, fail closed instead of ignoring it.
-            _ => None,
-        };
+        let policy = robots_policy(robots_url(url).as_str(), fetcher).await;
         cache.insert(host_key.clone(), policy);
     }
-    // RFC 9309 matches the request target, including any query component.
-    // Checking only url.path() can accidentally bypass a query-specific rule.
-    let mut path = url.path().to_owned();
-    if let Some(query) = url.query() {
-        path.push('?');
-        path.push_str(query);
-    }
-    cache
-        .get(&host_key)
-        .and_then(Option::as_ref)
-        .is_some_and(|policy| robots_permitted(&policy.rules, &path))
+    robots_permitted_by(cache, url)
 }
 
 fn host_allowed(spec: &CrawlSpec, url: &Url) -> bool {
@@ -2024,9 +2041,9 @@ fn persist(spec: &CrawlSpec, progress: &Progress) -> Result<(), String> {
 }
 
 /// Write the current frontier so a paused or interrupted crawl can resume.
-/// `visited` holds completed requests only, so requests that were still in
-/// flight at a forced stop stay in the scheduler snapshot and are fetched
-/// again by the next run (upstream at-least-once behaviour, D-019).
+/// `visited` holds completed requests only; the scheduler snapshot keeps every
+/// dispatched-but-unfinished request in the queue, so the next run fetches
+/// those again instead of dropping them (upstream at-least-once, D-019).
 fn persist_progress(
     spec: &CrawlSpec,
     visited: &HashSet<String>,
@@ -2141,8 +2158,9 @@ struct BatchOutcome {
     result: Result<FetchPage, String>,
 }
 
-/// Crawl using bounded batches of concurrent fetches. The callback is invoked
-/// for each completed response and should stream NDJSON or similar output.
+/// Crawl with at most `concurrency` concurrent fetches, refilling a slot as soon
+/// as its request finishes. The callback is invoked for each completed response
+/// and should stream NDJSON or similar output.
 pub async fn crawl<F>(
     spec: &CrawlSpec,
     fetcher: Arc<dyn Fetcher>,
@@ -2395,8 +2413,53 @@ where
     // computed while filling a batch can be stale before the first poll.
     let mut site_clock = HashMap::<String, Arc<tokio::sync::Mutex<HostThrottle>>>::new();
     let mut robot_cache = HashMap::<String, Option<RobotsPolicy>>::new();
-    while !scheduler.is_empty() && scheduled_count(&visited, &inflight) < spec.max_pages {
-        if control.pause_requested() {
+    // One robots.txt per host, requested before the first page starts. Asking
+    // for it inside the fill loop made every new host a synchronous round trip
+    // that blocked the next request (+57.7 s over 115 hosts in the G-05
+    // comparison, upstream +35.2 s), so hosts that are already queued are
+    // prefetched concurrently, bounded by the crawl's concurrency. Hosts
+    // discovered later still resolve lazily through the same cache.
+    if spec.obey_robots {
+        let mut origins = HashSet::new();
+        let mut queued = Vec::new();
+        for entry in &restored.entries {
+            let Ok(url) = Url::parse(&entry.request.url) else {
+                continue;
+            };
+            let origin = url.origin().ascii_serialization();
+            if origins.insert(origin.clone()) {
+                queued.push((origin, robots_url(&url)));
+            }
+        }
+        let mut pending = queued.into_iter();
+        let mut in_flight = FuturesUnordered::new();
+        loop {
+            while in_flight.len() < spec.concurrency.max(1) {
+                let Some((origin, robots)) = pending.next() else {
+                    break;
+                };
+                let fetcher = Arc::clone(fetcher);
+                in_flight
+                    .push(async move { (origin, robots_policy(robots.as_str(), &fetcher).await) });
+            }
+            let Some((origin, policy)) = in_flight.next().await else {
+                break;
+            };
+            robot_cache.insert(origin, policy);
+        }
+    }
+    // One bounded pipeline instead of a batch barrier: a finished request frees
+    // its slot at once. The barrier made every round wait for its slowest
+    // request: with the same 150 URLs the G-05 trace measured 31.0 s of wave
+    // maxima against 5.9 s of summed request time, and the measured wall clock
+    // matched the wave maxima, not the sum.
+    let mut batch = FuturesUnordered::new();
+    let mut completed_since_persist = 0usize;
+    loop {
+        // A pause stops new dispatches and drains what is already in flight, so
+        // every started request still reports its result; a forced stop ends the
+        // crawl at once and leaves those requests to the checkpoint (D-019).
+        if control.pause_requested() && (batch.is_empty() || control.force_stop()) {
             // Upstream stores the remaining work before reporting `paused`.
             if !spec.development_mode {
                 persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
@@ -2404,7 +2467,6 @@ where
             stats.update(|summary| summary.paused = spec.crawldir.is_some());
             break;
         }
-        let mut batch = FuturesUnordered::new();
         while batch.len() < spec.concurrency
             && !scheduler.is_empty()
             && scheduled_count(&visited, &inflight) < spec.max_pages
@@ -2577,7 +2639,15 @@ where
                 }
             });
         }
-        while let Some(outcome) = batch.next().await {
+        let Some(outcome) = batch.next().await else {
+            // The pipeline is empty and nothing is queued: record the last
+            // completed requests before leaving.
+            if !spec.development_mode && completed_since_persist > 0 {
+                persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
+            }
+            break;
+        };
+        {
             // An in-flight request retains its reservation until it completes;
             // otherwise high concurrency can exceed the frontier memory cap.
             reserved_payload_bytes = reserved_payload_bytes.saturating_sub(outcome.request_size);
@@ -2780,19 +2850,19 @@ where
                     }
                 }
             }
-            if control.force_stop() {
-                // Drop the rest of the batch, keep in-flight work in the
-                // checkpoint, and let the pause check stop the crawl.
-                break;
-            }
         }
-        if !spec.development_mode {
+        completed_since_persist += 1;
+        if !spec.development_mode && completed_since_persist >= spec.concurrency.max(1) {
+            completed_since_persist = 0;
             persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
         }
-        if control.pause_requested() {
-            // A forced stop can leave only in-flight requests: they stay in
-            // the checkpoint, and upstream still reports `paused` when a
-            // crawldir exists.
+        if control.force_stop() {
+            // Drop the pipeline. In-flight requests are still in the scheduler
+            // snapshot, so the checkpoint keeps them and the next run fetches
+            // them again (D-019); a crawl with a crawldir reports `paused`.
+            if !spec.development_mode {
+                persist_progress(spec, &visited, &legacy_visited, &scheduler)?;
+            }
             stats.update(|summary| summary.paused = spec.crawldir.is_some());
             break;
         }
@@ -3514,6 +3584,81 @@ mod tests {
         for pair in starts.windows(2) {
             assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(95));
         }
+    }
+
+    #[derive(Default)]
+    struct RobotsProbe {
+        robots: Mutex<Vec<(String, Instant, Instant)>>,
+        pages: Mutex<Vec<Instant>>,
+    }
+
+    impl Fetcher for RobotsProbe {
+        fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
+            Box::pin(async move {
+                if url.ends_with("/robots.txt") {
+                    let started = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    self.robots
+                        .lock()
+                        .unwrap()
+                        .push((url.to_owned(), started, Instant::now()));
+                    return Ok(FetchPage {
+                        headers: Default::default(),
+                        status: 200,
+                        url: url.to_owned(),
+                        content_type: "text/plain".into(),
+                        body: "User-agent: *\nAllow: /\n".into(),
+                    });
+                }
+                self.pages.lock().unwrap().push(Instant::now());
+                Ok(FetchPage {
+                    headers: Default::default(),
+                    status: 200,
+                    url: url.into(),
+                    content_type: "text/plain".into(),
+                    body: String::new(),
+                })
+            })
+        }
+    }
+
+    /// Robots policy is per host and is needed before the first page of that
+    /// host starts. Fetching it from inside the fill loop made every new host a
+    /// synchronous round trip (G-05: +57.7 s over 115 hosts), so the queued
+    /// hosts are prefetched together and each host is asked exactly once.
+    #[tokio::test]
+    async fn robots_txt_is_prefetched_once_per_host_and_concurrently() {
+        let fetcher = Arc::new(RobotsProbe::default());
+        let spec = CrawlSpec {
+            start_urls: vec![
+                "https://one.example/a".into(),
+                "https://two.example/b".into(),
+                "https://one.example/c".into(),
+            ],
+            max_depth: 0,
+            concurrency: 2,
+            obey_robots: true,
+            delay_ms: 0,
+            ..CrawlSpec::default()
+        };
+        let summary = crawl(&spec, fetcher.clone(), |_| Ok(())).await.unwrap();
+        assert_eq!(summary.successful, 3);
+        let robots = fetcher.robots.lock().unwrap();
+        assert_eq!(robots.len(), 2, "one robots.txt request per host");
+        let first_finished = robots.iter().map(|(_, _, end)| *end).min().unwrap();
+        let last_finished = robots.iter().map(|(_, _, end)| *end).max().unwrap();
+        let last_started = robots.iter().map(|(_, start, _)| *start).max().unwrap();
+        assert!(
+            last_started < first_finished,
+            "robots.txt requests of different hosts must overlap, not queue up"
+        );
+        drop(robots);
+        let pages = fetcher.pages.lock().unwrap();
+        assert_eq!(pages.len(), 3);
+        assert!(
+            pages.iter().all(|start| *start >= last_finished),
+            "no page may start before its host's robots policy is known"
+        );
     }
 
     struct RobotFetcher;

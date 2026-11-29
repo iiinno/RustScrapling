@@ -83,6 +83,9 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         .map_err(|e| format!("initializing crawler runtime: {e}"))?;
     let client = HttpClient::new(HttpOptions::default())
         .map_err(|e| format!("initializing HTTP client: {e}"))?;
+    // Keep a handle for the opt-in network trace summary
+    // (`RUSTSCRAPLING_HTTP_TRACE`); the backend is the one that fetches.
+    let trace_client = client.clone();
     let mut first = true;
     match args.format {
         CrawlFormat::Json => writer.write_all(b"[\n"),
@@ -126,7 +129,11 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
     writer
         .flush()
         .map_err(|e| format!("flushing crawl output: {e}"))?;
-    eprintln!("{}", json!({"schema_version":1,"summary":summary}));
+    let mut report = json!({"schema_version": 1, "summary": summary});
+    if let Some(trace) = trace_client.trace_summary() {
+        report["http_trace"] = trace;
+    }
+    eprintln!("{report}");
     Ok(())
 }
 
