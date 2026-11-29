@@ -90,7 +90,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          scripts/external_detection.sh \
+          # この worktree は core.fileMode=false なので実行ビットは記録されない。
+          # 呼び出し側で sh を明示する。
+          sh scripts/external_detection.sh \
             "${{ steps.chrome.outputs.binary }}" "$RUNNER_TEMP/g03-external" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the record (results.json, page DOM, screenshots, summary)
