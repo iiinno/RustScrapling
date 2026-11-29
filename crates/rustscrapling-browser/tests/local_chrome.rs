@@ -142,17 +142,6 @@ async fn local_browser_navigation_reuse_external_connection_and_shadow_dom() {
     assert!(first.blocked.is_none());
     assert_eq!(first.final_url, format!("http://127.0.0.1:{port}/first"));
 
-    let state = browser.save_state().await.unwrap();
-    assert!(
-        state
-            .cookies
-            .iter()
-            .any(|cookie| cookie.get("name").and_then(|v| v.as_str()) == Some("local_test")),
-        "cookie state missing: {:?}",
-        state.cookies
-    );
-    browser.restore_state(&state).await.unwrap();
-
     let second = browser
         .get(
             &format!("http://127.0.0.1:{port}/second"),
@@ -176,6 +165,18 @@ async fn local_browser_navigation_reuse_external_connection_and_shadow_dom() {
         !commands.iter().any(|c| c == "Runtime.enable"),
         "D-007 violated: {commands:?}"
     );
+
+    let state = browser.save_state().await.unwrap();
+    assert!(
+        state
+            .cookies
+            .iter()
+            .any(|cookie| cookie.get("name").and_then(|v| v.as_str()) == Some("local_test")),
+        "cookie state missing: {:?}",
+        state.cookies
+    );
+    browser.restore_state(&state).await.unwrap();
+
 
     let external = BrowserClient::connect(&endpoint).await.unwrap();
     let page = external.open_page(true).await.unwrap();

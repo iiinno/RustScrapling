@@ -377,9 +377,13 @@ fn chrome_binary() -> Option<String> {
     chrome.map(|path| path.to_string_lossy().into_owned())
 }
 
-fn state_dir() -> std::path::PathBuf {
-    let name = format!("rustscrapling-state-{}", std::process::id());
-    let dir = std::env::temp_dir().join(name);
+/// `RUSTSCRAPLING_STATE_DIR` is process-wide, so the Chrome state tests take
+/// this lock before pointing it at their own directory.
+static STATE_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn state_dir(name: &str) -> std::path::PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("rustscrapling-state-{}-{name}", std::process::id()));
     // Keep the credential-bearing state file out of the user's home.
     std::env::set_var("RUSTSCRAPLING_STATE_DIR", &dir);
     dir
@@ -394,8 +398,9 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
         eprintln!("Chrome not available; DOMStorage state E2E skipped");
         return;
     };
+    let _state_dir_guard = STATE_DIR_LOCK.lock().await;
     let port = serve_state_page().await;
-    let dir = state_dir();
+    let dir = state_dir("chrome");
     let _ = std::fs::remove_dir_all(&dir);
     let handler = RustScraplingMcp::default();
     let opened = call(
@@ -430,6 +435,32 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
     assert!(
         written.contains(&format!("http://127.0.0.1:{port}")),
         "{written}"
+    );
+    // Playwright's `storage_state` shape, so Python Scrapling can read it:
+    // no Rust-only `version`, camelCase `localStorage`, one named cookie.
+    let file: Value = serde_json::from_str(&written).unwrap();
+    assert!(file.get("version").is_none(), "{written}");
+    assert_eq!(
+        file["origins"][0]["origin"],
+        format!("http://127.0.0.1:{port}")
+    );
+    assert!(
+        file["origins"][0]["localStorage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "token" && item["value"] == "initial-token"),
+        "{written}"
+    );
+    assert!(
+        file["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cookie| cookie["name"] == "state_session"
+                && cookie["value"] == "private"
+                && cookie["expires"] == -1),
+        "session cookies use Playwright's -1: {written}"
     );
 
     // Change both halves, then restore the saved state over them.
@@ -476,5 +507,258 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
     assert!(restored.contains("state_session=private"), "{restored}");
 
     call(&handler, "close_session", json!({"session_id": "state"})).await;
+    let _ = std::fs::remove_file(dir.join("chrome.json"));
+}
+
+/// A page that only renders, so the test seeds localStorage and IndexedDB
+/// through the explicit evaluation entry point.
+async fn serve_plain_state_page() -> u16 {
+    const BODY: &str =
+        r#"<!doctype html><html><body><main><h1>State page</h1></main></body></html>"#;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 8192];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                    BODY.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Two origins and IndexedDB on a real Chrome: `save` writes every visited
+/// origin in Playwright's shape, `load` restores them on a fresh session whose
+/// tab is still `about:blank`, and a hand-written Playwright file (the pinned
+/// upstream's own format) is read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
+    let Some(chrome) = chrome_binary() else {
+        eprintln!("Chrome not available; multi-origin state E2E skipped");
+        return;
+    };
+    let _state_dir_guard = STATE_DIR_LOCK.lock().await;
+    let first_port = serve_plain_state_page().await;
+    let second_port = serve_plain_state_page().await;
+    let first_origin = format!("http://127.0.0.1:{first_port}");
+    let second_origin = format!("http://127.0.0.1:{second_port}");
+    let dir = state_dir("multi");
+    let file = dir.join("multi.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    let handler = RustScraplingMcp::default();
+
+    // Write a token and an IndexedDB record at one origin.
+    const SEED: &str = "async marker => {
+        localStorage.setItem('token', marker);
+        await new Promise((resolve, reject) => {
+            const open = indexedDB.open('auth', 1);
+            open.onupgradeneeded = () => open.result.createObjectStore('tokens', {keyPath: 'id'});
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction('tokens', 'readwrite');
+                tx.objectStore('tokens').put({id: 1, value: marker});
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => reject(tx.error);
+            };
+        });
+        return localStorage.getItem('token');
+    }";
+    const READ: &str = "async () => new Promise((resolve, reject) => {
+        const open = indexedDB.open('auth', 1);
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+            const db = open.result;
+            const tx = db.transaction('tokens');
+            const request = tx.objectStore('tokens').get(1);
+            request.onsuccess = () => resolve([
+                localStorage.getItem('token'),
+                request.result ? request.result.value : null,
+            ]);
+            request.onerror = () => reject(request.error);
+            tx.oncomplete = () => db.close();
+        };
+    })";
+
+    let opened = call(
+        &handler,
+        "browser_open",
+        json!({"session_id": "state-multi", "executable_path": chrome}),
+    )
+    .await;
+    assert_eq!(opened.is_error, Some(false), "{opened:?}");
+    for (port, marker) in [(first_port, "first-token"), (second_port, "second-token")] {
+        let fetched = call(
+            &handler,
+            "browser_fetch",
+            json!({"session_id": "state-multi", "url": format!("http://127.0.0.1:{port}/")}),
+        )
+        .await;
+        assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
+        let seeded = call(
+            &handler,
+            "browser_evaluate",
+            json!({"session_id": "state-multi", "expression": SEED, "arg": marker}),
+        )
+        .await;
+        assert_eq!(seeded.is_error, Some(false), "{seeded:?}");
+        assert!(text(&seeded).contains(marker), "{}", text(&seeded));
+    }
+
+    let saved = call(
+        &handler,
+        "browser_save_state",
+        json!({"session_id": "state-multi", "path": "multi.json"}),
+    )
+    .await;
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
+    let saved_state = saved.structured_content.unwrap();
+    assert_eq!(saved_state["origins"], 2, "{saved_state}");
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(written.get("version").is_none(), "{written}");
+    for (origin, marker) in [
+        (&first_origin, "first-token"),
+        (&second_origin, "second-token"),
+    ] {
+        let recorded = written["origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["origin"] == origin.as_str())
+            .unwrap_or_else(|| panic!("{origin} missing from {written}"));
+        assert!(
+            recorded["localStorage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == "token" && item["value"] == marker),
+            "{recorded}"
+        );
+        assert_eq!(recorded["indexedDB"][0]["name"], "auth", "{recorded}");
+        assert_eq!(
+            recorded["indexedDB"][0]["stores"][0]["records"][0]["value"]["value"], marker,
+            "{recorded}"
+        );
+    }
+
+    // A fresh session starts at about:blank; both origins are restored through
+    // local-document tabs, so nothing is fetched to reach their storage.
+    let restored_session = call(
+        &handler,
+        "browser_open",
+        json!({"session_id": "state-restored", "executable_path": chrome}),
+    )
+    .await;
+    assert_eq!(
+        restored_session.is_error,
+        Some(false),
+        "{restored_session:?}"
+    );
+    let loaded = call(
+        &handler,
+        "browser_load_state",
+        json!({"session_id": "state-restored", "path": "multi.json"}),
+    )
+    .await;
+    assert_eq!(loaded.is_error, Some(false), "{loaded:?}");
+    assert_eq!(loaded.structured_content.unwrap()["origins"], 2);
+    for (port, marker) in [(first_port, "first-token"), (second_port, "second-token")] {
+        let fetched = call(
+            &handler,
+            "browser_fetch",
+            json!({"session_id": "state-restored", "url": format!("http://127.0.0.1:{port}/")}),
+        )
+        .await;
+        assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
+        let read = call(
+            &handler,
+            "browser_evaluate",
+            json!({"session_id": "state-restored", "expression": READ}),
+        )
+        .await;
+        assert_eq!(read.is_error, Some(false), "{read:?}");
+        let read: Value = serde_json::from_str(&text(&read)).expect("two values");
+        assert_eq!(read[0], json!(marker), "localStorage lost");
+        assert_eq!(read[1], json!(marker), "IndexedDB lost");
+    }
+
+    // The pinned upstream's own file (cookies + origins[].localStorage +
+    // indexedDB) is what `load_state` has to accept.
+    let fixture = dir.join("playwright.json");
+    std::fs::write(
+        &fixture,
+        json!({
+            "cookies": [{
+                "name": "fixture_session", "value": "fixture", "domain": "127.0.0.1",
+                "path": "/", "expires": -1, "httpOnly": false, "secure": false,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": first_origin.clone(),
+                "localStorage": [{"name": "token", "value": "fixture-token"}],
+                "indexedDB": [{
+                    "name": "auth", "version": 1, "stores": [{
+                        "name": "tokens",
+                        "records": [{"value": {"id": 1, "value": "fixture-token"}}],
+                        "indexes": [],
+                        "autoIncrement": false,
+                        "keyPath": "id"
+                    }]
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let loaded_fixture = call(
+        &handler,
+        "browser_load_state",
+        json!({"session_id": "state-restored", "path": "playwright.json"}),
+    )
+    .await;
+    assert_eq!(loaded_fixture.is_error, Some(false), "{loaded_fixture:?}");
+    let fetched = call(
+        &handler,
+        "browser_fetch",
+        json!({"session_id": "state-restored", "url": format!("{first_origin}/")}),
+    )
+    .await;
+    assert_eq!(fetched.is_error, Some(false), "{fetched:?}");
+    let read = call(
+        &handler,
+        "browser_evaluate",
+        json!({"session_id": "state-restored", "expression": READ}),
+    )
+    .await;
+    let read = text(&read);
+    assert!(read.contains("fixture-token"), "{read}");
+
+    // The file must never be overwritten by a second save.
+    let duplicate = call(
+        &handler,
+        "browser_save_state",
+        json!({"session_id": "state-restored", "path": "multi.json"}),
+    )
+    .await;
+    assert_eq!(duplicate.is_error, Some(true), "{duplicate:?}");
+
+    call(
+        &handler,
+        "close_session",
+        json!({"session_id": "state-multi"}),
+    )
+    .await;
+    call(
+        &handler,
+        "close_session",
+        json!({"session_id": "state-restored"}),
+    )
+    .await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1730,47 +1730,48 @@ impl RuntimeBackend {
         let path = state_file_path(required(args, "path")?)?;
         let session = self.session(required(args, "session_id")?).await?;
         let session = session.lock().await;
-        let Engine::Browser {
-            client,
-            page,
-            last_url,
-            ..
-        } = &session.engine
-        else {
+        let Engine::Browser { client, page, .. } = &session.engine else {
             return Err(BackendError::new(
                 "session_type",
                 "Expected browser session",
             ));
         };
-        if last_url.is_none() {
-            return Err(BackendError::new(
-                "no_page",
-                "Call browser_fetch before saving localStorage state",
-            ));
-        }
-        let mut local_storage_via = "cdp";
-        match client.save_state_file_for_page(page, &path).await {
-            Ok(()) => {}
+        let (state, local_storage_via) = match client.save_state_for_page(page).await {
+            Ok(state) => (state, "cdp"),
             Err(error) if browser_state::storage_domain_unavailable(&error) => {
                 // Obscura v0.2.7 has no `DOMStorage` domain and returns no
-                // storage key for the main frame. Read the active origin's
-                // localStorage through `Runtime.evaluate` instead of failing.
-                let Some((origin, items)) = browser_state::read_local_storage(page).await? else {
-                    return Err(no_local_storage());
-                };
-                let mut state = client.save_state().await?;
-                state.origins.push(BrowserOriginState {
-                    origin,
-                    local_storage: items,
-                });
-                browser_state::write_state(&path, &state)?;
-                local_storage_via = "runtime_evaluate";
+                // storage key for the main frame. Save cookies and the active
+                // origin's localStorage through `Runtime.evaluate` instead;
+                // the file keeps Playwright's shape either way.
+                let mut state = client.save_cookies().await?;
+                if let Some((origin, items)) = browser_state::read_local_storage(page).await? {
+                    state.origins.push(BrowserOriginState {
+                        origin,
+                        local_storage: items,
+                        indexed_db: Vec::new(),
+                    });
+                }
+                (state, "runtime_evaluate")
             }
             Err(error) => return Err(error.into()),
-        }
-        Ok(structured(
-            json!({"saved":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","local_storage_via":local_storage_via,"note":"Only the active top-level origin is saved; IndexedDB is unsupported"}),
-        ))
+        };
+        rustscrapling_browser::write_state_file(&path, &state)
+            .await
+            .map_err(BackendError::from)?;
+        let indexed_db_databases: usize = state
+            .origins
+            .iter()
+            .map(|origin| origin.indexed_db.len())
+            .sum();
+        Ok(structured(json!({
+            "saved": true,
+            "path": required(args, "path")?,
+            "contents": "playwright_storage_state",
+            "origins": state.origins.len(),
+            "indexed_db_databases": indexed_db_databases,
+            "local_storage_via": local_storage_via,
+            "note": "Playwright storage_state shape (cookies and per-origin localStorage/IndexedDB); the file is never overwritten",
+        })))
     }
     async fn browser_load_state(&self, args: &Map<String, Value>) -> Outcome {
         let path = state_file_path(required(args, "path")?)?;
@@ -1782,25 +1783,23 @@ impl RuntimeBackend {
                 "Expected browser session",
             ));
         };
+        // Read and validate once: the same state is reported and restored.
+        let state = rustscrapling_browser::read_state_file(&path)
+            .await
+            .map_err(BackendError::from)?;
         let mut local_storage_via = "cdp";
-        match client.restore_state_file_for_page(page, &path).await {
+        match client.restore_state_for_page(page, &state).await {
             Ok(()) => {}
             Err(error) if browser_state::storage_domain_unavailable(&error) => {
                 // Same fallback for the restore side: cookies through
-                // `Storage.setCookies`, localStorage through `Runtime.evaluate`.
-                let state = browser_state::read_state(&path)?;
-                if !matches!(state.version, 1 | 2)
-                    || (state.version == 1 && !state.origins.is_empty())
-                {
-                    return Err(BackendError::new(
-                        "invalid_arguments",
-                        "unsupported browser state version",
-                    ));
-                }
+                // `Storage.setCookies`, the active origin's localStorage
+                // through `Runtime.evaluate`. Without a storage domain only
+                // the page's own origin can be written, so a multi-origin file
+                // is refused before anything is modified.
                 if state.origins.len() > 1 {
                     return Err(BackendError::new(
                         "invalid_arguments",
-                        "only one active top-level origin can be restored",
+                        "only the active top-level origin can be restored without a CDP storage domain",
                     ));
                 }
                 // Refuse an origin mismatch before any cookie or storage change.
@@ -1830,9 +1829,14 @@ impl RuntimeBackend {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(structured(
-            json!({"loaded":true,"path":required(args,"path")?,"contents":"cookies_and_active_origin_local_storage","local_storage_via":local_storage_via,"note":"v1 files restore cookies only; IndexedDB is unsupported; reload page to use restored state"}),
-        ))
+        Ok(structured(json!({
+            "loaded": true,
+            "path": required(args, "path")?,
+            "contents": "playwright_storage_state",
+            "origins": state.origins.len(),
+            "local_storage_via": local_storage_via,
+            "note": "Cookies and per-origin localStorage/IndexedDB replaced from the file; reload the page to use the restored state",
+        })))
     }
     async fn browser_screenshot(&self, args: &Map<String, Value>) -> Outcome {
         let format = opt_str(args, "image_type")?.unwrap_or("png");

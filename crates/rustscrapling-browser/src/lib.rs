@@ -15,6 +15,7 @@ mod net_guard;
 mod options;
 mod proxy;
 mod settings;
+mod state;
 mod transport;
 
 pub use actions::{
@@ -37,6 +38,12 @@ pub use settings::{
     DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
     PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS,
 };
+pub use state::{
+    canonical_origin, parse_state, read_state_file, validate_state, write_state_file,
+    BrowserOriginState, BrowserState, LocalStorageItem, MAX_LOCAL_STORAGE_ITEMS,
+    MAX_LOCAL_STORAGE_NAME_BYTES, MAX_ORIGIN_BYTES, MAX_STATE_BYTES, MAX_STATE_COOKIES,
+    MAX_STATE_ORIGINS,
+};
 pub use transport::{BrowserError, CdpEvent};
 
 use chromiumoxide_cdp::cdp::browser_protocol::{dom, target};
@@ -46,7 +53,6 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -680,32 +686,61 @@ pub struct BrowserResponse {
     pub network: Vec<NetworkRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserState {
-    pub version: u8,
-    pub cookies: Vec<Value>,
-    /// v2: only the active top-level page origin; no third-party frames or IndexedDB.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub origins: Vec<BrowserOriginState>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserOriginState {
-    pub origin: String,
-    pub local_storage: Vec<LocalStorageItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LocalStorageItem {
-    pub name: String,
-    pub value: String,
-}
-
-const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 8 * 1024 * 1024;
+
+/// Budget for one local-document navigation. The page is served from memory,
+/// so this only covers a stalled browser, not a slow site.
+const LOCAL_DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Origins this browser committed, in visit order.
+///
+/// Upstream `storage_state` walks `context._origins`, which accumulates every
+/// origin any page navigated to; a tab only shows one origin, so the record is
+/// what lets [`BrowserClient::save_state`] write the others.
+struct OriginTracker {
+    origins: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl OriginTracker {
+    fn spawn(connection: &Arc<Connection>) -> Self {
+        let origins = Arc::new(Mutex::new(Vec::new()));
+        let recorded = origins.clone();
+        let mut events = connection.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                if event.method != "Page.frameNavigated" {
+                    continue;
+                }
+                if event.params.pointer("/frame/parentId").is_some()
+                    || event.params.get("frame").is_none()
+                {
+                    continue;
+                }
+                let Some(url) = event.params.pointer("/frame/url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(parsed) = url::Url::parse(url) else {
+                    continue;
+                };
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    continue;
+                }
+                let origin = parsed.origin().ascii_serialization();
+                let mut origins = recorded.lock().await;
+                if origins.len() < MAX_STATE_ORIGINS && !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        });
+        Self { origins, task }
+    }
+}
 
 /// An independent browser connection with a single reusable default tab.
 /// Use `open_page` to create additional tabs in the same browser context.
@@ -724,6 +759,9 @@ pub struct BrowserClient {
     /// `Fetch.authRequired` challenge with. `None` leaves the `Fetch` domain
     /// off, so ordinary proxying costs no interception.
     proxy_auth: Option<ProxyAuth>,
+    /// Origins this client's pages committed (upstream `context._origins`).
+    recorded: Arc<Mutex<Vec<String>>>,
+    origin_tracker: tokio::task::JoinHandle<()>,
 }
 
 impl BrowserClient {
@@ -826,6 +864,7 @@ impl BrowserClient {
                 return Err(error);
             }
         };
+        let tracker = OriginTracker::spawn(&connection);
         Ok(Self {
             connection,
             endpoint,
@@ -835,6 +874,8 @@ impl BrowserClient {
             net_guard,
             init_script: options.init_script,
             proxy_auth: options.proxy_auth,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
         })
     }
 
@@ -918,6 +959,7 @@ impl BrowserClient {
                 return Err(error);
             }
         };
+        let tracker = OriginTracker::spawn(&connection);
         Ok(Self {
             connection,
             endpoint,
@@ -929,6 +971,8 @@ impl BrowserClient {
             // Obscura has no `Fetch.authRequired` hook, so its options carry
             // no credentials; the MCP layer refuses one instead of dropping it.
             proxy_auth: None,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
         })
     }
 
@@ -945,8 +989,10 @@ impl BrowserClient {
                 .ok()
                 .as_deref(),
         )?;
+        let connection = Connection::connect(ws_endpoint).await?;
+        let tracker = OriginTracker::spawn(&connection);
         Ok(Self {
-            connection: Connection::connect(ws_endpoint).await?,
+            connection,
             endpoint: ws_endpoint.to_owned(),
             default_page: Mutex::new(None),
             owned_child: None,
@@ -954,6 +1000,8 @@ impl BrowserClient {
             net_guard: None,
             init_script: None,
             proxy_auth: None,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
         })
     }
 
@@ -1134,40 +1182,78 @@ impl BrowserClient {
     pub async fn commands(&self) -> Vec<String> {
         self.connection.history().await
     }
-
-    /// Cookie-only state when no page is supplied. For localStorage, use
-    /// `save_state_for_page` on the explicit session tab.
-    pub async fn save_state(&self) -> Result<BrowserState, BrowserError> {
+    /// Cookie-only state, the part of Playwright's `storage_state` that never
+    /// needs a document. Used by the MCP fallback when the engine has no
+    /// storage domains.
+    pub async fn save_cookies(&self) -> Result<BrowserState, BrowserError> {
         let result = self
             .connection
             .send("Storage.getCookies", json!({}), None)
             .await?;
         Ok(BrowserState {
-            version: 2,
             cookies: result
                 .get("cookies")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
-            origins: vec![],
+            origins: Vec::new(),
         })
     }
 
-    /// Capture cookies and localStorage for the current tab's *top-level* HTTP(S)
-    /// origin only. CDP storageKey binds the read to that tab's storage partition.
+    /// Origins this client's pages committed, in visit order (upstream
+    /// `context._origins`, which `storage_state` walks).
+    pub async fn recorded_origins(&self) -> Vec<String> {
+        self.recorded.lock().await.clone()
+    }
+
+    /// Playwright `context.storage_state(indexed_db=True)`: cookies plus every
+    /// recorded origin's `localStorage` and IndexedDB.
+    pub async fn save_state(&self) -> Result<BrowserState, BrowserError> {
+        self.save_state_excluding(None).await
+    }
+
+    /// [`Self::save_state`] without `skip`: the session tab reads its own
+    /// origin through its own document, so it must not be navigated twice.
+    async fn save_state_excluding(&self, skip: Option<&str>) -> Result<BrowserState, BrowserError> {
+        let mut state = self.save_cookies().await?;
+        let origins: Vec<String> = self
+            .recorded_origins()
+            .await
+            .into_iter()
+            .filter(|origin| Some(origin.as_str()) != skip)
+            .collect();
+        state.origins = self.read_origins(&origins).await?;
+        validate_state(&state)?;
+        Ok(state)
+    }
+
+    /// Capture cookies plus the current tab's origin and every origin this
+    /// client recorded. The active tab is read through its own document; other
+    /// origins need a local-document page because `DOMStorage` can only address
+    /// an origin that a frame is currently showing (measured on Chrome 159).
     pub async fn save_state_for_page(
         &self,
         page: &BrowserPage,
     ) -> Result<BrowserState, BrowserError> {
         self.check_page(page)?;
-        let origin = page.storage_context().await?;
-        let local_storage = page.get_local_storage(&origin.storage_key).await?;
-        let mut state = self.save_state().await?;
-        state.origins.push(BrowserOriginState {
-            origin: origin.origin,
-            local_storage,
-        });
-        validate_state_size(&state)?;
+        if page.current_origin().await?.is_none() {
+            return self.save_state().await;
+        }
+        // `storage_context` doubles as the capability probe: an engine without
+        // `Storage.getStorageKeyForFrame` (Obscura v0.2.7) fails here with the
+        // message the MCP fallback recognises, before a page is opened.
+        let context = page.storage_context().await?;
+        let collected = BrowserOriginState {
+            origin: context.origin.clone(),
+            local_storage: page.get_local_storage(&context.storage_key).await?,
+            indexed_db: page.collect_indexed_db().await?,
+        };
+        let mut state = self.save_state_excluding(Some(&context.origin)).await?;
+        state
+            .origins
+            .retain(|origin| origin.origin != collected.origin);
+        state.origins.push(collected);
+        validate_state(&state)?;
         Ok(state)
     }
 
@@ -1181,23 +1267,51 @@ impl BrowserClient {
         }
     }
 
+    /// Upstream `context.set_storage_state`: replace cookies and the storage of
+    /// every origin in the file. Every origin is validated before the first
+    /// cookie is cleared, so a malformed file changes nothing.
     pub async fn restore_state(&self, state: &BrowserState) -> Result<(), BrowserError> {
-        if !matches!(state.version, 1 | 2) || (state.version == 1 && !state.origins.is_empty()) {
-            return Err(BrowserError::InvalidArgument(
-                "unsupported browser state version".into(),
-            ));
+        let origins = state::prepare_restore(state)?;
+        self.restore_cookies(state).await?;
+        if origins.is_empty() {
+            return Ok(());
         }
-        validate_state_size(state)?;
-        if !state.origins.is_empty() {
-            return Err(BrowserError::InvalidArgument(
-                "localStorage restore requires the matching active page".into(),
+        self.restore_origins(None, &origins, None).await
+    }
+
+    /// Replace cookies and every origin in the file, using the session's own
+    /// tab for its origin (no second navigation) and local-document pages for
+    /// the rest.
+    ///
+    /// An engine without the CDP storage domains keeps the MCP
+    /// `Runtime.evaluate` fallback: it answers with the `missing storage key`
+    /// protocol error the fallback matches (D-035).
+    pub async fn restore_state_for_page(
+        &self,
+        page: &BrowserPage,
+        state: &BrowserState,
+    ) -> Result<(), BrowserError> {
+        self.check_page(page)?;
+        let origins = state::prepare_restore(state)?;
+        let active = if origins.is_empty() {
+            None
+        } else if self.storage_domains_supported(page).await? {
+            page.storage_context().await.ok()
+        } else {
+            return Err(BrowserError::Protocol(
+                "missing storage key for main frame".into(),
             ));
+        };
+        self.restore_cookies(state).await?;
+        if origins.is_empty() {
+            return Ok(());
         }
-        self.restore_cookies(state).await
+        self.restore_origins(Some(page), &origins, active.as_ref())
+            .await
     }
 
     async fn restore_cookies(&self, state: &BrowserState) -> Result<(), BrowserError> {
-        if state.cookies.len() > 4096 {
+        if state.cookies.len() > MAX_STATE_COOKIES {
             return Err(BrowserError::InvalidArgument(
                 "too many cookies in browser state".into(),
             ));
@@ -1220,9 +1334,27 @@ impl BrowserClient {
                 "sourcePort",
                 "partitionKey",
             ] {
-                if let Some(value) = value.get(field) {
-                    cookie.insert(field.to_owned(), value.clone());
+                if let Some(field_value) = value.get(field) {
+                    cookie.insert(field.to_owned(), field_value.clone());
                 }
+            }
+            // Playwright writes the top-level site as a string; accept both
+            // that and the raw CDP object this build used to write.
+            if let Some(partition) = cookie.get("partitionKey") {
+                let top_level = match partition {
+                    Value::String(site) => Some(Value::String(site.clone())),
+                    Value::Object(object) => object.get("topLevelSite").cloned(),
+                    _ => None,
+                };
+                let Some(top_level) = top_level else {
+                    return Err(BrowserError::InvalidArgument(
+                        "invalid cookie partition key in browser state".into(),
+                    ));
+                };
+                cookie.insert(
+                    "partitionKey".to_owned(),
+                    json!({ "topLevelSite": top_level }),
+                );
             }
             if ["name", "value", "domain"]
                 .iter()
@@ -1245,57 +1377,104 @@ impl BrowserClient {
         Ok(())
     }
 
-    /// Reject an origin mismatch *before* modifying any cookies or localStorage.
-    pub async fn restore_state_for_page(
+    /// Write every prepared origin's storage, reusing `page` for `active`.
+    async fn restore_origins(
         &self,
-        page: &BrowserPage,
-        state: &BrowserState,
+        page: Option<&BrowserPage>,
+        origins: &[state::RestoreOrigin],
+        active: Option<&StorageContext>,
     ) -> Result<(), BrowserError> {
-        self.check_page(page)?;
-        if !matches!(state.version, 1 | 2) || (state.version == 1 && !state.origins.is_empty()) {
-            return Err(BrowserError::InvalidArgument(
-                "unsupported browser state version".into(),
-            ));
-        }
-        validate_state_size(state)?;
-        if state.origins.len() > 1 {
-            return Err(BrowserError::InvalidArgument(
-                "only one active top-level origin can be restored".into(),
-            ));
-        }
-        let context = if let Some(origin) = state.origins.first() {
-            let current = page.storage_context().await?;
-            if origin.origin != current.origin {
-                return Err(BrowserError::InvalidArgument(
-                    "saved localStorage origin differs from the current page origin".into(),
-                ));
-            }
-            Some(current)
-        } else {
-            None
-        };
-        // Validate storage entries before any destructive CDP operation.
-        if let Some(origin) = state.origins.first() {
-            if origin.local_storage.len() > 4096
-                || origin
-                    .local_storage
-                    .iter()
-                    .any(|entry| entry.name.len() > 65536)
-            {
-                return Err(BrowserError::InvalidArgument(
-                    "localStorage item limit exceeded".into(),
-                ));
+        let mut deferred: Vec<&state::RestoreOrigin> = Vec::with_capacity(origins.len());
+        for origin in origins {
+            match (page, active) {
+                (Some(page), Some(context)) if context.origin == origin.origin => {
+                    page.replace_local_storage(&context.storage_key, &origin.local_storage)
+                        .await?;
+                    page.restore_indexed_db(&origin.indexed_db).await?;
+                }
+                _ => deferred.push(origin),
             }
         }
-        // Cookies may contain HttpOnly credentials. Restore only after origin checks.
-        let mut cookie_state = state.clone();
-        cookie_state.origins.clear();
-        self.restore_state(&cookie_state).await?;
-        if let (Some(origin), Some(context)) = (state.origins.first(), context) {
-            page.replace_local_storage(&context.storage_key, &origin.local_storage)
-                .await?;
+        if deferred.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let scratch = self.storage_page().await?;
+        let outcome: Result<(), BrowserError> = async {
+            for origin in deferred {
+                let key = scratch.visit_origin(&origin.origin).await?;
+                scratch
+                    .replace_local_storage(&key, &origin.local_storage)
+                    .await?;
+                scratch.restore_indexed_db(&origin.indexed_db).await?;
+            }
+            Ok(())
+        }
+        .await;
+        let _ = scratch.close().await;
+        outcome
+    }
+
+    /// Read localStorage and IndexedDB for origins no frame can reach from a
+    /// single document, through one local-document page.
+    async fn read_origins(
+        &self,
+        origins: &[String],
+    ) -> Result<Vec<BrowserOriginState>, BrowserError> {
+        if origins.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scratch = self.storage_page().await?;
+        let outcome: Result<Vec<BrowserOriginState>, BrowserError> = async {
+            let mut collected = Vec::with_capacity(origins.len());
+            for origin in origins {
+                let key = scratch.visit_origin(origin).await?;
+                collected.push(BrowserOriginState {
+                    origin: origin.clone(),
+                    local_storage: scratch.get_local_storage(&key).await?,
+                    indexed_db: scratch.collect_indexed_db().await?,
+                });
+            }
+            Ok(collected)
+        }
+        .await;
+        let _ = scratch.close().await;
+        outcome
+    }
+
+    /// Open a tab whose documents are produced by this process: every request
+    /// is paused, the top-level document of the origin being visited is served
+    /// from memory and everything else is aborted. A state file can therefore
+    /// address an origin no tab shows without one byte leaving the machine
+    /// (D-035 keeps `set_storage_state`'s cross-origin writes but not its
+    /// network traffic).
+    async fn storage_page(&self) -> Result<BrowserPage, BrowserError> {
+        let page = self.open_page(false).await?;
+        if let Err(error) = page.enable_local_documents().await {
+            let _ = page.close().await;
+            return Err(error);
+        }
+        Ok(page)
+    }
+
+    /// Whether this engine implements the CDP storage domain at all. Chrome
+    /// refuses the key of an opaque (`about:blank`) frame, which still proves
+    /// the domain exists; Obscura answers `{}` for every frame.
+    async fn storage_domains_supported(&self, page: &BrowserPage) -> Result<bool, BrowserError> {
+        let frame_id = page.main_frame_id().await?;
+        match page
+            .raw(
+                "Storage.getStorageKeyForFrame",
+                json!({"frameId": frame_id}),
+            )
+            .await
+        {
+            Ok(value) => Ok(value
+                .get("storageKey")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.is_empty())),
+            Err(BrowserError::Protocol(message)) if message.contains("opaque origin") => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn save_state_file(&self, path: impl AsRef<Path>) -> Result<(), BrowserError> {
@@ -1340,49 +1519,6 @@ impl BrowserClient {
     }
 }
 
-fn validate_state_size(state: &BrowserState) -> Result<(), BrowserError> {
-    let length = serde_json::to_vec(state)
-        .map_err(|_| BrowserError::InvalidArgument("invalid browser state".into()))?
-        .len();
-    if length > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
-    }
-    Ok(())
-}
-
-async fn write_state_file(path: &Path, state: &BrowserState) -> Result<(), BrowserError> {
-    let json = serde_json::to_vec_pretty(state).map_err(|e| BrowserError::Io(e.to_string()))?;
-    if json.len() > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
-    }
-    // create_new is atomic and does not follow a symlink at the destination.
-    // Refuse to overwrite existing state containing session credentials.
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    let written = async {
-        file.write_all(&json).await?;
-        file.sync_all().await
-    }
-    .await;
-    if let Err(error) = written {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(BrowserError::Io(error.to_string()));
-    }
-    Ok(())
-}
-
 /// Validate a CDP websocket endpoint (see [`BrowserClient::connect`]).
 pub fn check_cdp_endpoint(endpoint: &str, allowed_hosts: Option<&str>) -> Result<(), BrowserError> {
     let invalid = |message: &str| Err(BrowserError::InvalidArgument(message.to_owned()));
@@ -1425,80 +1561,9 @@ pub fn check_cdp_endpoint(endpoint: &str, allowed_hosts: Option<&str>) -> Result
     }
 }
 
-/// `O_NOFOLLOW` without a libc dependency (Linux, Android, macOS, BSDs).
-#[cfg(unix)]
-fn libc_o_nofollow() -> i32 {
-    if cfg!(any(target_os = "linux", target_os = "android")) {
-        0o400000
-    } else {
-        0x0100
-    }
-}
-
-async fn read_state_file(path: &Path) -> Result<BrowserState, BrowserError> {
-    let metadata = tokio::fs::symlink_metadata(path)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_STATE_BYTES as u64 {
-        return Err(BrowserError::InvalidArgument(
-            "state must be a regular file under 4 MiB".into(),
-        ));
-    }
-    // O_NOFOLLOW closes the window between the check above and the open:
-    // a file swapped for a symlink in between is refused, not followed.
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        options.custom_flags(libc_o_nofollow());
-    }
-    let file = options
-        .open(path)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    if !file
-        .metadata()
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?
-        .is_file()
-    {
-        return Err(BrowserError::InvalidArgument(
-            "state must be a regular file under 4 MiB".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_STATE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    if bytes.len() > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
-    }
-    let data: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| BrowserError::InvalidArgument("invalid browser state JSON".into()))?;
-    if data.get("indexedDB").is_some()
-        || data.get("indexed_db").is_some()
-        || data
-            .get("origins")
-            .and_then(Value::as_array)
-            .is_some_and(|origins| {
-                origins.iter().any(|origin| {
-                    origin.get("indexedDB").is_some() || origin.get("indexed_db").is_some()
-                })
-            })
-    {
-        return Err(BrowserError::InvalidArgument(
-            "IndexedDB state is unsupported".into(),
-        ));
-    }
-    serde_json::from_value(data)
-        .map_err(|_| BrowserError::InvalidArgument("invalid browser state JSON".into()))
-}
-
 impl Drop for BrowserClient {
     fn drop(&mut self) {
+        self.origin_tracker.abort();
         if let Some(child) = &mut self.owned_child {
             let _ = child.start_kill();
         }
@@ -1617,15 +1682,16 @@ impl BrowserPage {
     /// the other's state: `Fetch.enable` replaces the pattern list and the
     /// `handleAuthRequests` flag wholesale, and `Fetch.disable` clears both.
     pub(crate) async fn sync_fetch_interception(&self) -> Result<(), BrowserError> {
-        let (block, auth, was_enabled) = {
+        let (block, auth, local, was_enabled) = {
             let state = self.monitor.lock();
             (
                 state.block_paused_requests,
                 state.proxy_auth.is_some(),
+                state.local_documents,
                 state.fetch_enabled,
             )
         };
-        if !block && !auth {
+        if !block && !auth && !local {
             if !was_enabled {
                 return Ok(());
             }
@@ -2228,9 +2294,12 @@ impl BrowserPage {
         Ok(())
     }
 
-    /// Resolve the first-party storage key from the *current page session*.
-    /// The server-supplied state origin is never passed as a CDP storage target.
-    async fn storage_context(&self) -> Result<StorageContext, BrowserError> {
+    /// The main frame's canonical HTTP(S) origin and CDP frame id, or `None`
+    /// for a document without one (`about:blank`, `file:`, `data:`).
+    ///
+    /// `securityOrigin` is cross-checked so a frame cannot claim an origin it
+    /// does not have; the server-supplied state origin is never trusted.
+    async fn current_origin(&self) -> Result<Option<(String, String)>, BrowserError> {
         let tree = self.raw("Page.getFrameTree", json!({})).await?;
         let frame = tree
             .pointer("/frameTree/frame")
@@ -2239,12 +2308,16 @@ impl BrowserPage {
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| BrowserError::Protocol("missing main frame URL".into()))?;
-        let parsed = url::Url::parse(url)
-            .map_err(|_| BrowserError::InvalidArgument("invalid main frame URL".into()))?;
+        let frame_id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::Protocol("missing main frame ID".into()))?;
+        // `about:blank` parses as a URL but has an opaque origin.
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Ok(None);
+        };
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(BrowserError::InvalidArgument(
-                "localStorage requires an HTTP(S) top-level page".into(),
-            ));
+            return Ok(None);
         }
         let origin = parsed.origin().ascii_serialization();
         if frame
@@ -2256,22 +2329,108 @@ impl BrowserPage {
                 "main frame security origin mismatch".into(),
             ));
         }
-        let frame_id = frame
-            .get("id")
+        Ok(Some((origin, frame_id.to_owned())))
+    }
+
+    /// The main frame id from the frame tree (the target id on real Chrome,
+    /// but a mock or a remote server may report another one).
+    async fn main_frame_id(&self) -> Result<String, BrowserError> {
+        let tree = self.raw("Page.getFrameTree", json!({})).await?;
+        tree.pointer("/frameTree/frame/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| BrowserError::Protocol("missing main frame ID".into()))?;
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Protocol("missing main frame ID".into()))
+    }
+
+    /// Resolve the first-party storage key for one frame.
+    async fn storage_key(&self, frame_id: &str) -> Result<String, BrowserError> {
         let key_response = self
             .raw("Storage.getStorageKeyForFrame", json!({"frameId":frame_id}))
             .await?;
-        let storage_key = key_response
+        key_response
             .get("storageKey")
             .and_then(Value::as_str)
             .filter(|key| !key.is_empty() && key.len() <= 4096)
-            .ok_or_else(|| BrowserError::Protocol("missing storage key for main frame".into()))?;
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Protocol("missing storage key for main frame".into()))
+    }
+
+    /// Resolve the first-party storage key from the *current page session*.
+    /// The server-supplied state origin is never passed as a CDP storage target.
+    async fn storage_context(&self) -> Result<StorageContext, BrowserError> {
+        let Some((origin, frame_id)) = self.current_origin().await? else {
+            return Err(BrowserError::InvalidArgument(
+                "localStorage requires an HTTP(S) top-level page".into(),
+            ));
+        };
+        let storage_key = self.storage_key(&frame_id).await?;
         Ok(StorageContext {
             origin,
-            storage_key: storage_key.to_owned(),
+            storage_key,
         })
+    }
+
+    /// Serve this page's documents from memory instead of the network: only
+    /// the top-level document of the origin being visited is fulfilled and
+    /// every other request is aborted (see `BrowserClient::storage_page`).
+    async fn enable_local_documents(&self) -> Result<(), BrowserError> {
+        self.monitor.lock().local_documents = true;
+        self.sync_fetch_interception().await
+    }
+
+    /// Navigate to `origin` through the local-document hook and return the
+    /// committed document's storage key.
+    async fn visit_origin(&self, origin: &str) -> Result<String, BrowserError> {
+        self.monitor.lock().local_origin = Some(origin.to_owned());
+        let outcome: Result<String, BrowserError> = async {
+            self.navigate(&format!("{origin}/"), LOCAL_DOCUMENT_TIMEOUT)
+                .await?;
+            match self.current_origin().await? {
+                Some((current, frame_id)) if current == origin => self.storage_key(&frame_id).await,
+                Some((current, _)) => Err(BrowserError::Protocol(format!(
+                    "local document committed at {current} instead of {origin}"
+                ))),
+                None => Err(BrowserError::Protocol(
+                    "local document has no HTTP(S) origin".into(),
+                )),
+            }
+        }
+        .await;
+        self.monitor.lock().local_origin = None;
+        outcome
+    }
+
+    /// This origin's IndexedDB in Playwright's shape. CDP has no IndexedDB
+    /// domain, so this is the same in-page mechanism Playwright uses.
+    async fn collect_indexed_db(&self) -> Result<Vec<Value>, BrowserError> {
+        let value = self
+            .evaluate_expression(state::INDEXED_DB_COLLECT_SCRIPT, None, true)
+            .await?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(BrowserError::InvalidArgument(error.to_owned()));
+        }
+        let databases = value
+            .get("databases")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                BrowserError::Protocol("IndexedDB collector returned no databases".into())
+            })?;
+        Ok(databases.clone())
+    }
+
+    /// Replace this origin's IndexedDB with Playwright's snapshot.
+    async fn restore_indexed_db(&self, databases: &[Value]) -> Result<(), BrowserError> {
+        if databases.is_empty() {
+            return Ok(());
+        }
+        let payload = Value::Array(databases.to_vec());
+        let outcome = self
+            .evaluate_expression(state::INDEXED_DB_RESTORE_SCRIPT, Some(&payload), true)
+            .await?;
+        match outcome.as_str() {
+            None => Ok(()),
+            Some(message) => Err(BrowserError::InvalidArgument(message.to_owned())),
+        }
     }
 
     async fn get_local_storage(&self, key: &str) -> Result<Vec<LocalStorageItem>, BrowserError> {
@@ -2286,7 +2445,7 @@ impl BrowserPage {
             .get("entries")
             .and_then(Value::as_array)
             .ok_or_else(|| BrowserError::Protocol("DOMStorage returned no entries array".into()))?;
-        if entries.len() > 4096 {
+        if entries.len() > MAX_LOCAL_STORAGE_ITEMS {
             return Err(BrowserError::InvalidArgument(
                 "too many localStorage items".into(),
             ));
@@ -3375,122 +3534,6 @@ mod cdp_endpoint_tests {
         assert!(check_cdp_endpoint("ws://10.0.0.5:9222/devtools/browser/x", allow).is_ok());
         assert!(check_cdp_endpoint("ws://10.0.0.6:9222/devtools/browser/x", allow).is_err());
         assert!(check_cdp_endpoint("ws://evil.browser.example/x", allow).is_err());
-    }
-}
-
-#[cfg(test)]
-mod state_file_tests {
-    use super::*;
-
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rs-state-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn invalid(result: Result<BrowserState, BrowserError>) -> String {
-        match result {
-            Err(BrowserError::InvalidArgument(message)) => message,
-            other => panic!("expected InvalidArgument, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn malicious_state_files_are_refused() {
-        let dir = dir("read");
-        let valid = dir.join("ok.json");
-        std::fs::write(
-            &valid,
-            r#"{"version":1,"cookies":[{"name":"a","value":"b"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(read_state_file(&valid).await.unwrap().cookies.len(), 1);
-
-        // Oversized (sparse file, no 4 MiB write needed).
-        let big = dir.join("big.json");
-        std::fs::File::create(&big)
-            .unwrap()
-            .set_len(MAX_STATE_BYTES as u64 + 1)
-            .unwrap();
-        assert!(invalid(read_state_file(&big).await).contains("4 MiB"));
-        // Deep nesting is a JSON error, not a stack overflow.
-        let deep = dir.join("deep.json");
-        std::fs::write(
-            &deep,
-            format!(
-                r#"{{"version":1,"cookies":{}{}}}"#,
-                "[".repeat(100_000),
-                "]".repeat(100_000)
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            invalid(read_state_file(&deep).await),
-            "invalid browser state JSON"
-        );
-        // Wrong schema, garbage and IndexedDB payloads.
-        for (name, body, message) in [
-            (
-                "schema.json",
-                r#"{"version":"x","cookies":{}}"#,
-                "invalid browser state JSON",
-            ),
-            (
-                "garbage.json",
-                "\u{0}not json",
-                "invalid browser state JSON",
-            ),
-            (
-                "idb.json",
-                r#"{"version":2,"cookies":[],"origins":[{"origin":"https://a","indexedDB":[]}]}"#,
-                "IndexedDB state is unsupported",
-            ),
-        ] {
-            let path = dir.join(name);
-            std::fs::write(&path, body).unwrap();
-            assert_eq!(invalid(read_state_file(&path).await), message, "{name}");
-        }
-        // Directories and symlinks (even to a valid state) are refused.
-        assert!(invalid(read_state_file(&dir).await).contains("regular file"));
-        #[cfg(unix)]
-        {
-            let link = dir.join("link.json");
-            std::os::unix::fs::symlink(&valid, &link).unwrap();
-            assert!(invalid(read_state_file(&link).await).contains("regular file"));
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn state_writes_are_private_and_never_overwrite_or_follow_links() {
-        let dir = dir("write");
-        let state = BrowserState {
-            version: 1,
-            cookies: vec![serde_json::json!({"name":"sid","value":"secret"})],
-            origins: Vec::new(),
-        };
-        let path = dir.join("s.json");
-        write_state_file(&path, &state).await.unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        // Existing file: refused, content unchanged.
-        assert!(write_state_file(&path, &state).await.is_err());
-        assert_eq!(read_state_file(&path).await.unwrap(), state);
-        #[cfg(unix)]
-        {
-            // A dangling symlink pointing outside: refused, target not created.
-            let target = dir.join("outside-target");
-            let link = dir.join("link.json");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(write_state_file(&link, &state).await.is_err());
-            assert!(!target.exists());
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

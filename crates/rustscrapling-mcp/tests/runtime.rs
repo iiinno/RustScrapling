@@ -344,7 +344,7 @@ async fn browser_get_and_session_if_chrome_is_available() {
     assert_eq!(saved.is_error, Some(false), "{saved:?}");
     assert_eq!(
         saved.structured_content.as_ref().unwrap()["contents"],
-        "cookies_and_active_origin_local_storage"
+        "playwright_storage_state"
     );
     let content = std::fs::read_to_string(dir.join("login.json")).unwrap();
     assert!(content.contains("mcp_session"));
