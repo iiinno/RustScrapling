@@ -124,7 +124,7 @@ fn a_valid_init_script_reaches_the_browser_launch() {
     std::fs::remove_file(&path).ok();
     assert!(!output.status.success());
     let error = envelope(&output.stderr);
-    assert_eq!(error["error"]["kind"], "browser", "{error}");
+    assert_eq!(error["error"]["kind"], "transport", "{error}");
     let message = error["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("Chrome executable not found"), "{error}");
 }

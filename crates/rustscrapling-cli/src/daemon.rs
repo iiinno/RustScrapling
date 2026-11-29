@@ -61,14 +61,23 @@ pub(crate) fn typed_error(err: &DaemonError) -> String {
     // typed kind and fixed hint, but never echo untrusted upstream text.
     let hint = match err.kind.as_str() {
         "unauthorized" => "Check the daemon state file and its access permissions",
-        "timeout" | "io" => "Check whether the local daemon is still running",
+        "timeout" | "stage_timeout" | "io" => "Check whether the local daemon is still running",
         "invalid_request" => "Check the requested URL and HTTP method",
-        "blocked" => "Try the browser acquisition tier",
-        "browser_unavailable" | "browser" => "Configure a compatible Chrome browser",
+        "blocked" | "source_refused" => "Respect the source access restrictions",
+        "unavailable" | "browser_unavailable" | "browser" => {
+            "Configure a compatible Chrome browser"
+        }
+        "empty" | "needs_rendering" => "Use a browser tier or inspect the source content",
+        "decode_failed" => "Inspect the declared charset",
+        "source_http" | "http_status" => "Inspect the HTTP status and response body",
         "state" | "permission" => "Check the private state file and directory",
         _ => "Check daemon configuration or use daemon status",
     };
-    json!({"schema_version":1,"error":{"kind":err.kind,"message":format!("daemon {}",err.kind),"hint":hint}}).to_string()
+    let mut document = json!({"schema_version":1,"error":{"kind":err.kind,"message":format!("daemon {}",err.kind),"hint":hint}});
+    if let Some(status) = err.status {
+        document["error"]["status"] = json!(status);
+    }
+    document.to_string()
 }
 
 pub fn run(args: DaemonArgs) -> Result<(), String> {

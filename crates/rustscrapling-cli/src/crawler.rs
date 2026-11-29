@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
-use rustscrapling_http::{decode_body, HttpClient, HttpOptions};
+use rustscrapling_http::{HttpClient, HttpOptions};
 use rustscrapling_spider::{
     crawl, CrawlItem, CrawlSpec, CrawlTemplate, FetchFuture, FetchPage, Fetcher,
 };
@@ -54,8 +54,9 @@ impl Fetcher for HttpBackend {
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
-            let (body, _charset) =
-                decode_body(&response.headers, &response.body, &response.final_url);
+            let body = rustscrapling_fetch::ContentInput::from(&response)
+                .decode_source()
+                .map_err(|error| format!("{}: {}", error.kind.as_str(), error.message))?;
             Ok(FetchPage {
                 headers: Default::default(),
                 status: response.status,

@@ -15,8 +15,10 @@ use rustscrapling_daemon::{
     FetchTier as DaemonTier,
 };
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
-use rustscrapling_fetch::{FetchOptions as FetchPolicy, FetchTier, Fetcher};
-use rustscrapling_http::{decode_body, HttpClient, HttpOptions, HttpRequest, Protocol};
+use rustscrapling_fetch::{
+    ContentInput, FetchError, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+};
+use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -137,10 +139,21 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
 }
 
 fn error(kind: &str, description: &str, hint: &str) -> String {
-    json!({ "schema_version": 1, "error": {
+    failure(kind, description, hint, None)
+}
+
+fn failure(kind: &str, description: &str, hint: &str, status: Option<u16>) -> String {
+    let mut document = json!({ "schema_version": 1, "error": {
         "kind": kind, "message": description, "hint": hint
-    }})
-    .to_string()
+    }});
+    if let Some(status) = status {
+        document["error"]["status"] = json!(status);
+    }
+    document.to_string()
+}
+
+fn fetch_error(err: FetchError) -> String {
+    failure(err.kind.as_str(), &err.message, &err.hint, err.status)
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot
@@ -241,39 +254,11 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             error(err.kind.as_str(), &err.message, hint)
         })
     })?;
-    if let Some(kind) = response.status_error_kind() {
-        return Err(error(
-            kind.as_str(),
-            &format!("HTTP {}", response.status),
-            "Try the browser acquisition tier when this is a bot challenge",
-        ));
-    }
-    let content_type = response
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, value)| value.to_ascii_lowercase())
-        .unwrap_or_default();
-    let (decoded, _charset) = decode_body(&response.headers, &response.body, &response.final_url);
-    let html = content_type.contains("html")
-        || decoded.trim_start().starts_with("<!doctype html")
-        || decoded.trim_start().starts_with("<html");
-    let extracted = if html {
-        Some(
-            extract(
-                &decoded,
-                ExtractOptions {
-                    page_url: Some(&response.final_url),
-                    query: options.query.as_deref(),
-                },
-            )
-            .map_err(|msg| error("parse", &msg, "Use --format text to inspect the source"))?,
-        )
-    } else {
-        None
-    };
-    let document = response_document(&response, &decoded, extracted.as_ref());
-    emit_output(document, options, extracted.as_ref())
+    let decoded = ContentInput::from(&response)
+        .extract(options.query.as_deref())
+        .map_err(fetch_error)?;
+    let document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    emit_output(document, options, decoded.extracted.as_ref())
 }
 
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
@@ -329,49 +314,11 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         if let Some(lane) = lane {
             lane.shutdown().await;
         }
-        outcome.map_err(|e| {
-            error(
-                &format!("{:?}", e.kind).to_ascii_lowercase(),
-                &e.message,
-                &e.hint,
-            )
-        })
+        outcome.map_err(fetch_error)
     })?;
-    if !response.success() {
-        return Err(error(
-            if response.blocked() {
-                "blocked"
-            } else {
-                "http_status"
-            },
-            &format!("HTTP {}", response.status),
-            "Use another acquisition tier or inspect the URL",
-        ));
-    }
-    let (decoded, _charset) = response.text();
-    let content_type = response
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.as_str())
-        .unwrap_or_default();
-    let html = content_type.contains("html")
-        || decoded.trim_start().starts_with("<!doctype html")
-        || decoded.trim_start().starts_with("<html");
-    let extracted = if html {
-        Some(
-            extract(
-                &decoded,
-                ExtractOptions {
-                    page_url: Some(&response.final_url),
-                    query: options.query.as_deref(),
-                },
-            )
-            .map_err(|e| error("parse", &e, "Inspect the page's HTML"))?,
-        )
-    } else {
-        None
-    };
+    let decoded = ContentInput::from(&response)
+        .extract(options.query.as_deref())
+        .map_err(fetch_error)?;
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,
@@ -381,9 +328,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         attempts: 1,
         http3_attempted: false,
     };
-    let mut document = response_document(&proxy, &decoded, extracted.as_ref());
+    let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
-    emit_output(document, options, extracted.as_ref())
+    emit_output(document, options, decoded.extracted.as_ref())
 }
 
 /// Accept a local file (or stdin) without a network round-trip, while
