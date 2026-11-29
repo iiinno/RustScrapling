@@ -6,8 +6,11 @@
 //! the marker.
 
 use futures_util::{SinkExt, StreamExt};
-use rustscrapling_browser::{BrowserClient, LaunchOptions, ProxyAuth};
+use rustscrapling_browser::{
+    AddressPolicy, BrowserClient, BrowserError, LaunchOptions, NetGuard, ProxyAuth,
+};
 use serde_json::{json, Value};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -332,4 +335,105 @@ async fn resource_blocking_and_proxy_auth_share_one_fetch_enable() {
     // The credentials are never touched by either switch.
     assert!(find(&log, "Fetch.continueWithAuth").is_empty());
     let _ = page.close().await;
+}
+
+fn loopback_policy() -> Arc<dyn AddressPolicy> {
+    Arc::new(|address: IpAddr| address.is_loopback())
+}
+
+/// D-027: the guard is the browser's only egress and needs no credential. A
+/// launch that carries both is refused with a typed error instead of holding a
+/// credential that would open a second egress the guard cannot police.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_guard_refuses_proxy_credentials() {
+    let mut launch = LaunchOptions::new(std::env::current_exe().unwrap());
+    launch.proxy = Some("http://127.0.0.1:3128".to_owned());
+    launch.proxy_auth = Some(ProxyAuth::new(USER, MARKER));
+    launch.net_guard = Some(NetGuard::new(loopback_policy()));
+    // `BrowserClient` is not `Debug`, so the refusal is matched, not unwrapped.
+    let error = match BrowserClient::launch(launch).await {
+        Ok(_) => panic!("a destination guard was launched with proxy credentials"),
+        Err(error) => error,
+    };
+    match &error {
+        BrowserError::InvalidArgument(message) => assert_eq!(
+            message,
+            "a destination guard cannot be combined with a proxy credential"
+        ),
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+    // The refusal must not echo the credential it refused.
+    assert!(!error.to_string().contains(MARKER), "{error}");
+}
+
+/// D-027: a guarded launch never turns the `Fetch` domain on. Credentials are
+/// refused with the guard, resource blocking is off and no local-document page
+/// is opened, so the CDP log may not contain a single `Fetch.` command. The
+/// launch runs against a stand-in binary that only publishes the CDP endpoint,
+/// so the guard path is exercised without a browser.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_launch_never_enables_the_fetch_domain() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let (ready_tx, _ready_rx) = mpsc::unbounded_channel();
+    let endpoint = mock_cdp(None, false, log.clone(), ready_tx).await;
+    let port = endpoint
+        .rsplit(':')
+        .next()
+        .expect("the mock endpoint ends with its port")
+        .to_owned();
+
+    let dir =
+        std::env::temp_dir().join(format!("rustscrapling-guard-launch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let argv_log = dir.join("argv");
+    let fake_chrome = dir.join("fake-chrome.sh");
+    std::fs::write(
+        &fake_chrome,
+        format!(
+            "#!/bin/sh\n\
+             profile=\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in --user-data-dir=*) profile=\"${{arg#--user-data-dir=}}\" ;; esac\n\
+             done\n\
+             printf '%s\\n' \"$@\" > '{argv}'\n\
+             printf '{port}\\n/devtools/browser/fake\\n' > \"$profile/DevToolsActivePort\"\n\
+             exec sleep 60\n",
+            argv = argv_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_chrome, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut launch = LaunchOptions::new(&fake_chrome);
+    launch.headless = true;
+    launch.net_guard = Some(NetGuard::new(loopback_policy()));
+    let client = BrowserClient::launch(launch).await.expect("guarded launch");
+    let guard = client
+        .net_guard_address()
+        .expect("the guard proxy is running");
+    let page = client.open_page(false).await.unwrap();
+
+    // The guard's switches come last, so its loopback proxy is the browser's
+    // only egress.
+    let argv = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(argv.contains(&format!("--proxy-server={guard}")), "{argv}");
+    assert!(argv.contains("--proxy-bypass-list=<-loopback>"), "{argv}");
+    assert!(argv.contains("--disable-quic"), "{argv}");
+
+    // And no command asked the browser to intercept anything.
+    let methods = methods(&log);
+    assert!(
+        !methods.iter().any(|method| method.starts_with("Fetch.")),
+        "{methods:?}"
+    );
+    let history = client.commands().await.join("\n");
+    assert!(!history.contains("Fetch."), "{history}");
+
+    let _ = page.close().await;
+    let _ = client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

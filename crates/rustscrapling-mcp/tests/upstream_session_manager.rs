@@ -511,14 +511,35 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
 }
 
 /// A page that only renders, so the test seeds localStorage and IndexedDB
-/// through the explicit evaluation entry point.
-async fn serve_plain_state_page() -> u16 {
-    const BODY: &str =
-        r#"<!doctype html><html><body><main><h1>State page</h1></main></body></html>"#;
+/// through the explicit evaluation entry point. Every accepted connection is
+/// counted: a local-document tab that reached this server for anything but the
+/// page itself would show up as an extra hit.
+struct StatePage {
+    port: u16,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StatePage {
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+async fn serve_plain_state_page() -> StatePage {
+    // The favicon is a `data:` URL so the page asks for nothing else: every
+    // accepted connection then comes from a request the test itself makes.
+    const BODY: &str = r#"<!doctype html><html><head><link rel="icon" href="data:,"></head><body><main><h1>State page</h1></main></body></html>"#;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&hits);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 8192];
                 let _ = stream.read(&mut buffer).await;
@@ -530,7 +551,7 @@ async fn serve_plain_state_page() -> u16 {
             });
         }
     });
-    port
+    StatePage { port, hits }
 }
 
 /// Two origins and IndexedDB on a real Chrome: `save` writes every visited
@@ -544,10 +565,12 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
         return;
     };
     let _state_dir_guard = STATE_DIR_LOCK.lock().await;
-    let first_port = serve_plain_state_page().await;
-    let second_port = serve_plain_state_page().await;
-    let first_origin = format!("http://127.0.0.1:{first_port}");
-    let second_origin = format!("http://127.0.0.1:{second_port}");
+    let first = serve_plain_state_page().await;
+    let second = serve_plain_state_page().await;
+    let first_port = first.port;
+    let second_port = second.port;
+    let first_origin = first.origin();
+    let second_origin = second.origin();
     let dir = state_dir("multi");
     let file = dir.join("multi.json");
     let _ = std::fs::remove_dir_all(&dir);
@@ -613,6 +636,13 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
         assert!(text(&seeded).contains(marker), "{}", text(&seeded));
     }
 
+    // M-2: saving and restoring must not touch the network. Both fixtures
+    // count every accepted connection, and the local-document tabs answer
+    // their documents from memory and abort everything else, so the count may
+    // not move from here through `save_state` and the restore session's
+    // `load_state`. A restore that navigated (or fetched a subresource) would
+    // be one more hit per origin.
+    let hits_after_seeding = (first.hits(), second.hits());
     let saved = call(
         &handler,
         "browser_save_state",
@@ -620,6 +650,11 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
     )
     .await;
     assert_eq!(saved.is_error, Some(false), "{saved:?}");
+    assert_eq!(
+        (first.hits(), second.hits()),
+        hits_after_seeding,
+        "browser_save_state reached the network"
+    );
     let saved_state = saved.structured_content.unwrap();
     assert_eq!(saved_state["origins"], 2, "{saved_state}");
     let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -670,6 +705,11 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
     .await;
     assert_eq!(loaded.is_error, Some(false), "{loaded:?}");
     assert_eq!(loaded.structured_content.unwrap()["origins"], 2);
+    assert_eq!(
+        (first.hits(), second.hits()),
+        hits_after_seeding,
+        "browser_load_state reached the network"
+    );
     for (port, marker) in [(first_port, "first-token"), (second_port, "second-token")] {
         let fetched = call(
             &handler,
