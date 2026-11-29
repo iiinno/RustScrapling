@@ -1,0 +1,25 @@
+name: probe b reusable call
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  first:
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "1"
+      total: "3"
+      segment_seconds: "300"
+      sample_seconds: "10"
+      restart_every: "5"
+  second:
+    needs: first
+    if: ${{ needs.first.result == 'success' }}
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "2"
+      previous_artifact: g10-chain-work-1
+      total: "3"
+      segment_seconds: "300"
+      sample_seconds: "10"
+      restart_every: "5"

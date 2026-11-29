@@ -1,0 +1,43 @@
+name: probe a dispatch shape
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "x"
+        type: choice
+        options: ["smoke", "full"]
+        default: "smoke"
+      reason:
+        description: "x"
+        type: string
+        required: false
+        default: ""
+concurrency:
+  group: probe-a-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      segments: ${{ steps.plan.outputs.segments }}
+    steps:
+      - name: plan
+        id: plan
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: echo "segments=3" >> "$GITHUB_OUTPUT"
+  collect:
+    needs: [preflight]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: probe-*
+          path: segments
+      - name: report
+        run: echo done
