@@ -78,14 +78,7 @@ jobs:
           test -n "$bin"
           "$bin" --version
           echo "RUSTSCRAPLING_OBSCURA_PATH=$bin" >> "$GITHUB_ENV"
-      - name: Diagnose browser navigation (Chrome)
-        if: inputs.diagnose != ''
-        run: >
-          python3 bench/diagnose_browser.py --trace
-          --rust target/release/rustscrapling
-          --chrome /usr/bin/google-chrome
-          --urls "${{ inputs.diagnose }}"
-      - name: Diagnose browser navigation (Obscura)
+      - name: Diagnose browser navigation (Chrome, then Obscura)
         if: inputs.diagnose != ''
         run: >
           python3 bench/diagnose_browser.py --trace
