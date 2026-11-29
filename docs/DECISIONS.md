@@ -345,3 +345,18 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - staticは`flask.palletsprojects.com`がRust HTTPクライアントに429を返す回があり（本家curl_cffiは200）、同一SHAでも116/117と117/117の幅がある。HTTP fingerprintの差で、今回の対象外。
   - `allowed_for_testing=false`の59件は所有者判断のため除外（`--include-restricted`は未実行）。
 - 戻し方：`raw_within`と`navigation_command_budget`の利用、`navigate_once`のlifecycle commitとreadyStateポーリング、`BrowserLadder`と`fallback_note`、`bench/compare_corpus.py`のfallback分岐と`--chrome`、`bench/diagnose_browser.py --trace`、`g04-corpus.yml`のObscura診断ステップをそれぞれ外す。
+
+## G-11残余の承認とG-01対象外判断、G-12実機テスト承認（所有者委任、2026-11-30）
+
+所有者から本スレッドで「判断はあなたが行き、目標を達成してください」と委任されたため、以下を判断・記録する。対象SHA `5891eff`、CI run `46213789735`。
+
+1. **G-11残余3項目は承認（解消不要と判断）**。3項目とも`docs/THREAT_MODEL.md`に範囲明記済み（該当行: 87・91・94〜96）。
+   - ヒューリスティック秘匿の限界: 機械的に伏せられる範囲（URL query・既知キー名）の回帰テストは揃っており、アプリ固有の秘密を完全に伏せることはいかなる実装でも不可能。記載範囲を受け入れる。
+   - 運用者が環境変数で設定したproxy利用時のプロキシ側解決: 運用者設定のproxyは呼び出し元の入力ではなく信頼境界であり、固定表（pin）の保証はproxyの接続先までで十分。
+   - TLSトンネル内の同一オリジン通信: `CONNECT`時点でオリジン検査は完了しており、同一接続先内で何を取得するかはブラウザとサーバの責務（D-027の設計どおり）。
+2. **G-01のunsupportedのうち次は対象外（Plan 1.2準拠）と判断**。
+   - `TextHandler.format`/`format_map`: Pythonのformat-specミニ言語の完全再実装はスクレイピングライブラリの守備範囲を超える。型付き`TextError::Unsupported`が成功を装わない規約に合う。Plan 1.2の「対象外はDECISIONSに明記」に従う。
+   - `StealthyFetcher.__init__`/`configure`/`display_config`: 上流の`__init__`は非推奨no-op、`configure`/`display_config`はPythonクラス変数の実行時書き換え。Rustは呼び出しごとの引数で同等の意味を提供し、Pythonクラス構文そのものはPlan 1.2の対象外。
+   - `scrapling.integrations.scrapy.scrapling_response`: Plan 1.2が`integrations/scrapy.py`のScrapy接続を明示的に対象外としている。
+3. **G-12のignored 8件（実Chrome opt-in）は承認**。同一SHA `5891eff`のCIで、Rust/Ubuntuジョブでignoredになる実Chromeテストは「Real Chrome E2E / localhost only」ジョブ（6テスト ok）と「Chrome for Testing 155/156 matrix」ジョブ（`browser-ignored` passed=6、`mcp-session-reuse-headless/headed`、`cli-shell-fetch`、`cli-extract-fetch`、CfT 155と156の両方）で実行・合格している（run `46213789735`）。単体ジョブでの意図的skipはこの実行経路をもって承認する。
+4. **残るunsupported 5件の扱い**。`Selector.prettify`・`Response.prettify`・`Selector.save`は実装可能なので担当を割り当てた。`driven_browser_version`・`get_os_name`はRustの決定的fingerprint表（同一seedで同一identity）が上流の目的を満たすため、決定性の試験を添えてverifiedへ昇格させる（次波）。
