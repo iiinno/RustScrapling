@@ -115,9 +115,14 @@ fn chrome_binary() -> Option<PathBuf> {
 }
 
 fn targets_path() -> PathBuf {
-    env_path("RUSTSCRAPLING_EXTERNAL_DETECTION_TARGETS").unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/bot_detection_targets.json")
-    })
+    // cargo test の作業ディレクトリはクレート直下なので、相対パスは
+    // ワークスペースのルート（このクレートの 2 つ上）から解決する。
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    match env_path("RUSTSCRAPLING_EXTERNAL_DETECTION_TARGETS") {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => root.join(path),
+        None => root.join("bench/bot_detection_targets.json"),
+    }
 }
 
 fn unix_seconds() -> u64 {
