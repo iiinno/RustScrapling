@@ -12,9 +12,18 @@
         "crates/rustscrapling-browser/tests/ad_domains.rs::block_ads_unions_the_caller_list_with_the_builtin_domains",
         "crates/rustscrapling-browser/tests/additional_args_mock.rs::every_supported_option_reaches_the_page",
         "crates/rustscrapling-browser/tests/additional_args_mock.rs::unsupported_options_are_refused_before_anything_is_applied",
-        "crates/rustscrapling-browser/src/lib.rs::the_record_cap_follows_max_recorded_requests"
+        "crates/rustscrapling-browser/src/lib.rs::the_record_cap_follows_max_recorded_requests",
+        "crates/rustscrapling-browser/src/init_script.rs::a_missing_path_names_itself",
+        "crates/rustscrapling-browser/src/init_script.rs::a_relative_path_is_refused_even_when_it_exists",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::the_script_is_registered_on_every_page",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::a_session_without_a_script_registers_nothing",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::a_refused_registration_is_reported_with_the_option_name",
+        "crates/rustscrapling-browser/tests/init_script_chrome_e2e.rs::the_init_script_runs_before_every_document",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::init_script_runs_before_every_document",
+        "crates/rustscrapling-mcp/tests/init_script_backend.rs::browser_open_registers_the_configured_script",
+        "crates/rustscrapling-cli/tests/init_script_command.rs::extract_fetch_runs_the_init_script_before_the_page_scripts"
       ],
-      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。`block_ads` は本家と同じく利用者の `blocked_domains` と組み込み広告ドメイン表の和を取る(`resolve_blocked_domains`)。`record_requests`/`max_recorded_requests` は `capture_network`(取得の有無)と `max_recorded_requests`(既定1000、0は型付きエラー)に対応する。`additional_args` は Playwright のコンテキストオプションのうち CDP で表現できる13キーだけを `parse_additional_args` が受理し、残りは `AdditionalArgsError::Unsupported`(ブラウザ層)で名前付きに拒否する。MCP の `additional_args` 引数の配線は別担当。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、`init_script`=W3実装予定(実装までGA判定はしない)。"
+      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。`block_ads` は本家と同じく利用者の `blocked_domains` と組み込み広告ドメイン表の和を取る(`resolve_blocked_domains`)。`record_requests`/`max_recorded_requests` は `capture_network`(取得の有無)と `max_recorded_requests`(既定1000、0は型付きエラー)に対応する。`additional_args` は Playwright のコンテキストオプションのうち CDP で表現できる13キーだけを `parse_additional_args` が受理し、残りは `AdditionalArgsError::Unsupported`(ブラウザ層)で名前付きに拒否する。MCP の `additional_args` 引数の配線は別担当。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、 `init_script`=`InitScript`（上流`_is_invalid_file_path`と同じ順序・文言で存在/ファイル種別/絶対パスを検証して一度だけ読み、失敗は`invalid_arguments`）で受け取り、`LaunchOptions.init_script`/`ObscuraOptions.init_script`/`BrowserClient::with_init_script`から起動時に渡す。適用は`BrowserClient::open_page`がCDP `Page.addScriptToEvaluateOnNewDocument`をページ作成時に1回送る形で、以後の全ナビゲーションの文書スクリプトより先に走る（Chrome・Obscura v0.2.7とも実装あり）。拒否は`Protocol`にコマンド名を入れて返し、半端なページは閉じる。MCPの引数には無い（上流`StealthFetchParams`にフィールドが無い）ため、MCP実行器ではサーバ起動設定`RuntimeBackend::with_init_script`、CLIでは`extract fetch --init-script`と`fetch|stealth|auto --init-script`として公開する。"
     },
     {
       "kind": "method",
@@ -48,9 +57,11 @@
       "rust": "PageSettings / LaunchOptions / ObscuraOptions(Rustは非同期実装のみ)",
       "tests": [
         "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream",
-        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page"
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::the_script_is_registered_on_every_page",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::init_script_runs_before_every_document"
       ],
-      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する（`block_ads`・`additional_args`・`max_recorded_requests` も同じ層）。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、`init_script`=W3実装予定(実装までGA判定はしない)。"
+      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する（`block_ads`・`additional_args`・`max_recorded_requests` も同じ層）。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、`init_script`=W3実装予定(実装までGA判定はしない)。 `init_script`の適用は`BrowserClient::open_page`の1経路のみ(同期/非同期の別実装なし)。"
     },
     {
       "kind": "method",
