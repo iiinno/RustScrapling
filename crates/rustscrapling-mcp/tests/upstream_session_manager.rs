@@ -511,12 +511,13 @@ async fn state_roundtrips_through_dom_storage_on_chrome() {
 }
 
 /// A page that only renders, so the test seeds localStorage and IndexedDB
-/// through the explicit evaluation entry point. Every accepted connection is
-/// counted: a local-document tab that reached this server for anything but the
-/// page itself would show up as an extra hit.
+/// through the explicit evaluation entry point. It records every accepted
+/// connection and every request line that arrived, so a local-document tab that
+/// asked this server for anything is visible as an extra request.
 struct StatePage {
     port: u16,
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl StatePage {
@@ -524,25 +525,40 @@ impl StatePage {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    fn hits(&self) -> usize {
+    fn connections(&self) -> usize {
         self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The request lines this server received, in arrival order.
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
 async fn serve_plain_state_page() -> StatePage {
-    // The favicon is a `data:` URL so the page asks for nothing else: every
-    // accepted connection then comes from a request the test itself makes.
+    // The favicon is a `data:` URL so the document asks for nothing else:
+    // every request line this server records then belongs to a navigation the
+    // test itself makes, and a local-document tab that transmitted anything
+    // is the only way an extra one can appear.
     const BODY: &str = r#"<!doctype html><html><head><link rel="icon" href="data:,"></head><body><main><h1>State page</h1></main></body></html>"#;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&hits);
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorder = std::sync::Arc::clone(&requests);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let recorder = std::sync::Arc::clone(&recorder);
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 8192];
-                let _ = stream.read(&mut buffer).await;
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                if read > 0 {
+                    let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    recorder.lock().unwrap().push(line);
+                }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
                     BODY.len()
@@ -551,7 +567,11 @@ async fn serve_plain_state_page() -> StatePage {
             });
         }
     });
-    StatePage { port, hits }
+    StatePage {
+        port,
+        hits,
+        requests,
+    }
 }
 
 /// Two origins and IndexedDB on a real Chrome: `save` writes every visited
@@ -637,12 +657,12 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
     }
 
     // M-2: saving and restoring must not touch the network. Both fixtures
-    // count every accepted connection, and the local-document tabs answer
-    // their documents from memory and abort everything else, so the count may
-    // not move from here through `save_state` and the restore session's
-    // `load_state`. A restore that navigated (or fetched a subresource) would
-    // be one more hit per origin.
-    let hits_after_seeding = (first.hits(), second.hits());
+    // record every request line they receive, so a local-document tab that
+    // sent anything at all would show up here. The connection counts are
+    // reported only as context: Chrome may open a socket that never carries a
+    // request, which is not a transmission.
+    let requests_after_seeding = (first.requests(), second.requests());
+    let connections_after_seeding = (first.connections(), second.connections());
     let saved = call(
         &handler,
         "browser_save_state",
@@ -651,9 +671,11 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
     .await;
     assert_eq!(saved.is_error, Some(false), "{saved:?}");
     assert_eq!(
-        (first.hits(), second.hits()),
-        hits_after_seeding,
-        "browser_save_state reached the network"
+        (first.requests(), second.requests()),
+        requests_after_seeding,
+        "browser_save_state sent a request (connections {:?} -> {:?})",
+        connections_after_seeding,
+        (first.connections(), second.connections())
     );
     let saved_state = saved.structured_content.unwrap();
     assert_eq!(saved_state["origins"], 2, "{saved_state}");
@@ -706,9 +728,11 @@ async fn state_restores_multiple_origins_and_indexed_db_on_chrome() {
     assert_eq!(loaded.is_error, Some(false), "{loaded:?}");
     assert_eq!(loaded.structured_content.unwrap()["origins"], 2);
     assert_eq!(
-        (first.hits(), second.hits()),
-        hits_after_seeding,
-        "browser_load_state reached the network"
+        (first.requests(), second.requests()),
+        requests_after_seeding,
+        "browser_load_state sent a request (connections {:?} -> {:?})",
+        connections_after_seeding,
+        (first.connections(), second.connections())
     );
     for (port, marker) in [(first_port, "first-token"), (second_port, "second-token")] {
         let fetched = call(
