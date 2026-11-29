@@ -10055,7 +10055,14 @@
       "id": "scrapling.engines._browsers._validators.validate_fetch",
       "line": 179,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-mcp",
+          "line": 234,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-mcp/src/validate.rs"
+        }
+      ],
       "source": "scrapling/engines/_browsers/_validators.py",
       "status": "unverified",
       "test_ids": []
@@ -10065,7 +10072,14 @@
       "id": "scrapling.engines._browsers._validators.validate",
       "line": 242,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-mcp",
+          "line": 213,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-mcp/src/validate.rs"
+        }
+      ],
       "source": "scrapling/engines/_browsers/_validators.py",
       "status": "unverified",
       "test_ids": []
@@ -10075,7 +10089,14 @@
       "id": "scrapling.engines._browsers._validators.validate",
       "line": 246,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-mcp",
+          "line": 213,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-mcp/src/validate.rs"
+        }
+      ],
       "source": "scrapling/engines/_browsers/_validators.py",
       "status": "unverified",
       "test_ids": []
@@ -10085,7 +10106,14 @@
       "id": "scrapling.engines._browsers._validators.validate",
       "line": 249,
       "rust_entrypoint": null,
-      "same_name_candidates": [],
+      "same_name_candidates": [
+        {
+          "crate": "rustscrapling-mcp",
+          "line": 213,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-mcp/src/validate.rs"
+        }
+      ],
       "source": "scrapling/engines/_browsers/_validators.py",
       "status": "unverified",
       "test_ids": []
@@ -10221,7 +10249,7 @@
       "test_ids": []
     }
   ],
-  "rust_backend_sha256": "c0536cd41a00c7bfac85a2acc8fc589a970a6681b1f1bed26ecd4fc3d5fe2133",
+  "rust_backend_sha256": "a54539f088c16ef56d8e185cbae11982c16c7cf1576bf235410425623969a0e7",
   "rust_catalog_sha256": "e0eebf4fc8388e22903f11a0963b0bdd09b6dd6f91f3f1b5972b1fd35fbbca3c",
   "schema_version": 1,
   "unrecognized_executor_action_branches": [],
