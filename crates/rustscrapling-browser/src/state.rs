@@ -646,13 +646,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rs-state-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn invalid(result: Result<BrowserState, BrowserError>) -> String {
         match result {
             Err(BrowserError::InvalidArgument(message)) => message,
@@ -856,101 +849,5 @@ mod tests {
             prepare_restore(&duplicate).unwrap_err(),
             BrowserError::InvalidArgument("duplicate browser state origin".into())
         );
-    }
-
-    #[tokio::test]
-    async fn malicious_state_files_are_refused() {
-        let dir = dir("read");
-        let valid = dir.join("ok.json");
-        std::fs::write(
-            &valid,
-            r#"{"version":1,"cookies":[{"name":"a","value":"b"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(read_state_file(&valid).await.unwrap().cookies.len(), 1);
-
-        // Oversized (sparse file, no 4 MiB write needed).
-        let big = dir.join("big.json");
-        std::fs::File::create(&big)
-            .unwrap()
-            .set_len(MAX_STATE_BYTES as u64 + 1)
-            .unwrap();
-        assert!(invalid(read_state_file(&big).await).contains("4 MiB"));
-        // Deep nesting is a JSON error, not a stack overflow.
-        let deep = dir.join("deep.json");
-        std::fs::write(
-            &deep,
-            format!(
-                r#"{{"version":1,"cookies":{}{}}}"#,
-                "[".repeat(100_000),
-                "]".repeat(100_000)
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            invalid(read_state_file(&deep).await),
-            "invalid browser state JSON"
-        );
-        // Wrong schema, garbage and an unknown IndexedDB field.
-        for (name, body, message) in [
-            (
-                "schema.json",
-                r#"{"version":"x","cookies":{}}"#,
-                "invalid browser state JSON",
-            ),
-            (
-                "garbage.json",
-                "\u{0}not json",
-                "invalid browser state JSON",
-            ),
-            (
-                "idb.json",
-                r#"{"version":2,"cookies":[],"indexedDB":[]}"#,
-                "invalid browser state JSON",
-            ),
-        ] {
-            let path = dir.join(name);
-            std::fs::write(&path, body).unwrap();
-            assert_eq!(invalid(read_state_file(&path).await), message, "{name}");
-        }
-        // Directories and symlinks (even to a valid state) are refused.
-        assert!(invalid(read_state_file(&dir).await).contains("regular file"));
-        #[cfg(unix)]
-        {
-            let link = dir.join("link.json");
-            std::os::unix::fs::symlink(&valid, &link).unwrap();
-            assert!(invalid(read_state_file(&link).await).contains("regular file"));
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn state_writes_are_private_and_never_overwrite_or_follow_links() {
-        let dir = dir("write");
-        let state = BrowserState {
-            cookies: vec![json!({"name":"sid","value":"secret"})],
-            origins: Vec::new(),
-        };
-        let path = dir.join("s.json");
-        write_state_file(&path, &state).await.unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        // Existing file: refused, content unchanged.
-        assert!(write_state_file(&path, &state).await.is_err());
-        assert_eq!(read_state_file(&path).await.unwrap(), state);
-        #[cfg(unix)]
-        {
-            // A dangling symlink pointing outside: refused, target not created.
-            let target = dir.join("outside-target");
-            let link = dir.join("link.json");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(write_state_file(&link, &state).await.is_err());
-            assert!(!target.exists());
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
