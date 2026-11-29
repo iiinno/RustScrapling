@@ -264,6 +264,7 @@ use super::SpiderEvent;
 use super::SpiderOutput;
 use super::SpiderParser;
 use super::SpiderRequest;
+use super::{LogFormat, SpiderLogLevel, SpiderLogger};
 use regex::Regex;
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use serde_json::Value;
@@ -389,6 +390,9 @@ pub struct TemplateBase {
     stats: CrawlStats,
     warnings: Arc<Mutex<Vec<String>>>,
     log_counts: Arc<Mutex<BTreeMap<String, usize>>>,
+    /// 本家`self.logger`。コンソール(stderr)と`log_file`のハンドラを持ち、
+    /// `logging_level`未満の記録は捨てる。
+    logger: SpiderLogger,
     lifecycle: Arc<Mutex<Vec<String>>>,
     control: Arc<Mutex<Option<CrawlControl>>>,
     running: Arc<AtomicBool>,
@@ -401,6 +405,19 @@ impl TemplateBase {
         if name.trim().is_empty() {
             return Err("spider must have a name.".into());
         }
+        // 本家`Spider.__init__`: ロガー(コンソール+任意のファイル)を先に作り、
+        // 設定不正は生成時に型付きで返す。フォーマッタの`{spider_name}`と
+        // `%(...)s`は`LogFormat`が検証済み。
+        let format = LogFormat::new(
+            spec.logging_format.clone(),
+            spec.logging_date_format.clone(),
+        )?;
+        let logger = SpiderLogger::new(
+            name.clone(),
+            spec.logging_level,
+            format,
+            spec.log_file.as_deref(),
+        )?;
         let base = Self {
             name,
             spec,
@@ -409,6 +426,7 @@ impl TemplateBase {
             stats: CrawlStats::default(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             log_counts: Arc::new(Mutex::new(BTreeMap::new())),
+            logger,
             lifecycle: Arc::new(Mutex::new(Vec::new())),
             control: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(false)),
@@ -506,15 +524,26 @@ impl TemplateBase {
         self.callbacks.as_ref()
     }
 
-    /// 本家`logger.warning`相当。`LogCounterHandler`と同じくレベル別に数え、
-    /// 同じ文言を警告一覧にも残す。
-    pub fn warn(&self, message: impl Into<String>) {
-        self.record_log("warning");
-        lock(&self.warnings).push(message.into());
+    /// 本家`self.logger`。
+    pub fn logger(&self) -> &SpiderLogger {
+        &self.logger
     }
 
-    /// 本家`LogCounterHandler`: レベル別の件数を記録する。表示用のハンドラは
-    /// ロガー依存を増やさないため持たず、件数だけを本家と同じ形で残す。
+    /// 本家`logger.warning`相当。ロガーへ書き、`LogCounterHandler`と同じく
+    /// レベル別に数え、同じ文言を警告一覧にも残す。
+    pub fn warn(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.log(SpiderLogLevel::Warning, &message);
+        lock(&self.warnings).push(message);
+    }
+
+    /// 本家`self.logger.log(level, message)`: ロガーへ書き、件数を数える。
+    pub fn log(&self, level: SpiderLogLevel, message: &str) {
+        self.logger.log(level, message);
+        self.record_log(level.key());
+    }
+
+    /// 本家`LogCounterHandler`: レベル別の件数を記録する。
     pub fn record_log(&self, level: &str) {
         let counts = {
             let mut counts = lock(&self.log_counts);

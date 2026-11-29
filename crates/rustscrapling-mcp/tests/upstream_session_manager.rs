@@ -14,7 +14,8 @@
 use std::sync::Arc;
 
 use rustscrapling_mcp::{
-    AddOptions, RuntimeBackend, RustScraplingMcp, SessionManager, SessionManagerError,
+    AddOptions, RuntimeBackend, RustScraplingMcp, SessionLifecycle, SessionManager,
+    SessionManagerError,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -123,31 +124,72 @@ fn session_manager_registers_defaults_looks_up_and_pops() {
     assert_eq!(manager.session_ids(), ["alpha"]);
 }
 
-/// `SessionManager.start`: idempotent, and it leaves lazy registrations alone.
-/// Rust sessions are constructed running, so `started` is always empty and the
-/// lazy ones are the only observable effect.
+/// A session double whose `_is_alive` flips in `__aenter__`, like upstream's
+/// `FetcherSession`/`AsyncStealthySession`.
+#[derive(Default)]
+struct Probe {
+    alive: bool,
+    starts: usize,
+}
+
+impl SessionLifecycle for Probe {
+    fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.starts += 1;
+        self.alive = true;
+        Ok(())
+    }
+}
+
+/// `SessionManager.start`: idempotent, starts every non-lazy registration that
+/// is not alive, and leaves the lazy ones for their first request.
 #[test]
 fn session_manager_start_is_idempotent_and_defers_lazy_sessions() {
-    let mut manager: SessionManager<u32> = SessionManager::new();
-    manager.add("eager", 1, AddOptions::new()).unwrap();
-    manager.add("lazy", 2, AddOptions::new().lazy()).unwrap();
+    let mut manager: SessionManager<Probe> = SessionManager::new();
+    manager
+        .add("eager", Probe::default(), AddOptions::new())
+        .unwrap();
+    manager
+        .add("lazy", Probe::default(), AddOptions::new().lazy())
+        .unwrap();
+    manager
+        .add(
+            "running",
+            Probe {
+                alive: true,
+                starts: 0,
+            },
+            AddOptions::new(),
+        )
+        .unwrap();
     assert!(manager.is_lazy("lazy"));
     assert!(!manager.is_lazy("eager"));
     assert!(!manager.is_started());
 
-    let report = manager.start();
-    assert_eq!(report.started, Vec::<String>::new());
+    let report = manager.start().unwrap();
+    assert_eq!(report.started, ["eager"]);
     assert_eq!(report.deferred, ["lazy"]);
     assert!(manager.is_started());
+    assert_eq!(manager.get("eager").unwrap().starts, 1);
+    assert_eq!(manager.get("lazy").unwrap().starts, 0);
 
     // Upstream returns early when `_started` is already true.
-    let again = manager.start();
+    let again = manager.start().unwrap();
     assert!(again.started.is_empty());
     assert!(again.deferred.is_empty());
+    assert_eq!(manager.get("eager").unwrap().starts, 1);
+
+    // Upstream `fetch`: a lazy session starts on its first request, once.
+    assert_eq!(manager.start_lazy("lazy"), Ok(true));
+    assert_eq!(manager.get("lazy").unwrap().starts, 1);
+    assert_eq!(manager.start_lazy("lazy"), Ok(false));
 
     // close(): every registration is handed back and the registry is reset.
     let drained = manager.drain();
-    assert_eq!(drained.len(), 2);
+    assert_eq!(drained.len(), 3);
     assert!(manager.is_empty());
     assert!(!manager.is_started());
     assert!(!manager.is_lazy("lazy"));
@@ -156,7 +198,48 @@ fn session_manager_start_is_idempotent_and_defers_lazy_sessions() {
         Err(SessionManagerError::NoSessions)
     );
     // `_started = False` in close() means start() works again.
-    assert!(manager.start().started.is_empty());
+    assert!(manager.start().unwrap().started.is_empty());
+}
+
+/// `SessionManager.start` through the MCP backend: the backend creates a
+/// session's engine before registering it, so `start_sessions` starts nothing,
+/// defers nothing and is idempotent; `close_all_sessions` resets the flag.
+#[tokio::test]
+async fn start_sessions_reports_an_already_started_registry() {
+    let backend = Arc::new(RuntimeBackend::new());
+    let handler = RustScraplingMcp::with_backend(Arc::clone(&backend));
+    let opened = call(
+        &handler,
+        "open_request_session",
+        json!({ "session_id": "alpha" }),
+    )
+    .await;
+    assert_eq!(opened.is_error, Some(false), "{opened:?}");
+
+    let started = backend.start_sessions().await.expect("start sessions");
+    let started = started.structured_content.unwrap();
+    assert_eq!(started["started"], json!([]));
+    assert_eq!(started["deferred"], json!([]));
+    assert_eq!(started["is_started"], json!(true));
+
+    // Already started: nothing happens a second time.
+    let again = backend
+        .start_sessions()
+        .await
+        .expect("start sessions again");
+    assert_eq!(again.structured_content.unwrap()["started"], json!([]));
+
+    // close() resets `_started`, so the next start runs again.
+    backend.close_all_sessions().await.expect("close all");
+    let reopened = call(
+        &handler,
+        "open_request_session",
+        json!({ "session_id": "beta" }),
+    )
+    .await;
+    assert_eq!(reopened.is_error, Some(false), "{reopened:?}");
+    let restarted = backend.start_sessions().await.expect("restart after close");
+    assert_eq!(restarted.structured_content.unwrap()["started"], json!([]));
 }
 
 /// `SessionManager.close` through the MCP backend: `close_all_sessions` closes
