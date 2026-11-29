@@ -226,12 +226,28 @@
     {
       "kind": "method",
       "id": "Response.follow",
-      "level": "partial",
-      "rust": "rustscrapling_spider（Request未接続）",
+      "level": "verified",
+      "rust": "rustscrapling_fetch::response::Response::follow (FollowOptions/FollowRequest/RequestContext) + rustscrapling_spider::{SpiderRequest::follow_context, TryFrom<FollowRequest> for SpiderRequest, CrawlItem::response, SpiderParser::parse_response}",
       "tests": [
-        "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::navigation_matches_the_upstream_tests"
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_requires_a_request_context",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_does_not_inherit_method_or_payload",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_to_another_host_is_a_plain_get",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_keeps_explicit_overrides",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_drops_inherited_content_length",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_keeps_explicit_content_length",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_inherits_the_request_identity_and_merges_meta",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::follow_refuses_headers_that_are_not_a_mapping",
+        "crates/rustscrapling-fetch/tests/follow_parity.rs::the_referer_flow_reaches_the_server",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::follow_context_folds_headers_and_cookies_into_the_session_arguments",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::a_followed_request_is_a_plain_get_with_the_referer",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::explicit_follow_arguments_are_mapped_back_to_the_request_fields",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::a_form_body_from_follow_is_url_encoded_in_call_order",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::arguments_the_spider_cannot_model_are_refused",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::a_crawl_item_without_a_status_cannot_build_a_response",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::a_parser_follows_links_with_the_upstream_referer_flow",
+        "crates/rustscrapling-spider/tests/follow_parity.rs::the_request_context_is_reachable_from_the_crate_root"
       ],
-      "notes": "本家は spider の Request を生成する。URL 結合(urljoin)とリンク探索は到達できるが、session kwargs 継承・referer_flow・callback/priority の引き継ぎは spider クレートの Request 配線待ち(別作業)。"
+      "notes": "本家 custom.py:108 の follow は Request を返す（response.request 前提）。Rust は fetch 側の Response::follow が FollowRequest（url/sid/callback/priority/dont_filter/meta/session_kwargs）を返し、spider 側の TryFrom が SpiderRequest へ写す。継承は _NON_INHERITABLE_KWARGS(method/data/json/params/files/multipart) 以外の session kwargs のみで、継承した headers/extra_headers から content-length を除去、referer_flow は headers と extra_headers へ referer(self.url) を入れ google_search=False を立て、sid/callback/priority は空/None のときだけ引き継ぎ、meta は {**response.meta, **meta} でマージ、dont_filter は継承しない。response.request が無ければ本家 TypeError と同じ文言の型付きエラー。spider 側は headers/cookies/params/method/data/json を専用フィールドへ戻し、extra_headers/google_search/proxy/timeout/files/multipart は session_kwargs に残す（セッション対応 Fetcher が解釈、AutoFetcher は型付き拒否）。差: 継承した truthy な非マッピング headers は本家 AttributeError の代わりに typed エラー、follow の data= に配列・入れ子を渡した場合は変換時に typed エラー。engine は SpiderParser::parse_response(既定は parse) で生成元の要求を渡し、CrawlItem::response(origin) が上流 callback の入力を復元する。"
     },
     {
       "kind": "inherited_method",
