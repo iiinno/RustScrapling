@@ -324,6 +324,81 @@ fn cli_shell_runs_code_and_accepts_upstream_loglevels() {
 
 // ---------------------------------------------------------------- extract
 
+/// `%Y-%m-%d %H:%M:%S` for a Unix timestamp read as UTC. Kept here so the
+/// expectation does not come from the code under test.
+fn utc_stamp(seconds: i64) -> String {
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rest / 3_600,
+        (rest % 3_600) / 60,
+        rest % 60
+    )
+}
+
+/// Upstream `setup_logger()` formats `asctime` with `logging.Formatter`, which
+/// renders `record.created` through `time.localtime`; the offset therefore
+/// comes from the process's zone (`TZ` on Unix). Both cases use POSIX zone
+/// strings (`STDoffset`, no DST), so the expectation needs no zoneinfo data. A
+/// timestamp pinned to UTC cannot satisfy either zone.
+#[test]
+fn cli_logger_asctime_follows_the_process_time_zone() {
+    let base = serve_echo();
+    let dir = tempdir("asctime-tz");
+    let url = format!("{base}/echo");
+    for (tz, offset) in [("XXX-9", 9 * 3_600_i64), ("XXX+5", -5 * 3_600)] {
+        let out = dir.join(format!("asctime-{offset}.txt"));
+        let out_arg = out.to_str().expect("temporary path is UTF-8");
+        let url_arg: &str = &url;
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let output = Command::new(BIN)
+            .args(["extract", "get", url_arg, out_arg])
+            .env("NO_PROXY", "127.0.0.1")
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "TZ={tz}: {stderr}");
+        let stamp = stderr
+            .lines()
+            .find(|line| line.contains(" INFO: Content successfully saved to '"))
+            .and_then(|line| line.strip_prefix('['))
+            .and_then(|rest| rest.split_once(']'))
+            .map(|(stamp, _)| stamp.to_owned())
+            .unwrap_or_else(|| panic!("no timestamped INFO line for TZ={tz}: {stderr}"));
+        let local: Vec<String> = (before..=after + 1)
+            .map(|second| utc_stamp(second + offset))
+            .collect();
+        assert!(
+            local.contains(&stamp),
+            "TZ={tz} rendered {stamp}, expected one of {local:?}"
+        );
+        let utc: Vec<String> = (before..=after + 1).map(utc_stamp).collect();
+        assert!(
+            !utc.contains(&stamp),
+            "TZ={tz} rendered the UTC time {stamp} instead of local time"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Upstream `get` (cli.py): `-H/--headers`, `--cookies`, `-p/--params` and
 /// `-s/--css-selector` reach the request and the saved file; the command logs
 /// `Content successfully saved to '<path>'` through the logger at INFO.

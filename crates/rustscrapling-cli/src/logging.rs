@@ -9,9 +9,9 @@
 //! default, a thread-local override (the analogue of the context variable) and
 //! a token that restores the previous level.
 //!
-//! `asctime` is rendered in UTC here; upstream renders local time. The crate
-//! takes no time-zone dependency, and a wrong-by-offset timestamp is worse than
-//! a documented one.
+//! `asctime` is rendered in the process's local time zone, like upstream's
+//! `time.localtime` (`TZ`/`/etc/localtime`, or the Windows setting); see
+//! [`timestamp`].
 
 use std::cell::Cell;
 use std::fmt::{Display, Formatter};
@@ -166,20 +166,89 @@ fn format_line(timestamp: &str, level: Level, message: &str) -> String {
     format!("[{timestamp}] {}: {message}", level.name())
 }
 
-/// `%Y-%m-%d %H:%M:%S` for a Unix timestamp (UTC).
+/// `%Y-%m-%d %H:%M:%S` for a Unix timestamp, in the local time zone.
+///
+/// `logging.Formatter` renders `asctime` by formatting `record.created` with
+/// `time.localtime`, so upstream's timestamp follows `TZ`/`/etc/localtime` on
+/// Unix and the Windows time-zone setting. This port asks the C library for the
+/// same broken-down local time (`localtime_r`/`localtime_s`) instead of
+/// carrying a time-zone database, and only falls back to its own UTC
+/// arithmetic when no C localtime exists or it rejects the timestamp.
 fn timestamp(now: SystemTime) -> String {
     let seconds = now
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
-        rest / 3_600,
-        (rest % 3_600) / 60,
-        rest % 60
-    )
+    match local_fields(seconds) {
+        Some(fields) => format_civil(fields),
+        // No C localtime for this target, or it rejected the timestamp: keep
+        // the UTC rendering rather than dropping the timestamp altogether.
+        None => {
+            let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+            let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+            let (year, month, day) = civil_from_days(days);
+            format_civil((
+                year,
+                month,
+                day,
+                rest / 3_600,
+                (rest % 3_600) / 60,
+                rest % 60,
+            ))
+        }
+    }
+}
+
+/// The `y, m, d, h, min, s` fields the `datefmt` prints.
+type CivilTime = (i64, i64, i64, i64, i64, i64);
+
+/// Upstream's `datefmt="%Y-%m-%d %H:%M:%S"`.
+fn format_civil((year, month, day, hour, minute, second): CivilTime) -> String {
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// The local broken-down time the C library reports for `seconds`, as
+/// `(year, month, day, hour, minute, second)`.
+#[cfg(any(unix, windows))]
+fn local_fields(seconds: u64) -> Option<CivilTime> {
+    let tm = local_tm(seconds)?;
+    Some((
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+        i64::from(tm.tm_hour),
+        i64::from(tm.tm_min),
+        i64::from(tm.tm_sec),
+    ))
+}
+
+/// Targets with no C localtime keep the UTC rendering (see [`timestamp`]).
+#[cfg(not(any(unix, windows)))]
+fn local_fields(_seconds: u64) -> Option<CivilTime> {
+    None
+}
+
+/// `localtime_r`: the same zone lookup CPython's `time.localtime` performs.
+#[cfg(unix)]
+fn local_tm(seconds: u64) -> Option<libc::tm> {
+    let clock = libc::time_t::try_from(seconds).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `clock` is a live `time_t`; `tm` points at writable storage of
+    // the right type, and `localtime_r` only writes through that pointer (it is
+    // the reentrant form, so it keeps no global state of ours).
+    let filled = unsafe { libc::localtime_r(&clock, &mut tm) };
+    (!filled.is_null()).then_some(tm)
+}
+
+/// `localtime_s`: the Windows equivalent, with the MSVC argument order.
+#[cfg(windows)]
+fn local_tm(seconds: u64) -> Option<libc::tm> {
+    let clock = libc::time_t::try_from(seconds).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: as on Unix; `localtime_s` validates the destination buffer and
+    // returns a non-zero errno instead of writing on failure.
+    let err = unsafe { libc::localtime_s(&mut tm, &clock) };
+    (err == 0).then_some(tm)
 }
 
 /// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a proleptic
@@ -243,10 +312,10 @@ mod tests {
             "[2023-11-14 22:13:20] WARNING: No match found"
         );
         assert_eq!(
-            timestamp(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            format_civil((2023, 11, 14, 22, 13, 20)),
             "2023-11-14 22:13:20"
         );
-        assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01 00:00:00");
+        assert_eq!(format_civil((1970, 1, 1, 0, 0, 0)), "1970-01-01 00:00:00");
         assert_eq!(Level::from_name("FATAL"), Some(Level::Critical));
         assert_eq!(Level::from_name("Debug"), Some(Level::Debug));
         assert_eq!(Level::from_name("verbose"), None);
@@ -254,5 +323,17 @@ mod tests {
         assert!(parse_level("warn").is_err());
         assert_eq!(Level::Critical.severity(), 50);
         assert_eq!(Level::Critical.to_string(), "critical");
+    }
+
+    /// `asctime` is built from the C library's broken-down *local* time, not
+    /// from UTC arithmetic: on any machine whose zone is not UTC the two differ.
+    /// The zone values themselves are pinned in `tests/upstream_cli_parity.rs`,
+    /// which gives the child process its own `TZ`.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn timestamp_is_rendered_from_the_local_time_zone() {
+        let instant = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let fields = local_fields(1_700_000_000).expect("localtime rejected the timestamp");
+        assert_eq!(timestamp(instant), format_civil(fields));
     }
 }
