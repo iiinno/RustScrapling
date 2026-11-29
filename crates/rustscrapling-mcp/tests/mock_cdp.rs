@@ -55,12 +55,22 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
     let captures = Arc::new(Mutex::new(Vec::<Value>::new()));
     let input_actions = Arc::new(Mutex::new(Vec::<Value>::new()));
     let indexed_db_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    // A local-document tab must answer everything itself: the matching
+    // top-level document is fulfilled and every other request is aborted.
+    // Record all three answers so the abort branch is observable, not just
+    // assumed (M-2: without a paused non-document request it never runs).
+    let aborted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let continued = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fulfilled_unknown = Arc::new(Mutex::new(Vec::<Value>::new()));
     let server_cookies = cookies.clone();
     let server_captures = captures.clone();
     let server_input_actions = input_actions.clone();
     let server_local_storage = local_storage.clone();
     let server_other_storage = other_storage.clone();
     let server_indexed_db_calls = indexed_db_calls.clone();
+    let server_aborted = aborted.clone();
+    let server_continued = continued.clone();
+    let server_fulfilled_unknown = fulfilled_unknown.clone();
     let mock = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = accept_async(stream).await.unwrap();
@@ -122,6 +132,34 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
                                 "request": {"url": format!("{origin}/"), "method": "GET"},
                             },
                         }));
+                        // A real page also asks for subresources of its own
+                        // origin, for third-party ones, and can be navigated to
+                        // a different document. None of those may leave the
+                        // machine, so the mock pauses them as well and the
+                        // client has to abort each one.
+                        for (suffix, resource_type, url) in [
+                            ("subresource", "Stylesheet", format!("{origin}/app.css")),
+                            (
+                                "third-party",
+                                "Image",
+                                "http://third-party.test/pixel.png".to_owned(),
+                            ),
+                            (
+                                "other-document",
+                                "Document",
+                                "http://other-origin.test/".to_owned(),
+                            ),
+                        ] {
+                            events.push(json!({
+                                "method": "Fetch.requestPaused",
+                                "sessionId": session,
+                                "params": {
+                                    "requestId": format!("{request_id}-{suffix}"),
+                                    "resourceType": resource_type,
+                                    "request": {"url": url, "method": "GET"},
+                                },
+                            }));
+                        }
                     } else {
                         events.push(document);
                         events.push(json!({
@@ -145,24 +183,34 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
                         .iter()
                         .any(|header| header["name"] == "Content-Type"));
                     let request_id = params["requestId"].as_str().unwrap();
-                    let (session, origin, frame_id) = paused
-                        .remove(request_id)
-                        .unwrap_or_else(|| panic!("fulfilled {request_id} was never paused"));
-                    events.push(json!({
-                        "method": "Page.frameNavigated",
-                        "sessionId": session,
-                        "params": {"frame": {"id": frame_id, "url": format!("{origin}/")}},
-                    }));
-                    events.push(json!({
-                        "method": "Page.loadEventFired",
-                        "sessionId": session,
-                        "params": {"timestamp": 0},
-                    }));
+                    match paused.remove(request_id) {
+                        Some((session, origin, frame_id)) => {
+                            events.push(json!({
+                                "method": "Page.frameNavigated",
+                                "sessionId": session,
+                                "params": {"frame": {"id": frame_id, "url": format!("{origin}/")}},
+                            }));
+                            events.push(json!({
+                                "method": "Page.loadEventFired",
+                                "sessionId": session,
+                                "params": {"timestamp": 0},
+                            }));
+                        }
+                        // A subresource served from memory would be a breach:
+                        // record it so the test fails instead of hanging on a
+                        // navigation that is never committed.
+                        None => server_fulfilled_unknown.lock().await.push(params.clone()),
+                    }
                     json!({})
                 }
                 "Fetch.failRequest" => {
                     // Nothing else may leave a local-document tab.
-                    assert_eq!(params["errorReason"], "Aborted");
+                    server_aborted.lock().await.push(params.clone());
+                    json!({})
+                }
+                "Fetch.continueRequest" => {
+                    // Continuing would let a paused request reach a server.
+                    server_continued.lock().await.push(params.clone());
                     json!({})
                 }
                 "DOM.getDocument" => json!({"root":{
@@ -613,6 +661,44 @@ async fn state_roundtrip_and_screenshots_via_mock_cdp() {
         Some(true),
         "unknown IndexedDB must not be silently ignored"
     );
+    // M-2: the local-document tabs above paused three requests besides each
+    // document (same-origin subresource, third-party subresource, a document
+    // for another origin). Two tabs were used — one by `load_state` and one by
+    // the later `save_state` — so six requests must have been aborted and none
+    // continued or fulfilled. An abort branch that returned `continueRequest`
+    // or served the request would fail here.
+    let aborted_log = aborted.lock().await;
+    let continued_log = continued.lock().await;
+    let fulfilled_unknown_log = fulfilled_unknown.lock().await;
+    assert_eq!(aborted_log.len(), 6, "{aborted_log:?}");
+    let reasons: Vec<&str> = aborted_log
+        .iter()
+        .map(|params| params["errorReason"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        reasons.iter().all(|reason| *reason == "Aborted"),
+        "{reasons:?}"
+    );
+    let aborted_ids: Vec<String> = aborted_log
+        .iter()
+        .map(|params| params["requestId"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    for suffix in ["-subresource", "-third-party", "-other-document"] {
+        assert_eq!(
+            aborted_ids.iter().filter(|id| id.ends_with(suffix)).count(),
+            2,
+            "{suffix}: {aborted_ids:?}"
+        );
+    }
+    assert!(continued_log.is_empty(), "{continued_log:?}");
+    assert!(
+        fulfilled_unknown_log.is_empty(),
+        "{fulfilled_unknown_log:?}"
+    );
+    drop(aborted_log);
+    drop(continued_log);
+    drop(fulfilled_unknown_log);
+
     let closed = call(&handler, "close_session", json!({"session_id":"mock"})).await;
     assert_eq!(closed.is_error, Some(false), "{closed:?}");
     std::env::remove_var("RUSTSCRAPLING_STATE_DIR");
