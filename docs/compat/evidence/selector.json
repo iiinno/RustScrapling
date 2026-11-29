@@ -91,12 +91,19 @@
     {
       "kind": "method",
       "id": "Selector.__init__",
-      "level": "partial",
-      "rust": "rustscrapling_dom::libxml_backend::parse_html + rustscrapling_select::public_selector::Selector::new",
+      "level": "verified",
+      "rust": "rustscrapling_dom::libxml_backend::parse_selector_content + rustscrapling_dom::libxml_backend::CompatOptions(encoding,huge_tree) + rustscrapling_dom::libxml_backend::SelectorContent + rustscrapling_select::public_selector::Selector::new",
       "tests": [
+        "crates/rustscrapling-dom/tests/selector_init_oracle.rs::selector_init_cases_match_the_pinned_oracle",
+        "crates/rustscrapling-dom/tests/selector_init_oracle.rs::huge_tree_false_enforces_the_libxml2_limits",
+        "crates/rustscrapling-dom/tests/selector_init_oracle.rs::text_content_parses_as_utf8_whatever_the_label_says",
+        "crates/rustscrapling-dom/tests/selector_init_oracle.rs::unknown_encoding_label_is_a_typed_error",
+        "crates/rustscrapling-dom/tests/selector_init_oracle.rs::bytes_path_matches_the_upstream_preprocessing",
+        "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::huge_tree_selector_config_reaches_the_parser",
+        "crates/rustscrapling-fetch/tests/upstream_response_parity.rs::an_unknown_encoding_label_is_a_typed_error",
         "crates/rustscrapling-select/tests/upstream_selector_parity.rs::initialization_parses_content_and_keeps_comments"
       ],
-      "notes": "content(str)/keep_comments/root(document) を確認。url は Selector::with_url、要素 root は Selector::new(dom, node)、keep_comments は parse 時の CompatOptions で指定する。adaptive/storage/storage_args は adaptive エンジンが select に依存するため(循環回避)select の Selector へは注入できず、fetch の Response 側で配線した。huge_tree=false は未対応(libxml バックエンドは本家既定と同じ huge 固定)、bytes 入力と encoding 指定も未提供。"
+      "notes": "上流 parser.py:92 の content 処理を parse_selector_content に実装: str は strip+NUL 除去+空なら <html/> で、encoding ラベルは無視して常に UTF-8(oracle 実測: str に ascii/cp1252/utf-16 を渡しても非ASCIIは正しい)。bytes は NUL 除去のみでラベルを libxml2 へ渡し、BOM/meta charset/iconv はエンジン側の規則に従う。不明ラベルは上流 LookupError 相当の SelectorInitError::UnknownEncoding(encoding_rs の WHATWG ラベル+正規化で検証; cp932 等の Python 独自別名は typed error になる既知差分)。huge_tree=False は HTML_PARSE_HUGE を外し、ParserConfig.huge_tree を Response から配線(旧実装は selector_config の huge_tree を無視していた)。root=None+content=None の ValueError と誤型 TypeError は SelectorContent 型で表現不能(不正状態の不在)として替わりに記録。Response(fetch)側は encoding_rs での事前復号→UTF-8 パースのまま(ラベル直通ではない)で、header charset 無し+非UTF-8 ボディの meta/BOM 優先は libxml2 2.14 の oracle と差分(W4-1/Plan 2-1 の層)。fixture は libxml2 2.9(CI)と2.14(oracle)で安定する 30ケースのみで、CI で 30/30 一致。"
     },
     {
       "kind": "method",
