@@ -1,0 +1,132 @@
+name: G-10 soak chain segment (called by g10-soak-chain.yml)
+
+# 1段分の耐久試験。呼び出し元（g10-soak-chain.yml）がビルド済みバイナリと、
+# 前段が残した作業ディレクトリ（artifact `g10-chain-work-<index-1>`）を渡す。
+# 段の末尾では、次段へ渡す作業ディレクトリを artifact `g10-chain-work-<index>` に上げる。
+#
+# 判定は bench/soak.py が行う。このワークフローは
+#   - 前段のartifactが無いまま段2以降を開始しない（黙って0からやり直さない）
+#   - daemon の state file（IPCトークン）を artifact に含めない
+#   - 段の成否にかかわらず作業ディレクトリを残す（原因調査のため）
+on:
+  workflow_call:
+    inputs:
+      index:
+        description: "1始まりの段番号"
+        type: string
+        required: true
+      previous_artifact:
+        description: "前段の作業ディレクトリを入れたartifact名。段1は空"
+        type: string
+        required: false
+        default: ""
+      total:
+        description: "段数"
+        type: string
+        required: true
+      segment_seconds:
+        description: "この段の試験秒数"
+        type: string
+        required: true
+      sample_seconds:
+        description: "メトリクス採取間隔（秒）"
+        type: string
+        required: true
+      restart_every:
+        description: "daemon再起動のサイクル間隔"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  segment:
+    runs-on: ubuntu-24.04
+    # 5.5時間（19800秒）の段＋apt・artifact転送が収まる上限。6時間を超えない。
+    timeout-minutes: 355
+    env:
+      CARGO_BUILD_JOBS: "2"
+      SEGMENT_INDEX: ${{ inputs.index }}
+      SEGMENT_TOTAL: ${{ inputs.total }}
+      SEGMENT_SECONDS: ${{ inputs.segment_seconds }}
+      SAMPLE_SECONDS: ${{ inputs.sample_seconds }}
+      RESTART_EVERY: ${{ inputs.restart_every }}
+      # 段をまたいで同じoriginを保つ。browser stateのlocalStorageはorigin単位なので、
+      # 段ごとにephemeral portを引くと受け渡したstateを使えない。
+      LOOPBACK_PORT: "18767"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config libxml2-dev nasm
+      - name: Download the release binary built once for the whole chain
+        uses: actions/download-artifact@v4
+        with:
+          name: g10-chain-binary
+          path: target/release
+      - name: Verify the binary
+        run: |
+          chmod +x target/release/rustscrapling
+          sha256sum target/release/rustscrapling | tee "$GITHUB_STEP_SUMMARY"
+          target/release/rustscrapling --version
+          echo "google-chrome: $(command -v google-chrome) ($(google-chrome --version 2>/dev/null || true))" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Restore the work directory carried by the previous segment
+        if: inputs.previous_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          # 見つからない場合は失敗させる。空の作業ディレクトリで黙って0から
+          # やり直すと、24時間の連続性が壊れたことに気づけない。
+          name: ${{ inputs.previous_artifact }}
+          path: work
+      - name: Soak segment
+        run: |
+          set -o pipefail
+          mkdir -p work
+          python3 bench/soak.py target/release/rustscrapling \
+            --chrome "$(command -v google-chrome)" \
+            --duration "$SEGMENT_SECONDS" \
+            --sample "$SAMPLE_SECONDS" \
+            --restart-every "$RESTART_EVERY" \
+            --port "$LOOPBACK_PORT" \
+            --segment-index "$SEGMENT_INDEX" \
+            --segment-total "$SEGMENT_TOTAL" \
+            --work-dir work \
+            --checkpoint work/checkpoint.json \
+            --out work/soak.jsonl \
+            --summary-out "work/segment-${SEGMENT_INDEX}-summary.json" \
+            2>&1 | tee "work/segment-${SEGMENT_INDEX}.log"
+      - name: Strip the daemon state file before the artifact upload
+        if: always()
+        run: |
+          present=no
+          for candidate in work/daemon/daemon.json work/daemon.json; do
+            if [ -e "$candidate" ]; then present=yes; fi
+          done
+          rm -f work/daemon/daemon.json work/daemon.json
+          echo "daemon state file left by the soak: $present" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$present" = yes ]; then
+            echo "::error::the soak did not remove its daemon state file; it holds the IPC token and was stripped"
+          fi
+      - name: Report token-like strings in the artifact payload
+        if: always()
+        run: |
+          # daemon.json 以外にトークンが混ざっていないかを確認する（警告のみ）。
+          if [ -d work ]; then
+            if grep -rIlE '\b[0-9a-f]{64}\b' work 2>/dev/null | head -n 5 | tee /tmp/tokenlike.txt | grep -q .; then
+              echo "::warning::token-like 64-hex strings found in: $(tr '\n' ' ' < /tmp/tokenlike.txt)"
+            fi
+            du -sh work || true
+          fi
+      - name: Upload the work directory for the next segment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g10-chain-work-${{ inputs.index }}
+          path: work
+          retention-days: 30
+          if-no-files-found: warn

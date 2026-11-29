@@ -1,0 +1,230 @@
+name: G-10 soak chain (24 h+ across hosted-runner jobs)
+
+# Plan G-10 は24時間連続の耐久試験。GitHub-hosted runner の1ジョブ上限は6時間なので、
+# 5時間のジョブを5段つなぎ、段の境界で「作業ディレクトリ（session state・daemon学習DB・
+# 累積メトリクス・チェックポイント）」をartifactで受け渡して続きから再開する。
+# 1ジョブ版の g10-soak.yml は残す（短時間の再現と比較用）。
+#
+# 段の境界の判定は bench/soak.py が行う:
+#   - handoff probe: 前段が残したsession stateを新しいdaemonでload-stateし直す
+#   - boundary gate: 前段の最後の3サンプルと当段の最初の3サンプルを比較し、
+#     RSS・FD・プロセス数・Chrome数・一時プロファイル・state数・学習DBサイズの増加を拒否
+#   - 最後の段が、実測値だけから G-10 の適格性（24h・全段完了・失敗0・境界ok・
+#     停止後が清潔・傾き上限内・handoff ok）を `chain.g10_evidence` に出す
+#
+# 使い方（詳細は _workspace/agent-kit/reports/g10-chain/report.md）:
+# 起動は2通り:
+#   * workflow_dispatch（既定 smoke、`profile=full` で24時間。既定ブランチにファイルが
+#     入ってから使う）: gh workflow run g10-soak-chain.yml -f profile=full -f reason="..."
+#   * `soak-chain/**` へのpush（smoke固定）。workflow_dispatch だけを持つワークフローは
+#     既定ブランチに無いと repo に登録されないため、枝で受け渡しを試すときはこちらを使う。
+on:
+  push:
+    branches: ["soak-chain/**"]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "smoke=3段×5分（受け渡しの検証用・G-10証跡にならない） / full=5段×5時間＝25時間"
+        type: choice
+        options: ["smoke", "full"]
+        default: "smoke"
+      reason:
+        description: "実行理由（run summaryへ記録する）"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: g10-soak-chain-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      segments: ${{ steps.plan.outputs.segments }}
+      segment_seconds: ${{ steps.plan.outputs.segment_seconds }}
+      sample_seconds: ${{ steps.plan.outputs.sample_seconds }}
+      restart_every: ${{ steps.plan.outputs.restart_every }}
+      total_seconds: ${{ steps.plan.outputs.total_seconds }}
+      profile: ${{ steps.plan.outputs.profile }}
+    steps:
+      - name: Plan the chain
+        id: plan
+        env:
+          # push では inputs が空になる。push は smoke 固定（24時間の起動は dispatch のみ）。
+          PROFILE: ${{ inputs.profile || 'smoke' }}
+          REASON: ${{ inputs.reason || github.event_name }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            smoke) segments=3; segment_seconds=300; sample_seconds=10; restart_every=5 ;;
+            full)  segments=5; segment_seconds=18000; sample_seconds=30; restart_every=20 ;;
+            *) echo "::error::unknown profile '$PROFILE'"; exit 1 ;;
+          esac
+          total=$((segments * segment_seconds))
+          if [ "$segment_seconds" -gt 19800 ]; then
+            echo "::error::a segment must stay under the 5.5 h single-job budget"; exit 1
+          fi
+          if [ "$PROFILE" = full ] && [ "$total" -lt 86400 ]; then
+            echo "::error::the full profile must measure at least 24 h (got ${total}s)"; exit 1
+          fi
+          if [ "$PROFILE" = smoke ] && [ "$segments" -lt 2 ]; then
+            echo "::error::a smoke run needs at least two segments to cross a boundary"; exit 1
+          fi
+          {
+            echo "profile=$PROFILE"
+            echo "segments=$segments"
+            echo "segment_seconds=$segment_seconds"
+            echo "sample_seconds=$sample_seconds"
+            echo "restart_every=$restart_every"
+            echo "total_seconds=$total"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### G-10 soak chain plan"
+            echo ""
+            echo "| item | value |"
+            echo "| --- | --- |"
+            echo "| profile | \`$PROFILE\` |"
+            echo "| segments | $segments |"
+            echo "| seconds per segment | $segment_seconds |"
+            echo "| total soak time | ${total}s ($((total / 3600))h$((total % 3600 / 60))m) |"
+            echo "| sampling interval | ${sample_seconds}s |"
+            echo "| daemon restart every | ${restart_every} cycles |"
+            echo "| 24 h evidence | $([ "$total" -ge 86400 ] && echo yes || echo no) |"
+            echo "| reason | ${REASON:-(none)} |"
+            echo ""
+            echo "smoke は job の受け渡しを検証するためのもので、G-10 の証跡にはならない。"
+            echo "最終判定は最後の段の \`chain.g10_evidence\`（実測値）で行う。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config libxml2-dev nasm
+      - name: Build release CLI once for the whole chain
+        run: cargo build -p rustscrapling-cli --release --locked
+      - name: Record the binary identity
+        run: |
+          sha256sum target/release/rustscrapling | tee "$GITHUB_STEP_SUMMARY"
+          target/release/rustscrapling --version | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g10-chain-binary
+          path: target/release/rustscrapling
+          retention-days: 7
+          if-no-files-found: error
+
+  segment-1:
+    needs: [preflight, build]
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "1"
+      total: ${{ needs.preflight.outputs.segments }}
+      segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
+      sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
+      restart_every: ${{ needs.preflight.outputs.restart_every }}
+
+  segment-2:
+    needs: [preflight, segment-1]
+    if: ${{ !cancelled() && fromJSON(needs.preflight.outputs.segments) >= 2 && needs.segment-1.result == 'success' }}
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "2"
+      total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-1
+      segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
+      sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
+      restart_every: ${{ needs.preflight.outputs.restart_every }}
+
+  segment-3:
+    needs: [preflight, segment-2]
+    if: ${{ !cancelled() && fromJSON(needs.preflight.outputs.segments) >= 3 && needs.segment-2.result == 'success' }}
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "3"
+      total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-2
+      segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
+      sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
+      restart_every: ${{ needs.preflight.outputs.restart_every }}
+
+  segment-4:
+    needs: [preflight, segment-3]
+    if: ${{ !cancelled() && fromJSON(needs.preflight.outputs.segments) >= 4 && needs.segment-3.result == 'success' }}
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "4"
+      total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-3
+      segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
+      sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
+      restart_every: ${{ needs.preflight.outputs.restart_every }}
+
+  segment-5:
+    needs: [preflight, segment-4]
+    if: ${{ !cancelled() && fromJSON(needs.preflight.outputs.segments) >= 5 && needs.segment-4.result == 'success' }}
+    uses: ./.github/workflows/g10-soak-segment.yml
+    with:
+      index: "5"
+      total: ${{ needs.preflight.outputs.segments }}
+      previous_artifact: g10-chain-work-4
+      segment_seconds: ${{ needs.preflight.outputs.segment_seconds }}
+      sample_seconds: ${{ needs.preflight.outputs.sample_seconds }}
+      restart_every: ${{ needs.preflight.outputs.restart_every }}
+
+  collect:
+    needs: [preflight, segment-1, segment-2, segment-3, segment-4, segment-5]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download every segment's work directory
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: g10-chain-work-*
+          path: segments
+      - name: Assemble the chain evidence
+        env:
+          # push では inputs が空になる。push は smoke 固定（24時間の起動は dispatch のみ）。
+          PROFILE: ${{ inputs.profile || 'smoke' }}
+          REASON: ${{ inputs.reason || github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 bench/soak_chain_report.py \
+            --root segments \
+            --profile "$PROFILE" \
+            --reason "$REASON" \
+            --planned-segments "${{ needs.preflight.outputs.segments }}" \
+            --planned-total-seconds "${{ needs.preflight.outputs.total_seconds }}" \
+            --out-json chain-summary.json \
+            --out-markdown chain-report.md | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g10-chain-evidence-${{ github.sha }}
+          path: |
+            segments
+            chain-summary.json
+            chain-report.md
+          retention-days: 30
+          if-no-files-found: warn
