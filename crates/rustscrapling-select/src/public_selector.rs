@@ -4,9 +4,10 @@
 //!
 //! `Selector` wraps one DOM node or text result; `Selectors` is the
 //! list-shaped container Scrapling returns from `.css()`, `.xpath()` and
-//! friends. Operations that Scrapling implements through lxml or its adaptive
-//! storage (saving, pretty printing) return a typed error here instead of
-//! pretending to succeed.
+//! friends. The lxml pretty printer is ported in [`crate::pretty`] and the
+//! adaptive storage is injected through [`AdaptiveStorage`], so `prettify` and
+//! `save` return upstream-shaped results; operations that still have no Rust
+//! implementation return a typed error instead of pretending to succeed.
 
 use crate::{css, text_search::py_strip, xpath, SelectError, SelectionNode};
 use regex::{Regex, RegexBuilder};
@@ -27,6 +28,8 @@ pub enum PublicSelectorError {
     /// The upstream operation has no Rust implementation yet; the message
     /// names the missing part instead of returning a fabricated result.
     Unsupported(String),
+    /// The adaptive storage is disabled, missing or refused the call.
+    Adaptive(String),
 }
 
 impl std::fmt::Display for PublicSelectorError {
@@ -39,6 +42,7 @@ impl std::fmt::Display for PublicSelectorError {
             Self::Value(message) => write!(f, "value error: {message}"),
             Self::Regex(error) => write!(f, "{error}"),
             Self::Unsupported(message) => write!(f, "unsupported: {message}"),
+            Self::Adaptive(message) => write!(f, "adaptive: {message}"),
         }
     }
 }
@@ -59,6 +63,30 @@ impl From<regex::Error> for PublicSelectorError {
 
 type Result<T> = std::result::Result<T, PublicSelectorError>;
 
+/// The adaptive storage surface `Selector.save` needs: upstream's
+/// `StorageSystemMixin.save(element, identifier)`.
+///
+/// It lives in this crate, and is implemented by `rustscrapling-adaptive` for
+/// its SQLite storage, because that crate already depends on this one; making
+/// the select crate depend on the storage implementation would close a
+/// dependency cycle. Implementors only have to write the fingerprint
+/// upstream's `_StorageTools.element_to_dict` produces.
+pub trait AdaptiveStorage: std::fmt::Debug {
+    /// Store the fingerprint of `element` (a node of `dom`) under
+    /// `identifier`.
+    fn save_fingerprint(
+        &self,
+        dom: &Dom,
+        element: NodeId,
+        identifier: &str,
+    ) -> std::result::Result<(), String>;
+}
+
+/// The message upstream raises when adaptive features are off
+/// (`RuntimeError`, `parser.py` `save`).
+pub const ADAPTIVE_DISABLED_MESSAGE: &str = "Can't use `adaptive` features while it's disabled \
+                                             globally, you have to start a new class instance.";
+
 /// One element or text result, borrowed from the DOM it was selected from.
 #[derive(Clone, Debug)]
 pub struct Selector<'dom> {
@@ -66,6 +94,7 @@ pub struct Selector<'dom> {
     node: SelectionNode,
     url: &'dom str,
     raw_body: &'dom str,
+    storage: Option<&'dom dyn AdaptiveStorage>,
 }
 
 /// Read-only view of an element's attributes, in document order.
@@ -174,6 +203,7 @@ impl<'dom> Selector<'dom> {
             node: SelectionNode::Node(id),
             url: "",
             raw_body: "",
+            storage: None,
         })
     }
 
@@ -187,12 +217,23 @@ impl<'dom> Selector<'dom> {
         Self { raw_body, ..self }
     }
 
+    /// Attach the adaptive storage `save` writes to. Upstream keeps the
+    /// storage object itself on every `Selector`; here the caller injects the
+    /// implementation.
+    pub fn with_storage(self, storage: &'dom dyn AdaptiveStorage) -> Self {
+        Self {
+            storage: Some(storage),
+            ..self
+        }
+    }
+
     fn wrap(&self, node: SelectionNode) -> Self {
         Self {
             dom: self.dom,
             node,
             url: self.url,
             raw_body: self.raw_body,
+            storage: self.storage,
         }
     }
 
@@ -253,14 +294,46 @@ impl<'dom> Selector<'dom> {
         self.raw_body
     }
 
-    /// lxml's `pretty_print=True` HTML dump is not implemented.
+    /// lxml's `pretty_print=True` HTML dump of the element; text results
+    /// return their own text, as upstream returns `str(root)` for them.
     pub fn prettify(&self) -> Result<String> {
         if self.is_text() {
             return Ok(self.text().to_owned());
         }
-        Err(PublicSelectorError::Unsupported(
-            "prettify() needs lxml's pretty HTML printer, which has no Rust port".into(),
-        ))
+        match &self.node {
+            SelectionNode::Node(id) => Ok(crate::pretty::pretty_html(self.dom, *id)),
+            SelectionNode::Attribute(id, name) => {
+                Ok(self.dom.attr(*id, name).unwrap_or_default().to_owned())
+            }
+        }
+    }
+
+    /// `Selector.save`: store the element's fingerprint under `identifier`.
+    ///
+    /// Upstream needs adaptive features and a storage object on the selector;
+    /// in Rust the storage is injected with [`Selector::with_storage`]. A text
+    /// result is saved as its parent element and an attribute result as its
+    /// owner element, exactly like upstream, while a text or attribute result
+    /// with no element at all is a typed error instead of a host-language
+    /// crash.
+    pub fn save(&self, element: &Self, identifier: &str) -> Result<()> {
+        let Some(storage) = self.storage else {
+            return Err(PublicSelectorError::Adaptive(
+                ADAPTIVE_DISABLED_MESSAGE.into(),
+            ));
+        };
+        let node = match &element.node {
+            SelectionNode::Node(id) if element.is_text() => {
+                element.dom.parent(*id).ok_or_else(|| {
+                    PublicSelectorError::Adaptive("the text node has no parent element".into())
+                })?
+            }
+            SelectionNode::Node(id) => *id,
+            SelectionNode::Attribute(owner, _) => *owner,
+        };
+        storage
+            .save_fingerprint(element.dom, node, identifier)
+            .map_err(PublicSelectorError::Adaptive)
     }
 
     pub fn has_class(&self, class_name: &str) -> bool {

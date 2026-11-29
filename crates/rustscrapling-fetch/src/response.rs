@@ -13,11 +13,6 @@
 //! Recorded as `partial` in `docs/compat/`:
 //!
 //! * `follow` builds a spider `Request`, which belongs to the spiders crate.
-//!
-//! Recorded as `unsupported`:
-//!
-//! * `prettify` needs lxml's `pretty_print=True` dump, which has no Rust port;
-//!   the call returns a typed error instead of a plausible-looking string.
 
 use regex::{Regex, RegexBuilder};
 use rustscrapling_adaptive::{
@@ -506,13 +501,15 @@ impl Response {
         self.get()
     }
 
-    /// `Selector.prettify`: lxml's `pretty_print=True` dump is not ported.
+    /// `Selector.prettify`: lxml's `pretty_print=True` dump, ported in
+    /// `rustscrapling_select::pretty`.
     pub fn prettify(&self) -> Result<String, ResponseError> {
         if self.dom.node(self.root).kind == NodeKind::Text {
             return Ok(self.dom.node(self.root).data.clone());
         }
-        Err(ResponseError::Unsupported(
-            "prettify() needs lxml's pretty HTML printer, which has no Rust port".into(),
+        Ok(rustscrapling_select::pretty::pretty_html(
+            self.dom.as_ref(),
+            self.root,
         ))
     }
 

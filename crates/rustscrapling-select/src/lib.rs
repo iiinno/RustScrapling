@@ -5,6 +5,7 @@ use rustscrapling_dom::{Dom, NodeId};
 
 pub mod css;
 pub mod generate;
+pub mod pretty;
 pub mod public_selector;
 pub mod text_handler;
 pub mod text_search;
@@ -12,8 +13,8 @@ pub mod translator;
 pub mod xpath;
 
 pub use public_selector::{
-    Attributes, FindFilter, PublicSelectorError, RegexOptions, RegexPattern, Selector, Selectors,
-    TextOptions,
+    AdaptiveStorage, Attributes, FindFilter, PublicSelectorError, RegexOptions, RegexPattern,
+    Selector, Selectors, TextOptions, ADAPTIVE_DISABLED_MESSAGE,
 };
 pub use translator::css_to_xpath;
 

@@ -24,6 +24,9 @@ fn category(error: PublicSelectorError) -> String {
         PublicSelectorError::Value(_) => "ValueError",
         PublicSelectorError::Regex(_) => "RegexError",
         PublicSelectorError::Unsupported(_) => "Unsupported",
+        // `save` is the only adaptive entry here; upstream raises RuntimeError
+        // when adaptive features or the storage are unavailable.
+        PublicSelectorError::Adaptive(_) => "RuntimeError",
     };
     name.to_owned()
 }
