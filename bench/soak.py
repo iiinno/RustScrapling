@@ -292,6 +292,7 @@ class Soak:
         self.recovery: dict = {}
         self.after_stop: dict = {}
         self.aborted: str | None = None
+        self.startup_diagnostics: dict | None = None
         self.out = None
         self.env = dict(os.environ, RUSTSCRAPLING_STATE_DIR=str(self.states), TMPDIR=str(self.tmp))
         self.base = ""
@@ -378,7 +379,51 @@ class Soak:
             return None
 
     def start_daemon(self) -> None:
-        self.run_cli("daemon_start", "daemon", "start", "--state-file", str(self.state_file), "--direct")
+        result = self.run_cli("daemon_start", "daemon", "start",
+                              "--state-file", str(self.state_file), "--direct")
+        if result is None and self.daemon_pid() is None:
+            # `daemon start` hides the worker's stderr, so a startup failure is
+            # otherwise only "Daemon exited before startup". Run the worker in
+            # the foreground once and keep the message and the directory state.
+            self.startup_diagnostics = self.probe_daemon_start()
+
+    def probe_daemon_start(self) -> dict:
+        probe_state = self.daemon / "daemon.probe.json"
+        report: dict = {"foreground_probe": None, "daemon_dir": None}
+        try:
+            report["daemon_dir"] = {
+                "path": str(self.daemon),
+                "mode": oct(self.daemon.stat().st_mode & 0o7777) if self.daemon.exists() else None,
+                "work_mode": oct(self.work.stat().st_mode & 0o7777),
+                "states_mode": oct(self.states.stat().st_mode & 0o7777) if self.states.exists() else None,
+                "entries": [{"name": entry.name,
+                             "mode": oct(entry.stat().st_mode & 0o7777),
+                             "size": entry.stat().st_size}
+                            for entry in sorted(self.daemon.iterdir())] if self.daemon.exists() else [],
+            }
+        except OSError as error:
+            report["daemon_dir"] = {"error": str(error)}
+        try:
+            process = subprocess.Popen([self.binary, "daemon", "--state-file", str(probe_state),
+                                        "serve", "--direct"], stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True, env=self.env)
+            try:
+                _, stderr = process.communicate(timeout=10)
+                report["foreground_probe"] = {"exited": True,
+                                              "returncode": process.returncode,
+                                              "stderr": stderr[-500:]}
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                report["foreground_probe"] = {"exited": False, "note": "the worker served for 10s"}
+        except OSError as error:
+            report["foreground_probe"] = {"spawn_error": str(error)}
+        for leftover in list(self.daemon.glob("daemon.probe.json*")):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+        return report
 
     def stop_daemon(self) -> None:
         self.run_cli("daemon_stop", "daemon", "stop", "--state-file", str(self.state_file))
@@ -631,6 +676,7 @@ class Soak:
             "latency_max_s": top,
             "recovery": self.recovery,
             "aborted": self.aborted,
+            "daemon_start_diagnostics": self.startup_diagnostics,
             "handoff": self.handoff,
             "boundary": self.boundary,
             "chain": {
