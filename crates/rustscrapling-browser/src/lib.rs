@@ -3027,10 +3027,12 @@ mod tests {
 
     #[test]
     fn the_record_cap_follows_max_recorded_requests() {
-        let mut capture = NetworkCapture::default();
         // A smaller cap keeps only the newest responses, like upstream's
         // `max_requests`; a zero cap never empties the ring into a loop.
-        capture.max_records = 2;
+        let mut capture = NetworkCapture {
+            max_records: 2,
+            ..NetworkCapture::default()
+        };
         for number in 0..5 {
             capture.observe(&CdpEvent {
                 method: "Network.responseReceived".into(),
