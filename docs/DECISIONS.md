@@ -472,3 +472,36 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - soakのセッション経路は学習キャッシュへ行を書かないため、`learned_sites`/`cache_entries`は0のままで、行の復元そのものは検証していない（DBの持続とサイズ非増加のみ）。次段で確かめるにはdaemon経由のfetch（`--direct`なし）とETag/Last-Modifiedを返すloopbackサイトが必要。
   - 段の境界でsessionオブジェクトは持続しない（決定6）。
 - 戻し方：`bench/soak.py`の`--work-dir`/`--checkpoint`/`--summary-out`/`--segment-*`/`--port`、handoff probe、boundary gate、`daemon_start_diagnostics`、`learning_db_bytes`の採取を外し、2つのワークフローと`bench/soak_chain_report.py`を削除する。1ジョブ版`g10-soak.yml`はそのまま動く。
+## D-034 G-01の残り引数: MCP `additional_args` の配線と CLI `--dns-over-https`（2026-11-30、`agent/args-wiring2`）
+
+- 問題：`browser_open`/`browser_fetch_once` の `additional_args` はブラウザ層（`parse_additional_args`/`apply_additional_args`、D-028）が完成していたのに、MCP は `unsupported_option` で拒否していた。CLI `extract fetch --dns-over-https` も型付き `unsupported` のままだった。上流 pin は `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`。
+- 上流の確認（pin原文）：
+  1. `additional_args` は **Playwright の `new_context()` オプション**で、`_base.py` が `self._context_options.update(config.additional_args)` と最後に更新する（Scrapling 自身の設定より優先）。`server.py` では `browser_open` と `browser_fetch_once` だけが引数に持ち、`browser_fetch` は持たない（セッションのページ設定は開いた時に決まる）。
+  2. `dns_over_https` は `extract fetch` の `_common_browser_options` にだけある bool で、`_base.py` が `--dns-over-https-templates=https://cloudflare-dns.com/dns-query` を**起動フラグ**に追加する（`if not config.cdp_url:` の中）。静的クライアント（`Fetcher.get` 等）には渡らない。`cli.py` の `__build_browser_kwargs` は `StealthyFetcher` の引数として渡すだけで、MCP の `tools/list` には同名の引数が無い。
+  3. Obscura は `obscura serve` のオプションしか取らない（Chromium の起動スイッチを解釈しない）。
+- 決定：
+  1. **MCP**：`browser_plan` が `additional_args` を先にパースして型付きで拒否し（起動前に名前が出る）、`open_configured_page` が `apply_settings` の後に適用する。順序は上流の `update()` と同じで、同じキーをセッション設定と `additional_args` が持てば後者が勝つ。未知キーは `unsupported_option`（名前入り）、値の型違いは `invalid_arguments`。
+  2. `browser_fetch`（セッション経路）は上流契約どおり `additional_args` を引数に持たない。ただし上流はコンテキストオプションとして**起動後も効く**ので、ラダーが Chrome へ切り替えるときのために `Engine::Browser` に開時の `additional_args` を持たせ、`escalate_session` が `additional_args` を付けて開き直す。`list_sessions` の `settings` には入れない（上流 `_session_settings` はスカラーだけを返す）。
+  3. **CLI**：`--dns-over-https` は MCP のワイヤ契約に欄が無いので、`RustScraplingMcp::with_backend(RuntimeBackend::new().with_dns_over_https(..))` という**プロセス所有者の起動設定**として渡す（`run_mcp` が `SCRAPLING_EXECUTABLE_PATH` をサーバー既定として置くのと同じ層）。ツール引数も `tools/list` も変えない。
+  4. `dns_over_https` が有効なときは Chrome を直接 primary にする（`resolve_browser_plan` の `chrome_only`）。Obscura は起動フラグを取らないため、既定 engine のままでは「Obscura 起動→`unsupported_option`→Chrome へ切替」という無駄な1往復になる。`launch_obscura` 側の名前付き拒否は保険として残す（`block_webrtc` 等と同じ扱い）。
+  5. フラグ文字列はブラウザ層の `DNS_OVER_HTTPS_FLAG` 1箇所に置き、上流の値を単体テストで固定する。静的 HTTP の `HttpOptions::dns_over_https`（D-030）は上流に対応する引数が無いので CLI からは渡さない。
+- 互換影響：
+  - `browser_open`/`browser_fetch_once` の `additional_args` は成功するようになる（それまでの `unsupported_option` は消える）。CDP で表現できないキーは従来どおり `unsupported_option` で、メッセージにキー名が入る。
+  - `browser_fetch` の引数・出力は変えない。`list_sessions` の `settings` も変えない。
+  - `extract fetch --dns-over-https` は Chrome がある配置で動作し、Chrome が無い（Obscura だけの）配置では `browser_unavailable`／`unsupported_option` の型付きエラーになる。上流は Chromium 前提なので「常に効く」わけではない点だけ差が残る。
+  - MCP サーバー単体（`rustscrapling mcp`）の既定は `dns_over_https=false` で不変。
+- 証拠（このブランチのCI）：
+  - run [46241412409](https://github.com/iiinno/RustScrapling/actions/runs/46241412409)（SHA `72359c0`）：workflow「RustScrapling verification」の6ジョブすべて success（upstream-parity・supply-chain・linux・chrome-e2e・chrome-matrix・release-smoke）。
+    - 初回 run 46239825747 はこのブランチの試験2件が落ちた（`deviceScaleFactor` は CDP では浮動小数点数、非objectの `additional_args` はツールの inputSchema が先に弾く）。2回目 46240553383 は clippy の `single_element_loop` で停止。3回目で両方直した。
+    - 4回目に `crates/rustscrapling-browser/tests/local_chrome.rs` が `Timeout("Chrome DevToolsActivePort")`（12秒待ち）で1件落ちた。このブランチは起動待ちの時間も起動処理も変えていないが、テスト並列度は増えているため、判断ではなく再実行で確かめた：同じ run の失敗ジョブだけを再実行して全部緑。ただし並列負荷で同じテストが再び落ちる余地は残る（既存の待ち時間は12秒固定）。
+  - `crates/rustscrapling-mcp/tests/additional_args_cdp.rs::additional_args_are_applied_after_the_session_settings`（モックCDPで `Emulation.setLocaleOverride` が `en-US`→`ja-JP` の順、metrics/touch/geolocation/permissions/headers の各コマンドを確認）
+  - `::refused_additional_args_name_themselves_before_the_browser`（接続先が死んでいるポートでも、拒否が起動より前だとキー名で分かる）
+  - `::browser_open_gives_the_session_page_the_additional_args`
+  - `crates/rustscrapling-mcp/src/backend.rs::destination_policy_tests::obscura_refuses_the_doh_switch_by_name`、`::the_browser_plan_follows_the_pinned_or_default_lane`（`chrome_only`）
+  - `crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_passes_the_dns_over_https_launch_flag`（起動されたブラウザの argv を記録。フラグ有りで DoH、無しで無し）
+  - `crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_accepts_dns_over_https_with_real_chrome`（実Chrome、`#[ignore]`）
+  - `crates/rustscrapling-browser/src/settings.rs::launch_arg_tests::the_dns_over_https_flag_is_the_upstream_template`
+- 残る限界：
+  - ラダーが Chrome へ切り替えたときの `additional_args` 再適用は、実 Chrome と Obscura の両方が要る E2E でしか観測できない（`ladder_fallback.rs` は Chrome が無い環境で skip）。決定2のコードパスは通るが、効果の表明はしていない。
+  - DoH が実際に Cloudflare へ問い合わせているかは観測していない（起動フラグが argv に入ることと、その状態でページが取れることまで）。
+- 戻し方：`backend.rs` の `additional_args()` と `open_configured_page` の適用、`Engine::Browser.additional_args` と `escalate_session` の挿入、`RuntimeBackend.dns_over_https`/`with_dns_over_https`/`resolve_browser_plan` の `chrome_only`、`launch_chrome` のフラグ追加、`launch_obscura` の拒否、`DNS_OVER_HTTPS_FLAG`、CLI の `with_dns_over_https` 呼び出し、3つの試験と2つの CLI 試験、`tests/additional_args_cdp.rs` を外す。

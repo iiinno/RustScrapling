@@ -147,10 +147,6 @@ fn extract_rejects_unknown_extensions_and_bodies_on_get_without_writing() {
             vec!["get", "http://127.0.0.1:9/", "out.md", "--json", "{}"],
             "invalid_arguments",
         ),
-        (
-            vec!["fetch", "http://127.0.0.1:9/", "out.md", "--dns-over-https"],
-            "unsupported",
-        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
             .arg("extract")
@@ -162,19 +158,23 @@ fn extract_rejects_unknown_extensions_and_bodies_on_get_without_writing() {
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["error"]["kind"], kind, "{args:?}");
     }
-    // --block-ads is implemented, so it must not be refused before the browser
-    // is reached: whatever fails here (no Chrome in this job), it is not the
-    // option. The applied domain set is checked by the browser crate tests.
-    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .arg("extract")
-        .args(["fetch", "http://127.0.0.1:9/", "out.md", "--block-ads"])
-        .env("SCRAPLING_EXECUTABLE_PATH", "/nonexistent/block-ads-chrome")
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "--block-ads");
-    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_ne!(error["error"]["kind"], "unsupported", "{error}");
+    // --block-ads and --dns-over-https are implemented, so neither may be
+    // refused before the browser is reached: whatever fails here (no Chrome in
+    // this job), it is not the option. The applied domain set is checked by the
+    // browser crate tests, the launch switch by
+    // extract_fetch_passes_the_dns_over_https_launch_flag.
+    for option in ["--block-ads", "--dns-over-https"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+            .arg("extract")
+            .args(["fetch", "http://127.0.0.1:9/", "out.md", option])
+            .env("SCRAPLING_EXECUTABLE_PATH", "/nonexistent/block-ads-chrome")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{option}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_ne!(error["error"]["kind"], "unsupported", "{option}: {error}");
+    }
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         0,
@@ -224,5 +224,117 @@ fn extract_fetch_renders_javascript_with_real_chrome() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "alphabeta");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Write a stand-in browser that records the argument vector it was launched
+/// with and exits, so the launch switches of a real Chrome run are observable
+/// without one. `read_debugging_endpoint` sees the exit and reports a typed
+/// browser failure, which is the failure this test expects.
+#[cfg(unix)]
+fn recording_browser(dir: &std::path::Path, name: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join(format!("{name}.argv"));
+    let script = dir.join(format!("{name}.sh"));
+    let escaped = log.to_string_lossy().replace('\'', r"'\''");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{escaped}'\nexit 0\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, log)
+}
+
+/// Upstream `--dns-over-https` is the Chromium launch switch
+/// `--dns-over-https-templates=https://cloudflare-dns.com/dns-query`
+/// (`_base.py`), not a fetch option: the CLI must put it in the browser's
+/// argument vector, and only when the flag is given.
+#[cfg(unix)]
+#[test]
+fn extract_fetch_passes_the_dns_over_https_launch_flag() {
+    let dir = std::env::temp_dir().join(format!("rs-extract-doh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let flag = "--dns-over-https-templates=https://cloudflare-dns.com/dns-query";
+    for (name, given, expected) in [("on", true, true), ("off", false, false)] {
+        let (browser, log) = recording_browser(&dir, name);
+        let out = dir.join(format!("{name}.md"));
+        let mut args = vec![
+            "extract".to_owned(),
+            "fetch".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+            out.to_str().unwrap().to_owned(),
+            "--executable-path".to_owned(),
+            browser.to_string_lossy().into_owned(),
+            "--headless".to_owned(),
+        ];
+        if given {
+            args.push("--dns-over-https".to_owned());
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+            .args(&args)
+            .output()
+            .unwrap();
+        // The stand-in browser never opens a CDP port, so the fetch fails; the
+        // argument vector it recorded is the point of the test.
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let argv = std::fs::read_to_string(&log).unwrap_or_else(|error| {
+            panic!("{name}: the browser never ran ({error})");
+        });
+        assert_eq!(
+            argv.lines().any(|arg| arg == flag),
+            expected,
+            "{name}: {argv}"
+        );
+        assert!(!out.exists(), "{name} wrote a file");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Real Chrome (opt-in): the DoH launch switch must not break a launch, so the
+/// same localhost page still renders with `--dns-over-https`. Cloudflare DoH
+/// needs no reachable network here: the page is an IP literal.
+#[test]
+#[ignore = "requires Chrome; set RUSTSCRAPLING_CHROME_FOR_TESTING"]
+fn extract_fetch_accepts_dns_over_https_with_real_chrome() {
+    let chrome = std::env::var("RUSTSCRAPLING_CHROME_FOR_TESTING")
+        .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let page = "<html><body><main><p id=probe>DoH launch</p></main></body></html>";
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("rs-extract-doh-chrome-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("probe.txt");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "extract",
+            "fetch",
+            &format!("http://127.0.0.1:{port}/"),
+            out.to_str().unwrap(),
+            "--dns-over-https",
+            "--executable-path",
+            &chrome,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "DoH launch");
     std::fs::remove_dir_all(dir).ok();
 }
