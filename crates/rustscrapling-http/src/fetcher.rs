@@ -564,6 +564,7 @@ impl FetcherConfig {
             block_internal_destinations: false,
             allowed_internal_hosts: Vec::new(),
             destination_resolver: None,
+            dns_over_https: None,
         })
     }
 }

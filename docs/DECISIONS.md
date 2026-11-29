@@ -394,3 +394,19 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - UA-CH（`navigator.userAgentData`）が未設定のまま（`PageSettings`は`Network.setUserAgentOverride`のみで`userAgentMetadata`を渡さない）。`docs/STEALTH.md`の「`Sec-CH-UA*`とUAの整合：未実装」と同じ残件。
   - `window.outerWidth/Height`が1280x960（`--window-size=1280,960`）で、`screen`は1920x1080（`Emulation.setDeviceMetricsOverride`）と食い違う。
 - 戻し方：`.github/workflows/g03-external-detection.yml`、`scripts/external_detection.sh`、`bench/bot_detection_targets.json`、`crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`を削除し、このエントリを外す。
+## D-028 staticのflask 429はヘッダではなくwreqのTLS拡張1個の差。http層にDoHリゾルバを追加（2026-11-29、`agent/http-fingerprint`）
+
+- 問題：G-04 staticの`flask.palletsprojects.com`がRustだけ429（本文は`Just a moment...`の16字）になり、同一SHAでも116/117と117/117の幅が出る。本家curl_cffiは同じrunnerから200。D-025/D-026ではHTTP fingerprint差として残していた。
+- 調査（`bench/probe_static_fingerprint.py`、run `46216837587`と再実行`46218601169`。同一runner・同一URLを条件別に3〜5回）：
+  1. Rust既定は5/5が429、`--no-stealthy-headers`は5/5が403、本家`Fetcher`とcurl_cffi（Chrome TLS＋本家既定ヘッダ）は5/5が200。Rustと同一のヘッダ集合（`cache-control`なし、macOS UA、同じ順）をcurl_cffiのTLSで送ると5/5が200。→ **ヘッダ値・順・不足ヘッダは合否を分けない**。
+  2. localhost echoの送信ヘッダは、Rustが`sec-ch-ua`〜`priority`まで本家と同一で、`accept-language`も既に送っている。差は`cache-control: max-age=0`の1個だけ。ヘッダ無しにすると403（block）へ変わるが、429（challenge）のまま失敗する。ヘッダはCloudflareの判定種別を変えるが、通過はさせない。
+  3. `tls.peet.ws`のHTTP/2指紋・SETTINGS・ヘッダ順は両者同一。TLSは ja4 `t13d1516h2_8daaf6152771_d8a2da3f94cd`（Rust）対 `t13d1517h2_8daaf6152771_cb7bf5808d99`（本家）。**cipher hash `8daaf6152771` は同一**で、暗号集合もGREASE込み16個で同一。差はJA4の拡張数（16対17）と拡張hashで、Rustに無いのはChromeが互換用に送る旧ALPS codepoint `0xCA34`（peet表示は`Unknown extension 51764`）1個だけ。wreqは`alps_use_new_codepoint(true)`で新codepoint `17613`だけを送る。D-025の「暗号16対17」はJA4の読み違いだった。
+  4. 依存の最新版を確認：wreq 0.16.5、wreq-util 0.2.1、wreq-proto 0.2.6（最新）。wreq-util 0.2.1のTLSプロファイルは0.2.0と同一、wreq 0.16.5の差分はproxy/cookie/error/libでTLS設定なし。→ 現在リリース済みの組み合わせに、この拡張を追加するbump候補は無い。修正は依存側（Chromeの拡張集合の再現）で、ヘッダでは解消しない。
+- 決定：
+  1. **ヘッダは変更しない**。`cache-control`の追加はCloudflareの合否を変えず、CDNキャッシュの挙動だけを変えるため。代わりに送信ヘッダが黙って変わらないよう`http/tests/fingerprint_headers.rs`で固定する。
+  2. staticの429は依存側原因として残す（D-025と同じ扱い）。G-04の116/117はサイト側のTLS判定で、このブランチの変更では117/117に固定できない。
+  3. **DoH**：`HttpOptions::dns_over_https`と`DohResolver`を追加する。RFC 8484の`application/dns-message`をPOSTし、AとAAAAを並行に問い合わせ、CNAME連鎖と圧縮名を解析する。結果はresolverの生存期間キャッシュし、失敗は`ErrorKind::Dns`で、システムDNSへフォールバックしない。endpointはhttpsのみ（loopbackに限りhttpを試験用に許す）。`DestinationPins`のfallbackと`check_hop`の両方へ同じresolverを渡し、DoH設定時は全redirect hopを解決・pinする（HTTP/3もpinを使う）。`destination_resolver`との同時指定は型付きエラー。
+  4. 上流の`--dns-over-https`は`extract fetch`のChromium起動フラグ`--dns-over-https-templates=https://cloudflare-dns.com/dns-query`であり、`cdp_url`では無視される（`scrapling/engines/_browsers/_base.py:534`）。Fetcherの引数ではない。**CLI/MCP/browserへの配線はcrates/rustscrapling-http外の変更になるため、このブランチでは実施せず残作業とする**。
+- 互換影響：既存呼び出しは`dns_over_https: None`で不変。DoH設定時は全名前解決がDoH経由になり、失敗はDnsエラー（フォールバックなし）。endpointのホストだけはブートストラップとしてシステム解決を1回使う（ブラウザと同じ）。TTLは適用せず、クライアントの生存期間キャッシュとする（既存のpin表と同じ）。
+- 証拠：run `46216837587`・`46218601169`（条件別プローブとTLS拡張一覧）、`crates/rustscrapling-http/tests/doh.rs`（DoH使用時の接続、未設定時の失敗、DoH失敗時の非フォールバック、同時指定拒否、loopback以外のhttp拒否）、`crates/rustscrapling-http/tests/fingerprint_headers.rs`。最終CI runは統合時に追記する。
+- 戻し方：`HttpOptions.dns_over_https`、`DohResolver`と`doh.rs`、`DestinationPins.resolver`/`set_resolver`、`HttpClient.resolver`、`guarded`と`check_hop`のDoH条件、2つの試験を外す。
