@@ -798,11 +798,17 @@ fn css_to_xpath_matches_cssselect_output() {
         ),
         ("div p", "descendant-or-self::div/descendant-or-self::*/p"),
         ("div > p", "descendant-or-self::div/p"),
-        ("div + p", "descendant-or-self::div/following-sibling::*[1]/self::p"),
+        (
+            "div + p",
+            "descendant-or-self::div/following-sibling::*[(self::p) and (position() = 1)]",
+        ),
         ("div ~ p", "descendant-or-self::div/following-sibling::p"),
         ("a[href]", "descendant-or-self::a[@href]"),
         ("a[href=\"/x\"]", "descendant-or-self::a[@href = '/x']"),
-        ("a[href*=\"x\"]", "descendant-or-self::a[contains(@href, 'x')]"),
+        (
+            "a[href*=\"x\"]",
+            "descendant-or-self::a[@href and contains(@href, 'x')]",
+        ),
         ("p::text", "descendant-or-self::p/text()"),
         ("a::attr(href)", "descendant-or-self::a/@href"),
         ("h1, h2", "descendant-or-self::h1 | descendant-or-self::h2"),
@@ -813,10 +819,11 @@ fn css_to_xpath_matches_cssselect_output() {
 
     for unsupported in [
         "",
-        "p:first-child",
-        "a[href^=\"x\"]",
-        "a[href~=\"x\"]",
+        "p, )",
+        "p:not(a b)",
+        "p:visible",
         "::before",
+        "*:first-of-type",
     ] {
         assert!(
             css_to_xpath(unsupported).is_err(),
