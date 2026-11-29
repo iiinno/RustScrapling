@@ -309,6 +309,238 @@ impl Fetcher {
     }
 }
 
+/// Why a [`BrowserLadder`] left its first browser.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    /// The page was an interstitial, a 403/429 refusal, or a CAPTCHA.
+    Blocked,
+    /// The document rendered less than a usable article (JavaScript shell).
+    ThinContent,
+    /// The primary browser did not answer within its budget.
+    Timeout,
+    /// Any other browser or transport failure.
+    Error,
+    /// The primary browser could not be started at all.
+    Unavailable,
+}
+
+impl FallbackReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::ThinContent => "thin_content",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// The engine switch a [`BrowserLadder`] recorded on a response.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FallbackNote {
+    /// Engine that produced the returned page.
+    pub browser: String,
+    pub reason: FallbackReason,
+    /// Status the primary engine reported, when it produced a page at all.
+    pub primary_status: Option<u16>,
+}
+
+/// Marker that separates the fallback note from the transport name in
+/// [`FetchResponse::protocol`]. The response shape is shared with callers that
+/// build it literally, so the note travels in the existing transport field
+/// rather than a new member nobody can see.
+pub const FALLBACK_PROTOCOL_KEY: &str = "fallback=";
+
+impl FallbackNote {
+    /// Read the note back out of a response's `protocol` value.
+    pub fn from_protocol(protocol: &str) -> Option<Self> {
+        let mut browser = None;
+        let mut reason = None;
+        let mut primary_status = None;
+        for part in protocol.split("; ") {
+            let Some((key, value)) = part.split_once('=') else {
+                continue;
+            };
+            match key {
+                "fallback" => browser = Some(value.to_owned()),
+                "reason" => {
+                    reason = Some(match value {
+                        "blocked" => FallbackReason::Blocked,
+                        "thin_content" => FallbackReason::ThinContent,
+                        "timeout" => FallbackReason::Timeout,
+                        "unavailable" => FallbackReason::Unavailable,
+                        _ => FallbackReason::Error,
+                    })
+                }
+                "status" => primary_status = value.parse::<u16>().ok(),
+                _ => {}
+            }
+        }
+        Some(Self {
+            browser: browser?,
+            reason: reason?,
+            primary_status,
+        })
+    }
+
+    fn render(&self, base: Option<&str>) -> String {
+        let mut value = match base {
+            Some(base) if !base.is_empty() => base.to_owned(),
+            _ => "CDP".to_owned(),
+        };
+        value.push_str("; fallback=");
+        value.push_str(&self.browser);
+        value.push_str("; reason=");
+        value.push_str(self.reason.label());
+        if let Some(status) = self.primary_status {
+            value.push_str("; status=");
+            value.push_str(&status.to_string());
+        }
+        value
+    }
+}
+
+/// The recorded engine switch of a response, when a ladder served it.
+pub fn fallback_note(response: &FetchResponse) -> Option<FallbackNote> {
+    let protocol = response.protocol.as_deref()?;
+    FallbackNote::from_protocol(protocol)
+}
+
+/// Two browsers in priority order, used as a single [`BrowserBackend`].
+///
+/// The primary is asked first. When it answers with a challenge, a page too thin
+/// to be an article, or a retryable failure, the secondary is asked once and its
+/// result is kept when it is at least as usable. The switch is recorded on the
+/// response `protocol` ([`FALLBACK_PROTOCOL_KEY`]) so a caller can tell that the
+/// configured default browser did not produce the page. When the secondary is
+/// absent from the deployment, nothing changes: the primary's typed error is
+/// returned as it was.
+pub struct BrowserLadder {
+    primary: Arc<dyn BrowserBackend>,
+    secondary: Arc<dyn BrowserBackend>,
+    primary_name: String,
+    secondary_name: String,
+}
+
+impl BrowserLadder {
+    /// Wrap a primary and a fallback backend under the labels used in the note.
+    pub fn with_fallback(
+        primary: Arc<dyn BrowserBackend>,
+        primary_name: &str,
+        secondary: Arc<dyn BrowserBackend>,
+        secondary_name: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            primary,
+            secondary,
+            primary_name: primary_name.to_owned(),
+            secondary_name: secondary_name.to_owned(),
+        })
+    }
+
+    fn switch_note(&self, reason: FallbackReason, status: Option<u16>) -> FallbackNote {
+        FallbackNote {
+            browser: self.secondary_name.clone(),
+            reason,
+            primary_status: status,
+        }
+    }
+
+    fn describe_primary(&self, reason: FallbackReason) -> String {
+        format!(
+            "{} after {} {}",
+            self.secondary_name,
+            self.primary_name,
+            reason.label()
+        )
+    }
+}
+
+impl BrowserBackend for BrowserLadder {
+    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            let primary = self.primary.fetch(url, headed).await;
+            let reason = match &primary {
+                Ok(response) => ladder_defect(response),
+                Err(error) => ladder_error_reason(error.kind),
+            };
+            let Some(reason) = reason else {
+                return primary;
+            };
+            let primary_status = match &primary {
+                Ok(response) => response.status.into(),
+                Err(error) => error.status,
+            };
+            let secondary = self.secondary.fetch(url, headed).await;
+            let note = self.switch_note(reason, primary_status);
+            match (primary, secondary) {
+                // Both answered: keep the fallback when it is usable or simply
+                // carries more of the document than the challenged page did.
+                (Ok(primary), Ok(mut page)) => {
+                    let improved = usable_page(&page)
+                        || visible_text_len(&page.body).unwrap_or_default()
+                            > visible_text_len(&primary.body).unwrap_or_default();
+                    if !improved {
+                        return Ok(primary);
+                    }
+                    page.protocol = Some(note.render(page.protocol.as_deref()));
+                    Ok(page)
+                }
+                // The fallback failed: the primary's answer is still better
+                // than an error, and it keeps its challenge status for callers.
+                (Ok(primary), Err(_)) => Ok(primary),
+                // Only the fallback answered: return its page, marked.
+                (Err(_), Ok(mut page)) => {
+                    page.protocol = Some(note.render(page.protocol.as_deref()));
+                    Ok(page)
+                }
+                // Neither engine produced a page: report the fallback's typed
+                // error, naming the primary failure so the log is not silent.
+                (Err(primary_error), Err(mut error)) => {
+                    let described = self.describe_primary(reason);
+                    error.message = format!(
+                        "{} [{}; primary: {}]",
+                        error.message, described, primary_error.message
+                    );
+                    if error.status.is_none() {
+                        error.status = primary_error.status;
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+/// The defect that makes a primary browser result worth a second engine.
+fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
+    if response.blocked() {
+        Some(FallbackReason::Blocked)
+    } else if needs_browser(response) {
+        Some(FallbackReason::ThinContent)
+    } else {
+        None
+    }
+}
+
+/// A page a caller can work with: not a refusal, and not a JavaScript shell.
+fn usable_page(response: &FetchResponse) -> bool {
+    !response.blocked()
+        && visible_text_len(&response.body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
+}
+
+fn ladder_error_reason(kind: FetchErrorKind) -> Option<FallbackReason> {
+    match kind {
+        FetchErrorKind::Blocked => Some(FallbackReason::Blocked),
+        FetchErrorKind::Timeout => Some(FallbackReason::Timeout),
+        FetchErrorKind::BrowserUnavailable => Some(FallbackReason::Unavailable),
+        FetchErrorKind::Browser | FetchErrorKind::Transport => Some(FallbackReason::Error),
+        _ => None,
+    }
+}
+
 fn domain(input: &str) -> Result<String, FetchError> {
     let parsed = Url::parse(input).map_err(|_| FetchError {
         kind: FetchErrorKind::InvalidRequest,
@@ -456,6 +688,56 @@ mod tests {
             })
         }
     }
+
+    /// A browser that always answers with one prepared outcome.
+    struct Scripted {
+        outcome: Result<(u16, Vec<u8>), FetchError>,
+        calls: Arc<Mutex<usize>>,
+    }
+    impl Scripted {
+        fn new(outcome: Result<(u16, Vec<u8>), FetchError>) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                calls: Arc::new(Mutex::new(0)),
+            })
+        }
+    }
+    impl BrowserBackend for Scripted {
+        fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+            Box::pin(async move {
+                *self.calls.lock().await += 1;
+                let (status, body) = self.outcome.clone()?;
+                Ok(FetchResponse {
+                    status,
+                    final_url: url.into(),
+                    headers: vec![],
+                    body,
+                    tier: FetchTier::Browser,
+                    protocol: Some("CDP".into()),
+                })
+            })
+        }
+    }
+    fn article() -> Vec<u8> {
+        let prose = "This article explains how a crawler resolves links. ".repeat(20);
+        format!("<html><body><article><p>{prose}</p></article></body></html>").into_bytes()
+    }
+    fn challenge() -> Vec<u8> {
+        b"<html><head><title>Just a moment...</title></head><body>\
+          <script>window._cf_chl_opt={};</script></body></html>"
+            .to_vec()
+    }
+    fn shell() -> Vec<u8> {
+        b"<html><body><div id=app></div><script src=/app.js></script></body></html>".to_vec()
+    }
+    fn failure(kind: FetchErrorKind) -> FetchError {
+        FetchError {
+            kind,
+            message: format!("{kind:?}").to_lowercase(),
+            hint: String::new(),
+            status: None,
+        }
+    }
     #[test]
     fn a_javascript_shell_is_too_thin_to_trust() {
         let body = br#"<!DOCTYPE html><html><head><script src="/static/jquery.js"></script>
@@ -564,5 +846,114 @@ mod tests {
             .remember("http://example.com", FetchTier::Headed)
             .await;
         assert_eq!(fetcher.learned_tier("http://EXAMPLE.COM").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_challenged_primary_page_is_refetched_on_the_fallback() {
+        let obscura = Scripted::new(Ok((403, challenge())));
+        let chrome = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+        let page = ladder
+            .fetch("https://example.com/protected", false)
+            .await
+            .unwrap();
+        assert!(page.success());
+        assert_eq!(*obscura.calls.lock().await, 1);
+        assert_eq!(*chrome.calls.lock().await, 1);
+        let note = fallback_note(&page).expect("the switch must be recorded");
+        assert_eq!(note.browser, "chrome");
+        assert_eq!(note.reason, FallbackReason::Blocked);
+        assert_eq!(note.primary_status, Some(403));
+        assert_eq!(
+            page.protocol.as_deref(),
+            Some("CDP; fallback=chrome; reason=blocked; status=403")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_javascript_shell_escalates_without_being_called_a_block() {
+        let primary = Scripted::new(Ok((200, shell())));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder
+            .fetch("https://example.com/app", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_note(&page).map(|note| note.reason),
+            Some(FallbackReason::ThinContent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_usable_primary_page_never_touches_the_fallback() {
+        let primary = Scripted::new(Ok((200, article())));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(primary.clone(), "obscura", fallback.clone(), "chrome");
+        let page = ladder.fetch("https://example.com/a", false).await.unwrap();
+        assert!(page.success());
+        assert_eq!(*fallback.calls.lock().await, 0);
+        assert!(fallback_note(&page).is_none());
+        assert_eq!(page.protocol.as_deref(), Some("CDP"));
+    }
+
+    #[tokio::test]
+    async fn a_primary_timeout_is_refetched_and_recorded() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder
+            .fetch("https://example.com/slow", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_note(&page).map(|note| note.reason),
+            Some(FallbackReason::Timeout)
+        );
+        assert!(page
+            .protocol
+            .unwrap()
+            .contains("fallback=chrome; reason=timeout"));
+    }
+
+    #[tokio::test]
+    async fn a_challenged_fallback_page_is_not_a_success() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
+        let fallback = Scripted::new(Ok((403, challenge())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder.fetch("https://example.com/x", false).await.unwrap();
+        assert!(!page.success(), "a refusal must never look like a success");
+        assert!(fallback_note(&page).is_some());
+    }
+
+    #[tokio::test]
+    async fn when_every_engine_fails_the_typed_error_names_both() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::Blocked)));
+        let fallback = Scripted::new(Err(failure(FetchErrorKind::Browser)));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let error = ladder
+            .fetch("https://example.com/y", false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::Browser);
+        assert!(
+            error.message.contains("chrome after obscura blocked"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_fallback_note_round_trips_through_the_protocol_field() {
+        let note = FallbackNote {
+            browser: "chrome".into(),
+            reason: FallbackReason::ThinContent,
+            primary_status: Some(200),
+        };
+        let rendered = note.render(Some("CDP"));
+        assert_eq!(FallbackNote::from_protocol(&rendered), Some(note));
+        assert!(FallbackNote::from_protocol("CDP (h2)").is_none());
     }
 }

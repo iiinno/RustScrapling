@@ -1243,6 +1243,44 @@ impl BrowserPage {
             .await
     }
 
+    /// A command that may legitimately take longer than the transport default.
+    /// `Page.navigate` is synchronous on some CDP servers (Obscura resolves the
+    /// document before replying), so the caller's navigation budget must reach
+    /// the transport; a fixed 20 s cut would abort a 30 s navigation.
+    async fn raw_within(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        self.connection
+            .send_with_timeout(method, params, Some(&self.session_id), timeout)
+            .await
+    }
+
+    /// `document.readyState` with Runtime left disabled (D-007), for servers
+    /// that report the commit but never emit the main frame's `load`.
+    async fn ready_state(&self) -> Option<String> {
+        let value = self
+            .raw(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.readyState",
+                    "returnByValue": true,
+                    "awaitPromise": false
+                }),
+            )
+            .await
+            .ok()?;
+        if value.get("exceptionDetails").is_some() {
+            return None;
+        }
+        value
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
     /// Navigate without injecting JavaScript or enabling Runtime.
     pub async fn navigate(
         &self,
@@ -1323,7 +1361,11 @@ impl BrowserPage {
             params["referrer"] = referrer.into();
             params["referrerPolicy"] = "unsafeUrl".into();
         }
-        let navigate = self.raw("Page.navigate", params);
+        let navigate = self.raw_within(
+            "Page.navigate",
+            params,
+            navigation_command_budget(navigation_timeout),
+        );
         tokio::pin!(navigate);
         // A slow navigation acknowledgment must not stop event consumption:
         // an ad-heavy page can emit more events than the broadcast buffer
@@ -1369,17 +1411,46 @@ impl BrowserPage {
             // browser emits lifecycle events but no "load", accept the bare
             // event after a bounded grace so a minimal CDP server still works.
             let mut fallback: Option<tokio::time::Instant> = None;
+            // A committed document whose main-frame `load` never arrives still
+            // has a readable DOM once the parser ended. `document.readyState`
+            // is polled from the commit onward (Runtime stays disabled, D-007):
+            // "complete" ends the wait, "interactive" twice confirms that the
+            // deferred scripts have run. The navigation deadline is unchanged,
+            // so a document stuck in "loading" still times out.
+            let mut ready_poll: Option<tokio::time::Instant> = None;
+            let mut saw_interactive = false;
             loop {
                 let received = {
                     let recv = receiver.recv();
                     tokio::pin!(recv);
-                    match fallback {
+                    let wake = match (fallback, ready_poll) {
+                        (Some(grace), Some(poll)) => Some(grace.min(poll)),
+                        (grace, poll) => grace.or(poll),
+                    };
+                    match wake {
                         Some(at) => tokio::select! {
-                            result = &mut recv => result,
-                            _ = tokio::time::sleep_until(at) => return Ok(()),
+                            result = &mut recv => Some(result),
+                            _ = tokio::time::sleep_until(at) => None,
                         },
-                        None => recv.await,
+                        None => Some(recv.await),
                     }
+                };
+                let Some(received) = received else {
+                    let now = tokio::time::Instant::now();
+                    if ready_poll.is_some_and(|at| at <= now) {
+                        let state = self.ready_state().await;
+                        if state.as_deref() == Some("complete")
+                            || (saw_interactive && state.as_deref() == Some("interactive"))
+                        {
+                            return Ok(());
+                        }
+                        saw_interactive = state.as_deref() == Some("interactive");
+                        ready_poll = Some(now + READY_POLL_INTERVAL);
+                        continue;
+                    }
+                    // The lifecycle grace expired: this server emits only the
+                    // bare load event, which is its completion signal.
+                    return Ok(());
                 };
                 match received {
                     Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
@@ -1398,6 +1469,9 @@ impl BrowserPage {
                                 if same_loader && event.params.pointer("/frame/parentId").is_none()
                                 {
                                     committed = true;
+                                    ready_poll.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + READY_LOAD_GRACE
+                                    });
                                 }
                             }
                             "Page.lifecycleEvent" => {
@@ -1417,6 +1491,20 @@ impl BrowserPage {
                                 };
                                 if same_loader && frame == Some(self.main_frame.as_str()) {
                                     saw_lifecycle = true;
+                                    // Some CDP servers report the navigation's
+                                    // loader id on the lifecycle stream but a
+                                    // different one on `frameNavigated`
+                                    // (Obscura on a Cloudflare challenge page).
+                                    // The loader-matched main-frame `commit`
+                                    // is the commit just as much as the frame
+                                    // event; without it the whole wait hung
+                                    // until the deadline on such pages.
+                                    if matches!(name, "commit" | "DOMContentLoaded") {
+                                        committed = true;
+                                        ready_poll.get_or_insert_with(|| {
+                                            tokio::time::Instant::now() + READY_LOAD_GRACE
+                                        });
+                                    }
                                     if committed && name == "load" {
                                         return Ok(());
                                     }
@@ -2082,6 +2170,23 @@ impl BrowserPage {
             .await?;
         Ok(())
     }
+}
+
+/// First `document.readyState` probe after the document committed. A browser
+/// that emits lifecycle `load` does so well inside this window, so the normal
+/// path never pays for a probe.
+const READY_LOAD_GRACE: Duration = Duration::from_millis(750);
+
+/// Spacing between readiness probes while the main-frame `load` is missing.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Slack after the caller's navigation deadline before the transport gives up
+/// on the command itself. The caller's deadline stays authoritative; this only
+/// stops the transport's fixed 20 s from cutting a longer configured budget.
+const NAVIGATION_COMMAND_GRACE: Duration = Duration::from_secs(5);
+
+fn navigation_command_budget(navigation_timeout: Duration) -> Duration {
+    navigation_timeout.saturating_add(NAVIGATION_COMMAND_GRACE)
 }
 
 fn record_network(event: &CdpEvent) -> NetworkRecord {
@@ -2769,6 +2874,22 @@ mod state_file_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_navigation_command_budget_follows_the_caller_and_beats_the_old_default() {
+        // A synchronous `Page.navigate` (Obscura) must be allowed the whole
+        // caller budget; the transport's former fixed 20 s cut it early.
+        assert_eq!(
+            navigation_command_budget(Duration::from_secs(30)),
+            Duration::from_secs(35)
+        );
+        assert!(navigation_command_budget(Duration::from_secs(30)) > Duration::from_secs(20));
+        // A short budget stays short: the caller's deadline, not a floor.
+        assert_eq!(
+            navigation_command_budget(Duration::from_secs(5)),
+            Duration::from_secs(10)
+        );
+    }
 
     #[test]
     fn network_history_is_bounded_and_old_ids_are_not_reused() {
