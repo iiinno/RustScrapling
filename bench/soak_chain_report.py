@@ -27,19 +27,26 @@ import pathlib
 
 
 def collect(root: pathlib.Path) -> list[dict]:
-    summaries: list[dict] = []
+    """One summary per segment.
+
+    Every work artifact carries the cumulative chain, so segment 1's summary
+    appears in all five artifacts. Keep the newest copy of each index: artifacts
+    are downloaded in name order, so a later copy is the more complete one.
+    """
+    by_index: dict[int, dict] = {}
     if not root.is_dir():
-        return summaries
+        return []
     for directory in sorted(root.iterdir()):
         if not directory.is_dir():
             continue
         for path in sorted(directory.glob("segment-*-summary.json")):
             try:
-                summaries.append(json.loads(path.read_text()))
+                summary = json.loads(path.read_text())
             except (OSError, ValueError) as error:
                 print(f"warning: cannot read {path}: {error}")
-    summaries.sort(key=lambda summary: int(summary.get("segment_index", 0)))
-    return summaries
+                continue
+            by_index[int(summary.get("segment_index", 0))] = summary
+    return [by_index[index] for index in sorted(by_index)]
 
 
 def render(bundle: dict) -> str:
