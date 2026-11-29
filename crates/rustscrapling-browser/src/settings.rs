@@ -607,19 +607,13 @@ impl BrowserPage {
     /// `disable_resources`) through `Fetch` interception of only those
     /// types; `false` stops intercepting.
     pub async fn set_resources_disabled(&self, disabled: bool) -> Result<(), BrowserError> {
-        if disabled {
-            // Pause every request and decide by its resource type in the page
-            // monitor; type-specific Fetch filters differ between versions.
-            self.monitor.lock().block_paused_requests = true;
-            self.raw(
-                "Fetch.enable",
-                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
-            )
-            .await?;
-        } else if std::mem::take(&mut self.monitor.lock().block_paused_requests) {
-            self.raw("Fetch.disable", json!({})).await?;
-        }
-        Ok(())
+        // Pause every request and decide by its resource type in the page
+        // monitor; type-specific Fetch filters differ between versions. The
+        // same `Fetch.enable` carries the proxy auth hook, and a second
+        // `Fetch.enable` would replace both its patterns and that flag, so
+        // every user of the domain goes through one sync (D-035).
+        self.monitor.lock().block_paused_requests = disabled;
+        self.sync_fetch_interception().await
     }
 }
 

@@ -209,9 +209,19 @@ async fn browser_open_rejects_the_timezone_obscura_ignores() {
     browser.shutdown().await.expect("shutdown");
 }
 
-/// `construct_proxy_dict`: authenticated proxies need an upstream-style
-/// `{server, username, password}` dictionary. RustScrapling rejects that half
-/// of the contract with a typed error instead of dropping the credentials.
+/// A credential marker: it must never come back in a message.
+const PROXY_MARKER: &str = "session-parity-marker-6d21";
+
+/// `construct_proxy_dict` answers proxy credentials over CDP `Fetch.authRequired`
+/// (D-035), so the dictionary form is no longer refused on Chrome. The typed
+/// refusals that remain are engine-shaped: an attached browser (`cdp_url`) gets
+/// its egress from whoever launched it, and the Obscura engine has no auth hook
+/// (the Chrome answer is covered by `proxy_validation.rs`,
+/// `proxy_auth_mock.rs` and `proxy_auth_chrome_e2e.rs`).
+///
+/// The name predates D-035 and is kept because
+/// `docs/compat/EVIDENCE.json` cites it (the row is replaced when the level
+/// moves to `verified`).
 #[tokio::test]
 async fn proxy_dictionary_authentication_is_a_typed_unsupported_error() {
     let handler = RustScraplingMcp::default();
@@ -220,13 +230,164 @@ async fn proxy_dictionary_authentication_is_a_typed_unsupported_error() {
         "browser_open",
         json!({
             "session_id": "proxy",
-            "executable_path": std::env::current_exe().unwrap(),
-            "proxy": { "server": "http://127.0.0.1:9", "username": "u", "password": "p" }
+            "cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc",
+            "proxy": { "server": "http://127.0.0.1:9", "username": "u", "password": PROXY_MARKER }
         }),
     )
     .await;
     assert_eq!(error_kind(&result), "unsupported_option");
     assert!(text(&result).contains("proxy"), "{}", text(&result));
+    assert!(!text(&result).contains(PROXY_MARKER), "{}", text(&result));
+
+    // Without credentials the same rule holds: a proxy is an egress, and an
+    // attached browser already has one.
+    let plain = call(
+        &handler,
+        "browser_open",
+        json!({
+            "session_id": "proxy",
+            "cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc",
+            "proxy": "http://127.0.0.1:9"
+        }),
+    )
+    .await;
+    assert_eq!(error_kind(&plain), "unsupported_option");
+    assert!(text(&plain).contains("proxy"), "{}", text(&plain));
+}
+
+/// `browser_open` accepts the upstream dictionary (with credentials) and never
+/// echoes it: the failure that follows is about the missing browser, not the
+/// proxy, and it carries no part of the credential.
+#[tokio::test]
+async fn browser_open_accepts_an_authenticated_proxy_without_echoing_it() {
+    let handler = RustScraplingMcp::default();
+    let result = call(
+        &handler,
+        "browser_open",
+        json!({
+            "session_id": "proxy",
+            "executable_path": "/nonexistent/chrome-for-proxy-test",
+            "proxy": {
+                "server": "http://127.0.0.1:9",
+                "username": "fixture-user",
+                "password": PROXY_MARKER,
+            }
+        }),
+    )
+    .await;
+    // The proxy itself is no longer the reason for a refusal.
+    assert_eq!(
+        error_kind(&result),
+        "invalid_arguments",
+        "{}",
+        text(&result)
+    );
+    assert!(!text(&result).contains(PROXY_MARKER), "{}", text(&result));
+    assert!(!text(&result).contains("fixture-user"), "{}", text(&result));
+}
+
+/// `browser_fetch_once` takes the same launch options (`StealthyFetcher.fetch`
+/// builds one `StealthySession`), so the same proxy is accepted there.
+#[tokio::test]
+async fn browser_fetch_once_accepts_an_authenticated_proxy_without_echoing_it() {
+    let handler = RustScraplingMcp::default();
+    let result = call(
+        &handler,
+        "browser_fetch_once",
+        json!({
+            "url": "http://proxy-auth-fixture.invalid/",
+            "executable_path": "/nonexistent/chrome-for-proxy-test",
+            "proxy": {
+                "server": "http://127.0.0.1:9",
+                "username": "fixture-user",
+                "password": PROXY_MARKER,
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_kind(&result),
+        "invalid_arguments",
+        "{}",
+        text(&result)
+    );
+    assert!(!text(&result).contains(PROXY_MARKER), "{}", text(&result));
+}
+
+/// A proxy value upstream would reject is refused before a browser starts, and
+/// the refusal paraphrases the value instead of echoing it.
+#[tokio::test]
+async fn an_invalid_proxy_is_refused_before_the_browser_starts() {
+    let handler = RustScraplingMcp::default();
+    // A dictionary shape msgspec accepts (`Dict[str, str]`) but
+    // `construct_proxy_dict` refuses, because the credential would go on the
+    // command line.
+    let smuggled = call(
+        &handler,
+        "browser_open",
+        json!({
+            "session_id": "proxy",
+            "executable_path": "/nonexistent/chrome-for-proxy-test",
+            "proxy": { "server": format!("http://fixture-user:{PROXY_MARKER}@127.0.0.1:9") }
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_kind(&smuggled),
+        "invalid_arguments",
+        "{}",
+        text(&smuggled)
+    );
+    assert!(text(&smuggled).contains("username"), "{}", text(&smuggled));
+    assert!(
+        !text(&smuggled).contains(PROXY_MARKER),
+        "{}",
+        text(&smuggled)
+    );
+
+    // A string `urlparse` cannot use (upstream `ValueError`).
+    let scheme = call(
+        &handler,
+        "browser_open",
+        json!({
+            "session_id": "proxy",
+            "executable_path": "/nonexistent/chrome-for-proxy-test",
+            "proxy": "ftp://127.0.0.1:9"
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_kind(&scheme),
+        "invalid_arguments",
+        "{}",
+        text(&scheme)
+    );
+    assert!(
+        text(&scheme).contains("Invalid proxy string"),
+        "{}",
+        text(&scheme)
+    );
+
+    // `socks4`/`socks5` are inside the upstream scheme list, so they pass the
+    // proxy check and stop at the missing browser instead.
+    for value in ["socks4://127.0.0.1:1080", "socks5://127.0.0.1:1080"] {
+        let socks = call(
+            &handler,
+            "browser_open",
+            json!({
+                "session_id": "proxy",
+                "executable_path": "/nonexistent/chrome-for-proxy-test",
+                "proxy": value
+            }),
+        )
+        .await;
+        assert_eq!(error_kind(&socks), "invalid_arguments", "{value}");
+        assert!(
+            text(&socks).contains("Chrome executable not found"),
+            "{value}: {}",
+            text(&socks)
+        );
+    }
 }
 
 /// The same path with a setting Obscura implements: no false error.
