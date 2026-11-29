@@ -28,9 +28,13 @@ fn load_cases() -> Vec<Value> {
     fixture["cases"].as_array().expect("cases").clone()
 }
 
+/// The tree summary one fixture case maps to: root tag, first `<p>` text
+/// content, and every element tag with its count.
+type CaseSummary = (String, Option<String>, BTreeMap<String, usize>);
+
 /// The tree summary the fixture records: root tag, first `<p>` text content
 /// and every element tag with its count.
-fn summarize(dom: &Dom) -> (String, Option<String>, BTreeMap<String, usize>) {
+fn summarize(dom: &Dom) -> CaseSummary {
     let root = dom
         .document_element()
         .expect("selector content always parses a root element");
@@ -49,7 +53,7 @@ fn summarize(dom: &Dom) -> (String, Option<String>, BTreeMap<String, usize>) {
     (root_tag, p_text, counts)
 }
 
-fn run_case(case: &Value) -> Result<(String, Option<String>, BTreeMap<String, usize>), String> {
+fn run_case(case: &Value) -> Result<CaseSummary, String> {
     let options = CompatOptions {
         huge_tree: case["huge_tree"].as_bool().unwrap_or(true),
         encoding: case["encoding"].as_str().map(str::to_owned),
