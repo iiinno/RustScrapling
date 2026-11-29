@@ -1,0 +1,51 @@
+name: Static HTTP fingerprint probe (manual)
+
+# One-off diagnosis for the G-04 static 429. Manual only; it sends ~40
+# requests to one public page and is deleted before the branch is handed back.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact upstream Scrapling v0.5 source
+        uses: actions/checkout@v4
+        with:
+          repository: D4Vinci/Scrapling
+          ref: 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0
+          path: upstream-scrapling
+          persist-credentials: false
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev clang pkg-config
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build RustScrapling release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Install upstream into an isolated venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upstream-venv"
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet --upgrade pip
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet "./upstream-scrapling[fetchers]"
+          "$RUNNER_TEMP/upstream-venv/bin/pip" freeze | grep -iE "scrapling|curl.cffi"
+      - name: Probe
+        run: >
+          "$RUNNER_TEMP/upstream-venv/bin/python" bench/probe_static_fingerprint.py
+          --rust target/release/rustscrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --upstream upstream-scrapling
+          --trials 5 | tee probe.log
+      - name: Upload probe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-fingerprint-probe-${{ github.sha }}
+          path: probe.log
+          retention-days: 14
