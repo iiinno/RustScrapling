@@ -491,6 +491,9 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - `extract fetch --dns-over-https` は Chrome がある配置で動作し、Chrome が無い（Obscura だけの）配置では `browser_unavailable`／`unsupported_option` の型付きエラーになる。上流は Chromium 前提なので「常に効く」わけではない点だけ差が残る。
   - MCP サーバー単体（`rustscrapling mcp`）の既定は `dns_over_https=false` で不変。
 - 証拠（このブランチのCI）：
+  - run [46241412409](https://github.com/iiinno/RustScrapling/actions/runs/46241412409)（SHA `72359c0`）：workflow「RustScrapling verification」の6ジョブすべて success（upstream-parity・supply-chain・linux・chrome-e2e・chrome-matrix・release-smoke）。
+    - 初回 run 46239825747 はこのブランチの試験2件が落ちた（`deviceScaleFactor` は CDP では浮動小数点数、非objectの `additional_args` はツールの inputSchema が先に弾く）。2回目 46240553383 は clippy の `single_element_loop` で停止。3回目で両方直した。
+    - 4回目に `crates/rustscrapling-browser/tests/local_chrome.rs` が `Timeout("Chrome DevToolsActivePort")`（12秒待ち）で1件落ちた。このブランチは起動待ちの時間も起動処理も変えていないが、テスト並列度は増えているため、判断ではなく再実行で確かめた：同じ run の失敗ジョブだけを再実行して全部緑。ただし並列負荷で同じテストが再び落ちる余地は残る（既存の待ち時間は12秒固定）。
   - `crates/rustscrapling-mcp/tests/additional_args_cdp.rs::additional_args_are_applied_after_the_session_settings`（モックCDPで `Emulation.setLocaleOverride` が `en-US`→`ja-JP` の順、metrics/touch/geolocation/permissions/headers の各コマンドを確認）
   - `::refused_additional_args_name_themselves_before_the_browser`（接続先が死んでいるポートでも、拒否が起動より前だとキー名で分かる）
   - `::browser_open_gives_the_session_page_the_additional_args`
