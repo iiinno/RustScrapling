@@ -13,9 +13,14 @@ name: G-10 soak chain (24 h+ across hosted-runner jobs)
 #     停止後が清潔・傾き上限内・handoff ok）を `chain.g10_evidence` に出す
 #
 # 使い方（詳細は _workspace/agent-kit/reports/g10-chain/report.md）:
-#   gh workflow run g10-soak-chain.yml --ref <branch>                       # smoke
-#   gh workflow run g10-soak-chain.yml --ref main -f profile=full -f reason="G-10 24h"
+# 起動は2通り:
+#   * workflow_dispatch（既定 smoke、`profile=full` で24時間。既定ブランチにファイルが
+#     入ってから使う）: gh workflow run g10-soak-chain.yml -f profile=full -f reason="..."
+#   * `soak-chain/**` へのpush（smoke固定）。workflow_dispatch だけを持つワークフローは
+#     既定ブランチに無いと repo に登録されないため、枝で受け渡しを試すときはこちらを使う。
 on:
+  push:
+    branches: ["soak-chain/**"]
   workflow_dispatch:
     inputs:
       profile:
@@ -49,12 +54,14 @@ jobs:
       sample_seconds: ${{ steps.plan.outputs.sample_seconds }}
       restart_every: ${{ steps.plan.outputs.restart_every }}
       total_seconds: ${{ steps.plan.outputs.total_seconds }}
+      profile: ${{ steps.plan.outputs.profile }}
     steps:
       - name: Plan the chain
         id: plan
         env:
-          PROFILE: ${{ inputs.profile }}
-          REASON: ${{ inputs.reason }}
+          # push では inputs が空になる。push は smoke 固定（24時間の起動は dispatch のみ）。
+          PROFILE: ${{ inputs.profile || 'smoke' }}
+          REASON: ${{ inputs.reason || github.event_name }}
         run: |
           set -euo pipefail
           case "$PROFILE" in
@@ -73,6 +80,7 @@ jobs:
             echo "::error::a smoke run needs at least two segments to cross a boundary"; exit 1
           fi
           {
+            echo "profile=$PROFILE"
             echo "segments=$segments"
             echo "segment_seconds=$segment_seconds"
             echo "sample_seconds=$sample_seconds"
@@ -197,8 +205,9 @@ jobs:
           path: segments
       - name: Assemble the chain evidence
         env:
-          PROFILE: ${{ inputs.profile }}
-          REASON: ${{ inputs.reason }}
+          # push では inputs が空になる。push は smoke 固定（24時間の起動は dispatch のみ）。
+          PROFILE: ${{ inputs.profile || 'smoke' }}
+          REASON: ${{ inputs.reason || github.event_name }}
         run: |
           set -euo pipefail
           python3 bench/soak_chain_report.py \
