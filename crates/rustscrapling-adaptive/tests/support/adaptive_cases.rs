@@ -114,6 +114,7 @@ pub fn run_case(payload: &Value) -> Result<Value, String> {
     let html_b = str_field(payload, "html_b")?;
     let options = CompatOptions {
         keep_comments: bool_field(payload, "keep_comments"),
+        ..CompatOptions::default()
     };
     let dom_a = parse_html(html_a, &options)?;
     let dom_b = parse_html(html_b, &options)?;

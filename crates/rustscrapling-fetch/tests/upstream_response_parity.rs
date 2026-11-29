@@ -584,6 +584,40 @@ async fn parser_config_reaches_the_response_like_upstream() {
     assert!(Response::new(init).unwrap().meta.contains_key("proxy"));
 }
 
+#[test]
+fn huge_tree_selector_config_reaches_the_parser() {
+    // Upstream passes `huge_tree` through `selector_config` to
+    // `HTMLParser(huge_tree=...)`; the default lifts libxml2's depth limit
+    // and `False` re-enables it, truncating a recovered parse.
+    let deep = format!("{}x{}", "<div>".repeat(300), "</div>".repeat(300));
+    let response = Response::new(ResponseInit::new(
+        "https://example.com",
+        deep.as_bytes(),
+        200,
+        "OK",
+    ))
+    .unwrap();
+    assert_eq!(response.css("div").unwrap().len(), 300);
+
+    let mut init = ResponseInit::new("https://example.com", deep.as_bytes(), 200, "OK");
+    init.config.huge_tree = false;
+    let response = Response::new(init).unwrap();
+    assert!(
+        response.css("div").unwrap().len() < 300,
+        "the depth limit must truncate the recovered tree"
+    );
+}
+
+#[test]
+fn an_unknown_encoding_label_is_a_typed_error() {
+    // Upstream raises `LookupError` when the `encoding` label is not a known
+    // codec; the Rust Response refuses the label instead of silently
+    // substituting a different decoder.
+    let mut init = ResponseInit::new("https://example.com", b"<html></html>", 200, "OK");
+    init.encoding = "not-a-codec";
+    assert!(matches!(Response::new(init), Err(ResponseError::Parse(_))));
+}
+
 // ------------------------------------------------------- find / find_all
 
 #[test]

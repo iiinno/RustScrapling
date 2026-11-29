@@ -5,6 +5,11 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [dependencies]
+encoding_rs = "0.8"
 html5ever = "0.39"
 libxml = "0.3.23"
 markup5ever = "0.39"
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"

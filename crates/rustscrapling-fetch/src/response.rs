@@ -26,7 +26,7 @@ use rustscrapling_dom::{
 };
 use rustscrapling_extract::compat::response_markdown;
 use rustscrapling_http::fetcher::ParserConfig;
-use rustscrapling_http::{charset_from_headers, decode_body, decode_with_label, HttpResponse};
+use rustscrapling_http::{charset_from_headers, decode_with_label, HttpResponse};
 use rustscrapling_select::public_selector::{
     FindFilter, PublicSelectorError, Selector as PublicSelector,
 };
@@ -286,12 +286,19 @@ impl<'a> ResponseInit<'a> {
 
 impl Response {
     pub fn new(init: ResponseInit<'_>) -> Result<Self, ResponseError> {
-        let text = decode_with_label(init.encoding, init.content)
-            .unwrap_or_else(|| String::from_utf8_lossy(init.content).into_owned());
+        // Upstream `Response.__init__` (`engines/toolbelt/custom.py`) encodes a
+        // `str` content to UTF-8 and hands the bytes plus the `encoding` label
+        // to `Selector`; an unknown label raises `LookupError` there, so it is
+        // a typed error here instead of a silent fallback.
+        let text = decode_with_label(init.encoding, init.content).ok_or_else(|| {
+            ResponseError::Parse(format!("unknown encoding: '{}'", init.encoding))
+        })?;
         let dom = parse_html(
             &text,
             &CompatOptions {
                 keep_comments: init.config.keep_comments,
+                huge_tree: init.config.huge_tree,
+                ..CompatOptions::default()
             },
         )
         .map_err(ResponseError::Parse)?;
@@ -331,13 +338,17 @@ impl Response {
             .as_deref()
             .map(|label| label.trim().trim_matches('"').to_owned())
             .unwrap_or_else(|| "utf-8".into());
-        let text = decode_with_label(&encoding, &response.body).unwrap_or_else(|| {
-            decode_body(&response.headers, &response.body, &response.final_url).0
-        });
+        // Upstream `ResponseFactory` passes the header charset (default
+        // `utf-8`) to `Selector(encoding=...)`; an unknown label raises
+        // `LookupError` there, so it is a typed error here as well.
+        let text = decode_with_label(&encoding, &response.body)
+            .ok_or_else(|| ResponseError::Parse(format!("unknown encoding: '{encoding}'")))?;
         let dom = parse_html(
             &text,
             &CompatOptions {
                 keep_comments: config.keep_comments,
+                huge_tree: config.huge_tree,
+                ..CompatOptions::default()
             },
         )
         .map_err(ResponseError::Parse)?;
