@@ -70,7 +70,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -207,9 +207,6 @@ pub struct NetGuard {
     listener: Arc<Mutex<Option<SocketAddr>>>,
     /// The token of a started guard; `None` unless `require_token` was set.
     token: Option<GuardToken>,
-    /// Live relayed connections, so tests can wait for the ceiling to be
-    /// reached (or released) instead of racing the accept loop.
-    active: Arc<AtomicUsize>,
 }
 
 /// A guard's random proxy credential.
@@ -239,19 +236,6 @@ impl fmt::Debug for NetGuard {
     }
 }
 
-/// A relayed-connection slot: releases the semaphore permit and keeps the
-/// live-connection count in step when the relay task ends.
-struct PermitGuard {
-    permit: tokio::sync::OwnedSemaphorePermit,
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for PermitGuard {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 impl NetGuard {
     /// A guard with the system resolver and no allowed hosts.
     pub fn new(policy: Arc<dyn AddressPolicy>) -> Self {
@@ -264,7 +248,6 @@ impl NetGuard {
             require_token: false,
             listener: Arc::new(Mutex::new(None)),
             token: None,
-            active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -420,8 +403,6 @@ impl NetGuard {
         let blocked = Arc::clone(&guard.blocked);
         let limits = guard.limits;
         let guard = Arc::new(guard);
-        let active = Arc::clone(&guard.active);
-        let active_handle = Arc::clone(&guard.active);
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -437,11 +418,6 @@ impl NetGuard {
                         continue;
                     }
                 };
-                active.fetch_add(1, Ordering::Relaxed);
-                let permit = PermitGuard {
-                    permit,
-                    active: Arc::clone(&active),
-                };
                 let guard = Arc::clone(&guard);
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -453,7 +429,6 @@ impl NetGuard {
             port,
             blocked,
             credential,
-            active: active_handle,
             task,
         })
     }
@@ -619,8 +594,6 @@ pub struct RunningNetGuard {
     blocked: Arc<Mutex<Vec<String>>>,
     /// The secret of the token this proxy demands, when it demands one.
     credential: Option<String>,
-    /// Live relayed connections (see [`NetGuard`]'s `active`).
-    active: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -628,11 +601,6 @@ impl RunningNetGuard {
     /// The loopback port the proxy listens on.
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// Live relayed connections, for tests that wait on the ceiling.
-    pub fn active_connections(&self) -> usize {
-        self.active.load(Ordering::Relaxed)
     }
 
     /// `host:port`, the value of Chrome's `--proxy-server`.
