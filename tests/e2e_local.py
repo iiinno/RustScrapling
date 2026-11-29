@@ -111,7 +111,7 @@ class CliSmoke(unittest.TestCase):
         self.assertEqual(result["schema_version"], 1)
         self.assertEqual(result["tier"], "http")
         failure = self.cli("get", self.url + "/blocked", "--direct", ok=False)
-        self.assertEqual(json.loads(failure.stderr)["error"]["kind"], "blocked")
+        self.assertEqual(json.loads(failure.stderr)["error"]["kind"], "source_refused")
 
     def test_post_body(self):
         result = self.cli("post", self.url + "/echo", "--data", "agent-echo-test", "--direct")
