@@ -242,7 +242,7 @@ impl fmt::Debug for NetGuard {
 /// A relayed-connection slot: releases the semaphore permit and keeps the
 /// live-connection count in step when the relay task ends.
 struct PermitGuard {
-    permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: tokio::sync::OwnedSemaphorePermit,
     active: Arc<AtomicUsize>,
 }
 
@@ -439,7 +439,7 @@ impl NetGuard {
                 };
                 active.fetch_add(1, Ordering::Relaxed);
                 let permit = PermitGuard {
-                    permit,
+                    _permit: permit,
                     active: Arc::clone(&active),
                 };
                 let guard = Arc::clone(&guard);
