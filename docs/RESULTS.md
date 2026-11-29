@@ -553,3 +553,17 @@ G-10の合格条件は24時間連続。hosted runnerの6時間上限のため本
 - robots遵守は各1回だけ（Rust 33.1s/138、本家54.8s/141）。時間はRustが速いが成功数が3件少ないためgate規則ではFAIL判定。差の内訳は`www.w3.org`2件と`datatracker.ietf.org`で、いずれもRustがrobots.txtを取得できず（w3.orgのrobots.txt自体がCloudflareの403）「方針を確立できないときは拒否」に倒れたため（Rustの`robots_disallowed`は9件）。本家は取得できないrobots.txtを許可として扱う。robots遵守そのものの意味論の差で、gate構成（robots off）の判定には影響しない。
 - プローブは1回だけ。TCP/TLSの分布は毎回同じ傾向（p50 16〜17ms）だが、窓による差は未計測。
 - `www.w3.org`の403は原因を特定したが未解決（依存側のプロファイル修正待ち）。
+
+## 2026-11-30 統合(5ec654a→): 6担当分の取り込みとゲート判定
+
+| 担当 | 最終SHA | CI run | 要点 |
+| --- | --- | --- | --- |
+| G-01引数(`agent/g01-args`) | `acc695f` | 46220244496 | `--block-ads`(広告ドメイン3,526件をpinから機械抽出+実Chrome E2E)、`additional_args`(CDP 13キー対応・他は型付き拒否)、network記録範囲(1000件/1MiB/20MiB、可変上限)。EVIDENCE 5行更新 |
+| prettify+save(`agent/g01-unsupported`) | `b772242` | 46220745103 | libxml2 2.14.6 HTMLダンパ移植(28実ページ・94,679要素でlxml一致)、`Selector.save`は`AdaptiveStorage` trait注入。EVIDENCE: verified 354→357、unsupported 11→8 |
+| Ladder配線(`agent/ladder-wiring`) | `90679ae` | 46221028570 | CLI/MCPの全browser取得経路が既定Obscura+Chromeフォールバック。切替理由を`protocol`に`fallback=chrome; reason=…`で記録、決定的E2Eで実証 |
+| HTTP指紋+DoH(`agent/http-fingerprint`) | `02d9082` | 46221911716 | 429の原因はwreq ClientHelloの旧ALPS codepoint `0xCA34`欠損(D-025の「暗号16対17」は読み違いと訂正、修正はwreq側)。http層に`DohResolver`実装(redirect各hopをDoHでpin)。G-04 static再計測 run 46222755120: 117/117 |
+| G-03外部実測(`agent/g03-external`) | `62e2794` | 46218295580 | 実Chromeで6検知ページを製品経路で測定しartifact化。`webdriver=false`全6、sannysoft `failed`セル0、browserscan `Normal`、nowsecure通過。D-029 |
+| G-10 chain(`agent/g10-chain`) | `2638fc4` | 46229049010 | 5段×5時間の24h chain+境界の資源増加機械判定。短縮スモーク3段緑(境界2/2、失敗0)。24hフルを起動: run 46238391992 |
+
+- 統合`5ec654a`で全workflow緑(RustScrapling verification push/PR・Windows build・G-06・G-13)。
+- ゲート判定(所有者委任): **G-03・G-04・G-11・G-12をPASS**、G-10は24h実行中、G-01はPARTIAL継続(verified 357/394・partial 29・unsupported 8)。判断記録は`docs/DECISIONS.md`(G-11残余承認・G-01対象外判断・G-12実機承認・D-028〜D-033)。
