@@ -476,12 +476,20 @@ impl NetGuard {
             if !line[..colon].eq_ignore_ascii_case(b"proxy-authorization") {
                 continue;
             }
-            let value: Vec<u8> = line[colon + 1..]
-                .iter()
-                .copied()
-                .filter(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-                .collect();
-            return constant_time_eq(&value, expected);
+            // The value after the single separating space is what the token
+            // compares against; only the line ending is removed here, because
+            // the credential itself is compared byte for byte.
+            let mut value = &line[colon + 1..];
+            if let Some(stripped) = value.strip_prefix(b" ") {
+                value = stripped;
+            }
+            if let Some(stripped) = value.strip_suffix(b"\n") {
+                value = stripped;
+            }
+            if let Some(stripped) = value.strip_suffix(b"\r") {
+                value = stripped;
+            }
+            return constant_time_eq(value, expected);
         }
         false
     }
