@@ -227,11 +227,11 @@ async fn metadata_only_is_not_success_or_learned() {
 }
 
 #[tokio::test]
-async fn invalid_declared_utf8_is_not_success_or_learned() {
+async fn invalid_declared_utf8_html_is_not_success_or_learned() {
     check_content(
         200,
-        "text/plain; charset=utf-8",
-        b"\x93\xfa\x96\x7b\x8c\xea",
+        "text/html; charset=utf-8",
+        b"<!doctype html><html><body><p>\x93\xfa\x96\x7b\x8c\xea</p></body></html>",
         Some(FetchErrorKind::DecodeFailed),
     )
     .await;
@@ -262,12 +262,60 @@ async fn unsupported_declared_charset_is_typed() {
 }
 
 #[tokio::test]
-async fn declared_utf8_with_shift_jis_bytes_is_typed() {
-    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("研究結果");
+async fn declared_utf8_html_with_shift_jis_bytes_is_typed() {
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("<html><body>研究結果</body></html>");
     check_content(
         200,
-        "text/plain; charset=utf-8",
+        "text/html; charset=utf-8",
         &bytes,
+        Some(FetchErrorKind::DecodeFailed),
+    )
+    .await;
+}
+
+/// Upstream `ResponseFactory._extract_encoding` only reads the header charset
+/// and `Selector.body` keeps a non-document body as raw bytes, so a download
+/// without a declared charset is a successful acquisition whatever its bytes
+/// are. Binary bodies in particular must not become `decode_failed`.
+#[tokio::test]
+async fn pdf_body_without_charset_is_success_and_learned() {
+    let mut body = b"%PDF-1.4\n%\x93\x8c\x8b\x9e\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+    body.push(0x00);
+    body.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+    check_content(200, "application/pdf", &body, None).await;
+}
+
+#[tokio::test]
+async fn cp1252_csv_without_charset_is_success_and_learned() {
+    check_content(200, "text/csv", b"name,city\nJos\xe9,M\xfcnchen\n", None).await;
+}
+
+#[tokio::test]
+async fn plain_text_without_charset_is_success_and_learned() {
+    check_content(200, "text/plain", b"R\xe9sum\xe9\n", None).await;
+}
+
+/// The strict rule still applies to a document: a page whose bytes do not
+/// match its charset (here the UTF-8 default) is not a usable page.
+#[tokio::test]
+async fn html_without_declaration_and_cp1252_bytes_is_typed() {
+    check_content(
+        200,
+        "text/html",
+        b"<html><body><p>caf\xe9</p></body></html>",
+        Some(FetchErrorKind::DecodeFailed),
+    )
+    .await;
+}
+
+/// An unknown charset label is a `LookupError` while upstream builds the HTML
+/// parser, before it reads any body, so it is typed for every content type.
+#[tokio::test]
+async fn unsupported_charset_on_a_non_document_body_is_typed() {
+    check_content(
+        200,
+        "application/pdf; charset=x-unknown",
+        b"%PDF-1.4\n",
         Some(FetchErrorKind::DecodeFailed),
     )
     .await;
@@ -278,8 +326,8 @@ async fn output_text_keeps_the_upstream_replacement_default() {
     let response = FetchResponse {
         status: 200,
         final_url: "https://example.test/legacy".into(),
-        headers: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
-        body: b"\x93\xfa\x96\x7b\x8c\xea".to_vec(),
+        headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+        body: b"<html><body><p>\x93\xfa\x96\x7b\x8c\xea</p></body></html>".to_vec(),
         tier: FetchTier::Http,
         protocol: None,
     };
