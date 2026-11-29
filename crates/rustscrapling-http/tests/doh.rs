@@ -92,6 +92,7 @@ async fn doh_server(questions: Arc<Mutex<Vec<Question>>>, fail: bool) -> String 
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
+            let questions = questions.clone();
             tokio::spawn(async move {
                 let request = read_request(&mut socket).await;
                 let body_at = request
@@ -224,14 +225,15 @@ async fn a_failing_doh_endpoint_never_falls_back_to_the_system_resolver() {
     let questions = Arc::new(Mutex::new(Vec::new()));
     let endpoint = doh_server(questions.clone(), true).await;
     let hits = Arc::new(AtomicUsize::new(0));
-    let hosts = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let listener_hits = hits.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
+            listener_hits.fetch_add(1, Ordering::SeqCst);
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
@@ -246,7 +248,6 @@ async fn a_failing_doh_endpoint_never_falls_back_to_the_system_resolver() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Dns, "{error}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    assert!(hosts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

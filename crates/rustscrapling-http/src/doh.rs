@@ -385,7 +385,9 @@ fn read_name(message: &[u8], start: usize) -> Result<(String, usize), HttpError>
             }
         } else if length == 0 {
             position += 1;
-            end.get_or_insert(position);
+            if end.is_none() {
+                end = Some(position);
+            }
             break;
         } else if length <= 63 {
             let label = message
