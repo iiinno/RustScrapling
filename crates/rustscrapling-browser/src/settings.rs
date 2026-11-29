@@ -126,6 +126,12 @@ pub const PLAYWRIGHT_HEADLESS_SWITCHES: &[&str] = &[
     "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
 ];
 
+/// Upstream `dns_over_https`: the Chromium launch flag that sends every DNS
+/// query through Cloudflare's DoH endpoint instead of the local resolver, so a
+/// proxied session does not leak lookups (`_base.py`: `--dns-over-https-templates=`).
+pub const DNS_OVER_HTTPS_FLAG: &str =
+    "--dns-over-https-templates=https://cloudflare-dns.com/dns-query";
+
 /// The argument list upstream's browser process receives: Playwright
 /// switches, headless extras, then Scrapling's `DEFAULT_ARGS` +
 /// `STEALTH_ARGS`. Feature lists are merged by [`merge_feature_switches`]
@@ -709,6 +715,17 @@ mod launch_arg_tests {
         assert!(!merged.iter().any(|a| a == "--no-sandbox"));
         assert!(!upstream_launch_args(false).contains(&"--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4".to_owned())
             || UPSTREAM_LAUNCH_ARGS.iter().any(|a| a.starts_with("--blink-settings=")));
+    }
+
+    /// Upstream adds the DoH template only when `dns_over_https` is on
+    /// (`_base.py`), and the value is Cloudflare's resolver, verbatim.
+    #[test]
+    fn the_dns_over_https_flag_is_the_upstream_template() {
+        assert_eq!(
+            DNS_OVER_HTTPS_FLAG,
+            "--dns-over-https-templates=https://cloudflare-dns.com/dns-query"
+        );
+        assert!(!upstream_launch_args(true).contains(&DNS_OVER_HTTPS_FLAG.to_owned()));
     }
 }
 

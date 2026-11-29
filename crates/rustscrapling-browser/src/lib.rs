@@ -30,8 +30,8 @@ pub use options::{
 };
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
-    DISABLED_RESOURCE_TYPES, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES, PLAYWRIGHT_SWITCHES,
-    UPSTREAM_LAUNCH_ARGS,
+    DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
+    PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS,
 };
 pub use transport::{BrowserError, CdpEvent};
 

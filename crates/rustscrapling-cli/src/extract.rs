@@ -146,7 +146,7 @@ struct BrowserArgs {
     headless: bool,
     #[arg(long, overrides_with = "headless")]
     no_headless: bool,
-    /// Route DNS through DoH (not implemented: typed error when enabled).
+    /// Route DNS through Cloudflare's DoH (a Chromium launch flag).
     #[arg(long, overrides_with = "no_dns_over_https")]
     dns_over_https: bool,
     #[arg(long, overrides_with = "dns_over_https")]
@@ -332,20 +332,19 @@ async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> Result<Valu
 }
 
 async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String> {
-    let unsupported = |what: &str| {
-        error(
-            "unsupported",
-            format!("{what} is not implemented in RustScrapling yet"),
-            "Run without this option",
-        )
-    };
-    if pair(args.dns_over_https, args.no_dns_over_https, false) {
-        return Err(unsupported("--dns-over-https"));
-    }
     let block_ads = pair(args.block_ads, args.no_block_ads, false);
     let (extra_headers, _) = parse_header_lines(&args.extra_headers, false)
         .map_err(|e| error("invalid_arguments", e, "See --help"))?;
-    let server = RustScraplingMcp::default();
+    // Upstream `--dns-over-https` is a Chromium launch flag, not a fetcher
+    // argument (`_base.py`), and the pinned MCP catalog has no field for it:
+    // the option travels as a launch setting of the server this command owns.
+    let server = RustScraplingMcp::with_backend(std::sync::Arc::new(
+        rustscrapling_mcp::RuntimeBackend::new().with_dns_over_https(pair(
+            args.dns_over_https,
+            args.no_dns_over_https,
+            false,
+        )),
+    ));
     let mut open = json!({
         "session_id": "extract",
         "headless": pair(args.headless, args.no_headless, true),

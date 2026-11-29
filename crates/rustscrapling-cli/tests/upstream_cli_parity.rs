@@ -474,9 +474,9 @@ fn cli_delete_sends_no_body() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// Upstream `fetch` (cli.py): every `StealthyFetcher` option is accepted, the
-/// options RustScrapling cannot honour yet are typed `unsupported` errors, and
-/// a missing browser is a typed failure that writes no file.
+/// Upstream `fetch` (cli.py): every `StealthyFetcher` option is accepted (none
+/// is refused as `unsupported` any more), and a missing browser is a typed
+/// failure that writes no file.
 #[test]
 fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
     let dir = tempdir("fetch");
@@ -522,11 +522,24 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
         "a failed fetch must not write the output file"
     );
 
-    let unsupported = [("--dns-over-https", "unsupported")];
-    for (flag, kind) in unsupported {
-        let (code, _, stderr) = run(&["extract", "fetch", "http://127.0.0.1:9/", &out_text, flag]);
+    // Upstream `--dns-over-https` is a Chromium launch switch, so it is
+    // accepted too; whatever fails here is not the option itself.
+    for flag in ["--dns-over-https"] {
+        let (code, _, stderr) = run(&[
+            "extract",
+            "fetch",
+            "http://127.0.0.1:9/",
+            &out_text,
+            flag,
+            "--executable-path",
+            "/nonexistent/chrome-for-testing",
+        ]);
         assert_eq!(code, 1, "{flag}: {stderr}");
-        assert_eq!(error_envelope(&stderr)["error"]["kind"], kind, "{flag}");
+        assert_ne!(
+            error_envelope(&stderr)["error"]["kind"],
+            "unsupported",
+            "{flag}: {stderr}"
+        );
         assert!(!out.exists(), "{flag} wrote a file");
     }
     // Upstream `--block-ads` reaches the fetcher as `block_ads=True`; the port

@@ -9,9 +9,9 @@ use std::{
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use rustscrapling_browser::{
-    detect_block, BrowserAction, BrowserClient, BrowserOriginState, BrowserPage, ElementState,
-    LaunchOptions, LoadState, MouseButton, NetworkRecord, ObscuraOptions, PageSettings,
-    PointerTarget,
+    detect_block, parse_additional_args, AdditionalArgs, AdditionalArgsError, BrowserAction,
+    BrowserClient, BrowserOriginState, BrowserPage, ElementState, LaunchOptions, LoadState,
+    MouseButton, NetworkRecord, ObscuraOptions, PageSettings, PointerTarget,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
 use rustscrapling_fetch::{ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason};
@@ -181,6 +181,11 @@ enum Engine {
         /// A switch recorded before the first fetch (the primary could not
         /// start), carried into the next fetch result.
         note: Option<FallbackNote>,
+        /// Upstream `additional_args` given to `browser_open`. They are context
+        /// options, so the engine the ladder switches to must apply them to its
+        /// page as well (D-034). Deep in `settings` they cannot travel:
+        /// `list_sessions` reports the scalar settings upstream reports.
+        additional_args: Value,
     },
 }
 
@@ -224,11 +229,13 @@ impl BrowserPlan {
 
 /// The engine order for one tool call: an explicit `cdp_url` or
 /// `executable_path` is used alone, and the default (neither) is Obscura with
-/// Chrome behind it. A visible window is a Chrome capability — Obscura is
-/// always headless — so `headless: false` starts Chrome directly.
+/// Chrome behind it. A visible window and a Chromium launch switch are Chrome
+/// capabilities — Obscura has neither, and it only takes `obscura serve`
+/// options — so `headless: false` and a Chromium-only switch start Chrome
+/// directly.
 fn resolve_browser_plan(
     pinned: Option<BrowserSource>,
-    headed: bool,
+    chrome_only: bool,
     obscura: Option<PathBuf>,
     chrome: Option<PathBuf>,
 ) -> Result<BrowserPlan, BackendError> {
@@ -238,7 +245,7 @@ fn resolve_browser_plan(
             fallback: None,
         });
     }
-    match (if headed { None } else { obscura }, chrome) {
+    match (if chrome_only { None } else { obscura }, chrome) {
         (Some(primary), Some(fallback)) => Ok(BrowserPlan {
             primary: BrowserSource::Obscura(primary),
             fallback: Some(BrowserSource::Chrome(fallback)),
@@ -313,10 +320,21 @@ pub struct RuntimeBackend {
     policy: NetworkPolicy,
     /// Ceilings that apply only while `policy.block_private` is on (D-024).
     limits: CallLimits,
+    /// Upstream `dns_over_https` for the browsers this server launches. The
+    /// MCP wire catalog has no field for it (upstream's MCP server does not
+    /// expose the option; only the CLI's `extract fetch` has it), so the
+    /// process owner sets it once instead of every tool call carrying it.
+    dns_over_https: bool,
 }
 impl RuntimeBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Route every launch's DNS through Cloudflare's DoH (D-034).
+    pub fn with_dns_over_https(mut self, enabled: bool) -> Self {
+        self.dns_over_https = enabled;
+        self
     }
 
     pub fn with_policy(policy: NetworkPolicy) -> Self {
@@ -937,10 +955,12 @@ impl RuntimeBackend {
         }
     }
 
-    /// Which engines this call may use, in order. Rejects the arguments that
-    /// no launch path can honour (`additional_args`), before anything starts.
+    /// Which engines this call may use, in order. Refuses `additional_args`
+    /// this port cannot apply, before anything starts.
     fn browser_plan(&self, args: &Map<String, Value>) -> Result<BrowserPlan, BackendError> {
-        reject_nonempty_object(args, "additional_args")?;
+        // Parse now, so a refused option names itself before a browser is
+        // launched; `open_configured_page` parses it again to apply it.
+        additional_args(args)?;
         let pinned = if let Some(cdp) = opt_str(args, "cdp_url")? {
             Some(BrowserSource::Endpoint(cdp.to_owned()))
         } else {
@@ -948,7 +968,7 @@ impl RuntimeBackend {
         };
         resolve_browser_plan(
             pinned,
-            !opt_bool(args, "headless", true)?,
+            !opt_bool(args, "headless", true)? || self.dns_over_https,
             obscura_executable(),
             default_chrome(),
         )
@@ -1010,6 +1030,13 @@ impl RuntimeBackend {
         launch
             .extra_args
             .extend(rustscrapling_browser::upstream_launch_args(launch.headless));
+        if self.dns_over_https {
+            // Upstream appends this to the launch flags only when it launches
+            // the browser; an attached browser keeps its own egress (D-034).
+            launch
+                .extra_args
+                .push(rustscrapling_browser::DNS_OVER_HTTPS_FLAG.to_owned());
+        }
         if opt_bool(args, "block_webrtc", false)? {
             launch.extra_args.extend([
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
@@ -1033,21 +1060,29 @@ impl RuntimeBackend {
 
     /// The default primary engine. Options that exist only as Chrome launch
     /// flags cannot be honoured by Obscura, so they are refused rather than
-    /// silently dropped (`additional_args` is refused for every engine).
+    /// silently dropped (`block_webrtc`, `allow_webgl`, `hide_canvas`,
+    /// `real_chrome` and the server-wide `dns_over_https`).
     async fn launch_obscura(
         &self,
         args: &Map<String, Value>,
         path: &Path,
     ) -> Result<BrowserClient, BackendError> {
+        let mut chrome_only: Vec<&str> = Vec::new();
         for key in ["block_webrtc", "allow_webgl", "hide_canvas", "real_chrome"] {
             if args.get(key).is_some_and(|value| !value.is_null()) {
-                return Err(BackendError::new(
-                    "unsupported_option",
-                    format!(
-                        "'{key}' is a Chrome launch option; pass executable_path to use Chrome, or omit it for the default Obscura engine"
-                    ),
-                ));
+                chrome_only.push(key);
             }
+        }
+        if self.dns_over_https {
+            chrome_only.push("--dns-over-https");
+        }
+        if let Some(key) = chrome_only.first() {
+            return Err(BackendError::new(
+                "unsupported_option",
+                format!(
+                    "'{key}' is a Chrome launch option; pass executable_path to use Chrome, or omit it for the default Obscura engine"
+                ),
+            ));
         }
         let mut launch = ObscuraOptions::new(path.to_path_buf());
         match args.get("proxy").filter(|value| !value.is_null()) {
@@ -1106,6 +1141,14 @@ impl RuntimeBackend {
             let _ = page.close().await;
             return Err(error.into());
         }
+        // Upstream applies `additional_args` after its own context options
+        // (`_base.py`: `self._context_options.update(config.additional_args)`),
+        // so a caller's option wins over the session setting it repeats.
+        let overrides = additional_args(args)?;
+        if let Err(error) = page.apply_additional_args(&overrides).await {
+            let _ = page.close().await;
+            return Err(error.into());
+        }
         Ok(page)
     }
 
@@ -1153,6 +1196,7 @@ impl RuntimeBackend {
                 network: NetworkHistory::default(),
                 fallback,
                 note,
+                additional_args: args.get("additional_args").cloned().unwrap_or(Value::Null),
             },
             settings,
             "stealthy",
@@ -1352,14 +1396,19 @@ impl RuntimeBackend {
         args: &Map<String, Value>,
         primary: Fetched,
     ) -> Result<(Fetched, Option<FallbackNote>), BackendError> {
-        let (secondary, settings) = {
-            let Engine::Browser { fallback, .. } = &session.engine else {
+        let (secondary, settings, additional_args) = {
+            let Engine::Browser {
+                fallback,
+                additional_args,
+                ..
+            } = &session.engine
+            else {
                 return Ok((primary, None));
             };
             let Some(secondary) = fallback.clone() else {
                 return Ok((primary, None));
             };
-            (secondary, session.settings.clone())
+            (secondary, session.settings.clone(), additional_args.clone())
         };
         let Some(reason) = ladder_page_reason(primary.status.unwrap_or(0), primary.body.as_bytes())
             .or_else(|| challenge_reason(&primary))
@@ -1367,8 +1416,12 @@ impl RuntimeBackend {
             return Ok((primary, None));
         };
         // The session's open-time settings, so the fallback page keeps the
-        // locale, timezone and user agent the caller asked for.
-        let launch_args = session_launch_args(&settings);
+        // locale, timezone and user agent the caller asked for (and its
+        // `additional_args`, which upstream keeps as context options).
+        let mut launch_args = session_launch_args(&settings);
+        if !additional_args.is_null() {
+            launch_args.insert("additional_args".to_owned(), additional_args);
+        }
         let client = match self.launch_browser(&launch_args, &secondary).await {
             Ok(client) => client,
             Err(_) => return Ok((primary, None)),
@@ -2314,11 +2367,19 @@ async fn fetch_on_page(
     })
 }
 
-fn reject_nonempty_object(args: &Map<String, Value>, key: &str) -> Result<(), BackendError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::Object(map)) if map.is_empty() => Ok(()),
-        Some(_) => Err(BackendError::unsupported(key)),
+/// Upstream `additional_args` for this call: the Playwright context options
+/// this port can apply. An empty or absent object means "apply nothing".
+fn additional_args(args: &Map<String, Value>) -> Result<AdditionalArgs, BackendError> {
+    match args.get("additional_args") {
+        None | Some(Value::Null) => Ok(AdditionalArgs::default()),
+        Some(value) => parse_additional_args(value).map_err(|error| match error {
+            // A known upstream option this port has no CDP equivalent for keeps
+            // its name, so a caller can tell what to drop (D-028).
+            AdditionalArgsError::Unsupported { .. } => {
+                BackendError::new("unsupported_option", error.to_string())
+            }
+            _ => BackendError::new("invalid_arguments", error.to_string()),
+        }),
     }
 }
 
@@ -2634,6 +2695,9 @@ fn browser_session_settings(args: &Map<String, Value>) -> Result<Value, BackendE
             }
         }
     }
+    // Upstream `_session_settings` reports only scalar settings, so a nested
+    // `additional_args` object is not part of this dictionary; the session
+    // keeps it next to its page instead (D-034).
     Ok(Value::Object(settings))
 }
 
@@ -3358,10 +3422,16 @@ mod destination_policy_tests {
         assert_eq!(plan.fallback_label(), "chrome");
         assert_eq!(plan.primary.label(), "obscura");
         // Obscura is always headless, so a visible window starts Chrome.
-        let headed = resolve_browser_plan(None, true, Some(obscura), Some(chrome.clone()))
+        let headed = resolve_browser_plan(None, true, Some(obscura.clone()), Some(chrome.clone()))
             .expect("Chrome can be visible");
-        assert_eq!(headed.primary, BrowserSource::Chrome(chrome));
+        assert_eq!(headed.primary, BrowserSource::Chrome(chrome.clone()));
         assert!(headed.fallback.is_none());
+        // A Chromium launch switch is a Chrome capability too: DoH starts
+        // Chrome directly instead of launching an engine that cannot honour it.
+        let doh = resolve_browser_plan(None, true, Some(obscura), Some(chrome.clone()))
+            .expect("Chrome can route DNS through DoH");
+        assert_eq!(doh.primary, BrowserSource::Chrome(chrome));
+        assert!(doh.fallback.is_none());
         let missing = resolve_browser_plan(None, false, None, None);
         assert_eq!(
             missing.err().map(|error| error.kind).as_deref(),
@@ -3454,6 +3524,21 @@ mod destination_policy_tests {
         assert_eq!(settings["locale"], json!("de-DE"));
         assert_eq!(settings["headless"], json!(false));
         assert!(settings.get("cdp_url").is_none());
+    }
+
+    /// D-034: Obscura takes `obscura serve` options, not Chromium switches, so
+    /// the DoH launch flag is refused by name instead of being dropped.
+    #[tokio::test]
+    async fn obscura_refuses_the_doh_switch_by_name() {
+        let backend = RuntimeBackend::new().with_dns_over_https(true);
+        let args = json!({}).as_object().unwrap().clone();
+        let error = backend
+            .launch_obscura(&args, &PathBuf::from("/obscura"))
+            .await
+            .err()
+            .expect("Obscura cannot route DNS through DoH");
+        assert_eq!(error.kind, "unsupported_option");
+        assert!(error.message.contains("--dns-over-https"), "{error:?}");
     }
 
     /// D-024: an exposed server caps `timeout` (upstream `timeout: null` is
