@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use crate::browser_adapter::BrowserLane;
 use crate::curl::{parse_cookie_string, parse_curl, shlex_split, CurlRequest};
 use crate::logging;
+use crate::open_browser;
 
 const HISTORY: usize = 5;
 
@@ -574,18 +575,12 @@ impl Shell {
             .map_err(|e| fail("io", e.to_string(), "Check the temporary directory"))?;
         file.write_all(page.body.as_bytes())
             .map_err(|e| fail("io", e.to_string(), "Check the temporary directory"))?;
-        // Like upstream `webbrowser.open`, but only when a browser command is
-        // configured explicitly; headless sessions just get the file path.
-        let opened = std::env::var_os("BROWSER").is_some_and(|browser| {
-            std::process::Command::new(browser)
-                .arg(&path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
-        });
-        Ok(json!({"saved_to": path.to_string_lossy(), "opened": opened}))
+        // Upstream `show_page_in_browser` hands the file to `webbrowser.open`,
+        // which prefers `$BROWSER` and otherwise starts the platform's default
+        // browser; a launch that cannot be started is logged and skipped.
+        let launch = open_browser::open(&path);
+        let (saved_to, opened, opener) = (path.to_string_lossy(), launch.opened, launch.program);
+        Ok(json!({"saved_to": saved_to, "opened": opened, "opener": opener}))
     }
 
     /// Execute one command line; `Ok(None)` means "exit".
@@ -801,7 +796,7 @@ fn banner() -> String {
         ("text|md|html [SEL] [--full]", "Upstream Convertor output (main content unless --full)"),
         ("uncurl 'curl ...'", "Convert a DevTools curl command to a request"),
         ("curl2fetcher 'curl ...'", "Convert a curl command and perform the request"),
-        ("view", "Save the page to a temp file (opens $BROWSER if set)"),
+        ("view", "Save the page to a temp file and open it in a browser"),
         ("help / exit", "Show this help / leave (Ctrl+D also exits)"),
     ];
     let mut text = format!(

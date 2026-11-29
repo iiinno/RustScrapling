@@ -7,9 +7,13 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 
 fn shell(code: &str) -> (i32, String, String) {
+    // No browser launcher and no display: `view` must be deterministic here and
+    // in the browser-launcher tests below, which set these explicitly.
     let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
         .args(["shell", "-c", code])
         .env_remove("BROWSER")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .output()
         .unwrap();
     (
@@ -240,6 +244,165 @@ fn errors_are_typed_and_scripts_from_stdin_work() {
     assert_eq!(status, 0);
     assert!(help.contains("curl2fetcher"));
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// Upstream `show_page_in_browser` writes the page and hands it to
+/// `webbrowser.open`: `$BROWSER` when it is set, otherwise the platform launcher
+/// (`xdg-open` on Linux, which upstream registers only when a display exists). A
+/// launcher that cannot be started is logged and the saved path is still
+/// reported, so `view` never fails on a missing browser.
+#[cfg(unix)]
+#[test]
+fn view_opens_the_default_browser_when_browser_is_unset() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// One `shell -c "load PAGE\nview"` run with a controlled browser
+    /// environment: `PATH` is only the given directory and the display is set
+    /// explicitly, so no developer or CI machine setting leaks in.
+    fn view_with(
+        page: &Path,
+        path: &Path,
+        log: &Path,
+        browser: Option<&Path>,
+        display: Option<&str>,
+    ) -> (i32, Value, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustscrapling"));
+        command
+            .args(["shell", "-c", &format!("load {}\nview", page.display())])
+            .env_remove("BROWSER")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", path)
+            .env("RUSTSCRAPLING_TEST_OPEN_LOG", log);
+        if let Some(browser) = browser {
+            command.env("BROWSER", browser);
+        }
+        if let Some(display) = display {
+            command.env("DISPLAY", display);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        // Line 1 is the `load` summary, line 2 the `view` result.
+        let viewed = stdout
+            .lines()
+            .nth(1)
+            .unwrap_or_else(|| panic!("no view output: {stdout}"))
+            .to_owned();
+        (
+            output.status.code().unwrap_or(-1),
+            serde_json::from_str(&viewed).unwrap(),
+            stderr,
+        )
+    }
+
+    /// The launcher runs in the background (`webbrowser`'s `BackgroundBrowser`
+    /// does not wait either), so wait for the file it recorded.
+    fn wait_for(path: &Path) -> String {
+        for _ in 0..250 {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            if !text.trim().is_empty() {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!(
+            "the test launcher never recorded its argument in {}",
+            path.display()
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!("rs-shell-view-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let bin = dir.join("bin");
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let page = dir.join("page.html");
+    std::fs::write(&page, "<html><body><p class=x>view me</p></body></html>").unwrap();
+    let log = dir.join("opened.log");
+    // A stand-in for `xdg-open` on `PATH`: the real launcher must never be used
+    // by a test, so the checks below read the argument it received instead.
+    let launcher = bin.join("xdg-open");
+    std::fs::write(
+        &launcher,
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$RUSTSCRAPLING_TEST_OPEN_LOG\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launcher_text = launcher.to_string_lossy().into_owned();
+    let missing = dir.join("no-such-browser");
+    let missing_text = missing.to_string_lossy().into_owned();
+    let mut saved = Vec::new();
+
+    // The default browser launcher runs with the saved file as its only argument.
+    if cfg!(target_os = "linux") {
+        let (status, viewed, stderr) = view_with(&page, &bin, &log, None, Some(":0"));
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(viewed["opened"], true, "{viewed}");
+        assert_eq!(viewed["opener"], "xdg-open", "{viewed}");
+        let path = viewed["saved_to"].as_str().unwrap().to_owned();
+        assert_eq!(wait_for(&log).trim(), path);
+        saved.push(path);
+        std::fs::remove_file(&log).unwrap();
+
+        // Headless: upstream registers the X11 launchers only with a display, so
+        // nothing is started and the page simply stays in the temporary file.
+        let (status, viewed, stderr) = view_with(&page, &bin, &log, None, None);
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(viewed["opened"], false, "{viewed}");
+        assert!(viewed["opener"].is_null(), "{viewed}");
+        assert!(!log.exists(), "a headless run must not start a launcher");
+        saved.push(viewed["saved_to"].as_str().unwrap().to_owned());
+
+        // A launcher that is not on `PATH` is logged, not fatal.
+        let (status, viewed, stderr) = view_with(&page, &empty, &log, None, Some(":0"));
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(viewed["opened"], false, "{viewed}");
+        assert_eq!(viewed["opener"], "xdg-open", "{viewed}");
+        assert!(
+            stderr.contains("Failed to open the page in a browser with `xdg-open`"),
+            "{stderr}"
+        );
+        assert!(!log.exists());
+        saved.push(viewed["saved_to"].as_str().unwrap().to_owned());
+    }
+
+    // `$BROWSER` still wins over the platform launcher and is started with the
+    // saved file only.
+    let (status, viewed, stderr) = view_with(&page, &bin, &log, Some(&launcher), Some(":0"));
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(viewed["opened"], true, "{viewed}");
+    assert_eq!(viewed["opener"].as_str().unwrap(), launcher_text);
+    let path = viewed["saved_to"].as_str().unwrap().to_owned();
+    assert_eq!(wait_for(&log).trim(), path);
+    saved.push(path);
+    std::fs::remove_file(&log).unwrap();
+
+    // A `$BROWSER` that cannot be started is logged, and `xdg-open` is not used
+    // as a second guess (upstream keeps the user's choice first).
+    let (status, viewed, stderr) = view_with(&page, &bin, &log, Some(&missing), Some(":0"));
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(viewed["opened"], false, "{viewed}");
+    assert_eq!(viewed["opener"].as_str().unwrap(), missing_text);
+    assert!(
+        stderr.contains("Failed to open the page in a browser with"),
+        "{stderr}"
+    );
+    assert!(
+        !log.exists(),
+        "$BROWSER must win over the platform launcher"
+    );
+    saved.push(viewed["saved_to"].as_str().unwrap().to_owned());
+
+    for path in saved {
+        std::fs::remove_file(path).ok();
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 fn chrome() -> Option<String> {
