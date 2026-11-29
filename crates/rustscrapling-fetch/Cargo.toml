@@ -5,6 +5,7 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [dependencies]
+encoding_rs = "0.8"
 regex = { workspace = true }
 rustscrapling-adaptive = { path = "../rustscrapling-adaptive" }
 rustscrapling-dom = { path = "../rustscrapling-dom" }

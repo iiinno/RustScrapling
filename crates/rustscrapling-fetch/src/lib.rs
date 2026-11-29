@@ -2,6 +2,9 @@
 //! and a 24-hour per-host success memory. This is a library for the daemon
 //! and CLI, not an HTTP server.
 
+mod content;
+pub use content::{content_defect, ContentInput, DecodedContent};
+
 use rustscrapling_http::{
     ErrorKind as HttpErrorKind, HttpClient, HttpError, HttpRequest, HttpResponse,
 };
@@ -54,7 +57,14 @@ impl FetchResponse {
         blocked_page(self.status, &self.body)
     }
     pub fn success(&self) -> bool {
-        (200..300).contains(&self.status) && !self.blocked()
+        content_defect(
+            self.status,
+            &self.headers,
+            &self.body,
+            self.tier,
+            &self.final_url,
+        )
+        .is_none()
     }
     /// Decoded text of this response. The browser tiers hand back text that
     /// CDP already decoded, so only the HTTP tier applies the declared charset.
@@ -96,6 +106,26 @@ pub enum FetchErrorKind {
     BrowserUnavailable,
     Browser,
     Transport,
+    Empty,
+    NeedsRendering,
+    DecodeFailed,
+}
+impl FetchErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::Timeout => "stage_timeout",
+            Self::Dns | Self::Proxy | Self::Browser | Self::Transport => "transport",
+            Self::Tls => "tls_rejected",
+            Self::Blocked => "source_refused",
+            Self::HttpStatus => "source_http",
+            Self::BodyTooLarge => "output_too_large",
+            Self::BrowserUnavailable => "unavailable",
+            Self::Empty => "empty",
+            Self::NeedsRendering => "needs_rendering",
+            Self::DecodeFailed => "decode_failed",
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchError {
@@ -129,7 +159,7 @@ impl From<HttpError> for FetchError {
             kind,
             message: err.to_string(),
             hint: match kind {
-                FetchErrorKind::Blocked => "try --tier browser",
+                FetchErrorKind::Blocked => "respect the source access restrictions",
                 FetchErrorKind::Timeout => "increase --timeout",
                 FetchErrorKind::Tls => "check trusted CA bundle",
                 FetchErrorKind::Proxy => "check proxy URL and credentials",
@@ -223,49 +253,58 @@ impl Fetcher {
             FetchTier::Auto => unreachable!(),
         };
         let mut first_error = None;
-        // The best HTTP result seen so far. A thin page is escalated rather than
-        // returned, but it is still better than an error when the browser also
-        // finds nothing.
-        let mut best: Option<FetchResponse> = None;
         for &choice in candidates {
             if choice != FetchTier::Http && self.browser.is_none() {
                 break;
             }
             match self.attempt(&request, choice).await {
                 Ok(response) => {
-                    let escalate = self.options.detect_blocks && needs_browser(&response);
-                    if !escalate {
-                        if response.success() {
+                    // HEAD carries no body by definition, so a 2xx answer is
+                    // usable without a content check.
+                    if request.method == "HEAD" {
+                        if (200..300).contains(&response.status) {
                             self.remember(&request.url, choice).await;
                         }
                         return Ok(response);
                     }
-                    // Keep the most complete thin response as a fallback: a
-                    // successful but short page beats reporting an error.
-                    if best.is_none() && (response.success() || response.status < 400) {
-                        best = Some(response);
+                    let Some(error) = content_defect(
+                        response.status,
+                        &response.headers,
+                        &response.body,
+                        response.tier,
+                        &response.final_url,
+                    ) else {
+                        if (200..300).contains(&response.status) {
+                            self.remember(&request.url, choice).await;
+                        }
+                        return Ok(response);
+                    };
+                    // A definitive non-2xx answer is not a success, but it is
+                    // still the answer: callers (robots.txt, a 404 page) need
+                    // the status rather than a transport error.
+                    if !(200..300).contains(&response.status)
+                        && error.kind != FetchErrorKind::Blocked
+                    {
+                        return Ok(response);
                     }
+                    // A refusal stays a failure, but the next tier may still
+                    // serve the page. `detect_blocks=false` keeps the old
+                    // "return the refusal without escalating" contract.
+                    if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
+                        return Ok(response);
+                    }
+                    if !escalatable(error.kind, self.options.detect_blocks) {
+                        return Err(error);
+                    }
+                    first_error.get_or_insert(error);
                 }
                 Err(err) => {
-                    if !matches!(
-                        err.kind,
-                        FetchErrorKind::Blocked
-                            | FetchErrorKind::Timeout
-                            | FetchErrorKind::Dns
-                            | FetchErrorKind::Proxy
-                            | FetchErrorKind::Transport
-                            | FetchErrorKind::Browser
-                    ) {
+                    if !escalatable(err.kind, self.options.detect_blocks) {
                         return Err(err);
                     }
                     first_error.get_or_insert(err);
                 }
             }
-        }
-        if let Some(response) = best {
-            // Every candidate produced a thin page; the HTTP one is still the
-            // most complete, so return it instead of an error.
-            return Ok(response);
         }
         Err(first_error.unwrap_or(FetchError {
             kind: FetchErrorKind::BrowserUnavailable,
@@ -279,13 +318,13 @@ impl Fetcher {
         req: &HttpRequest,
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        match tier {
+        let response: FetchResponse = match tier {
             FetchTier::Http => self
                 .http
                 .request(req.clone())
                 .await
-                .map(Into::into)
-                .map_err(Into::into),
+                .map(FetchResponse::from)
+                .map_err(FetchError::from),
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
                     return Err(FetchError {
@@ -306,7 +345,37 @@ impl Fetcher {
                 Ok(result)
             }
             FetchTier::Auto => unreachable!(),
+        }?;
+        // A HEAD response has no body by definition; every other 2xx candidate
+        // must carry content the caller can actually use.
+        if req.method != "HEAD" && (200..300).contains(&response.status) {
+            if let Some(error) = content_defect(
+                response.status,
+                &response.headers,
+                &response.body,
+                response.tier,
+                &response.final_url,
+            ) {
+                return Err(error);
+            }
         }
+        Ok(response)
+    }
+}
+
+fn escalatable(kind: FetchErrorKind, detect_blocks: bool) -> bool {
+    match kind {
+        FetchErrorKind::Blocked => detect_blocks,
+        FetchErrorKind::Timeout
+        | FetchErrorKind::Dns
+        | FetchErrorKind::Proxy
+        | FetchErrorKind::Transport
+        | FetchErrorKind::Browser
+        | FetchErrorKind::BrowserUnavailable
+        | FetchErrorKind::Empty
+        | FetchErrorKind::NeedsRendering
+        | FetchErrorKind::DecodeFailed => true,
+        _ => false,
     }
 }
 
@@ -672,14 +741,6 @@ fn visible_text_len(body: &[u8]) -> Option<usize> {
     Some(count)
 }
 
-/// Whether the HTTP result should not be trusted yet.
-fn needs_browser(response: &FetchResponse) -> bool {
-    if response.blocked() {
-        return true;
-    }
-    visible_text_len(&response.body).is_some_and(|visible| visible < MIN_USEFUL_TEXT)
-}
-
 fn is_challenge(body: &[u8]) -> bool {
     let prefix = &body[..body.len().min(16384)];
     let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
@@ -774,37 +835,39 @@ mod tests {
         }
     }
     #[test]
-    fn a_javascript_shell_is_too_thin_to_trust() {
-        let body = br#"<!DOCTYPE html><html><head><script src="/static/jquery.js"></script>
-            <script>$(document).ready(function(){ $.getJSON("/api/quotes", function(d){}); });</script>
-            </head><body><div class="container"><div class="row"><h1>Quotes to Scrape</h1>
-            <p><a href="/login">Login</a></p></div></div></body></html>"#;
-        let visible = visible_text_len(body).expect("markup must be recognised");
-        assert!(visible < MIN_USEFUL_TEXT, "visible text was {visible}");
+    fn a_javascript_shell_is_not_usable_content() {
         let response = FetchResponse {
             status: 200,
             final_url: "https://quotes.toscrape.com/js/".into(),
             headers: vec![],
-            body: body.to_vec(),
+            body: shell(),
             tier: FetchTier::Http,
             protocol: None,
         };
-        assert!(needs_browser(&response));
+        assert_eq!(
+            content_defect(
+                response.status,
+                &response.headers,
+                &response.body,
+                response.tier,
+                &response.final_url
+            )
+            .map(|error| error.kind),
+            Some(FetchErrorKind::NeedsRendering)
+        );
     }
 
     #[test]
-    fn a_real_article_is_not_escalated() {
-        let prose = "This article explains how a crawler resolves links. ".repeat(20);
-        let body = format!("<html><body><article><p>{prose}</p></article></body></html>");
+    fn a_real_article_is_usable_content() {
         let response = FetchResponse {
             status: 200,
             final_url: "https://example.com/article".into(),
             headers: vec![],
-            body: body.into_bytes(),
+            body: article(),
             tier: FetchTier::Http,
             protocol: None,
         };
-        assert!(!needs_browser(&response));
+        assert!(response.success());
     }
 
     #[test]

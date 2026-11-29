@@ -273,8 +273,11 @@ impl Shared {
         .await
         .map_err(|_| DaemonError::new("timeout", "upstream fetch exceeded deadline"))?;
         // A learned browser route might have gone stale; let the policy retry
-        // from HTTP on an explicit backend error.
-        if result.is_err() && request.tier != original_tier && original_tier == FetchTier::Auto {
+        // from HTTP only for an error the other tier can plausibly fix.
+        if result.as_ref().err().is_some_and(retryable_backend_error)
+            && request.tier != original_tier
+            && original_tier == FetchTier::Auto
+        {
             request.tier = FetchTier::Auto;
             tokio::time::sleep(self.config.site_interval).await;
             self.upstream.fetch_add(1, Ordering::Relaxed);
@@ -315,7 +318,7 @@ impl Shared {
                 "received 304 without a cached response",
             ));
         }
-        if (200..300).contains(&result.status) && !challenge(&result.body) {
+        if learnable(&result) {
             self.learning.lock().await.insert(
                 host.clone(),
                 Learned {
@@ -448,6 +451,58 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+fn learnable(result: &FetchResult) -> bool {
+    #[cfg(feature = "fetch-integration")]
+    {
+        let tier = match result.tier {
+            FetchTier::Http => rustscrapling_fetch::FetchTier::Http,
+            FetchTier::Browser | FetchTier::Headed | FetchTier::Auto => {
+                rustscrapling_fetch::FetchTier::Browser
+            }
+        };
+        rustscrapling_fetch::content_defect(
+            result.status,
+            &result.headers,
+            &result.body,
+            tier,
+            &result.final_url,
+        )
+        .is_none()
+    }
+    #[cfg(not(feature = "fetch-integration"))]
+    {
+        (200..300).contains(&result.status)
+            && !challenge(&result.body)
+            && !result.body.iter().all(|byte| byte.is_ascii_whitespace())
+    }
+}
+
+fn retryable_backend_error(error: &DaemonError) -> bool {
+    // A refusal is not a success, but it is not the end of the route either:
+    // another tier may still serve the page (D-026/D-028). Only an error the
+    // other tier cannot affect (a definitive 4xx status, a bad request) is
+    // returned as it is.
+    match error.kind.as_str() {
+        "transport"
+        | "stage_timeout"
+        | "timeout"
+        | "dns"
+        | "proxy"
+        | "browser"
+        | "unavailable"
+        | "browser_unavailable"
+        | "empty"
+        | "needs_rendering"
+        | "decode_failed"
+        | "source_refused"
+        | "blocked" => true,
+        "source_http" | "http_status" => error
+            .status
+            .is_some_and(|status| (500..600).contains(&status)),
+        _ => false,
+    }
+}
+
 fn cacheable(result: &FetchResult) -> bool {
     (200..300).contains(&result.status)
         && (header(&result.headers, "etag").is_some()
@@ -516,6 +571,7 @@ pub fn sweep_stale_profiles() {
     }
 }
 
+#[cfg(not(feature = "fetch-integration"))]
 fn challenge(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
     text.contains("cf-chl-")

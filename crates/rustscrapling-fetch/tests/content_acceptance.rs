@@ -1,0 +1,306 @@
+use rustscrapling_fetch::{
+    BrowserBackend, BrowserFuture, FetchErrorKind, FetchOptions, FetchResponse, FetchTier, Fetcher,
+};
+use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct HttpFixture {
+    url: String,
+    requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl HttpFixture {
+    fn new(status: u16, content_type: &str, body: &[u8]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let mut response = format!(
+            "HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stopping.load(Ordering::SeqCst) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        socket
+                            .set_write_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut buffer = [0; 1024];
+                        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            let size = socket.read(&mut buffer).unwrap();
+                            assert!(size > 0, "client closed before sending HTTP headers");
+                            request.extend_from_slice(&buffer[..size]);
+                            assert!(request.len() <= 16384, "fixture received oversized headers");
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        socket.write_all(&response).unwrap();
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            url,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for HttpFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let joined = worker.join();
+            if !thread::panicking() {
+                joined.expect("HTTP fixture thread failed");
+            }
+        }
+    }
+}
+
+fn client() -> HttpClient {
+    HttpClient::new(HttpOptions {
+        direct: true,
+        retries: 0,
+        timeout: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+async fn check_content(
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    expected: Option<FetchErrorKind>,
+) {
+    let fixture = HttpFixture::new(status, content_type, body);
+    let fetcher = Fetcher::new(client(), FetchOptions::default());
+    let result = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await;
+    let learned = fetcher.learned_tier(&fixture.url).await;
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    match expected {
+        None => {
+            let response = result.expect("usable content must be a fetch success");
+            assert!(response.success(), "usable content was not accepted");
+            assert_eq!(learned, Some(FetchTier::Http));
+        }
+        Some(kind) => {
+            let error = result.expect_err("unusable content was returned as fetch success");
+            assert_eq!(error.kind, kind, "{error:?}");
+            assert_eq!(learned, None, "unusable content poisoned the learned tier");
+        }
+    }
+}
+
+fn article() -> Vec<u8> {
+    let prose = "This article explains how a crawler resolves links. ".repeat(20);
+    format!("<html><body><article><p>{prose}</p></article></body></html>").into_bytes()
+}
+
+struct Browser {
+    calls: Arc<AtomicUsize>,
+}
+
+impl BrowserBackend for Browser {
+    fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchResponse {
+                status: 200,
+                final_url: url.into(),
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: article(),
+                tier: FetchTier::Browser,
+                protocol: Some("CDP".into()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn short_plain_content_is_success_and_learned() {
+    check_content(200, "text/plain; charset=utf-8", b"OK", None).await;
+}
+
+#[tokio::test]
+async fn short_html_content_is_success_and_learned() {
+    check_content(
+        200,
+        "text/html; charset=utf-8",
+        b"<html><body><p>OK</p></body></html>",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unicode_plain_content_is_success_and_learned() {
+    check_content(
+        200,
+        "text/plain; charset=utf-8",
+        "研究結果🦀。".as_bytes(),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_body_is_not_success_or_learned() {
+    check_content(
+        200,
+        "text/plain; charset=utf-8",
+        b"",
+        Some(FetchErrorKind::Empty),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unicode_whitespace_is_not_success_or_learned() {
+    check_content(
+        200,
+        "text/plain; charset=utf-8",
+        " \t\n\u{3000}\u{a0}".as_bytes(),
+        Some(FetchErrorKind::Empty),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn no_content_status_is_not_success_or_learned() {
+    check_content(
+        204,
+        "text/plain; charset=utf-8",
+        b"",
+        Some(FetchErrorKind::Empty),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn javascript_shell_is_not_success_or_learned() {
+    check_content(
+        200,
+        "text/html; charset=utf-8",
+        b"<!doctype html><html><body><div id='app'></div><script src='/app.js'></script></body></html>",
+        Some(FetchErrorKind::NeedsRendering),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn metadata_only_is_not_success_or_learned() {
+    check_content(
+        200,
+        "text/html; charset=utf-8",
+        b"<!doctype html><html><head><title>Only metadata</title></head><body></body></html>",
+        Some(FetchErrorKind::Empty),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_declared_utf8_is_not_success_or_learned() {
+    check_content(
+        200,
+        "text/plain; charset=utf-8",
+        b"\x93\xfa\x96\x7b\x8c\xea",
+        Some(FetchErrorKind::DecodeFailed),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn declared_shift_jis_is_decoded_strictly() {
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("研究結果🦀。");
+    check_content(200, "text/plain; charset=Shift_JIS", &bytes, None).await;
+}
+
+#[tokio::test]
+async fn html_meta_shift_jis_is_decoded_strictly() {
+    let page = "<html><head><meta charset='Shift_JIS'></head><body><p>研究結果。</p></body></html>";
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(page);
+    check_content(200, "text/html", &bytes, None).await;
+}
+
+#[tokio::test]
+async fn unsupported_declared_charset_is_typed() {
+    check_content(
+        200,
+        "text/plain; charset=x-unknown",
+        b"content",
+        Some(FetchErrorKind::DecodeFailed),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn declared_utf8_with_shift_jis_bytes_is_typed() {
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("研究結果");
+    check_content(
+        200,
+        "text/plain; charset=utf-8",
+        &bytes,
+        Some(FetchErrorKind::DecodeFailed),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn output_text_keeps_the_upstream_replacement_default() {
+    let response = FetchResponse {
+        status: 200,
+        final_url: "https://example.test/legacy".into(),
+        headers: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
+        body: b"\x93\xfa\x96\x7b\x8c\xea".to_vec(),
+        tier: FetchTier::Http,
+        protocol: None,
+    };
+    assert!(!response.success());
+    let (text, _) = response.text();
+    assert!(text.contains('\u{fffd}'), "text was {text:?}");
+}
+
+#[tokio::test]
+async fn a_refused_http_page_still_reaches_the_browser_tier() {
+    let fixture = HttpFixture::new(403, "text/html; charset=utf-8", b"refused");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("a refusal must not be terminal while a browser remains");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(response.tier, FetchTier::Browser);
+    assert!(response.success());
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+}

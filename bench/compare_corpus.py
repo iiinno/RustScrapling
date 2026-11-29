@@ -302,8 +302,15 @@ def obscura_attempt(binary: str, obscura: str | None, chrome: str | None, entry:
         return chosen
 
 
-# Error kinds from the CDP path that a second engine can plausibly fix.
-FALLBACK_ERROR_KINDS = {"blocked", "timeout", "browser", "transport", "browser_unavailable"}
+# Error kinds from the CDP path that a second engine can plausibly fix. Both
+# the legacy names and the canonical kind names the U3 acceptance layer emits
+# are listed, so a rename in the Rust side never silently drops a recovery.
+FALLBACK_ERROR_KINDS = {
+    "blocked", "source_refused",
+    "timeout", "stage_timeout",
+    "browser", "transport", "browser_unavailable", "unavailable",
+    "empty", "needs_rendering", "decode_failed",
+}
 
 
 def mcp_fetch(binary: str, url: str, timeout: float, open_args: dict) -> dict:
@@ -353,7 +360,11 @@ def fallback_reason(entry: dict, outcome: dict) -> str | None:
         kind = str(outcome.get("error") or "")
         if kind not in FALLBACK_ERROR_KINDS:
             return None
-        return {"blocked": "blocked", "timeout": "timeout"}.get(kind, "error")
+        return {
+            "blocked": "blocked", "source_refused": "blocked",
+            "timeout": "timeout", "stage_timeout": "timeout",
+            "empty": "thin_content", "needs_rendering": "thin_content",
+        }.get(kind, "error")
     if outcome.get("status") in (403, 429):
         return "blocked"
     if judge(entry, outcome)[0]:

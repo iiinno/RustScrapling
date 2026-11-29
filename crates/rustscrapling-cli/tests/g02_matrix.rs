@@ -1045,7 +1045,7 @@ obey_robots = true\n",
     let no_selector = run_cli(&["select", local_arg], &state);
     assert_eq!(error_kind(&no_selector), "invalid_arguments");
     let not_found = run_cli(&["get", &origin.url("/missing")], &state);
-    assert_eq!(error_kind(&not_found), "http_status");
+    assert_eq!(error_kind(&not_found), "source_http");
     let network = run_cli(&["network", "search"], &state);
     assert_eq!(error_kind(&network), "not_running");
     let session = run_cli(&["session", "list"], &state);
@@ -1116,7 +1116,7 @@ fn cli_browser_tier_commands_use_obscura() {
     assert!(text_of(&stealth["content"]["text"]).contains("rendered-by-js"));
 
     let broken = run_cli(&["fetch", &page, "--obscura-path", "/missing"], &state);
-    assert_eq!(error_kind(&broken), "browser");
+    assert_eq!(error_kind(&broken), "transport");
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1157,7 +1157,7 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     } else {
         // No browser at all is a typed error, never a fabricated page.
         let kind = error_kind(&fetched);
-        assert_eq!(kind, "browser_unavailable");
+        assert_eq!(kind, "unavailable");
     }
 
     let search = run_cli(&["network", "search", "--limit", "5"], &state);
