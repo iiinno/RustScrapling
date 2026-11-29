@@ -450,8 +450,7 @@ fn local_tm(seconds: u64) -> Option<libc::tm> {
 }
 
 /// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a proleptic
-/// Gregorian date.
-#[cfg(not(any(unix, windows)))]
+/// Gregorian date, used when the C library has no localtime for `at`.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -471,7 +470,9 @@ pub struct SpiderLogger {
     name: String,
     level: SpiderLogLevel,
     format: LogFormat,
-    console: Box<dyn Write + Send + Sync>,
+    /// The `StreamHandler`'s stream. A lock gives `log` interior mutability;
+    /// `log_at` holds it only while one record is written.
+    console: Mutex<Box<dyn Write + Send + Sync>>,
     file: Option<Mutex<File>>,
     log_file: Option<PathBuf>,
 }
@@ -523,7 +524,7 @@ impl SpiderLogger {
             name,
             level,
             format,
-            console: Box::new(std::io::stderr()),
+            console: Mutex::new(Box::new(std::io::stderr())),
             file,
             log_file: log_file.map(Path::to_path_buf),
         })
@@ -532,7 +533,7 @@ impl SpiderLogger {
     /// Replace the console handler's writer, for embedders and tests that
     /// capture the stream instead of writing to stderr.
     pub fn with_console(mut self, console: Box<dyn Write + Send + Sync>) -> Self {
-        self.console = console;
+        self.console = Mutex::new(console);
         self
     }
 
@@ -578,8 +579,10 @@ impl SpiderLogger {
             .render(&self.name, level, &message.to_string(), at);
         let mut line = record;
         line.push('\n');
-        let _ = self.console.write_all(line.as_bytes());
-        let _ = self.console.flush();
+        if let Ok(mut console) = self.console.lock() {
+            let _ = console.write_all(line.as_bytes());
+            let _ = console.flush();
+        }
         if let Some(file) = &self.file {
             if let Ok(mut file) = file.lock() {
                 let _ = file.write_all(line.as_bytes());
