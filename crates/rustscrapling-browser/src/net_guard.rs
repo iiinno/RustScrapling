@@ -783,7 +783,11 @@ fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
     let octets = peer.ip().octets();
     let key = format!(
         "{:02X}{:02X}{:02X}{:02X}:{:04X}",
-        octets[3], octets[2], octets[1], octets[0], peer.port()
+        octets[3],
+        octets[2],
+        octets[1],
+        octets[0],
+        peer.port()
     );
     let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
     for line in table.lines().skip(1) {
