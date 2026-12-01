@@ -3,7 +3,8 @@
 //! D-007: the stealth path sends commands directly through the WebSocket
 //! transport with chromiumoxide_cdp 0.9 types. It never initializes
 //! chromiumoxide's Page/FrameManager, which unconditionally enables Runtime.
-//! Only the explicitly requested `evaluate` operation enables Runtime.
+//! Runtime is never enabled, not even by the explicit `evaluate` operation:
+//! `Runtime.evaluate` returns its result without the domain being enabled.
 
 mod actions;
 mod ad_domains;
@@ -2723,9 +2724,10 @@ impl BrowserPage {
     }
 
     /// Explicit JavaScript evaluation, never called from `get`/`source`.
-    /// Enabling Runtime is intentionally visible only in this API.
+    /// Runtime stays disabled: only the `Runtime.evaluate` command response
+    /// (`exceptionDetails` / `result.value`) is used, and no Runtime event is
+    /// subscribed, so `Runtime.enable` would only leak the domain to the page.
     pub async fn evaluate(&self, expression: &str) -> Result<Value, BrowserError> {
-        self.raw("Runtime.enable", json!({})).await?;
         let value = self
             .raw(
                 "Runtime.evaluate",

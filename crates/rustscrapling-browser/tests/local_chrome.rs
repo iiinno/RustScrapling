@@ -196,11 +196,14 @@ async fn local_browser_navigation_reuse_external_connection_and_shadow_dom() {
         .iter()
         .any(|c| c == "Runtime.enable"));
     assert_eq!(page.evaluate("2 + 3").await.unwrap().as_i64(), Some(5));
-    assert!(external
-        .commands()
-        .await
-        .iter()
-        .any(|c| c == "Runtime.enable"));
+    assert!(
+        !external
+            .commands()
+            .await
+            .iter()
+            .any(|c| c == "Runtime.enable"),
+        "explicit evaluation must not enable Runtime either (D-007)"
+    );
     page.close().await.unwrap();
     external.shutdown().await.unwrap(); // must leave external Chrome alive
     assert!(browser

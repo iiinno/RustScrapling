@@ -17,10 +17,15 @@
 //! サイトへのアクセスは 1 ページ 1 回。navigate が失敗しても再試行しない
 //! （「ブロックされた」も記録すべき結果で、再試行は相手サイトへの負荷になる）。
 //!
-//! 記録の順序は検出順に意味がある: navigate → 待機 → `source()`（`DOM.getOuterHTML`
-//! のみ、`Runtime.enable` を送らない）→ `screenshot()` → `evaluate()`（ここで
-//! 初めて `Runtime.enable` を送る）。本文とスクリーンショットは Runtime を
-//! 汚す前の状態で取る。
+//! **ターゲットごとに新しいタブを開く。** 以前は 1 タブで 6 ターゲットを順に
+//! navigate していたため、後から開くページの検知結果が「同一タブで先に走った
+//! 別ページの評価」に汚染されていた（rebrowser の `runtimeEnableLeak` が 🔴 に
+//! なった原因。`docs/DECISIONS.md` の D-029訂正を参照）。判定は各タブで
+//! navigate → 待機 → `source()`（`DOM.getOuterHTML` のみ、Runtime を有効化しない）
+//! → `screenshot()` → `evaluate(PROBE)`（指紋の生値の記録用）の順に取り、
+//! **合否の判定は `source()` の HTML に現れたマーカーで行う**（JS の本文に依存
+//! しない）。`runtimeEnableLeak` は HTML の該当行のアイコンで判定し、🔴 なら
+//! テストを失敗させる（このテスト自身が Runtime を汚していないことを拘束する）。
 
 use rustscrapling_browser::{BrowserClient, LaunchOptions, PageSettings};
 use serde_json::{json, Value};
@@ -32,10 +37,14 @@ const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(45);
 /// navigate 完了後の待ち。検知ページは読み込み後に検査を走らせるため、
 /// 固定で待ってから読む（ポーリングで evaluate を連打しない）。
 const SETTLE: Duration = Duration::from_secs(6);
+/// 判定をゲートする rebrowser の検査名。HTML 中の行見出しと一致する。
+const RUNTIME_LEAK_TEST: &str = "runtimeEnableLeak";
 
 /// 汎用の指紋・検知フラグ。`docs/STEALTH.md` の検出点に対応させる。
 ///
 /// 注意: iframe を 1 つ作って `contentWindow` を見る程度の副作用しか持たない。
+/// 合否の判定には使わない（HTML のマーカーで判定する）。検知ページ自身の検査は
+/// 読み込み直後に終わっているため、6 秒後のこの評価は記録済みの判定を変えない。
 const PROBE: &str = r#"(() => {
   const webgl = (() => {
     try {
@@ -161,6 +170,26 @@ fn load_targets(path: &Path) -> Vec<Value> {
     targets.clone()
 }
 
+/// 検知ページの HTML から、検査 `test_name` の行のアイコンを読む。
+///
+/// rebrowser は `<span class="text-nowrap">🔴 runtimeEnableLeak</span>` の形で
+/// 検査名の直前にアイコンを置く。`Runtime.evaluate` を使わずに判定するため、
+/// 生の HTML を文字列として見る（検査名は HTML 中に 1 回だけ現れる）。
+fn detection_rating(html: &str, test_name: &str) -> Option<&'static str> {
+    let index = html.find(test_name)?;
+    // アイコンと空白だけを見れば足りるので、直前 8 文字に限る。
+    let before: String = html[..index].chars().rev().take(8).collect();
+    [
+        ("🔴", "red"),
+        ("🟡", "yellow"),
+        ("🟢", "green"),
+        ("⚪", "idle"),
+    ]
+    .into_iter()
+    .find(|(icon, _)| before.contains(icon))
+    .map(|(_, rating)| rating)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "opens external bot-detection pages; opt in with RUSTSCRAPLING_EXTERNAL_DETECTION_OUT"]
 async fn external_bot_detection_pages_are_recorded() {
@@ -194,19 +223,16 @@ async fn external_bot_detection_pages_are_recorded() {
     let browser = BrowserClient::launch(options)
         .await
         .unwrap_or_else(|error| panic!("launch {}: {error}", chrome.display()));
-    let page = browser.open_page(false).await.expect("open page");
     // CLI の `get_options()` と同じページ設定（headless の UA 補正と viewport）。
     let settings = PageSettings {
         headless: true,
         viewport: Some((1920, 1080)),
         ..Default::default()
     };
-    page.apply_settings(&settings)
-        .await
-        .expect("apply page settings");
 
     let mut records = Vec::new();
     let mut navigated = 0usize;
+    let mut runtime_leak_red = Vec::new();
     for target in &targets {
         let id = target["id"].as_str().expect("target id");
         let url = target["url"].as_str().expect("target url");
@@ -223,6 +249,26 @@ async fn external_bot_detection_pages_are_recorded() {
             "blocked_markers": blocked_markers,
             "pass_markers": pass_markers,
         });
+
+        // ターゲットごとに新しいタブ。前のターゲットの Runtime 状態や実行文脈を
+        // 持ち越さない（持ち越すと、後から開くページの検知結果が汚染される）。
+        let page = match browser.open_page(false).await {
+            Ok(page) => page,
+            Err(error) => {
+                record["navigate"] = json!("error");
+                record["navigate_error"] = json!(format!("open_page: {error}"));
+                record["finished_at_unix"] = json!(unix_seconds());
+                let path = out.join(format!("{id}.json"));
+                std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap())
+                    .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+                eprintln!("{id}: navigate=error open_page: {error}");
+                records.push(record);
+                continue;
+            }
+        };
+        page.apply_settings(&settings)
+            .await
+            .expect("apply page settings");
 
         // upstream StealthyFetcher と同じく Google を referrer にする。
         let navigation = page
@@ -241,16 +287,23 @@ async fn external_bot_detection_pages_are_recorded() {
         }
 
         // チャレンジの検査が走る時間を固定で与える。ここで evaluate を連打すると
-        // 記録対象の Runtime.enable 痕跡を自分で作ってしまう。
+        // 記録対象の Runtime 痕跡を自分で作ってしまう。
         tokio::time::sleep(SETTLE).await;
 
-        // 1) Runtime を有効化しない読み取り（DOM.getOuterHTML）。
+        // 1) Runtime を有効化しない読み取り（DOM.getOuterHTML）。合否の判定は
+        //    この HTML のマーカーで行う（JS の本文は 4000 字で切れる）。
         match page.source().await {
             Ok(source) => {
                 let _ = std::fs::write(out.join(format!("{id}.html")), &source);
                 record["source_chars"] = json!(source.chars().count());
                 record["source_marker_hits"] = json!(markers_found(&blocked_markers, &source));
                 record["source_pass_hits"] = json!(markers_found(&pass_markers, &source));
+                // 検知器が Runtime の痕跡を赤にしたかを HTML だけで判定する。
+                let rating = detection_rating(&source, RUNTIME_LEAK_TEST);
+                record["runtime_enable_leak"] = json!(rating.unwrap_or("absent"));
+                if rating == Some("red") {
+                    runtime_leak_red.push(id.to_string());
+                }
             }
             Err(error) => {
                 record["source_error"] = json!(error.to_string());
@@ -273,7 +326,8 @@ async fn external_bot_detection_pages_are_recorded() {
             Err(error) => record["screenshot_error"] = json!(error.to_string()),
         }
 
-        // 3) ここで初めて Runtime.enable を送る。
+        // 3) 指紋の生値を記録する（合否の判定には使わない）。Runtime は
+        //    有効化しない（`Runtime.evaluate` の応答だけを使う。D-007）。
         match page.evaluate(PROBE).await {
             Ok(probe) => {
                 let text = probe["text_head"].as_str().unwrap_or_default();
@@ -288,11 +342,15 @@ async fn external_bot_detection_pages_are_recorded() {
         }
         record["finished_at_unix"] = json!(unix_seconds());
 
+        // タブを閉じる。開きっぱなしにすると Target が残り、次のターゲットの
+        // 測定に資源の影響が出る。
+        page.close().await.ok();
+
         let path = out.join(format!("{id}.json"));
         std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap())
             .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
         eprintln!(
-            "{id}: navigate={} source_chars={} blocked={} passed={}",
+            "{id}: navigate={} source_chars={} blocked={} passed={} runtime_enable_leak={}",
             record["navigate"].as_str().unwrap_or("?"),
             record["source_chars"].as_u64().unwrap_or(0),
             record["source_marker_hits"]
@@ -303,10 +361,14 @@ async fn external_bot_detection_pages_are_recorded() {
                 .as_array()
                 .map(Vec::len)
                 .unwrap_or(0),
+            record["runtime_enable_leak"].as_str().unwrap_or("?"),
         );
         records.push(record);
     }
 
+    // このテスト自身が Runtime を有効化していないことを、主張ではなく記録にする。
+    let commands = browser.commands().await;
+    let runtime_enable_sent = commands.iter().any(|method| method == "Runtime.enable");
     let results = json!({
         "schema_version": 1,
         "generated_at_unix": unix_seconds(),
@@ -315,6 +377,8 @@ async fn external_bot_detection_pages_are_recorded() {
         "headless": true,
         "launch": "product (upstream_launch_args + PageSettings headless UA fix, 1920x1080)",
         "launch_args": launch_args,
+        "tab_policy": "one fresh tab per target (closed after each measurement)",
+        "runtime_enable_sent": runtime_enable_sent,
         "settings": {
             "headless": true,
             "viewport": [1920, 1080],
@@ -336,8 +400,18 @@ async fn external_bot_detection_pages_are_recorded() {
         "every external bot-detection page failed to navigate; see {}/results.json",
         out.display()
     );
+    // D-007: このテストの経路も Runtime を有効化しない。
+    assert!(
+        !runtime_enable_sent,
+        "the detection test itself sent Runtime.enable (D-007): {commands:?}"
+    );
+    // rebrowser の Runtime 痕跡検査が 🔴 なら、判定を赤のまま緑にしない。
+    assert!(
+        runtime_leak_red.is_empty(),
+        "{RUNTIME_LEAK_TEST} was red for {runtime_leak_red:?}; see {}/results.json",
+        out.display()
+    );
 
-    page.close().await.ok();
     browser.shutdown().await.ok();
 }
 
@@ -348,4 +422,17 @@ fn markers_found(markers: &[String], haystack: &str) -> Vec<String> {
         .filter(|marker| haystack.contains(marker.as_str()))
         .cloned()
         .collect()
+}
+
+#[test]
+fn detection_rating_reads_the_icon_before_the_test_name() {
+    let html = "<tr><td><span class=\"text-nowrap\">🔴 runtimeEnableLeak</span></td></tr>";
+    assert_eq!(detection_rating(html, RUNTIME_LEAK_TEST), Some("red"));
+    let html = "<tr><td><span class=\"text-nowrap\">🟢 runtimeEnableLeak</span></td></tr>";
+    assert_eq!(detection_rating(html, RUNTIME_LEAK_TEST), Some("green"));
+    let html = "<tr><td><span class=\"text-nowrap\">⚪️ runtimeEnableLeak</span></td></tr>";
+    assert_eq!(detection_rating(html, RUNTIME_LEAK_TEST), Some("idle"));
+    let html = "<tr><td><span class=\"text-nowrap\">🟡 runtimeEnableLeak</span></td></tr>";
+    assert_eq!(detection_rating(html, RUNTIME_LEAK_TEST), Some("yellow"));
+    assert_eq!(detection_rating("<html></html>", RUNTIME_LEAK_TEST), None);
 }

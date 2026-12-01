@@ -42,9 +42,10 @@ The default and stealth paths send `Target.createTarget`,
 `Page.navigate`, `DOM.getDocument`, `DOM.getOuterHTML`, and
 `Page.getFrameTree` directly. No `chromiumoxide::Page` or `FrameManager`
 is constructed: those enable Runtime unconditionally in version 0.9.1.
-`Runtime.enable` is sent **only** by the explicit `BrowserPage::evaluate()`
-method, immediately followed by `Runtime.evaluate`. There is no global
-script injection or stealth fingerprint claim.
+`Runtime.enable` is never sent, not even by the explicit
+`BrowserPage::evaluate()` method: evaluation relies only on the
+`Runtime.evaluate` command response and subscribes to no Runtime event.
+There is no global script injection or stealth fingerprint claim.
 
 ## Browser lifecycle and network
 

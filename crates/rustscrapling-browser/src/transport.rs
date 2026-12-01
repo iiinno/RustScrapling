@@ -1,6 +1,7 @@
 //! Low-level CDP transport. In particular, none of the commands sent here
 //! cause chromiumoxide's FrameManager to initialize a page. D-007 prohibits
-//! `Runtime.enable` during ordinary navigation, DOM reads and stealth use.
+//! `Runtime.enable` at all (D-007). Explicit evaluation uses only the
+//! `Runtime.evaluate` command response, which needs no enabled domain.
 
 use std::collections::HashMap;
 use std::fmt;

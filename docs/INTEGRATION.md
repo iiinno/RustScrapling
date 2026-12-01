@@ -5,7 +5,7 @@
 ## フォールバックと動作保証
 
 - 本家と RustScrapling の成功率比較には、同一環境・同一日・同じ検証 URL と成功条件を使う。単一の Cloudflare ページや User-Agent の変化はステルス成功率の証拠にはならない。
-- CDP のステルス経路では D-007 に従い、`Runtime.enable` の自動送信を禁止する。ブラウザ操作に必要な明示的 JavaScript 評価がある場合は別経路として記録する。
+- CDP のステルス経路では D-007 に従い、`Runtime.enable` を送らない。明示的な JavaScript 評価も `Runtime.evaluate` のコマンド応答だけを使い、ドメインを有効化しない。
 - `tests/e2e_local.py` は外部ネットワークを使わない、CLI・HTTP・Markdown・JSON の接続検査。ブロック突破やプロキシの実サイト成功率は検査しない。
 
 ## ローカル E2E
