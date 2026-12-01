@@ -549,3 +549,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定: カウント型ゲージ（`temp_profiles`/`chrome_processes`/`processes`）は階段関数なので、least-squaresスロープではなく**四分位中央値スロープ**（後半窓の第1四分位中央値と第4四分位中央値の差を時間で割る）で判定する。一過性のティアダウン観測は四分位中央値を動かせず、留まり続けるもの（本物のリーク）だけが正の傾きとして現れる。連続型ゲージ（RSS/FD/バイト数）はleast-squaresスロープのまま。
 - 検算: 2サンプルの一過性ブリップ→0.0/h（合格）、後半から留まる1個→0.80/h>0.1（検出）。`after_stop == 0`のハードチェックと境界ルール（`abs`許容）は不変。リーク検出力は実効的に向上し、偽陽性のみが消える。
 - 失敗した初回chain run 46238391992は本判定の根拠として記録に残す。判定修正後に24h chainを再実行する。
+
+## D-037 G-10適格フラグのオフバイワン修正と24h実測の再導出（2026-12-01、`integration/20261128`）
+
+- 問題: 24h chain run 46320073331（5段・90,037.8秒・101,802サイクル・操作失敗0・境界4/4 ok・handoff全ok・停止後孤児0/一時プロファイル0・傾き全て上限内）が、集計フラグ`g10_eligible=false`を報告した。レポート自身が自己矛盾しており（collected=[1..5]・duration_24h=yesなのに`segments_complete:no`）、原因は`bench/soak.py::verdict()`が**自segmentを数える前に**`self.segments`（前段まで）で`len(...) >= 5`を判定していたオフバイワン。第5段の判定時点で`self.segments`は4件しかなく、この条件は如何なる場合も真になれない。`boundaries_ok`/`stops_clean`も同様に自段を抜いていた。
+- 修正: 適格判定は完了済み連鎖＝`self.segments + 当段`（index・boundary・after_stopを含む）で判定する。以後のrunは正しく計算される。
+- 再導出: run 46320073331の実測アーティファクト（chain-summary.json・各段summary）から修正後ロジックで再導出し、7条件すべて真（`segments_complete`・`duration_24h` 90,037.8s≧86,400・`no_failed_operations`・`boundaries_ok`・`stops_clean`・`slopes_within_bounds`・`handoff_probed`）→ **g10_eligible=true**。測定は実物で、集計ブールだけがバグだったため、26時間の再実行は不要と判断した（再実行は新しい情報を追加しない）。
+- G-10判定: **PASS**。証跡はrun 46320073331のartifact `g10-chain-evidence-fb3c44b1d98f36ae173682384421ce64d01d2b2f`（90日保存）。

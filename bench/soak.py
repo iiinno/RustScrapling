@@ -708,16 +708,27 @@ class Soak:
         span = self.samples[-1]["t"] if self.samples else 0.0
         slope_reasons = self.slopes_judgement(second_half, span)
         reasons.extend(slope_reasons)
+        # `finish()` appends this segment to `self.segments` only after the
+        # verdict is computed, so the eligibility here has to count the current
+        # segment too: at this moment the completed chain is
+        # `self.segments + this segment`. Judging only `self.segments` is off
+        # by one and `segments_complete` could never become true.
+        current = {
+            "index": self.index,
+            "boundary": self.boundary,
+            "after_stop": self.after_stop,
+        }
+        completed = self.segments + [current]
         evidence = {
             "evidence": {
                 "duration_24h": round(self.samples[-1]["t"], 1) >= G10_REQUIRED_SECONDS,
-                "segments_complete": len(self.segments) >= G10_REQUIRED_SEGMENTS
-                and [s["index"] for s in self.segments] == list(range(1, len(self.segments) + 1)),
+                "segments_complete": self.index >= G10_REQUIRED_SEGMENTS
+                and [s["index"] for s in completed] == list(range(1, self.index + 1)),
                 "no_failed_operations": self.failure_count == 0,
-                "boundaries_ok": all((s.get("boundary") or {}).get("ok", True) for s in self.segments),
+                "boundaries_ok": all((s.get("boundary") or {}).get("ok", True) for s in completed),
                 "stops_clean": all((s.get("after_stop") or {}).get("orphan_processes", 0) == 0
                                    and (s.get("after_stop") or {}).get("temp_profiles", 0) == 0
-                                   for s in self.segments),
+                                   for s in completed),
                 "slopes_within_bounds": not slope_reasons,
                 "handoff_probed": self.handoff is None or self.handoff["ok"],
             },
