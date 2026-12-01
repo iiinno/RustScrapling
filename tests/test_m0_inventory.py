@@ -18,6 +18,7 @@ from audit_parity import (  # noqa: E402
     action_schema,
     annotated_field_constraints,
     audit,
+    backend_sources,
     canonical_backend_hash,
     canonical_catalog_hash,
     compare_args,
@@ -218,8 +219,12 @@ class PinnedSnapshotTests(unittest.TestCase):
 
     def test_rust_catalog_and_rust_backend_unchanged(self) -> None:
         tool_bytes = (ROOT / "crates" / "rustscrapling-mcp" / "src" / "tools.json").read_bytes()
-        backend_bytes = (ROOT / "crates" / "rustscrapling-mcp" / "src" / "backend.rs").read_bytes()
-        current = audit(self.api, self.mcp, json.loads(tool_bytes), tool_bytes, backend_bytes, index_rust_functions(ROOT))
+        sources = backend_sources(ROOT / "crates" / "rustscrapling-mcp" / "src" / "backend.rs")
+        current = audit(
+            self.api, self.mcp, json.loads(tool_bytes), tool_bytes,
+            sources[0].read_bytes(), index_rust_functions(ROOT),
+            tuple(path.read_bytes() for path in sources[1:]),
+        )
         self.assertEqual(current, self.report)
         self.assertEqual((self.root / "PARITY_MATRIX.md").read_text(encoding="utf-8"), markdown(current))
 
