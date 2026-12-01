@@ -21,8 +21,8 @@ mod sessions;
 mod templates;
 pub use links::{canonical_url, LinkExtractor, LinkExtractorConfig, ProcessFn, IGNORED_EXTENSIONS};
 pub use logging::{
-    format_timestamp, LogFormat, SpiderLogLevel, SpiderLogger, DEFAULT_DATE_FORMAT,
-    DEFAULT_LOGGING_FORMAT,
+    civil_from_days, format_timestamp, local_fields, CivilTime, LogFormat, SpiderLogLevel,
+    SpiderLogger, DEFAULT_DATE_FORMAT, DEFAULT_LOGGING_FORMAT,
 };
 pub use scheduler::{
     CrawlStrategy, FingerprintOptions, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,

@@ -13,6 +13,9 @@ use rustscrapling_mcp::RustScraplingMcp;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+mod common;
+
+use common::{error_kind, text};
 
 const PAGE: &str = r#"<!doctype html><html><body><main>
 <h1 id="title">Obscura MCP</h1><p id="js"></p>
@@ -64,23 +67,6 @@ async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> rmcp::model
         .execute_tool(tool, args.as_object().unwrap().clone())
         .await
         .unwrap()
-}
-
-fn text(result: &rmcp::model::CallToolResult) -> String {
-    serde_json::to_value(&result.content[0]).unwrap()["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
-}
-
-/// The typed error kind an MCP call reported, panicking if it succeeded.
-fn error_kind(result: &rmcp::model::CallToolResult) -> String {
-    assert_eq!(result.is_error, Some(true), "{result:?}");
-    let parsed: Value = serde_json::from_str(&text(result)).expect("typed error JSON");
-    parsed["error"]["kind"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 /// Launch the browser under test and hand its CDP endpoint to the MCP server,

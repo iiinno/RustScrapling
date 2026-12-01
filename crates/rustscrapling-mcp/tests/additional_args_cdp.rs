@@ -12,28 +12,15 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::{net::TcpListener, sync::Mutex};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+mod common;
+
+use common::{error_kind, text};
 
 async fn call(server: &RustScraplingMcp, name: &str, args: Value) -> CallToolResult {
     server
         .execute_tool(name, args.as_object().unwrap().clone())
         .await
         .unwrap()
-}
-
-fn text(result: &CallToolResult) -> String {
-    serde_json::to_value(&result.content[0]).unwrap()["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn error_kind(result: &CallToolResult) -> String {
-    assert_eq!(result.is_error, Some(true), "{result:?}");
-    let parsed: Value = serde_json::from_str(&text(result)).expect("typed error JSON");
-    parsed["error"]["kind"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 /// A mock browser: answers the CDP commands a navigation needs, and records

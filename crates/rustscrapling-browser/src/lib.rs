@@ -14,7 +14,7 @@ pub mod installed;
 mod keys;
 mod net_guard;
 mod options;
-mod proxy;
+pub mod proxy;
 mod settings;
 mod state;
 mod transport;

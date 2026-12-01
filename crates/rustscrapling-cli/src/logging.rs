@@ -17,6 +17,10 @@ use std::cell::Cell;
 use std::fmt::{Display, Formatter};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// The local-time arithmetic is shared with the spider logger instead of being
+// written twice; `rustscrapling_spider::logging` is the one implementation.
+use rustscrapling_spider::{civil_from_days, local_fields, CivilTime};
+
 /// The levels upstream's `--loglevel` choice accepts (case-insensitive);
 /// Python's `fatal` is an alias of `critical`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,71 +203,9 @@ fn timestamp(now: SystemTime) -> String {
     }
 }
 
-/// The `y, m, d, h, min, s` fields the `datefmt` prints.
-type CivilTime = (i64, i64, i64, i64, i64, i64);
-
 /// Upstream's `datefmt="%Y-%m-%d %H:%M:%S"`.
 fn format_civil((year, month, day, hour, minute, second): CivilTime) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
-}
-
-/// The local broken-down time the C library reports for `seconds`, as
-/// `(year, month, day, hour, minute, second)`.
-#[cfg(any(unix, windows))]
-fn local_fields(seconds: u64) -> Option<CivilTime> {
-    let tm = local_tm(seconds)?;
-    Some((
-        i64::from(tm.tm_year) + 1900,
-        i64::from(tm.tm_mon) + 1,
-        i64::from(tm.tm_mday),
-        i64::from(tm.tm_hour),
-        i64::from(tm.tm_min),
-        i64::from(tm.tm_sec),
-    ))
-}
-
-/// Targets with no C localtime keep the UTC rendering (see [`timestamp`]).
-#[cfg(not(any(unix, windows)))]
-fn local_fields(_seconds: u64) -> Option<CivilTime> {
-    None
-}
-
-/// `localtime_r`: the same zone lookup CPython's `time.localtime` performs.
-#[cfg(unix)]
-fn local_tm(seconds: u64) -> Option<libc::tm> {
-    let clock = libc::time_t::try_from(seconds).ok()?;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `clock` is a live `time_t`; `tm` points at writable storage of
-    // the right type, and `localtime_r` only writes through that pointer (it is
-    // the reentrant form, so it keeps no global state of ours).
-    let filled = unsafe { libc::localtime_r(&clock, &mut tm) };
-    (!filled.is_null()).then_some(tm)
-}
-
-/// `localtime_s`: the Windows equivalent, with the MSVC argument order.
-#[cfg(windows)]
-fn local_tm(seconds: u64) -> Option<libc::tm> {
-    let clock = libc::time_t::try_from(seconds).ok()?;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: as on Unix; `localtime_s` validates the destination buffer and
-    // returns a non-zero errno instead of writing on failure.
-    let err = unsafe { libc::localtime_s(&mut tm, &clock) };
-    (err == 0).then_some(tm)
-}
-
-/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a proleptic
-/// Gregorian date.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { y + 1 } else { y }, month, day)
 }
 
 #[cfg(test)]
