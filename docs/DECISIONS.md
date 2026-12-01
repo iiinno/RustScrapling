@@ -577,3 +577,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 結果: apnews.com と scrapingcourse.com/cloudflare-challenge は**両エンジンとも30秒間 `Just a moment...` のまま本文長不変**（258/270字）。「待てば挑戦が解ける」仮説(H1)は棄却。本家が同一run内でapnewsをobscura経路で200にした観測(31.42秒・73,020字)は待機の効果ではなく、窓と指紋の揺れと判断する。
 - 帰結: apnews・scrapingcourseの差を縮める本体は **指紋側(IU-1 UA-CH metadata・IU-2 outer寸法、実装中)とIU-5(permissions許可)**。`browser_fetch`の待機段(IU-3)は今回の2 URLに対しては不要と判断し、実装しない。`solve_cloudflare`経由(IU-4)は別件としてソルバ本家一致(実装中)の後に評価する。
 - 記録: `--settle-until` は診断ツールの恒久フラグとして残す。blocked応答にstatus・本文長・`cf-ray`を載せる改善(IU-6)は将来の分類に効くので次波候補に積む。
+
+## D-039 UA-CH/outer*整合とRuntime.enable除去後の外部検知実測（2026-12-01、run 46619148797）
+
+- `agent/stealth-uach`（`Emulation.setUserAgentOverride` に `userAgentMetadata` を指紋表から導出、window を screen 1920x1080 に一致）と `agent/runtime-a2`（`evaluate()` から `Runtime.enable` 送信を削除、検知テストをターゲットごとの fresh-tab + HTMLマーカー判定へ）を統合後に製品経路で再実測した。
+- **rebrowser `runtimeEnableLeak` は 🟢（green）**。直近の旧実測（run 46218295580）では🔴だった。A/B同時投入のため enable送信除去と fresh-tab化のどちらが効いたかの切り分けはしない（実測値の改善のみ記録する）。
+- sannysoft の全セルは passed（HTMLの1行目表は `WebDriver Advanced: passed`）。`blocked_markers` の `present (failed)` は**ページ自身の検知スクリプトのソース文字列**へのマーカー誤照中であり、レンダリング結果の失敗ではない。マーカー照中はスクリプト本文を除外する形で次回調整する。
+- scrapingcourse 2件は引き続き `Just a moment...`。D-038の判断どおり指紋だけでは届かず、ソルバ経由(IU-4)が次手。
