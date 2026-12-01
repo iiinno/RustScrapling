@@ -8,6 +8,9 @@ use rustscrapling_mcp::RustScraplingMcp;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+mod common;
+
+use common::text;
 
 /// Override with RUSTSCRAPLING_REUSE_ROUNDS for longer soak runs.
 fn rounds() -> usize {
@@ -22,13 +25,6 @@ async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> rmcp::model
         .execute_tool(tool, args.as_object().unwrap().clone())
         .await
         .unwrap()
-}
-
-fn text(result: &rmcp::model::CallToolResult) -> String {
-    serde_json::to_value(&result.content[0]).unwrap()["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 async fn serve() -> u16 {

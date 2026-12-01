@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+mod common;
+
+use common::text;
 
 const PROXY_USER: &str = "proxy-alice";
 const PROXY_CREDENTIAL: &str = "hunter2-proxy-credential";
@@ -30,11 +33,6 @@ const FORBIDDEN: [&str; 5] = [
 async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> rmcp::model::CallToolResult {
     let arguments = args.as_object().unwrap().clone();
     server.execute_tool(tool, arguments).await.unwrap()
-}
-
-fn text(result: &rmcp::model::CallToolResult) -> String {
-    let content = serde_json::to_value(&result.content[0]).unwrap();
-    content["text"].as_str().unwrap_or_default().to_owned()
 }
 
 fn assert_redacted(label: &str, output: &str) {

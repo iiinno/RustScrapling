@@ -5,19 +5,15 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+mod common;
+
+use common::text;
 
 async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> rmcp::model::CallToolResult {
     server
         .execute_tool(tool, args.as_object().unwrap().clone())
         .await
         .unwrap()
-}
-
-fn text(result: &rmcp::model::CallToolResult) -> String {
-    serde_json::to_value(&result.content[0]).unwrap()["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 fn chrome() -> Option<String> {
