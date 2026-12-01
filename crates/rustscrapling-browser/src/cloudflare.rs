@@ -1,11 +1,17 @@
 //! Cloudflare interstitial and Turnstile solving, ported from upstream
-//! `_cloudflare_solver`. Written against `BrowserPage` so both the MCP executor
-//! and the CLI acquisition tier run the same solver.
+//! `_cloudflare_solver` (pinned Scrapling v0.5, `_browsers/_stealth.py`).
+//! Written against `BrowserPage` so both the MCP executor and the CLI
+//! acquisition tier run the same solver.
+//!
+//! The loop shape follows the pin one-for-one: a solve pass is re-entered
+//! recursively upstream and iteratively here, the cap is
+//! `__CF_MAX_SOLVE_ATTEMPTS__` (3 passes), every retry starts with a 5 s
+//! network-idle wait, and each wait's interval is the upstream constant.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 use crate::{BrowserAction, BrowserError, BrowserPage, LoadState, MouseButton, PointerTarget};
 
@@ -30,7 +36,33 @@ impl CloudflareChallenge {
     }
 }
 
-const MAX_ATTEMPTS: u32 = 2;
+/// `__CF_MAX_SOLVE_ATTEMPTS__`. Upstream gives up once the number of solve
+/// passes already done reaches this value, so a stuck challenge is clicked
+/// three times before the solver stops.
+const MAX_SOLVE_ATTEMPTS: u32 = 3;
+/// `deadline = monotonic() + 5` around the detection loop.
+const DETECT_WINDOW: Duration = Duration::from_secs(5);
+/// `for poll in range(51)`; the document is re-read every fifth poll, so a
+/// challenge is inspected every 500 ms while the tick sleeps 100 ms.
+const DETECT_POLLS: u32 = 51;
+const DETECT_READ_EVERY: u32 = 5;
+const DETECT_SLEEP: Duration = Duration::from_millis(100);
+/// `self._wait_for_networkidle(page, timeout=5000)` at the head of a retry.
+const RETRY_NETWORK_IDLE_MS: f64 = 5_000.0;
+/// `for _ in range(10)` with `wait_for_timeout(1000)` on the wait-page path.
+const NON_INTERACTIVE_POLLS: u32 = 10;
+const NON_INTERACTIVE_SLEEP: Duration = Duration::from_secs(1);
+/// `for _ in range(20)` with `wait_for_timeout(500)` while the verify spinner
+/// resolves into the widget iframe and while its box becomes visible.
+const WIDGET_POLLS: u32 = 20;
+const WIDGET_SLEEP: Duration = Duration::from_millis(500);
+/// `while not self._challenge_cleared(...)` with `attempts >= 100`: 10 s.
+const CLEAR_POLLS: u32 = 100;
+const CLEAR_SLEEP: Duration = Duration::from_millis(100);
+/// `page.wait_for_timeout(1000)` before a retry with no measurable widget.
+const MISSING_WIDGET_PAUSE: Duration = Duration::from_secs(1);
+/// Upstream waits up to 5 s for the embedded widget's iframe (50 x 100 ms).
+const EMBEDDED_POLLS: u32 = 50;
 
 pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
     for (needle, challenge) in [
@@ -77,132 +109,126 @@ fn script_src_contains(html: &str, needle: &str) -> bool {
 /// remains; a challenge that survives the retries is a typed error, so a
 /// challenge page can never be reported as a successful fetch.
 pub async fn solve_cloudflare(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
-    let mut attempt = 0;
+    let mut attempts: u32 = 0;
     loop {
-        let html = page.source_with_shadow(false).await?;
-        let Some(challenge) = detect_cloudflare(&html) else {
+        // Upstream `if _attempts: self._wait_for_networkidle(page, timeout=5000)`
+        // — a retry looks at a page the first pass already poked, so it settles
+        // the network first. The wait is best effort, as upstream's is.
+        if attempts > 0 {
+            best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
+        }
+        let Some(challenge) = detect_in_window(page, attempts).await? else {
             return Ok(());
         };
-        if challenge == CloudflareChallenge::Embedded {
-            // Upstream `_challenge_cleared` is true for "embedded" by
-            // definition: a Turnstile widget inside a form is not an
-            // interstitial. Press its checkbox once when the iframe has
-            // appeared (upstream waits up to 5 s) and return instead of
-            // retrying until the site's own form still contains the widget.
-            click_embedded_widget(page, timeout_ms).await?;
-            return Ok(());
-        }
-        if attempt >= MAX_ATTEMPTS {
+        if attempts >= MAX_SOLVE_ATTEMPTS {
+            // Upstream logs "Failed to solve ... after N attempts, returning
+            // the page as is". D-021 keeps the typed refusal instead: a
+            // challenge page is never handed back as a successful fetch.
             return Err(BrowserError::Blocked(format!(
-                "Cloudflare {} challenge was not cleared",
+                "Cloudflare {} challenge was not cleared after {attempts} attempts",
                 challenge.as_str()
             )));
         }
-        attempt += 1;
+        attempts += 1;
+        if challenge == CloudflareChallenge::Embedded {
+            // `_challenge_cleared` is true for "embedded" by definition: a
+            // Turnstile widget inside a form is not an interstitial.
+            solve_embedded(page, timeout_ms).await?;
+            return Ok(());
+        }
         if challenge == CloudflareChallenge::NonInteractive {
-            wait_for_challenge_clear(page).await?;
+            if wait_for_non_interactive(page, timeout_ms).await? {
+                return Ok(());
+            }
             continue;
         }
-        match widget_corner(page, challenge).await? {
-            Some((x, y)) => {
-                // Upstream presses 26-28 px right and 25-27 px below the corner.
-                let point = PointerTarget::Point {
-                    x: x + jitter(26.0),
-                    y: y + jitter(25.0),
-                };
-                let _ = page
-                    .run_actions(
-                        &[BrowserAction::Click {
-                            target: point,
-                            timeout_ms,
-                            button: MouseButton::Left,
-                            click_count: 1,
-                            delay_ms: 150.0,
-                        }],
-                        false,
-                    )
-                    .await;
-                let _ = page
-                    .run_actions(
-                        &[BrowserAction::WaitLoad {
-                            state: LoadState::NetworkIdle,
-                            timeout_ms: 5_000.0,
-                        }],
-                        false,
-                    )
-                    .await;
+        match locate_widget(page, challenge).await? {
+            Widget::Box { x, y } => {
+                press_widget(page, x, y, timeout_ms).await;
+                // `self._wait_for_networkidle(page)` — the page's own timeout,
+                // not the 5 s retry wait.
+                best_effort_network_idle(page, timeout_ms).await;
+                // Upstream polls the document for up to 10 s, then waits for
+                // page stability, then decides whether to solve again.
+                wait_for_challenge_clear(page).await?;
+                page_stability(page, timeout_ms).await?;
+                if challenge_cleared(page).await? {
+                    return Ok(());
+                }
             }
-            None => sleep(Duration::from_millis(1_000)).await,
+            Widget::Settled => return Ok(()),
+            // The iframe mounted but never became visible: upstream recurses
+            // straight into the next pass.
+            Widget::Hidden => continue,
+            Widget::Absent => {
+                sleep(MISSING_WIDGET_PAUSE).await;
+                continue;
+            }
         }
-        wait_for_challenge_clear(page).await?;
     }
 }
 
-/// Press a Turnstile widget embedded in the page's own form. Upstream polls
-/// for the cross-origin iframe for 5 s and returns without an error when it
-/// never appears; the page is still a normal page.
-async fn click_embedded_widget(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
-    for _ in 0..50 {
-        if let Some((x, y)) = widget_corner(page, CloudflareChallenge::Embedded).await? {
-            let point = PointerTarget::Point {
-                x: x + jitter(26.0),
-                y: y + jitter(25.0),
-            };
-            let _ = page
-                .run_actions(
-                    &[BrowserAction::Click {
-                        target: point,
-                        timeout_ms: timeout_ms.min(10_000.0),
-                        button: MouseButton::Left,
-                        click_count: 1,
-                        delay_ms: 150.0,
-                    }],
-                    false,
-                )
-                .await;
-            let _ = page
-                .run_actions(
-                    &[BrowserAction::WaitLoad {
-                        state: LoadState::NetworkIdle,
-                        timeout_ms: 5_000.0,
-                    }],
-                    false,
-                )
-                .await;
-            return Ok(());
+/// Upstream's detection loop: a 5 s window during which the document is read
+/// every 500 ms, but only on the first pass. A retry inspects the page once
+/// (the network-idle wait above already gave it time to settle) and gives up
+/// on the window immediately.
+async fn detect_in_window(
+    page: &BrowserPage,
+    attempts: u32,
+) -> Result<Option<CloudflareChallenge>, BrowserError> {
+    let deadline = Instant::now() + DETECT_WINDOW;
+    let mut challenge = None;
+    for poll in 0..DETECT_POLLS {
+        if poll % DETECT_READ_EVERY == 0 || Instant::now() >= deadline {
+            challenge = detect_cloudflare(&page.source_with_shadow(false).await?);
+            if let Some(found) = challenge {
+                // A Turnstile script tag alone is not an interstitial: upstream
+                // also requires the challenge-platform iframe.
+                if found != CloudflareChallenge::Embedded || challenge_frame_present(page).await? {
+                    break;
+                }
+            }
         }
-        sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
-}
-
-/// Ten seconds of 100 ms polls, matching upstream's clearance wait.
-async fn wait_for_challenge_clear(page: &BrowserPage) -> Result<(), BrowserError> {
-    for _ in 0..100 {
-        if detect_cloudflare(&page.source_with_shadow(false).await?).is_none() {
-            return Ok(());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if attempts > 0 || poll + 1 == DETECT_POLLS || remaining.is_zero() {
+            challenge = None;
+            break;
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(remaining.min(DETECT_SLEEP)).await;
     }
-    Ok(())
+    Ok(challenge)
 }
 
-/// Upstream jitters each click by 0-2 px so repeated solves are not identical.
-fn jitter(base: f64) -> f64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos())
-        .unwrap_or_default();
-    base + f64::from(nanos % 3)
+/// A measurable Turnstile widget. `Hidden` and `Absent` are separate because
+/// upstream pauses only before the second one.
+enum Widget {
+    /// Clickable top-left corner in viewport pixels.
+    Box { x: f64, y: f64 },
+    /// The challenge disappeared on its own.
+    Settled,
+    /// The widget iframe mounted but never became visible.
+    Hidden,
+    /// No widget could be measured anywhere on the page.
+    Absent,
 }
 
-/// Top-left corner of the clickable widget in viewport pixels. Turnstile lives in
-/// a cross-origin iframe, so its box is measured from the top document, exactly
-/// as upstream's `frame_element().bounding_box()` does.
-async fn widget_corner(
+/// One measurement of the widget iframe. `frame` reports whether the
+/// challenge-platform iframe is mounted; `corner` is its top-left viewport
+/// position, or — when `fallback` is set and no iframe is mounted — the last
+/// `.main-content p+div>div>div` box, which upstream uses for an interstitial
+/// whose widget has no iframe.
+struct Probe {
+    frame: bool,
+    corner: Option<(f64, f64)>,
+}
+
+async fn probe_widget(
     page: &BrowserPage,
     challenge: CloudflareChallenge,
-) -> Result<Option<(f64, f64)>, BrowserError> {
+    fallback: bool,
+) -> Result<Probe, BrowserError> {
+    // Turnstile lives in a cross-origin iframe, so its box is measured from the
+    // top document, exactly as upstream's `frame_element().bounding_box()` does.
     const SCRIPT: &str = r#"function(options) {
         const corner = (element) => {
             if (!element) return null;
@@ -214,20 +240,220 @@ async fn widget_corner(
         const turnstile = frames.find((frame) =>
             (frame.src || '').includes('challenges.cloudflare.com/cdn-cgi/challenge-platform/'));
         const measured = corner(turnstile);
-        if (measured) return measured;
-        if (options.embedded) return null;
+        if (measured) return { frame: true, box: measured };
+        if (!options.fallback || options.embedded) return { frame: Boolean(turnstile), box: null };
         const boxes = document.querySelectorAll('.main-content p+div>div>div');
-        return corner(boxes[boxes.length - 1]);
+        return { frame: Boolean(turnstile), box: corner(boxes[boxes.length - 1]) };
     }"#;
-    let argument = json!({ "embedded": challenge == CloudflareChallenge::Embedded });
+    let argument = json!({
+        "embedded": challenge == CloudflareChallenge::Embedded,
+        "fallback": fallback,
+    });
     let measured = page
         .evaluate_expression(SCRIPT, Some(&argument), true)
         .await?;
-    let found = measured
-        .get("x")
-        .and_then(Value::as_f64)
-        .zip(measured.get("y").and_then(Value::as_f64));
-    Ok(found)
+    let corner = measured.get("box").and_then(|box_| {
+        box_.get("x")
+            .and_then(Value::as_f64)
+            .zip(box_.get("y").and_then(Value::as_f64))
+    });
+    Ok(Probe {
+        frame: measured
+            .get("frame")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        corner,
+    })
+}
+
+/// Whether upstream's `page.frame(url=__CF_PATTERN__)` would find the widget.
+async fn challenge_frame_present(page: &BrowserPage) -> Result<bool, BrowserError> {
+    Ok(probe_widget(page, CloudflareChallenge::Embedded, false)
+        .await?
+        .frame)
+}
+
+/// Upstream's two-stage wait for the widget: up to 10 s for the iframe to
+/// mount (or for the challenge to clear itself), then up to 10 s for the box to
+/// become visible, then the `.main-content` fallback before retrying.
+async fn locate_widget(
+    page: &BrowserPage,
+    challenge: CloudflareChallenge,
+) -> Result<Widget, BrowserError> {
+    let mut mounted = false;
+    for _ in 0..WIDGET_POLLS {
+        let probe = probe_widget(page, challenge, false).await?;
+        if let Some((x, y)) = probe.corner {
+            return Ok(Widget::Box { x, y });
+        }
+        if challenge_cleared(page).await? {
+            return Ok(Widget::Settled);
+        }
+        if probe.frame {
+            mounted = true;
+            break;
+        }
+        sleep(WIDGET_SLEEP).await;
+    }
+    if mounted && challenge != CloudflareChallenge::Embedded {
+        for _ in 0..WIDGET_POLLS {
+            let probe = probe_widget(page, challenge, false).await?;
+            if let Some((x, y)) = probe.corner {
+                return Ok(Widget::Box { x, y });
+            }
+            if challenge_cleared(page).await? {
+                return Ok(Widget::Settled);
+            }
+            sleep(WIDGET_SLEEP).await;
+        }
+        // `iframe.frame_element().is_visible()` never became true: upstream
+        // recurses without the box-selector fallback.
+        return Ok(Widget::Hidden);
+    }
+    let probe = probe_widget(page, challenge, true).await?;
+    if let Some((x, y)) = probe.corner {
+        return Ok(Widget::Box { x, y });
+    }
+    if challenge_cleared(page).await? {
+        return Ok(Widget::Settled);
+    }
+    Ok(Widget::Absent)
+}
+
+/// Upstream presses 26-28 px right and 25-27 px below the box corner with a
+/// 100-200 ms press delay; a failed click is not fatal there either.
+async fn press_widget(page: &BrowserPage, x: f64, y: f64, timeout_ms: f64) {
+    let point = PointerTarget::Point {
+        x: x + jitter(26.0),
+        y: y + jitter(25.0),
+    };
+    let _ = page
+        .run_actions(
+            &[BrowserAction::Click {
+                target: point,
+                timeout_ms,
+                button: MouseButton::Left,
+                click_count: 1,
+                delay_ms: press_delay(),
+            }],
+            false,
+        )
+        .await;
+}
+
+/// The wait-page path: poll for the interstitial to become something else,
+/// polling once a second and waiting for the load event in between, then decide
+/// from the document whether the challenge is gone.
+async fn wait_for_non_interactive(
+    page: &BrowserPage,
+    timeout_ms: f64,
+) -> Result<bool, BrowserError> {
+    for _ in 0..NON_INTERACTIVE_POLLS {
+        let html = page.source_with_shadow(false).await?;
+        if detect_cloudflare(&html) != Some(CloudflareChallenge::NonInteractive) {
+            break;
+        }
+        sleep(NON_INTERACTIVE_SLEEP).await;
+        wait_for_load(page, LoadState::Load, timeout_ms).await?;
+    }
+    challenge_cleared(page).await
+}
+
+/// Press a Turnstile widget embedded in the page's own form. Upstream waits for
+/// the cross-origin iframe, then for page stability, presses the checkbox and
+/// settles the page again. It never reports a failure: the page is an ordinary
+/// page with a widget, not an interstitial.
+async fn solve_embedded(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+    let mut corner = None;
+    for _ in 0..EMBEDDED_POLLS {
+        if let Some(found) = probe_widget(page, CloudflareChallenge::Embedded, false)
+            .await?
+            .corner
+        {
+            corner = Some(found);
+            break;
+        }
+        sleep(CLEAR_SLEEP).await;
+    }
+    let Some((x, y)) = corner else {
+        return Ok(());
+    };
+    page_stability(page, timeout_ms).await?;
+    // Upstream clicks the checkbox with a 10 s timeout.
+    press_widget(page, x, y, timeout_ms.min(10_000.0)).await;
+    best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
+    page_stability(page, timeout_ms).await
+}
+
+/// Upstream `_wait_for_page_stability(page, load_dom=True, network_idle=False)`.
+async fn page_stability(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+    wait_for_load(page, LoadState::Load, timeout_ms).await?;
+    wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
+}
+
+/// A load-state wait that, unlike the network-idle one, is not swallowed:
+/// upstream lets `wait_for_load_state` raise.
+async fn wait_for_load(
+    page: &BrowserPage,
+    state: LoadState,
+    timeout_ms: f64,
+) -> Result<(), BrowserError> {
+    page.run_actions(&[BrowserAction::WaitLoad { state, timeout_ms }], false)
+        .await
+        .map_err(|error| {
+            if error.timed_out {
+                BrowserError::Timeout(format!("Cloudflare solver load wait: {error}"))
+            } else {
+                BrowserError::Protocol(format!("Cloudflare solver load wait: {error}"))
+            }
+        })
+}
+
+/// Upstream `_wait_for_networkidle`, which logs and continues when the wait
+/// fails: a page that never goes idle is not a failed solve.
+async fn best_effort_network_idle(page: &BrowserPage, timeout_ms: f64) {
+    let _ = page
+        .run_actions(
+            &[BrowserAction::WaitLoad {
+                state: LoadState::NetworkIdle,
+                timeout_ms,
+            }],
+            false,
+        )
+        .await;
+}
+
+/// Ten seconds of 100 ms polls, matching upstream's clearance wait.
+async fn wait_for_challenge_clear(page: &BrowserPage) -> Result<(), BrowserError> {
+    for _ in 0..CLEAR_POLLS {
+        if challenge_cleared(page).await? {
+            return Ok(());
+        }
+        sleep(CLEAR_SLEEP).await;
+    }
+    Ok(())
+}
+
+/// Upstream `_challenge_cleared` for a non-embedded challenge.
+async fn challenge_cleared(page: &BrowserPage) -> Result<bool, BrowserError> {
+    Ok(detect_cloudflare(&page.source_with_shadow(false).await?).is_none())
+}
+
+/// Upstream jitters each click by 0-2 px so repeated solves are not identical.
+fn jitter(base: f64) -> f64 {
+    base + f64::from(nanos() % 3)
+}
+
+/// Upstream `randint(100, 200)`: how long the mouse button stays down.
+fn press_delay() -> f64 {
+    100.0 + f64::from(nanos() % 101)
+}
+
+fn nanos() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
