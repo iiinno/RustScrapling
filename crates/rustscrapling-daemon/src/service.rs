@@ -33,6 +33,20 @@ pub trait FetchBackend: Send + Sync + 'static {
     fn fetch<'a>(&'a self, request: FetchRequest) -> FetchFuture<'a>;
 }
 
+pub type ToolFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<serde_json::Value, DaemonError>> + Send + 'a>>;
+
+/// Executor for MCP tool calls hosted by the daemon (the same
+/// `RustScraplingMcp` core the MCP server uses), so browser sessions outlive
+/// the CLI process that opened them.
+pub trait ToolHost: Send + Sync + 'static {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> ToolFuture<'a>;
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub state_file: PathBuf,
@@ -81,6 +95,7 @@ type Inflight = OnceCell<Result<FetchResult, DaemonError>>;
 
 struct Shared {
     backend: Arc<dyn FetchBackend>,
+    tools: Option<Arc<dyn ToolHost>>,
     config: DaemonConfig,
     persistence: Persistence,
     inflight: Mutex<HashMap<String, Arc<Inflight>>>,
@@ -103,6 +118,7 @@ impl Shared {
         let now = Instant::now();
         Self {
             backend,
+            tools: None,
             config,
             persistence,
             inflight: Mutex::new(HashMap::new()),
@@ -257,8 +273,11 @@ impl Shared {
         .await
         .map_err(|_| DaemonError::new("timeout", "upstream fetch exceeded deadline"))?;
         // A learned browser route might have gone stale; let the policy retry
-        // from HTTP on an explicit backend error.
-        if result.is_err() && request.tier != original_tier && original_tier == FetchTier::Auto {
+        // from HTTP only for an error the other tier can plausibly fix.
+        if result.as_ref().err().is_some_and(retryable_backend_error)
+            && request.tier != original_tier
+            && original_tier == FetchTier::Auto
+        {
             request.tier = FetchTier::Auto;
             tokio::time::sleep(self.config.site_interval).await;
             self.upstream.fetch_add(1, Ordering::Relaxed);
@@ -299,7 +318,7 @@ impl Shared {
                 "received 304 without a cached response",
             ));
         }
-        if (200..300).contains(&result.status) && !challenge(&result.body) {
+        if learnable(&result) {
             self.learning.lock().await.insert(
                 host.clone(),
                 Learned {
@@ -432,6 +451,58 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+fn learnable(result: &FetchResult) -> bool {
+    #[cfg(feature = "fetch-integration")]
+    {
+        let tier = match result.tier {
+            FetchTier::Http => rustscrapling_fetch::FetchTier::Http,
+            FetchTier::Browser | FetchTier::Headed | FetchTier::Auto => {
+                rustscrapling_fetch::FetchTier::Browser
+            }
+        };
+        rustscrapling_fetch::content_defect(
+            result.status,
+            &result.headers,
+            &result.body,
+            tier,
+            &result.final_url,
+        )
+        .is_none()
+    }
+    #[cfg(not(feature = "fetch-integration"))]
+    {
+        (200..300).contains(&result.status)
+            && !challenge(&result.body)
+            && !result.body.iter().all(|byte| byte.is_ascii_whitespace())
+    }
+}
+
+fn retryable_backend_error(error: &DaemonError) -> bool {
+    // A refusal is not a success, but it is not the end of the route either:
+    // another tier may still serve the page (D-026/D-028). Only an error the
+    // other tier cannot affect (a definitive 4xx status, a bad request) is
+    // returned as it is.
+    match error.kind.as_str() {
+        "transport"
+        | "stage_timeout"
+        | "timeout"
+        | "dns"
+        | "proxy"
+        | "browser"
+        | "unavailable"
+        | "browser_unavailable"
+        | "empty"
+        | "needs_rendering"
+        | "decode_failed"
+        | "source_refused"
+        | "blocked" => true,
+        "source_http" | "http_status" => error
+            .status
+            .is_some_and(|status| (500..600).contains(&status)),
+        _ => false,
+    }
+}
+
 fn cacheable(result: &FetchResult) -> bool {
     (200..300).contains(&result.status)
         && (header(&result.headers, "etag").is_some()
@@ -447,6 +518,60 @@ fn cacheable(result: &FetchResult) -> bool {
             .any(|(name, value)| name.eq_ignore_ascii_case("vary") && value.trim() == "*")
 }
 
+/// Remove `rustscrapling-cdp-*` profiles left behind by a process that died or
+/// whose directory could not be deleted in time. A directory renamed to
+/// `.abandoned` has no live owner, so it goes immediately; a plain profile is
+/// only eligible once six hours have passed, because a live Chrome keeps
+/// rewriting its own directory and a short window would delete an active one.
+/// Remove the throwaway Chrome profiles this process created. Used on the way
+/// out, where the six-hour staleness window would be pointless because no other
+/// owner can exist for them.
+fn sweep_own_profiles() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let marker = format!("rustscrapling-cdp-{}-", std::process::id());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&marker) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+pub fn sweep_stale_profiles() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(6 * 60 * 60);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("rustscrapling-cdp-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let abandoned = name.ends_with(".abandoned");
+        if !abandoned
+            && metadata
+                .modified()
+                .map(|modified| modified.elapsed().unwrap_or_default() < cutoff)
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+#[cfg(not(feature = "fetch-integration"))]
 fn challenge(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
     text.contains("cf-chl-")
@@ -475,6 +600,16 @@ impl DaemonServer {
         config: DaemonConfig,
         backend: Arc<dyn FetchBackend>,
     ) -> Result<Self, DaemonError> {
+        Self::start_with_tools(config, backend, None).await
+    }
+
+    /// Start a daemon that also hosts MCP tool calls (`DaemonRequest::Tool`).
+    pub async fn start_with_tools(
+        config: DaemonConfig,
+        backend: Arc<dyn FetchBackend>,
+        tools: Option<Arc<dyn ToolHost>>,
+    ) -> Result<Self, DaemonError> {
+        sweep_stale_profiles();
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io_err)?;
         let address = listener.local_addr().map_err(io_err)?.to_string();
         let mut bytes = [0_u8; 32];
@@ -497,7 +632,9 @@ impl DaemonServer {
                     return Err(error);
                 }
             };
-        let shared = Arc::new(Shared::new(backend, config, persistence, restored));
+        let mut shared = Shared::new(backend, config, persistence, restored);
+        shared.tools = tools;
+        let shared = Arc::new(shared);
         let task = tokio::spawn(serve(
             listener,
             state,
@@ -575,6 +712,11 @@ async fn handle(
         {
             DaemonRequest::Status => DaemonResponse::Status(shared.status(&state.address).await),
             DaemonRequest::Stop => {
+                // Sessions still open here are dropped when the process exits,
+                // after the runtime is gone, so their throwaway Chrome profiles
+                // never reach BrowserClient::shutdown. Remove this process's
+                // profiles before replying, while the paths are still valid.
+                sweep_own_profiles();
                 stop_after_reply = true;
                 DaemonResponse::Stopping
             }
@@ -588,6 +730,16 @@ async fn handle(
             } => match shared.network_search(&url_contains, limit).await {
                 Ok(records) => DaemonResponse::NetworkSearch(records),
                 Err(err) => DaemonResponse::Error(err),
+            },
+            DaemonRequest::Tool { name, arguments } => match &shared.tools {
+                Some(tools) => match tools.call(&name, arguments).await {
+                    Ok(result) => DaemonResponse::Tool(result),
+                    Err(err) => DaemonResponse::Error(err),
+                },
+                None => DaemonResponse::Error(DaemonError::new(
+                    "unsupported",
+                    "this daemon does not host browser/HTTP sessions",
+                )),
             },
         },
         Ok(_) => DaemonResponse::Error(DaemonError::new("unauthorized", "invalid local token")),
@@ -827,6 +979,25 @@ impl DaemonClient {
         match self.call(DaemonRequest::Fetch { request }).await? {
             DaemonResponse::Fetch(result) => Ok(result),
             _ => Err(DaemonError::new("protocol", "expected fetch result")),
+        }
+    }
+
+    /// Call an MCP tool on the daemon-hosted executor.
+    pub async fn tool(
+        &self,
+        name: impl Into<String>,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        match self
+            .call(DaemonRequest::Tool {
+                name: name.into(),
+                arguments,
+            })
+            .await?
+        {
+            DaemonResponse::Tool(result) => Ok(result),
+            DaemonResponse::Error(error) => Err(error),
+            _ => Err(DaemonError::new("protocol", "expected tool result")),
         }
     }
 

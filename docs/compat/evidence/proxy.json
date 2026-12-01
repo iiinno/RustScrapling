@@ -1,0 +1,30 @@
+{
+  "entries": [
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.proxy_rotation.is_proxy_error",
+      "level": "verified",
+      "rust": "rustscrapling_http::proxy_rotation::is_proxy_error",
+      "tests": [
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::proxy_errors_are_detected",
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::non_proxy_errors_are_not_detected",
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::detection_is_case_insensitive_and_accepts_any_error_type",
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::a_refused_proxy_is_classified_as_a_proxy_error",
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::an_http_failure_through_a_proxy_is_not_a_proxy_error"
+      ],
+      "notes": "本家は str(error).lower() に 7 つの指標文字列が含まれるかを見る(HTTP と browser の両エラー共通)。指標表・大文字小文字非依存・空文字・独自例外型を本家 tests/fetchers/test_proxy_rotation.py から移植した。Rust 側は文字列だけでなく Display を実装した任意のエラー型を受ける。加えて、この HTTP クライアントの HttpError は資格情報の漏えいを避けるためメッセージを伏せるので、同じ判定を型付きの HttpError::is_proxy_error(ErrorKind::Proxy)で提供し、閉じたローカルプロキシではそちらが真・伏せたメッセージは指標に一致しないことをテストで固定した。500 応答は代理エラーでないことも確認。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.proxy_rotation.cyclic_rotation",
+      "level": "verified",
+      "rust": "rustscrapling_http::proxy_rotation::cyclic_rotation",
+      "tests": [
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::cyclic_rotation_cycles_through_proxies",
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::cyclic_rotation_wraps_index",
+        "crates/rustscrapling-http/tests/upstream_proxy_rotation_parity.rs::rotation_selects_each_local_proxy"
+      ],
+      "notes": "idx = current_index % len、戻り値は (proxies[idx], (idx+1) % len)。本家テストの順送りと折り返し(5 % 2 = 1)を移植し、ローカルの 2 つのプロキシ役サーバへ HTTP クライアントの proxy に選んだ URL を渡して、3 回の要求が a, b, a の順に届くことを確認した。空リストは本家では ZeroDivisionError、Rust では ErrorKind::InvalidRequest の型付きエラーになる。"
+    }
+  ]
+}

@@ -1,0 +1,508 @@
+{
+  "version": 1,
+  "levels": {
+    "verified": "Rust entrypoint exists and the linked tests compare it with the pinned upstream (oracle fixture, recorded upstream output or upstream-defined semantics) and pass in CI.",
+    "partial": "Implemented and tested, but with documented differences or untested options (see notes / docs/COMPAT.md).",
+    "unsupported": "Not implemented; the Rust surface returns a typed 'unsupported' error (never fake success)."
+  },
+  "entries": [
+    {
+      "kind": "mcp_tool",
+      "id": "make_request",
+      "level": "verified",
+      "rust": "rustscrapling-mcp RuntimeBackend::http_request",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/http_options.rs::http_tools_honour_upstream_arguments",
+        "crates/rustscrapling-mcp/tests/runtime.rs::real_http_and_http_session_round_trip",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ],
+      "notes": "Schema identical to the live upstream tools/list (MCP_RUNTIME_SCHEMA_LIVE_V05); content via the Convertor port (240/240)."
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "open_request_session",
+      "level": "verified",
+      "rust": "RuntimeBackend::open_http",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/runtime.rs::real_http_and_http_session_round_trip",
+        "crates/rustscrapling-mcp/tests/http_options.rs::http_tools_honour_upstream_arguments"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "session_make_request",
+      "level": "verified",
+      "rust": "RuntimeBackend::http_request (session cookie jar)",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/http_options.rs::http_tools_honour_upstream_arguments",
+        "crates/rustscrapling-mcp/tests/runtime.rs::real_http_and_http_session_round_trip"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "close_session",
+      "level": "verified",
+      "rust": "RuntimeBackend::close_session",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/runtime.rs::real_http_and_http_session_round_trip",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "list_sessions",
+      "level": "verified",
+      "rust": "RuntimeBackend::list_sessions",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
+        "crates/rustscrapling-cli/tests/mcp_command.rs::mcp_streamable_http_requires_token_and_checks_hosts"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_open",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_open",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
+        "crates/rustscrapling-mcp/tests/session_reuse_chrome_e2e.rs::headed_session_is_reused_across_rounds",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_accepts_the_settings_obscura_supports",
+        "crates/rustscrapling-mcp/tests/additional_args_cdp.rs::browser_open_gives_the_session_page_the_additional_args",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_accepts_an_authenticated_proxy_without_echoing_it",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::proxy_dictionary_authentication_is_a_typed_unsupported_error",
+        "crates/rustscrapling-browser/tests/proxy_auth_chrome_e2e.rs::chrome_answers_a_proxy_challenge_with_the_launch_credentials",
+        "crates/rustscrapling-browser/tests/proxy_auth_mock.rs::proxy_credentials_are_supplied_only_in_the_auth_response"
+      ],
+      "notes": "セッションはこの呼び出しで起動し、timezone_id は適用結果をページから読み戻して確認する(D-017)。additional_args(Playwright のコンテキストオプション)はブラウザ層の parse_additional_args/apply_additional_args に渡し、セッション設定を適用した後に重ねる(上流 _base.py の _context_options.update(...) と同じ順序で、同じキーは additional_args が勝つ)。CDP で表現できる13キーだけを適用し、それ以外はキー名入りの unsupported_option。proxy は construct_proxy_dict で検証し、資格情報は CDP Fetch.authRequired(handleAuthRequests + urlPattern *)への応答としてのみ供給する(Chrome は空 patterns と handleAuthRequests の同時指定を拒否するため、認証時は全要求が停止→モニタが続行。件数は InterceptionCounts で実測可能)。資格情報はセッション設定に載せず(list_sessions が返す settings は上流同様スカラーだけ)、ラダーでエンジンを切り替えるときは Engine::Browser.proxy で引き継ぐ。cdp_url(接続先ブラウザ)との併用と Obscura は型付き unsupported_option(Obscura は既定計画で避ける)。"
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_fetch",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_fetch / fetch_on_page",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
+        "crates/rustscrapling-mcp/tests/runtime.rs::browser_get_and_session_if_chrome_is_available",
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::session_open_fetch_extract_and_screenshot",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_fetch_rejects_a_session_of_the_wrong_engine"
+      ],
+      "notes": "セッションのタブで遷移→待機→抽出し、リクエスト単位の上書き(wait/timeout/google_search/network_idle/load_dom/disable_resources/wait_selector(+state)/extra_headers/blocked_domains/solve_cloudflare/pierce_shadow)を適用後に解除する。session_id は必須(upstream の既定セッション解決は MCP 契約に無い)。`solve_cloudflare` の検出は単体テスト、解除失敗は typed `blocked` で止まる(実 Cloudflare ページは CI に無い)。`additional_args` は上流契約どおり `browser_open`/`browser_fetch_once` の引数で、セッションのページには開いた時に適用済み。ラダーで Chrome へ切り替えるときは `browser_open` の `additional_args` を付け直して開く。"
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_fetch_once",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_once",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::fetch_once_renders_javascript",
+        "crates/rustscrapling-mcp/tests/additional_args_cdp.rs::additional_args_are_applied_after_the_session_settings",
+        "crates/rustscrapling-mcp/tests/additional_args_cdp.rs::refused_additional_args_name_themselves_before_the_browser",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_fetch_once_accepts_an_authenticated_proxy_without_echoing_it",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::an_invalid_proxy_is_refused_before_the_browser_starts",
+        "crates/rustscrapling-browser/tests/proxy_auth_chrome_e2e.rs::the_fetch_path_reports_the_proxied_page"
+      ],
+      "notes": "solve_cloudflare・pierce_shadow・disable_resources などは実装済み。additional_args は browser_open と同じ経路(セッション設定の後に適用、未知キーはキー名入りの unsupported_option、値の型違いは invalid_arguments)で、拒否はブラウザ起動より前に返る。proxy は上流 PlaywrightConfig.__post_init__ と同じく construct_proxy_dict で起動前に検証し、資格情報は CDP Fetch.authRequired への応答としてのみ供給する(argv・履歴・エラー・セッション設定に出さない。辞書の server に userinfo が入っていたら型付きで拒否)。資格情報付き proxy は Chrome 経路で動作し、Obscura は Fetch.authRequired を持たないため型付き unsupported_option、既定の計画は Chrome を優先する。"
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_extract",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_extract (ARIA snapshot port)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/aria_snapshot_chrome_e2e.rs::aria_snapshots_match_pinned_upstream_fixtures",
+        "crates/rustscrapling-mcp/tests/runtime.rs::browser_get_and_session_if_chrome_is_available"
+      ],
+      "notes": "Snapshots byte-identical to upstream fixtures (6/6)."
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_actions",
+      "level": "verified",
+      "rust": "BrowserPage::run_actions",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome",
+        "crates/rustscrapling-mcp/tests/actions_runtime.rs::actions_are_validated_like_upstream_before_the_session_is_used",
+        "crates/rustscrapling-mcp/tests/actions_runtime.rs::browser_actions_chain_on_real_chrome_if_available"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_evaluate",
+      "level": "verified",
+      "rust": "BrowserPage::evaluate_expression",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
+        "crates/rustscrapling-browser/tests/chrome_data_e2e.rs::chrome_data_url_dom_screenshot_and_explicit_evaluation"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_screenshot",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_screenshot",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/mock_cdp.rs::state_roundtrip_and_screenshots_via_mock_cdp",
+        "crates/rustscrapling-mcp/tests/runtime.rs::browser_get_and_session_if_chrome_is_available"
+      ]
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_save_state",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_save_state (Playwright storage_state, local-document tabs)",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/mock_cdp.rs::state_roundtrip_and_screenshots_via_mock_cdp",
+        "crates/rustscrapling-browser/src/lib.rs::state_writes_are_private_and_never_overwrite_or_follow_links",
+        "crates/rustscrapling-browser/src/state.rs::a_written_file_is_the_playwright_shape_and_round_trips",
+        "crates/rustscrapling-browser/src/state.rs::an_encoded_indexed_db_value_is_refused_by_name",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_roundtrips_through_dom_storage_on_chrome",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_restores_multiple_origins_and_indexed_db_on_chrome",
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate"
+      ],
+      "notes": "Playwright の `storage_state` 形 `{cookies, origins:[{origin, localStorage, indexedDB}]}` で、cookie とセッションが commit した全 origin の localStorage/IndexedDB を保存する(sessionStorage は保存しない)。`DOMStorage` は frame が表示中の origin しか扱えないため、他の origin はローカル文書タブ(`Fetch.fulfillRequest` で空文書、他の要求は Abort)で読み、外部へは送らない。IndexedDB は CDP の `IndexedDB` ドメインに書き込みコマンドが無いためページ内 API で収集し、JSON 非表現値と Playwright の `*Encoded` は型付き拒否(無言の欠落なし)。`DOMStorage`/`Storage.getStorageKeyForFrame` が無いエンジン(Obscura v0.2.7)では `Runtime.evaluate` へ切り替え、応答の `local_storage_via` が経路を示す。既存ファイルは上書きしない(create_new)。"
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_load_state",
+      "level": "verified",
+      "rust": "RuntimeBackend::browser_load_state (Playwright storage_state, local-document tabs)",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/mock_cdp.rs::state_roundtrip_and_screenshots_via_mock_cdp",
+        "crates/rustscrapling-browser/src/lib.rs::malicious_state_files_are_refused",
+        "crates/rustscrapling-browser/src/state.rs::a_playwright_file_is_read_field_for_field",
+        "crates/rustscrapling-browser/src/state.rs::legacy_rust_files_are_still_read",
+        "crates/rustscrapling-browser/src/state.rs::unknown_and_conflicting_fields_are_refused",
+        "crates/rustscrapling-browser/src/state.rs::restore_targets_must_be_canonical_http_origins",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_roundtrips_through_dom_storage_on_chrome",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::state_restores_multiple_origins_and_indexed_db_on_chrome",
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::state_roundtrips_through_runtime_evaluate"
+      ],
+      "notes": "Playwright の `storage_state`(cookie と origins の localStorage/IndexedDB)を復元する。全 origin を canonical http(s) として副作用の前に検証し(canonical 化・重複拒否・64 origin/4096 item/4 MiB 上限)、cookie → active origin → ローカル文書タブの順に置換する。`indexedDB` 非空もページ内 API で復元し、`*Encoded` は型付き拒否。旧 Rust 形式(version 1/2, `local_storage`)も読む(origins が無ければ localStorage は触らない)。ストレージドメインの無いエンジンでは自 origin のみ復元し、複数 origin のファイルは何も変更せず型付き拒否。"
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_network_requests",
+      "level": "verified",
+      "rust": "RuntimeBackend::network_list",
+      "tests": [
+        "crates/rustscrapling-mcp/src/backend.rs::request_ids_never_shift_and_eviction_count_is_exact",
+        "crates/rustscrapling-mcp/src/backend.rs::total_body_limit_is_enforced_without_reassigning_ids",
+        "crates/rustscrapling-mcp/tests/network_cdp.rs::response_bodies_are_redacted_and_ids_stay_stable_across_pages",
+        "crates/rustscrapling-mcp/tests/network_request_parts.rs::request_parts_are_returned_and_url_pattern_matches_the_raw_url",
+        "crates/rustscrapling-browser/src/lib.rs::url_pattern_filtering_uses_the_raw_url_without_exposing_it"
+      ],
+      "notes": "記録上限を upstream と同じ 1000 件・本文 1 MiB/合計 20 MiB にした(MCP 層と取得層 `rustscrapling-browser` の双方。取得層は upstream `max_recorded_requests` 相当の `BrowserPage::set_max_recorded_requests`/`BrowserGetOptions::max_recorded_requests` で変更できる)。`url_pattern` は上流 `NetworkRecorder.search` と同じく生URL（クエリ・フラグメント・userinfo を含む）に対して一致させ、出力する `url` だけを取得境界で伏字にする。生URLは非公開・非serialize・Debug非表示のフィールドに保持しフィルタ以外から読めないため、出力・エラー・ログに現れない（回帰試験あり）。生URLは長さ2048以下の絶対 http(s) URL のときだけ保持し、それ以外は伏字URLで一致させる（差分・安全側）。"
+    },
+    {
+      "kind": "mcp_tool",
+      "id": "browser_network_request",
+      "level": "verified",
+      "rust": "RuntimeBackend::network_request",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/network_cdp.rs::response_bodies_are_redacted_and_ids_stay_stable_across_pages",
+        "crates/rustscrapling-browser/tests/network_bodies_chrome_e2e.rs::real_chrome_captures_sanitized_xhr_json_body",
+        "crates/rustscrapling-mcp/tests/network_request_parts.rs::request_parts_are_returned_and_url_pattern_matches_the_raw_url",
+        "crates/rustscrapling-browser/tests/network_request_mock.rs::request_headers_and_bodies_are_captured_redacted_and_never_leak_urls",
+        "crates/rustscrapling-browser/src/lib.rs::request_headers_keep_only_non_credential_names",
+        "crates/rustscrapling-browser/src/lib.rs::request_bodies_are_redacted_and_limited_to_text",
+        "crates/rustscrapling-browser/src/lib.rs::request_bodies_stay_inside_the_total_budget"
+      ],
+      "notes": "上流 `_request_details` と同じ5つの part（summary/request_headers/request_body/response_headers/response_body）を返す。`request_headers` は `Network.requestWillBeSent` の `request.headers` をリクエストIDで応答レコードへ引き当てたものだが、資格情報を運び得る名前（Authorization/Cookie/X-Api-Key 等）を落とす許可リスト方式なので常に部分取得であり、上流の `request_headers_partial` と同じ note を付ける。`request_body` は `request.postData`（上流 `request.post_data_buffer` 相当）を text 系 content-type のみ保存し、JSON はキー伏字・`x-www-form-urlencoded` は項目名/値で伏字・1 MiB/件と20 MiB/合計で打ち切る。`hasPostData` のみで本文が省略された要求は `Network.getRequestPostData` で補完する。本文が無いときは上流と同じ `Body is absent.`。上流が bytes を charset でデコードするのに対し Rust は CDP の文字列をそのまま保持し、非 text は保存しない（差分）。URL は `browser_network_requests` と同じく伏字。未知の part は実行器でも `invalid_arguments`（通常は tools.json の enum が先に拒否する）。"
+    },
+    {
+      "kind": "action",
+      "id": "move",
+      "level": "verified",
+      "rust": "BrowserAction::Move",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "click",
+      "level": "verified",
+      "rust": "BrowserAction::Click",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome",
+        "crates/rustscrapling-mcp/tests/session_reuse_chrome_e2e.rs::headed_session_is_reused_across_rounds"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "wheel",
+      "level": "verified",
+      "rust": "BrowserAction::Wheel",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "textbox",
+      "level": "verified",
+      "rust": "BrowserAction::Textbox",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "checkbox",
+      "level": "verified",
+      "rust": "BrowserAction::Checkbox",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "radio",
+      "level": "verified",
+      "rust": "BrowserAction::Radio",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "combobox",
+      "level": "verified",
+      "rust": "BrowserAction::Combobox",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "press_key",
+      "level": "verified",
+      "rust": "BrowserAction::PressKey",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "dialog",
+      "level": "verified",
+      "rust": "BrowserAction::Dialog",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "wait_time",
+      "level": "verified",
+      "rust": "BrowserAction::WaitTime",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "wait_element",
+      "level": "verified",
+      "rust": "BrowserAction::WaitElement",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "action",
+      "id": "wait_load",
+      "level": "verified",
+      "rust": "BrowserAction::WaitLoad",
+      "tests": [
+        "crates/rustscrapling-browser/tests/all_actions_chrome_e2e.rs::every_upstream_action_variant_runs_on_real_chrome"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.install",
+      "level": "verified",
+      "rust": "rustscrapling install (crates/rustscrapling-cli/src/install.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_install_keeps_the_upstream_force_flag_and_reports_a_plan",
+        "crates/rustscrapling-cli/tests/install_command.rs::pinned_checksum_mismatch_installs_nothing",
+        "crates/rustscrapling-cli/tests/install_command.rs::user_pinned_version_installs_records_and_is_used",
+        "crates/rustscrapling-cli/tests/install_command.rs::dry_run_reports_plan_without_side_effects"
+      ],
+      "notes": "上流 `install(force)` の `-f/--force` 再導入と、導入済みなら何もしない冪等性（上流はマーカー、Rustは `current.json`）を同じ意味で持つ。導入物は Playwright chromium + `install-deps` ではなく、SHA-256 固定の Chrome for Testing。OS パッケージは導入せず、不足共有ライブラリを `missing_libraries` と hint で返す。`update_tld_names` に相当する実行時更新は無く、Rust全体では `psl` crate の同梱リストを使う。差分は D-035 で承認。"
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.mcp",
+      "level": "verified",
+      "rust": "rustscrapling mcp",
+      "tests": [
+        "crates/rustscrapling-cli/tests/mcp_command.rs::mcp_subcommand_lists_the_upstream_tools",
+        "crates/rustscrapling-cli/tests/mcp_command.rs::mcp_streamable_http_requires_token_and_checks_hosts"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.shell",
+      "level": "verified",
+      "rust": "rustscrapling shell (crates/rustscrapling-cli/src/shell.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_shell_runs_code_and_accepts_upstream_loglevels",
+        "crates/rustscrapling-cli/tests/shell_command.rs::uncurl_matches_upstream_curl_parser_oracle",
+        "crates/rustscrapling-cli/tests/shell_command.rs::fetch_select_extract_and_history_loop",
+        "crates/rustscrapling-cli/tests/shell_command.rs::errors_are_typed_and_scripts_from_stdin_work"
+      ],
+      "notes": "上流は IPython で Python を評価するが、Plan 1.2（`docs/PLAN_GA_CONTRACT.md`:55）が IPython 実装・依存自体を対象外とし、`scrapling shell` の探索機能は Rust の対話コンソールで満たすと定める。`-c/--code` と `-L/--loglevel`（debug/info/warning/error/critical/fatal、大小文字無視、未知は終了コード2、既定debug）を持ち、get/post/put/delete/fetch/load、page/response、pages/use、headers、css/xpath/find-text/re/similar/selector-gen、text/md/html、uncurl/curl2fetcher、view を提供する。対応表は `docs/COMPAT.md`:40。差分は D-035 で承認。"
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.extract",
+      "level": "verified",
+      "rust": "rustscrapling extract",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_rejects_unknown_extensions_and_bodies_on_get_without_writing"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.get",
+      "level": "verified",
+      "rust": "rustscrapling extract get",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.post",
+      "level": "verified",
+      "rust": "rustscrapling extract post",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.put",
+      "level": "verified",
+      "rust": "rustscrapling extract put",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.delete",
+      "level": "verified",
+      "rust": "rustscrapling extract delete",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ]
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.fetch",
+      "level": "verified",
+      "rust": "rustscrapling extract fetch",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_rejects_unknown_extensions_and_bodies_on_get_without_writing",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_passes_the_dns_over_https_launch_flag",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_accepts_dns_over_https_with_real_chrome",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_solve_cloudflare_runs_the_browser_solver",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_solve_cloudflare_returns_an_ordinary_page_with_real_chrome",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_solve_cloudflare_reports_an_unsolved_challenge_with_real_chrome",
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_fetch_matches_the_upstream_option_surface_and_typed_errors"
+      ],
+      "notes": "`--executable-path`（未指定なら SCRAPLING_EXECUTABLE_PATH）、`--extra-headers`、`--wait`、`--wait-selector`、`--real-chrome/--no-real-chrome`、`--pierce-shadow`、`--network-idle`、`--disable-resources`、`--headless`、`--block-webrtc`、`--allow-webgl`、`--hide-canvas`、`--solve-cloudflare/--no-solve-cloudflare` を受け付ける。`--solve-cloudflare` は本家 `cli.py` と同じ既定 False で、`browser_fetch` の `solve_cloudflare` としてブラウザ層の `cloudflare::solve_cloudflare`（cType 判定・ウィジェット座標クリック・最大2回）を動かし、本家 `_stealth.py` と同じく `wait_selector` より前に実行して解決後の安定待ちを1回入れる。本家 `StealthConfig.__post_init__` の60秒下限は executor（`validate::fetch_timeout_ms`）が適用する。本家 `_cloudflare_solver` は失敗時に例外を出さずチャレンジページを返すが、Rust は成功を装わない規約（D-021）で型付き `blocked` を返す。本家の再試行上限は3回（`__CF_MAX_SOLVE_ATTEMPTS__`）で Rust は2回。`--block-ads` は本家の組み込み広告ドメイン表（約3,500件、`fixtures/oracle/ad_domains_v05.txt`）を `blocked_domains` として送る（本家 `block_ads=True` と同じ合成）。`--dns-over-https` は上流と同じ Chromium 起動スイッチ（`--dns-over-https-templates=https://cloudflare-dns.com/dns-query`）で、Chrome/Chromium を起動する配置では効き、Obscura しか無い配置では型付き `browser_unavailable`/`unsupported_option` になる（成功を装わない）。"
+    },
+    {
+      "kind": "cli",
+      "id": "CLI.main",
+      "level": "verified",
+      "rust": "rustscrapling (clap root)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs",
+        "crates/rustscrapling-cli/tests/mcp_command.rs::mcp_subcommand_lists_the_upstream_tools"
+      ]
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.shell.show_page_in_browser",
+      "level": "verified",
+      "rust": "shell `view`",
+      "tests": [
+        "crates/rustscrapling-cli/tests/shell_command.rs::errors_are_typed_and_scripts_from_stdin_work",
+        "crates/rustscrapling-cli/tests/shell_command.rs::view_opens_the_default_browser_when_browser_is_unset"
+      ],
+      "notes": "Writes a private temp file, then opens $BROWSER or the platform default browser (xdg-open with a display on Linux, open on macOS); a launcher that cannot be started is logged and the saved path is still reported, as upstream webbrowser.open does."
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.spiders.throttle.parse_retry_after",
+      "level": "verified",
+      "rust": "rustscrapling-spider Retry-After parsing",
+      "tests": [
+        "crates/rustscrapling-spider/src/lib.rs::retry_after_seconds_and_http_date_are_bounded"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.css",
+      "level": "verified",
+      "rust": "rustscrapling_select::css::css",
+      "tests": [
+        "crates/rustscrapling-select/tests/stage1_fixtures.rs::stage1_compat_fixtures"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.xpath",
+      "level": "verified",
+      "rust": "rustscrapling_select::xpath::xpath",
+      "tests": [
+        "crates/rustscrapling-select/tests/stage1_fixtures.rs::stage1_compat_fixtures"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_by_text",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::find_by_text",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::find_results_match_oracle"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_by_regex",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::find_by_regex",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::find_results_match_oracle"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.find_similar",
+      "level": "verified",
+      "rust": "rustscrapling_adaptive::find_similar",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::find_results_match_oracle",
+        "crates/rustscrapling-cli/tests/stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "Selector.relocate",
+      "level": "verified",
+      "rust": "rustscrapling_adaptive::relocate",
+      "tests": [
+        "crates/rustscrapling-adaptive/tests/stage2_fixtures.rs::oracle_database_relocates",
+        "crates/rustscrapling-cli/tests/stage2_commands.rs::select_similar_relocate_and_adaptive_fallback_match_oracle"
+      ]
+    }
+  ]
+}

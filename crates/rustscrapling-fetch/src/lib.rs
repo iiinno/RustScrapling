@@ -2,6 +2,9 @@
 //! and a 24-hour per-host success memory. This is a library for the daemon
 //! and CLI, not an HTTP server.
 
+mod content;
+pub use content::{content_defect, ContentInput, DecodedContent};
+
 use rustscrapling_http::{
     ErrorKind as HttpErrorKind, HttpClient, HttpError, HttpRequest, HttpResponse,
 };
@@ -18,6 +21,13 @@ use url::Url;
 
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
+
+pub mod response;
+
+pub use response::{
+    AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
+    ResponseError, ResponseInit, Selected, SimilarOptions,
+};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
@@ -44,10 +54,29 @@ pub struct FetchResponse {
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
-        self.status == 403 || self.status == 429 || is_challenge(&self.body)
+        blocked_page(self.status, &self.body)
     }
     pub fn success(&self) -> bool {
-        (200..300).contains(&self.status) && !self.blocked()
+        content_defect(
+            self.status,
+            &self.headers,
+            &self.body,
+            self.tier,
+            &self.final_url,
+        )
+        .is_none()
+    }
+    /// Decoded text of this response. The browser tiers hand back text that
+    /// CDP already decoded, so only the HTTP tier applies the declared charset.
+    pub fn text(&self) -> (String, &'static str) {
+        match self.tier {
+            FetchTier::Http => {
+                rustscrapling_http::decode_body(&self.headers, &self.body, &self.final_url)
+            }
+            FetchTier::Browser | FetchTier::Headed | FetchTier::Auto => {
+                (String::from_utf8_lossy(&self.body).into_owned(), "utf-8")
+            }
+        }
     }
 }
 impl From<HttpResponse> for FetchResponse {
@@ -77,6 +106,26 @@ pub enum FetchErrorKind {
     BrowserUnavailable,
     Browser,
     Transport,
+    Empty,
+    NeedsRendering,
+    DecodeFailed,
+}
+impl FetchErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::Timeout => "stage_timeout",
+            Self::Dns | Self::Proxy | Self::Browser | Self::Transport => "transport",
+            Self::Tls => "tls_rejected",
+            Self::Blocked => "source_refused",
+            Self::HttpStatus => "source_http",
+            Self::BodyTooLarge => "output_too_large",
+            Self::BrowserUnavailable => "unavailable",
+            Self::Empty => "empty",
+            Self::NeedsRendering => "needs_rendering",
+            Self::DecodeFailed => "decode_failed",
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchError {
@@ -110,7 +159,7 @@ impl From<HttpError> for FetchError {
             kind,
             message: err.to_string(),
             hint: match kind {
-                FetchErrorKind::Blocked => "try --tier browser",
+                FetchErrorKind::Blocked => "respect the source access restrictions",
                 FetchErrorKind::Timeout => "increase --timeout",
                 FetchErrorKind::Tls => "check trusted CA bundle",
                 FetchErrorKind::Proxy => "check proxy URL and credentials",
@@ -210,30 +259,47 @@ impl Fetcher {
             }
             match self.attempt(&request, choice).await {
                 Ok(response) => {
-                    if response.success() {
-                        self.remember(&request.url, choice).await;
+                    // HEAD carries no body by definition, so a 2xx answer is
+                    // usable without a content check.
+                    if request.method == "HEAD" {
+                        if (200..300).contains(&response.status) {
+                            self.remember(&request.url, choice).await;
+                        }
                         return Ok(response);
                     }
-                    if !self.options.detect_blocks || !response.blocked() {
+                    let Some(error) = content_defect(
+                        response.status,
+                        &response.headers,
+                        &response.body,
+                        response.tier,
+                        &response.final_url,
+                    ) else {
+                        if (200..300).contains(&response.status) {
+                            self.remember(&request.url, choice).await;
+                        }
+                        return Ok(response);
+                    };
+                    // A definitive non-2xx answer is not a success, but it is
+                    // still the answer: callers (robots.txt, a 404 page) need
+                    // the status rather than a transport error.
+                    if !(200..300).contains(&response.status)
+                        && error.kind != FetchErrorKind::Blocked
+                    {
                         return Ok(response);
                     }
-                    first_error.get_or_insert(FetchError {
-                        kind: FetchErrorKind::Blocked,
-                        message: format!("HTTP {} or verification challenge", response.status),
-                        hint: "try --tier browser".into(),
-                        status: Some(response.status),
-                    });
+                    // A refusal stays a failure, but the next tier may still
+                    // serve the page. `detect_blocks=false` keeps the old
+                    // "return the refusal without escalating" contract.
+                    if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
+                        return Ok(response);
+                    }
+                    if !escalatable(error.kind, self.options.detect_blocks) {
+                        return Err(error);
+                    }
+                    first_error.get_or_insert(error);
                 }
                 Err(err) => {
-                    if !matches!(
-                        err.kind,
-                        FetchErrorKind::Blocked
-                            | FetchErrorKind::Timeout
-                            | FetchErrorKind::Dns
-                            | FetchErrorKind::Proxy
-                            | FetchErrorKind::Transport
-                            | FetchErrorKind::Browser
-                    ) {
+                    if !escalatable(err.kind, self.options.detect_blocks) {
                         return Err(err);
                     }
                     first_error.get_or_insert(err);
@@ -252,13 +318,13 @@ impl Fetcher {
         req: &HttpRequest,
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        match tier {
+        let response: FetchResponse = match tier {
             FetchTier::Http => self
                 .http
                 .request(req.clone())
                 .await
-                .map(Into::into)
-                .map_err(Into::into),
+                .map(FetchResponse::from)
+                .map_err(FetchError::from),
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
                     return Err(FetchError {
@@ -279,7 +345,303 @@ impl Fetcher {
                 Ok(result)
             }
             FetchTier::Auto => unreachable!(),
+        }?;
+        // A HEAD response has no body by definition; every other 2xx candidate
+        // must carry content the caller can actually use.
+        if req.method != "HEAD" && (200..300).contains(&response.status) {
+            if let Some(error) = content_defect(
+                response.status,
+                &response.headers,
+                &response.body,
+                response.tier,
+                &response.final_url,
+            ) {
+                return Err(error);
+            }
         }
+        Ok(response)
+    }
+}
+
+fn escalatable(kind: FetchErrorKind, detect_blocks: bool) -> bool {
+    match kind {
+        FetchErrorKind::Blocked => detect_blocks,
+        FetchErrorKind::Timeout
+        | FetchErrorKind::Dns
+        | FetchErrorKind::Proxy
+        | FetchErrorKind::Transport
+        | FetchErrorKind::Browser
+        | FetchErrorKind::BrowserUnavailable
+        | FetchErrorKind::Empty
+        | FetchErrorKind::NeedsRendering
+        | FetchErrorKind::DecodeFailed => true,
+        _ => false,
+    }
+}
+
+/// Why a [`BrowserLadder`] left its first browser.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    /// The page was an interstitial, a 403/429 refusal, or a CAPTCHA.
+    Blocked,
+    /// The document rendered less than a usable article (JavaScript shell).
+    ThinContent,
+    /// The primary browser did not answer within its budget.
+    Timeout,
+    /// Any other browser or transport failure.
+    Error,
+    /// The primary browser could not be started at all.
+    Unavailable,
+}
+
+impl FallbackReason {
+    /// The word this reason carries in a `protocol` note.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::ThinContent => "thin_content",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// The engine switch a [`BrowserLadder`] recorded on a response.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FallbackNote {
+    /// Engine that produced the returned page.
+    pub browser: String,
+    pub reason: FallbackReason,
+    /// Status the primary engine reported, when it produced a page at all.
+    pub primary_status: Option<u16>,
+}
+
+/// Marker that separates the fallback note from the transport name in
+/// [`FetchResponse::protocol`]. The response shape is shared with callers that
+/// build it literally, so the note travels in the existing transport field
+/// rather than a new member nobody can see.
+pub const FALLBACK_PROTOCOL_KEY: &str = "fallback=";
+
+impl FallbackNote {
+    /// Read the note back out of a response's `protocol` value.
+    pub fn from_protocol(protocol: &str) -> Option<Self> {
+        let mut browser = None;
+        let mut reason = None;
+        let mut primary_status = None;
+        for part in protocol.split("; ") {
+            let Some((key, value)) = part.split_once('=') else {
+                continue;
+            };
+            match key {
+                "fallback" => browser = Some(value.to_owned()),
+                "reason" => {
+                    reason = Some(match value {
+                        "blocked" => FallbackReason::Blocked,
+                        "thin_content" => FallbackReason::ThinContent,
+                        "timeout" => FallbackReason::Timeout,
+                        "unavailable" => FallbackReason::Unavailable,
+                        _ => FallbackReason::Error,
+                    })
+                }
+                "status" => primary_status = value.parse::<u16>().ok(),
+                _ => {}
+            }
+        }
+        Some(Self {
+            browser: browser?,
+            reason: reason?,
+            primary_status,
+        })
+    }
+
+    /// Render this note into a `protocol` value, keeping the transport name in
+    /// `base` (e.g. `CDP`) when there is one. Callers that own the browser
+    /// themselves — the MCP executor — record a switch in the same field the
+    /// CLI receipt prints.
+    pub fn to_protocol(&self, base: Option<&str>) -> String {
+        self.render(base)
+    }
+
+    fn render(&self, base: Option<&str>) -> String {
+        let mut value = match base {
+            Some(base) if !base.is_empty() => base.to_owned(),
+            _ => "CDP".to_owned(),
+        };
+        value.push_str("; fallback=");
+        value.push_str(&self.browser);
+        value.push_str("; reason=");
+        value.push_str(self.reason.label());
+        if let Some(status) = self.primary_status {
+            value.push_str("; status=");
+            value.push_str(&status.to_string());
+        }
+        value
+    }
+}
+
+/// The recorded engine switch of a response, when a ladder served it.
+pub fn fallback_note(response: &FetchResponse) -> Option<FallbackNote> {
+    let protocol = response.protocol.as_deref()?;
+    FallbackNote::from_protocol(protocol)
+}
+
+/// Whether a captured page is worth a second engine, and why.
+///
+/// This is the rule [`BrowserLadder`] applies, exposed for callers that own the
+/// browser session themselves (the MCP executor navigates one long-lived page
+/// and cannot hand the ladder a [`BrowserBackend`]). A refused or challenged
+/// page escalates as [`FallbackReason::Blocked`]; a document too thin to be an
+/// article escalates as [`FallbackReason::ThinContent`].
+pub fn ladder_page_reason(status: u16, body: &[u8]) -> Option<FallbackReason> {
+    if blocked_page(status, body) {
+        Some(FallbackReason::Blocked)
+    } else if visible_text_len(body).is_some_and(|visible| visible < MIN_USEFUL_TEXT) {
+        Some(FallbackReason::ThinContent)
+    } else {
+        None
+    }
+}
+
+/// Whether the second engine's page should replace the primary's: it is a
+/// usable page, or it carries more of the document than the primary's did.
+pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bool {
+    usable_page(fallback.0, fallback.1)
+        || visible_text_len(fallback.1).unwrap_or_default()
+            > visible_text_len(primary.1).unwrap_or_default()
+}
+
+/// Two browsers in priority order, used as a single [`BrowserBackend`].
+///
+/// The primary is asked first. When it answers with a challenge, a page too thin
+/// to be an article, or a retryable failure, the secondary is asked once and its
+/// result is kept when it is at least as usable. The switch is recorded on the
+/// response `protocol` ([`FALLBACK_PROTOCOL_KEY`]) so a caller can tell that the
+/// configured default browser did not produce the page. When the secondary is
+/// absent from the deployment, nothing changes: the primary's typed error is
+/// returned as it was.
+pub struct BrowserLadder {
+    primary: Arc<dyn BrowserBackend>,
+    secondary: Arc<dyn BrowserBackend>,
+    primary_name: String,
+    secondary_name: String,
+}
+
+impl BrowserLadder {
+    /// Wrap a primary and a fallback backend under the labels used in the note.
+    pub fn with_fallback(
+        primary: Arc<dyn BrowserBackend>,
+        primary_name: &str,
+        secondary: Arc<dyn BrowserBackend>,
+        secondary_name: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            primary,
+            secondary,
+            primary_name: primary_name.to_owned(),
+            secondary_name: secondary_name.to_owned(),
+        })
+    }
+
+    fn switch_note(&self, reason: FallbackReason, status: Option<u16>) -> FallbackNote {
+        FallbackNote {
+            browser: self.secondary_name.clone(),
+            reason,
+            primary_status: status,
+        }
+    }
+
+    fn describe_primary(&self, reason: FallbackReason) -> String {
+        format!(
+            "{} after {} {}",
+            self.secondary_name,
+            self.primary_name,
+            reason.label()
+        )
+    }
+}
+
+impl BrowserBackend for BrowserLadder {
+    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            let primary = self.primary.fetch(url, headed).await;
+            let reason = match &primary {
+                Ok(response) => ladder_defect(response),
+                Err(error) => ladder_error_reason(error.kind),
+            };
+            let Some(reason) = reason else {
+                return primary;
+            };
+            let primary_status = match &primary {
+                Ok(response) => response.status.into(),
+                Err(error) => error.status,
+            };
+            let secondary = self.secondary.fetch(url, headed).await;
+            let note = self.switch_note(reason, primary_status);
+            match (primary, secondary) {
+                // Both answered: keep the fallback when it is usable or simply
+                // carries more of the document than the challenged page did.
+                (Ok(primary), Ok(mut page)) => {
+                    let improved = ladder_page_improves(
+                        (page.status, &page.body),
+                        (primary.status, &primary.body),
+                    );
+                    if !improved {
+                        return Ok(primary);
+                    }
+                    page.protocol = Some(note.render(page.protocol.as_deref()));
+                    Ok(page)
+                }
+                // The fallback failed: the primary's answer is still better
+                // than an error, and it keeps its challenge status for callers.
+                (Ok(primary), Err(_)) => Ok(primary),
+                // Only the fallback answered: return its page, marked.
+                (Err(_), Ok(mut page)) => {
+                    page.protocol = Some(note.render(page.protocol.as_deref()));
+                    Ok(page)
+                }
+                // Neither engine produced a page: report the fallback's typed
+                // error, naming the primary failure so the log is not silent.
+                (Err(primary_error), Err(mut error)) => {
+                    let described = self.describe_primary(reason);
+                    error.message = format!(
+                        "{} [{}; primary: {}]",
+                        error.message, described, primary_error.message
+                    );
+                    if error.status.is_none() {
+                        error.status = primary_error.status;
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+/// The defect that makes a primary browser result worth a second engine.
+fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
+    ladder_page_reason(response.status, &response.body)
+}
+
+/// A page a caller can work with: not a refusal, and not a JavaScript shell.
+fn usable_page(status: u16, body: &[u8]) -> bool {
+    !blocked_page(status, body)
+        && visible_text_len(body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
+}
+
+/// A refusal: a 403/429 status or a challenge document.
+fn blocked_page(status: u16, body: &[u8]) -> bool {
+    status == 403 || status == 429 || is_challenge(body)
+}
+
+fn ladder_error_reason(kind: FetchErrorKind) -> Option<FallbackReason> {
+    match kind {
+        FetchErrorKind::Blocked => Some(FallbackReason::Blocked),
+        FetchErrorKind::Timeout => Some(FallbackReason::Timeout),
+        FetchErrorKind::BrowserUnavailable => Some(FallbackReason::Unavailable),
+        FetchErrorKind::Browser | FetchErrorKind::Transport => Some(FallbackReason::Error),
+        _ => None,
     }
 }
 
@@ -309,13 +671,94 @@ fn domain(input: &str) -> Result<String, FetchError> {
         })
 }
 
+/// Minimum visible text an HTML page must carry before the HTTP tier is
+/// trusted. A JavaScript shell or an unrecognised interstitial renders far
+/// less, so the browser is tried; if the browser also finds little, the HTTP
+/// response is still returned rather than turning a usable page into an error.
+const MIN_USEFUL_TEXT: usize = 200;
+
+/// Visible text length of an HTML body, or `None` when the body is not HTML and
+/// must never be judged by length. Script and style bodies are excluded because
+/// a JavaScript shell can carry more code than prose.
+fn visible_text_len(body: &[u8]) -> Option<usize> {
+    let head = &body[..body.len().min(65_536)];
+    let lowered = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    // Partial documents often omit <html> and <!doctype>, so any tag pair is
+    // enough evidence that this is markup rather than JSON or an image.
+    let markup = bytes.windows(5).any(|w| w == b"<html")
+        || bytes.windows(9).any(|w| w == b"<!doctype")
+        || bytes.windows(5).any(|w| w == b"<body")
+        || (bytes.windows(4).any(|w| w == b"<div") && bytes.windows(5).any(|w| w == b"</div"));
+    if !markup {
+        return None;
+    }
+    const SCRIPT: &[u8] = b"<script";
+    const SCRIPT_END: &[u8] = b"</script";
+    const STYLE: &[u8] = b"<style";
+    const STYLE_END: &[u8] = b"</style";
+    let mut count = 0usize;
+    let mut skipping: u8 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        if rest.starts_with(SCRIPT) {
+            skipping = 2;
+            index += SCRIPT.len();
+            continue;
+        }
+        if rest.starts_with(SCRIPT_END) {
+            skipping = 0;
+            index += SCRIPT_END.len();
+            continue;
+        }
+        if rest.starts_with(STYLE) {
+            skipping = 3;
+            index += STYLE.len();
+            continue;
+        }
+        if rest.starts_with(STYLE_END) {
+            skipping = 0;
+            index += STYLE_END.len();
+            continue;
+        }
+        let byte = bytes[index];
+        // Inside <script> or <style>, a '<' is code, not a tag opener; letting it
+        // reset the state leaked the whole script body into the visible count.
+        if skipping == 2 || skipping == 3 {
+            index += 1;
+            continue;
+        }
+        if byte == b'<' {
+            skipping = 1;
+        } else if byte == b'>' {
+            skipping = 0;
+        } else if skipping == 0 && !byte.is_ascii_whitespace() {
+            count += 1;
+        }
+        index += 1;
+    }
+    Some(count)
+}
+
 fn is_challenge(body: &[u8]) -> bool {
     let prefix = &body[..body.len().min(16384)];
     let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-    page.contains("cf-chl-")
-        || page.contains("/cdn-cgi/challenge-platform/")
-        || (page.contains("<title>just a moment") && page.contains("cloudflare"))
+    // `/cdn-cgi/challenge-platform/` and `cf-chl-` appear in ordinary pages of
+    // Cloudflare-protected sites (Bot Fight Mode's jsd/main.js, an embedded
+    // Turnstile form). Only the interstitial's own markers are evidence; the
+    // status-based 403/429 check in `blocked()` still covers real refusals.
+    (page.contains("<title>just a moment") && page.contains("cloudflare"))
         || (page.contains("<title>attention required") && page.contains("cloudflare"))
+        || page.contains("checking your browser before accessing")
+        || page.contains("_cf_chl_opt")
+        || [
+            "ctype: 'non-interactive'",
+            "ctype: 'managed'",
+            "ctype: 'interactive'",
+        ]
+        .iter()
+        .any(|needle| page.contains(needle))
 }
 
 #[cfg(test)]
@@ -341,10 +784,112 @@ mod tests {
             })
         }
     }
+
+    /// A browser that always answers with one prepared outcome.
+    struct Scripted {
+        outcome: Result<(u16, Vec<u8>), FetchError>,
+        calls: Arc<Mutex<usize>>,
+    }
+    impl Scripted {
+        fn new(outcome: Result<(u16, Vec<u8>), FetchError>) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                calls: Arc::new(Mutex::new(0)),
+            })
+        }
+    }
+    impl BrowserBackend for Scripted {
+        fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+            Box::pin(async move {
+                *self.calls.lock().await += 1;
+                let (status, body) = self.outcome.clone()?;
+                Ok(FetchResponse {
+                    status,
+                    final_url: url.into(),
+                    headers: vec![],
+                    body,
+                    tier: FetchTier::Browser,
+                    protocol: Some("CDP".into()),
+                })
+            })
+        }
+    }
+    fn article() -> Vec<u8> {
+        let prose = "This article explains how a crawler resolves links. ".repeat(20);
+        format!("<html><body><article><p>{prose}</p></article></body></html>").into_bytes()
+    }
+    fn challenge() -> Vec<u8> {
+        b"<html><head><title>Just a moment...</title></head><body>\
+          <script>window._cf_chl_opt={};</script></body></html>"
+            .to_vec()
+    }
+    fn shell() -> Vec<u8> {
+        b"<html><body><div id=app></div><script src=/app.js></script></body></html>".to_vec()
+    }
+    fn failure(kind: FetchErrorKind) -> FetchError {
+        FetchError {
+            kind,
+            message: format!("{kind:?}").to_lowercase(),
+            hint: String::new(),
+            status: None,
+        }
+    }
+    #[test]
+    fn a_javascript_shell_is_not_usable_content() {
+        let response = FetchResponse {
+            status: 200,
+            final_url: "https://quotes.toscrape.com/js/".into(),
+            headers: vec![],
+            body: shell(),
+            tier: FetchTier::Http,
+            protocol: None,
+        };
+        assert_eq!(
+            content_defect(
+                response.status,
+                &response.headers,
+                &response.body,
+                response.tier,
+                &response.final_url
+            )
+            .map(|error| error.kind),
+            Some(FetchErrorKind::NeedsRendering)
+        );
+    }
+
+    #[test]
+    fn a_real_article_is_usable_content() {
+        let response = FetchResponse {
+            status: 200,
+            final_url: "https://example.com/article".into(),
+            headers: vec![],
+            body: article(),
+            tier: FetchTier::Http,
+            protocol: None,
+        };
+        assert!(response.success());
+    }
+
+    #[test]
+    fn a_json_body_is_never_judged_by_length() {
+        assert_eq!(visible_text_len(br#"{"total":0,"quotes":[]}"#), None);
+    }
+
     #[test]
     fn block_detector_does_not_confuse_articles_with_challenges() {
         assert!(is_challenge(b"<title>Just a moment</title> Cloudflare"));
         assert!(!is_challenge(b"<article>How CAPTCHA works</article>"));
+        // Bot Fight Mode's script and a Turnstile form live on normal pages.
+        assert!(!is_challenge(
+            b"<html><body><article>Research news</article>\
+              <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script>\
+              <script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script>\
+              </body></html>"
+        ));
+        assert!(is_challenge(
+            b"<html><head><title>Just a moment...</title></head><body>\
+              <script>window._cf_chl_opt={};</script></body></html>"
+        ));
     }
     #[tokio::test]
     async fn explicit_browser_and_learned_auto() {
@@ -399,5 +944,146 @@ mod tests {
             .remember("http://example.com", FetchTier::Headed)
             .await;
         assert_eq!(fetcher.learned_tier("http://EXAMPLE.COM").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_challenged_primary_page_is_refetched_on_the_fallback() {
+        let obscura = Scripted::new(Ok((403, challenge())));
+        let chrome = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+        let page = ladder
+            .fetch("https://example.com/protected", false)
+            .await
+            .unwrap();
+        assert!(page.success());
+        assert_eq!(*obscura.calls.lock().await, 1);
+        assert_eq!(*chrome.calls.lock().await, 1);
+        let note = fallback_note(&page).expect("the switch must be recorded");
+        assert_eq!(note.browser, "chrome");
+        assert_eq!(note.reason, FallbackReason::Blocked);
+        assert_eq!(note.primary_status, Some(403));
+        assert_eq!(
+            page.protocol.as_deref(),
+            Some("CDP; fallback=chrome; reason=blocked; status=403")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_javascript_shell_escalates_without_being_called_a_block() {
+        let primary = Scripted::new(Ok((200, shell())));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder
+            .fetch("https://example.com/app", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_note(&page).map(|note| note.reason),
+            Some(FallbackReason::ThinContent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_usable_primary_page_never_touches_the_fallback() {
+        let primary = Scripted::new(Ok((200, article())));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(primary.clone(), "obscura", fallback.clone(), "chrome");
+        let page = ladder.fetch("https://example.com/a", false).await.unwrap();
+        assert!(page.success());
+        assert_eq!(*fallback.calls.lock().await, 0);
+        assert!(fallback_note(&page).is_none());
+        assert_eq!(page.protocol.as_deref(), Some("CDP"));
+    }
+
+    #[tokio::test]
+    async fn a_primary_timeout_is_refetched_and_recorded() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder
+            .fetch("https://example.com/slow", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_note(&page).map(|note| note.reason),
+            Some(FallbackReason::Timeout)
+        );
+        assert!(page
+            .protocol
+            .unwrap()
+            .contains("fallback=chrome; reason=timeout"));
+    }
+
+    #[tokio::test]
+    async fn a_challenged_fallback_page_is_not_a_success() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
+        let fallback = Scripted::new(Ok((403, challenge())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder.fetch("https://example.com/x", false).await.unwrap();
+        assert!(!page.success(), "a refusal must never look like a success");
+        assert!(fallback_note(&page).is_some());
+    }
+
+    #[tokio::test]
+    async fn when_every_engine_fails_the_typed_error_names_both() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::Blocked)));
+        let fallback = Scripted::new(Err(failure(FetchErrorKind::Browser)));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let error = ladder
+            .fetch("https://example.com/y", false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::Browser);
+        assert!(
+            error.message.contains("chrome after obscura blocked"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_fallback_note_round_trips_through_the_protocol_field() {
+        let note = FallbackNote {
+            browser: "chrome".into(),
+            reason: FallbackReason::ThinContent,
+            primary_status: Some(200),
+        };
+        let rendered = note.to_protocol(Some("CDP"));
+        assert_eq!(FallbackNote::from_protocol(&rendered), Some(note.clone()));
+        assert!(FallbackNote::from_protocol("CDP (h2)").is_none());
+        assert_eq!(FallbackReason::Blocked.label(), "blocked");
+    }
+
+    /// The MCP executor owns its browser and applies the same policy through
+    /// these two functions; they must agree with the ladder's own decisions.
+    #[test]
+    fn session_owners_share_the_ladder_policy() {
+        assert_eq!(
+            ladder_page_reason(403, b"<html><body><p>refused</p></body></html>"),
+            Some(FallbackReason::Blocked)
+        );
+        assert_eq!(
+            ladder_page_reason(200, &challenge()),
+            Some(FallbackReason::Blocked)
+        );
+        assert_eq!(
+            ladder_page_reason(200, &shell()),
+            Some(FallbackReason::ThinContent)
+        );
+        assert_eq!(ladder_page_reason(200, &article()), None);
+        // JSON is never judged by length, so it never escalates on thinness.
+        assert_eq!(ladder_page_reason(200, br#"{"total":0}"#), None);
+        let prose = article();
+        let interstitial = challenge();
+        assert!(ladder_page_improves(
+            (200, prose.as_slice()),
+            (403, interstitial.as_slice())
+        ));
+        assert!(!ladder_page_improves(
+            (403, interstitial.as_slice()),
+            (200, prose.as_slice())
+        ));
     }
 }

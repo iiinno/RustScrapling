@@ -1,0 +1,380 @@
+{
+  "entries": [
+    {
+      "kind": "method",
+      "id": "StealthySession.__init__",
+      "level": "verified",
+      "rust": "PageSettings / LaunchOptions / ObscuraOptions / AdditionalArgs (crates/rustscrapling-browser/src/settings.rs, lib.rs, options.rs) と MCP browser_open の引数",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::obscura_applies_the_emulation_it_supports",
+        "crates/rustscrapling-browser/tests/ad_domains.rs::block_ads_unions_the_caller_list_with_the_builtin_domains",
+        "crates/rustscrapling-browser/tests/additional_args_mock.rs::every_supported_option_reaches_the_page",
+        "crates/rustscrapling-browser/tests/additional_args_mock.rs::unsupported_options_are_refused_before_anything_is_applied",
+        "crates/rustscrapling-browser/src/lib.rs::the_record_cap_follows_max_recorded_requests",
+        "crates/rustscrapling-browser/src/init_script.rs::a_missing_path_names_itself",
+        "crates/rustscrapling-browser/src/init_script.rs::a_relative_path_is_refused_even_when_it_exists",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::the_script_is_registered_on_every_page",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::a_session_without_a_script_registers_nothing",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::a_refused_registration_is_reported_with_the_option_name",
+        "crates/rustscrapling-browser/tests/init_script_chrome_e2e.rs::the_init_script_runs_before_every_document",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::init_script_runs_before_every_document",
+        "crates/rustscrapling-mcp/tests/init_script_backend.rs::browser_open_registers_the_configured_script",
+        "crates/rustscrapling-cli/tests/init_script_command.rs::extract_fetch_runs_the_init_script_before_the_page_scripts"
+      ],
+      "notes": "Rust にはコンストラクタではなく構造体フィールドとMCP引数。既定は headless 起動・locale/timezone/user_agent 未指定・cookies空。timezone だけは指定時に実際の効き目を読み戻して検証する(下記)。`block_ads` は本家と同じく利用者の `blocked_domains` と組み込み広告ドメイン表の和を取る(`resolve_blocked_domains`)。`record_requests`/`max_recorded_requests` は `capture_network`(取得の有無)と `max_recorded_requests`(既定1000、0は型付きエラー)に対応する。`additional_args` は Playwright のコンテキストオプションのうち CDP で表現できる13キーだけを `parse_additional_args` が受理し、残りは `AdditionalArgsError::Unsupported`(ブラウザ層)で名前付きに拒否する。MCP の `additional_args` 引数の配線は別担当。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、 `init_script`=`InitScript`（上流`_is_invalid_file_path`と同じ順序・文言で存在/ファイル種別/絶対パスを検証して一度だけ読み、失敗は`invalid_arguments`）で受け取り、`LaunchOptions.init_script`/`ObscuraOptions.init_script`/`BrowserClient::with_init_script`から起動時に渡す。適用は`BrowserClient::open_page`がCDP `Page.addScriptToEvaluateOnNewDocument`をページ作成時に1回送る形で、以後の全ナビゲーションの文書スクリプトより先に走る（Chrome・Obscura v0.2.7とも実装あり）。拒否は`Protocol`にコマンド名を入れて返し、半端なページは閉じる。MCPの引数には無い（上流`StealthFetchParams`にフィールドが無い）ため、MCP実行器ではサーバ起動設定`RuntimeBackend::with_init_script`、CLIでは`extract fetch --init-script`と`fetch|stealth|auto --init-script`として公開する。"
+    },
+    {
+      "kind": "method",
+      "id": "StealthySession.start",
+      "level": "verified",
+      "rust": "BrowserClient::launch / launch_obscura / connect + open_page + RuntimeBackend::reject_registered_session_id（二重 start 拒否）",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_rejects_a_duplicate_session_before_launching_a_second_browser",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_after_close_session_starts_a_new_session"
+      ],
+      "notes": "上流の同期 `start()`（`_stealth.py:84-113`）の写像で、内容は `AsyncStealthySession.start` と同じ。起動・接続・ページ生成は同等、二重 start はブラウザ起動前の `duplicate_session` として拒否し、close 後の同 ID 再 open は成功する。persistent context は持たず（D-010）、`_is_alive` ゲートはセッション表の登録有無で表す。差分は `AsyncStealthySession.start` と同じ（close 後の fetch が `session_not_found` になる）。"
+    },
+    {
+      "kind": "method",
+      "id": "StealthySession.fetch",
+      "level": "verified",
+      "rust": "MCP fetch_on_page (per-request options) / BrowserClient::get / BrowserPage::navigate_with_referrer",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect",
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::fetch_once_renders_javascript"
+      ],
+      "notes": "google_search/extra_headers/blocked_domains/disable_resources/network_idle/wait_selector/wait/pierce_shadow/solve_cloudflare を反映し、リクエスト後に対象設定を戻す。Chrome と Obscura の両方で実ブラウザ E2E。"
+    },
+    {
+      "kind": "method",
+      "id": "AsyncStealthySession.__init__",
+      "level": "verified",
+      "rust": "PageSettings / LaunchOptions / ObscuraOptions(Rustは非同期実装のみ)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
+        "crates/rustscrapling-browser/tests/init_script_mock.rs::the_script_is_registered_on_every_page",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::init_script_runs_before_every_document"
+      ],
+      "notes": "Rust のブラウザ層は async のみなので同期/非同期の2実装差は無い。設定の意味は StealthySession と同じテストで確認する（`block_ads`・`additional_args`・`max_recorded_requests` も同じ層）。 kwargs配置は D-035: `max_pages`=spider層、`selector_config`/`proxy_rotator`=HTTP層、`extra_flags`=`LaunchOptions.extra_args`、`dns_over_https`=CLI起動フラグ(D-034)、`user_data_dir`=D-010承認済み差分、`page_action`/`page_setup`=Plan 1.2隣接の対象外、`init_script`=W3実装予定(実装までGA判定はしない)。 `init_script`の適用は`BrowserClient::open_page`の1経路のみ(同期/非同期の別実装なし)。"
+    },
+    {
+      "kind": "method",
+      "id": "AsyncStealthySession.start",
+      "level": "verified",
+      "rust": "BrowserClient::launch / launch_obscura / connect + open_page + RuntimeBackend::reject_registered_session_id（二重 start 拒否）",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::page_settings_are_observable_in_the_page",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_rejects_a_duplicate_session_before_launching_a_second_browser",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::browser_open_after_close_session_starts_a_new_session"
+      ],
+      "notes": "上流 `start()` は未起動なら playwright を起こしてコンテキストを作り `_is_alive=True`、起動済みならブラウザに触れず `RuntimeError(\"Session has been already started\")`。Rust は構築時に接続とページ生成まで行うので、MCP のセッション表（`SessionManager` の登録）を開始状態として写像した。同じ `session_id` の 2 回目の `browser_open` はブラウザ起動前に `duplicate_session` で拒否され、CDP 接続は増えない（接続数を数えるモックで固定）。`close_session` は登録を外すので、同じ ID で再び `browser_open` でき（上流の close 後 start）、その新セッションから fetch できる。差分: 上流 `close()` はオブジェクトを残して `_is_alive=False` にし、以後の fetch は `RuntimeError(\"Context manager has been closed\")` になるが、Rust は登録を削除するため以後の fetch は `session_not_found`。persistent context を持たず使い捨て profile を使う点は D-010 のとおり。Rust は非同期実装のみなので `StealthySession.start` と同じ実装・同じ試験に写像される。"
+    },
+    {
+      "kind": "method",
+      "id": "AsyncStealthySession.fetch",
+      "level": "verified",
+      "rust": "MCP fetch_on_page / BrowserClient::get / BrowserPage::navigate_with_referrer",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ],
+      "notes": "Rust の fetch は常に async。待機・リソース遮断・referer は StealthySession.fetch と同じ経路。"
+    },
+    {
+      "kind": "method",
+      "id": "StealthyFetcher.fetch",
+      "level": "verified",
+      "rust": "CdpBackend::get_options + BrowserClient::get (CLI stealth)、MCP browser_fetch_once",
+      "tests": [
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url",
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::fetch_once_renders_javascript",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ],
+      "notes": "ワンショット取得は Google referer、30秒ナビゲーション、起動時のみ headless UA 補正と 1920x1080 viewport。selector_config は Rust 側の解析引数に未接続(partial 要素)。"
+    },
+    {
+      "kind": "method",
+      "id": "StealthyFetcher.async_fetch",
+      "level": "verified",
+      "rust": "MCP browser_fetch_once / BrowserClient::get",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/obscura_cdp_e2e.rs::fetch_once_renders_javascript",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::navigation_returns_rendered_dom_and_final_url"
+      ],
+      "notes": "Rust は async のみ。fetch と同じ実装を共有する。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.__init__",
+      "level": "verified",
+      "rust": "SessionManager::new / RuntimeBackend::default (sessions: Mutex<SessionManager<Arc<Mutex<Session>>>>)",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "空の登録表・既定セッションなし・未 start という初期状態をテストで確認。upstream の `_sessions`/`_default_session_id`/`_started`/`_lazy_sessions` は登録順の Vec、既定 ID、started フラグ、lazy ID の Vec として持つ。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.add",
+      "level": "verified",
+      "rust": "SessionManager::add (AddOptions{default,lazy}) / RuntimeBackend::add_session",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "登録・重複 ID の typed error(「Session 'x' already registered」)・`default=True` と未登録時の既定設定・`lazy` の記録を upstream と同じ規則で行い、`&mut Self` を返して連鎖できる。Rust はセッション生成時に起動するので、lazy は start の対象外という形で表現する。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.remove",
+      "level": "verified",
+      "rust": "SessionManager::remove",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "pop の薄いラッパで、登録を外してセッションオブジェクトを破棄する。未知 ID は pop と同じ NotFound。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.pop",
+      "level": "verified",
+      "rust": "SessionManager::pop",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "セッションを返して登録から外し、lazy 記録を消し、既定だった場合は次の登録へ既定を移す。未知 ID は「Session 'x' not found. Available: ...」。MCP の close_session は busy なセッションを session_busy で拒否する点だけ upstream と異なる。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.default_session_id",
+      "level": "verified",
+      "rust": "SessionManager::default_session_id",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "未登録では `SessionManagerError::NoSessions`(メッセージ「No sessions registered」)。最初の登録が既定になり、pop で次の登録へ移ることをテストで確認。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.session_ids",
+      "level": "verified",
+      "rust": "SessionManager::session_ids / list_sessions",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::mcp_sessions_keep_registration_order_and_typed_lookups",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+      ],
+      "notes": "登録順を保持する(以前は created_at でソートしていた)。MCP の list_sessions も同じ順で返す。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.get",
+      "level": "verified",
+      "rust": "SessionManager::get / RuntimeBackend::session",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+      ],
+      "notes": "登録 ID を返し、未知 ID は登録済み一覧つきの NotFound。MCP ツール向けのエラー文言は upstream MCP の `_get_session` に合わせて list_sessions を案内する。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.start",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SessionSet::start (+ mcp SessionManager::start / SessionLifecycle / RuntimeBackend::start_sessions)",
+      "tests": [
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::start_builds_the_non_lazy_sessions_once",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::an_explicitly_built_set_starts_nothing",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::a_factory_failure_is_reported_and_start_stays_incomplete",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_start_is_idempotent_and_defers_lazy_sessions",
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::start_sessions_reports_an_already_started_registry"
+      ],
+      "notes": "上流 `start()` は `_started` で冪等化し、`lazy` を除いた未起動セッションだけを `await session.__aenter__()` で起こす。Rust はセッションの構築を起動とみなす: spider 側 `SessionSet::build` はファクトリを登録するだけで何も作らず、`start()` が非 lazy の登録を1度だけ構築し、lazy は初回リクエストで構築する(上流 `fetch` の `sid in _lazy_sessions and not _is_alive`)。2回目の `start()` は空を返し、close 後は再び起動でき、ファクトリ失敗は `SpiderFetchError::Backend` で残りの起動を止める。MCP 側は `SessionLifecycle`(`is_alive`/`start`)を導入して `start()` が未起動の非 lazy 登録を実際に起動する形にし、lazy の初回起動は `start_lazy`、起動失敗は `SessionManagerError::StartFailed`。MCP のセッションは engine を `browser_open`/`open_request_session` で作ってから登録するため `is_alive` が常に真で、`RuntimeBackend::start_sessions` の `started` は空になる(構築=起動の写像)。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.close",
+      "level": "verified",
+      "rust": "RuntimeBackend::close_all_sessions + SessionManager::drain",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::close_all_sessions_empties_the_registry"
+      ],
+      "notes": "登録済み全セッションを閉じ(ブラウザは page.close と client.shutdown まで)、既定・lazy・started をリセットして再登録できる。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.fetch",
+      "level": "verified",
+      "rust": "rustscrapling_spider::SessionSet::{fetch,fetch_request} (+ SessionManager::session_for の sid 解決) / mcp SessionManager::resolve",
+      "tests": [
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::requests_route_by_sid_and_an_unknown_sid_is_typed",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::a_lazy_session_is_started_by_its_first_request",
+        "crates/rustscrapling-spider/tests/upstream_session_set.rs::the_routed_request_meta_reaches_the_parse_callback",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::session_set_routes_requests_by_sid_and_counts_them",
+        "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_reports_requests_per_session",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_fetch_rejects_a_session_of_the_wrong_engine"
+      ],
+      "notes": "上流は `request.sid or default_session_id` でセッションを選び、種別に応じた engine で取得し、`response.request` と `response.meta = {**request.meta, **response.meta}` を付けて返す。Rust は sid 解決と engine dispatch を spider 側 `SessionSet::{fetch,fetch_request}` が行い(空 `sid` は既定、未知 `sid` は `SpiderFetchError::UnknownSession`、`create` 用のファクトリが登録種別ごとの HTTP/ブラウザ engine を作る)、要求数は `CrawlSummary::sessions_requests_count` に sid 別で出る。`request.meta` は engine が `CrawlItem.meta` へ写すので parse から読め、Rust の fetcher は応答側 meta を持たないため上流のマージ結果と同じになる。MCP のツール契約は `session_id` 必須なので既定解決はツールからは使えないが、表の `SessionManager::resolve` が同じ規則を持つ。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.__contains__",
+      "level": "verified",
+      "rust": "SessionManager::contains",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops"
+      ],
+      "notes": "登録有無を真偽で返す専用 API を公開した(以前は list_sessions からの推測のみ)。"
+    },
+    {
+      "kind": "method",
+      "id": "SessionManager.__len__",
+      "level": "verified",
+      "rust": "SessionManager::len / list_sessions",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/upstream_session_manager.rs::session_manager_registers_defaults_looks_up_and_pops",
+        "crates/rustscrapling-mcp/tests/upstream_session_parity.rs::session_manager_registers_lists_looks_up_and_closes_sessions"
+      ],
+      "notes": "登録件数。pop/remove/close_all で減ることをテストで確認。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "StealthyFetcher.__init__",
+      "level": "unsupported",
+      "rust": "(なし)",
+      "tests": [],
+      "notes": "upstream では非推奨の no-op で警告だけを出す。Rust はクラスインスタンスを作らず、警告に相当する経路も無い。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "StealthyFetcher.configure",
+      "level": "unsupported",
+      "rust": "(なし)",
+      "tests": [],
+      "notes": "upstream は解析器のクラス変数(huge_tree/adaptive/storage 等)を書き換える。Rust の解析器は呼び出しごとの引数で、class-level の可変設定を持たない。"
+    },
+    {
+      "kind": "inherited_method",
+      "id": "StealthyFetcher.display_config",
+      "level": "unsupported",
+      "rust": "(なし)",
+      "tests": [],
+      "notes": "configure と同じ理由。表示できる class-level 解析設定が存在しない。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines._browsers._validators.validate_fetch",
+      "level": "verified",
+      "rust": "crates/rustscrapling-mcp/src/validate.rs::validate_fetch（browser_fetch の入口）+ fetch_on_page の上書き適用",
+      "tests": [
+        "crates/rustscrapling-mcp/src/validate.rs::every_model_field_accepts_its_upstream_value_and_refuses_the_wrong_type",
+        "crates/rustscrapling-mcp/src/validate.rs::unknown_keys_are_ignored_like_msgspec_and_removed_options_are_refused",
+        "crates/rustscrapling-mcp/src/validate.rs::solve_cloudflare_raises_the_request_timeout_to_sixty_seconds",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::the_removed_capture_xhr_option_is_refused_by_name",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::out_of_range_config_values_are_refused_before_the_browser",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ],
+      "notes": "上流 `validate_fetch(method_kwargs, session, model)` の写像。上流の規則は (1) `capture_xhr` の即時 TypeError、(2) 呼び出しが上書きしたキーだけを `StealthConfig` で検証し、残りはセッションの値を使うこと。Rust は `browser_fetch` の入口で、渡されたキーだけを 39 フィールドの表で検証し（検証しないキーはページに残るセッション設定がそのまま効く）、`capture_xhr` は上流と同じ文面 `capture_xhr was removed; use record_requests=True and session.network.` で拒否する。値が `false` でも拒否する（上流はキーの存在だけを見る）。`StealthConfig.__post_init__` の `solve_cloudflare` 時 60 秒下限も適用し、ナビゲーション timeout に反映する。上流 MCP は `browser_fetch` の全 12 キーを既定値込みで渡すため、既定値はセッション値ではなくスキーマ既定が使われる（Rust も同じ）。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines._browsers._validators.validate",
+      "level": "verified",
+      "rust": "crates/rustscrapling-mcp/src/validate.rs::validate（browser_open / browser_fetch_once の入口）+ PageSettings 適用時の timezone/locale/cookie 検証",
+      "tests": [
+        "crates/rustscrapling-mcp/src/validate.rs::the_field_table_is_the_pinned_upstream_model",
+        "crates/rustscrapling-mcp/src/validate.rs::every_model_field_accepts_its_upstream_value_and_refuses_the_wrong_type",
+        "crates/rustscrapling-mcp/src/validate.rs::field_ranges_match_the_pinned_msgspec_annotations",
+        "crates/rustscrapling-mcp/src/validate.rs::cookies_and_proxies_keep_their_upstream_shapes",
+        "crates/rustscrapling-mcp/src/validate.rs::optional_fields_accept_null_but_required_fields_do_not",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::the_removed_capture_xhr_option_is_refused_by_name",
+        "crates/rustscrapling-mcp/tests/upstream_validate_parity.rs::out_of_range_config_values_are_refused_before_the_browser",
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ],
+      "notes": "上流 `validate(params, model)` の写像。msgspec モデルの代わりに pin の `PlaywrightConfig` 35 + `StealthConfig` 4 の全 39 フィールドを型・範囲・null 可否の表で持ち、`browser_open` / `browser_fetch_once` の入口で同じ受理・拒否（`invalid_arguments`、文面は上流の `Invalid argument type: ...` 接頭辞）を適用する。`max_pages` 1..50、`retries` 1..10、`max_recorded_requests` ≥1、`wait`/`timeout`/`retry_delay` ≥0、`wait_selector_state` は attached/detached/hidden/visible、`cookies` は `SetCookieParam` の形、`proxy` は URL・文字列辞書・文字列タプル、未知キーは msgspec 同様に無視する。`page_action`/`page_setup`/`proxy_rotator` は Python callable / `ProxyRotator` で MCP から表現できないため `unsupported_option` として名前を返す。`__post_init__` のうち `block_ads` の広告ドメイン併合は `rustscrapling_browser::resolve_blocked_domains`、`cdp_url` のスキームは `check_cdp_endpoint`、`init_script`/`executable_path` の実在検査は起動時の型付きエラーが担う。上流 MCP のツール引数に無いキー（`max_pages`、`init_script`、`page_action` 等 9 kwarg を含む）は、Rust では `tools.json` の入力スキーマに無いため `unknown argument` として型付きで拒否し、黙って無視しない。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.fingerprints.get_os_name",
+      "level": "verified",
+      "rust": "fingerprint_for(seed) / FINGERPRINTS (crates/rustscrapling-browser/src/settings.rs)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::the_same_seed_selects_the_same_identity",
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::selection_never_depends_on_the_host_os",
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::every_selectable_identity_is_a_desktop_identity"
+      ],
+      "notes": "上流は platform.system() で実 OS を判定し、その OS に矛盾しない UA を生成する（デスクトップ OS に Android/Mobile を出さない、未知 OS は全対応 OS へフォールバック）。Rust は OS を読まず seed だけで identity を選び、同一 seed はラップ後もスレッドを跨いでも同一 identity を再現する。表の全行がデスクトップ platform（Windows/macOS/Linux）で、モバイル Client Hint（?1）を持たないことを試験で固定。OS ごとの出し分け自体は行わない設計差。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.fingerprints.driven_browser_version",
+      "level": "verified",
+      "rust": "fingerprint_for / Fingerprint / FINGERPRINTS (crates/rustscrapling-browser/src/settings.rs)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::table_versions_match_the_pinned_upstream",
+        "crates/rustscrapling-browser/tests/fingerprint_identity.rs::the_selected_identity_never_contradicts_itself"
+      ],
+      "notes": "上流は patchright の browsers.json から駆動 Chromium の major を読み、browser_mode の UA を `Chrome/{driven}.0.0.0` に書き換える（読めない場合は MINIMUM_VERSION=149 以上）。Rust は patchright を起動しないため駆動バージョンの読み取りは持たず、代わりに固定表の Chrome major を pin の MINIMUM_VERSION（149）に固定し、UA・Sec-CH-UA・impersonate を常にその major で揃える。pin の書き換えを適用しても表の UA は変化しない（冪等）ことを試験で固定。実起動ブラウザのバージョンには追従しない。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.fingerprints.generate_headers",
+      "level": "verified",
+      "rust": "Fingerprint::headers / fingerprint_for (crates/rustscrapling-browser/src/settings.rs)",
+      "tests": [
+        "crates/rustscrapling-browser/src/settings.rs::client_hints_only_appear_for_engines_that_send_them",
+        "crates/rustscrapling-browser/src/settings.rs::accept_language_agrees_with_the_locale",
+        "crates/rustscrapling-browser/src/settings.rs::the_timezone_matches_the_locale_region",
+        "crates/rustscrapling-browser/tests/upstream_session_parity.rs::session_defaults_and_launch_arguments_match_upstream"
+      ],
+      "notes": "上流はbrowserforgeでランダムなヘッダー生成とOS自動判定を行う。Rustはseed決定性の固定FINGERPRINTS表から選ぶ設計差で、UA・Sec-CH-UA・Accept-Language・locale・timezoneの整合は試験で固定済み。ランダム性・OS自動判定をしない差分は D-035 の差分承認(固定fingerprint表)に含まれる。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.navigation.create_intercept_handler",
+      "level": "verified",
+      "rust": "BrowserPage::set_resources_disabled + set_blocked_domains (Fetch interception, PageMonitor)",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ],
+      "notes": "リソース種別の遮断と blocked_domains(サブドメイン一致)を実 Chrome で確認。upstream の route.abort/continue に相当。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.navigation.create_async_intercept_handler",
+      "level": "verified",
+      "rust": "BrowserPage::set_resources_disabled + set_blocked_domains",
+      "tests": [
+        "crates/rustscrapling-mcp/tests/browser_options.rs::browser_session_and_fetch_options_take_effect"
+      ],
+      "notes": "Rust の遮断処理は非同期1実装で、同期版と同一の意味。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.engines.toolbelt.navigation.construct_proxy_dict",
+      "level": "verified",
+      "rust": "rustscrapling_browser::construct_proxy_dict (crates/rustscrapling-browser/src/proxy.rs)",
+      "tests": [
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::a_plain_proxy_string_becomes_the_playwright_dictionary",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::a_proxy_dictionary_round_trips",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::a_minimal_proxy_dictionary_defaults_the_credential_fields",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::an_unusable_proxy_string_is_rejected",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::an_unusable_proxy_dictionary_is_rejected",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::socks_schemes_are_accepted_and_others_are_not",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::the_port_is_kept_as_written",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::userinfo_is_split_like_urlparse",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::an_unknown_dictionary_key_is_ignored_like_msgspec",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::a_dictionary_server_may_not_carry_credentials",
+        "crates/rustscrapling-browser/tests/proxy_validation.rs::credentials_never_appear_in_debug_or_error_text",
+        "crates/rustscrapling-browser/tests/proxy_auth_mock.rs::proxy_credentials_are_supplied_only_in_the_auth_response",
+        "crates/rustscrapling-mcp/src/backend.rs::a_validated_proxy_becomes_a_server_and_an_in_memory_credential"
+      ],
+      "notes": "上流の検証関数の意味をそのまま移植した。文字列は urlparse と同じ分割(scheme は http/https/socks4/socks5 のみ、hostname 必須、userinfo は最後の @ と最初の :、既定ポートも書かれたとおり保持、0 番ポートは falsy として除去、int にできないポートは upstream と同じ \"The proxy argument's string is in invalid format!\")。辞書は ProxyDict と同じ(server 必須、username/pass は文字列で既定 \"\"、未宣言キーは msgspec 同様に無視)。戻り値は Playwright の proxy 辞書 {server, username, pass} に相当する ProxyConfig で、適用時に Chrome の --proxy-server へ渡すのは server だけ、資格情報は CDP Fetch.authRequired の応答にだけ載せる。上流より厳しい点は2つだけで、いずれも安全側: 辞書の server に userinfo が入っていたら型付きで拒否(上流は Playwright に素通しし、Chrome が --proxy-server の資格情報を無視するため黙って捨てられる)、server の scheme が許可リスト外なら型付きで拒否(上流は Chrome 側で失敗する)。値は決して文言へ埋め込まない(資格情報を含み得るため)。"
+    }
+  ]
+}

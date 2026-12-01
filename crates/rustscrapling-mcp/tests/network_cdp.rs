@@ -23,7 +23,7 @@ fn content(result: &CallToolResult) -> &Value {
 }
 
 #[tokio::test]
-async fn response_bodies_are_redacted_and_ids_survive_evictions() {
+async fn response_bodies_are_redacted_and_ids_stay_stable_across_pages() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let body_calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -39,7 +39,11 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
             let result = match method {
                 "Target.createTarget" => json!({"targetId":"mock-tab"}),
                 "Target.attachToTarget" => json!({"sessionId":"mock-network-session"}),
-                "Page.enable" | "Network.enable" | "Target.closeTarget" => json!({}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled"
+                | "Network.enable"
+                | "Target.closeTarget" => json!({}),
                 "Page.navigate" => {
                     navigation += 1;
                     last_url = command["params"]["url"].as_str().unwrap().to_owned();
@@ -157,8 +161,10 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         }),
     )
     .await;
-    assert_eq!(content(&document_body)["available"], false);
-    assert!(content(&document_body)["body"].is_null());
+    // Upstream NetworkRequestModel shape: data=null plus an availability note.
+    assert_eq!(content(&document_body)["part"], "response_body");
+    assert!(content(&document_body)["data"].is_null());
+    assert!(content(&document_body)["note"].is_string());
     let second = call(
         &mcp,
         "browser_network_requests",
@@ -187,8 +193,8 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
     )
     .await;
     assert_eq!(response.is_error, Some(false), "{response:?}");
-    assert_eq!(content(&response)["available"], true);
-    let body = content(&response)["body"].as_str().unwrap();
+    assert_eq!(content(&response)["request_id"], first_id);
+    let body = content(&response)["data"].as_str().unwrap();
     assert!(body.contains("visible-xhr-1"));
     assert!(body.contains("[REDACTED]"));
     assert!(!body.contains("sensitive-token"));
@@ -201,8 +207,12 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         }),
     )
     .await;
-    assert_eq!(content(&summary)["url"], "http://example.test/api/1");
-    assert_eq!(content(&summary)["body_available"], true);
+    assert_eq!(
+        content(&summary)["data"]["url"],
+        "http://example.test/api/1"
+    );
+    assert_eq!(content(&summary)["data"]["resource_type"], "xhr");
+    assert_eq!(content(&summary)["data"]["id"], first_id);
     let headers = call(
         &mcp,
         "browser_network_request",
@@ -242,7 +252,9 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         assert_eq!(invalid.is_error, Some(true));
     }
 
-    // Seventy document + XHR pairs exceed the 128-entry per-session cap.
+    // Seventy document + XHR pairs stay inside upstream's 1000-record history.
+    // Eviction and ID stability under overflow are covered by the
+    // `NetworkHistory` unit tests in `backend.rs`.
     for number in 3..=70 {
         let fetched = call(
             &mcp,
@@ -254,7 +266,7 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         .await;
         assert_eq!(fetched.is_error, Some(false), "fetch {number}: {fetched:?}");
     }
-    let after_eviction = call(
+    let after_many_pages = call(
         &mcp,
         "browser_network_requests",
         json!({
@@ -262,16 +274,13 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         }),
     )
     .await;
-    assert_eq!(content(&after_eviction)["dropped_count"], 12);
-    let retained_id = content(&after_eviction)["requests"][0]["id"]
+    assert_eq!(content(&after_many_pages)["dropped_count"], 0);
+    let retained_id = content(&after_many_pages)["requests"][0]["id"]
         .as_u64()
         .unwrap();
-    assert!(
-        retained_id > second_id,
-        "evicted ID must never be reassigned"
-    );
-    assert_eq!(content(&after_eviction)["has_more"], true);
-    let evicted = call(
+    assert_eq!(retained_id, first_id, "IDs must never be reassigned");
+    assert_eq!(content(&after_many_pages)["has_more"], true);
+    let still_retained = call(
         &mcp,
         "browser_network_request",
         json!({
@@ -280,9 +289,9 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
     )
     .await;
     assert_eq!(
-        evicted.is_error,
-        Some(true),
-        "evicted request should be unavailable"
+        still_retained.is_error,
+        Some(false),
+        "the first recorded request is still inside the history: {still_retained:?}"
     );
     let last_page = call(
         &mcp,
@@ -292,12 +301,13 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         }),
     )
     .await;
+    // 70 navigations x one recorded XHR; `include_static` stays false.
     assert_eq!(
         content(&last_page)["requests"].as_array().unwrap().len(),
-        64
+        70
     );
     assert_eq!(content(&last_page)["has_more"], false);
-    assert_eq!(content(&last_page)["dropped_count"], 12);
+    assert_eq!(content(&last_page)["dropped_count"], 0);
     let beyond_last = call(
         &mcp,
         "browser_network_requests",
@@ -316,12 +326,30 @@ async fn response_bodies_are_redacted_and_ids_survive_evictions() {
         &mcp,
         "browser_network_requests",
         json!({
-            "session_id":"network","url_pattern":"/api/70$","limit":1
+            "session_id":"network","url_pattern":r"/api/70\?token=raw-secret$","limit":1
         }),
     )
     .await;
     assert_eq!(content(&only_last)["requests"].as_array().unwrap().len(), 1);
     assert_eq!(content(&only_last)["has_more"], false);
+    // Upstream `NetworkRecorder.search` matches `url_pattern` against the raw
+    // `record.url`, which still carries the query string, so a pattern anchored
+    // at the redacted path matches nothing.
+    let redacted_path = call(
+        &mcp,
+        "browser_network_requests",
+        json!({
+            "session_id":"network","url_pattern":"api/70$","limit":1
+        }),
+    )
+    .await;
+    assert_eq!(
+        content(&redacted_path)["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     let all = serde_json::to_string(content(&last_page)).unwrap();
     assert!(!all.contains("raw-secret"));
     assert!(!all.contains("private-cookie"));

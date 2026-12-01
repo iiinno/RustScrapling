@@ -140,12 +140,40 @@ def compare_args(source_parameters: list[dict], schema: dict) -> dict:
     }
 
 
+def inline_refs(schema, root=None, depth: int = 0):
+    """Return `schema` with local `#/$defs/...` references inlined.
+
+    Pydantic emits shared definitions under `$defs`; sibling keywords next
+    to a `$ref` (e.g. `default`) override the referenced definition.
+    """
+    root = schema if root is None else root
+    if depth > 32:
+        raise ValueError("Schema $ref nesting is too deep or cyclic")
+    if isinstance(schema, list):
+        return [inline_refs(item, root, depth + 1) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    result = {}
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/"):
+        target = root
+        for part in reference[2:].split("/"):
+            target = target[part]
+        result.update(inline_refs(target, root, depth + 1))
+    for key, value in schema.items():
+        if key in {"$ref", "$defs"}:
+            continue
+        result[key] = inline_refs(value, root, depth + 1)
+    return result
+
+
 def action_schema(schema: dict) -> dict[str, dict]:
+    schema = inline_refs(schema)
     actions = schema.get("properties", {}).get("actions", {}).get("items", {}).get("oneOf", [])
     found = {}
     for variant in actions:
         prop = variant.get("properties", {}).get("type", {})
-        labels = prop.get("enum", [])
+        labels = prop.get("enum", [prop["const"]] if "const" in prop else [])
         if len(labels) != 1 or labels[0] in found:
             raise ValueError("Rust action has ambiguous or duplicate type discriminator")
         found[labels[0]] = variant
@@ -196,16 +224,23 @@ def canonical_backend_hash(data: bytes) -> str:
 
 
 def executor_action_branches(backend: str) -> set[str]:
-    """Source-only scan: branch presence does not establish full behavior."""
-    start = backend.find("async fn browser_actions(")
+    """Source-only scan: branch presence does not establish full behavior.
+
+    The MCP backend converts each action with `parse_action` into the browser
+    engine's `BrowserAction`; a variant counts as present when that converter
+    has a dedicated arm for it.
+    """
+    start = backend.find("fn parse_action(")
     if start < 0:
-        raise ValueError("Rust backend is missing browser_actions")
+        raise ValueError("Rust backend is missing parse_action")
     after = backend[start:]
-    match = after.find("match action_type {")
-    stop = after.find("_ => Err(BackendError::new(", match)
+    match = after.find("Ok(match kind {")
+    stop = after.find("has unknown type", match)
     if match < 0 or stop < match:
-        raise ValueError("Unexpected Rust browser_actions match block")
-    return set(re.findall(r'^\s*"([a-z_]+)"\s*=>\s*\{', after[match:stop], re.MULTILINE))
+        raise ValueError("Unexpected Rust parse_action match block")
+    # Only arms producing an action (`=> BrowserAction::` or a block) count;
+    # nested matches such as `"left" => MouseButton::Left` do not.
+    return set(re.findall(r'^\s*"([a-z_]+)"\s*=>\s*(?:\{|BrowserAction::)', after[match:stop], re.MULTILINE))
 
 
 def audit(api: dict, mcp: dict, rust_catalog: list[dict], catalog_bytes: bytes, backend_bytes: bytes, rust_symbols: dict | None = None) -> dict:
@@ -218,7 +253,7 @@ def audit(api: dict, mcp: dict, rust_catalog: list[dict], catalog_bytes: bytes, 
     mcp_rows = []
     for source_tool in mcp["tools"]:
         rust = tools.get(source_tool["name"])
-        args = compare_args(source_tool["parameters"], rust.get("inputSchema", {}) if rust else {})
+        args = compare_args(source_tool["parameters"], inline_refs(rust.get("inputSchema", {})) if rust else {})
         row = {
             "name": source_tool["name"], "upstream_source": source_tool["source"],
             "upstream_line": source_tool["line"], "upstream_registration_line": source_tool["registration_line"],

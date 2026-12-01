@@ -1,0 +1,363 @@
+name: G-05 real-network 150x8 crawl comparison (manual)
+
+# Plan G-05 / G-08 on the real network: the pinned upstream Scrapling v0.5 and
+# RustScrapling crawl the same 150 URLs (bench/g05_urls.txt) with 8 concurrent
+# requests, alternating implementations 5 times each, on one runner in one hour.
+# It records wall-clock seconds, successful/failed URLs and the peak RSS of the
+# process tree. Failures are recorded, never dropped from the comparison.
+#
+# Per-request diagnosis: the Rust client writes an opt-in NDJSON trace
+# (RUSTSCRAPLING_HTTP_TRACE) with DNS resolution time, whether the connection
+# was new or pooled, time to first byte, body time and the negotiated protocol;
+# upstream records the same span around FetcherSession. bench/compare_real_crawl.py
+# joins both tables in the payload's `per_request` section, so a slower crawl can
+# be attributed to the network or to the crawl loop instead of guessed at.
+# `--probe` additionally measures a separate TCP connect and TLS handshake (extra
+# connections; that run never decides the gate).
+#
+# Load policy: every request goes to a URL that bench/corpus.toml marks
+# allowed_for_testing = true (plus 9 site roots of the same already permitted
+# hosts), concurrency is 8 and both implementations wait 1 s between starts on
+# the same host. One job therefore sends ~150 requests per run and ~20 runs.
+# Nothing is published; the raw JSON is uploaded as an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Runs per implementation (alternating)"
+        required: true
+        default: "5"
+        type: string
+      delay_ms:
+        description: "Per-host start interval in ms (same for both implementations)"
+        required: true
+        default: "1000"
+        type: string
+      robots_diagnostic:
+        description: "Also measure one robots.txt-obeying run per implementation"
+        required: true
+        default: true
+        type: boolean
+  push:
+    branches: [agent/g05, integration/20261128]
+    paths:
+      - bench/compare_real_crawl.py
+      - bench/g05_urls.txt
+      - bench/corpus.toml
+      - .github/workflows/g05-real-crawl.yml
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ITERATIONS: ${{ github.event_name == 'push' && '5' || inputs.iterations }}
+      DELAY_MS: ${{ github.event_name == 'push' && '1000' || inputs.delay_ms }}
+      RUN_ROBOTS_DIAGNOSTIC: ${{ github.event_name == 'push' && 'true' || inputs.robots_diagnostic }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout exact upstream Scrapling v0.5 source
+        uses: actions/checkout@v4
+        with:
+          repository: D4Vinci/Scrapling
+          ref: 95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0
+          path: upstream-scrapling
+          persist-credentials: false
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev clang pkg-config
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build RustScrapling release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Install upstream into an isolated venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upstream-venv"
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet --upgrade pip
+          "$RUNNER_TEMP/upstream-venv/bin/pip" install --quiet "./upstream-scrapling[fetchers]"
+      - name: Record environment
+        run: |
+          uname -a; nproc; free -m; python3 --version; git rev-parse HEAD
+          "$RUNNER_TEMP/upstream-venv/bin/pip" freeze | grep -iE "scrapling|curl.cffi|lxml|anyio|protego" || true
+      - name: Verify the fixed worklist matches the selection rule
+        run: |
+          python3 -B bench/compare_real_crawl.py --select --out "$RUNNER_TEMP/g05_urls_check.txt"
+          diff -u bench/g05_urls.txt "$RUNNER_TEMP/g05_urls_check.txt"
+          grep -vc '^#\|^$' bench/g05_urls.txt
+      - name: G-05/G-08 comparison (alternating runs, same URL list)
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations "$ITERATIONS"
+          --delay-ms "$DELAY_MS"
+          --label "per-host ${DELAY_MS}ms pacing, robots off"
+          --commit "${{ github.sha }}"
+          --out "g05-real-crawl-${{ github.sha }}.json"
+          | tee g05-real-crawl.log
+      - name: "Diagnostic: pacing off (2 runs each, isolates the pacing cost)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations 2
+          --delay-ms 0
+          --label "no per-host pacing, robots off"
+          --commit "${{ github.sha }}"
+          --out "g05-no-pacing-${{ github.sha }}.json"
+          | tee g05-no-pacing.log
+      - name: "Diagnostic: upstream single attempt (3 runs each, drops its 3x30 s retry chain)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations 3
+          --delay-ms "$DELAY_MS"
+          --upstream-retries 0
+          --label "per-host pacing, upstream 1 attempt per URL (throughput, without the retry chain)"
+          --commit "${{ github.sha }}"
+          --out "g05-upstream-1attempt-${{ github.sha }}.json"
+          | tee g05-upstream-1attempt.log
+      - name: "Diagnostic: robots.txt obeyed (one run each, same 150 URLs)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations 1
+          --delay-ms "$DELAY_MS"
+          --obey-robots
+          --label "per-host pacing, robots obeyed"
+          --commit "${{ github.sha }}"
+          --out "g05-robots-on-${{ github.sha }}.json"
+          | tee g05-robots-on.log
+      - name: "Diagnostic: per-request trace with the TCP/TLS probe (one run each)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: >
+          python3 -B bench/compare_real_crawl.py
+          --rust target/release/rustscrapling
+          --upstream upstream-scrapling
+          --upstream-python "$RUNNER_TEMP/upstream-venv/bin/python"
+          --urls bench/g05_urls.txt
+          --iterations 1
+          --delay-ms "$DELAY_MS"
+          --probe
+          --trace-headers
+          --label "probe run: separate TCP/TLS measurement per request (not a gate run)"
+          --commit "${{ github.sha }}"
+          --out "g05-probe-${{ github.sha }}.json"
+          | tee g05-probe.log
+      - name: "Diagnostic: Rust request headers as sent (localhost echo, no external traffic)"
+        run: |
+          python3 -B - <<'PY' &
+          import json
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  payload = json.dumps({"headers": dict(self.headers)}).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+              def log_message(self, *args):
+                  pass
+          HTTPServer(("127.0.0.1", 18766), Handler).serve_forever()
+          PY
+          server=$!
+          sleep 1
+          printf 'start_urls = ["http://127.0.0.1:18766/"]\nmax_pages = 1\nmax_depth = 0\n' \
+            > "$RUNNER_TEMP/echo-spec.toml"
+          target/release/rustscrapling crawl "$RUNNER_TEMP/echo-spec.toml" \
+            --out "$RUNNER_TEMP/echo.ndjson" > /dev/null 2>&1 || true
+          kill "$server" 2>/dev/null || true
+          python3 -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          path = pathlib.Path(os.environ.get("RUNNER_TEMP", ".")) / "echo.ndjson"
+          print("### Request headers the Rust client sends (emulation profile included)")
+          print()
+          try:
+              record = json.loads(path.read_text().splitlines()[0])
+              headers = json.loads(record["content"])["headers"]
+              for name in sorted(headers, key=str.lower):
+                  print(f"- `{name}: {headers[name]}`")
+          except Exception as error:  # noqa: BLE001 - diagnostic output only
+              print(f"- could not read the echo response: {error}")
+          print()
+          PY
+      - name: "Diagnostic: TLS/HTTP2 fingerprint of each client (tls.peet.ws)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: |
+          # www.w3.org answers 403 (Cloudflare "Just a moment...") to every
+          # Chrome profile and 200 to the Firefox profile. This reports the
+          # fingerprint each client actually presents, so the difference is
+          # measured instead of guessed.
+          echo "### TLS/HTTP2 fingerprint as seen by tls.peet.ws" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" | tee -a "$GITHUB_STEP_SUMMARY"
+          for profile in chrome_147 firefox_135; do
+            printf 'start_urls = ["https://tls.peet.ws/api/all"]\nmax_pages = 1\nmax_depth = 0\n' \
+              > "$RUNNER_TEMP/fp-spec.toml"
+            target/release/rustscrapling crawl "$RUNNER_TEMP/fp-spec.toml" \
+              --out "$RUNNER_TEMP/fp-$profile.ndjson" > /dev/null 2>&1 || true
+          done
+          "$RUNNER_TEMP/upstream-venv/bin/python" - <<'PY' > "$RUNNER_TEMP/fp-upstream.json" 2>/dev/null || true
+          import json
+          from curl_cffi import requests
+          response = requests.get("https://tls.peet.ws/api/all", impersonate="chrome", timeout=30)
+          print(json.dumps(response.json()))
+          PY
+          python3 -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          base = pathlib.Path(os.environ.get("RUNNER_TEMP", "."))
+          def summarize(name, body):
+              try:
+                  data = json.loads(body) if isinstance(body, str) else body
+              except Exception as error:  # noqa: BLE001 - diagnostic output only
+                  print(f"- {name}: could not read the reply ({error})")
+                  return
+              tls = data.get("tls") or {}
+              http2 = data.get("http2") or {}
+              print(f"- **{name}**: ja3 `{tls.get('ja3_hash')}`, ja4 `{tls.get('ja4')}`, "
+                    f"peetprint `{tls.get('peetprint_hash')}`, "
+                    f"akamai-h2 `{http2.get('akamai_fingerprint_hash')}`")
+              print(f"  - http2 settings: {json.dumps(http2.get('sent_frames'))[:300]}")
+              print(f"  - akamai h2: {http2.get('akamai_fingerprint')}"[:400])
+          for profile in ("chrome_147", "firefox_135"):
+              path = base / f"fp-{profile}.ndjson"
+              try:
+                  record = json.loads(path.read_text().splitlines()[0])
+                  summarize(f"Rust {profile}", record.get("content") or "")
+              except Exception as error:  # noqa: BLE001
+                  print(f"- Rust {profile}: no reply ({error})")
+          try:
+              summarize("upstream curl_cffi chrome", (base / "fp-upstream.json").read_text())
+          except Exception as error:  # noqa: BLE001
+              print(f"- upstream: no reply ({error})")
+          print()
+          PY
+      - name: "Diagnostic: www.w3.org status per emulation profile (2 URLs, 4 profiles)"
+        if: env.RUN_ROBOTS_DIAGNOSTIC == 'true'
+        run: |
+          echo "### www.w3.org: status by emulation profile" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "| profile | URL | status | protocol |" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- | --- |" | tee -a "$GITHUB_STEP_SUMMARY"
+          for profile in default chrome_147 chrome_142 chrome_131 firefox_135; do
+            for url in "https://www.w3.org/" "https://www.w3.org/TR/html52/"; do
+              if [ "$profile" = default ]; then
+                out="$(target/release/rustscrapling get "$url" --format json 2>&1 || true)"
+              else
+                out="$(target/release/rustscrapling get "$url" --impersonate "$profile" --format json 2>&1 || true)"
+              fi
+              line="$(printf '%s' "$out" | python3 -B -c '
+          import json, sys
+          raw = sys.stdin.read()
+          try:
+              data = json.loads(raw)
+          except Exception:
+              data = {}
+          error = data.get("error") or {}
+          status = data.get("status")
+          if status is None and error:
+              status = str(error.get("kind")) + ": " + str(error.get("message"))
+          if status is None and not error:
+              status = " ".join(raw.split())[:120] or "no output"
+          print(status, data.get("protocol") or "")
+          ' 2>/dev/null || echo "no response")"
+              echo "| $profile | $url | $line |" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          done; sleep 1
+      - name: Summarise the measurement
+        if: always()
+        run: |
+          python3 -B - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          for name in ("g05-real-crawl", "g05-no-pacing", "g05-upstream-1attempt", "g05-robots-on"):
+              path = pathlib.Path(f"{name}-${{ github.sha }}.json")
+              if not path.exists():
+                  print(f"### {name}: no result file\n")
+                  continue
+              data = json.loads(path.read_text())
+              rust = data["summary"]["rust"]
+              upstream = data["summary"]["upstream"]
+              print(f"### {name}: {data.get('label', '')}")
+              print(f"{data['conditions']['url_count']} URLs, "
+                    f"concurrency {data['conditions']['concurrency']}, "
+                    f"{data['conditions']['iterations_per_implementation']} runs each, "
+                    f"per-host delay {data['conditions']['per_host_delay_ms']} ms, "
+                    f"robots={data['conditions']['obey_robots']}")
+              print()
+              print("| implementation | seconds per run | p50 | p95 | peak RSS MiB | successful pages |")
+              print("| --- | --- | --- | --- | --- | --- |")
+              for label, side in (("Rust", rust), ("upstream", upstream)):
+                  print(f"| {label} | {side['seconds']} | {side['p50_seconds']} | "
+                        f"{side['p95_seconds']} | {side['max_peak_rss_mib']} | "
+                        f"{side['successful_pages']} |")
+              print()
+              print(f"- G-05: **{data['g05']['verdict']}** "
+                    f"(rust p50 {data['g05']['rust_p50_seconds']}s vs upstream "
+                    f"{data['g05']['upstream_p50_seconds']}s; success median "
+                    f"{data['g05']['rust_success_median']} vs "
+                    f"{data['g05']['upstream_success_median']}, identical set: "
+                    f"{data['g05']['identical_success_sets']})")
+              print(f"- G-08: **{data['g08']['verdict']}** "
+                    f"(rust peak RSS {data['g08']['rust_max_peak_rss_mib']} MiB; "
+                    f"{data['g08']['rule']})")
+              per_request = data.get("per_request") or {}
+              rust_request = per_request.get("rust") or {}
+              upstream_request = per_request.get("upstream") or {}
+              if rust_request.get("requests"):
+                  print(f"- per request: Rust {rust_request['requests']} traced, "
+                        f"{rust_request.get('new_connections')} new connections, "
+                        f"{rust_request.get('reused_connections')} reused, protocols "
+                        f"{rust_request.get('protocols')}; TTFB {rust_request.get('ttfb_ms')}; "
+                        f"DNS {rust_request.get('dns_ms')}")
+                  print(f"- per request: upstream {upstream_request.get('requests')} timed, "
+                        f"{upstream_request.get('ms')}")
+                  print(f"- per request: Rust probe TCP {rust_request.get('probe_tcp_ms')}, "
+                        f"TLS {rust_request.get('probe_tls_ms')}")
+                  for row in (per_request.get("slowest_differences") or [])[:8]:
+                      print(f"  - slower by {row['delta_ms']} ms: {row['url']} "
+                            f"(rust total {row['rust_total_ms']} ms, ttfb "
+                            f"{row['rust_ttfb_ms']} ms, dns {row['rust_dns_ms']} ms, "
+                            f"new {row['rust_new_connection']}, {row['rust_protocol']}; "
+                            f"upstream {row['upstream_ms']} ms)")
+                  for row in (per_request.get("status_differences") or [])[:8]:
+                      print(f"  - status {row['rust_status']} vs {row['upstream_status']}: "
+                            f"{row['url']} (upstream headers {row['upstream_request_headers']})")
+                      for side in ("rust_body_head", "upstream_body_head"):
+                          body = " ".join(str(row.get(side) or "").split())[:200]
+                          if body:
+                              print(f"      {side}: {body}")
+              only_rust = data["success_set"]["only_rust"]
+              only_upstream = data["success_set"]["only_upstream"]
+              print(f"- URLs only Rust fetched: {len(only_rust)}; only upstream: {len(only_upstream)}")
+              for label, urls in (("only Rust", only_rust), ("only upstream", only_upstream)):
+                  for url in urls[:10]:
+                      print(f"  - {label}: {url}")
+              print()
+          PY
+      - name: Upload raw outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g05-real-crawl-${{ github.sha }}
+          path: |
+            g05-*.json
+            g05-*.log
+          retention-days: 90

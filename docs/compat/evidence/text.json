@@ -1,0 +1,451 @@
+{
+  "entries": [
+    {
+      "kind": "method",
+      "id": "TextHandler.__getitem__",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::item, rustscrapling_select::text_handler::TextHandler::slice",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_getitem"
+      ],
+      "notes": "Python indexes and slices by character; TextHandler::item/slice keep that meaning (negative indices, Python slice rules, Err for step 0). Rust's byte indexing through Deref<Target=str> stays available and differs."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.split",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::split",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_split"
+      ],
+      "notes": "Returns TextHandlers; sep=None keeps Python's whitespace rules (maxsplit remainder untrimmed) and an empty separator is a typed ValueError."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.strip",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::strip",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_strip"
+      ],
+      "notes": "chars=None uses Python's isspace set (Unicode whitespace plus \\x1c-\\x1f)."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.lstrip",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::lstrip",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_lstrip"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.rstrip",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::rstrip",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_rstrip"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.capitalize",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::capitalize",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_capitalize"
+      ],
+      "notes": "First character uses the titlecase mapping (ẞ/ß -> Ss), the rest lowercase."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.casefold",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::casefold",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_casefold"
+      ],
+      "notes": "Unicode full case folding from a generated table, so ß -> ss and ﬁ -> fi."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.center",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::center",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_center"
+      ],
+      "notes": "Includes CPython's odd-margin rule; the fill character is a Rust char, so Python's multi-character TypeError cannot occur."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.expandtabs",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::expandtabs",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_expandtabs"
+      ],
+      "notes": "Columns count characters and restart on CR/LF; a non-positive size drops tabs."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.format",
+      "level": "unsupported",
+      "rust": "rustscrapling_select::text_handler::TextHandler::format",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_format_is_unsupported"
+      ],
+      "notes": "Python's format-spec mini-language has no Rust equivalent, so this returns TextError::Unsupported instead of pretending to format."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.format_map",
+      "level": "unsupported",
+      "rust": "rustscrapling_select::text_handler::TextHandler::format_map",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_format_map_is_unsupported"
+      ],
+      "notes": "Same as format(): typed TextError::Unsupported."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.join",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::join",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_join"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.ljust",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::ljust",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_ljust"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.rjust",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::rjust",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_rjust"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.swapcase",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::swapcase",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_swapcase"
+      ],
+      "notes": "Upper -> lower, lower -> upper, everything else unchanged, as CPython does (titlecase letters are left alone)."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.title",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::title",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_title"
+      ],
+      "notes": "Titlecase mappings for non-cased positions, including Lt letters as cased."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.translate",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::translate",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_translate"
+      ],
+      "notes": "TranslateTable carries the ordinal-keyed mapping str.maketrans builds; None deletes and later entries win."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.zfill",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::zfill",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_zfill"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.replace",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::replace",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_replace"
+      ],
+      "notes": "count < 0 replaces everything and 0 nothing, as Python does."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.upper",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::upper",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_upper"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.lower",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::lower",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_lower"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.sort",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::sort",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_sort"
+      ],
+      "notes": "Characters in code-point order, reversed when asked."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.clean",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::clean",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_clean",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_clean_remove_entities"
+      ],
+      "notes": "custom_types' cleaning table (tab/CR/LF -> spaces), then space runs collapse and the ends are stripped. text_search::clean_text follows utils.clean_spaces, which deletes CR/LF instead; the difference is asserted in the test."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.get",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::get",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_get_getall_extract"
+      ],
+      "notes": "parsel compatibility: the handler itself, so the &str get(default) parameter has no counterpart."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.getall",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::getall",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_get_getall_extract"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.json",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::json",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_json",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_json_matches_orjson_numbers",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_json_rejects_invalid_documents"
+      ],
+      "notes": "orjson-compatible: duplicate keys keep the first position and last value, 64-bit integers stay ints, wider literals and floats become doubles, and invalid or over-deep documents are a typed JsonError."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.re@overload:128",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::re_check",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_check_match"
+      ],
+      "notes": "The check_match=True overload: a bool instead of the match list."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.re@overload:139",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::re",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_case_sensitivity",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_clean_match",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_compiled_pattern",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_replace_entities"
+      ],
+      "notes": "The check_match=False overload: TextHandlers of the matches."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.re",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::re, rustscrapling_select::text_handler::TextHandler::re_compiled",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_rejects_python_only_patterns"
+      ],
+      "notes": "re.findall semantics, flattened: capture groups replace whole matches and a group that did not take part is empty. Patterns use the Rust regex crate, so look-around and backreferences are a typed TextError::Pattern instead of a match, and $ only matches at the end of the text, not before a final newline. re_compiled takes the already compiled pattern of upstream's Pattern argument."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandler.re_first",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandler::re_first",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re_first"
+      ],
+      "notes": "Returns Option, so upstream's default argument maps to unwrap_or."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.__getitem__@overload:218",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::item",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_getitem"
+      ],
+      "notes": "The integer overload: one element, negative indices supported."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.__getitem__@overload:222",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::slice",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_getitem"
+      ],
+      "notes": "The slice overload: a TextHandlers, not a plain list."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.__getitem__",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::item, rustscrapling_select::text_handler::TextHandlers::slice",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_getitem"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.re",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::re",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_re"
+      ],
+      "notes": "Each element's matches, flattened, with the same options as TextHandler::re."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.re_first",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::re_first",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_re_first"
+      ],
+      "notes": "The first result of the first element that matches, or None where upstream returns its default."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.get",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::get, rustscrapling_select::text_handler::TextHandlers::get_or",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_get"
+      ],
+      "notes": "get_or carries the default argument."
+    },
+    {
+      "kind": "method",
+      "id": "TextHandlers.extract",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::TextHandlers::extract, rustscrapling_select::text_handler::TextHandlers::getall",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handlers_extract"
+      ],
+      "notes": "Returns the list itself, as upstream aliases do."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.__init__",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::new",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_new"
+      ],
+      "notes": "Takes (key, value) pairs, keeps insertion order and lets a repeated key keep its position with the last value, as dict does. Values are always TextHandler; upstream also accepts non-string values it leaves unwrapped."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.get",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::get, rustscrapling_select::text_handler::AttributesHandler::get_or",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_get"
+      ],
+      "notes": "get_or carries dict.get()'s default argument."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.search_values",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::search_values",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_search_values"
+      ],
+      "notes": "Case-sensitive exact or substring match, insertion order, each hit as its own one-entry AttributesHandler. Upstream is a generator; the matches are collected here, which the immutable handler makes indistinguishable."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.json_string",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::json_string",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_json_string"
+      ],
+      "notes": "Compact UTF-8 JSON bytes in insertion order, byte-identical to orjson's output for string values."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.__getitem__",
+      "level": "verified",
+      "rust": "std::ops::Index<&str> for rustscrapling_select::text_handler::AttributesHandler, rustscrapling_select::text_handler::AttributesHandler::item",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_getitem"
+      ],
+      "notes": "Index panics where Python raises KeyError; item() is the non-panicking form."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.__iter__",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::keys, rustscrapling_select::text_handler::AttributesHandler::values, rustscrapling_select::text_handler::AttributesHandler::iter",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_iteration"
+      ],
+      "notes": "Insertion order, as the underlying dict has."
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.__len__",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::len",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_len"
+      ]
+    },
+    {
+      "kind": "method",
+      "id": "AttributesHandler.__contains__",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_handler::AttributesHandler::contains_key",
+      "tests": [
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::attributes_handler_contains"
+      ],
+      "notes": "Exact, case-sensitive, as mapping contains is."
+    }
+  ]
+}

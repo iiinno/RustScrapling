@@ -1,0 +1,191 @@
+{
+  "entries": [
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.install",
+      "level": "verified",
+      "rust": "rustscrapling install (crates/rustscrapling-cli/src/install.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_install_keeps_the_upstream_force_flag_and_reports_a_plan",
+        "crates/rustscrapling-cli/tests/install_command.rs::pinned_checksum_mismatch_installs_nothing",
+        "crates/rustscrapling-cli/tests/install_command.rs::user_pinned_version_installs_records_and_is_used"
+      ],
+      "notes": "`-f/--force` による再導入と、導入済みなら何もしない冪等性（already_installed）を本家の意味どおり持つ。導入対象は本家の Playwright chromium と依存パッケージではなく Chrome for Testing で、システムパッケージは導入しない。SHA-256 検証・ユーザー指定ダイジェスト・失敗時の後始末・--dry-run の計画表示を確認済み。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.mcp",
+      "level": "verified",
+      "rust": "rustscrapling mcp (crates/rustscrapling-cli/src/main.rs::run_mcp)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_mcp_http_honours_no_auth_and_allowed_hosts",
+        "crates/rustscrapling-cli/tests/mcp_command.rs::mcp_subcommand_lists_the_upstream_tools",
+        "crates/rustscrapling-cli/tests/mcp_command.rs::mcp_streamable_http_requires_token_and_checks_hosts"
+      ],
+      "notes": "本家と同じ --http/--host/--port/--executable-path/--auth-token/--allowed-host/--no-auth を持ち、既定値も同じ（stdio、127.0.0.1:8000）。--http でトークンも --no-auth も無い場合は本家同様に起動を拒否する。Rust 追加の --allow-private-network/--allow-internal-host は SSRF 対策で本家には無い。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.shell",
+      "level": "verified",
+      "rust": "rustscrapling shell (crates/rustscrapling-cli/src/shell.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_shell_runs_code_and_accepts_upstream_loglevels",
+        "crates/rustscrapling-cli/tests/shell_command.rs::fetch_select_extract_and_history_loop",
+        "crates/rustscrapling-cli/tests/shell_command.rs::errors_are_typed_and_scripts_from_stdin_work"
+      ],
+      "notes": "`-c/--code` で評価して終了し、`-L/--loglevel` は debug/info/warning/error/critical/fatal を大文字小文字を問わず受け付け（既定 debug）、未知の値は使用法エラー（終了コード2）。本家は IPython で Python を評価するが、Rust は同じ探索ループ（get/post/put/delete/fetch/load、css/xpath/find-text/re/similar/selector-gen、text/md/html、uncurl/curl2fetcher）を小さなコマンド言語で提供する。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.extract",
+      "level": "verified",
+      "rust": "rustscrapling extract (crates/rustscrapling-cli/src/extract.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_extract_group_prints_its_help_without_a_subcommand",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ],
+      "notes": "get/post/put/delete/fetch のコマンドグループで、サブコマンド無しでは本家同様ヘルプを表示して終了コード0、未知のサブコマンドは使用法エラー（2）。出力ファイルの拡張子（.html/.md/.txt）で書式が決まる点も本家の Convertor と同じ。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.get",
+      "level": "verified",
+      "rust": "rustscrapling extract get (crates/rustscrapling-cli/src/extract.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_get_sends_headers_cookies_and_params",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ],
+      "notes": "`-H/--headers`、`--cookies`、`-p/--params`、`-s/--css-selector`、`--timeout`、`--proxy`、`--verify/--no-verify`、`--follow-redirects/--no-follow-redirects`、`--impersonate`、`--stealthy-headers` を受け付け、保存後に本家 __Request_and_Save と同じ `Content successfully saved to '<path>'` を INFO で記録する。出力内容は fixtures/oracle/extract_cli の本家採取値と一致。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.post",
+      "level": "verified",
+      "rust": "rustscrapling extract post (crates/rustscrapling-cli/src/extract.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_post_and_put_keep_falsy_json_bodies",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ],
+      "notes": "`-j/--json` は `{}`/`[]`/`0`/`false` のような偽値でも本文へ載せ、`-j` を渡さなければ本文を送らない（本家 tests/cli/test_cli.py の偽値JSON検査を移植）。固定した MCP `make_request` スキーマは `json` を object|array|null に限るため、スカラー値は直列化して `data` と `Content-Type: application/json` で送り、本家と同じリクエストになるようにしている。`-d/--data` との組み合わせも本家採取値と一致。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.put",
+      "level": "verified",
+      "rust": "rustscrapling extract put (crates/rustscrapling-cli/src/extract.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_post_and_put_keep_falsy_json_bodies",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_matches_pinned_upstream_cli_outputs"
+      ],
+      "notes": "post と同じ `-j/--json`・`-d/--data` と共通HTTPオプションを受け付け、JSON本文は値のまま送る（本家 put と同じ）。スカラーの `-j` は post と同じく直列化した `data` として送る。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.delete",
+      "level": "verified",
+      "rust": "rustscrapling extract delete (crates/rustscrapling-cli/src/extract.rs::run)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_delete_sends_no_body",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_rejects_unknown_extensions_and_bodies_on_get_without_writing"
+      ],
+      "notes": "本文を持たない DELETE で、cookie などの共通HTTPオプションは本家どおり送る。本家 delete が持たない `--json/--data` は invalid_arguments で拒否し、出力ファイルを書かない。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.fetch",
+      "level": "verified",
+      "rust": "rustscrapling extract fetch (crates/rustscrapling-cli/src/extract.rs::fetch_browser)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_fetch_matches_the_upstream_option_surface_and_typed_errors",
+        "crates/rustscrapling-cli/tests/extract_command.rs::extract_fetch_renders_javascript_with_real_chrome",
+        "crates/rustscrapling-browser/tests/ad_domains.rs::the_builtin_ad_list_matches_the_pinned_upstream_checkout",
+        "crates/rustscrapling-browser/tests/ad_domains.rs::block_ads_unions_the_caller_list_with_the_builtin_domains"
+      ],
+      "notes": "`--executable-path`（未指定なら SCRAPLING_EXECUTABLE_PATH）、`--extra-headers`、`--wait`、`--wait-selector`、`--real-chrome/--no-real-chrome`、`--pierce-shadow`、`--network-idle`、`--disable-resources`、`--headless`、`--block-webrtc`、`--solve-cloudflare`、`--allow-webgl`、`--hide-canvas` を受け付ける。実Chromeでの描画・`-s`・`--ai-targeted` は chrome-matrix ジョブの実Chromeテストで確認。`--block-ads` は本家の組み込み広告ドメイン表（約3,500件、`fixtures/oracle/ad_domains_v05.txt`）を `blocked_domains` として送る（本家 `block_ads=True` と同じ合成）。`--dns-over-https` は型付き unsupported を返し、成功を装わない。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.cli.main",
+      "level": "verified",
+      "rust": "rustscrapling (crates/rustscrapling-cli/src/main.rs::run / print_help_for_bare_invocation)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_main_group_prints_help_and_usage_errors_like_upstream"
+      ],
+      "notes": "本家の click グループ相当。`--version` を表示し、サブコマンド無しではヘルプを表示して終了コード0、未知のサブコマンドは使用法エラー（2）。Rust は install/shell/extract/mcp に加えて独自サブコマンド（daemon/session/get/…）も持つ。プログラム名は `rustscrapling` で本家の `Scrapling` と異なる。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.utils._utils.setup_logger",
+      "level": "verified",
+      "rust": "crates/rustscrapling-cli/src/logging.rs::setup_logger",
+      "tests": [
+        "crates/rustscrapling-cli/src/logging.rs::setup_logger_defaults_to_info_and_is_idempotent",
+        "crates/rustscrapling-cli/src/logging.rs::records_use_the_upstream_formatter_and_level_names",
+        "crates/rustscrapling-cli/src/logging.rs::timestamp_is_rendered_from_the_local_time_zone",
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_logger_asctime_follows_the_process_time_zone"
+      ],
+      "notes": "logging.getLogger(\"scrapling\") 相当のプロセス共通ロガーを持ち、既定 INFO・1度だけ構成・`[%Y-%m-%d %H:%M:%S] LEVEL: message` を stderr に出す点は本家と同じ。asctime は本家の logging.Formatter（record.created を time.localtime で整形）と同じく実行環境のローカル時刻で、Unix は TZ／/etc/localtime、Windows は OS 設定に従う（C ライブラリの localtime_r/localtime_s を使用）。差分試験は子プロセスに TZ=XXX-9（UTC+9）と TZ=XXX+5（UTC-5）を与え、出力の asctime が各ゾーンのローカル時刻と一致し UTC 時刻とは一致しないことを確認。Python の Logger オブジェクト（handlers の追加・書式変更 API）は持たず、レベル差し替えはスレッド単位の set_logger/reset_logger で表現する（構造差のみ）。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.utils._utils.set_logger",
+      "level": "verified",
+      "rust": "crates/rustscrapling-cli/src/logging.rs::set_logger",
+      "tests": [
+        "crates/rustscrapling-cli/src/logging.rs::set_logger_and_reset_logger_restore_the_previous_level",
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::cli_shell_runs_code_and_accepts_upstream_loglevels"
+      ],
+      "notes": "本家の ContextVar 相当としてスレッド単位にレベルを差し替え、復元用トークンを返す。Error 指定で Warning が抑止されること、`shell -L` から実際に使われることを確認。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.utils._utils.reset_logger",
+      "level": "verified",
+      "rust": "crates/rustscrapling-cli/src/logging.rs::reset_logger",
+      "tests": [
+        "crates/rustscrapling-cli/src/logging.rs::set_logger_and_reset_logger_restore_the_previous_level"
+      ],
+      "notes": "set_logger が置き換えた前のレベルへ戻す。入れ子の差し替えを内側から順に戻す場合も含めて確認。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.utils._utils.flatten",
+      "level": "verified",
+      "rust": "rustscrapling_select::public_selector::Selectors::css/xpath/re (+ TextHandlers::re)",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::flatten_accumulates_nested_results_like_upstream",
+        "crates/rustscrapling-select/tests/upstream_selector_parity.rs::selectors_css_and_xpath_flatten",
+        "crates/rustscrapling-select/tests/upstream_text_parity.rs::text_handler_re"
+      ],
+      "notes": "独立関数としては公開せず、本家が flatten を呼ぶ箇所（parser.py の Selectors.css/xpath/re と core/custom_types.py の TextHandlers.re）で Iterator::flatten / extend により平坦化する。平坦化後の件数と内容が本家と同じことを確認。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.core.utils._utils.clean_spaces",
+      "level": "verified",
+      "rust": "rustscrapling_select::text_search::clean_spaces",
+      "tests": [
+        "crates/rustscrapling-cli/tests/upstream_cli_parity.rs::clean_spaces_matches_the_upstream_cleaning_table",
+        "crates/rustscrapling-select/src/text_search.rs::clean_semantics"
+      ],
+      "notes": "`__CLEANING_TABLE__`（タブ→空白、改行と復帰を削除）と連続空白の圧縮を移植し、strip しない点も本家どおり。TextHandler.clean() はこの後に strip する。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.integrations.scrapy.convert_response",
+      "level": "unsupported",
+      "rust": "なし (ScrapyのResponse型を受ける専用アダプタ)",
+      "tests": [],
+      "notes": "Plan 1.2（`docs/PLAN_GA_CONTRACT.md` §1.2）が `integrations/scrapy.py` のScrapy接続を明示的に対象外とする。同じ判断の `scrapling_response` と一貫させる。RustにScrapy統合クレートは無く、成功を装わない。判断記録は D-035。"
+    },
+    {
+      "kind": "module_function",
+      "id": "scrapling.integrations.scrapy.scrapling_response",
+      "level": "unsupported",
+      "rust": "なし (コールバック入口で変換を1回呼ぶ形に置き換える)",
+      "tests": [],
+      "notes": "Scrapy のコールバック（通常/generator/coroutine/async generator）をデコレータで包み替える仕組みは Rust に無い。同等の効果はコールバック入口で変換を1回呼ぶことで得られるが、Scrapy のスパイダーを駆動する統合クレートを持たないため、成功を装わず未対応として扱う。"
+    }
+  ]
+}

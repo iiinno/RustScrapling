@@ -4,37 +4,197 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rustscrapling_browser::{BrowserClient, BrowserGetOptions, LaunchOptions};
+use rustscrapling_browser::{
+    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions,
+};
 use rustscrapling_fetch::{
-    BrowserBackend, BrowserFuture, FetchError, FetchErrorKind, FetchResponse, FetchTier,
+    BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
+    FetchTier,
 };
 use tokio::sync::Mutex;
 
-pub struct CdpBackend {
+/// Where the CDP browser comes from.
+#[derive(Debug, Clone)]
+enum BrowserSource {
+    /// An externally managed browser; the caller owns its lifetime.
+    Endpoint(String),
+    /// `obscura serve`, launched and stopped by this process.
+    Obscura(PathBuf),
+    /// Chrome/Chromium with a private temporary profile.
+    Chrome(PathBuf),
+}
+
+impl BrowserSource {
+    /// The name this engine carries in a `fallback=…` note.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Endpoint(_) => "cdp",
+            Self::Obscura(_) => "obscura",
+            Self::Chrome(_) => "chrome",
+        }
+    }
+}
+
+/// The engines a fetch may use, in the order they are tried.
+#[derive(Debug, Clone)]
+struct Lane {
+    primary: BrowserSource,
+    /// A second engine, tried once when the primary is refused, too thin or
+    /// cannot start. Absent when one engine is all the deployment has.
+    fallback: Option<BrowserSource>,
+}
+
+/// Explicit choices win in the order `--cdp-url`, `--obscura-path`,
+/// `--chrome-path`, and are used alone: a caller who names an engine gets that
+/// engine. Without one, Obscura (`RUSTSCRAPLING_OBSCURA_PATH` or `PATH`) is
+/// preferred over a discovered Chrome/Chromium, which stays as the fallback
+/// browser behind [`BrowserLadder`] so a refused or unstartable Obscura page
+/// still arrives.
+fn lane_sources(
     chrome_path: Option<PathBuf>,
+    obscura_path: Option<PathBuf>,
     endpoint: Option<String>,
+) -> Option<Lane> {
+    lane_for(
+        chrome_path,
+        obscura_path,
+        endpoint,
+        obscura_executable(),
+        chrome_executable(),
+    )
+}
+
+/// [`lane_sources`] with the environment's engines passed in, so the default
+/// policy is testable without touching the deployment.
+fn lane_for(
+    chrome_path: Option<PathBuf>,
+    obscura_path: Option<PathBuf>,
+    endpoint: Option<String>,
+    obscura: Option<PathBuf>,
+    chrome: Option<PathBuf>,
+) -> Option<Lane> {
+    if let Some(url) = endpoint {
+        return Some(Lane {
+            primary: BrowserSource::Endpoint(url),
+            fallback: None,
+        });
+    }
+    if let Some(path) = obscura_path {
+        return Some(Lane {
+            primary: BrowserSource::Obscura(path),
+            fallback: None,
+        });
+    }
+    if let Some(path) = chrome_path {
+        return Some(Lane {
+            primary: BrowserSource::Chrome(path),
+            fallback: None,
+        });
+    }
+    match (obscura, chrome) {
+        (Some(primary), Some(fallback)) => Some(Lane {
+            primary: BrowserSource::Obscura(primary),
+            fallback: Some(BrowserSource::Chrome(fallback)),
+        }),
+        (Some(primary), None) => Some(Lane {
+            primary: BrowserSource::Obscura(primary),
+            fallback: None,
+        }),
+        (None, Some(primary)) => Some(Lane {
+            primary: BrowserSource::Chrome(primary),
+            fallback: None,
+        }),
+        (None, None) => None,
+    }
+}
+
+/// The browser backends one CLI command uses, in the order they are tried.
+///
+/// The ladder decision itself lives in `rustscrapling-fetch`; this type only
+/// owns the launched engines so a command can close them inside its runtime.
+pub struct BrowserLane {
+    backend: Arc<dyn BrowserBackend>,
+    launched: Vec<Arc<CdpBackend>>,
+}
+
+impl BrowserLane {
+    /// Build the configured browsers. `None` means the deployment has no
+    /// browser at all; callers keep their typed "browser unavailable" error.
+    /// `init_script` is the already-validated upstream `init_script`: every
+    /// page either engine opens runs it before the page's own scripts.
+    pub fn open(
+        chrome_path: Option<PathBuf>,
+        obscura_path: Option<PathBuf>,
+        endpoint: Option<String>,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+    ) -> Option<Arc<Self>> {
+        let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
+        let primary =
+            CdpBackend::with_source(lane.primary.clone(), proxy.clone(), init_script.clone());
+        let mut launched = vec![Arc::clone(&primary)];
+        let backend: Arc<dyn BrowserBackend> = match lane.fallback {
+            Some(source) => {
+                let fallback = CdpBackend::with_source(source.clone(), proxy, init_script);
+                launched.push(Arc::clone(&fallback));
+                BrowserLadder::with_fallback(
+                    primary,
+                    lane.primary.label(),
+                    fallback,
+                    source.label(),
+                )
+            }
+            None => primary,
+        };
+        Some(Arc::new(Self { backend, launched }))
+    }
+
+    /// The backend to hand to [`rustscrapling_fetch::Fetcher::with_browser`].
+    pub fn backend(&self) -> Arc<dyn BrowserBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    /// Close every browser this lane launched, inside the runtime that owns it.
+    pub async fn shutdown(&self) {
+        for backend in &self.launched {
+            backend.shutdown().await;
+        }
+    }
+}
+
+pub struct CdpBackend {
+    source: BrowserSource,
     proxy: Option<String>,
+    /// Upstream `init_script`, applied to every page either engine opens.
+    init_script: Option<InitScript>,
     headless: Mutex<Option<BrowserClient>>,
     headed: Mutex<Option<BrowserClient>>,
 }
 
 impl CdpBackend {
-    pub fn new(
-        chrome_path: Option<PathBuf>,
-        endpoint: Option<String>,
+    fn with_source(
+        source: BrowserSource,
         proxy: Option<String>,
-    ) -> Option<Arc<Self>> {
-        let chrome_path = chrome_path.or_else(chrome_executable);
-        if endpoint.is_none() && chrome_path.is_none() {
-            return None;
-        }
-        Some(Arc::new(Self {
-            chrome_path,
-            endpoint,
+        init_script: Option<InitScript>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            source,
             proxy,
+            init_script,
             headless: Mutex::new(None),
             headed: Mutex::new(None),
-        }))
+        })
+    }
+
+    /// Close every browser this backend launched, inside the runtime that owns
+    /// it. Relying on `Drop` at process exit left throwaway profiles behind,
+    /// because the drop runs after the runtime and its child handles are gone.
+    pub async fn shutdown(&self) {
+        for slot in [&self.headless, &self.headed] {
+            if let Some(client) = slot.lock().await.take() {
+                let _ = client.shutdown().await;
+            }
+        }
     }
 
     async fn ensure_browser(
@@ -44,17 +204,29 @@ impl CdpBackend {
         let slot = if headed { &self.headed } else { &self.headless };
         let mut guard = slot.lock().await;
         if guard.is_none() {
-            let client = if let Some(url) = &self.endpoint {
-                BrowserClient::connect(url).await
-            } else {
-                let path = self
-                    .chrome_path
-                    .as_ref()
-                    .ok_or_else(|| failed("Chrome executable not configured"))?;
-                let mut launch = LaunchOptions::new(path);
-                launch.headless = !headed;
-                launch.proxy = self.proxy.clone();
-                BrowserClient::launch(launch).await
+            let client = match &self.source {
+                BrowserSource::Endpoint(url) => BrowserClient::connect(url)
+                    .await
+                    .map(|client| client.with_init_script(self.init_script.clone())),
+                BrowserSource::Obscura(path) => {
+                    if headed {
+                        // Obscura has no visible window; a second launch would
+                        // only repeat the headless attempt.
+                        return Err(failed("Obscura has no headed mode"));
+                    }
+                    let mut launch = ObscuraOptions::new(path);
+                    launch.proxy = self.proxy.clone();
+                    launch.init_script = self.init_script.clone();
+                    BrowserClient::launch_obscura(launch).await
+                }
+                BrowserSource::Chrome(path) => {
+                    let mut launch = LaunchOptions::new(path);
+                    launch.headless = !headed;
+                    launch.proxy = self.proxy.clone();
+                    launch.extra_args = rustscrapling_browser::upstream_launch_args(!headed);
+                    launch.init_script = self.init_script.clone();
+                    BrowserClient::launch(launch).await
+                }
             }
             .map_err(|e| failed(&format!("Could not initialize CDP browser: {e}")))?;
             *guard = Some(client);
@@ -67,8 +239,34 @@ fn failed(message: &str) -> FetchError {
     FetchError {
         kind: FetchErrorKind::Browser,
         message: message.into(),
-        hint: "Check --chrome-path, --cdp-url, proxy, and browser permissions".into(),
+        hint: "Check --obscura-path, --chrome-path, --cdp-url, proxy, and browser permissions"
+            .into(),
         status: None,
+    }
+}
+
+impl CdpBackend {
+    /// Upstream StealthyFetcher defaults: Google referrer, 30 s navigation,
+    /// and — for browsers launched here (not attached via CDP) — the
+    /// headless UA fix and a 1920x1080 viewport.
+    fn get_options(&self, headed: bool) -> BrowserGetOptions {
+        let settings = match self.source {
+            BrowserSource::Endpoint(_) => None,
+            BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
+                Some(rustscrapling_browser::PageSettings {
+                    headless: !headed,
+                    viewport: Some((1920, 1080)),
+                    ..Default::default()
+                })
+            }
+        };
+        BrowserGetOptions {
+            navigation_timeout: std::time::Duration::from_secs(30),
+            capture_network: true,
+            settings,
+            referrer: Some("https://www.google.com/".into()),
+            max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
+        }
     }
 }
 
@@ -79,10 +277,56 @@ impl BrowserBackend for CdpBackend {
             let response = browser
                 .as_ref()
                 .expect("initialized browser")
-                .get(url, BrowserGetOptions::default())
+                .get(url, self.get_options(headed))
                 .await
                 .map_err(|e| failed(&format!("CDP navigation failed: {e}")))?;
             if response.blocked.is_some() {
+                // Upstream solves the interstitial before reporting a failure, so
+                // a Cloudflare page is retried through the same solver the MCP
+                // executor uses instead of being refused outright.
+                let page = browser
+                    .as_ref()
+                    .expect("initialized browser")
+                    .open_page(false)
+                    .await
+                    .map_err(|e| failed(&format!("CDP could not open a page: {e}")))?;
+                let outcome = match page.navigate(url, std::time::Duration::from_secs(30)).await {
+                    Ok(()) => rustscrapling_browser::solve_cloudflare(&page, 30_000.0)
+                        .await
+                        .map_err(|e| failed(&format!("Cloudflare solve failed: {e}"))),
+                    Err(error) => Err(failed(&format!("CDP navigation failed: {error}"))),
+                };
+                let reloaded = if outcome.is_ok() {
+                    Some(
+                        browser
+                            .as_ref()
+                            .expect("initialized browser")
+                            .get(url, self.get_options(headed))
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                let _ = page.close().await;
+                if let Some(Ok(refreshed)) = reloaded {
+                    if refreshed.blocked.is_none() {
+                        let Some(status) = refreshed.status else {
+                            return Err(failed("CDP did not supply an HTTP status"));
+                        };
+                        return Ok(FetchResponse {
+                            status,
+                            final_url: refreshed.final_url,
+                            headers: refreshed.headers.into_iter().collect(),
+                            body: refreshed.body.into_bytes(),
+                            tier: if headed {
+                                FetchTier::Headed
+                            } else {
+                                FetchTier::Browser
+                            },
+                            protocol: Some("CDP".into()),
+                        });
+                    }
+                }
                 return Err(FetchError {
                     kind: FetchErrorKind::Blocked,
                     message: "Browser received a CAPTCHA or challenge page".into(),
@@ -112,12 +356,34 @@ impl BrowserBackend for CdpBackend {
     }
 }
 
+fn obscura_executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {
+        let executable = PathBuf::from(path);
+        if executable.is_file() {
+            return Some(executable);
+        }
+    }
+    let name = if cfg!(windows) {
+        "obscura.exe"
+    } else {
+        "obscura"
+    };
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
 fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_CHROME_PATH") {
         let executable = PathBuf::from(path);
         if executable.is_file() {
             return Some(executable);
         }
+    }
+    if let Some(installed) = rustscrapling_browser::installed::installed_chrome() {
+        return Some(installed);
     }
     let locations: &[&str] = if cfg!(windows) {
         &[
@@ -136,4 +402,59 @@ fn chrome_executable() -> Option<PathBuf> {
         .iter()
         .map(PathBuf::from)
         .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(name: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(name))
+    }
+
+    #[test]
+    fn a_pinned_engine_is_used_alone() {
+        for lane in [
+            lane_for(
+                None,
+                None,
+                Some("ws://127.0.0.1:9222/devtools/browser/x".into()),
+                path("/obscura"),
+                path("/chrome"),
+            ),
+            lane_for(
+                path("/chrome"),
+                None,
+                None,
+                path("/obscura"),
+                path("/chrome"),
+            ),
+            lane_for(
+                None,
+                path("/obscura"),
+                None,
+                path("/obscura"),
+                path("/chrome"),
+            ),
+        ] {
+            let lane = lane.expect("an explicit engine is a lane");
+            assert!(lane.fallback.is_none(), "{lane:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_lane_ladders_obscura_onto_chrome() {
+        let lane = lane_for(None, None, None, path("/obscura"), path("/chrome"))
+            .expect("both engines are installed");
+        assert_eq!(lane.primary.label(), "obscura");
+        assert_eq!(
+            lane.fallback.as_ref().map(BrowserSource::label),
+            Some("chrome")
+        );
+        let single = lane_for(None, None, None, None, path("/chrome"))
+            .expect("Chrome alone is still a lane");
+        assert_eq!(single.primary.label(), "chrome");
+        assert!(single.fallback.is_none());
+        assert!(lane_for(None, None, None, None, None).is_none());
+    }
 }

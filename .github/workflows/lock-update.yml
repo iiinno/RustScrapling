@@ -1,0 +1,48 @@
+name: Cargo.lock update (CI-side)
+
+# Cargo.lock を変える作業をローカルでcargoを動かさずに行うための仕組み。
+# `lock/**` ブランチに `.github/cargo-update.txt`(1行が `cargo update` の引数1組)を
+# 置いてpushすると、CIが cargo update を順に実行し、Cargo.lock を更新して
+# 依頼ファイルを消したコミットを同じブランチへ書き戻す。結果の監査も表示する。
+on:
+  push:
+    branches: ["lock/**"]
+    paths: [".github/cargo-update.txt"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lock-update-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run requested cargo update lines
+        run: |
+          set -euo pipefail
+          while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in ''|'#'*) continue ;; esac
+            case "$line" in *';'*|*'&'*|*'|'*|*'`'*|*'$'*) echo "rejected: $line"; exit 1 ;; esac
+            echo "::group::cargo update $line"
+            # shellcheck disable=SC2086
+            cargo update $line
+            echo "::endgroup::"
+          done < .github/cargo-update.txt
+          cargo metadata --locked --format-version 1 > /dev/null
+      - name: Audit the updated lock (informational)
+        run: |
+          cargo install cargo-audit --locked --version 0.22.2
+          cargo audit || true
+      - name: Commit Cargo.lock back to this branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q .github/cargo-update.txt
+          git add Cargo.lock
+          git commit -m "chore(deps): CIでCargo.lockを更新" -m "$(git log -1 --format=%h HEAD) の依頼ファイルに従って cargo update を実行。"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

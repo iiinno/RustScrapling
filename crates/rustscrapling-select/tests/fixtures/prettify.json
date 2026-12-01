@@ -1,0 +1,338 @@
+{
+  "schema_version": 1,
+  "upstream_revision": "95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0",
+  "generator": "crates/rustscrapling-select/tests/prettify_oracle.py",
+  "lxml_version": "6.2.0",
+  "libxml2_version": "2.14.6",
+  "documents": {
+    "layout": {
+      "html": "<html><head><title>Layout</title></head><body><main id='main'><h1>Heading</h1><p>Paragraph with <b>bold</b> and <span>inline</span> runs.</p><ul><li>one</li><li>two<span>tail</span></li></ul><div id='blocks'><div>first</div><div>second</div></div><div id='single'><div>only child</div></div><div id='mixed'>lead<span>inline</span></div><table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></tbody></table><form><label>Name</label><input type='text'><button>Go</button></form><pre>  spaced  </pre><div id='script'><script>if (a < b && c) {}</script><style>a{color:red}</style></div><div id='custom'><my-widget><em>a</em><em>b</em></my-widget></div><article id='article'><header>h</header><section>s</section></article><div id='voids'><img src='/a.png' alt='a'><br><hr><meta charset='utf-8'></div></main></body></html>",
+      "keep_comments": false
+    },
+    "attributes": {
+      "html": "<html><body><div id='attrs'><div id='plain' class='a b' data-x='1' title='plain'>plain</div><div id='amp' title='a &amp; b &lt;c&gt;'>escaped</div><div id='quote' title='say \"hi\"'>double</div><div id='apostrophe' title=\"it's\">single</div><div id='both' title='a \"b\" and a &#39;c&#39;'>both</div><div id='server-side' data-mw='{&quot;parts&quot;:[&quot;1986年&lt;!-- note --&gt;7月&quot;]}'>ssi</div><div id='brace' data-mw='&amp;{x}'>brace</div><div id='empty' title='' data-empty=''>empty</div><div id='valueless' hidden foo>valueless</div><input id='checked' type='checkbox' checked><input id='disabled' disabled=''><a id='url' href='/search?q=a b&amp;lang=ja#top'>search</a><a id='url-tab' href='/a\tb'>tab</a><a id='url-utf8' href='/café'>utf8</a><a id='url-quote' href='/a\"b'>quote</a><a id='named' name='anchor name'>named</a><img id='src' src='/img a.png' alt=''><form id='action' action='/post me'></form><div id='name-not-a' name='plain name'>name</div></div></body></html>",
+      "keep_comments": false
+    },
+    "edges": {
+      "html": "<html><body><div id='edges'><ul id='empties'><li></li><li>x</li></ul><select id='select'><option>a</option><option>b</option></select><div id='spans'><span></span><span></span></div><dl id='dl'><dt>t</dt><dd>d</dd></dl><p id='empty-p'></p></div></body></html>",
+      "keep_comments": false
+    },
+    "comments": {
+      "html": "<html><body><div id='comments'><!--lead--><p>a</p><!--middle--><p>b</p><!--tail--></div></body></html>",
+      "keep_comments": true
+    }
+  },
+  "cases": [
+    {
+      "document": "layout",
+      "selector": "html",
+      "prettify": [
+        "<html>\n<head><title>Layout</title></head>\n<body><main id=\"main\"><h1>Heading</h1>\n<p>Paragraph with <b>bold</b> and <span>inline</span> runs.</p>\n<ul>\n<li>one</li>\n<li>two<span>tail</span>\n</li>\n</ul>\n<div id=\"blocks\">\n<div>first</div>\n<div>second</div>\n</div>\n<div id=\"single\"><div>only child</div></div>\n<div id=\"mixed\">lead<span>inline</span>\n</div>\n<table><tbody>\n<tr>\n<td>a</td>\n<td>b</td>\n</tr>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody></table>\n<form>\n<label>Name</label><input type=\"text\"><button>Go</button>\n</form>\n<pre>  spaced  </pre>\n<div id=\"script\">\n<script>if (a < b && c) {}</script><style>a{color:red}</style>\n</div>\n<div id=\"custom\"><my-widget><em>a</em><em>b</em></my-widget></div>\n<article id=\"article\"><header>h</header><section>s</section></article><div id=\"voids\">\n<img src=\"/a.png\" alt=\"a\"><br><hr>\n<meta charset=\"utf-8\">\n</div></main></body>\n</html>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "body",
+      "prettify": [
+        "<body><main id=\"main\"><h1>Heading</h1>\n<p>Paragraph with <b>bold</b> and <span>inline</span> runs.</p>\n<ul>\n<li>one</li>\n<li>two<span>tail</span>\n</li>\n</ul>\n<div id=\"blocks\">\n<div>first</div>\n<div>second</div>\n</div>\n<div id=\"single\"><div>only child</div></div>\n<div id=\"mixed\">lead<span>inline</span>\n</div>\n<table><tbody>\n<tr>\n<td>a</td>\n<td>b</td>\n</tr>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody></table>\n<form>\n<label>Name</label><input type=\"text\"><button>Go</button>\n</form>\n<pre>  spaced  </pre>\n<div id=\"script\">\n<script>if (a < b && c) {}</script><style>a{color:red}</style>\n</div>\n<div id=\"custom\"><my-widget><em>a</em><em>b</em></my-widget></div>\n<article id=\"article\"><header>h</header><section>s</section></article><div id=\"voids\">\n<img src=\"/a.png\" alt=\"a\"><br><hr>\n<meta charset=\"utf-8\">\n</div></main></body>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#main",
+      "prettify": [
+        "<main id=\"main\"><h1>Heading</h1>\n<p>Paragraph with <b>bold</b> and <span>inline</span> runs.</p>\n<ul>\n<li>one</li>\n<li>two<span>tail</span>\n</li>\n</ul>\n<div id=\"blocks\">\n<div>first</div>\n<div>second</div>\n</div>\n<div id=\"single\"><div>only child</div></div>\n<div id=\"mixed\">lead<span>inline</span>\n</div>\n<table><tbody>\n<tr>\n<td>a</td>\n<td>b</td>\n</tr>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody></table>\n<form>\n<label>Name</label><input type=\"text\"><button>Go</button>\n</form>\n<pre>  spaced  </pre>\n<div id=\"script\">\n<script>if (a < b && c) {}</script><style>a{color:red}</style>\n</div>\n<div id=\"custom\"><my-widget><em>a</em><em>b</em></my-widget></div>\n<article id=\"article\"><header>h</header><section>s</section></article><div id=\"voids\">\n<img src=\"/a.png\" alt=\"a\"><br><hr>\n<meta charset=\"utf-8\">\n</div></main>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "p",
+      "prettify": [
+        "<p>Paragraph with <b>bold</b> and <span>inline</span> runs.</p>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "ul",
+      "prettify": [
+        "<ul>\n<li>one</li>\n<li>two<span>tail</span>\n</li>\n</ul>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "li",
+      "prettify": [
+        "<li>one</li>",
+        "<li>two<span>tail</span>\n</li>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#blocks",
+      "prettify": [
+        "<div id=\"blocks\">\n<div>first</div>\n<div>second</div>\n</div>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#single",
+      "prettify": [
+        "<div id=\"single\"><div>only child</div></div>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#mixed",
+      "prettify": [
+        "<div id=\"mixed\">lead<span>inline</span>\n</div>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "table",
+      "prettify": [
+        "<table><tbody>\n<tr>\n<td>a</td>\n<td>b</td>\n</tr>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody></table>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "tr",
+      "prettify": [
+        "<tr>\n<td>a</td>\n<td>b</td>\n</tr>",
+        "<tr>\n<td>c</td>\n<td>d</td>\n</tr>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "form",
+      "prettify": [
+        "<form>\n<label>Name</label><input type=\"text\"><button>Go</button>\n</form>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "pre",
+      "prettify": [
+        "<pre>  spaced  </pre>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#script",
+      "prettify": [
+        "<div id=\"script\">\n<script>if (a < b && c) {}</script><style>a{color:red}</style>\n</div>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#custom",
+      "prettify": [
+        "<div id=\"custom\"><my-widget><em>a</em><em>b</em></my-widget></div>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#article",
+      "prettify": [
+        "<article id=\"article\"><header>h</header><section>s</section></article>"
+      ]
+    },
+    {
+      "document": "layout",
+      "selector": "#voids",
+      "prettify": [
+        "<div id=\"voids\">\n<img src=\"/a.png\" alt=\"a\"><br><hr>\n<meta charset=\"utf-8\">\n</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#attrs",
+      "prettify": [
+        "<div id=\"attrs\">\n<div id=\"plain\" class=\"a b\" data-x=\"1\" title=\"plain\">plain</div>\n<div id=\"amp\" title=\"a &amp; b &lt;c&gt;\">escaped</div>\n<div id=\"quote\" title='say \"hi\"'>double</div>\n<div id=\"apostrophe\" title=\"it's\">single</div>\n<div id=\"both\" title=\"a &quot;b&quot; and a 'c'\">both</div>\n<div id=\"server-side\" data-mw='{\"parts\":[\"1986年<!-- note -->7月\"]}'>ssi</div>\n<div id=\"brace\" data-mw=\"&{x}\">brace</div>\n<div id=\"empty\" title=\"\" data-empty=\"\">empty</div>\n<div id=\"valueless\" hidden foo>valueless</div>\n<input id=\"checked\" type=\"checkbox\" checked><input id=\"disabled\" disabled><a id=\"url\" href=\"/search?q=a%20b&amp;lang=ja#top\">search</a><a id=\"url-tab\" href=\"/a%09b\">tab</a><a id=\"url-utf8\" href=\"/caf%C3%A9\">utf8</a><a id=\"url-quote\" href='/a\"b'>quote</a><a id=\"named\" name=\"anchor%20name\">named</a><img id=\"src\" src=\"/img%20a.png\" alt=\"\"><form id=\"action\" action=\"/post%20me\"></form>\n<div id=\"name-not-a\" name=\"plain name\">name</div>\n</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#plain",
+      "prettify": [
+        "<div id=\"plain\" class=\"a b\" data-x=\"1\" title=\"plain\">plain</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#amp",
+      "prettify": [
+        "<div id=\"amp\" title=\"a &amp; b &lt;c&gt;\">escaped</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#quote",
+      "prettify": [
+        "<div id=\"quote\" title='say \"hi\"'>double</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#apostrophe",
+      "prettify": [
+        "<div id=\"apostrophe\" title=\"it's\">single</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#both",
+      "prettify": [
+        "<div id=\"both\" title=\"a &quot;b&quot; and a 'c'\">both</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#server-side",
+      "prettify": [
+        "<div id=\"server-side\" data-mw='{\"parts\":[\"1986年<!-- note -->7月\"]}'>ssi</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#brace",
+      "prettify": [
+        "<div id=\"brace\" data-mw=\"&{x}\">brace</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#empty",
+      "prettify": [
+        "<div id=\"empty\" title=\"\" data-empty=\"\">empty</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#valueless",
+      "prettify": [
+        "<div id=\"valueless\" hidden foo>valueless</div>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#checked",
+      "prettify": [
+        "<input id=\"checked\" type=\"checkbox\" checked>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#url",
+      "prettify": [
+        "<a id=\"url\" href=\"/search?q=a%20b&amp;lang=ja#top\">search</a>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#url-tab",
+      "prettify": [
+        "<a id=\"url-tab\" href=\"/a%09b\">tab</a>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#url-utf8",
+      "prettify": [
+        "<a id=\"url-utf8\" href=\"/caf%C3%A9\">utf8</a>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#url-quote",
+      "prettify": [
+        "<a id=\"url-quote\" href='/a\"b'>quote</a>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#named",
+      "prettify": [
+        "<a id=\"named\" name=\"anchor%20name\">named</a>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#src",
+      "prettify": [
+        "<img id=\"src\" src=\"/img%20a.png\" alt=\"\">"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#action",
+      "prettify": [
+        "<form id=\"action\" action=\"/post%20me\"></form>"
+      ]
+    },
+    {
+      "document": "attributes",
+      "selector": "#name-not-a",
+      "prettify": [
+        "<div id=\"name-not-a\" name=\"plain name\">name</div>"
+      ]
+    },
+    {
+      "document": "edges",
+      "selector": "#edges",
+      "prettify": [
+        "<div id=\"edges\">\n<ul id=\"empties\">\n<li>\n<li>x</li>\n</ul>\n<select id=\"select\"><option>a</option>\n<option>b</option></select><div id=\"spans\">\n<span></span><span></span>\n</div>\n<dl id=\"dl\">\n<dt>t</dt>\n<dd>d</dd>\n</dl>\n<p id=\"empty-p\"></p>\n</div>"
+      ]
+    },
+    {
+      "document": "edges",
+      "selector": "#empties",
+      "prettify": [
+        "<ul id=\"empties\">\n<li>\n<li>x</li>\n</ul>"
+      ]
+    },
+    {
+      "document": "edges",
+      "selector": "#select",
+      "prettify": [
+        "<select id=\"select\"><option>a</option>\n<option>b</option></select>"
+      ]
+    },
+    {
+      "document": "edges",
+      "selector": "#spans",
+      "prettify": [
+        "<div id=\"spans\">\n<span></span><span></span>\n</div>"
+      ]
+    },
+    {
+      "document": "edges",
+      "selector": "#dl",
+      "prettify": [
+        "<dl id=\"dl\">\n<dt>t</dt>\n<dd>d</dd>\n</dl>"
+      ]
+    },
+    {
+      "document": "edges",
+      "selector": "#empty-p",
+      "prettify": [
+        "<p id=\"empty-p\"></p>"
+      ]
+    },
+    {
+      "document": "comments",
+      "selector": "#comments",
+      "prettify": [
+        "<div id=\"comments\">\n<!--lead--><p>a</p>\n<!--middle--><p>b</p>\n<!--tail-->\n</div>"
+      ]
+    },
+    {
+      "document": "comments",
+      "selector": "p",
+      "prettify": [
+        "<p>a</p>",
+        "<p>b</p>"
+      ]
+    }
+  ]
+}

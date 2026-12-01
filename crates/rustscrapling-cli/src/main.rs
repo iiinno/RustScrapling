@@ -4,14 +4,20 @@
 
 mod browser_adapter;
 mod crawler;
+mod curl;
 mod daemon;
+mod extract;
+mod install;
+mod logging;
 mod network;
+mod open_browser;
 mod sessions;
+mod shell;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rustscrapling_adaptive::{find_similar, relocate, SqliteStorage};
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::libxml_backend::{parse_html as parse_libxml, CompatOptions};
@@ -50,6 +56,109 @@ struct OutputOptions {
     max_chars: Option<usize>,
 }
 
+/// Upstream `scrapling mcp` options.
+#[derive(Args)]
+struct McpArgs {
+    /// Serve the streamable-http transport instead of stdio.
+    #[arg(long)]
+    http: bool,
+    /// Host to bind with --http ('0.0.0.0' accepts network connections).
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Port to bind with --http.
+    #[arg(long, default_value_t = 8000)]
+    port: u16,
+    /// Chromium-compatible browser for the browser tools.
+    #[arg(long)]
+    executable_path: Option<String>,
+    /// Require `Authorization: Bearer <token>` (--http only). SCRAPLING_MCP_AUTH_TOKEN
+    /// keeps it out of the process list.
+    #[arg(long)]
+    auth_token: Option<String>,
+    /// Enable DNS-rebinding protection for this host, e.g. 'mcp.example.com:8000' (repeatable).
+    #[arg(long = "allowed-host")]
+    allowed_host: Vec<String>,
+    /// Serve --http without authentication (not recommended).
+    #[arg(long)]
+    no_auth: bool,
+    /// On a non-loopback --host, also let tools fetch loopback/private
+    /// addresses (refused by default to prevent SSRF into the local network).
+    #[arg(long)]
+    allow_private_network: bool,
+    /// Internal host name or address that tools may fetch on a non-loopback
+    /// --host (repeatable).
+    #[arg(long = "allow-internal-host")]
+    allow_internal_host: Vec<String>,
+}
+
+fn run_mcp(args: McpArgs) -> Result<(), String> {
+    let typed = |kind: &str, message: String, hint: &str| {
+        json!({"schema_version":1,"error":{"kind":kind,"message":message,"hint":hint}}).to_string()
+    };
+    if let Some(path) = &args.executable_path {
+        // The browser tools read this as the server-wide default executable.
+        std::env::set_var("SCRAPLING_EXECUTABLE_PATH", path);
+    }
+    let token = args.auth_token.clone().or_else(|| {
+        std::env::var(rustscrapling_mcp::http_transport::MCP_AUTH_TOKEN_ENV)
+            .ok()
+            .filter(|t| !t.is_empty())
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            typed(
+                "runtime",
+                "Tokio runtime initialization failed".into(),
+                "Retry",
+            )
+        })?;
+    let exposed = args.http
+        && !matches!(
+            args.host.as_str(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        );
+    let policy = rustscrapling_mcp::NetworkPolicy {
+        block_private: exposed && !args.allow_private_network,
+        allowed_internal_hosts: args.allow_internal_host.clone(),
+    };
+    let server = rustscrapling_mcp::RustScraplingMcp::with_backend(std::sync::Arc::new(
+        rustscrapling_mcp::RuntimeBackend::with_policy(policy),
+    ));
+    if !args.http {
+        if token.is_some() {
+            eprintln!("WARNING: The authentication token only applies to the streamable-http transport, so it's ignored with stdio.");
+        }
+        return runtime
+            .block_on(rustscrapling_mcp::serve_stdio(server))
+            .map_err(|e| typed("mcp", e.to_string(), "Check the MCP client"));
+    }
+    let options = rustscrapling_mcp::http_transport::HttpServeOptions {
+        host: args.host,
+        port: args.port,
+        auth_token: token,
+        allowed_hosts: args.allowed_host,
+        allow_unauthenticated: args.no_auth,
+    };
+    rustscrapling_mcp::http_transport::check_auth_policy(&options).map_err(|message| {
+        typed(
+            "invalid_arguments",
+            message,
+            "Pass --auth-token or --no-auth",
+        )
+    })?;
+    runtime
+        .block_on(rustscrapling_mcp::http_transport::serve_http(
+            server,
+            options,
+            |address| {
+                eprintln!("MCP streamable-http server listening on http://{address}/mcp");
+            },
+        ))
+        .map_err(|message| typed("mcp", message, "Check the host and port"))
+}
+
 #[derive(Parser)]
 #[command(
     name = "rustscrapling",
@@ -65,8 +174,16 @@ struct Cli {
 enum Command {
     /// Manage the authenticated local fetch daemon.
     Daemon(daemon::DaemonArgs),
-    /// Manage reusable browser sessions (requires a persistent browser host).
+    /// Manage reusable browser/HTTP sessions hosted by the daemon.
     Session(sessions::SessionArgs),
+    /// Serve the upstream-compatible MCP server (16 tools) over stdio or streamable HTTP.
+    Mcp(McpArgs),
+    /// Fetch a page and save HTML/Markdown/text to a file (upstream `scrapling extract`).
+    Extract(extract::ExtractArgs),
+    /// Install Chrome for Testing with version and SHA-256 verification.
+    Install(install::InstallArgs),
+    /// Interactive scraping console (upstream `scrapling shell`).
+    Shell(shell::ShellArgs),
     /// Search recent daemon-managed upstream requests.
     Network(sessions::NetworkArgs),
     /// HTTP GET and article extraction (no browser).
@@ -422,7 +539,11 @@ fn run() -> Result<(), String> {
     match cli.command {
         Command::Daemon(args) => daemon::run(args),
         Command::Session(args) => sessions::run_session(args),
+        Command::Mcp(args) => run_mcp(args),
         Command::Network(args) => sessions::run_network(args),
+        Command::Shell(args) => shell::run(args),
+        Command::Install(args) => install::run(args),
+        Command::Extract(args) => extract::run(args),
         Command::Get { url, options } => network::run_request("GET", &url, &options),
         Command::Auto { url, options } => {
             network::run_tier(&url, &options, rustscrapling_fetch::FetchTier::Auto)
@@ -664,6 +785,26 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Upstream `scrapling` and `scrapling extract` are click groups: invoking one
+/// without its subcommand prints the group's help and exits 0. clap exits 2
+/// with a usage error instead, so both bare invocations are answered here
+/// before parsing.
+fn print_help_for_bare_invocation() -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut command = Cli::command();
+    let printed = match args.as_slice() {
+        [] => command.print_help().is_ok(),
+        [name] if name.to_str() == Some("extract") => command
+            .find_subcommand_mut("extract")
+            .is_some_and(|extract| extract.print_help().is_ok()),
+        _ => false,
+    };
+    if printed {
+        println!();
+    }
+    printed
+}
+
 fn error_details(message: &str) -> (&'static str, &'static str) {
     if message.starts_with("reading ") || message.starts_with("writing ") {
         (
@@ -702,6 +843,13 @@ fn error_details(message: &str) -> (&'static str, &'static str) {
 }
 
 fn main() -> ExitCode {
+    // A one-shot command that died before its drop could remove a throwaway
+    // Chrome profile leaves it behind; reclaiming at startup keeps repeated
+    // command runs from accumulating them.
+    rustscrapling_daemon::sweep_stale_profiles();
+    if print_help_for_bare_invocation() {
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

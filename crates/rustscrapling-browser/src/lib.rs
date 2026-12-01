@@ -5,8 +5,45 @@
 //! chromiumoxide's Page/FrameManager, which unconditionally enables Runtime.
 //! Only the explicitly requested `evaluate` operation enables Runtime.
 
+mod actions;
+mod ad_domains;
+pub mod cloudflare;
+pub mod init_script;
+pub mod installed;
+mod keys;
+mod net_guard;
+mod options;
+mod proxy;
+mod settings;
+mod state;
 mod transport;
 
+pub use actions::{
+    ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
+};
+pub use ad_domains::{ad_domains, resolve_blocked_domains, AD_DOMAINS};
+pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
+pub use init_script::{InitScript, InitScriptError, INIT_SCRIPT_CDP_METHOD};
+pub use net_guard::{
+    AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RelayLimits, RunningNetGuard,
+    SystemResolver, MAX_CONCURRENT_CONNECTIONS, RELAY_IDLE_TIMEOUT, RELAY_MAX_LIFETIME,
+};
+pub use options::{
+    parse_additional_args, AdditionalArgs, AdditionalArgsError, Geolocation,
+    SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
+};
+pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
+pub use settings::{
+    fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
+    DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
+    PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS,
+};
+pub use state::{
+    canonical_origin, parse_state, read_state_file, validate_state, write_state_file,
+    BrowserOriginState, BrowserState, LocalStorageItem, MAX_LOCAL_STORAGE_ITEMS,
+    MAX_LOCAL_STORAGE_NAME_BYTES, MAX_ORIGIN_BYTES, MAX_STATE_BYTES, MAX_STATE_COOKIES,
+    MAX_STATE_ORIGINS,
+};
 pub use transport::{BrowserError, CdpEvent};
 
 use chromiumoxide_cdp::cdp::browser_protocol::{dom, target};
@@ -16,7 +53,6 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -27,9 +63,21 @@ pub struct LaunchOptions {
     pub chrome_path: PathBuf,
     pub headless: bool,
     /// Chromium command-line proxy URI (host:port or scheme://host:port).
-    /// Authenticated proxies require an external proxy adaptor for now.
+    /// Chrome cannot carry credentials on this switch, so a proxy that needs
+    /// them also sets [`Self::proxy_auth`].
     pub proxy: Option<String>,
+    /// Credentials for [`Self::proxy`], supplied over CDP
+    /// (`Fetch.authRequired` → `Fetch.continueWithAuth`) instead of the
+    /// command line, where any process of this user could read them.
+    pub proxy_auth: Option<ProxyAuth>,
     pub extra_args: Vec<String>,
+    /// D-027 destination guard. When set, the browser is launched behind a
+    /// loopback checking proxy that is its only egress, and a caller-supplied
+    /// `proxy` is refused (it would resolve destinations itself).
+    pub net_guard: Option<NetGuard>,
+    /// Upstream `init_script`: a JavaScript file run in every new document
+    /// before the document's own scripts.
+    pub init_script: Option<InitScript>,
 }
 
 impl LaunchOptions {
@@ -38,15 +86,64 @@ impl LaunchOptions {
             chrome_path: chrome_path.into(),
             headless: true,
             proxy: None,
+            proxy_auth: None,
             extra_args: Vec::new(),
+            net_guard: None,
+            init_script: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Options for launching an Obscura (`obscura serve`) CDP server.
+#[derive(Debug, Clone)]
+pub struct ObscuraOptions {
+    pub obscura_path: PathBuf,
+    /// Passed to `obscura serve --proxy`.
+    pub proxy: Option<String>,
+    /// `--stealth`: consistent fingerprint, plus TLS impersonation and
+    /// tracker blocking when Obscura was built with the `stealth` feature.
+    pub stealth: bool,
+    /// `--allow-private-network`: Obscura blocks loopback and private
+    /// destinations by default (SSRF guard). The launch paths here fetch
+    /// deterministic localhost fixtures, and Chrome — the fallback browser —
+    /// does not block them either, so parity requires allowing them. Callers
+    /// that need Obscura's stricter default can turn this off.
+    pub allow_private_network: bool,
+    /// D-027 destination guard: `obscura serve --proxy` points at the guard's
+    /// loopback proxy, and `--allow-private-network` is implied because the
+    /// proxy itself is loopback (a caller-supplied `proxy` is refused).
+    pub net_guard: Option<NetGuard>,
+    /// Upstream `init_script`. Obscura v0.2.7 implements the same CDP command
+    /// Chrome does (`addScriptToEvaluateOnNewDocument`), so the script is
+    /// registered per page here too, never silently dropped.
+    pub init_script: Option<InitScript>,
+}
+
+impl ObscuraOptions {
+    pub fn new(obscura_path: impl Into<PathBuf>) -> Self {
+        Self {
+            obscura_path: obscura_path.into(),
+            proxy: None,
+            stealth: true,
+            allow_private_network: true,
+            net_guard: None,
+            init_script: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct BrowserGetOptions {
     pub navigation_timeout: Duration,
     pub capture_network: bool,
+    /// Applied once when the reusable default page is created (upstream
+    /// session settings such as the headless UA fix and 1920x1080 viewport).
+    pub settings: Option<PageSettings>,
+    /// Navigation referrer (upstream `google_search` uses Google's).
+    pub referrer: Option<String>,
+    /// Upstream `max_recorded_requests`: how many network responses the page
+    /// keeps while `record_requests`/`capture_network` is on.
+    pub max_recorded_requests: usize,
 }
 
 impl Default for BrowserGetOptions {
@@ -54,17 +151,38 @@ impl Default for BrowserGetOptions {
         Self {
             navigation_timeout: Duration::from_secs(15),
             capture_network: true,
+            settings: None,
+            referrer: None,
+            max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct NetworkRecord {
+    /// Redacted URL: userinfo, query and fragment are removed (D-035).
     pub url: String,
+    /// HTTP method from `Network.requestWillBeSent`, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
     pub status: Option<u16>,
     pub resource_type: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub failed: Option<String>,
+    /// Request-side headers from `Network.requestWillBeSent`. Upstream
+    /// `request.all_headers()` is complete; this keeps only names that never
+    /// carry a credential (`sanitized_request_headers`), so every record here
+    /// is partial and the MCP part reports that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    /// Text request body (`request.postData`), credential-redacted and bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// Raw URL kept only for `url_pattern` matching. Never serialized, never
+    /// printed: `NetworkRecord::filter_url` is the only reader.
+    #[serde(skip)]
+    filter_url: Option<FilterOnlyUrl>,
+
     /// CDP request identifier, scoped to this page's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
@@ -75,21 +193,138 @@ pub struct NetworkRecord {
     pub body: Option<String>,
 }
 
-const MAX_NETWORK_RECORDS: usize = 128;
-const MAX_NETWORK_BODY_BYTES: usize = 64 * 1024;
-const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 1024 * 1024;
+impl NetworkRecord {
+    /// A record with only its published URL set, for callers that rebuild a
+    /// history without a CDP session (tests, replay fixtures). The filter-only
+    /// raw URL stays unset, so `url_pattern` matches the redacted URL.
+    pub fn from_url(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Self::default()
+        }
+    }
 
-#[derive(Default)]
+    /// The URL upstream matches `url_pattern` against: `NetworkRecorder.search`
+    /// runs the caller's regex over the raw `record.url`, which still carries
+    /// the query string. Rust's public `url` is redacted (D-035), so filtering
+    /// has to use the raw value and nothing else may.
+    pub fn filter_url(&self) -> &str {
+        self.filter_url
+            .as_ref()
+            .map_or(self.url.as_str(), |raw| raw.0.as_str())
+    }
+}
+
+/// Raw request URL, kept for `url_pattern` matching only. `Debug` and the
+/// serde representation never contain the value.
+#[derive(Clone, PartialEq, Eq)]
+struct FilterOnlyUrl(String);
+
+impl std::fmt::Debug for FilterOnlyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Keep the raw URL only when it is an absolute http(s) URL of bounded length.
+/// Anything else (data:, file:, oversized) is filtered on the redacted URL, so
+/// a pathological URL can never grow the record or the regex input.
+fn filter_only_url(raw: &str) -> Option<FilterOnlyUrl> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(FilterOnlyUrl(raw.to_owned()))
+}
+
+/// Upstream `max_recorded_requests` default (`_browsers/_validators.py`).
+/// `record_requests` is the on/off switch and is not a separate limit here:
+/// `capture_network`/`open_page(true)` plays that part.
+pub const UPSTREAM_MAX_RECORDED_REQUESTS: usize = 1000;
+/// Upstream `MAX_BODY_BYTES` (`_browsers/_network.py`): one response body.
+pub const UPSTREAM_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Upstream `MAX_TOTAL_BODY_BYTES` (`_browsers/_network.py`): all bodies.
+pub const UPSTREAM_MAX_TOTAL_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_NETWORK_BODY_BYTES: usize = UPSTREAM_MAX_BODY_BYTES;
+const MAX_NETWORK_TOTAL_BODY_BYTES: usize = UPSTREAM_MAX_TOTAL_BODY_BYTES;
+/// Document responses kept outside the bounded ring, so a burst of
+/// sub-resource events (Obscura reports them all at once after load) cannot
+/// evict the navigation's own status and headers.
+const MAX_DOCUMENT_RECORDS: usize = 16;
+
 struct NetworkCapture {
     records: VecDeque<NetworkRecord>,
+    /// Ring capacity, upstream `max_recorded_requests`.
+    max_records: usize,
+    /// Document responses, oldest first. Cleared at the start of every
+    /// navigation like `records`, but never evicted by sub-resource traffic.
+    documents: VecDeque<NetworkRecord>,
+    /// Redacted URL of the navigation in progress. Chrome normally types the
+    /// top-level response as "Document"; when it arrives under another type
+    /// (some service-worker/early-hints navigations), matching the URL keeps
+    /// the status for the caller.
+    navigation_url: Option<String>,
+    /// Request-side data by CDP request id, bounded like the record list.
+    requests: VecDeque<RecordedRequest>,
+    /// Bytes held by `requests` bodies, capped by `MAX_NETWORK_TOTAL_BODY_BYTES`.
+    request_bytes: usize,
+    /// Requests CDP flagged `hasPostData` without sending the body. Their body
+    /// is fetched with `Network.getRequestPostData` on the next refresh.
+    pending_request_bodies: VecDeque<String>,
     finished: HashSet<String>,
     sensitive: HashSet<String>,
     ready: VecDeque<String>,
 }
 
+/// Request-side data from `Network.requestWillBeSent`.
+struct RecordedRequest {
+    request_id: String,
+    method: Option<String>,
+    headers: BTreeMap<String, String>,
+    body: Option<String>,
+}
+
+impl Default for NetworkCapture {
+    fn default() -> Self {
+        Self {
+            records: VecDeque::new(),
+            max_records: UPSTREAM_MAX_RECORDED_REQUESTS,
+            documents: VecDeque::new(),
+            navigation_url: None,
+            requests: VecDeque::new(),
+            request_bytes: 0,
+            pending_request_bodies: VecDeque::new(),
+            finished: HashSet::new(),
+            sensitive: HashSet::new(),
+            ready: VecDeque::new(),
+        }
+    }
+}
+
 impl NetworkCapture {
+    /// Drop the oldest response and the per-request state only it owned.
+    fn evict_oldest(&mut self) {
+        if let Some(old) = self
+            .records
+            .pop_front()
+            .and_then(|record| record.request_id)
+        {
+            self.finished.remove(&old);
+            self.sensitive.remove(&old);
+            self.ready.retain(|ready| ready != &old);
+        }
+    }
+
     fn clear(&mut self) {
         self.records.clear();
+        self.documents.clear();
+        self.navigation_url = None;
+        self.requests.clear();
+        self.request_bytes = 0;
+        self.pending_request_bodies.clear();
         self.finished.clear();
         self.sensitive.clear();
         self.ready.clear();
@@ -102,6 +337,30 @@ impl NetworkCapture {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 128);
         match event.method.as_str() {
+            "Network.requestWillBeSent" => {
+                // A redirect names the next navigation URL before its
+                // response arrives.
+                if event.params.get("redirectResponse").is_some() {
+                    if let Some(url) = event.params.pointer("/request/url").and_then(Value::as_str)
+                    {
+                        self.navigation_url = Some(redact_network_url(url));
+                    }
+                }
+                let Some(id) = id else { return };
+                self.record_request(id, event.params.get("request"));
+            }
+            "Page.frameNavigated" => {
+                if event.params.pointer("/frame/parentId").is_none() {
+                    if let Some(url) = event
+                        .params
+                        .pointer("/frame/url")
+                        .and_then(Value::as_str)
+                        .filter(|url| *url != "about:blank")
+                    {
+                        self.navigation_url = Some(redact_network_url(url));
+                    }
+                }
+            }
             "Network.responseReceived" => {
                 if let Some(id) = id {
                     self.records
@@ -133,14 +392,29 @@ impl NetworkCapture {
                         self.sensitive.insert(id.to_owned());
                     }
                 }
-                if self.records.len() == MAX_NETWORK_RECORDS {
-                    if let Some(old) = self.records.pop_front().and_then(|r| r.request_id) {
-                        self.finished.remove(&old);
-                        self.sensitive.remove(&old);
-                        self.ready.retain(|ready| ready != &old);
-                    }
+                while self.records.len() >= self.max_records.max(1) {
+                    self.evict_oldest();
                 }
-                self.records.push_back(record_network(event));
+                let mut record = record_network(event);
+                if let Some(id) = id {
+                    self.attach_request(id, &mut record);
+                }
+                let navigation_response = record.resource_type.as_deref() == Some("Document")
+                    || self
+                        .navigation_url
+                        .as_deref()
+                        .is_some_and(|url| record.url == url);
+                if navigation_response {
+                    if self.documents.len() == MAX_DOCUMENT_RECORDS {
+                        self.documents.pop_front();
+                    }
+                    let mut document = record.clone();
+                    // The caller's status lookup selects Document records; this
+                    // is the navigation's own response whatever type CDP used.
+                    document.resource_type = Some("Document".into());
+                    self.documents.push_back(document);
+                }
+                self.records.push_back(record);
             }
             "Network.loadingFinished" => {
                 let Some(id) = id else {
@@ -188,20 +462,167 @@ impl NetworkCapture {
                         return;
                     }
                 }
-                if self.records.len() == MAX_NETWORK_RECORDS {
-                    if let Some(old) = self
-                        .records
-                        .pop_front()
-                        .and_then(|record| record.request_id)
-                    {
-                        self.finished.remove(&old);
-                        self.sensitive.remove(&old);
-                        self.ready.retain(|ready| ready != &old);
-                    }
+                while self.records.len() >= self.max_records.max(1) {
+                    self.evict_oldest();
                 }
-                self.records.push_back(record_network(event));
+                let mut record = record_network(event);
+                if let Some(id) = id {
+                    self.attach_request(id, &mut record);
+                }
+                self.records.push_back(record);
             }
             _ => {}
+        }
+    }
+
+    /// Store the request side of `Network.requestWillBeSent`: method, the
+    /// allow-listed and redacted headers, and the text body when CDP sent it.
+    fn record_request(&mut self, id: &str, request: Option<&Value>) {
+        let request = request.filter(|request| request.is_object());
+        let method = request
+            .and_then(|request| request.get("method"))
+            .and_then(Value::as_str)
+            .filter(|method| method.len() <= 32)
+            .map(str::to_owned);
+        let raw_headers = request.and_then(|request| request.get("headers"));
+        let content_type = request_content_type(raw_headers);
+        let body = request
+            .and_then(|request| request.get("postData"))
+            .and_then(Value::as_str)
+            .filter(|post| !post.is_empty())
+            .and_then(|post| sanitized_request_body(post, content_type.as_deref()));
+        // Upstream's `request.post_data_buffer` always carries the body;
+        // Chrome omits it for streams and large uploads, so the refresh loop
+        // asks for it separately (`Network.getRequestPostData`).
+        if body.is_none()
+            && content_type.as_deref().is_some_and(is_text_content_type)
+            && request
+                .and_then(|request| request.get("hasPostData"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && self.pending_request_bodies.len() < self.max_records.max(1) * 4
+            && !self
+                .pending_request_bodies
+                .iter()
+                .any(|pending| pending == id)
+        {
+            self.pending_request_bodies.push_back(id.to_owned());
+        }
+        let bytes = body.as_ref().map_or(0, |body| body.len());
+        let recorded = RecordedRequest {
+            request_id: id.to_owned(),
+            method,
+            headers: sanitized_request_headers(raw_headers),
+            body,
+        };
+        self.requests.push_back(recorded);
+        self.request_bytes = self.request_bytes.saturating_add(bytes);
+        self.trim_requests();
+    }
+
+    /// Drop the oldest request-side entries past the count cap or the total
+    /// body budget, so a POST flood cannot grow this ring without bound.
+    fn trim_requests(&mut self) {
+        while self.requests.len() > self.max_records.max(1) * 4
+            || self.request_bytes > MAX_NETWORK_TOTAL_BODY_BYTES
+        {
+            let Some(dropped) = self.requests.pop_front() else {
+                break;
+            };
+            self.request_bytes = self
+                .request_bytes
+                .saturating_sub(dropped.body.map_or(0, |body| body.len()));
+        }
+    }
+
+    /// Copy the request side of `id` onto the record its response produced.
+    fn attach_request(&mut self, id: &str, record: &mut NetworkRecord) {
+        let Some(entry) = self
+            .requests
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id)
+        else {
+            return;
+        };
+        record.method = entry.method.clone();
+        record.request_headers = entry.headers.clone();
+        // Take the body so the ring and the record never hold two copies.
+        let body = entry.body.take();
+        let Some(body) = body else {
+            return;
+        };
+        self.request_bytes = self.request_bytes.saturating_sub(body.len());
+        if self
+            .recorded_request_body_bytes()
+            .saturating_add(body.len())
+            > MAX_NETWORK_TOTAL_BODY_BYTES
+        {
+            return;
+        }
+        record.request_body = Some(body);
+    }
+
+    fn recorded_request_body_bytes(&self) -> usize {
+        self.records
+            .iter()
+            .filter_map(|record| record.request_body.as_ref())
+            .map(String::len)
+            .sum()
+    }
+
+    fn take_pending_request_bodies(&mut self) -> Vec<String> {
+        self.pending_request_bodies.drain(..).collect()
+    }
+
+    /// The request's own `Content-Type`, needed to decide whether a body
+    /// fetched after the fact can be shown as text.
+    fn request_content_type(&self, id: &str) -> Option<String> {
+        self.requests
+            .iter()
+            .rev()
+            .find(|entry| entry.request_id == id)
+            .and_then(|entry| {
+                entry
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, value)| value.clone())
+            })
+    }
+
+    /// Attach a body fetched with `Network.getRequestPostData` to the ring and
+    /// to the record the response already produced.
+    fn store_request_body(&mut self, id: &str, body: String) {
+        let fits = self
+            .recorded_request_body_bytes()
+            .saturating_add(body.len())
+            <= MAX_NETWORK_TOTAL_BODY_BYTES;
+        let stored = self
+            .requests
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.request_id == id && entry.body.is_none())
+            .map(|entry| {
+                entry.body = Some(body.clone());
+                body.len()
+            });
+        if let Some(bytes) = stored {
+            self.request_bytes = self.request_bytes.saturating_add(bytes);
+            self.trim_requests();
+        }
+        if !fits {
+            return;
+        }
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| record.request_id.as_deref() == Some(id))
+        {
+            if record.request_body.is_none() {
+                record.request_body = Some(body);
+            }
         }
     }
 
@@ -265,32 +686,61 @@ pub struct BrowserResponse {
     pub network: Vec<NetworkRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserState {
-    pub version: u8,
-    pub cookies: Vec<Value>,
-    /// v2: only the active top-level page origin; no third-party frames or IndexedDB.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub origins: Vec<BrowserOriginState>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct BrowserOriginState {
-    pub origin: String,
-    pub local_storage: Vec<LocalStorageItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LocalStorageItem {
-    pub name: String,
-    pub value: String,
-}
-
-const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 8 * 1024 * 1024;
+
+/// Budget for one local-document navigation. The page is served from memory,
+/// so this only covers a stalled browser, not a slow site.
+const LOCAL_DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Origins this browser committed, in visit order.
+///
+/// Upstream `storage_state` walks `context._origins`, which accumulates every
+/// origin any page navigated to; a tab only shows one origin, so the record is
+/// what lets [`BrowserClient::save_state`] write the others.
+struct OriginTracker {
+    origins: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl OriginTracker {
+    fn spawn(connection: &Arc<Connection>) -> Self {
+        let origins = Arc::new(Mutex::new(Vec::new()));
+        let recorded = origins.clone();
+        let mut events = connection.subscribe();
+        let task = tokio::spawn(async move {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                if event.method != "Page.frameNavigated" {
+                    continue;
+                }
+                if event.params.pointer("/frame/parentId").is_some()
+                    || event.params.get("frame").is_none()
+                {
+                    continue;
+                }
+                let Some(url) = event.params.pointer("/frame/url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(parsed) = url::Url::parse(url) else {
+                    continue;
+                };
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    continue;
+                }
+                let origin = parsed.origin().ascii_serialization();
+                let mut origins = recorded.lock().await;
+                if origins.len() < MAX_STATE_ORIGINS && !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        });
+        Self { origins, task }
+    }
+}
 
 /// An independent browser connection with a single reusable default tab.
 /// Use `open_page` to create additional tabs in the same browser context.
@@ -300,6 +750,18 @@ pub struct BrowserClient {
     default_page: Mutex<Option<BrowserPage>>,
     owned_child: Option<Child>,
     owned_profile: Option<PathBuf>,
+    /// D-027 egress guard, when this client was launched with one. Dropping it
+    /// stops the checking proxy with the client.
+    net_guard: Option<RunningNetGuard>,
+    /// Upstream `init_script`, registered on every page this client opens.
+    init_script: Option<InitScript>,
+    /// Proxy credentials every page of this client answers a
+    /// `Fetch.authRequired` challenge with. `None` leaves the `Fetch` domain
+    /// off, so ordinary proxying costs no interception.
+    proxy_auth: Option<ProxyAuth>,
+    /// Origins this client's pages committed (upstream `context._origins`).
+    recorded: Arc<Mutex<Vec<String>>>,
+    origin_tracker: tokio::task::JoinHandle<()>,
 }
 
 impl BrowserClient {
@@ -312,25 +774,32 @@ impl BrowserClient {
                 options.chrome_path.display()
             )));
         }
-        if options.proxy.as_ref().is_some_and(|proxy| {
-            proxy.contains('@')
-                || proxy
-                    .chars()
-                    .any(|ch| ch.is_control() || ch.is_whitespace())
-        }) {
+        validate_proxy(options.proxy.as_deref())?;
+        if options.proxy_auth.is_some() && options.proxy.is_none() {
             return Err(BrowserError::InvalidArgument(
-                "proxy must be a non-authenticated host:port or proxy URL".into(),
+                "proxy credentials need a proxy server to answer for".into(),
             ));
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let profile =
-            std::env::temp_dir().join(format!("rustscrapling-cdp-{}-{nanos}", std::process::id()));
-        tokio::fs::create_dir(&profile)
-            .await
-            .map_err(|e| BrowserError::Io(e.to_string()))?;
+        if options.proxy_auth.is_some() && options.net_guard.is_some() {
+            // The guard is the browser's only egress and needs no credential;
+            // a credential that answered for a different proxy would be a
+            // second egress the guard cannot police.
+            return Err(BrowserError::InvalidArgument(
+                "a destination guard cannot be combined with a proxy credential".into(),
+            ));
+        }
+        if options.net_guard.is_some() {
+            // D-027 review: a caller that passes `--proxy-server` (or a QUIC /
+            // bypass switch) through `extra_args` would otherwise disable the
+            // guard without an error.
+            if let Some(switch) = guard_overriding_switch(&options.extra_args) {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "extra_args may not override the destination guard's egress switches ({switch})"
+                )));
+            }
+        }
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
+        let profile = private_temp_dir().await?;
         let mut cmd = Command::new(&options.chrome_path);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
             .arg("--remote-debugging-port=0")
@@ -346,18 +815,44 @@ impl BrowserClient {
         if let Some(proxy) = &options.proxy {
             cmd.arg(format!("--proxy-server={proxy}"));
         }
-        for arg in &options.extra_args {
+        // Extra switches go here and the guard's switches after them: Chrome
+        // keeps the last occurrence of a switch, so the guard wins a duplicate.
+        // `guard_overriding_switch` already refused the switches that would
+        // replace the proxy outright (D-027 review).
+        for arg in merge_feature_switches(&options.extra_args) {
             cmd.arg(arg);
+        }
+        if let Some(guard) = &net_guard {
+            // D-027: the guard's loopback proxy is the browser's only egress.
+            cmd.arg(format!("--proxy-server={}", guard.address()))
+                // Chrome bypasses a proxy for loopback by default; `<-loopback>`
+                // removes that rule so internal destinations reach the guard
+                // instead of dialling directly.
+                .arg("--proxy-bypass-list=<-loopback>")
+                // Transports that would otherwise leave without the proxy.
+                .arg("--disable-quic")
+                .arg("--dns-prefetch-disable")
+                .arg("--webrtc-ip-handling-policy=disable_non_proxied_udp")
+                .arg("--force-webrtc-ip-handling-policy");
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let mut child = cmd.spawn().map_err(|e| BrowserError::Io(e.to_string()))?;
+        // A spawn that never started leaves an unused profile behind; remove it
+        // before returning, or repeated failures fill the temp directory with
+        // empty rustscrapling-cdp-* directories.
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                discard_profile(&profile).await;
+                return Err(BrowserError::Io(error.to_string()));
+            }
+        };
         let endpoint = match read_debugging_endpoint(&profile, &mut child).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let _ = child.kill().await;
-                let _ = tokio::fs::remove_dir_all(&profile).await;
+                discard_profile(&profile).await;
                 return Err(error);
             }
         };
@@ -365,34 +860,197 @@ impl BrowserClient {
             Ok(connection) => connection,
             Err(error) => {
                 let _ = child.kill().await;
-                let _ = tokio::fs::remove_dir_all(&profile).await;
+                discard_profile(&profile).await;
                 return Err(error);
             }
         };
+        let tracker = OriginTracker::spawn(&connection);
         Ok(Self {
             connection,
             endpoint,
             default_page: Mutex::new(None),
             owned_child: Some(child),
             owned_profile: Some(profile),
+            net_guard,
+            init_script: options.init_script,
+            proxy_auth: options.proxy_auth,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
+        })
+    }
+
+    /// Launch `obscura serve` on a kernel-assigned loopback port with a
+    /// private temporary storage directory. The server is killed when the
+    /// client is shut down or dropped, and the directory is removed like a
+    /// Chrome profile: the readiness wait and the connect below both discard
+    /// it (and the child) before returning an error.
+    pub async fn launch_obscura(options: ObscuraOptions) -> Result<Self, BrowserError> {
+        if !options.obscura_path.is_file() {
+            return Err(BrowserError::InvalidArgument(format!(
+                "Obscura executable not found: {}",
+                options.obscura_path.display()
+            )));
+        }
+        validate_proxy(options.proxy.as_deref())?;
+        let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
+        let profile = private_temp_dir().await?;
+        let storage = profile.join("storage");
+        if let Err(error) = tokio::fs::create_dir(&storage).await {
+            discard_profile(&profile).await;
+            return Err(BrowserError::Io(error.to_string()));
+        }
+        let ready = profile.join("ready.json");
+        let mut cmd = Command::new(&options.obscura_path);
+        if options.stealth {
+            cmd.arg("--stealth");
+        }
+        if options.allow_private_network || net_guard.is_some() {
+            // The guard's proxy is a loopback listener, and Obscura refuses
+            // loopback destinations (its own SSRF guard) unless this is set.
+            // With a guard the proxy is the authority for what may be dialled
+            // (D-027), so Obscura's guard is not a second line of defence here.
+            cmd.arg("--allow-private-network");
+        }
+        cmd.arg("serve")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg("0")
+            .arg("--quiet")
+            .arg("--storage-dir")
+            .arg(&storage)
+            .arg("--ready-file")
+            .arg(&ready)
+            .kill_on_drop(true);
+        if let Some(proxy) = &options.proxy {
+            cmd.arg("--proxy").arg(proxy);
+        }
+        if let Some(guard) = &net_guard {
+            // `endpoint()` carries credentials only for a guard started with
+            // `with_proxy_token`; the launch path above does not, because the
+            // pinned Obscura build does not send `Proxy-Authorization` for
+            // plain-http requests (D-027).
+            cmd.arg("--proxy").arg(guard.endpoint());
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        die_with_parent(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                discard_profile(&profile).await;
+                return Err(BrowserError::Io(error.to_string()));
+            }
+        };
+        let endpoint = match read_obscura_ready_file(&ready, &mut child).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                let _ = child.kill().await;
+                discard_profile(&profile).await;
+                return Err(error);
+            }
+        };
+        let connection = match Connection::connect(&endpoint).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = child.kill().await;
+                discard_profile(&profile).await;
+                return Err(error);
+            }
+        };
+        let tracker = OriginTracker::spawn(&connection);
+        Ok(Self {
+            connection,
+            endpoint,
+            default_page: Mutex::new(None),
+            owned_child: Some(child),
+            owned_profile: Some(profile),
+            net_guard,
+            init_script: options.init_script,
+            // Obscura has no `Fetch.authRequired` hook, so its options carry
+            // no credentials; the MCP layer refuses one instead of dropping it.
+            proxy_auth: None,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
         })
     }
 
     /// Attach to a browser-level DevTools WebSocket endpoint. The caller
     /// retains ownership of the externally managed browser.
+    /// Attach to an existing browser-level DevTools websocket. Only `ws`/`wss`
+    /// endpoints without embedded credentials are accepted, on loopback or on
+    /// a host listed in `RUSTSCRAPLING_CDP_ALLOWED_HOSTS` (Plan 7.1: external
+    /// CDP connections only to allowed endpoints).
     pub async fn connect(ws_endpoint: &str) -> Result<Self, BrowserError> {
+        check_cdp_endpoint(
+            ws_endpoint,
+            std::env::var("RUSTSCRAPLING_CDP_ALLOWED_HOSTS")
+                .ok()
+                .as_deref(),
+        )?;
+        let connection = Connection::connect(ws_endpoint).await?;
+        let tracker = OriginTracker::spawn(&connection);
         Ok(Self {
-            connection: Connection::connect(ws_endpoint).await?,
+            connection,
             endpoint: ws_endpoint.to_owned(),
             default_page: Mutex::new(None),
             owned_child: None,
             owned_profile: None,
+            net_guard: None,
+            init_script: None,
+            proxy_auth: None,
+            recorded: tracker.origins,
+            origin_tracker: tracker.task,
         })
+    }
+
+    /// Register `init_script` on every page this client opens, for a client
+    /// that attaches to a browser somebody else started ([`Self::connect`] has
+    /// no launch options to carry it). Upstream applies `init_script` to the
+    /// context it creates for a `cdp_url` connection too (`_base.py`
+    /// `_initialize_context`), so an attached browser is no exception.
+    pub fn with_init_script(mut self, script: Option<InitScript>) -> Self {
+        self.init_script = script;
+        self
+    }
+
+    /// Answer `Fetch.authRequired` on every page of an attached browser with
+    /// these proxy credentials (upstream Playwright does this inside the
+    /// browser; over CDP it is the `Fetch` domain).
+    pub fn with_proxy_auth(mut self, auth: Option<ProxyAuth>) -> Self {
+        self.proxy_auth = auth;
+        self
     }
 
     /// Browser-level DevTools WebSocket, suitable for attaching a second client.
     pub fn cdp_endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// D-027: hosts the guard refused since the last
+    /// [`Self::take_blocked_destinations`], oldest first.
+    pub fn blocked_destinations(&self) -> Vec<String> {
+        self.net_guard
+            .as_ref()
+            .map(RunningNetGuard::blocked_hosts)
+            .unwrap_or_default()
+    }
+
+    /// D-027: take the refused host names, leaving the record empty.
+    pub fn take_blocked_destinations(&self) -> Vec<String> {
+        self.net_guard
+            .as_ref()
+            .map(RunningNetGuard::take_blocked_hosts)
+            .unwrap_or_default()
+    }
+
+    /// The guard's loopback proxy (`host:port`), when this client has one.
+    ///
+    /// An attached browser ([`Self::connect`]) has none: the guard is applied
+    /// at launch, because it has to be the browser's only egress.
+    pub fn net_guard_address(&self) -> Option<String> {
+        self.net_guard.as_ref().map(RunningNetGuard::address)
     }
 
     pub async fn open_page(&self, capture_network: bool) -> Result<BrowserPage, BrowserError> {
@@ -406,15 +1064,61 @@ impl BrowserClient {
         let attached = self.connection.send_typed(attach, None).await?;
         let session_id = attached.session_id.inner().clone();
         let events = self.connection.subscribe();
+        // For page targets the main frame id equals the target id.
+        let (monitor, monitor_guard) =
+            actions::spawn_monitor(&self.connection, session_id.clone(), id.clone());
         let page = BrowserPage {
             connection: self.connection.clone(),
+            main_frame: id.clone(),
             target_id: id,
             session_id,
             events: Mutex::new(events),
             network: Mutex::new(NetworkCapture::default()),
             network_enabled: capture_network,
+            monitor,
+            _monitor_guard: monitor_guard,
         };
         page.raw("Page.enable", json!({})).await?;
+        // Upstream's Playwright answers the proxy's `407` inside the browser.
+        // Over CDP that is the `Fetch` domain, so it is enabled here — before
+        // this page can navigate — and only when the launch carried proxy
+        // credentials: an ordinary proxy never sees an interception.
+        if let Some(auth) = &self.proxy_auth {
+            if let Err(error) = page.enable_proxy_auth(auth.clone()).await {
+                let _ = page.close().await;
+                return Err(error);
+            }
+        }
+        // Upstream registers `init_script` on the context before any page
+        // navigates (`_base.py`: `ctx.add_init_script(path=...)`); the CDP
+        // command is per page, so it is sent here, before the caller can
+        // navigate this one. A refusal is reported, never skipped: a session
+        // that silently lost its script would look like success.
+        if let Some(script) = &self.init_script {
+            if let Err(error) = page
+                .raw(INIT_SCRIPT_CDP_METHOD, json!({ "source": script.source() }))
+                .await
+            {
+                // A page that lost the session's script must not be handed
+                // back, and the half-configured target must not stay open.
+                let _ = page.close().await;
+                return Err(match error {
+                    BrowserError::Protocol(message) => BrowserError::Protocol(format!(
+                        "init_script: {INIT_SCRIPT_CDP_METHOD} was refused: {message}"
+                    )),
+                    other => other,
+                });
+            }
+        }
+        page.raw("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
+            .await?;
+        // Like Playwright/patchright: keep document.hasFocus() and focus
+        // events consistent even when the tab is in the background.
+        page.raw(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+        )
+        .await?;
         if capture_network {
             page.raw("Network.enable", json!({})).await?;
         }
@@ -430,33 +1134,36 @@ impl BrowserClient {
     ) -> Result<BrowserResponse, BrowserError> {
         let mut page = self.default_page.lock().await;
         if page.is_none() {
-            *page = Some(self.open_page(options.capture_network).await?);
+            let created = self.open_page(options.capture_network).await?;
+            if let Some(settings) = &options.settings {
+                created.apply_settings(settings).await?;
+            }
+            *page = Some(created);
         }
         let tab = page.as_ref().expect("initialized above");
         if options.capture_network && !tab.network_enabled {
             tab.raw("Network.enable", json!({})).await?;
         }
-        tab.navigate(url, options.navigation_timeout).await?;
+        tab.set_max_recorded_requests(options.max_recorded_requests)
+            .await?;
+        tab.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
+            .await?;
         let body = tab.source().await?;
         let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
-        let network = if options.capture_network {
-            tab.take_network().await
+        // The document response is read out of the ring's companion list: a
+        // burst of sub-resource events must not evict the navigation's own
+        // status and headers before the caller asks for them.
+        let (network, documents) = if options.capture_network {
+            tab.take_network_and_documents().await
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let matching_url = redact_network_url(&final_url);
-        let response = network
+        let response = documents
             .iter()
             .rev()
-            .find(|entry| {
-                entry.resource_type.as_deref() == Some("Document") && entry.url == matching_url
-            })
-            .or_else(|| {
-                network
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.resource_type.as_deref() == Some("Document"))
-            });
+            .find(|entry| entry.url == matching_url)
+            .or_else(|| documents.last());
         let status = response.and_then(|entry| entry.status);
         let headers = response
             .map(|entry| entry.headers.clone())
@@ -475,40 +1182,79 @@ impl BrowserClient {
     pub async fn commands(&self) -> Vec<String> {
         self.connection.history().await
     }
-
-    /// Cookie-only state when no page is supplied. For localStorage, use
-    /// `save_state_for_page` on the explicit session tab.
-    pub async fn save_state(&self) -> Result<BrowserState, BrowserError> {
+    /// Cookie-only state, the part of Playwright's `storage_state` that never
+    /// needs a document. Used by the MCP fallback when the engine has no
+    /// storage domains.
+    pub async fn save_cookies(&self) -> Result<BrowserState, BrowserError> {
         let result = self
             .connection
             .send("Storage.getCookies", json!({}), None)
             .await?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .map(|cookies| cookies.iter().map(playwright_cookie).collect())
+            .unwrap_or_default();
         Ok(BrowserState {
-            version: 2,
-            cookies: result
-                .get("cookies")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            origins: vec![],
+            cookies,
+            origins: Vec::new(),
         })
     }
 
-    /// Capture cookies and localStorage for the current tab's *top-level* HTTP(S)
-    /// origin only. CDP storageKey binds the read to that tab's storage partition.
+    /// Origins this client's pages committed, in visit order (upstream
+    /// `context._origins`, which `storage_state` walks).
+    pub async fn recorded_origins(&self) -> Vec<String> {
+        self.recorded.lock().await.clone()
+    }
+
+    /// Playwright `context.storage_state(indexed_db=True)`: cookies plus every
+    /// recorded origin's `localStorage` and IndexedDB.
+    pub async fn save_state(&self) -> Result<BrowserState, BrowserError> {
+        self.save_state_excluding(None).await
+    }
+
+    /// [`Self::save_state`] without `skip`: the session tab reads its own
+    /// origin through its own document, so it must not be navigated twice.
+    async fn save_state_excluding(&self, skip: Option<&str>) -> Result<BrowserState, BrowserError> {
+        let mut state = self.save_cookies().await?;
+        let origins: Vec<String> = self
+            .recorded_origins()
+            .await
+            .into_iter()
+            .filter(|origin| Some(origin.as_str()) != skip)
+            .collect();
+        state.origins = self.read_origins(&origins).await?;
+        validate_state(&state)?;
+        Ok(state)
+    }
+
+    /// Capture cookies plus the current tab's origin and every origin this
+    /// client recorded. The active tab is read through its own document; other
+    /// origins need a local-document page because `DOMStorage` can only address
+    /// an origin that a frame is currently showing (measured on Chrome 159).
     pub async fn save_state_for_page(
         &self,
         page: &BrowserPage,
     ) -> Result<BrowserState, BrowserError> {
         self.check_page(page)?;
-        let origin = page.storage_context().await?;
-        let local_storage = page.get_local_storage(&origin.storage_key).await?;
-        let mut state = self.save_state().await?;
-        state.origins.push(BrowserOriginState {
-            origin: origin.origin,
-            local_storage,
-        });
-        validate_state_size(&state)?;
+        if page.current_origin().await?.is_none() {
+            return self.save_state().await;
+        }
+        // `storage_context` doubles as the capability probe: an engine without
+        // `Storage.getStorageKeyForFrame` (Obscura v0.2.7) fails here with the
+        // message the MCP fallback recognises, before a page is opened.
+        let context = page.storage_context().await?;
+        let collected = BrowserOriginState {
+            origin: context.origin.clone(),
+            local_storage: page.get_local_storage(&context.storage_key).await?,
+            indexed_db: page.collect_indexed_db().await?,
+        };
+        let mut state = self.save_state_excluding(Some(&context.origin)).await?;
+        state
+            .origins
+            .retain(|origin| origin.origin != collected.origin);
+        state.origins.push(collected);
+        validate_state(&state)?;
         Ok(state)
     }
 
@@ -522,23 +1268,51 @@ impl BrowserClient {
         }
     }
 
+    /// Upstream `context.set_storage_state`: replace cookies and the storage of
+    /// every origin in the file. Every origin is validated before the first
+    /// cookie is cleared, so a malformed file changes nothing.
     pub async fn restore_state(&self, state: &BrowserState) -> Result<(), BrowserError> {
-        if !matches!(state.version, 1 | 2) || (state.version == 1 && !state.origins.is_empty()) {
-            return Err(BrowserError::InvalidArgument(
-                "unsupported browser state version".into(),
-            ));
+        let origins = state::prepare_restore(state)?;
+        self.restore_cookies(state).await?;
+        if origins.is_empty() {
+            return Ok(());
         }
-        validate_state_size(state)?;
-        if !state.origins.is_empty() {
-            return Err(BrowserError::InvalidArgument(
-                "localStorage restore requires the matching active page".into(),
+        self.restore_origins(None, &origins, None).await
+    }
+
+    /// Replace cookies and every origin in the file, using the session's own
+    /// tab for its origin (no second navigation) and local-document pages for
+    /// the rest.
+    ///
+    /// An engine without the CDP storage domains keeps the MCP
+    /// `Runtime.evaluate` fallback: it answers with the `missing storage key`
+    /// protocol error the fallback matches (D-035).
+    pub async fn restore_state_for_page(
+        &self,
+        page: &BrowserPage,
+        state: &BrowserState,
+    ) -> Result<(), BrowserError> {
+        self.check_page(page)?;
+        let origins = state::prepare_restore(state)?;
+        let active = if origins.is_empty() {
+            None
+        } else if self.storage_domains_supported(page).await? {
+            page.storage_context().await.ok()
+        } else {
+            return Err(BrowserError::Protocol(
+                "missing storage key for main frame".into(),
             ));
+        };
+        self.restore_cookies(state).await?;
+        if origins.is_empty() {
+            return Ok(());
         }
-        self.restore_cookies(state).await
+        self.restore_origins(Some(page), &origins, active.as_ref())
+            .await
     }
 
     async fn restore_cookies(&self, state: &BrowserState) -> Result<(), BrowserError> {
-        if state.cookies.len() > 4096 {
+        if state.cookies.len() > MAX_STATE_COOKIES {
             return Err(BrowserError::InvalidArgument(
                 "too many cookies in browser state".into(),
             ));
@@ -561,9 +1335,27 @@ impl BrowserClient {
                 "sourcePort",
                 "partitionKey",
             ] {
-                if let Some(value) = value.get(field) {
-                    cookie.insert(field.to_owned(), value.clone());
+                if let Some(field_value) = value.get(field) {
+                    cookie.insert(field.to_owned(), field_value.clone());
                 }
+            }
+            // Playwright writes the top-level site as a string; accept both
+            // that and the raw CDP object this build used to write.
+            if let Some(partition) = cookie.get("partitionKey") {
+                let top_level = match partition {
+                    Value::String(site) => Some(Value::String(site.clone())),
+                    Value::Object(object) => object.get("topLevelSite").cloned(),
+                    _ => None,
+                };
+                let Some(top_level) = top_level else {
+                    return Err(BrowserError::InvalidArgument(
+                        "invalid cookie partition key in browser state".into(),
+                    ));
+                };
+                cookie.insert(
+                    "partitionKey".to_owned(),
+                    json!({ "topLevelSite": top_level }),
+                );
             }
             if ["name", "value", "domain"]
                 .iter()
@@ -586,57 +1378,104 @@ impl BrowserClient {
         Ok(())
     }
 
-    /// Reject an origin mismatch *before* modifying any cookies or localStorage.
-    pub async fn restore_state_for_page(
+    /// Write every prepared origin's storage, reusing `page` for `active`.
+    async fn restore_origins(
         &self,
-        page: &BrowserPage,
-        state: &BrowserState,
+        page: Option<&BrowserPage>,
+        origins: &[state::RestoreOrigin],
+        active: Option<&StorageContext>,
     ) -> Result<(), BrowserError> {
-        self.check_page(page)?;
-        if !matches!(state.version, 1 | 2) || (state.version == 1 && !state.origins.is_empty()) {
-            return Err(BrowserError::InvalidArgument(
-                "unsupported browser state version".into(),
-            ));
-        }
-        validate_state_size(state)?;
-        if state.origins.len() > 1 {
-            return Err(BrowserError::InvalidArgument(
-                "only one active top-level origin can be restored".into(),
-            ));
-        }
-        let context = if let Some(origin) = state.origins.first() {
-            let current = page.storage_context().await?;
-            if origin.origin != current.origin {
-                return Err(BrowserError::InvalidArgument(
-                    "saved localStorage origin differs from the current page origin".into(),
-                ));
-            }
-            Some(current)
-        } else {
-            None
-        };
-        // Validate storage entries before any destructive CDP operation.
-        if let Some(origin) = state.origins.first() {
-            if origin.local_storage.len() > 4096
-                || origin
-                    .local_storage
-                    .iter()
-                    .any(|entry| entry.name.len() > 65536)
-            {
-                return Err(BrowserError::InvalidArgument(
-                    "localStorage item limit exceeded".into(),
-                ));
+        let mut deferred: Vec<&state::RestoreOrigin> = Vec::with_capacity(origins.len());
+        for origin in origins {
+            match (page, active) {
+                (Some(page), Some(context)) if context.origin == origin.origin => {
+                    page.replace_local_storage(&context.storage_key, &origin.local_storage)
+                        .await?;
+                    page.restore_indexed_db(&origin.indexed_db).await?;
+                }
+                _ => deferred.push(origin),
             }
         }
-        // Cookies may contain HttpOnly credentials. Restore only after origin checks.
-        let mut cookie_state = state.clone();
-        cookie_state.origins.clear();
-        self.restore_state(&cookie_state).await?;
-        if let (Some(origin), Some(context)) = (state.origins.first(), context) {
-            page.replace_local_storage(&context.storage_key, &origin.local_storage)
-                .await?;
+        if deferred.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let scratch = self.storage_page().await?;
+        let outcome: Result<(), BrowserError> = async {
+            for origin in deferred {
+                let key = scratch.visit_origin(&origin.origin).await?;
+                scratch
+                    .replace_local_storage(&key, &origin.local_storage)
+                    .await?;
+                scratch.restore_indexed_db(&origin.indexed_db).await?;
+            }
+            Ok(())
+        }
+        .await;
+        let _ = scratch.close().await;
+        outcome
+    }
+
+    /// Read localStorage and IndexedDB for origins no frame can reach from a
+    /// single document, through one local-document page.
+    async fn read_origins(
+        &self,
+        origins: &[String],
+    ) -> Result<Vec<BrowserOriginState>, BrowserError> {
+        if origins.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scratch = self.storage_page().await?;
+        let outcome: Result<Vec<BrowserOriginState>, BrowserError> = async {
+            let mut collected = Vec::with_capacity(origins.len());
+            for origin in origins {
+                let key = scratch.visit_origin(origin).await?;
+                collected.push(BrowserOriginState {
+                    origin: origin.clone(),
+                    local_storage: scratch.get_local_storage(&key).await?,
+                    indexed_db: scratch.collect_indexed_db().await?,
+                });
+            }
+            Ok(collected)
+        }
+        .await;
+        let _ = scratch.close().await;
+        outcome
+    }
+
+    /// Open a tab whose documents are produced by this process: every request
+    /// is paused, the top-level document of the origin being visited is served
+    /// from memory and everything else is aborted. A state file can therefore
+    /// address an origin no tab shows without one byte leaving the machine
+    /// (D-035 keeps `set_storage_state`'s cross-origin writes but not its
+    /// network traffic).
+    async fn storage_page(&self) -> Result<BrowserPage, BrowserError> {
+        let page = self.open_page(false).await?;
+        if let Err(error) = page.enable_local_documents().await {
+            let _ = page.close().await;
+            return Err(error);
+        }
+        Ok(page)
+    }
+
+    /// Whether this engine implements the CDP storage domain at all. Chrome
+    /// refuses the key of an opaque (`about:blank`) frame, which still proves
+    /// the domain exists; Obscura answers `{}` for every frame.
+    async fn storage_domains_supported(&self, page: &BrowserPage) -> Result<bool, BrowserError> {
+        let frame_id = page.main_frame_id().await?;
+        match page
+            .raw(
+                "Storage.getStorageKeyForFrame",
+                json!({"frameId": frame_id}),
+            )
+            .await
+        {
+            Ok(value) => Ok(value
+                .get("storageKey")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.is_empty())),
+            Err(BrowserError::Protocol(message)) if message.contains("opaque origin") => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn save_state_file(&self, path: impl AsRef<Path>) -> Result<(), BrowserError> {
@@ -667,129 +1506,146 @@ impl BrowserClient {
 
     pub async fn shutdown(mut self) -> Result<(), BrowserError> {
         self.default_page.lock().await.take();
+        // The kill and the profile removal are independent: a client that
+        // connected to an external endpoint owns no child process but can still
+        // own a throwaway profile, and nesting the removal under the child check
+        // left those behind.
         if let Some(mut child) = self.owned_child.take() {
             let _ = child.kill().await;
-            if let Some(profile) = self.owned_profile.take() {
-                // Chrome's renderer and utility subprocesses may still be
-                // releasing files after the browser parent exits. A single
-                // recursive delete can race with their last profile writes.
-                for attempt in 0..10 {
-                    match tokio::fs::remove_dir_all(&profile).await {
-                        Ok(()) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(error)
-                            if (error.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                                || error.kind() == std::io::ErrorKind::PermissionDenied)
-                                && attempt < 9 =>
-                        {
-                            sleep(Duration::from_millis(100)).await;
-                        }
-                        Err(error) => return Err(BrowserError::Io(error.to_string())),
-                    }
-                }
-            }
+        }
+        if let Some(profile) = self.owned_profile.take() {
+            discard_profile(&profile).await;
         }
         Ok(())
     }
 }
 
-fn validate_state_size(state: &BrowserState) -> Result<(), BrowserError> {
-    let length = serde_json::to_vec(state)
-        .map_err(|_| BrowserError::InvalidArgument("invalid browser state".into()))?
-        .len();
-    if length > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
+/// Validate a CDP websocket endpoint (see [`BrowserClient::connect`]).
+pub fn check_cdp_endpoint(endpoint: &str, allowed_hosts: Option<&str>) -> Result<(), BrowserError> {
+    let invalid = |message: &str| Err(BrowserError::InvalidArgument(message.to_owned()));
+    if endpoint
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return invalid("cdp_url must not contain whitespace or control characters");
     }
-    Ok(())
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return invalid("cdp_url must be a ws:// or wss:// URL");
+    };
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return invalid("cdp_url must be a ws:// or wss:// URL");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return invalid("cdp_url must not embed credentials");
+    }
+    let host = match url.host() {
+        Some(url::Host::Domain(name)) => name.to_ascii_lowercase(),
+        Some(url::Host::Ipv4(address)) if address.is_loopback() => return Ok(()),
+        Some(url::Host::Ipv6(address)) if address.is_loopback() => return Ok(()),
+        Some(url::Host::Ipv4(address)) => address.to_string(),
+        Some(url::Host::Ipv6(address)) => address.to_string(),
+        None => return invalid("cdp_url needs a host"),
+    };
+    if host == "localhost" {
+        return Ok(());
+    }
+    let allowed = allowed_hosts.unwrap_or_default().split(',').any(|entry| {
+        let entry = entry.trim().trim_start_matches('[').trim_end_matches(']');
+        !entry.is_empty() && entry.eq_ignore_ascii_case(&host)
+    });
+    if allowed {
+        Ok(())
+    } else {
+        invalid(&format!(
+            "cdp_url host {host} is not loopback; add it to RUSTSCRAPLING_CDP_ALLOWED_HOSTS to allow it"
+        ))
+    }
 }
 
-async fn write_state_file(path: &Path, state: &BrowserState) -> Result<(), BrowserError> {
-    let json = serde_json::to_vec_pretty(state).map_err(|e| BrowserError::Io(e.to_string()))?;
-    if json.len() > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
+/// Playwright's `Cookie` shape. CDP adds `size`, `session`, `priority`,
+/// `sameParty`, `sourceScheme` and `sourcePort`; upstream's `storage_state`
+/// writes none of them, and `partitionKey` is the top-level site as a string
+/// rather than CDP's object.
+fn playwright_cookie(cookie: &Value) -> Value {
+    let mut normalized = serde_json::Map::new();
+    for field in [
+        "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite",
+    ] {
+        if let Some(value) = cookie.get(field) {
+            normalized.insert(field.to_owned(), value.clone());
+        }
     }
-    // create_new is atomic and does not follow a symlink at the destination.
-    // Refuse to overwrite existing state containing session credentials.
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
+    if let Some(top_level_site) = cookie
+        .get("partitionKey")
+        .and_then(|partition| partition.get("topLevelSite"))
+        .and_then(Value::as_str)
     {
-        options.mode(0o600);
+        normalized.insert("partitionKey".to_owned(), json!(top_level_site));
     }
-    let mut file = options
-        .open(path)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    let written = async {
-        file.write_all(&json).await?;
-        file.sync_all().await
-    }
-    .await;
-    if let Err(error) = written {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(BrowserError::Io(error.to_string()));
-    }
-    Ok(())
-}
-
-async fn read_state_file(path: &Path) -> Result<BrowserState, BrowserError> {
-    let metadata = tokio::fs::symlink_metadata(path)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_STATE_BYTES as u64 {
-        return Err(BrowserError::InvalidArgument(
-            "state must be a regular file under 4 MiB".into(),
-        ));
-    }
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_STATE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    if bytes.len() > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
-    }
-    let data: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| BrowserError::InvalidArgument("invalid browser state JSON".into()))?;
-    if data.get("indexedDB").is_some()
-        || data.get("indexed_db").is_some()
-        || data
-            .get("origins")
-            .and_then(Value::as_array)
-            .is_some_and(|origins| {
-                origins.iter().any(|origin| {
-                    origin.get("indexedDB").is_some() || origin.get("indexed_db").is_some()
-                })
-            })
-    {
-        return Err(BrowserError::InvalidArgument(
-            "IndexedDB state is unsupported".into(),
-        ));
-    }
-    serde_json::from_value(data)
-        .map_err(|_| BrowserError::InvalidArgument("invalid browser state JSON".into()))
+    Value::Object(normalized)
 }
 
 impl Drop for BrowserClient {
     fn drop(&mut self) {
+        self.origin_tracker.abort();
         if let Some(child) = &mut self.owned_child {
             let _ = child.start_kill();
         }
+        // An abandoned client still owns a throwaway profile. Chrome's helper
+        // processes release the files shortly after the parent dies, so retry
+        // briefly instead of leaking a rustscrapling-cdp-* directory.
+        if let Some(profile) = self.owned_profile.take() {
+            remove_profile_blocking(&profile);
+        }
     }
+}
+
+/// A launch that never produced a client has no owner, so it cannot rely on
+/// `Drop`; it deletes the profile with the same patience and then renames what
+/// is left, which is what stopped failed launches from accumulating.
+async fn discard_profile(profile: &Path) {
+    for attempt in 0..30 {
+        match tokio::fs::remove_dir_all(profile).await {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 29 => sleep(Duration::from_millis(100)).await,
+            Err(_) => break,
+        }
+    }
+    let _ = tokio::fs::rename(profile, abandoned_name(profile)).await;
+}
+
+/// Chrome's renderer and utility processes release profile files well after
+/// the browser process is reaped, so a short fixed budget left roughly a
+/// quarter of one-shot clients behind. Three seconds of 100 ms attempts covers
+/// the observed latency; anything still stuck is renamed so the daemon sweep
+/// can collect it later instead of being mistaken for a live profile.
+fn remove_profile_blocking(profile: &Path) {
+    for attempt in 0..30 {
+        match std::fs::remove_dir_all(profile) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 29 => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs::rename(profile, abandoned_name(profile));
+}
+
+/// Marks a profile that outlived its owner, so the sweep can remove it without
+/// waiting for the six-hour staleness window.
+fn abandoned_name(profile: &Path) -> std::path::PathBuf {
+    let mut name = profile.file_name().unwrap_or_default().to_os_string();
+    name.push(".abandoned");
+    profile.with_file_name(name)
 }
 
 pub struct BrowserPage {
     connection: Arc<Connection>,
     target_id: String,
+    main_frame: String,
+    monitor: Arc<actions::PageMonitor>,
+    _monitor_guard: actions::MonitorGuard,
     session_id: String,
     events: Mutex<tokio::sync::broadcast::Receiver<CdpEvent>>,
     network: Mutex<NetworkCapture>,
@@ -801,9 +1657,87 @@ struct StorageContext {
     storage_key: String,
 }
 
+/// How much CDP interception one page has done.
+///
+/// `Fetch.enable` is only sent for a resource block (upstream
+/// `disable_resources`) or for proxy credentials. Chrome refuses an empty
+/// pattern list together with `handleAuthRequests` ("Can't specify empty
+/// patterns with handleAuth set", measured in CI), so a credential makes the
+/// domain pause every request and the page monitor continue it — the cost
+/// Playwright pays too. `requests_paused` measures that cost, and
+/// `auth_challenges`/`credentials_provided` prove the hook ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterceptionCounts {
+    /// `Fetch.authRequired` events seen.
+    pub auth_challenges: u64,
+    /// Of those, the ones answered with the launch's proxy credentials.
+    pub credentials_provided: u64,
+    /// `Fetch.requestPaused` events seen.
+    pub requests_paused: u64,
+}
+
 impl BrowserPage {
     pub fn target_id(&self) -> &str {
         &self.target_id
+    }
+
+    /// Interception counters for this page (D-027 measurement and the proxy
+    /// auth regression test).
+    pub fn interception_counts(&self) -> InterceptionCounts {
+        let state = self.monitor.lock();
+        InterceptionCounts {
+            auth_challenges: state.auth_challenges,
+            credentials_provided: state.credentials_provided,
+            requests_paused: state.requests_paused,
+        }
+    }
+
+    /// Answer proxy authentication challenges with `auth`
+    /// (upstream Playwright's `proxy.username`/`password`).
+    ///
+    /// The credentials stay in this process: they reach Chrome only inside the
+    /// `Fetch.continueWithAuth` response to a challenge the proxy itself sent.
+    pub async fn enable_proxy_auth(&self, auth: ProxyAuth) -> Result<(), BrowserError> {
+        self.monitor.lock().proxy_auth = Some(auth);
+        self.sync_fetch_interception().await
+    }
+
+    /// One `Fetch.enable` for both interception users, so neither can reset
+    /// the other's state: `Fetch.enable` replaces the pattern list and the
+    /// `handleAuthRequests` flag wholesale, and `Fetch.disable` clears both.
+    pub(crate) async fn sync_fetch_interception(&self) -> Result<(), BrowserError> {
+        let (block, auth, local, was_enabled) = {
+            let state = self.monitor.lock();
+            (
+                state.block_paused_requests,
+                state.proxy_auth.is_some(),
+                state.local_documents,
+                state.fetch_enabled,
+            )
+        };
+        if !block && !auth && !local {
+            if !was_enabled {
+                return Ok(());
+            }
+            self.raw("Fetch.disable", json!({})).await?;
+            self.monitor.lock().fetch_enabled = false;
+            return Ok(());
+        }
+        // Chrome refuses an empty pattern list while `handleAuthRequests` is
+        // set ("Can't specify empty patterns with handleAuth set"), so the
+        // domain has to pause every request and the page monitor continues
+        // each one; Playwright enables the same pattern for auth. The paused
+        // requests are counted (`requests_paused`) rather than hidden.
+        self.raw(
+            "Fetch.enable",
+            json!({
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": auth,
+            }),
+        )
+        .await?;
+        self.monitor.lock().fetch_enabled = true;
+        Ok(())
     }
 
     async fn raw(&self, method: &str, params: Value) -> Result<Value, BrowserError> {
@@ -812,11 +1746,61 @@ impl BrowserPage {
             .await
     }
 
+    /// A command that may legitimately take longer than the transport default.
+    /// `Page.navigate` is synchronous on some CDP servers (Obscura resolves the
+    /// document before replying), so the caller's navigation budget must reach
+    /// the transport; a fixed 20 s cut would abort a 30 s navigation.
+    async fn raw_within(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        self.connection
+            .send_with_timeout(method, params, Some(&self.session_id), timeout)
+            .await
+    }
+
+    /// `document.readyState` with Runtime left disabled (D-007), for servers
+    /// that report the commit but never emit the main frame's `load`.
+    async fn ready_state(&self) -> Option<String> {
+        let value = self
+            .raw(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.readyState",
+                    "returnByValue": true,
+                    "awaitPromise": false
+                }),
+            )
+            .await
+            .ok()?;
+        if value.get("exceptionDetails").is_some() {
+            return None;
+        }
+        value
+            .pointer("/result/value")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
     /// Navigate without injecting JavaScript or enabling Runtime.
     pub async fn navigate(
         &self,
         url: &str,
         navigation_timeout: Duration,
+    ) -> Result<(), BrowserError> {
+        self.navigate_with_referrer(url, navigation_timeout, None)
+            .await
+    }
+
+    /// [`Self::navigate`] with an explicit `Referer` (upstream
+    /// `google_search=True` uses `https://www.google.com/`).
+    pub async fn navigate_with_referrer(
+        &self,
+        url: &str,
+        navigation_timeout: Duration,
+        referrer: Option<&str>,
     ) -> Result<(), BrowserError> {
         let parsed =
             url::Url::parse(url).map_err(|e| BrowserError::InvalidArgument(e.to_string()))?;
@@ -828,41 +1812,224 @@ impl BrowserPage {
                 "unsupported navigation URL scheme".into(),
             ));
         }
-        // A navigation timeout is a single deadline for both the CDP command
-        // acknowledgment and the subsequent load events. Otherwise a stalled
-        // Page.navigate can spend the transport's full fixed timeout before
-        // the configured navigation timeout even starts.
+        // Upstream `StealthyFetcher.fetch` retries the whole navigation up to
+        // `retries` (3) times when `page.goto` raises, so one timeout on the
+        // load event is not the end of a fetch. A *load* timeout after the
+        // document committed is the common cold-cache case (a tracker request
+        // keeps the event pending); retrying once on the same tab lets the
+        // cached navigation finish, which is what upstream's second attempt
+        // does. Two attempts also stay inside the corpus' per-URL budget.
+        let mut attempt = 0;
+        loop {
+            match self.navigate_once(url, navigation_timeout, referrer).await {
+                Ok(()) => return Ok(()),
+                Err(BrowserError::Timeout(command))
+                    if command == "Page.loadEventFired" && attempt == 0 =>
+                {
+                    attempt += 1;
+                    // Upstream `retry_delay` (1 s). Stop the stuck load first so
+                    // the next Page.navigate is not rejected as ERR_ABORTED.
+                    let _ = self.raw("Page.stopLoading", json!({})).await;
+                    sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// One navigation attempt. Each attempt owns a fresh deadline for the
+    /// command acknowledgment and the subsequent load events; otherwise a
+    /// stalled Page.navigate can spend the transport's full fixed timeout
+    /// before the configured navigation timeout even starts.
+    async fn navigate_once(
+        &self,
+        url: &str,
+        navigation_timeout: Duration,
+        referrer: Option<&str>,
+    ) -> Result<(), BrowserError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(navigation_timeout)
             .ok_or_else(|| BrowserError::InvalidArgument("navigation timeout too large".into()))?;
-        self.network.lock().await.clear();
+        {
+            let mut capture = self.network.lock().await;
+            capture.clear();
+            capture.navigation_url = Some(redact_network_url(url));
+        }
         let mut receiver = self.events.lock().await;
         while receiver.try_recv().is_ok() {} // discard prior-page events
-        let result =
-            tokio::time::timeout_at(deadline, self.raw("Page.navigate", json!({"url":url})))
-                .await
-                .map_err(|_| BrowserError::Timeout("Page.navigate".into()))??;
+        let mut params = json!({ "url": url });
+        if let Some(referrer) = referrer {
+            // As Playwright does, send the referrer verbatim even on
+            // HTTPS -> HTTP navigations.
+            params["referrer"] = referrer.into();
+            params["referrerPolicy"] = "unsafeUrl".into();
+        }
+        let navigate = self.raw_within(
+            "Page.navigate",
+            params,
+            navigation_command_budget(navigation_timeout),
+        );
+        tokio::pin!(navigate);
+        // A slow navigation acknowledgment must not stop event consumption:
+        // an ad-heavy page can emit more events than the broadcast buffer
+        // holds while the command is pending, and the oldest one is the
+        // navigation's own Document response.
+        let result = tokio::time::timeout_at(deadline, async {
+            loop {
+                tokio::select! {
+                    response = &mut navigate => break response,
+                    event = receiver.recv() => match event {
+                        Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
+                            self.observe_network(&event).await;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Err(BrowserError::Disconnected),
+                    },
+                }
+            }
+        })
+        .await
+        .map_err(|_| BrowserError::Timeout("Page.navigate".into()))??;
         if let Some(error) = result.get("errorText").and_then(Value::as_str) {
             return Err(BrowserError::Protocol(error.into()));
         }
+        // `Page.loadEventFired` carries no frame or loader identity. Matching
+        // only `parentId` let the new tab's own about:blank commit (or a late
+        // old-document load event) satisfy the wait, so the caller read a
+        // half-parsed document and could miss the navigation's
+        // Network.responseReceived. Correlate with the loader Page.navigate
+        // reported: the commit is the frameNavigated whose loaderId matches.
+        // An empty loader id means the document was served by a worker; it
+        // cannot identify the commit, so fall back to the frame event.
+        let expected_loader = result
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .filter(|loader| !loader.is_empty())
+            .map(str::to_owned);
         let wait = async {
-            let mut main_frame_navigated = false;
+            let mut committed = false;
+            let mut saw_lifecycle = false;
+            // A bare load event after a lifecycle-enabled commit may come from
+            // a subframe. Wait for the main frame's lifecycle "load"; if this
+            // browser emits lifecycle events but no "load", accept the bare
+            // event after a bounded grace so a minimal CDP server still works.
+            let mut fallback: Option<tokio::time::Instant> = None;
+            // A committed document whose main-frame `load` never arrives still
+            // has a readable DOM once the parser ended. `document.readyState`
+            // is polled from the commit onward (Runtime stays disabled, D-007):
+            // "complete" ends the wait, "interactive" twice confirms that the
+            // deferred scripts have run. The navigation deadline is unchanged,
+            // so a document stuck in "loading" still times out.
+            let mut ready_poll: Option<tokio::time::Instant> = None;
+            let mut saw_interactive = false;
             loop {
-                match receiver.recv().await {
-                    Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
-                        if event.method == "Page.frameNavigated"
-                            && event.params.pointer("/frame/parentId").is_none()
+                let received = {
+                    let recv = receiver.recv();
+                    tokio::pin!(recv);
+                    let wake = match (fallback, ready_poll) {
+                        (Some(grace), Some(poll)) => Some(grace.min(poll)),
+                        (grace, poll) => grace.or(poll),
+                    };
+                    match wake {
+                        Some(at) => tokio::select! {
+                            result = &mut recv => Some(result),
+                            _ = tokio::time::sleep_until(at) => None,
+                        },
+                        None => Some(recv.await),
+                    }
+                };
+                let Some(received) = received else {
+                    let now = tokio::time::Instant::now();
+                    if ready_poll.is_some_and(|at| at <= now) {
+                        let state = self.ready_state().await;
+                        if state.as_deref() == Some("complete")
+                            || (saw_interactive && state.as_deref() == Some("interactive"))
                         {
-                            main_frame_navigated = true;
-                        }
-                        if event.method == "Page.navigatedWithinDocument" {
                             return Ok(());
                         }
-                        if event.method == "Page.loadEventFired" && main_frame_navigated {
-                            return Ok(());
+                        saw_interactive = state.as_deref() == Some("interactive");
+                        ready_poll = Some(now + READY_POLL_INTERVAL);
+                        continue;
+                    }
+                    // The lifecycle grace expired: this server emits only the
+                    // bare load event, which is its completion signal.
+                    return Ok(());
+                };
+                match received {
+                    Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
+                        match event.method.as_str() {
+                            "Page.frameNavigated" => {
+                                let frame = event.params.get("frame");
+                                let loader = frame
+                                    .and_then(|frame| frame.get("loaderId"))
+                                    .and_then(Value::as_str);
+                                let same_loader = match (expected_loader.as_deref(), loader) {
+                                    (Some(expected), Some(actual)) => expected == actual,
+                                    // Browsers that omit loader ids (and mock
+                                    // CDP servers) keep the old behaviour.
+                                    _ => true,
+                                };
+                                if same_loader && event.params.pointer("/frame/parentId").is_none()
+                                {
+                                    committed = true;
+                                    ready_poll.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + READY_LOAD_GRACE
+                                    });
+                                }
+                            }
+                            "Page.lifecycleEvent" => {
+                                let frame = event.params.get("frameId").and_then(Value::as_str);
+                                let loader = event.params.get("loaderId").and_then(Value::as_str);
+                                let name = event
+                                    .params
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                // Only the document we navigated to can report
+                                // its load; a stale about:blank lifecycle event
+                                // belongs to a different loader.
+                                let same_loader = match (expected_loader.as_deref(), loader) {
+                                    (Some(expected), Some(actual)) => expected == actual,
+                                    _ => true,
+                                };
+                                if same_loader && frame == Some(self.main_frame.as_str()) {
+                                    saw_lifecycle = true;
+                                    // Some CDP servers report the navigation's
+                                    // loader id on the lifecycle stream but a
+                                    // different one on `frameNavigated`
+                                    // (Obscura on a Cloudflare challenge page).
+                                    // The loader-matched main-frame `commit`
+                                    // is the commit just as much as the frame
+                                    // event; without it the whole wait hung
+                                    // until the deadline on such pages.
+                                    if matches!(name, "commit" | "DOMContentLoaded") {
+                                        committed = true;
+                                        ready_poll.get_or_insert_with(|| {
+                                            tokio::time::Instant::now() + READY_LOAD_GRACE
+                                        });
+                                    }
+                                    if committed && name == "load" {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            "Page.navigatedWithinDocument" => return Ok(()),
+                            "Page.loadEventFired" if committed => {
+                                if !saw_lifecycle {
+                                    return Ok(());
+                                }
+                                fallback.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + Duration::from_millis(300)
+                                });
+                            }
+                            _ => {}
                         }
                         self.observe_network(&event).await;
                     }
+                    // The transport drops high-volume events it does not use
+                    // (Network.dataReceived and *ExtraInfo), so a lag here
+                    // means a genuinely overloaded tab. It cannot be replayed;
+                    // the loader-matched commit above still bounds the wait.
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return Err(BrowserError::Disconnected),
                 }
@@ -871,6 +2038,37 @@ impl BrowserPage {
         tokio::time::timeout_at(deadline, wait)
             .await
             .map_err(|_| BrowserError::Timeout("Page.loadEventFired".into()))??;
+        // Late XHR/fetch responses often render the body after the load event
+        // (single-page apps). Upstream's Playwright overhead gives those a
+        // moment before page.content(); waiting for a short quiet period makes
+        // the same document available without holding ads open indefinitely.
+        const SETTLE_QUIET: Duration = Duration::from_millis(50);
+        const SETTLE_MAX: Duration = Duration::from_millis(500);
+        let mut quiet_until = tokio::time::Instant::now() + SETTLE_QUIET;
+        let settle_deadline = tokio::time::Instant::now() + SETTLE_MAX;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= settle_deadline {
+                break;
+            }
+            let wait_until = quiet_until.min(settle_deadline);
+            match tokio::time::timeout_at(wait_until, receiver.recv()).await {
+                Ok(Ok(event)) if event.session_id.as_deref() == Some(&self.session_id) => {
+                    if matches!(
+                        event.method.as_str(),
+                        "Network.requestWillBeSent"
+                            | "Network.responseReceived"
+                            | "Network.loadingFinished"
+                            | "Network.loadingFailed"
+                    ) {
+                        quiet_until = tokio::time::Instant::now() + SETTLE_QUIET;
+                    }
+                    self.observe_network(&event).await;
+                }
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
         while let Ok(event) = receiver.try_recv() {
             self.observe_network(&event).await;
         }
@@ -880,6 +2078,32 @@ impl BrowserPage {
     /// HTML source via DOM.getDocument/getOuterHTML, including open Shadow
     /// DOM where the browser protocol supports includeShadowDOM.
     pub async fn source(&self) -> Result<String, BrowserError> {
+        self.source_with_shadow(true).await
+    }
+
+    /// Document HTML; `include_shadow` serializes open shadow roots as
+    /// declarative `<template shadowrootmode>` (upstream `pierce_shadow`).
+    pub async fn source_with_shadow(&self, include_shadow: bool) -> Result<String, BrowserError> {
+        // DOM node ids belong to one document. A page that replaces its document
+        // between DOM.getDocument and DOM.getOuterHTML (a client-side redirect
+        // right after load, as ocw.mit.edu does) invalidates the root id. That is
+        // a race, not a fetch failure: resolve the new root and read again.
+        let mut attempt = 0;
+        loop {
+            match self.outer_html_once(include_shadow).await {
+                Ok(html) => return Ok(html),
+                Err(BrowserError::Protocol(message))
+                    if attempt < 2 && is_stale_node_error(&message) =>
+                {
+                    attempt += 1;
+                    sleep(Duration::from_millis(50 * attempt)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn outer_html_once(&self, include_shadow: bool) -> Result<String, BrowserError> {
         let document = self
             .connection
             .send_typed(
@@ -895,7 +2119,7 @@ impl BrowserPage {
             .send_typed(
                 dom::GetOuterHtmlParams::builder()
                     .node_id(document.root.node_id)
-                    .include_shadow_dom(true)
+                    .include_shadow_dom(include_shadow)
                     .build(),
                 Some(&self.session_id),
             )
@@ -1094,9 +2318,12 @@ impl BrowserPage {
         Ok(())
     }
 
-    /// Resolve the first-party storage key from the *current page session*.
-    /// The server-supplied state origin is never passed as a CDP storage target.
-    async fn storage_context(&self) -> Result<StorageContext, BrowserError> {
+    /// The main frame's canonical HTTP(S) origin and CDP frame id, or `None`
+    /// for a document without one (`about:blank`, `file:`, `data:`).
+    ///
+    /// `securityOrigin` is cross-checked so a frame cannot claim an origin it
+    /// does not have; the server-supplied state origin is never trusted.
+    async fn current_origin(&self) -> Result<Option<(String, String)>, BrowserError> {
         let tree = self.raw("Page.getFrameTree", json!({})).await?;
         let frame = tree
             .pointer("/frameTree/frame")
@@ -1105,12 +2332,16 @@ impl BrowserPage {
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| BrowserError::Protocol("missing main frame URL".into()))?;
-        let parsed = url::Url::parse(url)
-            .map_err(|_| BrowserError::InvalidArgument("invalid main frame URL".into()))?;
+        let frame_id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::Protocol("missing main frame ID".into()))?;
+        // `about:blank` parses as a URL but has an opaque origin.
+        let Ok(parsed) = url::Url::parse(url) else {
+            return Ok(None);
+        };
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(BrowserError::InvalidArgument(
-                "localStorage requires an HTTP(S) top-level page".into(),
-            ));
+            return Ok(None);
         }
         let origin = parsed.origin().ascii_serialization();
         if frame
@@ -1122,22 +2353,114 @@ impl BrowserPage {
                 "main frame security origin mismatch".into(),
             ));
         }
-        let frame_id = frame
-            .get("id")
+        Ok(Some((origin, frame_id.to_owned())))
+    }
+
+    /// The main frame id from the frame tree (the target id on real Chrome,
+    /// but a mock or a remote server may report another one).
+    async fn main_frame_id(&self) -> Result<String, BrowserError> {
+        let tree = self.raw("Page.getFrameTree", json!({})).await?;
+        tree.pointer("/frameTree/frame/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| BrowserError::Protocol("missing main frame ID".into()))?;
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Protocol("missing main frame ID".into()))
+    }
+
+    /// Resolve the first-party storage key for one frame.
+    async fn storage_key(&self, frame_id: &str) -> Result<String, BrowserError> {
         let key_response = self
             .raw("Storage.getStorageKeyForFrame", json!({"frameId":frame_id}))
             .await?;
-        let storage_key = key_response
+        key_response
             .get("storageKey")
             .and_then(Value::as_str)
             .filter(|key| !key.is_empty() && key.len() <= 4096)
-            .ok_or_else(|| BrowserError::Protocol("missing storage key for main frame".into()))?;
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Protocol("missing storage key for main frame".into()))
+    }
+
+    /// Resolve the first-party storage key from the *current page session*.
+    /// The server-supplied state origin is never passed as a CDP storage target.
+    async fn storage_context(&self) -> Result<StorageContext, BrowserError> {
+        let Some((origin, frame_id)) = self.current_origin().await? else {
+            return Err(BrowserError::InvalidArgument(
+                "localStorage requires an HTTP(S) top-level page".into(),
+            ));
+        };
+        let storage_key = self.storage_key(&frame_id).await?;
         Ok(StorageContext {
             origin,
-            storage_key: storage_key.to_owned(),
+            storage_key,
         })
+    }
+
+    /// Serve this page's documents from memory instead of the network: only
+    /// the top-level document of the origin being visited is fulfilled and
+    /// every other request is aborted (see `BrowserClient::storage_page`).
+    async fn enable_local_documents(&self) -> Result<(), BrowserError> {
+        self.monitor.lock().local_documents = true;
+        self.sync_fetch_interception().await
+    }
+
+    /// Navigate to `origin` through the local-document hook and return the
+    /// committed document's storage key.
+    async fn visit_origin(&self, origin: &str) -> Result<String, BrowserError> {
+        self.monitor.lock().local_origin = Some(origin.to_owned());
+        let outcome: Result<String, BrowserError> = async {
+            self.navigate(&format!("{origin}/"), LOCAL_DOCUMENT_TIMEOUT)
+                .await?;
+            match self.current_origin().await? {
+                Some((current, frame_id)) if current == origin => self.storage_key(&frame_id).await,
+                Some((current, _)) => Err(BrowserError::Protocol(format!(
+                    "local document committed at {current} instead of {origin}"
+                ))),
+                None => Err(BrowserError::Protocol(
+                    "local document has no HTTP(S) origin".into(),
+                )),
+            }
+        }
+        .await;
+        self.monitor.lock().local_origin = None;
+        outcome
+    }
+
+    /// This origin's IndexedDB in Playwright's shape.
+    ///
+    /// Chrome's experimental CDP `IndexedDB` domain can enumerate a database
+    /// (`requestDatabaseNames`/`requestDatabase`/`requestData`) but has no
+    /// command that writes a record, and `requestData` hands back
+    /// `Runtime.RemoteObject` values. Collection and restore therefore both run
+    /// through the page's own IndexedDB API, which is also what Playwright's
+    /// injected storage script does.
+    async fn collect_indexed_db(&self) -> Result<Vec<Value>, BrowserError> {
+        let value = self
+            .evaluate_expression(state::INDEXED_DB_COLLECT_SCRIPT, None, true)
+            .await?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(BrowserError::InvalidArgument(error.to_owned()));
+        }
+        let databases = value
+            .get("databases")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                BrowserError::Protocol("IndexedDB collector returned no databases".into())
+            })?;
+        Ok(databases.clone())
+    }
+
+    /// Replace this origin's IndexedDB with Playwright's snapshot.
+    async fn restore_indexed_db(&self, databases: &[Value]) -> Result<(), BrowserError> {
+        if databases.is_empty() {
+            return Ok(());
+        }
+        let payload = Value::Array(databases.to_vec());
+        let outcome = self
+            .evaluate_expression(state::INDEXED_DB_RESTORE_SCRIPT, Some(&payload), true)
+            .await?;
+        match outcome.as_str() {
+            None => Ok(()),
+            Some(message) => Err(BrowserError::InvalidArgument(message.to_owned())),
+        }
     }
 
     async fn get_local_storage(&self, key: &str) -> Result<Vec<LocalStorageItem>, BrowserError> {
@@ -1152,7 +2475,7 @@ impl BrowserPage {
             .get("entries")
             .and_then(Value::as_array)
             .ok_or_else(|| BrowserError::Protocol("DOMStorage returned no entries array".into()))?;
-        if entries.len() > 4096 {
+        if entries.len() > MAX_LOCAL_STORAGE_ITEMS {
             return Err(BrowserError::InvalidArgument(
                 "too many localStorage items".into(),
             ));
@@ -1279,12 +2602,72 @@ impl BrowserPage {
                 self.network.lock().await.store_body(&id, body);
             }
         }
+        // Chrome omits `request.postData` for streams and large uploads and
+        // flags them with `hasPostData`. Upstream's Playwright request always
+        // carries the buffer, so ask CDP for it; a transport that does not
+        // implement the command simply leaves the body absent.
+        let pending = self.network.lock().await.take_pending_request_bodies();
+        for id in pending {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let content_type = self.network.lock().await.request_content_type(&id);
+            let result = self
+                .connection
+                .send_with_timeout(
+                    "Network.getRequestPostData",
+                    json!({"requestId":id}),
+                    Some(&self.session_id),
+                    remaining,
+                )
+                .await;
+            let Ok(response) = result else {
+                continue;
+            };
+            let Some(raw) = response
+                .get("postData")
+                .and_then(Value::as_str)
+                .filter(|body| body.len() <= MAX_NETWORK_BODY_BYTES)
+            else {
+                continue;
+            };
+            if let Some(body) = sanitized_request_body(raw, content_type.as_deref()) {
+                self.network.lock().await.store_request_body(&id, body);
+            }
+        }
     }
 
     /// Snapshot of a page's bounded network history, including captured API bodies.
     pub async fn network_records(&self) -> Vec<NetworkRecord> {
         self.refresh_network().await;
         self.network.lock().await.records.iter().cloned().collect()
+    }
+
+    /// Upstream `max_recorded_requests` (`_network.py` `NetworkRecorder`): how
+    /// many responses this page keeps. Upstream rejects a value below 1 with
+    /// `ValueError("max_requests must be greater than zero.")`; the port answers
+    /// with a typed `InvalidArgument` and leaves the ring unchanged.
+    pub async fn set_max_recorded_requests(
+        &self,
+        max_recorded_requests: usize,
+    ) -> Result<(), BrowserError> {
+        if max_recorded_requests == 0 {
+            return Err(BrowserError::InvalidArgument(
+                "max_recorded_requests must be greater than zero".into(),
+            ));
+        }
+        let mut capture = self.network.lock().await;
+        capture.max_records = max_recorded_requests;
+        while capture.records.len() > max_recorded_requests {
+            capture.evict_oldest();
+        }
+        Ok(())
+    }
+
+    /// The ring capacity in force, for callers that report the recording range.
+    pub async fn max_recorded_requests(&self) -> usize {
+        self.network.lock().await.max_records
     }
 
     /// Search captured textual API response bodies (case-sensitive).
@@ -1305,12 +2688,38 @@ impl BrowserPage {
     }
 
     /// Preserve the existing take-and-clear contract for BrowserClient and MCP.
+    /// The bounded ring can evict the navigation's Document response under a
+    /// burst of subresources, but MCP derives the HTTP status from this list.
+    /// Put the separately held documents first (the caller's default filters
+    /// start after them), with the oldest navigation document last so the
+    /// reverse status scan sees it before later iframe documents.
     pub async fn take_network(&self) -> Vec<NetworkRecord> {
+        let (mut records, documents) = self.take_network_and_documents().await;
+        let document_ids: HashSet<String> = documents
+            .iter()
+            .filter_map(|record| record.request_id.clone())
+            .collect();
+        records.retain(|record| {
+            record
+                .request_id
+                .as_deref()
+                .is_none_or(|id| !document_ids.contains(id))
+        });
+        let mut merged: Vec<NetworkRecord> = documents.into_iter().rev().collect();
+        merged.extend(records);
+        merged
+    }
+
+    /// Take the bounded ring together with the navigation's document responses,
+    /// in a single lock so a late `Network.responseReceived` cannot land between
+    /// the two reads.
+    async fn take_network_and_documents(&self) -> (Vec<NetworkRecord>, Vec<NetworkRecord>) {
         self.refresh_network().await;
         let mut state = self.network.lock().await;
         let records = state.records.drain(..).collect();
+        let documents = state.documents.drain(..).collect();
         state.clear();
-        records
+        (records, documents)
     }
 
     /// Explicit JavaScript evaluation, never called from `get`/`source`.
@@ -1379,7 +2788,22 @@ impl BrowserPage {
             args["captureBeyondViewport"] = json!(true);
             args["clip"] = json!({"x":0,"y":0,"width":width,"height":height,"scale":1});
         }
-        let response = self.raw("Page.captureScreenshot", args).await?;
+        self.capture_screenshot(args).await
+    }
+
+    /// Run `Page.captureScreenshot` and validate the encoded result size.
+    pub(crate) async fn capture_screenshot(&self, args: Value) -> Result<String, BrowserError> {
+        // Large viewports on a busy host can exceed the transport's 20 s
+        // default; callers bound the operation with the tool's own timeout.
+        let response = self
+            .connection
+            .send_with_timeout(
+                "Page.captureScreenshot",
+                args,
+                Some(&self.session_id),
+                Duration::from_secs(120),
+            )
+            .await?;
         let encoded = response
             .get("data")
             .and_then(Value::as_str)
@@ -1410,15 +2834,31 @@ impl BrowserPage {
     }
 }
 
+/// First `document.readyState` probe after the document committed. A browser
+/// that emits lifecycle `load` does so well inside this window, so the normal
+/// path never pays for a probe.
+const READY_LOAD_GRACE: Duration = Duration::from_millis(750);
+
+/// Spacing between readiness probes while the main-frame `load` is missing.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Slack after the caller's navigation deadline before the transport gives up
+/// on the command itself. The caller's deadline stays authoritative; this only
+/// stops the transport's fixed 20 s from cutting a longer configured budget.
+const NAVIGATION_COMMAND_GRACE: Duration = Duration::from_secs(5);
+
+fn navigation_command_budget(navigation_timeout: Duration) -> Duration {
+    navigation_timeout.saturating_add(NAVIGATION_COMMAND_GRACE)
+}
+
 fn record_network(event: &CdpEvent) -> NetworkRecord {
     let response = event.params.get("response").unwrap_or(&Value::Null);
     let request = event.params.get("request").unwrap_or(&Value::Null);
-    let url = response
+    let raw_url = response
         .get("url")
         .or_else(|| request.get("url"))
-        .and_then(Value::as_str)
-        .map(redact_network_url)
-        .unwrap_or_default();
+        .and_then(Value::as_str);
+    let url = raw_url.map(redact_network_url).unwrap_or_default();
     let status = response
         .get("status")
         .and_then(Value::as_f64)
@@ -1445,9 +2885,13 @@ fn record_network(event: &CdpEvent) -> NetworkRecord {
         })
         .unwrap_or_default();
     NetworkRecord {
+        method: None,
         url,
         status,
         headers,
+        request_headers: BTreeMap::new(),
+        request_body: None,
+        filter_url: raw_url.and_then(filter_only_url),
         resource_type: event
             .params
             .get("type")
@@ -1472,6 +2916,151 @@ fn record_network(event: &CdpEvent) -> NetworkRecord {
             .map(str::to_owned),
         body: None,
     }
+}
+
+/// Request header names that never carry a credential. Upstream returns
+/// `request.all_headers()` in full; every name outside this list is dropped
+/// instead of shown, because an unknown name (`X-Api-Key`) can carry one.
+const RECORDED_REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "connection",
+    "content-length",
+    "content-type",
+    "dnt",
+    "origin",
+    "pragma",
+    "priority",
+    "referer",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "x-requested-with",
+];
+
+/// Request-side headers, allow-listed by name and redacted by value.
+/// `Referer` goes through the same redaction as a recorded URL, since it can
+/// carry a query string with a token in it.
+fn sanitized_request_headers(headers: Option<&Value>) -> BTreeMap<String, String> {
+    let Some(headers) = headers.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            let allowed = RECORDED_REQUEST_HEADERS.contains(&lower.as_str())
+                || lower.starts_with("sec-ch-ua")
+                || lower.starts_with("sec-fetch-")
+                || lower == "sec-gpc";
+            if !allowed {
+                return None;
+            }
+            let value = value.as_str().filter(|value| value.len() <= 256)?;
+            let value = if lower == "referer" {
+                redact_network_url(value)
+            } else if credential_marker(value) {
+                "[REDACTED]".to_owned()
+            } else {
+                value.to_owned()
+            };
+            Some((name.clone(), value))
+        })
+        .collect()
+}
+
+fn request_content_type(headers: Option<&Value>) -> Option<String> {
+    headers
+        .and_then(Value::as_object)?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, value)| value.as_str())
+        .map(|value| value.to_ascii_lowercase())
+}
+
+/// Values that look like a credential are never shown. The markers mirror the
+/// ones the response-body scrubber treats as secrets.
+fn credential_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "bearer ",
+        "basic ",
+        "authorization:",
+        "set-cookie",
+        "password",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "session=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Upstream `ResponseFactory._text_content`: only bodies that can be shown as
+/// text are recorded at all.
+fn is_text_content_type(content_type: &str) -> bool {
+    let value = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    value.starts_with("text/")
+        || value.ends_with("+json")
+        || value.ends_with("+xml")
+        || matches!(
+            value.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/graphql"
+                | "application/x-www-form-urlencoded"
+        )
+}
+
+/// Upstream keeps `request.post_data_buffer` as raw bytes. Rust stores text, so
+/// the same rules as a captured response body apply: only text content types,
+/// bounded size, credential fields redacted.
+fn sanitized_request_body(raw: &str, content_type: Option<&str>) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_NETWORK_BODY_BYTES {
+        return None;
+    }
+    let content_type = content_type?.to_ascii_lowercase();
+    if !is_text_content_type(&content_type) {
+        return None;
+    }
+    let body = if content_type.contains("json") {
+        let mut parsed: Value = serde_json::from_str(raw).ok()?;
+        redact_json_values(&mut parsed);
+        serde_json::to_string(&parsed).ok()?
+    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+        redacted_form_body(raw)
+    } else if credential_marker(raw) {
+        // Plain text cannot be field-redacted safely; drop it whole.
+        return None;
+    } else {
+        raw.to_owned()
+    };
+    (body.len() <= MAX_NETWORK_BODY_BYTES).then_some(body)
+}
+
+/// Form fields are redacted by name and by value: a field whose name looks
+/// like a credential, or whose value does, loses its value and nothing else.
+fn redacted_form_body(raw: &str) -> String {
+    let mut pairs = Vec::new();
+    for pair in raw.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if is_sensitive_json_key(name) || credential_marker(value) {
+            pairs.push(format!("{name}=[REDACTED]"));
+        } else {
+            pairs.push(pair.to_owned());
+        }
+    }
+    pairs.join("&")
 }
 
 fn redact_network_url(raw: &str) -> String {
@@ -1646,16 +3235,45 @@ fn sanitized_api_body(raw: &str, mime_type: Option<&str>) -> Option<String> {
     }
 }
 
+/// True when a DOM command named a node from a document that has since been
+/// replaced. Only this specific race is retried; other protocol errors are
+/// returned unchanged.
+fn is_stale_node_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("could not find node with given id")
+        || lower.contains("no node with given id")
+        || lower.contains("node with given id does not belong to the document")
+}
+
 pub fn detect_block(
     body: &str,
     status: Option<u16>,
     headers: &BTreeMap<String, String>,
 ) -> Option<BlockKind> {
+    // A page with its own substantial body is not an interstitial, whatever
+    // scripts it embeds. This is the "return the page when it has content"
+    // rule upstream follows by never inspecting the body at all. Challenge
+    // pages carry a few hundred characters at most.
+    if visible_text_chars(body) >= MIN_BLOCK_PAGE_TEXT {
+        return None;
+    }
     let lower = body.to_ascii_lowercase();
-    if lower.contains("cf-chl-")
-        || lower.contains("/cdn-cgi/challenge-platform/")
+    // A Cloudflare-protected site injects `/cdn-cgi/challenge-platform/`
+    // scripts (Bot Fight Mode's jsd/main.js) into ordinary pages, and any form
+    // can embed Turnstile. Those URLs alone are not evidence of an
+    // interstitial: upstream only looks at the challenge's own cType field and
+    // returns the page. The markers below belong to the challenge document.
+    let ctype = [
+        "ctype: 'non-interactive'",
+        "ctype: 'managed'",
+        "ctype: 'interactive'",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if ctype
+        || lower.contains("_cf_chl_opt")
+        || (lower.contains("<title>just a moment") && lower.contains("cloudflare"))
         || lower.contains("checking your browser before accessing")
-        || (lower.contains("just a moment") && lower.contains("cloudflare"))
         || (status == Some(403)
             && headers.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("server")
@@ -1664,14 +3282,228 @@ pub fn detect_block(
     {
         return Some(BlockKind::CloudflareChallenge);
     }
-    if lower.contains("g-recaptcha")
+    let captcha_widget = lower.contains("g-recaptcha")
         || lower.contains("h-captcha")
-        || lower.contains("verify you are human")
-        || lower.contains("hcaptcha.com/1/api.js")
-    {
+        || lower.contains("hcaptcha.com/1/api.js");
+    let captcha_prompt = lower.contains("verify you are human")
+        || lower.contains("please verify you are a human")
+        || lower.contains("checking if the site connection is secure");
+    if captcha_widget && captcha_prompt {
         return Some(BlockKind::Captcha);
     }
     None
+}
+
+/// Minimum visible text for a page to be treated as a document rather than a
+/// challenge interstitial. Cloudflare's page is short ("Just a moment...",
+/// "Checking your browser...", a Ray ID); real content is far longer.
+const MIN_BLOCK_PAGE_TEXT: usize = 500;
+
+/// Count non-whitespace characters outside tags and `script`/`style` bodies.
+/// Entities are counted as written: this only has to separate an interstitial
+/// from a real document, not to reproduce the extractor.
+fn visible_text_chars(html: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut count = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let rest = &lower[index..];
+            let closing = if rest.starts_with("<script") {
+                Some("</script")
+            } else if rest.starts_with("<style") {
+                Some("</style")
+            } else {
+                None
+            };
+            if let Some(closing) = closing {
+                index = rest
+                    .find(closing)
+                    .map(|end| index + end + closing.len())
+                    .and_then(|after| lower[after..].find('>').map(|end| after + end + 1))
+                    .unwrap_or(bytes.len());
+                continue;
+            }
+            if let Some(end) = rest.find('>') {
+                index += end + 1;
+                continue;
+            }
+        }
+        let ch = html[index..].chars().next().expect("index is a boundary");
+        if !ch.is_whitespace() {
+            count += 1;
+        }
+        index += ch.len_utf8();
+    }
+    count
+}
+
+/// Obscura (and, on Linux, its workers) must not outlive the process that owns
+/// them. `kill_on_drop` only runs when this process unwinds normally; a
+/// caller's timeout (SIGTERM) or a crash would leave the server running, so on
+/// Linux the kernel kills it when the spawning thread exits. The thread that
+/// launches a browser is the runtime thread that owns the client, which lives
+/// as long as the client.
+///
+/// Only the Obscura launch sets this: Chrome's existing launch behaviour is
+/// left as it is on the integration branch.
+fn die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        const PR_SET_PDEATHSIG: std::os::raw::c_int = 1;
+        const SIGKILL: std::os::raw::c_ulong = 9;
+        let parent = std::process::id() as std::os::raw::c_int;
+        // SAFETY: between fork and exec only async-signal-safe calls happen
+        // (prctl, getppid, _exit).
+        unsafe {
+            cmd.pre_exec(move || {
+                if prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have died before prctl took effect.
+                if getppid() != parent {
+                    _exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmd;
+    }
+}
+
+// Declared directly instead of through the `libc` crate: adding a dependency
+// would change Cargo.lock for three functions that are already linked by std.
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn prctl(option: std::os::raw::c_int, ...) -> std::os::raw::c_int;
+    fn getppid() -> std::os::raw::c_int;
+    fn _exit(status: std::os::raw::c_int) -> !;
+}
+
+/// The `--proxy-server` value itself must be credential-free: it is a command
+/// line, readable by every process of this user. Credentials travel separately
+/// ([`LaunchOptions::proxy_auth`]) and are answered over CDP.
+fn validate_proxy(proxy: Option<&str>) -> Result<(), BrowserError> {
+    if proxy.is_some_and(|proxy| {
+        proxy.contains('@')
+            || proxy
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+    }) {
+        return Err(BrowserError::InvalidArgument(
+            "proxy must be a host:port or proxy URL without credentials; pass them as username/password".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Start the D-027 egress guard for a launch.
+///
+/// A caller-supplied proxy is refused in combination with the guard: the proxy
+/// resolves the destination itself, so the checked addresses would not be the
+/// ones dialled (D-024). The launched browsers use the guard's peer-owner gate:
+/// Chrome's `--proxy-server` cannot carry credentials, and the pinned Obscura
+/// build does not send `Proxy-Authorization` for plain-http requests (see
+/// `docs/DECISIONS.md` D-027). [`NetGuard::with_proxy_token`] stays available
+/// for callers whose client can send proxy credentials.
+async fn start_net_guard(
+    guard: &Option<NetGuard>,
+    proxy: Option<&str>,
+) -> Result<Option<RunningNetGuard>, BrowserError> {
+    match guard {
+        None => Ok(None),
+        Some(_) if proxy.is_some() => Err(BrowserError::InvalidArgument(
+            "a destination guard cannot be combined with a proxy: the proxy would resolve the destination itself".into(),
+        )),
+        Some(guard) => Ok(Some(guard.clone().start().await?)),
+    }
+}
+
+/// Switches that would replace the guard's proxy in a Chrome launch.
+///
+/// `--no-proxy-server`, a PAC URL and auto-detect win over `--proxy-server` by
+/// Chrome's own precedence rules, so appending the guard's switches later
+/// cannot neutralise them; the rest are refused as well because no caller needs
+/// them behind a guard. WebRTC switches are *not* here: upstream's
+/// `block_webrtc` legitimately passes them, and the guard appends its own
+/// values afterwards, which is the one Chrome keeps.
+const GUARD_OVERRIDING_SWITCHES: &[&str] = &[
+    "--proxy-server",
+    "--proxy-bypass-list",
+    "--proxy-pac-url",
+    "--no-proxy-server",
+    "--proxy-auto-detect",
+    "--enable-quic",
+];
+
+/// The first `extra_args` switch that would override the destination guard.
+///
+/// Chrome keeps the last occurrence of a switch, so silently appending the
+/// guard's flags is not enough: a caller that passes `--proxy-server` would
+/// otherwise disable the guard without an error.
+fn guard_overriding_switch(args: &[String]) -> Option<&str> {
+    args.iter().find_map(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        GUARD_OVERRIDING_SWITCHES
+            .iter()
+            .any(|switch| name.eq_ignore_ascii_case(switch))
+            .then_some(name)
+    })
+}
+
+async fn private_temp_dir() -> Result<PathBuf, BrowserError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("rustscrapling-cdp-{}-{nanos}", std::process::id()));
+    tokio::fs::create_dir(&dir)
+        .await
+        .map_err(|e| BrowserError::Io(e.to_string()))?;
+    Ok(dir)
+}
+
+/// `obscura serve --ready-file` atomically writes
+/// `{"pid":..,"host":"127.0.0.1","port":N,"websocket_path":"/devtools/browser"}`
+/// once V8 is initialized and the port is bound.
+async fn read_obscura_ready_file(path: &Path, child: &mut Child) -> Result<String, BrowserError> {
+    for _ in 0..150 {
+        if let Ok(contents) = tokio::fs::read_to_string(path).await {
+            if let Some(endpoint) = parse_obscura_ready(&contents) {
+                return Ok(endpoint);
+            }
+        }
+        if child
+            .try_wait()
+            .map_err(|e| BrowserError::Io(e.to_string()))?
+            .is_some()
+        {
+            return Err(BrowserError::Io(
+                "Obscura exited before opening a CDP port".into(),
+            ));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Err(BrowserError::Timeout("Obscura ready file".into()))
+}
+
+fn parse_obscura_ready(contents: &str) -> Option<String> {
+    let ready: Value = serde_json::from_str(contents).ok()?;
+    let port = u16::try_from(ready.get("port")?.as_u64()?).ok()?;
+    let path = ready
+        .get("websocket_path")
+        .and_then(Value::as_str)
+        .unwrap_or("/devtools/browser");
+    if port == 0 || !path.starts_with("/devtools/browser") {
+        return None;
+    }
+    // Always connect over loopback; the server was told to bind there.
+    Some(format!("ws://127.0.0.1:{port}{path}"))
 }
 
 async fn read_debugging_endpoint(
@@ -1703,13 +3535,183 @@ async fn read_debugging_endpoint(
 }
 
 #[cfg(test)]
+mod cdp_endpoint_tests {
+    use super::check_cdp_endpoint;
+
+    #[test]
+    fn only_loopback_or_allowlisted_websocket_endpoints() {
+        for ok in [
+            "ws://127.0.0.1:9222/devtools/browser/x",
+            "ws://localhost:9222/devtools/browser/x",
+            "ws://[::1]:9222/devtools/browser/x",
+            "wss://127.0.0.2:1/devtools/browser/x",
+        ] {
+            assert!(check_cdp_endpoint(ok, None).is_ok(), "{ok}");
+        }
+        for bad in [
+            "ws://10.0.0.5:9222/devtools/browser/x",
+            "ws://browser.example:9222/devtools/browser/x",
+            "http://127.0.0.1:9222/json/version",
+            "ws://user:pass@127.0.0.1:9222/devtools/browser/x",
+            "ws://127.0.0.1:9222/devtools/browser/x\n",
+            "file:///tmp/socket",
+            "not a url",
+        ] {
+            assert!(check_cdp_endpoint(bad, None).is_err(), "{bad}");
+        }
+        let allow = Some("browser.example, 10.0.0.5");
+        assert!(check_cdp_endpoint("wss://Browser.Example/devtools/browser/x", allow).is_ok());
+        assert!(check_cdp_endpoint("ws://10.0.0.5:9222/devtools/browser/x", allow).is_ok());
+        assert!(check_cdp_endpoint("ws://10.0.0.6:9222/devtools/browser/x", allow).is_err());
+        assert!(check_cdp_endpoint("ws://evil.browser.example/x", allow).is_err());
+    }
+}
+
+/// State files are credentials: reading and writing them keeps D-035's
+/// protections. These two tests live with the crate API because the evidence
+/// table pins them here; the format rules themselves are covered by
+/// `crate::state::tests`.
+#[cfg(test)]
+mod state_file_tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rs-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn invalid(result: Result<BrowserState, BrowserError>) -> String {
+        match result {
+            Err(BrowserError::InvalidArgument(message)) => message,
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn malicious_state_files_are_refused() {
+        let dir = dir("read");
+        let valid = dir.join("ok.json");
+        std::fs::write(
+            &valid,
+            r#"{"version":1,"cookies":[{"name":"a","value":"b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_state_file(&valid).await.unwrap().cookies.len(), 1);
+
+        // Oversized (sparse file, no 4 MiB write needed).
+        let big = dir.join("big.json");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_STATE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(invalid(read_state_file(&big).await).contains("4 MiB"));
+        // Deep nesting is a JSON error, not a stack overflow.
+        let deep = dir.join("deep.json");
+        std::fs::write(
+            &deep,
+            format!(
+                r#"{{"version":1,"cookies":{}{}}}"#,
+                "[".repeat(100_000),
+                "]".repeat(100_000)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            invalid(read_state_file(&deep).await),
+            "invalid browser state JSON"
+        );
+        // Wrong schema, garbage and an unknown IndexedDB field.
+        for (name, body, message) in [
+            (
+                "schema.json",
+                r#"{"version":"x","cookies":{}}"#,
+                "invalid browser state JSON",
+            ),
+            (
+                "garbage.json",
+                "\u{0}not json",
+                "invalid browser state JSON",
+            ),
+            (
+                "idb.json",
+                r#"{"version":2,"cookies":[],"indexedDB":[]}"#,
+                "invalid browser state JSON",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(invalid(read_state_file(&path).await), message, "{name}");
+        }
+        // Directories and symlinks (even to a valid state) are refused.
+        assert!(invalid(read_state_file(&dir).await).contains("regular file"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(invalid(read_state_file(&link).await).contains("regular file"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_writes_are_private_and_never_overwrite_or_follow_links() {
+        let dir = dir("write");
+        let state = BrowserState {
+            cookies: vec![json!({"name":"sid","value":"secret"})],
+            origins: Vec::new(),
+        };
+        let path = dir.join("s.json");
+        write_state_file(&path, &state).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Existing file: refused, content unchanged.
+        assert!(write_state_file(&path, &state).await.is_err());
+        assert_eq!(read_state_file(&path).await.unwrap(), state);
+        #[cfg(unix)]
+        {
+            // A dangling symlink pointing outside: refused, target not created.
+            let target = dir.join("outside-target");
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_state_file(&link, &state).await.is_err());
+            assert!(!target.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn the_navigation_command_budget_follows_the_caller_and_beats_the_old_default() {
+        // A synchronous `Page.navigate` (Obscura) must be allowed the whole
+        // caller budget; the transport's former fixed 20 s cut it early.
+        assert_eq!(
+            navigation_command_budget(Duration::from_secs(30)),
+            Duration::from_secs(35)
+        );
+        assert!(navigation_command_budget(Duration::from_secs(30)) > Duration::from_secs(20));
+        // A short budget stays short: the caller's deadline, not a floor.
+        assert_eq!(
+            navigation_command_budget(Duration::from_secs(5)),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
     fn network_history_is_bounded_and_old_ids_are_not_reused() {
         let mut capture = NetworkCapture::default();
-        for number in 0..(MAX_NETWORK_RECORDS + 30) {
+        let capacity = capture.max_records;
+        assert_eq!(capacity, UPSTREAM_MAX_RECORDED_REQUESTS);
+        for number in 0..(capacity + 30) {
             capture.observe(&CdpEvent {
                 method: "Network.responseReceived".into(),
                 session_id: Some("session-a".into()),
@@ -1726,8 +3728,9 @@ mod tests {
                 params: json!({"requestId":format!("id-{number}"),"encodedDataLength":12}),
             });
         }
-        assert_eq!(capture.records.len(), MAX_NETWORK_RECORDS);
-        assert_eq!(capture.ready.len(), MAX_NETWORK_RECORDS);
+        assert_eq!(capture.records.len(), capacity);
+        assert!(capture.documents.len() <= MAX_DOCUMENT_RECORDS);
+        assert_eq!(capture.ready.len(), capacity);
         assert!(!capture.finished.contains("id-0"));
         assert_eq!(
             capture.records.front().unwrap().request_id.as_deref(),
@@ -1749,7 +3752,7 @@ mod tests {
                     "url":"http://example.test/api","status":200,"mimeType":"text/plain"
                 }}),
             });
-            capture.store_body(&id, "a".repeat(60 * 1024));
+            capture.store_body(&id, "a".repeat(MAX_NETWORK_BODY_BYTES));
         }
         let used: usize = capture
             .records
@@ -1770,7 +3773,30 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .len(),
-            60 * 1024
+            MAX_NETWORK_BODY_BYTES
+        );
+    }
+
+    #[test]
+    fn the_record_cap_follows_max_recorded_requests() {
+        // A smaller cap keeps only the newest responses, like upstream's
+        // `max_requests`; a zero cap never empties the ring into a loop.
+        let mut capture = NetworkCapture {
+            max_records: 2,
+            ..NetworkCapture::default()
+        };
+        for number in 0..5 {
+            capture.observe(&CdpEvent {
+                method: "Network.responseReceived".into(),
+                session_id: Some("session-a".into()),
+                params: json!({"requestId":format!("id-{number}"),"type":"XHR",
+                    "response":{"url":format!("https://example.test/{number}"),"status":200,"headers":{}}}),
+            });
+        }
+        assert_eq!(capture.records.len(), 2);
+        assert_eq!(
+            capture.records.front().unwrap().request_id.as_deref(),
+            Some("id-3")
         );
     }
 
@@ -1792,6 +3818,256 @@ mod tests {
     }
 
     #[test]
+    fn request_headers_keep_only_non_credential_names() {
+        let headers = sanitized_request_headers(Some(&json!({
+            "Accept": "application/json",
+            "Authorization": "Bearer raw-secret",
+            "Cookie": "sid=private-cookie",
+            "X-Api-Key": "private-key",
+            "Referer": "https://example.test/from?token=raw-secret#fragment",
+            "Sec-Fetch-Mode": "cors",
+            "User-Agent": "upstream-agent",
+            "X-Custom": "value",
+        })));
+        assert_eq!(
+            headers.get("Accept").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            headers.get("Sec-Fetch-Mode").map(String::as_str),
+            Some("cors")
+        );
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some("upstream-agent")
+        );
+        // A Referer can carry the same query string the URL redaction strips.
+        assert_eq!(
+            headers.get("Referer").map(String::as_str),
+            Some("https://example.test/from")
+        );
+        for absent in ["Authorization", "Cookie", "X-Api-Key", "X-Custom"] {
+            assert!(
+                !headers.contains_key(absent),
+                "{absent} must not be recorded"
+            );
+        }
+        let serialized = serde_json::to_string(&headers).unwrap();
+        assert!(!serialized.contains("raw-secret"));
+        assert!(!serialized.contains("private-cookie"));
+        assert!(!serialized.contains("private-key"));
+        // A credential-looking value is replaced even under a safe name.
+        let redacted = sanitized_request_headers(Some(&json!({"Accept":"Bearer hidden"})));
+        assert_eq!(
+            redacted.get("Accept").map(String::as_str),
+            Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn request_bodies_are_redacted_and_limited_to_text() {
+        let json_body = sanitized_request_body(
+            r#"{"user":"safe","access_token":"raw-secret","note":"Bearer hidden"}"#,
+            Some("application/json; charset=utf-8"),
+        )
+        .unwrap();
+        assert!(json_body.contains("safe"));
+        assert!(json_body.contains("[REDACTED]"));
+        assert!(!json_body.contains("raw-secret"));
+        assert!(!json_body.contains("Bearer hidden"));
+
+        let form = sanitized_request_body(
+            "user=safe&password=private&api_key=private-key&confirm=safe",
+            Some("application/x-www-form-urlencoded"),
+        )
+        .unwrap();
+        assert!(form.contains("user=safe"));
+        assert!(form.contains("password=[REDACTED]"));
+        assert!(form.contains("api_key=[REDACTED]"));
+        assert!(form.contains("confirm=safe"));
+        assert!(!form.contains("private"));
+
+        assert_eq!(
+            sanitized_request_body("hello", Some("text/plain")),
+            Some("hello".into())
+        );
+        assert_eq!(
+            sanitized_request_body("Bearer secret", Some("text/plain")),
+            None
+        );
+        assert_eq!(
+            sanitized_request_body(r#"{"a":1}"#, Some("image/png")),
+            None
+        );
+        assert_eq!(sanitized_request_body(r#"{"a":1}"#, None), None);
+        assert_eq!(
+            sanitized_request_body(&"a".repeat(MAX_NETWORK_BODY_BYTES + 1), Some("text/plain")),
+            None
+        );
+    }
+
+    #[test]
+    fn url_pattern_filtering_uses_the_raw_url_without_exposing_it() {
+        let record = record_network(&CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("page-a".into()),
+            params: json!({"requestId":"api-1","type":"XHR","response":{
+                "url":"http://user:password@example.test/api/list?token=raw-secret#fragment",
+                "status":200,"mimeType":"application/json"}}),
+        });
+        assert_eq!(record.url, "http://example.test/api/list");
+        assert_eq!(
+            record.filter_url(),
+            "http://user:password@example.test/api/list?token=raw-secret#fragment"
+        );
+        assert!(!serde_json::to_string(&record)
+            .unwrap()
+            .contains("raw-secret"));
+        assert!(!format!("{record:?}").contains("raw-secret"));
+        // Anything that is not an absolute http(s) URL filters on the redacted
+        // value, so a data: URL can never grow the record.
+        let data = record_network(&CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("page-a".into()),
+            params: json!({"requestId":"data-1","type":"Image","response":{
+                "url":"data:image/png;base64,raw-secret","status":200}}),
+        });
+        assert_eq!(data.url, "data:[redacted]");
+        assert_eq!(data.filter_url(), "data:[redacted]");
+    }
+
+    #[test]
+    fn request_bodies_stay_inside_the_total_budget() {
+        // Upstream `MAX_TOTAL_BODY_BYTES` bounds response bodies; request
+        // bodies get their own copy of the same budget, and taking a body out
+        // of the request ring must not charge it twice.
+        let mut capture = NetworkCapture {
+            max_records: 4,
+            ..NetworkCapture::default()
+        };
+        for number in 0..6 {
+            let id = format!("post-{number}");
+            capture.observe(&CdpEvent {
+                method: "Network.requestWillBeSent".into(),
+                session_id: Some("page-a".into()),
+                params: json!({"requestId":id,"type":"XHR","request":{
+                    "method":"POST","url":"http://example.test/api",
+                    "headers":{"Content-Type":"text/plain"},"postData":"body"}}),
+            });
+            capture.observe(&CdpEvent {
+                method: "Network.responseReceived".into(),
+                session_id: Some("page-a".into()),
+                params: json!({"requestId":id,"type":"XHR","response":{
+                    "url":"http://example.test/api","status":200,"mimeType":"text/plain"}}),
+            });
+        }
+        // Every request keeps its ring entry; the response ring is capped at 4.
+        assert_eq!(capture.requests.len(), 6);
+        assert_eq!(capture.request_bytes, 0);
+        assert_eq!(capture.recorded_request_body_bytes(), 4 * 4);
+        assert!(capture
+            .records
+            .iter()
+            .all(|record| record.request_body.as_deref() == Some("body")));
+    }
+
+    #[test]
+    fn document_response_survives_subresource_burst() {
+        let mut capture = NetworkCapture::default();
+        let response = |id: String, kind: &str, url: String| CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("session-a".into()),
+            params: json!({"requestId":id,"type":kind,
+                "response":{"url":url,"status":200,"headers":{}}}),
+        };
+        capture.observe(&response(
+            "doc".into(),
+            "Document",
+            "https://example.test/".into(),
+        ));
+        for number in 0..(capture.max_records * 3) {
+            capture.observe(&response(
+                format!("img-{number}"),
+                "Image",
+                format!("https://example.test/{number}.png"),
+            ));
+        }
+        assert!(capture
+            .records
+            .iter()
+            .all(|record| record.resource_type.as_deref() != Some("Document")));
+        assert_eq!(capture.documents.len(), 1);
+        assert_eq!(capture.documents[0].status, Some(200));
+        assert_eq!(capture.documents[0].url, "https://example.test/");
+        // A navigation clears both collections, so a stale document response
+        // can never supply the next page's status and headers.
+        capture.clear();
+        assert!(capture.documents.is_empty());
+        assert!(capture.records.is_empty());
+    }
+
+    #[test]
+    fn obscura_ready_file_is_parsed() {
+        assert_eq!(
+            parse_obscura_ready(
+                r#"{"pid":1,"host":"127.0.0.1","port":42619,"websocket_path":"/devtools/browser"}"#
+            )
+            .as_deref(),
+            Some("ws://127.0.0.1:42619/devtools/browser")
+        );
+        assert_eq!(
+            parse_obscura_ready(r#"{"port":42619}"#).as_deref(),
+            Some("ws://127.0.0.1:42619/devtools/browser")
+        );
+        assert!(parse_obscura_ready(r#"{"port":0}"#).is_none());
+        assert!(parse_obscura_ready(r#"{"port":42619,"websocket_path":"/json"}"#).is_none());
+        assert!(parse_obscura_ready("{\"po").is_none());
+    }
+
+    #[tokio::test]
+    async fn launch_obscura_rejects_a_missing_executable() {
+        let missing = std::env::temp_dir().join("rustscrapling-no-such-obscura-binary");
+        let error = match BrowserClient::launch_obscura(ObscuraOptions::new(missing)).await {
+            Ok(_) => panic!("a missing executable must be refused before spawning"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, BrowserError::InvalidArgument(_)),
+            "{error:?}"
+        );
+    }
+
+    /// A binary that exits before the ready file appears must not leave the
+    /// private temporary directory (or a child process) behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_obscura_failure_removes_its_temporary_directory() {
+        let before = private_temp_dir_names();
+        let error = match BrowserClient::launch_obscura(ObscuraOptions::new("/bin/false")).await {
+            Ok(_) => panic!("an executable that never binds a port must fail the launch"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, BrowserError::Io(_)), "{error:?}");
+        assert_eq!(private_temp_dir_names(), before);
+    }
+
+    #[cfg(unix)]
+    fn private_temp_dir_names() -> Vec<String> {
+        let prefix = format!("rustscrapling-cdp-{}-abandoned", std::process::id());
+        let ours = format!("rustscrapling-cdp-{}-", std::process::id());
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&ours) && !name.starts_with(&prefix))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
     fn block_markers_are_specific() {
         assert_eq!(
             detect_block(
@@ -1802,16 +4078,94 @@ mod tests {
             None
         );
         assert_eq!(
-            detect_block("Just a moment... Cloudflare", Some(403), &BTreeMap::new()),
+            detect_block(
+                "<title>Just a moment...</title> Cloudflare",
+                Some(403),
+                &BTreeMap::new()
+            ),
             Some(BlockKind::CloudflareChallenge)
         );
         assert_eq!(
             detect_block(
-                "<script src='https://hcaptcha.com/1/api.js'></script>",
-                None,
+                "<script src='https://hcaptcha.com/1/api.js'></script>\
+                 <p>Verify you are human</p>",
+                Some(403),
                 &BTreeMap::new()
             ),
             Some(BlockKind::Captcha)
+        );
+    }
+
+    #[test]
+    fn a_cloudflare_protected_article_is_not_a_challenge() {
+        // Bot Fight Mode injects this exact script into ordinary pages.
+        let article = r#"<html><head><title>NIH research news</title>
+            <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+            </head><body><main><h1>National Institutes of Health</h1>
+            <p>A substantial article body that must be returned as-is.</p>
+            </main></body></html>"#;
+        assert_eq!(detect_block(article, Some(200), &BTreeMap::new()), None);
+        // An embedded Turnstile form widget is a page control, not an
+        // interstitial, even though upstream calls this flavour "embedded".
+        let form = r#"<html><body><h1>Contact the Census Bureau</h1>
+            <p>Office hours, addresses and telephone numbers for the public.</p>
+            <form><script src="https://challenges.cloudflare.com/turnstile/v0/api.js">
+            </script></form></body></html>"#;
+        assert_eq!(detect_block(form, Some(200), &BTreeMap::new()), None);
+        let recaptcha_form = r#"<html><body><article><h1>Sign up</h1>
+            <p>Create an account to receive the monthly newsletter.</p></article>
+            <form><div class="g-recaptcha"></div></form></body></html>"#;
+        assert_eq!(
+            detect_block(recaptcha_form, Some(200), &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn page_text_wins_over_challenge_markers() {
+        // A real article can quote the interstitial's words or carry a
+        // challenge script; it is still the page the caller asked for.
+        let prose = "Cloudflare injects scripts into ordinary pages. ".repeat(20);
+        let body = format!(
+            "<html><head><title>Just a moment...</title></head><body>\
+             <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script>\
+             <article><p>{prose}</p></article></body></html>"
+        );
+        assert_eq!(detect_block(&body, Some(403), &BTreeMap::new()), None);
+        assert!(
+            visible_text_chars(&format!(
+                "<style>{}</style><script>{}</script><p>ab cd</p>",
+                "x".repeat(1000),
+                "y".repeat(1000)
+            )) == 4
+        );
+    }
+
+    #[test]
+    fn a_real_interstitial_is_still_blocked() {
+        let managed = r#"<html><head><title>Just a moment...</title></head>
+            <body><script>window._cf_chl_opt={cvId:'3'};</script>
+            <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
+            <div id="cf-chl-widget-abc"></div></body></html>"#;
+        assert_eq!(
+            detect_block(managed, Some(403), &BTreeMap::new()),
+            Some(BlockKind::CloudflareChallenge)
+        );
+        // Interactive/managed pages can answer 200 but carry the cType field
+        // upstream reads to pick the solve path.
+        assert_eq!(
+            detect_block(
+                "<script>{cType: 'managed'}</script>",
+                Some(200),
+                &BTreeMap::new()
+            ),
+            Some(BlockKind::CloudflareChallenge)
+        );
+        let body_only = r#"<html><body><div id="cf-chl-widget"></div>
+            <script>window._cf_chl_opt={};</script></body></html>"#;
+        assert_eq!(
+            detect_block(body_only, Some(200), &BTreeMap::new()),
+            Some(BlockKind::CloudflareChallenge)
         );
     }
 }

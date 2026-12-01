@@ -5,8 +5,41 @@ use rustscrapling_dom::{Dom, NodeId};
 
 pub mod css;
 pub mod generate;
+pub mod pretty;
+pub mod public_selector;
+pub mod text_handler;
 pub mod text_search;
+pub mod translator;
 pub mod xpath;
+
+pub use public_selector::{
+    AdaptiveStorage, Attributes, FindFilter, PublicSelectorError, RawBody, RegexOptions,
+    RegexPattern, RelocateElement, Selector, Selectors, TextOptions, ADAPTIVE_DISABLED_MESSAGE,
+};
+pub use translator::css_to_xpath;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectionNode {
+    Node(NodeId),
+    Attribute(NodeId, String),
+}
+
+impl SelectionNode {
+    fn selection(&self, dom: &Dom) -> Selection {
+        match self {
+            Self::Node(id) => match dom.node(*id).kind {
+                rustscrapling_dom::NodeKind::Text | rustscrapling_dom::NodeKind::Comment => {
+                    Selection::Text(dom.node(*id).data.clone())
+                }
+                _ => Selection::Element(*id),
+            },
+            Self::Attribute(owner, name) => {
+                Selection::Text(dom.attr(*owner, name).unwrap_or_default().to_owned())
+            }
+        }
+    }
+}
+pub use text_handler::{AttributesHandler, ReOpts, TextError, TextHandler, TextHandlers};
 
 /// One selected item. CSS `::text` and `::attr(name)` and XPath
 /// `text()` / `@attr` results come back as plain strings, the way

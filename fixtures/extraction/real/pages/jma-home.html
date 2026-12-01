@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="Author" content="気象庁 Japan Meteorological Agency"/>
+<meta name="keywords" content="気象庁 Japan Meteorological Agency"/>
+<meta name="description" content="気象庁が発表する気象情報、地震・津波情報、データ、火山、気候、環境、海洋情報を掲載" />
+<title>気象庁 Japan Meteorological Agency</title>
+<script src="jma_top/js/jquery-3.4.1.min.js"></script>
+<script src="jma_top/js/common.js"></script>
+<script src="../bosai/common/js/telop.min.js"></script>
+<link rel="icon" href="/favicon.ico" type="image/x-icon">
+<link rel="stylesheet" href="jma_top/fontawesome/css/all.min.css">
+<link rel="stylesheet" href="jma_top/css/reset.css">
+<link rel="stylesheet" href="jma_top/css/common.css">
+<link rel="stylesheet" href="jma_top/css/swiper.min.css">
+<!-- 2021年度タグ挿入 Start(本庁管理)-->
+<link rel="stylesheet" type="text/css" href="../bosai/ad/css/KST_specificAd_CSS.css" media="all" />
+<script type="text/javascript" src="../bosai/ad/js/KST_specificAd_script_afterExecute.min.js"></script>
+<script type="text/javascript" src="../bosai/common/js/adflag_controller.min.js"></script>
+<script type="text/javascript">AdController.getAdStatus();</script>
+<!-- 2021年度タグ挿入 End(本庁管理)-->
+</head>
+<body id="home">
+<div id="wrap">
+<!-- header -->
+<header>
+<div id="header">
+<div class="sp-slide">
+<div id="head01" class="contents-w">
+<h1><a href="index.html"><img src="jma_top/image/logo.gif" alt="気象庁"></a></h1>
+<div id="head-right">
+<ul>
+<li>
+<div class="head-free-space">
+<p><a href="indexe.html">ENGLISH</a></p>
+<p><a href="kokusai/multi.html">Other Languages</a></p>
+</div>
+</li>
+<li>
+<div class="head-free-space">
+<p class="icons"><a href="https://x.com/JMA_bousai" target="_blank"><img src="jma_top/image/twitter_bousai.png" alt="気象庁防災情報 X"></a><!--
+--><a href="https://x.com/JMA_kishou" target="_blank"><img src="jma_top/image/twitter_kishou.png" alt="気象庁 X"></a><!--
+--><a href="https://www.youtube.com/channel/UCODH6XDH1lL618u3pOoFd-A" target="_blank"><img src="jma_top/image/youtube_kishou02.png" alt="気象庁/知識・解説 - YouTube"></a><!--
+--><a href="https://www.youtube.com/channel/UCajQ4ZQJrgwSxkF6xaCfrRw" target="_blank"><img src="jma_top/image/youtube_kishou01.png" alt="気象庁/JMA - YouTube"></a></p>
+</div>
+</li>
+</ul>
+<ul>
+<li>
+<div id="default-font-size">
+<p>文字サイズ変更</p>
+<form id="size-group">
+<input type="radio" name="d-s-btn" id="m-size" checked="checked"><label for="m-size">標準</label>
+<input type="radio" name="d-s-btn" id="l-size"><label for="l-size">&nbsp;大&nbsp;</label>
+</form>
+</div>
+<!-- search -->
+<div id="gsearch">
+<form id="cse-search-box" action="https://cse.google.com/cse">
+<input type="hidden" name="cx" value="009950868052057056798:0yrbmp7chwi">
+<input type="hidden" name="ie" value="UTF-8">
+<input type="hidden" name="lr" value="lang_ja">
+<input type="text" name="q" id="cse-search-text" style="width: 200px!important"><button type="submit">検索</button>
+</form>
+<script type="text/javascript" src="https://www.gstatic.com/prose/brand.js" targetid="cse-search-text" hl="ja"></script>
+</div>
+<!-- search end-->
+</li>
+</ul>
+</div>
+<p id="head-right-sp"><i class="fas fa-bars fa-2x"></i></p>
+</div>
+<nav>
+<div id="head-navi">
+<div class="contents-w">
+<ul>
+<li id="home-a"><a href="index.html">ホーム</a></li><!--
+--><li id="bosai-a"><a href="menu/menuflash.html">防災情報</a></li><!--
+--><li id="data-a"><a href="menu/menureport.html">各種データ・資料</a></li><!--
+--><li id="areas-a"><a href="menu/areas.html">地域の情報</a></li><!--
+--><li id="know-a"><a href="menu/menuknowledge.html">知識・解説</a></li><!--
+--><li id="guide-a"><a href="menu/menuappli.html">各種申請・ご案内</a></li>
+</ul>
+</div>
+</div>
+</nav>
+</div>
+</div>
+</header>
+<!-- 2021年度タグ挿入 Start(本庁管理)-->
+<div class="ad-sp">
+<div class="ad-sp_Section closeArea">
+<div class="ad-sp_Texts">
+<img class="adCloseIcon" src="../bosai/ad/img/close_icon_bold.png" onclick="adClose(this);"/>
+<p>[広告]</p>
+</div>
+<div class="ad-sp_Area" style="width: 324.5px; height: 54.5px;">
+<iframe id="ZID1499344" class="ad-sp_Frame adSize32050" scrolling="no"></iframe>
+</div>
+</div>
+</div>
+<!-- 2021年度タグ挿入 End(本庁管理)-->
+
+<!--div class="ad-sp" style="display: none!important">
+<div>
+<p>[広告]</p>
+<p><img src="jma_top/image/ad320_50.png" alt=""></p>
+</div>
+</div-->
+
+<div id="index-order">
+
+<!-- above the fold -->
+<div id="atf" class="contents-w">
+<!--
+<p class="atf-txt"><a href="kishou/intro/kagakukan.html">気象科学館</a></p>
+-->
+<div class="atf-bg">
+<img class="main" src="jma_top/image/top_bg_main.jpg" alt="">
+<img class="event" src="jma_top/image/emo001.png" alt="">
+</div>
+<div id="atf-group">
+<p class="atf-faq atf-pc"><span><a href="../bosai/faq/pc.html">コンテンツの閲覧方法について（よくお寄せいただくご質問）</a></span></p>
+<p class="atf-faq atf-sp"><span><a href="../bosai/faq/tablet.html">コンテンツの閲覧方法について（よくお寄せいただくご質問）</a></span></p>
+<ul class="atf-icons">
+<li><a href="../bosai/"><img src="jma_top/image/bosai_warning17.svg" alt="防災情報"><div><span>防災情報</span></div></a></li>
+<li><a href="../bosai/#pattern=forecast"><img src="jma_top/image/bosai_forecast.svg" alt="天気"><div><span>天気</span></div></a></li>
+<li><a href="../bosai/#pattern=rain_level"><img src="jma_top/image/bosai_heavy_rain.svg" alt="大雨危険度"><div><span>キキクル</span></div></a></li>
+
+<!--夏仕様
+<li><a href="../bosai/#pattern=rain_snow"><img src="jma_top/image/bosai_typhoon.svg" alt="大雨・台風"><div><span>大雨・台風</span></div></a></li>
+-->
+<!--冬仕様-->
+<li><a href="../bosai/#pattern=rain_snow"><img src="jma_top/image/bosai_heavy_snow.svg" alt="大雨・大雪"><div><span>大雨・大雪</span></div></a></li>
+
+
+<li><a href="../bosai/#pattern=earthquake_volcano"><img src="jma_top/image/bosai_earthquake.svg" alt="地震・火山"><div><span>地震・火山</span></div></a></li>
+</ul>
+</div>
+
+<div class="atf-info bosai">
+<a href="kishou/know/bosai/keiho-update2026/index.html"><p><span>防災気象情報が変わりました</span></p></a>
+</div>
+
+<div class="atf-info recruit">
+<a href="kishou/intro/recruit/index1.html"><p><span>職員募集</span></p></a>
+</div>
+
+</div>
+
+<div id="alert-message" class="contents-w">
+<div id="alert-jp"></div>
+<div id="message-jp"></div>
+<div id="maintenance-jp"></div>
+<!--メッセージ強制入力したいとき
+<a><strong style="color:red">現在、気象衛星ひまわりのページの表示に不具合が発生しており、復旧作業中です。</strong></a>
+-->
+
+</div>
+
+</div>
+
+<!-- main -->
+<div id="main" class="contents-w">
+<section id="support" style="width: 100%!important">
+<div class="line">
+<h1><span>被災地の気象/地震等の情報</span></h1>
+<ul>
+<li><span id="support-btn">一覧</span></li>
+</ul>
+</div>
+<div id="support-output" class="support-list"></div>
+</section>
+
+<section id="press" style="width: 100%!important">
+<div class="line">
+<h1>報道発表</h1>
+<ul>
+<li><a href="press/topics.html">一覧</a></li>
+<!--
+<li class="rss"><a href="menu/rss_info.html">RSS配信</a></li>
+-->
+</ul>
+</div>
+<div id="news">
+<script src="press_list.js"></script>
+<script src="press.js"></script>
+<script>
+<!--
+  newtopicHtml();
+-->
+</script>
+<br>
+<!--
+<li>新型コロナウイルス感染症に関する報道発表については　<a href="press/corona.html">こちら</a>　です。</li>
+-->
+</div>
+</section>
+
+<!--div class="ad-pc" style="display: none!important">
+<div>
+<p>[広告]</p>
+<p><img src="jma_top/image/ad300_250.png" width="300" height="250" alt=""></p>
+</div>
+<div>
+<p>[広告]</p>
+<p><img src="jma_top/image/ad300_250.png" width="300" height="250" alt=""></p>
+</div>
+</div-->
+
+<!-- 2021年度タグ挿入 Start(本庁管理)-->
+<div class="ad-pc">
+<div class="ad-pc_Section closeArea">
+<div class="ad-pc_Texts">
+<p>[広告]</p>
+</div>
+<div class="ad-pc_Area" style="width: 304.5px; height: 254.5px;">
+<iframe id="ZID1499342" class="ad-pc_Frame adSize300250" scrolling="no"></iframe>
+</div>
+</div>
+<div class="ad-pc_Section closeArea">
+<div class="ad-pc_Texts">
+<p>[広告]</p>
+</div>
+<div class="ad-pc_Area" style="width: 304.5px; height: 254.5px;">
+<iframe id="ZID1499343" class="ad-pc_Frame adSize300250" scrolling="no"></iframe>
+</div>
+</div>
+</div>
+<!-- 2021年度タグ挿入 End(本庁管理)-->
+
+<section id="topics">
+<div class="line acc-btn"><h1>最新の取り組み</h1></div>
+<div class="swiper-container">
+<div id="swiper-topics" class="swiper-wrapper"></div>
+<div class="swiper-button-prev"></div>
+<div class="swiper-button-next"></div>
+<!--とりあえず隙間をあける-->
+<div style="line-height: 2rem;">　</div>
+<div class="swiper-pagination"></div>
+</div>
+<script src="kishou/photo/jma-magazine_list.js"></script>
+<script src="jma_top/js/topics.js"></script>
+<script>
+<!--
+  topics();
+-->
+</script>
+<script src="jma_top/js/swiper.min.js"></script>
+<script>
+var swiper = new Swiper('.swiper-container', {
+  autoplay: {
+    delay: 4000,
+    disableOnInteraction: false,
+    waitForTransition: true
+  },
+  breakpoints: {
+    768: {slidesPerView: 2},
+    980: {slidesPerView: 3},
+    1200: {slidesPerView: 4}
+  },
+  centeredSlides: true,
+  loop: true,
+  navigation: {
+    nextEl: '.swiper-button-next',
+    prevEl: '.swiper-button-prev',
+  },
+  pagination: {
+    el: '.swiper-pagination',
+    clickable: true
+  },
+  slidesPerView: 1,
+  speed: 1000
+});
+</script>
+</section>
+
+<section id="info">
+<div class="line acc-btn"><h1>知っていただきたい情報</h1></div>
+<div class="accordion-box">
+<div class="pickup">
+<div class="pickup-box">
+<h3><img src="jma_top/image/info01.jpg" alt=""><span>暮らしと防災</span></h3>
+<ul>
+<li><a href="kishou/know/bosai/alertlevel.html">防災気象情報と警戒レベル</a></li>
+
+<!--夏仕様
+<li><a href="kishou/know/kurashi/netsu.html">熱中症から身を守るために</a></li>
+-->
+<!--冬仕様-->
+<li><a href="bosaiinfo/snow_portal.html">大雪・暴風雪に関する最新の防災気象情報</a></li>
+
+<li><a href="https://www.data.jma.go.jp/eqev/data/jishin_bosai/index.html">地震から身を守るために</a></li>
+<li><a href="https://www.data.jma.go.jp/eqev/data/tsunami_bosai/index.html">津波から身を守るために</a></li>
+</ul>
+</div>
+<div class="pickup-box">
+<h3><img src="jma_top/image/info02.jpg" alt=""><span>気象・海洋</span></h3>
+<ul>
+<!--冬限定-->
+<li><a href="kishou/know/kurashi/snow.html">今後の雪（解析積雪深・解析降雪量、降雪短時間予報）とは</a></li>
+
+<li><a href="kishou/know/bosai/kishojoho_senjoukousuitai.html">線状降水帯に関する情報</a></li>
+<li><a href="https://www.data.jma.go.jp/cpdinfo/ccj/index.html">日本の気候の「これまで」と「これから」</a></li>
+<li><a href="https://www.data.jma.go.jp/gmd/kaikyou/kaikyou/tile/jp/index_subsfct.html">日本沿岸の海の予測もやっています</a></li>
+<!--夏仕様
+<li><a href="https://www.data.jma.go.jp/cpd/baiu/sokuhou_baiu.html">令和8年の梅雨入りと梅雨明け（速報値）</a></li>-->
+
+</ul>
+</div>
+<div class="pickup-box">
+<h3><img src="jma_top/image/info03.jpg" alt=""><span>地震・火山</span></h3>
+<ul id="pickup_ul">
+<li><a href="https://www.jma.go.jp/jma/kishou/know/jishin/nceq/info_guide.html">北海道・三陸沖後発地震注意情報</a></li>
+<li><a href="https://www.data.jma.go.jp/vois/data/tokyo/kazanbosai/index.html">８月26日は「火山防災の日」です</a></li>
+<li><a href="https://www.jma.go.jp/jma/kishou/know/jishin/nteq/info_criterion.html">南海トラフ地震に関連する情報</a></li>
+<li><a href="kishou/books/funka/funka.pdf">噴火警戒レベル</a></li>
+</ul>
+</div>
+<div class="pickup-box">
+<h3><img src="jma_top/image/info04.jpg" alt=""><span>気象庁の取組</span></h3>
+<ul>
+<li><a href="https://www.data.jma.go.jp/developer/consortium/index.html">気象ビジネス推進コンソーシアム</a></li>
+<li><a href="https://www.data.jma.go.jp/developer/weatherdataguide/index.html">気象データ利用ガイド</a></li>
+<li><a href="kishou/intro/gyomu/index_jett.html">ＪＥＴＴ（気象庁防災対応支援チーム）</a></li>
+<li><a href="kishou/intro/gyomu/wxad/index.html">気象防災アドバイザー</a></li>
+</ul>
+</div>
+</div>
+</div>
+</section>
+
+<div id="bnr">
+<ul>
+<li><a href="kishou/know/bosai/push_tsuchi.html"><img src="jma_top/image/push.png" width="100" alt="キキクル、噴火警報・噴火速報のプッシュ型通知サービスについて"></a></li>
+<li><a href="kishou/know/bosai/keiho-update2026/index.html"><img src="jma_top/image/newbosai.png" alt="新しい防災気象情報"></a></li>
+<li><a href="kishou/know/bosai/kishojoho_senjoukousuitai.html"><img src="jma_top/image/senjo_banar.png" alt="線状降水帯"></a></li>
+<li><a href="https://www.data.jma.go.jp/vois/data/tokyo/STOCK/activity_info/map_0.html"><img src="jma_top/image/tozan.png" alt="火山登山者向けの情報提供"></a></li>
+<li><a href="https://www.data.jma.go.jp/eqev/data/tsunami_bosai/tsunami_bosai_p2.html"><img src="jma_top/image/tsunami_flag.png" alt="津波フラッグ"></a></li>
+</ul>
+</div>
+
+</div>
+
+<!-- footer -->
+<footer>
+<div id="footer">
+<nav>
+<div id="foot-navi">
+<div class="contents-w">
+<div id="foot-link">
+<div>
+<ul>
+<li><a href="kishou/pubcom/index.html">パブリックコメント<br>(施策に関するご意見募集)</a></li>
+<li><a href="kishou/info/goiken.html">ご意見・ご感想</a></li>
+<li><a href="https://www.e-watcherstomo.com/" target="_blank">地球ウォッチャーズ気象友の会</a></li>
+<li><a href="kishou/minkan/jigyosha.html" target="_blank">民間の気象情報サービス</a></li>
+</ul>
+</div>
+</div>
+<p>気象庁：〒105-8431 東京都港区虎ノ門3-6-9(<a href="kishou/intro/map.html">案内図</a>)<br>
+代表電話：03(6758)3900<br>
+・応対品質向上等のため通話内容を録音する場合があります。<br>
+・暴言等により円滑な対応が困難な場合は、通話を終了させていただきます。<br>
+法人番号8000012100004<br>
+<span><a href="kishou/info/coment.html">気象庁ホームページについて</a></span></p>
+
+<!-- 2021年度タグ挿入 Start(本庁管理)-->
+<div class="adClear closeArea" style="position: absolute;bottom: 10px;margin: auto;left: 0;right: 0;width: 200px;height: 30px;">
+<input type="button" class="adClearButton" value="ページの広告を全て消す" onclick="adAllClear(event)">
+</div>
+<!-- 2021年度タグ挿入 End(本庁管理)-->
+
+</div>
+</div>
+</nav>
+</div>
+</footer>
+</div>
+<!-- JMAWebUtility start -->
+<script src="../bosai/common/js/jmaweb_utility.min.js"></script>
+</body>
+</html>

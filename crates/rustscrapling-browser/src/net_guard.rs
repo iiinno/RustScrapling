@@ -1,0 +1,1295 @@
+//! Browser egress guard (D-027).
+//!
+//! The MCP destination policy (D-014, D-023, D-024) used to inspect only the
+//! first URL handed to a browser. Everything the browser fetched afterwards —
+//! a redirect it follows itself, an `<img>`/`<iframe>`, a `fetch()` from page
+//! JavaScript, a `location=` assignment — reached the network without a
+//! destination check, and the one check that did run resolved the name
+//! separately from the browser, so a rebinding answer could be checked as
+//! public and dialled as loopback.
+//!
+//! [`NetGuard`] closes both gaps by putting a loopback HTTP proxy in front of
+//! the browser. The browser is launched with that proxy as its only egress
+//! (Chrome also loses its implicit loopback bypass), so every request — main
+//! document, redirect hop, subresource, worker, WebSocket — arrives here as a
+//! `CONNECT` authority or an absolute-form request line. The guard resolves
+//! that host **once**, refuses the request when any answer is internal (unless
+//! the host is explicitly allowed), and dials exactly the addresses it
+//! checked. The browser's own resolver is never consulted for a destination,
+//! which is the D-023 invariant applied to the browser.
+//!
+//! Refused hosts are recorded (host names only, no paths or queries) so the
+//! caller can turn "the page tried to reach an internal address" into a typed
+//! policy error instead of a silent empty page.
+//!
+//! ## Resource limits
+//!
+//! A hostile page can fire subresources in a loop, so the proxy is a shared
+//! resource and propounds its own ceilings (review of D-027, medium):
+//!
+//! - [`MAX_CONCURRENT_CONNECTIONS`] connections are served at once; the next
+//!   one is refused with `503 Service Unavailable` before a relay task or an
+//!   upstream socket exists.
+//! - A relayed connection is closed after [`RELAY_IDLE_TIMEOUT`] without a
+//!   byte in either direction, and unconditionally after
+//!   [`RELAY_MAX_LIFETIME`].
+//! - One dial spends at most [`DIAL_BUDGET`] across every checked address, so
+//!   a name that resolves to many hanging addresses cannot hold a request
+//!   open for `answers × CONNECT_TIMEOUT`.
+//!
+//! ## Who may use the proxy
+//!
+//! Linux loopback is shared by every user of the host, so the listen address
+//! alone does not identify the browser the guard was started for:
+//!
+//! - Every accepted connection is checked against the owner of the peer's own
+//!   socket (`/proc/net/tcp` on Linux: the `uid` column of the socket whose
+//!   local address is the peer we accepted). Linux does not implement
+//!   `SO_PEERCRED` for TCP — it answers with an all-zero `ucred` — so the table
+//!   lookup is the working equivalent. Other platforms have none here
+//!   (documented in `docs/THREAT_MODEL.md`).
+//! - [`NetGuard::with_proxy_token`] additionally requires a per-guard random
+//!   token in `Proxy-Authorization` (407, `Proxy-Authenticate: Basic`, constant
+//!   time compare). It is offered for callers whose client can send proxy
+//!   credentials; neither shipped launch path does: Chrome's `--proxy-server`
+//!   cannot carry credentials at all, and the pinned Obscura v0.2.7 stealth
+//!   build does not send `Proxy-Authorization` for a plain-http request even
+//!   when its `--proxy` URL has userinfo (measured in CI: the guard answered
+//!   407). Both therefore rely on the owner gate above, which the token cannot
+//!   improve on for a same-uid process (D-027).
+//!
+//! Limits of this mechanism are documented in `docs/THREAT_MODEL.md` and
+//! D-027: the guard covers what the browser sends through its network stack
+//! (HTTP/1.1, HTTP/2 and WebSocket via the proxy, TLS inside a `CONNECT`
+//! tunnel). It cannot inspect plaintext inside a tunnel, so redirect policy
+//! for HTTPS still applies per origin (each hop is a new `CONNECT`), and
+//! non-proxied transports are disabled by the launch flags the caller adds.
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+use crate::transport::BrowserError;
+
+/// Largest request head the proxy accepts before refusing the connection.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Time a client has to send a complete request head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time one checked address has to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total time one dial may spend across every checked address (review of
+/// D-027: answers × per-address timeout would otherwise be unbounded).
+const DIAL_BUDGET: Duration = Duration::from_secs(30);
+/// Connections the guard serves at once. A page can open subresource
+/// connections in a loop, so this is the ceiling on relay tasks and sockets.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// A relayed connection is closed after this long without traffic.
+pub const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Hard ceiling on one relayed connection's lifetime, idle or busy.
+pub const RELAY_MAX_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// How often a running relay re-checks its idle and lifetime budgets.
+const RELAY_POLL: Duration = Duration::from_secs(2);
+/// Buffer for one relay direction.
+const RELAY_BUFFER_BYTES: usize = 16 * 1024;
+/// Refused host names kept for the caller; a page cannot grow this without
+/// bound. The record is a sliding window over the newest refusals so that a
+/// flood of distinct names cannot hide the refusal that made a call fail.
+const MAX_BLOCKED_HOSTS: usize = 32;
+/// Realm of the `407` the guard sends when a token is required.
+const AUTH_REALM: &str = "rustscrapling-net-guard";
+/// User name of the proxy credential the guard accepts.
+const AUTH_USER: &str = "rustscrapling";
+
+/// Boxed future returned by [`DestinationResolver`].
+pub type GuardResolving = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send>>;
+
+/// Host-name resolution for the guard.
+///
+/// Implemented by [`SystemResolver`] in production and by test doubles that
+/// answer differently on each query, which is how DNS rebinding is reproduced
+/// without a DNS server.
+pub trait DestinationResolver: Send + Sync + 'static {
+    /// Resolve `host` for a destination port. Addresses may carry any port;
+    /// the request's port always wins.
+    fn resolve(&self, host: &str, port: u16) -> GuardResolving;
+}
+
+/// The resolver used by [`NetGuard::new`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemResolver;
+
+impl DestinationResolver for SystemResolver {
+    fn resolve(&self, host: &str, port: u16) -> GuardResolving {
+        let host = host.to_owned();
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|_| format!("could not resolve {host}"))?
+                .collect();
+            Ok(addresses)
+        })
+    }
+}
+
+/// Answers whether one resolved address is internal.
+///
+/// The MCP server implements this with
+/// `rustscrapling_http::is_internal_address`, so the browser and the HTTP
+/// layer classify destinations with one rule. The browser crate does not
+/// depend on `rustscrapling-http` (that would rewrite `Cargo.lock`), which is
+/// why the predicate is injected rather than imported.
+pub trait AddressPolicy: Send + Sync + 'static {
+    /// `true` when `address` is loopback, private, link-local, or otherwise
+    /// not a public destination the policy may reach.
+    fn is_internal(&self, address: IpAddr) -> bool;
+}
+
+impl<F> AddressPolicy for F
+where
+    F: Fn(IpAddr) -> bool + Send + Sync + 'static,
+{
+    fn is_internal(&self, address: IpAddr) -> bool {
+        self(address)
+    }
+}
+
+/// Time budgets for relayed connections and dialling.
+///
+/// [`Default`] is the production policy ([`RELAY_IDLE_TIMEOUT`],
+/// [`RELAY_MAX_LIFETIME`], [`DIAL_BUDGET`]). A caller may shorten them; the
+/// regression tests do, so the timeout paths are exercised in seconds instead
+/// of minutes.
+#[derive(Clone, Copy, Debug)]
+pub struct RelayLimits {
+    /// Close a relayed connection after this long without traffic.
+    pub idle: Duration,
+    /// Hard ceiling on one relayed connection's lifetime.
+    pub lifetime: Duration,
+    /// Total time one dial may spend across every checked address.
+    pub dial: Duration,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            idle: RELAY_IDLE_TIMEOUT,
+            lifetime: RELAY_MAX_LIFETIME,
+            dial: DIAL_BUDGET,
+        }
+    }
+}
+
+/// Checked-destination guard: the policy, the resolver and the record of
+/// refused hosts.
+///
+/// Cloning shares the record, so a clone taken before [`NetGuard::start`] sees
+/// the same refused hosts as the running proxy.
+#[derive(Clone)]
+pub struct NetGuard {
+    resolver: Arc<dyn DestinationResolver>,
+    policy: Arc<dyn AddressPolicy>,
+    allowed_hosts: Vec<String>,
+    blocked: Arc<Mutex<Vec<String>>>,
+    limits: RelayLimits,
+    /// Require [`NetGuard`]'s per-guard token in `Proxy-Authorization`.
+    require_token: bool,
+    /// Set by [`NetGuard::start`]: the guard's own listener, which is never a
+    /// dial target even when its host is allowlisted.
+    listener: Arc<Mutex<Option<SocketAddr>>>,
+    /// The token of a started guard; `None` unless `require_token` was set.
+    token: Option<GuardToken>,
+    /// Live relayed connections, so tests can wait for the ceiling to be
+    /// reached (or released) instead of racing the accept loop.
+    active: Arc<AtomicUsize>,
+}
+
+/// A guard's random proxy credential.
+#[derive(Clone)]
+struct GuardToken {
+    /// The secret part of the `user:secret` pair.
+    secret: String,
+    /// The full `Proxy-Authorization` value the proxy accepts.
+    header: String,
+}
+
+impl fmt::Debug for GuardToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print the secret: `Debug` output ends up in logs.
+        f.write_str("GuardToken(<redacted>)")
+    }
+}
+
+impl fmt::Debug for NetGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetGuard")
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("blocked", &self.blocked_hosts())
+            .field("limits", &self.limits)
+            .field("require_token", &self.require_token)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A relayed-connection slot: releases the semaphore permit and keeps the
+/// live-connection count in step when the relay task ends.
+struct PermitGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl NetGuard {
+    /// A guard with the system resolver and no allowed hosts.
+    pub fn new(policy: Arc<dyn AddressPolicy>) -> Self {
+        Self {
+            resolver: Arc::new(SystemResolver),
+            policy,
+            allowed_hosts: Vec::new(),
+            blocked: Arc::new(Mutex::new(Vec::new())),
+            limits: RelayLimits::default(),
+            require_token: false,
+            listener: Arc::new(Mutex::new(None)),
+            token: None,
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Resolve destinations with `resolver` instead of the system resolver.
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn DestinationResolver>) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// Exempt `hosts` from the internal-address check.
+    ///
+    /// Allowed hosts are still resolved once and pinned: the exemption covers
+    /// the classification only, exactly like the HTTP layer's
+    /// `allowed_internal_hosts` (D-023).
+    #[must_use]
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for host in hosts {
+            let host = normalize_host(host.as_ref());
+            if !host.is_empty() && !self.allowed_hosts.contains(&host) {
+                self.allowed_hosts.push(host);
+            }
+        }
+        self
+    }
+
+    /// Shorten the relay and dial budgets (see [`RelayLimits`]).
+    #[must_use]
+    pub fn with_relay_limits(mut self, limits: RelayLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Require a fresh random token on every connection to the started proxy.
+    ///
+    /// For clients whose proxy configuration can carry credentials. The
+    /// browser launches in this crate do not use it (Chrome cannot send proxy
+    /// credentials; the pinned Obscura build does not send them for
+    /// plain-http requests), so they rely on the peer-owner gate instead.
+    #[must_use]
+    pub fn with_proxy_token(mut self) -> Self {
+        self.require_token = true;
+        self
+    }
+
+    /// Host names refused so far, oldest first (at most 32, newest kept).
+    pub fn blocked_hosts(&self) -> Vec<String> {
+        self.blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Resolve `host` once, refuse internal answers, and return the addresses
+    /// the caller must dial.
+    ///
+    /// The returned addresses are the checked ones; callers never resolve the
+    /// name again (D-023 applied to the browser). The guard's own listener is
+    /// refused here as well, allowlisted or not: a page that discovers the
+    /// proxy port could otherwise make the guard dial itself and hold the
+    /// sockets open.
+    pub async fn check(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return Err("the request has no destination host".to_owned());
+        }
+        let allowed = self.allowed_hosts.contains(&host);
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(address) => vec![SocketAddr::new(address, port)],
+            Err(_) => {
+                let addresses = self.resolver.resolve(&host, port).await?;
+                if addresses.is_empty() {
+                    return Err(format!("could not resolve {host}"));
+                }
+                addresses
+            }
+        };
+        if let Some(listener) = *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            if addresses
+                .iter()
+                .any(|address| SocketAddr::new(address.ip(), port) == listener)
+            {
+                // Not recorded as a refused destination: the host may be a
+                // perfectly good fixture origin on another port, and reporting
+                // it would turn every later call into a policy error.
+                return Err("the request targets the guard's own listener".to_owned());
+            }
+        }
+        if !allowed
+            && addresses
+                .iter()
+                .any(|address| self.policy.is_internal(address.ip()))
+        {
+            self.record_blocked(&host);
+            return Err(format!(
+                "{host} is a loopback/private/internal address; this policy only reaches public destinations"
+            ));
+        }
+        Ok(addresses)
+    }
+
+    /// Record a refused host, keeping the newest [`MAX_BLOCKED_HOSTS`].
+    ///
+    /// The record is what turns "the page tried to reach an internal address"
+    /// into a typed error, so it must not stop recording once it is full: a
+    /// page that refuses 33 distinct names would otherwise leave an empty
+    /// record and be reported as a successful empty page.
+    fn record_blocked(&self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        let mut blocked = self
+            .blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if blocked.iter().any(|entry| entry == host) {
+            return;
+        }
+        if blocked.len() >= MAX_BLOCKED_HOSTS {
+            blocked.remove(0);
+        }
+        blocked.push(host.to_owned());
+    }
+
+    /// Bind the loopback proxy that enforces this guard.
+    ///
+    /// The listener is bound to `127.0.0.1` on a kernel-assigned port and stops
+    /// when the returned handle is dropped.
+    pub async fn start(self) -> Result<RunningNetGuard, BrowserError> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|error| BrowserError::Io(error.to_string()))?;
+        let local = listener
+            .local_addr()
+            .map_err(|error| BrowserError::Io(error.to_string()))?;
+        let token = self.require_token.then(GuardToken::random);
+        let credential = token.as_ref().map(|token| token.secret.clone());
+        let mut guard = self;
+        *guard
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local);
+        guard.token = token;
+        let port = local.port();
+        let blocked = Arc::clone(&guard.blocked);
+        let limits = guard.limits;
+        let guard = Arc::new(guard);
+        let active = Arc::clone(&guard.active);
+        let active_handle = Arc::clone(&guard.active);
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // At the ceiling: no relay task, no upstream socket,
+                        // just a typed refusal and a closed connection.
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            respond(&mut stream, 503).await;
+                        });
+                        continue;
+                    }
+                };
+                active.fetch_add(1, Ordering::Relaxed);
+                let permit = PermitGuard {
+                    _permit: permit,
+                    active: Arc::clone(&active),
+                };
+                let guard = Arc::clone(&guard);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    guard.serve(stream, limits).await;
+                });
+            }
+        });
+        Ok(RunningNetGuard {
+            port,
+            blocked,
+            credential,
+            active: active_handle,
+            task,
+        })
+    }
+
+    async fn serve(self: Arc<Self>, mut stream: TcpStream, limits: RelayLimits) {
+        // Linux loopback is shared by every user of the host: only the uid
+        // that owns the guard may use it. Unforgeable, and checked before the
+        // request is even read. `/proc/net/tcp` is generated per read and a
+        // heavily loaded runner can transiently fail to report a just-accepted
+        // socket, so a *miss* is re-read a bounded number of times before the
+        // gate closes; a definite other-uid match is refused at once.
+        // Fail-closed stands either way.
+        let mut uid_lookups = 0;
+        let same_user = loop {
+            match peer_gate(&stream) {
+                PeerGate::SameUser => break true,
+                PeerGate::OtherUser => break false,
+                PeerGate::Unknown => {
+                    uid_lookups += 1;
+                    if uid_lookups >= 4 {
+                        break false;
+                    }
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            }
+        };
+        if !same_user {
+            respond(&mut stream, 403).await;
+            return;
+        }
+        let _ = stream.set_nodelay(true);
+        let Ok(Some((head, tail))) = read_head(&mut stream).await else {
+            return;
+        };
+        if !self.authorized(&head) {
+            respond(&mut stream, 407).await;
+            return;
+        }
+        let Some((method, target, _version)) = parse_request_line(&head) else {
+            respond(&mut stream, 400).await;
+            return;
+        };
+        if method.eq_ignore_ascii_case("CONNECT") {
+            self.tunnel(stream, &target, limits).await;
+        } else {
+            self.forward(stream, &head, &tail, &method, &target, limits)
+                .await;
+        }
+    }
+
+    /// Whether `head` carries the token this guard requires.
+    ///
+    /// A guard without a token accepts every request that passed the uid gate.
+    fn authorized(&self, head: &[u8]) -> bool {
+        let Some(token) = &self.token else {
+            return true;
+        };
+        let expected = token.header.as_bytes();
+        for line in head.split_inclusive(|byte| *byte == b'\n') {
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                continue;
+            };
+            if !line[..colon].eq_ignore_ascii_case(b"proxy-authorization") {
+                continue;
+            }
+            // The value after the single separating space is what the token
+            // compares against; only the line ending is removed here, because
+            // the credential itself is compared byte for byte.
+            let mut value = &line[colon + 1..];
+            if let Some(stripped) = value.strip_prefix(b" ") {
+                value = stripped;
+            }
+            if let Some(stripped) = value.strip_suffix(b"\n") {
+                value = stripped;
+            }
+            if let Some(stripped) = value.strip_suffix(b"\r") {
+                value = stripped;
+            }
+            return constant_time_eq(value, expected);
+        }
+        false
+    }
+
+    /// `CONNECT host:port`: check, dial the checked address, then relay the
+    /// tunnel (TLS for HTTPS/WSS stays opaque, as it must).
+    async fn tunnel(self: &Arc<Self>, mut stream: TcpStream, target: &str, limits: RelayLimits) {
+        let Some((host, port)) = split_authority(target) else {
+            respond(&mut stream, 400).await;
+            return;
+        };
+        let addresses = match self.check(&host, port).await {
+            Ok(addresses) => addresses,
+            Err(_) => {
+                respond(&mut stream, 403).await;
+                return;
+            }
+        };
+        let upstream = match dial(&addresses, port, limits.dial).await {
+            Ok(upstream) => upstream,
+            Err(_) => {
+                respond(&mut stream, 502).await;
+                return;
+            }
+        };
+        if stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        relay(stream, upstream, limits).await;
+    }
+
+    /// Absolute-form request (`GET http://host/path HTTP/1.1`): check, dial,
+    /// rewrite the target to origin form and relay.
+    ///
+    /// HTTP/1.1 connection pools are keyed by origin, so every request on one
+    /// relayed connection addresses the origin that was checked when the
+    /// connection was opened; a new origin means a new connection and a new
+    /// check.
+    async fn forward(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        head: &[u8],
+        tail: &[u8],
+        method: &str,
+        target: &str,
+        limits: RelayLimits,
+    ) {
+        let Ok(url) = url::Url::parse(target) else {
+            respond(&mut stream, 400).await;
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "ws") {
+            respond(&mut stream, 400).await;
+            return;
+        }
+        let Some(host) = url.host_str().map(normalize_host) else {
+            respond(&mut stream, 400).await;
+            return;
+        };
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addresses = match self.check(&host, port).await {
+            Ok(addresses) => addresses,
+            Err(_) => {
+                respond(&mut stream, 403).await;
+                return;
+            }
+        };
+        let mut upstream = match dial(&addresses, port, limits.dial).await {
+            Ok(upstream) => upstream,
+            Err(_) => {
+                respond(&mut stream, 502).await;
+                return;
+            }
+        };
+        let mut origin_form = url.path().to_owned();
+        if origin_form.is_empty() {
+            origin_form.push('/');
+        }
+        if let Some(query) = url.query() {
+            origin_form.push('?');
+            origin_form.push_str(query);
+        }
+        let rewritten = rewrite_head(head, method, &origin_form);
+        if upstream.write_all(&rewritten).await.is_err() || upstream.write_all(tail).await.is_err()
+        {
+            return;
+        }
+        relay(stream, upstream, limits).await;
+    }
+}
+
+/// A running loopback proxy bound to one [`NetGuard`].
+///
+/// Dropping the handle aborts the listener; requests already relayed end with
+/// their connections.
+pub struct RunningNetGuard {
+    port: u16,
+    blocked: Arc<Mutex<Vec<String>>>,
+    /// The secret of the token this proxy demands, when it demands one.
+    credential: Option<String>,
+    /// Live relayed connections (see [`NetGuard`]'s `active`).
+    active: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningNetGuard {
+    /// The loopback port the proxy listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Live relayed connections, for tests that wait on the ceiling.
+    pub fn active_connections(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// `host:port`, the value of Chrome's `--proxy-server`.
+    pub fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// `http://host:port`, the value of Obscura's `--proxy`.
+    ///
+    /// A guard started with [`NetGuard::with_proxy_token`] puts the generated
+    /// credential in the URL's userinfo instead, so the client sends it as
+    /// `Proxy-Authorization`. Prefer an environment variable over argv for
+    /// that form: argv is readable by every local user.
+    pub fn endpoint(&self) -> String {
+        match &self.credential {
+            Some(secret) => format!("http://{AUTH_USER}:{secret}@127.0.0.1:{}", self.port),
+            None => format!("http://127.0.0.1:{}", self.port),
+        }
+    }
+
+    /// Host names the guard refused, oldest first (at most 32, newest kept).
+    pub fn blocked_hosts(&self) -> Vec<String> {
+        self.blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take the refused host names, leaving the record empty.
+    pub fn take_blocked_hosts(&self) -> Vec<String> {
+        let mut blocked = self
+            .blocked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *blocked)
+    }
+
+    /// Whether the proxy demands `Proxy-Authorization` (407 otherwise).
+    pub fn requires_authorization(&self) -> bool {
+        self.credential.is_some()
+    }
+}
+
+impl fmt::Debug for RunningNetGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningNetGuard")
+            .field("port", &self.port)
+            .field("blocked_hosts", &self.blocked_hosts())
+            .field("requires_authorization", &self.requires_authorization())
+            .finish()
+    }
+}
+
+impl Drop for RunningNetGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl GuardToken {
+    /// A fresh `user:secret` credential with 32 random bytes of secret.
+    fn random() -> Self {
+        let secret = random_secret();
+        Self {
+            header: format!(
+                "Basic {}",
+                base64(format!("{AUTH_USER}:{secret}").as_bytes())
+            ),
+            secret,
+        }
+    }
+}
+
+/// 32 random bytes as hex, from `/dev/urandom`.
+///
+/// Where that is unavailable (non-Linux hosts) the value is time- and
+/// pid-derived: it still separates concurrent guards, but it is not a secret
+/// there. On those platforms the peer-owner gate does not exist either, which
+/// `docs/THREAT_MODEL.md` records.
+fn random_secret() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    let read = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !read {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let mut state = nanos ^ (u64::from(std::process::id()) << 32);
+        for chunk in bytes.chunks_mut(8) {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+        }
+    }
+    hex(&bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Standard padded base64 (only used for the proxy credential).
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let third = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Compare two byte strings without an early return on the first difference.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+/// The uid gate's verdict for a single lookup.
+enum PeerGate {
+    SameUser,
+    /// The peer's socket row carries another uid: a definite refusal.
+    OtherUser,
+    /// The peer's row was not found in `/proc/net/tcp` (or the peer address is
+    /// unavailable): a transient miss on a loaded host, worth one re-read.
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn peer_gate(stream: &TcpStream) -> PeerGate {
+    let Ok(peer) = stream.peer_addr() else {
+        return PeerGate::Unknown;
+    };
+    match peer_socket_uid(peer) {
+        Some(uid) if uid == current_uid() => PeerGate::SameUser,
+        Some(_) => PeerGate::OtherUser,
+        None => PeerGate::Unknown,
+    }
+}
+
+/// No portable peer-credential equivalent outside Linux; documented in
+/// `docs/THREAT_MODEL.md`.
+#[cfg(not(target_os = "linux"))]
+fn peer_gate(_stream: &TcpStream) -> PeerGate {
+    PeerGate::SameUser
+}
+
+#[cfg(target_os = "linux")]
+fn current_uid() -> u32 {
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    unsafe { getuid() }
+}
+
+// Declared directly instead of through the `libc` crate: adding a dependency
+// would change `Cargo.lock` for one function that libc already links.
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn getuid() -> u32;
+}
+
+/// Owner uid of the socket whose *local* address is `peer`.
+///
+/// Linux does not implement `SO_PEERCRED` for TCP sockets (it answers with an
+/// all-zero `ucred`), so the peer's own socket is looked up in `/proc/net/tcp`:
+/// its `local_address` is the loopback address and ephemeral port we accepted,
+/// and its `uid` column is the uid that created it. The guard only listens on
+/// `127.0.0.1`, so an IPv6 peer cannot be one of its clients.
+#[cfg(target_os = "linux")]
+fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
+    let SocketAddr::V4(peer) = peer else {
+        return None;
+    };
+    let octets = peer.ip().octets();
+    let key = format!(
+        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
+        octets[3],
+        octets[2],
+        octets[1],
+        octets[0],
+        peer.port()
+    );
+    let table = match std::fs::read_to_string("/proc/net/tcp") {
+        Ok(table) => table,
+        Err(error) => {
+            eprintln!("net_guard: /proc/net/tcp read failed for {key}: {error}");
+            return None;
+        }
+    };
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // sl, local_address, rem_address, st, tx_queue:rx_queue,
+        // tr:tm->when, retrnsmt, uid, ...
+        if fields.len() < 8 || fields[1] != key.as_str() {
+            continue;
+        }
+        return fields[7].parse().ok();
+    }
+    eprintln!(
+        "net_guard: uid row not found for {key} among {} tcp rows",
+        table.lines().count().saturating_sub(1)
+    );
+    None
+}
+
+/// `host` without IPv6 brackets, trailing dot or uppercase.
+///
+/// The HTTP layer compares allowlists through
+/// `rustscrapling_http::normalize_host`; this is the same rule, kept here
+/// because the browser crate cannot depend on that crate (D-027).
+fn normalize_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    let host = host.strip_prefix('[').unwrap_or(host);
+    let host = host.strip_suffix(']').unwrap_or(host);
+    host.to_ascii_lowercase()
+}
+
+/// Split `CONNECT`'s `host:port` authority.
+///
+/// A missing port is 443, which is what a browser means by a bare authority.
+fn split_authority(authority: &str) -> Option<(String, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        let port = match rest.strip_prefix(':') {
+            Some(port) => port.parse().ok()?,
+            None => 443,
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (authority, 443),
+        }
+    };
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn parse_request_line(head: &[u8]) -> Option<(String, String, String)> {
+    let end = head.iter().position(|byte| *byte == b'\n')?;
+    let line = String::from_utf8_lossy(&head[..end]);
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
+    Some((method, target, version))
+}
+
+/// Replace the absolute-form request line with the origin form and drop
+/// proxy-only headers, so the upstream sees an ordinary request.
+fn rewrite_head(head: &[u8], method: &str, origin_form: &str) -> Vec<u8> {
+    let mut output = Vec::with_capacity(head.len());
+    let mut first = true;
+    for line in head.split_inclusive(|byte| *byte == b'\n') {
+        if first {
+            first = false;
+            output.extend_from_slice(method.as_bytes());
+            output.push(b' ');
+            output.extend_from_slice(origin_form.as_bytes());
+            output.extend_from_slice(b" HTTP/1.1\r\n");
+            continue;
+        }
+        let name_end = line
+            .iter()
+            .position(|byte| *byte == b':')
+            .unwrap_or(line.len());
+        let name = String::from_utf8_lossy(&line[..name_end]);
+        if name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            continue;
+        }
+        output.extend_from_slice(line);
+    }
+    output
+}
+
+/// Read one request head, returning the head and any bytes that followed it.
+async fn read_head(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let tail = buffer.split_off(end + 4);
+            return Ok(Some((buffer, tail)));
+        }
+        if buffer.len() >= MAX_HEAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request head is too large",
+            ));
+        }
+        let count = match tokio::time::timeout(HEAD_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(count)) => count,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request head timed out",
+                ));
+            }
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..count]);
+    }
+}
+
+async fn respond(stream: &mut TcpStream, status: u16) {
+    let (reason, body) = match status {
+        400 => ("Bad Request", "malformed proxy request"),
+        403 => ("Forbidden", "destination refused by policy"),
+        407 => ("Proxy Authentication Required", "proxy credential required"),
+        503 => (
+            "Service Unavailable",
+            "the destination guard is at its connection limit",
+        ),
+        _ => ("Bad Gateway", "destination unreachable"),
+    };
+    let authenticate = if status == 407 {
+        format!("Proxy-Authenticate: Basic realm=\"{AUTH_REALM}\"\r\n")
+    } else {
+        String::new()
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n{authenticate}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// Connect to the checked addresses in order, never the name (D-023).
+///
+/// The whole loop shares one budget: a name whose authority answers with many
+/// addresses cannot hold the request open for `answers × CONNECT_TIMEOUT`.
+async fn dial(
+    addresses: &[SocketAddr],
+    port: u16,
+    budget: Duration,
+) -> Result<TcpStream, io::Error> {
+    let deadline = Instant::now() + budget;
+    let mut last = None;
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last = Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "destination dial budget exhausted",
+            ));
+            break;
+        }
+        let target = SocketAddr::new(address.ip(), port);
+        match tokio::time::timeout(remaining.min(CONNECT_TIMEOUT), TcpStream::connect(target)).await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(error)) => last = Some(error),
+            Err(_) => {
+                last = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "destination connect timed out",
+                ))
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address")))
+}
+
+/// Copy both directions until both are finished, the idle budget runs out, or
+/// the connection reaches its lifetime.
+///
+/// One direction finishing half-closes the other side (`shutdown`) and the
+/// remaining direction keeps flowing, which is what a TLS tunnel needs.
+async fn relay(client: TcpStream, upstream: TcpStream, limits: RelayLimits) {
+    let (client_read, client_write) = client.into_split();
+    let (upstream_read, upstream_write) = upstream.into_split();
+    let activity = Arc::new(AtomicU64::new(0));
+    let mut to_upstream = Box::pin(pump(client_read, upstream_write, Arc::clone(&activity)));
+    let mut to_client = Box::pin(pump(upstream_read, client_write, Arc::clone(&activity)));
+    let started = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut seen = 0u64;
+    let mut upstream_done = false;
+    let mut client_done = false;
+    loop {
+        tokio::select! {
+            () = &mut to_upstream, if !upstream_done => upstream_done = true,
+            () = &mut to_client, if !client_done => client_done = true,
+            () = tokio::time::sleep(RELAY_POLL) => {}
+        }
+        if upstream_done && client_done {
+            return;
+        }
+        let current = activity.load(Ordering::Relaxed);
+        if current != seen {
+            seen = current;
+            last_activity = Instant::now();
+        }
+        if last_activity.elapsed() >= limits.idle || started.elapsed() >= limits.lifetime {
+            return;
+        }
+    }
+}
+
+/// Move bytes one way, counting them so the relay can tell idle from busy.
+async fn pump<R, W>(mut read: R, mut write: W, activity: Arc<AtomicU64>)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; RELAY_BUFFER_BYTES];
+    loop {
+        let count = match read.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => return,
+        };
+        if write.write_all(&buffer[..count]).await.is_err() {
+            return;
+        }
+        let _ = write.flush().await;
+        activity.fetch_add(count as u64, Ordering::Relaxed);
+    }
+    let _ = write.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_matches_the_http_layer_rule() {
+        assert_eq!(normalize_host("[::1]"), "::1");
+        assert_eq!(normalize_host("[::1]."), "::1");
+        assert_eq!(normalize_host("EXAMPLE.com."), "example.com");
+        assert_eq!(normalize_host("  example.com  "), "example.com");
+    }
+
+    #[test]
+    fn allowed_hosts_are_normalized_and_deduplicated() {
+        let guard = NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback()))
+            .with_allowed_hosts(["Fixtures.Test.", "[::1]", "fixtures.test", ""]);
+        assert_eq!(guard.allowed_hosts, vec!["fixtures.test", "::1"]);
+    }
+
+    #[test]
+    fn authorities_split_for_ipv4_ipv6_and_bare_hosts() {
+        assert_eq!(
+            split_authority("127.0.0.2:8080"),
+            Some(("127.0.0.2".to_owned(), 8080))
+        );
+        assert_eq!(
+            split_authority("[::1]:8443"),
+            Some(("::1".to_owned(), 8443))
+        );
+        assert_eq!(
+            split_authority("example.test"),
+            Some(("example.test".to_owned(), 443))
+        );
+        assert_eq!(split_authority(":80"), None);
+        assert_eq!(split_authority("example.test:port"), None);
+        assert_eq!(split_authority(""), None);
+    }
+
+    #[test]
+    fn request_lines_are_parsed_leniently() {
+        assert_eq!(
+            parse_request_line(b"GET http://example.test/ HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Some((
+                "GET".to_owned(),
+                "http://example.test/".to_owned(),
+                "HTTP/1.1".to_owned()
+            ))
+        );
+        assert_eq!(parse_request_line(b"\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn absolute_form_heads_are_rewritten_to_origin_form() {
+        let head = b"GET http://host.test:8080/a?b=1 HTTP/1.1\r\nHost: host.test:8080\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic c2VjcmV0\r\nAccept: */*\r\n\r\n";
+        let rewritten = rewrite_head(head, "GET", "/a?b=1");
+        assert_eq!(
+            String::from_utf8(rewritten).unwrap(),
+            "GET /a?b=1 HTTP/1.1\r\nHost: host.test:8080\r\nAccept: */*\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn refused_hosts_are_deduplicated_and_keep_the_newest() {
+        let guard = NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback()));
+        for _ in 0..3 {
+            guard.record_blocked("127.0.0.2");
+        }
+        for index in 0..MAX_BLOCKED_HOSTS + 5 {
+            guard.record_blocked(&format!("host{index}.test"));
+        }
+        let blocked = guard.blocked_hosts();
+        assert_eq!(blocked.len(), MAX_BLOCKED_HOSTS);
+        assert_eq!(
+            blocked.last().map(String::as_str),
+            Some("host36.test"),
+            "the newest refusal has to survive the window"
+        );
+        assert!(
+            !blocked.iter().any(|host| host == "127.0.0.2"),
+            "the oldest entries are the ones the window drops: {blocked:?}"
+        );
+        assert_eq!(
+            blocked.iter().filter(|host| *host == "host36.test").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_internal_addresses_are_refused_without_resolving() {
+        let guard = NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback()));
+        let error = guard.check("127.0.0.2", 80).await.unwrap_err();
+        assert!(error.contains("127.0.0.2"), "{error}");
+        assert_eq!(guard.blocked_hosts(), vec!["127.0.0.2"]);
+        let allowed = NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback()))
+            .with_allowed_hosts(["127.0.0.1"]);
+        assert_eq!(
+            allowed.check("[::1]", 81).await,
+            Err("::1 is a loopback/private/internal address; this policy only reaches public destinations".to_owned()),
+            "the bracket form is the same destination, and ::1 is not allowlisted here"
+        );
+        assert_eq!(allowed.check("127.0.0.1", 81).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_started_token_guard_accepts_only_its_generated_credential() {
+        let guard =
+            NetGuard::new(Arc::new(|address: IpAddr| address.is_loopback())).with_proxy_token();
+        assert!(format!("{guard:?}").contains("require_token: true"));
+        let proxy = guard.start().await.unwrap();
+        // The endpoint carries the credential; the Chrome address never does.
+        assert!(proxy.requires_authorization());
+        assert!(!proxy.address().contains('@'));
+        assert!(proxy.endpoint().starts_with("http://rustscrapling:"));
+        let token = proxy
+            .endpoint()
+            .trim_start_matches("http://rustscrapling:")
+            .split('@')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token.len(), 64, "32 random bytes as hex");
+        assert!(proxy
+            .endpoint()
+            .ends_with(&format!("@127.0.0.1:{}", proxy.port())));
+        // `Debug` must not print the secret.
+        let debug = format!("{proxy:?}");
+        assert!(!debug.contains(&token), "{debug}");
+    }
+
+    #[test]
+    fn tokens_are_unique_hex_with_a_standard_basic_header() {
+        let first = random_secret();
+        let second = random_secret();
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+        // RFC 4648 test vector: the header has to be standard base64 so
+        // reqwest/wreq clients accept it.
+        assert_eq!(
+            base64(b"Aladdin:open sesame"),
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        let token = GuardToken::random();
+        assert!(token.header.starts_with("Basic "));
+        assert!(!format!("{token:?}").contains(&token.secret));
+    }
+
+    #[test]
+    fn credential_comparison_is_exact_and_constant_time() {
+        assert!(constant_time_eq(b"Basic abc", b"Basic abc"));
+        assert!(!constant_time_eq(b"Basic abc", b"Basic abd"));
+        assert!(!constant_time_eq(b"Basic abc", b"Basic abcd"));
+        assert!(!constant_time_eq(b"", b"Basic abc"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peer_credentials_report_the_running_user() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let peer = server.peer_addr().unwrap();
+        assert_eq!(
+            peer_socket_uid(peer),
+            Some(current_uid()),
+            "the peer socket in /proc/net/tcp belongs to this user"
+        );
+        assert!(matches!(peer_gate(&server), PeerGate::SameUser));
+        assert_eq!(
+            peer_socket_uid(SocketAddr::from(([127, 0, 0, 1], 1))),
+            None,
+            "a port with no socket has no owner"
+        );
+        drop(client);
+    }
+}

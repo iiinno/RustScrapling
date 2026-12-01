@@ -1,0 +1,29 @@
+name: rustfmt and SBOM autofix (CI-side)
+
+# このPCではrustfmtを動かさないため、整形だけをCIに任せる仕組み。
+# `autofix/**` ブランチへpushすると `cargo fmt --all` を実行し、差分があれば
+# 同じブランチへ整形コミットを書き戻す。書き戻し後のブランチを取り込んで使う。
+on:
+  push:
+    branches: ["autofix/**"]
+
+permissions:
+  contents: write
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo +stable fmt --all
+      - name: Regenerate the committed SBOM from Cargo metadata
+        run: python3 scripts/sbom.py --out SBOM.cdx.json
+      - name: Commit formatting back
+        run: |
+          if git diff --quiet; then echo "already formatted"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "style: CIでcargo fmtとSBOM再生成を適用"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

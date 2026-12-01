@@ -3,6 +3,7 @@
 //! `HttpClient` retains connection pools across requests. `HttpOptions` configures the
 //! client's network identity and policies; `HttpRequest` carries each request's data.
 
+use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,14 +11,29 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::redirect::Policy;
 use wreq::{Client, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
+mod doh;
+mod guard;
+mod metrics;
 mod quic;
+
+pub mod fetcher;
+pub mod proxy_rotation;
+
+pub use doh::DohResolver;
+pub use fetcher::{
+    encode_form, Fetcher, FetcherConfig, FetcherSession, FollowRedirects, FormData, FormValue,
+    ParserConfig, RequestArgs,
+};
+pub use guard::{normalize_host, DestinationResolver, Resolving, SystemResolver};
+pub use metrics::{TRACE_ENV, TRACE_HEADERS_ENV, TRACE_PROBE_ENV};
+pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 
 pub const DEFAULT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -76,12 +92,17 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
             status: None,
         }
+    }
+
+    fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
     }
 
     fn from_wreq(error: wreq::Error) -> Self {
@@ -105,6 +126,18 @@ impl HttpError {
         )
     }
 
+    /// The upstream `is_proxy_error(str(error))` verdict for this client's own
+    /// errors.
+    ///
+    /// The transport message is deliberately redacted (it never echoes the
+    /// proxy URL or its credentials), so the type separates a proxy failure
+    /// from a timeout or a TLS error instead of the message text. Raw library
+    /// and browser messages still go through
+    /// [`crate::proxy_rotation::is_proxy_error`].
+    pub fn is_proxy_error(&self) -> bool {
+        self.kind == ErrorKind::Proxy
+    }
+
     /// Recovery guidance for machine-readable `error.hint` output.
     pub fn hint(&self) -> &'static str {
         match self.kind {
@@ -114,7 +147,7 @@ impl HttpError {
             ErrorKind::Tls => "Check the server certificate and trusted CA bundle",
             ErrorKind::Proxy => "Verify proxy URL, credentials, and connectivity",
             ErrorKind::HttpStatus => "Inspect the HTTP status and response body",
-            ErrorKind::Blocked => "Retry with a different browser profile or --tier browser",
+            ErrorKind::Blocked => "Respect the source access restrictions",
             ErrorKind::BodyTooLarge => "Increase max_body_bytes or select a smaller resource",
             ErrorKind::UnsupportedProtocol => "Try HTTP/2 or HTTP/1.1",
             ErrorKind::Transport => "Check connectivity or retry with another proxy",
@@ -173,6 +206,9 @@ impl ProxyRotator {
     }
 }
 
+/// Cookie jar shared by HTTP clients of one session.
+pub use wreq::cookie::Jar as CookieJar;
+
 #[derive(Clone)]
 pub struct HttpOptions {
     pub impersonate: Option<String>,
@@ -195,6 +231,52 @@ pub struct HttpOptions {
     pub ca_bundle: Option<PathBuf>,
     /// Disable all proxies, including those from the environment.
     pub direct: bool,
+    /// Verify TLS certificates (upstream `verify`). Disabling it is an
+    /// explicit, dangerous opt-in; it is never the default.
+    pub verify_tls: bool,
+    /// Keep cookies between requests of this client (HTTP sessions).
+    pub cookie_store: bool,
+    /// Shared cookie jar; lets several clients (e.g. one per request
+    /// configuration) keep one HTTP session's cookies.
+    pub cookie_jar: Option<Arc<CookieJar>>,
+    /// Follow redirects only to public addresses (upstream / curl
+    /// `follow_redirects="safe"`): every redirect target host is resolved
+    /// and loopback, private, link-local, CGNAT, unspecified, multicast and
+    /// unique-local addresses are rejected.
+    pub safe_redirects: bool,
+    /// Redirect limit when following; `None` means the safety cap of 100.
+    pub max_redirects: Option<usize>,
+    /// Fixed delay between attempts (upstream `retry_delay`); `None` keeps
+    /// the exponential backoff.
+    pub retry_delay: Option<Duration>,
+    /// Retry 408/429/5xx responses. Upstream only retries transport errors.
+    pub retry_on_status: bool,
+    /// Refuse destinations that are, or resolve to, a loopback, private,
+    /// link-local, CGNAT, documentation or otherwise internal address. The
+    /// check covers the first request and every redirect hop, and the checked
+    /// addresses become the ones the connection uses, so a name that answers
+    /// differently on a second lookup (DNS rebinding) cannot be checked as
+    /// public and dialled as internal (D-014, D-023). `false` is the upstream
+    /// default; servers reachable by other machines turn it on. A proxy is
+    /// refused while this is set: the proxy would resolve the destination
+    /// itself, so the checked addresses would not be the dialled ones
+    /// (D-024).
+    pub block_internal_destinations: bool,
+    /// Host names (exact, case-insensitive) exempt from the internal-address
+    /// verdict above. They are still resolved once and pinned, so their
+    /// addresses cannot change between the check and the connection.
+    pub allowed_internal_hosts: Vec<String>,
+    /// Resolver used by the destination guard. `None` uses the system
+    /// resolver; tests inject a resolver that rebinds to reproduce DNS
+    /// rebinding deterministically.
+    pub destination_resolver: Option<Arc<dyn DestinationResolver>>,
+    /// RFC 8484 DNS-over-HTTPS endpoint, e.g.
+    /// `https://cloudflare-dns.com/dns-query`. When set, every name the client
+    /// resolves goes through this endpoint and a failed lookup is a typed
+    /// error, never a system-DNS fallback. The endpoint's own host is
+    /// bootstrapped by the system resolver once, as browsers do. Cannot be
+    /// combined with `destination_resolver`.
+    pub dns_over_https: Option<String>,
 }
 
 impl Default for HttpOptions {
@@ -216,6 +298,91 @@ impl Default for HttpOptions {
             retry_non_idempotent: false,
             ca_bundle: None,
             direct: false,
+            verify_tls: true,
+            cookie_store: false,
+            cookie_jar: None,
+            safe_redirects: false,
+            max_redirects: Some(10),
+            retry_delay: None,
+            retry_on_status: true,
+            block_internal_destinations: false,
+            allowed_internal_hosts: Vec::new(),
+            destination_resolver: None,
+            dns_over_https: None,
+        }
+    }
+}
+
+/// The IPv4 address carried by two halves of an IPv6 address.
+fn embedded_ipv4(high: u16, low: u16) -> std::net::IpAddr {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+        (high >> 8) as u8,
+        high as u8,
+        (low >> 8) as u8,
+        low as u8,
+    ))
+}
+
+/// Redirect target addresses that `safe_redirects` refuses.
+///
+/// Covers loopback, private, link-local, CGNAT, unspecified, multicast,
+/// broadcast, documentation, reserved and benchmarking (`198.18.0.0/15`)
+/// IPv4 ranges, and on the IPv6 side the IPv4-mapped, IPv4-compatible
+/// (`::/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), unique-local,
+/// link-local, site-local, documentation (`2001:db8::/32`) and multicast
+/// ranges (D-024). Embedded IPv4 addresses are checked recursively.
+pub fn is_internal_address(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                // RFC 2544 benchmarking; never a real destination.
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_internal_address(std::net::IpAddr::V4(v4));
+            }
+            // `::/96` is the deprecated IPv4-compatible space. It contains
+            // `::` and `::1`, and nothing in it is a public destination.
+            if segments[..6].iter().all(|segment| *segment == 0) {
+                return true;
+            }
+            // NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) carry an IPv4
+            // address that a gateway would dial on the caller's behalf.
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6].iter().all(|segment| *segment == 0)
+                && is_internal_address(embedded_ipv4(segments[6], segments[7]))
+            {
+                return true;
+            }
+            if segments[0] == 0x2002 && is_internal_address(embedded_ipv4(segments[1], segments[2]))
+            {
+                return true;
+            }
+            let first = segments[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                // Deprecated site-local `fec0::/10`.
+                || (first & 0xffc0) == 0xfec0
+                // Documentation `2001:db8::/32`, the IPv6 counterpart of
+                // `is_documentation` on the IPv4 side.
+                || (first == 0x2001 && segments[1] == 0x0db8)
         }
     }
 }
@@ -294,7 +461,19 @@ impl HttpResponse {
 pub struct HttpClient {
     options: HttpOptions,
     clients: Arc<Vec<Client>>,
+    /// Addresses that passed the destination check, and the resolver every
+    /// client of this instance uses (D-023).
+    pins: guard::DestinationPins,
+    /// The resolver the destination check and the pin fallback both use.
+    resolver: Arc<dyn DestinationResolver>,
+    /// Opt-in per-request tracing (`RUSTSCRAPLING_HTTP_TRACE`). `None` adds no
+    /// work to the request path.
+    trace: Option<metrics::Tracer>,
 }
+
+/// The production resolver, used when neither a DoH endpoint nor a test
+/// resolver is configured.
+const SYSTEM_RESOLVER: SystemResolver = SystemResolver;
 
 impl HttpClient {
     pub fn new(options: HttpOptions) -> Result<Self, HttpError> {
@@ -347,6 +526,37 @@ impl HttpClient {
                 ));
             }
         }
+        // Proxy schemes resolve the destination at the proxy (http/https and
+        // socks5h; socks5 resolves locally), so the addresses the guard
+        // checked would not be the ones dialled. Refuse the combination
+        // instead of claiming a guarantee that does not hold (D-024).
+        if options.block_internal_destinations
+            && (options.proxy.is_some()
+                || !options.proxies.is_empty()
+                || options.proxy_rotator.is_some())
+        {
+            return Err(HttpError::new(
+                ErrorKind::InvalidRequest,
+                "a proxy cannot be combined with block_internal_destinations: \
+                 the proxy would resolve the destination instead of the checked addresses",
+            ));
+        }
+        if options.destination_resolver.is_some() && options.dns_over_https.is_some() {
+            return Err(HttpError::new(
+                ErrorKind::InvalidRequest,
+                "choose one resolver: destination_resolver or dns_over_https",
+            ));
+        }
+        let resolver: Arc<dyn DestinationResolver> =
+            match (&options.destination_resolver, &options.dns_over_https) {
+                (Some(resolver), _) => Arc::clone(resolver),
+                (None, Some(endpoint)) => Arc::new(doh::DohResolver::with_timeouts(
+                    endpoint,
+                    options.connect_timeout,
+                    options.timeout,
+                )?),
+                (None, None) => Arc::new(SYSTEM_RESOLVER),
+            };
 
         let proxy_urls = options.proxy_rotator.as_ref().map(|r| r.urls().to_vec());
         let urls: Vec<Option<&str>> = match &proxy_urls {
@@ -355,24 +565,47 @@ impl HttpClient {
         };
         let mut clients = Vec::with_capacity(urls.len());
         let env_ca_bundle = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from);
+        let limit = options.max_redirects.unwrap_or(100).min(100);
+        let trace = metrics::Tracer::from_env();
+        let mut pins = guard::DestinationPins::default();
+        // A test resolver is only consulted by `check_hop`, as before; DoH is
+        // also the fallback for names the connector dials without a pin.
+        if options.dns_over_https.is_some() {
+            pins.set_resolver(Arc::clone(&resolver));
+        }
+        if let Some(trace) = trace.clone() {
+            pins.set_tracer(trace);
+        }
+        // Redirect hops are walked by `request` whenever a hop needs the
+        // destination check; otherwise the transport follows them itself.
+        // A DoH endpoint turns every hop into a checked hop: the pin table is
+        // what makes DoH answers the addresses actually dialled, including
+        // HTTP/3, and a redirect must not reopen a system lookup.
+        let guarded = options.safe_redirects
+            || options.block_internal_destinations
+            || options.dns_over_https.is_some();
         for url in urls {
             let mut builder = Client::builder()
                 .timeout(options.timeout)
                 .connect_timeout(options.connect_timeout)
                 .read_timeout(options.read_timeout)
-                .redirect(if options.follow_redirects {
+                // Every connection of this client resolves through the pin
+                // map, so the addresses that passed the destination check are
+                // the addresses that are dialled (D-023).
+                .dns_resolver(pins.clone())
+                .redirect(if options.follow_redirects && !guarded {
                     // Redirect targets are not trusted merely because the
                     // original request URL was validated. In particular, do
                     // not follow a Location containing embedded credentials.
                     // Retain wreq's existing ten-hop loop protection.
-                    Policy::custom(|attempt| {
+                    Policy::custom(move |attempt| {
                         let allowed = Url::parse(&attempt.uri.to_string()).is_ok_and(|url| {
                             matches!(url.scheme(), "http" | "https")
                                 && url.username().is_empty()
                                 && url.password().is_none()
                         });
                         if allowed {
-                            Policy::limited(10).redirect(attempt)
+                            Policy::limited(limit).redirect(attempt)
                         } else {
                             attempt.stop()
                         }
@@ -393,6 +626,14 @@ impl HttpClient {
                     .build()
                     .map_err(|_| HttpError::new(ErrorKind::Tls, "invalid CA bundle"))?;
                 builder = builder.tls_cert_store(store);
+            }
+            if !options.verify_tls {
+                builder = builder.tls_cert_verification(false);
+            }
+            if let Some(jar) = &options.cookie_jar {
+                builder = builder.cookie_provider(Arc::clone(jar));
+            } else if options.cookie_store {
+                builder = builder.cookie_store(true);
             }
             if options.direct {
                 builder = builder.no_proxy();
@@ -419,7 +660,120 @@ impl HttpClient {
         Ok(Self {
             options,
             clients: Arc::new(clients),
+            pins,
+            resolver,
+            trace,
         })
+    }
+
+    /// The resolver the destination check uses.
+    fn resolver(&self) -> &dyn DestinationResolver {
+        self.resolver.as_ref()
+    }
+
+    /// Whether `host` is exempt from the internal-address verdict.
+    fn internal_host_allowed(&self, host: &str) -> bool {
+        let host = guard::normalize_host(host);
+        self.options
+            .allowed_internal_hosts
+            .iter()
+            .any(|allowed| guard::normalize_host(allowed) == host)
+    }
+
+    /// The addresses that passed the destination check for `host`, without
+    /// ports. Diagnostics and tests only: the connection machinery already
+    /// uses exactly these.
+    pub fn pinned_addresses(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        self.pins.pinned_ips(host)
+    }
+
+    /// Whether per-request tracing is active for this client.
+    pub fn tracing(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    /// Aggregate of the per-request timings this client recorded, or `None`
+    /// when tracing is off (or nothing was requested). The per-request lines
+    /// themselves are in the file named by [`TRACE_ENV`].
+    pub fn trace_summary(&self) -> Option<serde_json::Value> {
+        let mut summary = self.trace.as_ref()?.summary()?;
+        summary["impersonate"] = match &self.options.impersonate {
+            Some(profile) => serde_json::Value::String(profile.clone()),
+            None => serde_json::Value::Null,
+        };
+        summary["stealthy_headers"] = serde_json::Value::Bool(self.options.stealthy_headers);
+        summary["protocol"] =
+            serde_json::to_value(self.options.protocol).unwrap_or(serde_json::Value::Null);
+        Some(summary)
+    }
+
+    /// Resolve `url`'s host, apply the destination policy and pin the checked
+    /// addresses without sending anything (D-014, D-023). A later request to
+    /// the same client dials exactly these addresses.
+    pub async fn check_destination(&self, url: &str) -> Result<(), HttpError> {
+        let url = Url::parse(url)
+            .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
+        self.check_hop(&url, false).await
+    }
+
+    /// Resolve a URL's host once, apply the destination policy to the result and
+    /// pin those addresses for the connection (D-014, D-023).
+    ///
+    /// `redirect` selects the refusal wording of the `follow_redirects="safe"`
+    /// path. Called for the first request when `block_internal_destinations` is
+    /// set, and for every redirect target when `safe_redirects` or
+    /// `block_internal_destinations` is set. Each hop is resolved exactly once:
+    /// the redirect walker checks a target before requesting it and marks the
+    /// hop as checked, so `request_hop` does not resolve it again (D-024).
+    async fn check_hop(&self, url: &Url, redirect: bool) -> Result<(), HttpError> {
+        let policy = self.options.block_internal_destinations;
+        let safe_redirect = redirect && self.options.safe_redirects;
+        if !policy && !safe_redirect && self.options.dns_over_https.is_none() {
+            return Ok(());
+        }
+        // DoH needs this hop resolved and pinned even when the internal-address
+        // policy is off; the refusal below belongs only to the policy and to
+        // safe redirects.
+        let enforce = policy || safe_redirect;
+        let host = guard::normalize_host(
+            url.host_str()
+                .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?,
+        );
+        let allowed = self.internal_host_allowed(&host);
+        let refusal = || {
+            let message = if policy && !redirect {
+                format!(
+                    "{host} is a loopback/private/internal address and this client refuses internal destinations"
+                )
+            } else {
+                "redirect to an internal or private address was refused (follow_redirects=\"safe\")"
+                    .to_owned()
+            };
+            HttpError::new(ErrorKind::Blocked, message)
+        };
+        // A literal address has nothing to re-resolve, so the check is final.
+        if let Ok(address) = host.parse::<std::net::IpAddr>() {
+            if enforce && !allowed && is_internal_address(address) {
+                return Err(refusal());
+            }
+            return Ok(());
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses = self.resolver().resolve(&host, port).await?;
+        if addresses.is_empty() {
+            let message = format!("could not resolve {host}");
+            return Err(HttpError::new(ErrorKind::Dns, message));
+        }
+        if enforce
+            && !allowed
+            && addresses
+                .iter()
+                .any(|address| is_internal_address(address.ip()))
+        {
+            return Err(refusal());
+        }
+        self.pins.pin(&host, &addresses);
+        Ok(())
     }
 
     pub async fn get(&self, url: impl Into<String>) -> Result<HttpResponse, HttpError> {
@@ -427,6 +781,83 @@ impl HttpClient {
     }
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        // A client that must refuse internal destinations validates every hop,
+        // so it has to walk redirects itself even when only the first request is
+        // covered by the policy (`follow_redirects=true` acts like `safe`).
+        // DoH also needs every hop resolved and pinned, so it walks them too.
+        let guarded = self.options.safe_redirects
+            || self.options.block_internal_destinations
+            || self.options.dns_over_https.is_some();
+        if !(self.options.follow_redirects && guarded) {
+            return self.request_hop(request, false).await;
+        }
+        let limit = self.options.max_redirects.unwrap_or(100).min(100);
+        let mut request = request;
+        let origin = Url::parse(&request.url).ok();
+        for hop in 0.. {
+            // The first URL is checked by `request_hop`; every later hop was
+            // checked by the walker below, so it is never resolved twice.
+            let response = self.request_hop(request.clone(), hop > 0).await?;
+            let location = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.clone());
+            let (true, Some(location)) = ((300..400).contains(&response.status), location) else {
+                return Ok(response);
+            };
+            if hop >= limit {
+                return Err(HttpError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("maximum of {limit} redirects exceeded"),
+                ));
+            }
+            let current = Url::parse(&request.url)
+                .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
+            let next = current.join(location.trim()).map_err(|_| {
+                HttpError::new(ErrorKind::InvalidRequest, "invalid redirect Location")
+            })?;
+            if !matches!(next.scheme(), "http" | "https")
+                || !next.username().is_empty()
+                || next.password().is_some()
+            {
+                return Err(HttpError::new(
+                    ErrorKind::Blocked,
+                    "redirect to a non-HTTP or credential-bearing URL was refused",
+                ));
+            }
+            // Resolve the target once, apply the destination policy and pin the
+            // checked addresses for this hop (D-023).
+            self.check_hop(&next, true).await?;
+            // 303 (and 301/302 for POST) switch to GET without a body.
+            let method = request.method.to_ascii_uppercase();
+            if response.status == 303 && method != "HEAD"
+                || matches!(response.status, 301 | 302) && method == "POST"
+            {
+                request.method = "GET".into();
+                request.body = None;
+                request.headers.retain(|name, _| {
+                    !name.eq_ignore_ascii_case("content-type")
+                        && !name.eq_ignore_ascii_case("content-length")
+                });
+            }
+            // Never forward credentials to a different origin.
+            if origin.as_ref().map(Url::origin) != Some(next.origin()) {
+                request.headers.retain(|name, _| {
+                    !name.eq_ignore_ascii_case("authorization")
+                        && !name.eq_ignore_ascii_case("cookie")
+                });
+            }
+            request.url = next.to_string();
+        }
+        unreachable!("redirect loop always returns")
+    }
+
+    async fn request_hop(
+        &self,
+        request: HttpRequest,
+        destination_checked: bool,
+    ) -> Result<HttpResponse, HttpError> {
         let url = Url::parse(&request.url)
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
         if url.scheme() != "http" && url.scheme() != "https" || url.host().is_none() {
@@ -443,6 +874,14 @@ impl HttpClient {
         }
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid HTTP method"))?;
+        // Policy for servers reachable by other machines (D-014): resolve once,
+        // refuse internal addresses and pin what passed, for the first request
+        // and every redirect hop (D-023). A hop the walker already checked is
+        // not resolved again (D-024).
+        if !destination_checked {
+            self.check_hop(&url, false).await?;
+        }
+        let pinned = url.host_str().and_then(|host| self.pins.pinned_ips(host));
         let mut headers = HeaderMap::new();
         for (name, value) in &request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
@@ -492,6 +931,8 @@ impl HttpClient {
                     &url,
                     &headers,
                     request.body.as_deref(),
+                    pinned.as_deref(),
+                    self.trace.as_ref(),
                 ),
             )
             .await;
@@ -517,6 +958,24 @@ impl HttpClient {
             }
         }
         let mut last_error = None;
+        // Trace-only values. They are prepared once and are unused when tracing
+        // is off (`RUSTSCRAPLING_HTTP_TRACE`).
+        let host = url
+            .host_str()
+            .map(guard::normalize_host)
+            .unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let sent_headers = self
+            .trace
+            .as_ref()
+            .filter(|trace| trace.with_headers())
+            .map(|_| {
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            });
         for attempt in 1..=max_attempts {
             let index = self
                 .options
@@ -529,17 +988,30 @@ impl HttpClient {
             if let Some(ref body) = request.body {
                 builder = builder.body(body.clone());
             }
+            let started = Instant::now();
+            // The probe measures a separate connection, so its cost is reported
+            // next to the request instead of inside it. Opt-in only.
+            let probe = match &self.trace {
+                Some(trace) if trace.probes() => trace.probe(&host, port).await,
+                _ => None,
+            };
+            let sent = Instant::now();
 
             match builder.send().await {
                 Ok(response) => {
+                    let headers_at = Instant::now();
                     let status = response.status().as_u16();
-                    if attempt < max_attempts && matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                    if self.options.retry_on_status
+                        && attempt < max_attempts
+                        && matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
                     {
-                        tokio::time::sleep(retry_delay(attempt)).await;
+                        tokio::time::sleep(self.retry_delay(attempt)).await;
                         continue;
                     }
                     let final_url = response.uri().to_string();
                     let http_version = format!("{:?}", response.version());
+                    let remote = response.remote_addr();
+                    let local = response.local_addr();
                     let content_length = response.content_length();
                     let mut response_headers = Vec::new();
                     for (name, value) in response.headers().iter() {
@@ -553,19 +1025,42 @@ impl HttpClient {
                         return Err(HttpError::new(
                             ErrorKind::BodyTooLarge,
                             "response Content-Length exceeds configured limit",
-                        ));
+                        )
+                        .with_status(status));
                     }
                     let mut body = Vec::new();
                     let mut stream = response.bytes_stream();
                     while let Some(chunk) = stream.next().await {
-                        let chunk = chunk.map_err(HttpError::from_wreq)?;
+                        let chunk = chunk
+                            .map_err(|error| HttpError::from_wreq(error).with_status(status))?;
                         if chunk.len() > self.options.max_body_bytes.saturating_sub(body.len()) {
                             return Err(HttpError::new(
                                 ErrorKind::BodyTooLarge,
                                 "response exceeded configured body limit",
-                            ));
+                            )
+                            .with_status(status));
                         }
                         body.extend_from_slice(&chunk);
+                    }
+                    if let Some(trace) = &self.trace {
+                        trace.request(metrics::Attempt {
+                            method: request.method.as_str(),
+                            url: &url,
+                            started,
+                            sent,
+                            headers_at,
+                            finished: Instant::now(),
+                            status: Some(status),
+                            error: None,
+                            http_version: &http_version,
+                            attempts: attempt,
+                            bytes: body.len(),
+                            remote,
+                            local,
+                            sent_headers: sent_headers.as_deref(),
+                            probe,
+                            connect_ms: None,
+                        });
                     }
                     return Ok(HttpResponse {
                         status,
@@ -579,6 +1074,26 @@ impl HttpClient {
                 }
                 Err(err) => {
                     let error = HttpError::from_wreq(err);
+                    if let Some(trace) = &self.trace {
+                        trace.request(metrics::Attempt {
+                            method: request.method.as_str(),
+                            url: &url,
+                            started,
+                            sent,
+                            headers_at: Instant::now(),
+                            finished: Instant::now(),
+                            status: None,
+                            error: Some(error.kind.as_str()),
+                            http_version: "",
+                            attempts: attempt,
+                            bytes: 0,
+                            remote: None,
+                            local: None,
+                            sent_headers: None,
+                            probe,
+                            connect_ms: None,
+                        });
+                    }
                     let retry = matches!(
                         error.kind,
                         ErrorKind::Timeout
@@ -590,12 +1105,20 @@ impl HttpClient {
                         return Err(error);
                     }
                     last_error = Some(error);
-                    tokio::time::sleep(retry_delay(attempt)).await;
+                    tokio::time::sleep(self.retry_delay(attempt)).await;
                 }
             }
         }
         Err(last_error
             .unwrap_or_else(|| HttpError::new(ErrorKind::Transport, "no HTTP attempts ran")))
+    }
+}
+
+impl HttpClient {
+    fn retry_delay(&self, attempt: u32) -> Duration {
+        self.options
+            .retry_delay
+            .unwrap_or_else(|| retry_delay(attempt))
     }
 }
 
@@ -677,4 +1200,68 @@ fn proxy_from_url(raw: &str, scope: ProxyScope) -> Result<Proxy, HttpError> {
         proxy
     };
     Ok(proxy.no_proxy(wreq::NoProxy::from_env()))
+}
+
+/// Decode an HTTP body into text, resolving the charset from the response header,
+/// an inline `<meta>` declaration in the first 2 KiB, a byte-order mark, valid
+/// UTF-8, and finally a statistical guess biased by the URL's top-level domain.
+///
+/// Returns the decoded text and the name of the encoding that produced it, so
+/// callers can report which path fired instead of silently mojibake-ing.
+pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (String, &'static str) {
+    let from_header = charset_from_headers(headers)
+        .and_then(|label| Encoding::for_label(label.trim().trim_matches('"').as_bytes()));
+    let from_meta = || {
+        let head = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
+        let start = head.find("charset=")?;
+        let rest = head[start + "charset=".len()..].trim_start_matches(['"', '\'']);
+        let label: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        Encoding::for_label(label.as_bytes())
+    };
+    let encoding = from_header
+        .or_else(from_meta)
+        .or_else(|| Encoding::for_bom(body).map(|(encoding, _)| encoding))
+        .unwrap_or_else(|| {
+            if std::str::from_utf8(body).is_ok() {
+                return encoding_rs::UTF_8;
+            }
+            let mut detector = chardetng::EncodingDetector::new();
+            detector.feed(body, true);
+            detector.guess(tld_hint(url).as_deref(), true)
+        });
+    let (text, _, _) = encoding.decode(body);
+    (text.into_owned(), encoding.name())
+}
+
+/// The `charset` parameter of the `Content-Type` header, if any. Upstream
+/// `ResponseFactory._extract_encoding` reads the same parameter.
+pub fn charset_from_headers(headers: &[(String, String)]) -> Option<String> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, value)| {
+            value.split(';').find_map(|part| {
+                part.trim()
+                    .strip_prefix("charset=")
+                    .map(|label| label.trim().to_owned())
+            })
+        })
+}
+
+/// Decode `body` with an explicit encoding label, which is how upstream
+/// `Response(encoding=...)` hands its charset to the parser. Returns `None` for
+/// an unknown label so the caller can fall back to charset detection.
+pub fn decode_with_label(label: &str, body: &[u8]) -> Option<String> {
+    let encoding = Encoding::for_label(label.trim().trim_matches('"').as_bytes())?;
+    Some(encoding.decode(body).0.into_owned())
+}
+
+/// The top-level-domain label of the URL's host, used as a chardetng hint.
+fn tld_hint(url: &str) -> Option<Vec<u8>> {
+    let host = Url::parse(url).ok()?.host_str()?.to_owned();
+    let label = host.rsplit('.').next()?;
+    (!label.is_empty() && label.len() >= 2).then(|| label.as_bytes().to_vec())
 }

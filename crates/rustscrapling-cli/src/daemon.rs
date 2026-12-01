@@ -1,7 +1,7 @@
 //! CLI lifecycle for the authenticated, loopback-only shared fetch service.
 //! No token is ever placed in command-line arguments or stdout.
 
-use crate::browser_adapter::CdpBackend;
+use crate::browser_adapter::BrowserLane;
 use clap::{Args, Subcommand};
 use rustscrapling_daemon::{DaemonClient, DaemonConfig, DaemonError, DaemonServer};
 use rustscrapling_fetch::{FetchOptions, Fetcher};
@@ -61,14 +61,23 @@ pub(crate) fn typed_error(err: &DaemonError) -> String {
     // typed kind and fixed hint, but never echo untrusted upstream text.
     let hint = match err.kind.as_str() {
         "unauthorized" => "Check the daemon state file and its access permissions",
-        "timeout" | "io" => "Check whether the local daemon is still running",
+        "timeout" | "stage_timeout" | "io" => "Check whether the local daemon is still running",
         "invalid_request" => "Check the requested URL and HTTP method",
-        "blocked" => "Try the browser acquisition tier",
-        "browser_unavailable" | "browser" => "Configure a compatible Chrome browser",
+        "blocked" | "source_refused" => "Respect the source access restrictions",
+        "unavailable" | "browser_unavailable" | "browser" => {
+            "Configure a compatible Chrome browser"
+        }
+        "empty" | "needs_rendering" => "Use a browser tier or inspect the source content",
+        "decode_failed" => "Inspect the declared charset",
+        "source_http" | "http_status" => "Inspect the HTTP status and response body",
         "state" | "permission" => "Check the private state file and directory",
         _ => "Check daemon configuration or use daemon status",
     };
-    json!({"schema_version":1,"error":{"kind":err.kind,"message":format!("daemon {}",err.kind),"hint":hint}}).to_string()
+    let mut document = json!({"schema_version":1,"error":{"kind":err.kind,"message":format!("daemon {}",err.kind),"hint":hint}});
+    if let Some(status) = err.status {
+        document["error"]["status"] = json!(status);
+    }
+    document.to_string()
 }
 
 pub fn run(args: DaemonArgs) -> Result<(), String> {
@@ -188,11 +197,36 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     };
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
-    if let Some(browser) = CdpBackend::new(None, None, None) {
-        fetcher = fetcher.with_browser(browser);
+    if let Some(browser) = BrowserLane::open(None, None, None, None, None) {
+        fetcher = fetcher.with_browser(browser.backend());
     }
-    let daemon = DaemonServer::start_with_fetcher(cfg, fetcher)
+    // Host the MCP executor so browser/HTTP sessions opened by one CLI call
+    // stay alive for the next (the same core the MCP server runs).
+    let tools: std::sync::Arc<dyn rustscrapling_daemon::ToolHost> =
+        std::sync::Arc::new(McpToolHost(rustscrapling_mcp::RustScraplingMcp::default()));
+    let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;
     daemon.wait().await.map_err(|e| typed_error(&e))
+}
+
+/// Daemon-side adapter from IPC tool calls to the MCP executor.
+struct McpToolHost(rustscrapling_mcp::RustScraplingMcp);
+
+impl rustscrapling_daemon::ToolHost for McpToolHost {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> rustscrapling_daemon::ToolFuture<'a> {
+        Box::pin(async move {
+            let result = self
+                .0
+                .execute_tool(name, arguments)
+                .await
+                .map_err(|error| DaemonError::new("invalid_request", error.message.to_string()))?;
+            serde_json::to_value(result)
+                .map_err(|error| DaemonError::new("internal", error.to_string()))
+        })
+    }
 }

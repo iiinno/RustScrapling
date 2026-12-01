@@ -1,0 +1,16 @@
+{
+  "oracle_kind": "MCP tools/list wire-schema versus Rust tools.json catalog; not executor parity",
+  "upstream_sha": "95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0",
+  "rust_catalog_sha256": "6384f0c7fbc04e3f35aa6fe88d121294ba23e11315e2a6b18ab2fc2904562504",
+  "mcp_sdk_version": "2.3.0",
+  "python_version": "3.13.18",
+  "source_file": "scrapling/__init__.py",
+  "status": "match",
+  "upstream_count": 16,
+  "rust_count": 16,
+  "missing_in_rust": [],
+  "extra_in_rust": [],
+  "differing_tools": 0,
+  "difference_count": 0,
+  "differences": {}
+}

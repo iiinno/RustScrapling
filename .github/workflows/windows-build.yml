@@ -1,28 +1,58 @@
 name: Windows build
 
 # Windows 版 rustscrapling.exe を作る。research-stack を Windows で動かすときの配布物。
+# G-13 の Windows 側の証跡として、統合ブランチと受け入れブランチへの push でも
+# ビルドと最低限の起動確認（--version / --help / ローカル HTML の抽出）を行う。
 on:
   push:
-    branches: [ci/windows-build]
+    branches:
+      - ci/windows-build
+      - integration/20261128
+      - agent/g13
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 120
     env:
       VCPKGRS_TRIPLET: x64-windows-static-md
       VCPKG_ROOT: C:\vcpkg
     steps:
       - uses: actions/checkout@v4
-      - name: Install libxml2 (static) and NASM
+        with:
+          persist-credentials: false
+      - name: Install libxml2 (static), NASM and CMake
         run: |
           vcpkg install libxml2:x64-windows-static-md
           choco install nasm -y --no-progress
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
       - name: Build CLI
-        run: cargo build --release -p rustscrapling-cli --locked
-      - name: Smoke test
-        run: target\release\rustscrapling.exe --help
+        run: cargo +stable build --release -p rustscrapling-cli --locked
+      - name: Smoke test (version, help, local HTML extraction)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $PWD "target\release\rustscrapling.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with $LASTEXITCODE" }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help failed with $LASTEXITCODE" }
+          $page = Join-Path $env:RUNNER_TEMP "windows-check.html"
+          '<html><body><main><article><h1>Windows check</h1><p class="note">Local file extraction on Windows.</p></article></main></body></html>' | Set-Content -Path $page -Encoding utf8
+          $markdown = (& $exe md $page --format md) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "md failed with $LASTEXITCODE" }
+          if ($markdown -notmatch "Windows check") { throw "md output did not contain the page heading" }
+          $text = (& $exe select $page --css "h1::text" --format text) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "select failed with $LASTEXITCODE" }
+          if ($text -notmatch "Windows check") { throw "select output did not contain the heading text" }
+          Write-Host $markdown
+          Write-Host $text
       - uses: actions/upload-artifact@v4
         with:
           name: rustscrapling-x86_64-pc-windows-msvc

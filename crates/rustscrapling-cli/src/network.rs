@@ -5,15 +5,19 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::browser_adapter::CdpBackend;
+use crate::browser_adapter::BrowserLane;
 use crate::daemon;
 use clap::{Args, ValueEnum};
+
+use rustscrapling_browser::InitScript;
 use rustscrapling_daemon::{
     DaemonClient, FetchRequest as DaemonFetchRequest, FetchResult as DaemonFetchResult,
     FetchTier as DaemonTier,
 };
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
-use rustscrapling_fetch::{FetchOptions as FetchPolicy, FetchTier, Fetcher};
+use rustscrapling_fetch::{
+    ContentInput, FetchError, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
 
@@ -68,11 +72,49 @@ pub struct RequestOptions {
     #[arg(long)]
     pub data: Option<String>,
     /// Chrome/Chromium executable. A private temporary profile is created.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "obscura_path")]
     pub chrome_path: Option<PathBuf>,
+    /// Obscura executable. `obscura serve --stealth` is started on a private
+    /// loopback port for this run and stopped afterwards.
+    #[arg(long)]
+    pub obscura_path: Option<PathBuf>,
     /// Attach to an existing browser-level CDP websocket (ws://.../devtools/browser/...).
     #[arg(long)]
     pub cdp_url: Option<String>,
+    /// JavaScript file run in every page this run creates, before the page's
+    /// own scripts (upstream `init_script`). An absolute path; read once, so a
+    /// file that changes later does not change this run.
+    #[arg(long, value_name = "PATH")]
+    pub init_script: Option<PathBuf>,
+}
+
+/// Validate `--init-script` before a browser is started, so a bad path is an
+/// argument error rather than a browser error (upstream
+/// `PlaywrightConfig.__post_init__` validates the same way).
+fn browser_init_script(options: &RequestOptions) -> Result<Option<InitScript>, String> {
+    let Some(path) = &options.init_script else {
+        return Ok(None);
+    };
+    InitScript::from_path(path).map(Some).map_err(|refusal| {
+        error(
+            "invalid_arguments",
+            &refusal.to_string(),
+            "Pass `--init-script` an absolute path to a readable JavaScript file",
+        )
+    })
+}
+
+/// A browser-tier option has no meaning on an HTTP-only command; refusing it is
+/// better than returning a page the caller thinks was scripted.
+fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
+    if options.init_script.is_some() {
+        return Err(error(
+            "invalid_arguments",
+            "--init-script needs a browser tier",
+            "Use `rustscrapling fetch`, `rustscrapling stealth` or `rustscrapling auto`",
+        ));
+    }
+    Ok(())
 }
 
 fn transport_options(args: &RequestOptions) -> HttpOptions {
@@ -97,10 +139,21 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
 }
 
 fn error(kind: &str, description: &str, hint: &str) -> String {
-    json!({ "schema_version": 1, "error": {
+    failure(kind, description, hint, None)
+}
+
+fn failure(kind: &str, description: &str, hint: &str, status: Option<u16>) -> String {
+    let mut document = json!({ "schema_version": 1, "error": {
         "kind": kind, "message": description, "hint": hint
-    }})
-    .to_string()
+    }});
+    if let Some(status) = status {
+        document["error"]["status"] = json!(status);
+    }
+    document.to_string()
+}
+
+fn fetch_error(err: FetchError) -> String {
+    failure(err.kind.as_str(), &err.message, &err.hint, err.status)
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot
@@ -116,8 +169,12 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.no_redirects
         && options.ca_bundle.is_none()
         && options.chrome_path.is_none()
+        && options.obscura_path.is_none()
         && options.cdp_url.is_none()
         && options.data.is_none()
+        // The daemon owns its browser, so a per-command script cannot travel in
+        // its typed request: use the direct path instead of dropping it.
+        && options.init_script.is_none()
 }
 
 async fn request_via_daemon(
@@ -145,6 +202,7 @@ async fn request_via_daemon(
 }
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
+    refuse_browser_only_options(options)?;
     if options.timeout == 0 {
         return Err(error(
             "invalid_request",
@@ -196,44 +254,19 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             error(err.kind.as_str(), &err.message, hint)
         })
     })?;
-    if let Some(kind) = response.status_error_kind() {
-        return Err(error(
-            kind.as_str(),
-            &format!("HTTP {}", response.status),
-            "Try the browser acquisition tier when this is a bot challenge",
-        ));
-    }
-    let content_type = response
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, value)| value.to_ascii_lowercase())
-        .unwrap_or_default();
-    let decoded = String::from_utf8_lossy(&response.body);
-    let html = content_type.contains("html")
-        || decoded.trim_start().starts_with("<!doctype html")
-        || decoded.trim_start().starts_with("<html");
-    let extracted = if html {
-        Some(
-            extract(
-                &decoded,
-                ExtractOptions {
-                    page_url: Some(&response.final_url),
-                    query: options.query.as_deref(),
-                },
-            )
-            .map_err(|msg| error("parse", &msg, "Use --format text to inspect the source"))?,
-        )
-    } else {
-        None
-    };
-    let document = response_document(&response, &decoded, extracted.as_ref());
-    emit_output(document, options, extracted.as_ref())
+    let decoded = ContentInput::from(&response)
+        .extract(options.query.as_deref())
+        .map_err(fetch_error)?;
+    let document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    emit_output(document, options, decoded.extracted.as_ref())
 }
 
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
+    // Upstream validates `init_script` while the config is built, so a bad path
+    // fails before any browser starts.
+    let init_script = browser_init_script(options)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -263,59 +296,29 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
         let mut fetcher = Fetcher::new(client, FetchPolicy::default());
-        if let Some(backend) = CdpBackend::new(
+        // Obscura is the default browser and Chrome the fallback; an explicit
+        // engine flag pins the run to that engine alone.
+        let lane = BrowserLane::open(
             options.chrome_path.clone(),
+            options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
-        ) {
-            fetcher = fetcher.with_browser(backend);
+            init_script,
+        );
+        if let Some(lane) = &lane {
+            fetcher = fetcher.with_browser(lane.backend());
         }
-        fetcher
-            .fetch(HttpRequest::get(target), tier)
-            .await
-            .map_err(|e| {
-                error(
-                    &format!("{:?}", e.kind).to_ascii_lowercase(),
-                    &e.message,
-                    &e.hint,
-                )
-            })
+        let outcome = fetcher.fetch(HttpRequest::get(target), tier).await;
+        // Close the browsers before the runtime goes away, so their throwaway
+        // profiles are deleted while the child handles are still valid.
+        if let Some(lane) = lane {
+            lane.shutdown().await;
+        }
+        outcome.map_err(fetch_error)
     })?;
-    if !response.success() {
-        return Err(error(
-            if response.blocked() {
-                "blocked"
-            } else {
-                "http_status"
-            },
-            &format!("HTTP {}", response.status),
-            "Use another acquisition tier or inspect the URL",
-        ));
-    }
-    let decoded = String::from_utf8_lossy(&response.body).into_owned();
-    let content_type = response
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.as_str())
-        .unwrap_or_default();
-    let html = content_type.contains("html")
-        || decoded.trim_start().starts_with("<!doctype html")
-        || decoded.trim_start().starts_with("<html");
-    let extracted = if html {
-        Some(
-            extract(
-                &decoded,
-                ExtractOptions {
-                    page_url: Some(&response.final_url),
-                    query: options.query.as_deref(),
-                },
-            )
-            .map_err(|e| error("parse", &e, "Inspect the page's HTML"))?,
-        )
-    } else {
-        None
-    };
+    let decoded = ContentInput::from(&response)
+        .extract(options.query.as_deref())
+        .map_err(fetch_error)?;
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,
@@ -325,14 +328,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         attempts: 1,
         http3_attempted: false,
     };
-    let mut document = response_document(&proxy, &decoded, extracted.as_ref());
+    let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
-    emit_output(document, options, extracted.as_ref())
+    emit_output(document, options, decoded.extracted.as_ref())
 }
 
 /// Accept a local file (or stdin) without a network round-trip, while
 /// keeping `md URL` on the exact same extraction and output contract.
 pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String> {
+    refuse_browser_only_options(options)?;
     if target.starts_with("http://") || target.starts_with("https://") {
         return run_request("GET", target, options);
     }

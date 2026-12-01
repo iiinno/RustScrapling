@@ -54,12 +54,15 @@ impl Fetcher for HttpBackend {
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
+            let body = rustscrapling_fetch::ContentInput::from(&response)
+                .decode_source()
+                .map_err(|error| format!("{}: {}", error.kind.as_str(), error.message))?;
             Ok(FetchPage {
                 headers: Default::default(),
                 status: response.status,
                 url: response.final_url,
                 content_type,
-                body: String::from_utf8_lossy(&response.body).into_owned(),
+                body,
             })
         })
     }
@@ -81,6 +84,9 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         .map_err(|e| format!("initializing crawler runtime: {e}"))?;
     let client = HttpClient::new(HttpOptions::default())
         .map_err(|e| format!("initializing HTTP client: {e}"))?;
+    // Keep a handle for the opt-in network trace summary
+    // (`RUSTSCRAPLING_HTTP_TRACE`); the backend is the one that fetches.
+    let trace_client = client.clone();
     let mut first = true;
     match args.format {
         CrawlFormat::Json => writer.write_all(b"[\n"),
@@ -124,7 +130,11 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
     writer
         .flush()
         .map_err(|e| format!("flushing crawl output: {e}"))?;
-    eprintln!("{}", json!({"schema_version":1,"summary":summary}));
+    let mut report = json!({"schema_version": 1, "summary": summary});
+    if let Some(trace) = trace_client.trace_summary() {
+        report["http_trace"] = trace;
+    }
+    eprintln!("{report}");
     Ok(())
 }
 
@@ -213,6 +223,8 @@ mod tests {
             links: vec!["https://example.org/t?x=<a>".into()],
             error: None,
             body: None,
+            callback: None,
+            meta: Default::default(),
         };
         for format in [
             CrawlFormat::Ndjson,

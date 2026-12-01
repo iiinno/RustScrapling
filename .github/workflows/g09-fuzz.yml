@@ -1,0 +1,57 @@
+name: G-09 fuzz (1 hour per target)
+
+# Plan G-09: html_parse / selectors / adaptive / markdown をそれぞれ1時間、
+# libFuzzer + AddressSanitizer で回す。手動起動のみ。クラッシュ入力とログは
+# artifact に残す(公開先は無い)。
+on:
+  # `fuzz/**` へのpushで起動(1時間)。workflow_dispatch は登録後に秒数を変えて使う。
+  push:
+    branches: ["fuzz/**"]
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "1ターゲットあたりの実行秒数"
+        required: true
+        default: "3600"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [html_parse, selectors, adaptive, markdown]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config libxml2-dev nasm
+      - name: Install nightly and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked
+      - name: Fuzz ${{ matrix.target }}
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}" fuzz-out
+          set -o pipefail
+          cargo +nightly fuzz run ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}" -- \
+            -max_total_time=${{ inputs.seconds || '3600' }} -timeout=30 -rss_limit_mb=2048 \
+            -print_final_stats=1 2>&1 | tail -n 400 | tee "fuzz-out/${{ matrix.target }}.log"
+      - name: Record SHA
+        if: always()
+        run: echo "${{ github.sha }} ${{ matrix.target }} seconds=${{ inputs.seconds || '3600' }}" >> "fuzz-out/${{ matrix.target }}.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g09-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            fuzz-out/
+            fuzz/artifacts/
+          if-no-files-found: ignore

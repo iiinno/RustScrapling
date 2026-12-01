@@ -5,6 +5,7 @@ use super::{ErrorKind, HttpError, HttpOptions, HttpResponse};
 use bytes::{Buf, Bytes};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use url::Url;
 use wreq::header::HeaderMap;
 use wreq::Method;
@@ -42,9 +43,8 @@ fn roots(options: &HttpOptions) -> Result<rustls::RootCertStore, HttpError> {
     if let Some(path) = file {
         let bytes = std::fs::read(path)
             .map_err(|_| HttpError::new(ErrorKind::Tls, "could not read CA bundle"))?;
-        let mut cursor = std::io::Cursor::new(bytes);
         let mut found = false;
-        for cert in rustls_pemfile::certs(&mut cursor) {
+        for cert in <rustls::pki_types::CertificateDer<'static> as rustls::pki_types::pem::PemObject>::pem_slice_iter(&bytes) {
             let cert = cert.map_err(|_| HttpError::new(ErrorKind::Tls, "invalid CA bundle"))?;
             roots
                 .add(cert)
@@ -67,23 +67,57 @@ fn roots(options: &HttpOptions) -> Result<rustls::RootCertStore, HttpError> {
     Ok(roots)
 }
 
+/// The URL host without IPv6 brackets, trailing dot or case.
+///
+/// `Url::host_str` keeps the brackets of an IPv6 literal (`[::1]`), which
+/// neither `lookup_host` nor the QUIC server name accepts (D-024).
+pub(super) fn request_host(url: &Url) -> Result<String, HttpError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?;
+    Ok(super::guard::normalize_host(host))
+}
+
 pub(super) async fn fetch(
     options: &HttpOptions,
     method: &Method,
     url: &Url,
     headers: &HeaderMap,
     body: Option<&[u8]>,
+    pinned: Option<&[std::net::IpAddr]>,
+    trace: Option<&super::metrics::Tracer>,
 ) -> Result<HttpResponse, HttpError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?;
+    let started = Instant::now();
+    let host = request_host(url)?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no port"))?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
-        .collect();
+    // Dial the addresses the destination guard checked when it pinned them
+    // (D-023); a second resolution here would reopen DNS rebinding. A literal
+    // host is still resolved, which yields that literal.
+    let dns_started = Instant::now();
+    let addrs: Vec<SocketAddr> = match pinned {
+        Some(addresses) => {
+            if let Some(trace) = trace {
+                let took = Instant::now().saturating_duration_since(dns_started);
+                trace.resolved(&host, took, true, addresses.len());
+            }
+            addresses
+                .iter()
+                .map(|address| SocketAddr::new(*address, port))
+                .collect()
+        }
+        None => {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|_| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup failed"))?
+                .collect();
+            if let Some(trace) = trace {
+                trace.resolved(&host, dns_started.elapsed(), false, addrs.len());
+            }
+            addrs
+        }
+    };
     let addr = addrs
         .iter()
         .find(|addr| addr.is_ipv4())
@@ -113,11 +147,13 @@ pub(super) async fn fetch(
     let mut endpoint = quinn::Endpoint::client(bind)
         .map_err(|_| HttpError::new(ErrorKind::Transport, "could not bind UDP socket"))?;
     endpoint.set_default_client_config(client_config);
+    let connect_started = Instant::now();
     let conn = endpoint
-        .connect(*addr, host)
+        .connect(*addr, host.as_str())
         .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 connection setup failed"))?
         .await
         .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 handshake failed"))?;
+    let connect_ms = connect_started.elapsed().as_secs_f64() * 1000.0;
 
     let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
@@ -126,6 +162,8 @@ pub(super) async fn fetch(
         std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
+    let mut sent_at = None;
+    let mut headers_at = None;
     let result = async {
         let mut builder = http::Request::builder()
             .method(method.clone())
@@ -140,6 +178,7 @@ pub(super) async fn fetch(
             .send_request(request)
             .await
             .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 request failed"))?;
+        sent_at = Some(Instant::now());
         if let Some(body) = body {
             stream
                 .send_data(Bytes::copy_from_slice(body))
@@ -154,6 +193,7 @@ pub(super) async fn fetch(
             .recv_response()
             .await
             .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 response failed"))?;
+        headers_at = Some(Instant::now());
         let status = response.status().as_u16();
         let mut response_headers = Vec::new();
         for (name, value) in response.headers() {
@@ -203,5 +243,50 @@ pub(super) async fn fetch(
     .await;
     driver.abort();
     conn.close(0u32.into(), b"completed");
+    if let Some(trace) = trace {
+        let finished = Instant::now();
+        let ((status, error, bytes), headers_at) = match &result {
+            Ok(response) => (
+                (Some(response.status), None, response.body.len()),
+                headers_at.unwrap_or(finished),
+            ),
+            Err(error) => ((None, Some(error.kind.as_str()), 0), finished),
+        };
+        trace.request(super::metrics::Attempt {
+            method: method.as_str(),
+            url,
+            started,
+            sent: sent_at.unwrap_or(started),
+            headers_at,
+            finished,
+            status,
+            error,
+            http_version: "HTTP/3",
+            attempts: 1,
+            bytes,
+            remote: Some(*addr),
+            local: None,
+            sent_headers: None,
+            probe: None,
+            connect_ms: Some(connect_ms),
+        });
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_host;
+
+    /// D-024: an IPv6 literal reaches `lookup_host` and the QUIC server name
+    /// without brackets, so `https://[::1]/` can complete a handshake.
+    #[test]
+    fn ipv6_brackets_are_stripped_for_dialling_and_the_server_name() {
+        let url = url::Url::parse("https://[::1]:8443/h3").unwrap();
+        assert_eq!(request_host(&url).unwrap(), "::1");
+        let url = url::Url::parse("https://example.invalid/h3").unwrap();
+        assert_eq!(request_host(&url).unwrap(), "example.invalid");
+        let url = url::Url::parse("https://[2001:db8::1]:443/").unwrap();
+        assert_eq!(request_host(&url).unwrap(), "2001:db8::1");
+    }
 }

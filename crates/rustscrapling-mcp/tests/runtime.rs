@@ -3,6 +3,10 @@ use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::TcpListener,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 async fn call(server: &RustScraplingMcp, tool: &str, args: Value) -> rmcp::model::CallToolResult {
@@ -35,6 +39,14 @@ async fn real_http_and_http_session_round_trip() {
         .as_str()
         .unwrap()
         .contains("MCP HTTP backend works"));
+    // Upstream `_translate_response` keeps Convertor's trailing empty chunk.
+    assert_eq!(
+        one.structured_content.as_ref().unwrap()["content"],
+        json!([
+            "Local story\n===========\n\nThe MCP HTTP backend works.",
+            ""
+        ])
+    );
 
     let opened = call(
         &handler,
@@ -60,7 +72,7 @@ async fn real_http_and_http_session_round_trip() {
 
     let sessions = call(&handler, "list_sessions", json!({})).await;
     assert_eq!(
-        sessions.structured_content.as_ref().unwrap()[0]["session_id"],
+        sessions.structured_content.as_ref().unwrap()["result"][0]["session_id"],
         "http-test"
     );
     let ended = call(&handler, "close_session", json!({"session_id":"http-test"})).await;
@@ -76,19 +88,19 @@ async fn real_http_and_http_session_round_trip() {
         .as_str()
         .unwrap()
         .contains("session_not_found"));
-    let unsupported = call(
+    // Upstream `_normalize_credentials` rejects partial credentials before
+    // any request is sent.
+    let invalid = call(
         &handler,
         "make_request",
-        json!({"url":url,"css_selector":"p"}),
+        json!({"url":url,"auth":{"username":"u"}}),
     )
     .await;
-    assert_eq!(unsupported.is_error, Some(true));
-    assert!(
-        serde_json::to_value(&unsupported.content[0]).unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported_option")
-    );
+    assert_eq!(invalid.is_error, Some(true));
+    assert!(serde_json::to_value(&invalid.content[0]).unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .contains("must contain both 'username' and 'password'"));
 }
 
 #[tokio::test]
@@ -167,17 +179,51 @@ async fn browser_get_and_session_if_chrome_is_available() {
         return;
     };
 
+    // Chrome opens extra connections (for example `/favicon.ico` and
+    // speculative preconnects). A fixed accept count lets those consume the
+    // server, after which navigation fails with ERR_CONNECTION_REFUSED
+    // (Issue #1). Serve every connection until the test finishes instead.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/page", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0; 2048];
-            let _ = stream.read(&mut buf).unwrap();
-            let body="<html><body><main><h1>Browser MCP</h1><p>CDP session success.</p></main></body></html>";
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nSet-Cookie: mcp_session=private; Path=/; SameSite=Lax\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
-        }
-    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let page_hits = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let stop = Arc::clone(&stop);
+        let page_hits = Arc::clone(&page_hits);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = [0; 2048];
+                // A preconnect may close without sending a request.
+                let Ok(size) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buf[..size]);
+                if request.starts_with("GET /page ") {
+                    page_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = "<html><body><main><h1>Browser MCP</h1><p>CDP session success.</p></main></body></html>";
+                    let _ = write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nSet-Cookie: mcp_session=private; Path=/; SameSite=Lax\r\nConnection: close\r\n\r\n{body}",body.len());
+                } else if size > 0 {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            }
+        })
+    };
     let handler = RustScraplingMcp::default();
     let path = chrome.to_string_lossy();
     let once = call(
@@ -246,9 +292,21 @@ async fn browser_get_and_session_if_chrome_is_available() {
         .as_str()
         .unwrap()
         .starts_with("/9j/"));
+    let element = call(
+        &handler,
+        "browser_screenshot",
+        json!({"session_id":"browser-test","selector":"h1"}),
+    )
+    .await;
+    assert_eq!(element.is_error, Some(false), "{element:?}");
+    assert!(serde_json::to_value(&element.content[0]).unwrap()["data"]
+        .as_str()
+        .unwrap()
+        .starts_with("iVBORw0KGgo"));
     for invalid in [
-        json!({"selector":"h1"}),
+        json!({"selector":"h1","full_page":true}),
         json!({"image_type":"png","quality":50}),
+        json!({"selector":"#missing","timeout":200}),
     ] {
         let mut args = invalid.as_object().unwrap().clone();
         args.insert("session_id".into(), json!("browser-test"));
@@ -286,7 +344,7 @@ async fn browser_get_and_session_if_chrome_is_available() {
     assert_eq!(saved.is_error, Some(false), "{saved:?}");
     assert_eq!(
         saved.structured_content.as_ref().unwrap()["contents"],
-        "cookies_and_active_origin_local_storage"
+        "playwright_storage_state"
     );
     let content = std::fs::read_to_string(dir.join("login.json")).unwrap();
     assert!(content.contains("mcp_session"));
@@ -364,7 +422,9 @@ async fn browser_get_and_session_if_chrome_is_available() {
         .is_error,
         Some(false)
     );
+    stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
+    assert!(page_hits.load(Ordering::SeqCst) >= 2);
     std::env::remove_var("RUSTSCRAPLING_STATE_DIR");
     std::fs::remove_dir_all(dir).unwrap();
 }

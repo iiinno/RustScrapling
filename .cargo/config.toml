@@ -1,0 +1,22 @@
+# Project-wide Cargo settings. Documentation: docs/REPRODUCIBLE_BUILDS.md
+#
+# The release profile settings that make two builds of the same commit
+# byte-identical live here, so a plain `cargo build --release` on any machine
+# uses them.  The parts that depend on the machine stay in the environment,
+# because Cargo configuration cannot interpolate paths:
+#
+#   RUSTFLAGS="--remap-path-prefix=<checkout>=/build/rustscrapling \
+#              --remap-path-prefix=$HOME/.cargo=/cargo"
+#   SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+#
+# .github/workflows/g13-reproducible.yml sets both, builds the same commit twice
+# in two jobs and compares the SHA-256 of the binaries.
+
+[profile.release]
+# Debug info embeds absolute source paths, so release artifacts keep none.
+# The release smoke test only reads --version and --help output.
+debug = 0
+strip = "debuginfo"
+# Fixed and explicit: the value changes the codegen partitioning, and the default
+# has changed between Cargo releases in the past.
+codegen-units = 16

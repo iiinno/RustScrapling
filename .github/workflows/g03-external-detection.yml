@@ -1,0 +1,105 @@
+name: G-03 external bot-detection pages (real Chrome, manual)
+
+# Plan G-03: 外部検証サイト（ボット検知ページ）での記録。
+#
+# このリポジトリの開発コンテナは TLS 終端プロキシ配下で外部サイトへ直接
+# 出られないため、直接通信できる CI ランナーで実 Chrome for Testing
+# （headless）を使い、ボット検知ページの判定を DOM 値・本文・
+# スクリーンショットとして artifact に残す。ブラウザ操作は RustScrapling
+# 本体のブラウザAPI（`crates/rustscrapling-browser`）を通す
+# （`crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`）。
+# Playwright などの別実装では開かない。
+#
+# 負荷方針: `bench/bot_detection_targets.json` の 6 ページへ 1 回ずつ
+# ナビゲーションするだけ。再試行・再読込をしない。同じホストへは最大 2 回。
+# 対象は `bench/corpus.toml` の category = "bot-challenge"
+# （allowed_for_testing = true）と、Plan.md / docs/STEALTH.md が確認先として
+# 挙げているページから選ぶ。
+#
+# このジョブは既定の CI（push / pull_request）では動かない。chrome-e2e /
+# chrome-matrix ジョブは同じテストバイナリを `--ignored` で実行するが、
+# RUSTSCRAPLING_EXTERNAL_DETECTION_OUT が無いので外部へ出ずに戻る。
+
+on:
+  workflow_dispatch:
+    inputs:
+      chrome_version:
+        description: "Chrome for Testing version: pinned (default), an exact version, or stable"
+        required: true
+        default: "pinned"
+        type: string
+      chrome_sha256:
+        description: "SHA-256 of the archive; required for versions that are not pinned"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches: [agent/g03-external]
+    paths:
+      - .github/workflows/g03-external-detection.yml
+      - bench/bot_detection_targets.json
+      - scripts/external_detection.sh
+      - crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs
+
+permissions:
+  contents: read
+
+jobs:
+  external-detection:
+    name: External bot-detection pages / real Chrome headless
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+      CHROME_VERSION: ${{ github.event_name == 'push' && 'pinned' || inputs.chrome_version }}
+      CHROME_SHA256: ${{ github.event_name == 'push' && '' || inputs.chrome_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record environment
+        run: |
+          uname -a; nproc; free -m; git rev-parse HEAD
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config libxml2-dev nasm
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build CLI (rustscrapling install)
+        run: cargo +stable build --locked -p rustscrapling-cli
+      - name: Allow the Chrome sandbox for binaries outside /opt (Ubuntu 24.04 AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install Chrome for Testing (version and SHA-256 verified by rustscrapling)
+        run: |
+          args="--dir $RUNNER_TEMP/cft --version $CHROME_VERSION"
+          if [ -n "$CHROME_SHA256" ]; then
+            args="$args --sha256 $CHROME_SHA256"
+          fi
+          target/debug/rustscrapling install $args
+      - name: Locate the installed Chrome
+        id: chrome
+        run: |
+          binary="$(find "$RUNNER_TEMP/cft" -path '*chrome-linux64/chrome' -type f | head -n 1)"
+          test -x "$binary"
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+          "$binary" --version
+      - name: G-03 external bot-detection record (one navigation per page)
+        shell: bash
+        run: |
+          set -o pipefail
+          # この worktree は core.fileMode=false なので実行ビットは記録されない。
+          # 呼び出し側で sh を明示する。
+          sh scripts/external_detection.sh \
+            "${{ steps.chrome.outputs.binary }}" "$RUNNER_TEMP/g03-external" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the record (results.json, page DOM, screenshots, summary)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g03-external-detection-${{ github.sha }}
+          path: ${{ runner.temp }}/g03-external
+          if-no-files-found: warn
+          retention-days: 90

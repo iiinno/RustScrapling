@@ -28,6 +28,9 @@ pub enum BrowserError {
     Disconnected,
     Timeout(String),
     InvalidArgument(String),
+    /// A bot challenge remained after solving was attempted. Kept distinct so
+    /// callers can report `blocked` instead of a generic browser failure.
+    Blocked(String),
 }
 
 impl fmt::Display for BrowserError {
@@ -38,6 +41,7 @@ impl fmt::Display for BrowserError {
             Self::Disconnected => write!(f, "CDP connection closed"),
             Self::Timeout(command) => write!(f, "CDP operation timed out: {command}"),
             Self::InvalidArgument(msg) => write!(f, "invalid browser argument: {msg}"),
+            Self::Blocked(msg) => write!(f, "browser challenge blocked: {msg}"),
         }
     }
 }
@@ -50,6 +54,38 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
     pub params: Value,
 }
+
+const EVENT_BUFFER: usize = 4096;
+
+/// First CDP trace timestamp, so `RUSTSCRAPLING_TRACE_CDP_METHODS` output can
+/// be read as a timeline by `bench/diagnose_browser.py`. Method names, ids and
+/// timings only: no header, body or cookie value is printed.
+fn trace_start() -> &'static std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now)
+}
+
+fn trace(message: std::fmt::Arguments<'_>) {
+    if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
+        eprintln!("CDP t={}ms {message}", trace_start().elapsed().as_millis());
+    }
+}
+
+/// Events that are delivered for every response chunk but are not part of any
+/// consumer here. A page with a few hundred subresources emits thousands of
+/// them, and a fixed-capacity broadcast channel silently drops the oldest
+/// events when the reader falls behind — including the navigation's own
+/// `Network.responseReceived`. Dropping them at the transport keeps the events
+/// the network and page monitors actually replay.
+const UNUSED_EVENTS: &[&str] = &[
+    "Network.dataReceived",
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceivedExtraInfo",
+    "Network.webSocketFrameReceived",
+    "Network.webSocketFrameSent",
+    "Network.webSocketFrameError",
+    "Network.eventSourceMessageReceived",
+];
 
 pub(crate) struct Connection {
     writer: Mutex<Writer>,
@@ -81,7 +117,7 @@ impl Connection {
             .await
             .map_err(|e| BrowserError::Io(e.to_string()))?;
         let (writer, mut reader) = websocket.split();
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
         let this = Arc::new(Self {
             writer: Mutex::new(writer),
             pending: Mutex::new(HashMap::new()),
@@ -102,9 +138,7 @@ impl Connection {
                     break;
                 };
                 if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                    if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
-                        eprintln!("CDP recv id={id}");
-                    }
+                    trace(format_args!("recv id={id}"));
                     if let Some(sender) = this.pending.lock().await.remove(&id) {
                         let outcome = if let Some(error) = value.get("error") {
                             Err(BrowserError::Protocol(error.to_string()))
@@ -114,11 +148,14 @@ impl Connection {
                         let _ = sender.send(outcome);
                     }
                 } else if let Ok(event) = serde_json::from_value::<CdpEvent>(value) {
+                    if UNUSED_EVENTS.contains(&event.method.as_str()) {
+                        continue;
+                    }
                     if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some()
                         && (event.method.starts_with("Page.")
                             || event.method.starts_with("Target."))
                     {
-                        eprintln!("CDP event {}", event.method);
+                        trace(format_args!("event {}", event.method));
                     }
                     let _ = this.events.send(event);
                 }
@@ -180,7 +217,7 @@ impl Connection {
             message["sessionId"] = session_id.into();
         }
         if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
-            eprintln!("CDP send id={id} method={method}");
+            trace(format_args!("send id={id} method={method}"));
         }
         self.history.lock().await.push(method.to_owned());
         let data = Message::Text(message.to_string().into());

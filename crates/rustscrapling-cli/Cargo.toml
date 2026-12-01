@@ -18,6 +18,14 @@ rustscrapling-fetch = { path = "../rustscrapling-fetch" }
 rustscrapling-browser = { path = "../rustscrapling-browser" }
 rustscrapling-spider = { path = "../rustscrapling-spider" }
 rustscrapling-daemon = { path = "../rustscrapling-daemon", features = ["fetch-integration"] }
+rustscrapling-mcp = { path = "../rustscrapling-mcp" }
 clap.workspace = true
+# Direct dependency for the local time zone `setup_logger` needs (`localtime_r`
+# on Unix, `localtime_s` on Windows). Already in `Cargo.lock` through tokio/nix,
+# so this adds no new crate or version; reimplementing `struct tm` by hand would
+# risk the glibc `tm_gmtoff`/`tm_zone` tail.
+libc = "0.2"
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate"] }
