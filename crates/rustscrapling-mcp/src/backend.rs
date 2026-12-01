@@ -4,15 +4,14 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use rustscrapling_browser::{
     detect_block, parse_additional_args, AdditionalArgs, AdditionalArgsError, BrowserAction,
     BrowserClient, BrowserOriginState, BrowserPage, ElementState, InitScript, LaunchOptions,
-    LoadState, MouseButton, NetworkRecord, ObscuraOptions, PageSettings, PointerTarget,
-    ProxyConfig,
+    LoadState, NetworkRecord, ObscuraOptions, PageSettings, ProxyConfig,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
 use rustscrapling_fetch::{ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason};
