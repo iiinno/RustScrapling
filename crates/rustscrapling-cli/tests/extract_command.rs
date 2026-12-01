@@ -573,15 +573,20 @@ fn serve_cdp(
         let Some(method) = message["method"].as_str().map(str::to_owned) else {
             continue;
         };
-        // The browser path calls JS for two different reasons: the solver
-        // measures the widget, and a `wait_selector` counts matches. Tag the
-        // selector query so the test can see which came first.
+        // The browser path calls JS for three different reasons: the solver
+        // measures the widget, a `wait_selector` counts matches, and the
+        // solver's page-stability wait reads `document.readyState`. Tag the
+        // last two so the test can tell them from the widget measurement.
         let declaration = message["params"]["functionDeclaration"]
             .as_str()
             .unwrap_or_default();
         let query = method == "Runtime.callFunctionOn" && declaration.contains("__rsx.query");
+        let ready_state =
+            method == "Runtime.callFunctionOn" && declaration.contains("document.readyState");
         let entry = if query {
             format!("{method}(query)")
+        } else if ready_state {
+            format!("{method}(readyState)")
         } else {
             method.clone()
         };
@@ -621,13 +626,16 @@ fn serve_cdp(
             "Runtime.evaluate" => {
                 serde_json::json!({"result": {"type": "string", "value": "complete"}})
             }
-            // The solver's `widget_corner` sees a Turnstile box at (120, 240);
-            // a `wait_selector` count sees exactly one match.
+            // The solver's widget measurement sees a mounted Turnstile iframe
+            // whose box sits at (120, 240); a `wait_selector` count sees exactly
+            // one match; the stability wait reads a finished document.
             "Runtime.callFunctionOn" => {
                 let value = if query {
                     serde_json::json!([1, true])
+                } else if ready_state {
+                    serde_json::json!("complete")
                 } else {
-                    serde_json::json!({"x": 120.0, "y": 240.0})
+                    serde_json::json!({"frame": true, "box": {"x": 120.0, "y": 240.0}})
                 };
                 serde_json::json!({"result": {"type": "object", "value": value}})
             }
@@ -657,6 +665,9 @@ fn serve_cdp(
                 "params": {"timestamp": 0}}),
             serde_json::json!({"method": "Page.lifecycleEvent", "sessionId": "mock-session",
                 "params": {"frameId": "mock-tab", "loaderId": "nav-loader", "name": "load"}}),
+            serde_json::json!({"method": "Page.lifecycleEvent", "sessionId": "mock-session",
+                "params": {"frameId": "mock-tab", "loaderId": "nav-loader",
+                    "name": "DOMContentLoaded"}}),
             serde_json::json!({"method": "Page.lifecycleEvent", "sessionId": "mock-session",
                 "params": {"frameId": "mock-tab", "loaderId": "nav-loader",
                     "name": "networkIdle"}}),
@@ -886,7 +897,8 @@ fn extract_fetch_solve_cloudflare_returns_an_ordinary_page_with_real_chrome() {
 /// Real Chrome (opt-in): an interstitial that never clears is a typed
 /// `blocked` error from the solver itself — the challenge page is never saved
 /// and the flag never turns a failure into a success. `--solve-cloudflare`
-/// retries twice with the upstream clearance wait, so this test takes ~25 s.
+/// gives up after the upstream three solve passes, each with the 10 s
+/// clearance wait, so this test takes ~35 s.
 #[test]
 #[ignore = "requires Chrome; set RUSTSCRAPLING_CHROME_FOR_TESTING"]
 fn extract_fetch_solve_cloudflare_reports_an_unsolved_challenge_with_real_chrome() {
