@@ -20,6 +20,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -35,9 +36,16 @@ NAVIGATION_TIMING = (
     " resources: performance.getEntriesByType('resource').length}; })()"
 )
 
+SETTLE_PROBE = (
+    "(() => ({title: document.title,"
+    " textLength: (document.body && document.body.innerText || '').length,"
+    " htmlLength: document.documentElement ? document.documentElement.outerHTML.length : 0,"
+    " url: location.href, readyState: document.readyState}))()"
+)
+
 
 def diagnose(binary: str, open_args: dict, url: str, timeout: float,
-             trace: bool = False) -> dict:
+             trace: bool = False, settle_until: float = 0.0) -> dict:
     result: dict = {"url": url, "backend": "obscura" if "cdp_url" in open_args else "chrome"}
     with McpProcess(binary, timeout + 30) as mcp:
         mcp.initialize()
@@ -82,6 +90,25 @@ def diagnose(binary: str, open_args: dict, url: str, timeout: float,
             result["request_count"] = len(requests)
         else:
             result["network_error"] = (network.get("result") or {}).get("content")
+        if settle_until > 0:
+            # Whether a challenge page replaces itself if we just wait. Polls
+            # the already-open page; no new navigation, no body text printed.
+            series = []
+            started = time.monotonic()
+            while True:
+                probe = mcp.call("browser_evaluate", {
+                    "session_id": "diag", "expression": SETTLE_PROBE}, timeout=30)
+                blocks = (probe.get("result") or {}).get("content") or []
+                snapshot = {"t": round(time.monotonic() - started, 1)}
+                try:
+                    snapshot.update(json.loads(blocks[0].get("text")))
+                except (TypeError, ValueError, IndexError, AttributeError):
+                    snapshot["probe_error"] = blocks[0].get("text") if blocks else None
+                series.append(snapshot)
+                if time.monotonic() - started >= settle_until:
+                    break
+                time.sleep(2.0)
+            result["settle"] = series
         try:
             mcp.call("close_session", {"session_id": "diag"}, timeout=10)
         except TimeoutError:
@@ -108,6 +135,10 @@ def main() -> int:
     parser.add_argument("--trace", action="store_true",
                         help="also print the CDP command/event timeline (method names and "
                              "timings only) from RUSTSCRAPLING_TRACE_CDP_METHODS")
+    parser.add_argument("--settle-until", type=float, default=0.0,
+                        help="after the fetch, poll the open page every 2s up to this many "
+                             "seconds (title/text length/url), to see if a challenge page "
+                             "replaces itself when we just wait")
     args = parser.parse_args()
     urls = [url.strip() for url in args.urls.split(",") if url.strip()]
     if args.trace:
@@ -124,11 +155,13 @@ def main() -> int:
     for url in urls:
         if chrome:
             print(json.dumps(diagnose(args.rust, {"executable_path": chrome}, url,
-                                      args.timeout, args.trace), ensure_ascii=False))
+                                      args.timeout, args.trace, args.settle_until),
+                             ensure_ascii=False))
         if args.obscura:
             with ObscuraServer(args.obscura) as server:
                 print(json.dumps(diagnose(args.rust, {"cdp_url": server.endpoint}, url,
-                                          args.timeout, args.trace), ensure_ascii=False))
+                                          args.timeout, args.trace, args.settle_until),
+                                 ensure_ascii=False))
     return 0
 
 

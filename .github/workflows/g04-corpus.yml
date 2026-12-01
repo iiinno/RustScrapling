@@ -28,6 +28,11 @@ on:
         description: "Comma-separated URLs for one browser-fetch diagnosis (empty = skip)"
         required: false
         default: ""
+      settle_seconds:
+        description: "After each diagnose fetch, poll the open page up to this many seconds"
+        required: false
+        default: "0"
+        type: string
 
 permissions:
   contents: read
@@ -85,6 +90,7 @@ jobs:
           --rust target/release/rustscrapling
           --chrome /usr/bin/google-chrome
           --obscura "$RUSTSCRAPLING_OBSCURA_PATH"
+          --settle-until "${{ inputs.settle_seconds }}"
           --urls "${{ inputs.diagnose }}"
       - name: Static mode
         if: github.event_name == 'push' || (inputs.mode != 'browser' && inputs.mode != 'browser-obscura' && inputs.mode != 'none')
