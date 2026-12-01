@@ -18,8 +18,9 @@
 //! `time.localtime`; [`crate::logging::format_timestamp`] asks the C library for
 //! the broken-down local time (`localtime_r`/`localtime_s`) and only falls back
 //! to its own UTC arithmetic when no C localtime exists or it rejects the
-//! timestamp. This mirrors `rustscrapling_cli::logging`, which keeps the same
-//! convention for `setup_logger`.
+//! timestamp. The CLI's `setup_logger` renders its `asctime` from the same
+//! helpers ([`CivilTime`], [`local_fields`], [`civil_from_days`]) instead of
+//! keeping a second copy.
 //!
 //! A write failure is not fatal, like upstream's `Handler.handleError`: the
 //! crawl keeps running instead of failing on a logging problem. Configuration
@@ -380,7 +381,7 @@ fn format_date(pieces: &[DatePiece], at: SystemTime) -> String {
 }
 
 /// The `y, m, d, h, min, s` fields the date format prints.
-type CivilTime = (i64, i64, i64, i64, i64, i64);
+pub type CivilTime = (i64, i64, i64, i64, i64, i64);
 
 /// `time.localtime(record.created)` for `at`.
 fn civil_time(at: SystemTime) -> CivilTime {
@@ -410,7 +411,7 @@ fn civil_time(at: SystemTime) -> CivilTime {
 
 /// The local broken-down time the C library reports for `seconds`.
 #[cfg(any(unix, windows))]
-fn local_fields(seconds: u64) -> Option<CivilTime> {
+pub fn local_fields(seconds: u64) -> Option<CivilTime> {
     let tm = local_tm(seconds)?;
     Some((
         i64::from(tm.tm_year) + 1900,
@@ -424,7 +425,7 @@ fn local_fields(seconds: u64) -> Option<CivilTime> {
 
 /// Targets with no C localtime keep the UTC rendering (see [`civil_time`]).
 #[cfg(not(any(unix, windows)))]
-fn local_fields(_seconds: u64) -> Option<CivilTime> {
+pub fn local_fields(_seconds: u64) -> Option<CivilTime> {
     None
 }
 
@@ -453,7 +454,7 @@ fn local_tm(seconds: u64) -> Option<libc::tm> {
 
 /// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a proleptic
 /// Gregorian date, used when the C library has no localtime for `at`.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
