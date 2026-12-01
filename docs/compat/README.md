@@ -39,7 +39,7 @@ Rust build, Python-Scrapling dependencies, or external network after checkout.
 | --- | --- |
 | `UPSTREAM_API_V05.json` | Direct method signatures, statically resolvable inheritance within selected classes, public aliases, non-private module-level functions, expanded known Click decorator options, TypedDict definitions and export names; **not** every external-base/dynamic API or runtime behavior |
 | `MCP_ACTIONS_V05.json` | Exactly 16 registered upstream tool signatures/descriptions and the 12 action-discriminated TypedDict definitions |
-| `PARITY_AUDIT.json` | Structured static comparison against Rust `tools.json` plus browser action match-arm detection in `backend.rs`; never reports runtime parity as verified |
+| `PARITY_AUDIT.json` | Structured static comparison against Rust `tools.json` plus browser action match-arm detection in `backend.rs` and its `backend/*.rs` submodules; never reports runtime parity as verified |
 | `PARITY_MATRIX.md` | Human-readable audit, worklist and each scoped method's source location and tentative owner crate |
 
 The public method listing includes `@overload` declarations as individual
