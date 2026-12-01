@@ -9,6 +9,12 @@ use serde_json::{json, Value};
 
 use crate::{BrowserError, BrowserPage};
 
+/// Upstream `StealthySessionMixin.__validate__` builds every stealth context
+/// with `screen` and `viewport` fixed at 1920x1080. The launch window asks for
+/// the same size, so `window.outerWidth`/`outerHeight` start out agreeing with
+/// `screen` instead of contradicting it.
+pub const UPSTREAM_VIEWPORT: (u32, u32) = (1920, 1080);
+
 /// Upstream `DEFAULT_ARGS` + `STEALTH_ARGS` (scrapling/engines/constants.py at the
 /// pinned commit), used for every browser RustScrapling launches itself. All
 /// launches use a fresh throwaway profile, so `--password-store=basic` never
@@ -343,6 +349,192 @@ impl Fingerprint {
             ..PageSettings::default()
         }
     }
+
+    /// The User-Agent Client Hints this identity advertises, or `None` for the
+    /// engines that send none (Firefox, Safari).
+    fn client_hints(&self) -> Option<ClientHints> {
+        if self.sec_chua.is_empty() {
+            return None;
+        }
+        Some(ClientHints {
+            brands: parse_brands(self.sec_chua)?,
+            // The header value is the identity's own spelling of the platform,
+            // so the metadata repeats it verbatim; the version can only come
+            // from the User-Agent's platform token.
+            platform: self.sec_chua_platform.trim_matches('"'),
+            platform_version: platform_hints(self.user_agent)?.1,
+            architecture: architecture(self.user_agent),
+            bitness: "64",
+            mobile: self.sec_chua_mobile == "?1",
+        })
+    }
+}
+
+/// One `Emulation.UserAgentMetadata.brands` entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Brand {
+    name: String,
+    version: String,
+}
+
+/// The Client Hints one Chromium identity advertises. Derived from the fixed
+/// table, so the `Sec-CH-UA*` headers, `navigator.userAgentData` and the
+/// User-Agent are the same identity instead of three separate claims.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ClientHints {
+    /// `brands`, in the order `Sec-CH-UA` sends them.
+    brands: Vec<Brand>,
+    platform: &'static str,
+    platform_version: String,
+    architecture: &'static str,
+    bitness: &'static str,
+    mobile: bool,
+}
+
+/// Chrome rotates its GREASE brand name and version with the Chrome major, so a
+/// User-Agent the table does not list (a caller's own `user_agent`, or the
+/// `Browser.getVersion` string of a headless launch) has no authoritative
+/// value. The table's own pair is reused, so one build never advertises two
+/// different GREASE brands.
+const GREASE_BRAND: (&str, &str) = ("Not_A Brand", "24");
+
+/// Chrome reports the Linux kernel release as `platformVersion`, and a
+/// User-Agent carries no kernel version; one mainstream release stands in for
+/// it. Windows and macOS need no such value: their tokens are in the
+/// User-Agent itself.
+const LINUX_PLATFORM_VERSION: &str = "6.6.0";
+
+impl ClientHints {
+    /// `Emulation.setUserAgentOverride`'s `userAgentMetadata`. Exactly the
+    /// fields the pinned Chrome protocol revision accepts: `fullVersionList`
+    /// took the place of the removed `fullVersion`, and every Chromium in this
+    /// table is a desktop build.
+    fn metadata(&self) -> Value {
+        let brand = |entry: &Brand| json!({ "brand": entry.name.as_str(), "version": entry.version.as_str() });
+        let full_brand = |entry: &Brand| {
+            json!({
+                "brand": entry.name.as_str(),
+                "version": format!("{}.0.0.0", entry.version),
+            })
+        };
+        json!({
+            "brands": self.brands.iter().map(brand).collect::<Vec<Value>>(),
+            "fullVersionList": self.brands.iter().map(full_brand).collect::<Vec<Value>>(),
+            "platform": self.platform,
+            "platformVersion": self.platform_version.as_str(),
+            "architecture": self.architecture,
+            "bitness": self.bitness,
+            "model": "",
+            "mobile": self.mobile,
+            "wow64": false,
+            "formFactors": ["Desktop"],
+        })
+    }
+}
+
+/// Read a `Sec-CH-UA` header value back into its brands, keeping the header's
+/// own order (`"Google Chrome";v="149", "Chromium";v="149", "Not_A Brand";v="24"`).
+/// The table's Client Hints are the authoritative spelling, so the metadata
+/// repeats them instead of inventing brands from the User-Agent.
+fn parse_brands(header: &str) -> Option<Vec<Brand>> {
+    fn unquote(text: &str) -> Option<String> {
+        text.trim()
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    }
+    let mut brands = Vec::new();
+    for brand in header.split(',') {
+        let (name, version) = brand.trim().split_once(";v=")?;
+        brands.push(Brand {
+            name: unquote(name)?,
+            version: unquote(version)?,
+        });
+    }
+    (!brands.is_empty()).then_some(brands)
+}
+
+/// The `platform` a User-Agent names, with the `platformVersion` Chrome reports
+/// for it. Every table row's `Sec-CH-UA-Platform` has to agree with this name;
+/// the version comes from the User-Agent's own token where there is one.
+fn platform_hints(user_agent: &str) -> Option<(&'static str, String)> {
+    if let Some(rest) = user_agent.split("Windows NT ").nth(1) {
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let major = token.split('.').next().unwrap_or_default();
+        // `Windows NT 10.0` is Windows 10/11, which Chrome reports as `10.0.0`.
+        return (!major.is_empty()).then(|| ("Windows", format!("{major}.0.0")));
+    }
+    if let Some(rest) = user_agent.split("Mac OS X ").nth(1) {
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '_')
+            .collect();
+        // The token is frozen at `10_15_7` for macOS 11 and later; Chrome
+        // reports the dotted form, which is what the token can prove.
+        return (!token.is_empty()).then(|| ("macOS", token.replace('_', ".")));
+    }
+    user_agent
+        .contains("Linux")
+        .then(|| ("Linux", LINUX_PLATFORM_VERSION.to_owned()))
+}
+
+/// Chrome's `architecture`: every identity here is an x86-64 desktop, which the
+/// User-Agent's own tokens confirm.
+fn architecture(user_agent: &str) -> &'static str {
+    if user_agent.contains("aarch64") || user_agent.contains("ARM") {
+        "arm"
+    } else {
+        "x86"
+    }
+}
+
+/// Client Hints for a Chromium User-Agent the table does not list: a caller's
+/// own `user_agent`, or the Chrome that was launched. Only the User-Agent is
+/// evidence here, so the brands carry its `Chrome/{major}` token and the
+/// table's GREASE brand; a non-Chromium User-Agent (the table's Firefox and
+/// Safari rows included) has no Client Hints at all.
+fn client_hints_for(user_agent: &str) -> Option<ClientHints> {
+    if let Some(entry) = FINGERPRINTS
+        .iter()
+        .find(|entry| entry.user_agent == user_agent)
+    {
+        return entry.client_hints();
+    }
+    let major: String = user_agent
+        .split("Chrome/")
+        .nth(1)?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if major.is_empty() {
+        return None;
+    }
+    let (platform, platform_version) = platform_hints(user_agent)?;
+    Some(ClientHints {
+        brands: vec![
+            Brand {
+                name: "Google Chrome".to_owned(),
+                version: major.clone(),
+            },
+            Brand {
+                name: "Chromium".to_owned(),
+                version: major,
+            },
+            Brand {
+                name: GREASE_BRAND.0.to_owned(),
+                version: GREASE_BRAND.1.to_owned(),
+            },
+        ],
+        platform,
+        platform_version,
+        architecture: architecture(user_agent),
+        bitness: "64",
+        mobile: false,
+    })
 }
 
 /// Session-level settings applied once to a fresh page.
@@ -365,6 +557,10 @@ impl BrowserPage {
     /// Apply locale/timezone/user-agent emulation and initial cookies.
     pub async fn apply_settings(&self, settings: &PageSettings) -> Result<(), BrowserError> {
         if let Some((width, height)) = settings.viewport {
+            // The window resize goes first: Playwright does the same, because
+            // `window.outerWidth`/`outerHeight` report the window, not the
+            // emulated viewport, and the override must survive the resize.
+            self.align_window_with_screen(width, height).await;
             self.raw(
                 "Emulation.setDeviceMetricsOverride",
                 json!({"width": width, "height": height, "deviceScaleFactor": 1,
@@ -420,12 +616,55 @@ impl BrowserPage {
             if let Some(locale) = &settings.locale {
                 params["acceptLanguage"] = locale.clone().into();
             }
+            // An override without metadata empties `navigator.userAgentData`
+            // entirely, which is itself a mismatch signal (D-0xx). Playwright
+            // sends the metadata for the same reason (crPage
+            // `_updateUserAgent`); the brands are taken from the table, not
+            // left for the launched Chrome to invent.
+            if let Some(hints) = client_hints_for(&agent) {
+                params["userAgentMetadata"] = hints.metadata();
+            }
             self.raw("Emulation.setUserAgentOverride", params).await?;
         }
         if !settings.cookies.is_empty() {
             self.set_cookies(&settings.cookies).await?;
         }
         Ok(())
+    }
+
+    /// Ask the browser window to become `width`x`height`, so
+    /// `window.outerWidth`/`outerHeight` report the emulated `screen` instead of
+    /// whatever the launch asked for. Playwright reads
+    /// `Browser.getWindowForTarget` and calls `Browser.setWindowBounds` for the
+    /// same reason (crPage `_updateViewport`), and it tolerates a page with no
+    /// window in the same way.
+    ///
+    /// A CDP server that has no browser window (Obscura, the old headless
+    /// shell) answers these commands with an error, and the viewport override
+    /// still applies. Nothing is claimed here that a test does not check: the
+    /// real-Chrome E2E reads `outerWidth`/`outerHeight` back, so a browser that
+    /// silently keeps the old window size fails there, not silently here.
+    async fn align_window_with_screen(&self, width: u32, height: u32) {
+        let Ok(window) = self.raw("Browser.getWindowForTarget", json!({})).await else {
+            return;
+        };
+        let Some(window_id) = window.get("windowId").and_then(Value::as_i64) else {
+            return;
+        };
+        // A maximised, minimised or full-screen window refuses a size; Chrome
+        // needs the normal state first (Playwright does the same).
+        let state = window
+            .pointer("/bounds/windowState")
+            .and_then(Value::as_str)
+            .unwrap_or("normal");
+        if state != "normal" {
+            let normal = json!({"windowId": window_id, "bounds": {"windowState": "normal"}});
+            if self.raw("Browser.setWindowBounds", normal).await.is_err() {
+                return;
+            }
+        }
+        let sized = json!({"windowId": window_id, "bounds": {"width": width, "height": height}});
+        let _ = self.raw("Browser.setWindowBounds", sized).await;
     }
 
     /// The timezone the page's own JavaScript engine reports. `Runtime.evaluate`
@@ -829,5 +1068,242 @@ mod fingerprint_tests {
         );
         let last = fingerprint_for(FINGERPRINTS.len() as u64 - 1);
         assert_eq!(last, &FINGERPRINTS[FINGERPRINTS.len() - 1]);
+    }
+}
+
+/// The Client Hints the page sees are built from the same table row as the
+/// headers the HTTP tier sends, so the two can never drift apart.
+#[cfg(test)]
+mod client_hints_tests {
+    use super::*;
+
+    /// Rebuild a `Sec-CH-UA` header value from brands, the way Chrome writes it.
+    fn header(brands: &[Brand]) -> String {
+        brands
+            .iter()
+            .map(|brand| format!("\"{}\";v=\"{}\"", brand.name, brand.version))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn chromium_rows() -> impl Iterator<Item = &'static Fingerprint> {
+        FINGERPRINTS
+            .iter()
+            .filter(|entry| !entry.sec_chua.is_empty())
+    }
+
+    /// The metadata brands are the `Sec-CH-UA` header, and the metadata
+    /// platform is the `Sec-CH-UA-Platform` value: one identity, three places.
+    #[test]
+    fn chromium_rows_advertise_their_own_client_hints() {
+        assert!(chromium_rows().count() > 0, "the table has no Chromium row");
+        for entry in chromium_rows() {
+            let hints = entry
+                .client_hints()
+                .unwrap_or_else(|| panic!("{} has no client hints", entry.user_agent));
+            assert_eq!(
+                header(&hints.brands),
+                entry.sec_chua,
+                "{}",
+                entry.user_agent
+            );
+            assert_eq!(
+                format!("\"{}\"", hints.platform),
+                entry.sec_chua_platform,
+                "{}",
+                entry.user_agent
+            );
+            assert_eq!(hints.mobile, entry.sec_chua_mobile == "?1");
+            assert_eq!(hints.architecture, "x86");
+            assert_eq!(hints.bitness, "64");
+        }
+    }
+
+    /// A User-Agent whose platform and version disagree with the metadata is the
+    /// mismatch this whole path exists to remove.
+    #[test]
+    fn the_metadata_platform_agrees_with_the_user_agent() {
+        for entry in chromium_rows() {
+            let hints = entry.client_hints().expect("client hints");
+            let (platform, version) = platform_hints(entry.user_agent).expect("a desktop platform");
+            assert_eq!(hints.platform, platform, "{}", entry.user_agent);
+            assert_eq!(hints.platform_version, version, "{}", entry.user_agent);
+            assert!(!hints.platform_version.is_empty());
+        }
+        // The pinned table only carries Windows, macOS and Linux desktops; each
+        // platform's version is fixed, so a table edit cannot silently change it.
+        let windows = FINGERPRINTS[0].client_hints().expect("windows");
+        assert_eq!(windows.platform_version, "10.0.0");
+        let macos = FINGERPRINTS[2].client_hints().expect("macos");
+        assert_eq!(
+            (macos.platform, macos.platform_version.as_str()),
+            ("macOS", "10.15.7")
+        );
+        let linux = FINGERPRINTS[4].client_hints().expect("linux");
+        assert_eq!(
+            (linux.platform, linux.platform_version.as_str()),
+            ("Linux", "6.6.0")
+        );
+    }
+
+    /// The brand versions are the User-Agent's own Chrome major, in both the
+    /// major-only list and the full version list, so `Sec-CH-UA` cannot claim a
+    /// different Chrome than the User-Agent does.
+    #[test]
+    fn the_metadata_brands_agree_with_the_user_agent_version() {
+        for entry in chromium_rows() {
+            let hints = entry.client_hints().expect("client hints");
+            let major = entry
+                .user_agent
+                .split("Chrome/")
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .expect("a Chrome user agent has a version");
+            for brand in &hints.brands {
+                if brand.name.contains("Chromium") || brand.name == "Google Chrome" {
+                    assert_eq!(brand.version, major, "{}", entry.user_agent);
+                }
+            }
+            let metadata = hints.metadata();
+            let full: Vec<String> = metadata["fullVersionList"]
+                .as_array()
+                .expect("fullVersionList")
+                .iter()
+                .map(|brand| {
+                    format!(
+                        "{}/{}",
+                        brand["brand"].as_str().unwrap(),
+                        brand["version"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            assert_eq!(
+                full,
+                vec![
+                    format!("Google Chrome/{major}.0.0.0"),
+                    format!("Chromium/{major}.0.0.0"),
+                    format!("{}/{}.0.0.0", GREASE_BRAND.0, GREASE_BRAND.1),
+                ],
+                "{}",
+                entry.user_agent
+            );
+        }
+    }
+
+    /// The pinned Chrome protocol revision has no `fullVersion` field, and an
+    /// unknown field is a CDP error rather than a silently ignored one.
+    #[test]
+    fn the_metadata_is_the_payload_the_protocol_expects() {
+        let hints = FINGERPRINTS[0].client_hints().expect("client hints");
+        let metadata = hints.metadata();
+        let object = metadata.as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "architecture",
+                "bitness",
+                "brands",
+                "formFactors",
+                "fullVersionList",
+                "mobile",
+                "model",
+                "platform",
+                "platformVersion",
+                "wow64",
+            ],
+            "{metadata}"
+        );
+        assert_eq!(metadata["platform"], "Windows");
+        assert_eq!(metadata["platformVersion"], "10.0.0");
+        assert_eq!(metadata["architecture"], "x86");
+        assert_eq!(metadata["bitness"], "64");
+        assert_eq!(metadata["model"], "");
+        assert_eq!(metadata["mobile"], false);
+        assert_eq!(metadata["wow64"], false);
+        assert_eq!(metadata["formFactors"], json!(["Desktop"]));
+    }
+
+    /// Firefox and Safari send no Client Hints; advertising Chrome's would be
+    /// the contradiction the table exists to avoid.
+    #[test]
+    fn engines_without_client_hints_get_none() {
+        let mut seen = 0;
+        for entry in FINGERPRINTS
+            .iter()
+            .filter(|entry| entry.sec_chua.is_empty())
+        {
+            seen += 1;
+            assert_eq!(entry.client_hints(), None, "{}", entry.user_agent);
+            assert_eq!(client_hints_for(entry.user_agent), None);
+        }
+        assert!(seen > 0, "the table has no non-Chromium row");
+        assert_eq!(client_hints_for("curl/8.7.1"), None);
+        assert_eq!(
+            client_hints_for("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome-ish"),
+            None,
+            "a User-Agent without a Chrome/{major} token has no brands to advertise"
+        );
+    }
+
+    /// The product path overrides the launched Chrome's User-Agent without
+    /// naming a table row (`user_agent: None`), so the hints have to follow that
+    /// string: the same Chrome major, and the platform it really is.
+    #[test]
+    fn an_unlisted_chrome_user_agent_derives_its_own_hints() {
+        let linux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+                     Chrome/156.0.0.0 Safari/537.36";
+        let hints = client_hints_for(linux).expect("a Chromium user agent");
+        assert_eq!(hints.platform, "Linux");
+        assert_eq!(hints.platform_version, "6.6.0");
+        assert_eq!(
+            header(&hints.brands),
+            format!(
+                "\"Google Chrome\";v=\"156\", \"Chromium\";v=\"156\", \"{}\";v=\"{}\"",
+                GREASE_BRAND.0, GREASE_BRAND.1
+            )
+        );
+        assert_eq!(
+            hints.metadata()["fullVersionList"][0]["version"],
+            "156.0.0.0"
+        );
+
+        let windows = client_hints_for(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
+             Chrome/149.0.0.0 Safari/537.36",
+        )
+        .expect("a Chromium user agent");
+        assert_eq!(
+            (windows.platform, windows.platform_version.as_str()),
+            ("Windows", "10.0.0")
+        );
+
+        let macos = client_hints_for(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like \
+             Gecko) Chrome/149.0.0.0 Safari/537.36",
+        )
+        .expect("a Chromium user agent");
+        assert_eq!(
+            (macos.platform, macos.platform_version.as_str()),
+            ("macOS", "10.15.7")
+        );
+    }
+
+    /// A User-Agent that names no platform the table supports has no knowable
+    /// Client Hints; inventing a platform would be the mismatch itself.
+    #[test]
+    fn an_unknown_platform_has_no_hints() {
+        assert_eq!(
+            client_hints_for("Mozilla/5.0 (PlayStation; 5.00) Chrome/120.0.0.0 Safari/537.36"),
+            None
+        );
+    }
+
+    /// Upstream's stealth context fixes `screen` and `viewport` at 1920x1080,
+    /// which is the size the launch window asks for.
+    #[test]
+    fn the_upstream_viewport_is_the_launch_window_size() {
+        assert_eq!(UPSTREAM_VIEWPORT, (1920, 1080));
     }
 }

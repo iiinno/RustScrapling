@@ -36,7 +36,7 @@ pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxyS
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
     DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
-    PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS,
+    PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT,
 };
 pub use state::{
     canonical_origin, parse_state, read_state_file, validate_state, write_state_file,
@@ -806,7 +806,7 @@ impl BrowserClient {
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-background-networking")
-            .arg("--window-size=1280,960")
+            .arg(window_size_switch())
             .arg("about:blank")
             .kill_on_drop(true);
         if options.headless {
@@ -1598,6 +1598,18 @@ impl Drop for BrowserClient {
             remove_profile_blocking(&profile);
         }
     }
+}
+
+/// The `--window-size` switch every launch starts with. Chrome reports the
+/// window, not the emulated viewport, through `window.outerWidth`/
+/// `outerHeight`, so a window smaller than the 1920x1080 `screen` upstream
+/// fixes is a contradiction a detector can read. Each page still resizes it to
+/// its own viewport (`BrowserPage::align_window_with_screen`).
+fn window_size_switch() -> String {
+    format!(
+        "--window-size={},{}",
+        UPSTREAM_VIEWPORT.0, UPSTREAM_VIEWPORT.1
+    )
 }
 
 /// A launch that never produced a client has no owner, so it cannot rely on
@@ -3689,6 +3701,21 @@ mod state_file_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G-03's measurement had `window.outerWidth`/`outerHeight` at 1280x960
+    /// while `screen` was the upstream 1920x1080. The launch window is the
+    /// screen size, and every page resizes it to its own viewport.
+    #[test]
+    fn the_launch_window_matches_the_upstream_viewport() {
+        assert_eq!(
+            window_size_switch(),
+            format!(
+                "--window-size={},{}",
+                UPSTREAM_VIEWPORT.0, UPSTREAM_VIEWPORT.1
+            )
+        );
+        assert_eq!(window_size_switch(), "--window-size=1920,1080");
+    }
 
     #[test]
     fn the_navigation_command_budget_follows_the_caller_and_beats_the_old_default() {
