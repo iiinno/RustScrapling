@@ -53,8 +53,14 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 ## D-007 chromiumoxide と Runtime.enable（2026-11-02、段階0）
 
 - chromiumoxide 0.9.1 のソースを確認した。`FrameManager::init_commands()` がページ初期化コマンド列に `Runtime.enable` を無条件で含み、`Page::enable_runtime` のドキュメントにも「Activated by default」とある。つまり標準の Page 経路では、Runtime.enable を送らずに要素を操作することはできない。
-- 決定: `rustscrapling-browser` のステルス経路では chromiumoxide の Page / FrameManager 抽象を使わず、CDP のトランスポート（chromiumoxide_cdp の型と接続）を使って Target / Page / DOM ドメインを直接送る。Runtime は `browser_evaluate` のように明示的に必要な操作のときだけ有効化する。これは patchright が Runtime.enable を避ける方針と揃う。通常（非ステルス）の DynamicFetcher 相当の経路では Page 抽象を使ってよい。
+- 決定: `rustscrapling-browser` のステルス経路では chromiumoxide の Page / FrameManager 抽象を使わず、CDP のトランスポート（chromiumoxide_cdp の型と接続）を使って Target / Page / DOM ドメインを直接送る。Runtime は明示的な評価（`browser_evaluate` や `BrowserPage::evaluate`）でも有効化せず、`Runtime.evaluate` のコマンド応答だけを使う（下の追記）。これは patchright が Runtime.enable を避ける方針と揃う。通常（非ステルス）の DynamicFetcher 相当の経路では Page 抽象を使ってよい。
 - 段階4の終わりに成功率で Plan 5.1 の代替案（patchright ドライバ子プロセス）へ切り替えるかどうかを判断し、ここに追記する。
+
+### D-007追記: 明示evaluateでもRuntimeを有効化しない（2026-12-02、`agent/runtime-a2`）
+
+- 問題: 旧実装は `BrowserPage::evaluate()` が `Runtime.enable` を先に送っていた。about:blank の時点で Runtime を有効化すると、V8 のconsole引数直列化が残り、rebrowser の `runtimeEnableLeak`（`nameGetterCount / rounds > 1.5` または `prepareStackTraceCount > 0`）が赤になる。
+- 決定: `evaluate()` から `Runtime.enable` の送信を削除する。`Runtime.evaluate` の応答（`exceptionDetails` / `result.value`）だけを使い、Runtime のイベントは購読しないため、有効化で得るものが無い。`ready_state()`・`resolved_timezone()`・IndexedDB・isolated world の各経路はもともと enable 無しで動いていた。
+- 帰結: `rustscrapling-browser` は全経路で `Runtime.enable` を送らない。mock CDP 試験（`tests/evaluate_runtime_mock.rs`）と実Chrome試験の `commands()` で「送らない」ことを拘束する。
 
 ## D-008 段階0の試行物の置き場所（2026-11-02）
 
@@ -382,7 +388,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   2. 同一ランナー・同一Chrome for Testing 156.0.8078.80で、素の起動（run `46217593065`）と製品経路（run `46218295580`）を1回ずつ測った。`navigator.webdriver`は前者true・後者false、UAは前者`HeadlessChrome/156.0.0.0`・後者`Chrome/156.0.0.0`、bot.sannysoft.comの「WebDriver (New)」は前者`present (failed)`・後者`missing (passed)`、browserscan.net/bot-detectionは前者`Robot`・後者`Normal`、nowsecure.nlは前者Cloudflareのinterstitial（45,243字）・後者`NOWSECURE BY NODRIVER`（181,234字）だった。素の起動の値は製品の検知状態ではないため、製品経路で測る。
 - 決定：
   1. `bench/bot_detection_targets.json`に6ページを固定する。scrapingcourseの`cloudflare-challenge`／`antibot-challenge`とnowsecure.nl（`Plan.md`8.3が確認先として挙げる）、bot.sannysoft.com・browserscan.net/bot-detection・bot-detector.rebrowser.net（`docs/STEALTH.md`の計測手順）。すべて`bench/corpus.toml`の`category="bot-challenge"`かつ`allowed_for_testing=true`。除外はcreepjs・pixelscan（Workerを多用する重い指紋ページで、6ページを1回ずつ開く方針に対し1ページの計算量が大きい）。1ページ1ナビゲーション、再試行・再読込なし、同一ホストへ最大2回。
-  2. `crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`（`#[ignore]`）が製品と同じ起動引数・`PageSettings`で実Chrome（headless）を起動する。記録順は navigate → 6秒待機 → `source()`（`DOM.getOuterHTML`のみ、`Runtime.enable`を送らない）→ `screenshot()` → `evaluate()`（ここで初めて`Runtime.enable`）で、本文と画像はRuntimeを汚す前の状態を残す。1ページごとに`<id>.json`・`<id>.html`・`<id>.png.b64`を書き、最後に`results.json`へ集約する。指紋フラグは`docs/STEALTH.md`の検出点（`navigator.webdriver`、UA/UA-CH、languages、timezone、plugins/mimeTypes、`window.chrome`、WebGL vendor/renderer、`Notification.permission`、`window.cdc_*`・`__playwright`・`__puppeteer`の痕跡、iframeの`contentWindow`）に対応させる。navigateが全滅したときだけテストを失敗させ、サイト側の拒否は記録して緑のまま残す。`RUSTSCRAPLING_EXTERNAL_DETECTION_OUT`未設定なら何もせず戻るので、既存の`--ignored`ジョブ（`chrome-e2e`／`chrome-matrix`）は外部へ出ない。
+  2. `crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`（`#[ignore]`）が製品と同じ起動引数・`PageSettings`で実Chrome（headless）を起動する。**ターゲットごとに新しいタブ**を開き、`navigate()` → 6秒待機 → `source()`（`DOM.getOuterHTML`のみ、Runtimeを有効化しない）→ `screenshot()` → `evaluate(PROBE)`（指紋の生値の記録用）の順に読み、タブを閉じる。合否の判定は`source()`のHTMLのマーカーで行う（JS本文は4000字で切れるため）。1ページごとに`<id>.json`・`<id>.html`・`<id>.png.b64`を書き、最後に`results.json`へ集約する。指紋フラグは`docs/STEALTH.md`の検出点（`navigator.webdriver`、UA/UA-CH、languages、timezone、plugins/mimeTypes、`window.chrome`、WebGL vendor/renderer、`Notification.permission`、`window.cdc_*`・`__playwright`・`__puppeteer`の痕跡、iframeの`contentWindow`）に対応させる。navigateが全滅したとき、またはrebrowserの`runtimeEnableLeak`がHTMLのアイコンで🔴のときにテストを失敗させ、それ以外のサイト側の拒否は記録して緑のまま残す。`RUSTSCRAPLING_EXTERNAL_DETECTION_OUT`未設定なら何もせず戻るので、既存の`--ignored`ジョブ（`chrome-e2e`／`chrome-matrix`）は外部へ出ない。
   3. `.github/workflows/g03-external-detection.yml`（`workflow_dispatch`と`agent/g03-external`へのpush）だけが`rustscrapling install`でChrome for Testingを導入してこのテストを実行し、`scripts/external_detection.sh`がPNGを復号して`summary.md`を作り、`g03-external-detection-<sha>` artifactに`results.json`・`<id>.json`・`<id>.html`・`<id>.png`・`summary.md`・`chrome-version.txt`・`commit.txt`を残す。ブラウザ操作はRust本体のブラウザAPIのみで、Playwright等の別実装では開かない。
 - 互換影響：なし。新規テスト・新規ワークフロー・新規データのみで、`crates/`のコード、依存、`Cargo.lock`は変更しない。
 - 証拠（テストID・計測）：
@@ -390,10 +396,18 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 素の起動との対比: run `46217593065`（commit `bdf46d6`、同じ6ページ）。
   - 回帰: 既存ジョブは`RUSTSCRAPLING_EXTERNAL_DETECTION_OUT`が無いため`skip: RUSTSCRAPLING_EXTERNAL_DETECTION_OUT is not set`で戻る（run `46218295487`の`Real Chrome E2E`／`chrome-matrix`）。
 - 残る差：
-  - rebrowserの`runtimeEnableLeak`は製品経路でも🔴。この実行で`Runtime.enable`を送るのは`source()`・`screenshot()`の後の`evaluate()`だけで、ページ側の検査は読み込み後3.3msに走っているため、原因はこのテストの読み取りではない。`platformMismatch`（UAはLinux・`navigator.userAgentData`は未設定）、`headless`🟡、`ipcFloodingProtection`、`storagePartitioning`も含め、原因の特定と修正は別作業。
+  - rebrowserの`runtimeEnableLeak`は製品経路でも🔴。この実行で`Runtime.enable`を送るのは`source()`・`screenshot()`の後の`evaluate()`だけで、ページ側の検査は読み込み後3.3msに走っているため、原因はこのテストの読み取りではない。`platformMismatch`（UAはLinux・`navigator.userAgentData`は未設定）、`headless`🟡、`ipcFloodingProtection`、`storagePartitioning`も含め、原因の特定と修正は別作業。 → **この「テストの読み取りではない」の部分はD-029訂正で誤りと判明した。**
   - UA-CH（`navigator.userAgentData`）が未設定のまま（`PageSettings`は`Network.setUserAgentOverride`のみで`userAgentMetadata`を渡さない）。`docs/STEALTH.md`の「`Sec-CH-UA*`とUAの整合：未実装」と同じ残件。
   - `window.outerWidth/Height`が1280x960（`--window-size=1280,960`）で、`screen`は1920x1080（`Emulation.setDeviceMetricsOverride`）と食い違う。
 - 戻し方：`.github/workflows/g03-external-detection.yml`、`scripts/external_detection.sh`、`bench/bot_detection_targets.json`、`crates/rustscrapling-browser/tests/external_detection_chrome_e2e.rs`を削除し、このエントリを外す。
+
+### D-029訂正: `runtimeEnableLeak`🔴の原因は同一タブで先に走った`evaluate()`（2026-12-02、`agent/runtime-a2`）
+
+- 監査（`_workspace/agent-kit/reports/runtime-audit/report.md`）で、D-029の「原因はこのテストの読み取りではない」を半分訂正する。09自身の読み取り（`source()`／`screenshot()`／`evaluate()`）が原因なのは確かだが、**同じタブで先に走った01〜07の`evaluate()`が原因**であり、原因はテストの構造にある。
+- 数値根拠：09の`runtimeEnableLeak`は`{"stackLookupCount":0,"prepareStackTraceCount":1,"nameGetterCount":3,"rounds":1}`・`msSinceLoad: 3.3`で、`rounds:1`＝load直後の初回ラウンド。09自身の`evaluate()`は6秒待機の後なので間に合わない。タブは1枚で6ターゲットを順にnavigateしており、09のロード時点で01〜07の`evaluate()`がすでに`Runtime.enable`を送っていた。
+- 修正：単位Aで`BrowserPage::evaluate()`から`Runtime.enable`を削除（D-007追記）。単位Bで外部検知テストをターゲットごとに新規タブへ分離し、`runtimeEnableLeak`は`source()`のHTMLマーカーで判定するゲートに変える（同一タブの先行evaluateを測定に混ぜない）。
+- この訂正は「Runtime.enableがナビゲーションをまたいで残留する」ことをartifactの数値から逆算した結論で、fresh-tab化した再実行が最初の実測確認になる。
+
 ## D-030 staticのflask 429はヘッダではなくwreqのTLS拡張1個の差。http層にDoHリゾルバを追加（2026-11-29、`agent/http-fingerprint`）
 
 - 問題：G-04 staticの`flask.palletsprojects.com`がRustだけ429（本文は`Just a moment...`の16字）になり、同一SHAでも116/117と117/117の幅が出る。本家curl_cffiは同じrunnerから200。D-025/D-026ではHTTP fingerprint差として残していた。

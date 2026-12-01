@@ -49,11 +49,14 @@ async fn chrome_data_url_dom_screenshot_and_explicit_evaluation() {
         "ordinary DOM and screenshot operations must not enable Runtime"
     );
     assert_eq!(page.evaluate("2 + 3").await.unwrap().as_i64(), Some(5));
-    assert!(browser
-        .commands()
-        .await
-        .iter()
-        .any(|cmd| cmd == "Runtime.enable"));
+    assert!(
+        !browser
+            .commands()
+            .await
+            .iter()
+            .any(|cmd| cmd == "Runtime.enable"),
+        "explicit evaluation must not enable Runtime either (D-007)"
+    );
     page.close().await.unwrap();
     browser.shutdown().await.unwrap();
 }
