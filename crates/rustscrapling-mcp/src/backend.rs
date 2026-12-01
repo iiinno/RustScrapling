@@ -23,6 +23,15 @@ use serde_json::{json, Map, Value};
 use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
 
+mod action;
+mod args;
+mod state_file;
+mod time;
+
+use self::action::parse_action;
+use self::args::{network_integer, number, opt_bool, opt_str, required, scalar};
+use self::state_file::state_file_path;
+use self::time::rfc3339_micros_now;
 use crate::browser_state;
 use crate::session_manager::{AddOptions, SessionLifecycle, SessionManager};
 use crate::validate::{self, ConfigModel};
@@ -2128,82 +2137,6 @@ fn no_local_storage() -> BackendError {
     )
 }
 
-/// State is a credential-bearing file. MCP callers can address only a safe
-/// filename in a dedicated directory, never arbitrary host filesystem paths.
-fn state_file_path(name: &str) -> Result<PathBuf, BackendError> {
-    let stem = name.strip_suffix(".json").ok_or_else(|| {
-        BackendError::new("invalid_state_path", "State filename must end in .json")
-    })?;
-    if stem.is_empty()
-        || stem.len() > 64
-        || !stem
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-    {
-        return Err(BackendError::new(
-            "invalid_state_path",
-            "Use a simple filename such as session.json (letters, digits, _ or -)",
-        ));
-    }
-    let root = std::env::var_os("RUSTSCRAPLING_STATE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_state_dir);
-    if std::fs::symlink_metadata(&root).is_err() {
-        std::fs::create_dir_all(&root)
-            .map_err(|_| BackendError::new("state_io", "Cannot create browser state directory"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).map_err(
-                |_| BackendError::new("state_io", "Cannot protect browser state directory"),
-            )?;
-        }
-    }
-    let metadata = std::fs::symlink_metadata(&root)
-        .map_err(|_| BackendError::new("state_io", "Cannot inspect browser state directory"))?;
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return Err(BackendError::new(
-            "invalid_state_path",
-            "Browser state directory must not be a symlink",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(BackendError::new(
-                "state_permissions",
-                "Browser state directory must have private permissions (0700)",
-            ));
-        }
-    }
-    Ok(root.join(name))
-}
-
-fn default_state_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(data) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(data)
-                .join("RustScrapling")
-                .join("browser-states");
-        }
-    }
-    #[cfg(unix)]
-    {
-        if let Some(data) = std::env::var_os("XDG_STATE_HOME") {
-            return PathBuf::from(data)
-                .join("rustscrapling")
-                .join("browser-states");
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".local/state/rustscrapling/browser-states");
-        }
-    }
-    std::env::temp_dir().join("rustscrapling-browser-states")
-}
-
 /// The ID a session is registered under: the caller's `session_id`, else the
 /// random 12-character hex ID upstream generates.
 fn session_id_from(args: &Map<String, Value>) -> String {
@@ -2223,28 +2156,6 @@ fn duplicate_session(id: &str) -> BackendError {
             "Session '{id}' already exists. Use a different ID or close the existing session first."
         ),
     )
-}
-
-fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, BackendError> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| BackendError::new("invalid_arguments", format!("Missing '{key}'")))
-}
-fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, BackendError> {
-    match args.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v.as_str().map(Some).ok_or_else(|| {
-            BackendError::new("invalid_arguments", format!("'{key}' must be string"))
-        }),
-    }
-}
-fn opt_bool(args: &Map<String, Value>, key: &str, default: bool) -> Result<bool, BackendError> {
-    args.get(key).map_or(Ok(default), |v| {
-        v.as_bool().ok_or_else(|| {
-            BackendError::new("invalid_arguments", format!("'{key}' must be boolean"))
-        })
-    })
 }
 
 /// `SHADOW_SNAPSHOT_JS` from pinned Scrapling
@@ -2571,238 +2482,6 @@ fn search_snapshot(snapshot: &str, pattern: &regex::Regex) -> String {
     output.join("\n")
 }
 
-/// Convert one upstream `BrowserAction` JSON object (already validated
-/// against the pinned schema) into the browser engine's action type, with
-/// the same cross-field checks and messages as upstream `_validate_actions`.
-fn parse_action(index: usize, raw: &Value) -> Result<BrowserAction, BackendError> {
-    let invalid = |message: String| BackendError::new("invalid_arguments", message);
-    let action = raw
-        .as_object()
-        .ok_or_else(|| invalid(format!("Action {index} must be an object.")))?;
-    let kind = action
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid(format!("Action {index} has no valid type.")))?;
-    let field = |key: &str| action.get(key).filter(|value| !value.is_null());
-    let float = |key: &str, default: f64, min: Option<f64>| -> Result<f64, BackendError> {
-        let value = match field(key) {
-            None => default,
-            Some(value) => value.as_f64().ok_or_else(|| {
-                invalid(format!(
-                    "Action {index} ({kind}): '{key}' must be a finite number."
-                ))
-            })?,
-        };
-        if !value.is_finite() || min.is_some_and(|min| value < min) {
-            return Err(invalid(format!(
-                "Action {index} ({kind}): '{key}' is out of range."
-            )));
-        }
-        Ok(value)
-    };
-    let positive = |key: &str| -> Result<u32, BackendError> {
-        match field(key) {
-            None => Ok(1),
-            Some(value) => value
-                .as_u64()
-                .filter(|count| (1..=u64::from(u32::MAX)).contains(count))
-                .map(|count| count as u32)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "Action {index} ({kind}): '{key}' must be a positive integer."
-                    ))
-                }),
-        }
-    };
-    let target = field("target").and_then(Value::as_str).map(str::to_owned);
-    let timeout_ms = float("timeout", 30_000.0, Some(0.0))?;
-    let needs_target = || {
-        target
-            .clone()
-            .ok_or_else(|| invalid(format!("Action {index} ({kind}) needs 'target'.")))
-    };
-    let pointer = || -> Result<PointerTarget, BackendError> {
-        let x = field("x");
-        let y = field("y");
-        if target.is_none() == x.is_none() || x.is_none() != y.is_none() {
-            return Err(invalid(format!(
-                "Action {index} ({kind}) needs 'target' or both 'x' and 'y', not both."
-            )));
-        }
-        Ok(match &target {
-            Some(selector) => PointerTarget::Selector(selector.clone()),
-            None => PointerTarget::Point {
-                x: float("x", 0.0, None)?,
-                y: float("y", 0.0, None)?,
-            },
-        })
-    };
-    let state = |key: &str| field(key).and_then(Value::as_str);
-    Ok(match kind {
-        "move" => BrowserAction::Move {
-            target: pointer()?,
-            timeout_ms,
-            steps: positive("steps")?,
-        },
-        "click" => BrowserAction::Click {
-            target: pointer()?,
-            timeout_ms,
-            button: match state("button").unwrap_or("left") {
-                "left" => MouseButton::Left,
-                "right" => MouseButton::Right,
-                "middle" => MouseButton::Middle,
-                other => return Err(invalid(format!("Action {index} (click): unknown button '{other}'."))),
-            },
-            click_count: positive("click_count")?,
-            delay_ms: float("delay", 0.0, Some(0.0))?,
-        },
-        "wheel" => BrowserAction::Wheel {
-            delta_x: float("delta_x", 0.0, None)?,
-            delta_y: float("delta_y", 0.0, None)?,
-        },
-        "textbox" => BrowserAction::Textbox {
-            target: needs_target()?,
-            value: field("value")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid(format!("Action {index} (textbox): 'value' must be a string.")))?
-                .to_owned(),
-            clear: match field("clear") {
-                None => true,
-                Some(value) => value.as_bool().ok_or_else(|| {
-                    invalid(format!("Action {index} (textbox): 'clear' must be boolean."))
-                })?,
-            },
-            timeout_ms,
-        },
-        "checkbox" => BrowserAction::Checkbox {
-            target: needs_target()?,
-            checked: field("value").and_then(Value::as_bool).ok_or_else(|| {
-                invalid(format!("Action {index} (checkbox): 'value' must be boolean."))
-            })?,
-            timeout_ms,
-        },
-        "radio" => {
-            if field("value") != Some(&Value::Bool(true)) {
-                return Err(invalid(format!("Action {index} (radio): 'value' must be true.")));
-            }
-            BrowserAction::Radio {
-                target: needs_target()?,
-                timeout_ms,
-            }
-        }
-        "combobox" => BrowserAction::Combobox {
-            target: needs_target()?,
-            labels: match field("value") {
-                Some(Value::String(label)) => vec![label.clone()],
-                Some(Value::Array(labels)) => labels
-                    .iter()
-                    .map(|label| label.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| {
-                        invalid(format!("Action {index} (combobox): labels must be strings."))
-                    })?,
-                _ => {
-                    return Err(invalid(format!(
-                        "Action {index} (combobox): 'value' must be a label or a list of labels."
-                    )))
-                }
-            },
-            timeout_ms,
-        },
-        "press_key" => BrowserAction::PressKey {
-            key: field("key")
-                .and_then(Value::as_str)
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| invalid(format!("Action {index} (press_key): 'key' is required.")))?
-                .to_owned(),
-        },
-        "dialog" => BrowserAction::Dialog {
-            accept: field("accept").and_then(Value::as_bool).ok_or_else(|| {
-                invalid(format!("Action {index} (dialog): 'accept' must be boolean."))
-            })?,
-            prompt_text: field("prompt_text").and_then(Value::as_str).map(str::to_owned),
-        },
-        "wait_time" => BrowserAction::WaitTime {
-            milliseconds: match field("milliseconds") {
-                Some(_) => float("milliseconds", 0.0, Some(0.0))?,
-                None => {
-                    return Err(invalid(format!(
-                        "Action {index} (wait_time): 'milliseconds' is required."
-                    )))
-                }
-            },
-        },
-        "wait_element" => BrowserAction::WaitElement {
-            target: needs_target()?,
-            state: match state("state").unwrap_or("visible") {
-                "attached" => ElementState::Attached,
-                "detached" => ElementState::Detached,
-                "visible" => ElementState::Visible,
-                "hidden" => ElementState::Hidden,
-                other => return Err(invalid(format!("Action {index} (wait_element): unknown state '{other}'."))),
-            },
-            timeout_ms,
-        },
-        "wait_load" => BrowserAction::WaitLoad {
-            state: match state("state") {
-                Some("domcontentloaded") => LoadState::DomContentLoaded,
-                Some("load") => LoadState::Load,
-                Some("networkidle") => LoadState::NetworkIdle,
-                _ => {
-                    return Err(invalid(format!(
-                        "Action {index} (wait_load): 'state' must be domcontentloaded, load or networkidle."
-                    )))
-                }
-            },
-            timeout_ms,
-        },
-        other => return Err(invalid(format!("Action {index} has unknown type '{other}'."))),
-    })
-}
-
-/// Network cursors and request IDs are integers, never floating-point values.
-/// Keep them within the exact JSON integer range of common MCP clients.
-fn network_integer(
-    args: &Map<String, Value>,
-    key: &str,
-    default: Option<u64>,
-    min: u64,
-    max: u64,
-) -> Result<u64, BackendError> {
-    let number = match args.get(key) {
-        Some(value) => value.as_u64(),
-        None => default,
-    };
-    number
-        .filter(|number| (min..=max).contains(number))
-        .ok_or_else(|| {
-            BackendError::new(
-                "invalid_arguments",
-                format!("'{key}' must be an integer between {min} and {max}"),
-            )
-        })
-}
-
-fn number(args: &Map<String, Value>, key: &str, default: f64) -> Result<f64, BackendError> {
-    let n = args
-        .get(key)
-        .map_or(default, |v| v.as_f64().unwrap_or(f64::NAN));
-    if !n.is_finite() || n < 0.0 {
-        return Err(BackendError::new(
-            "invalid_arguments",
-            format!("'{key}' must be a nonnegative finite number"),
-        ));
-    }
-    Ok(n)
-}
-fn scalar(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
 fn structured(value: Value) -> CallToolResult {
     CallToolResult::structured(value)
 }
@@ -2971,52 +2650,6 @@ fn render_chunks(
                 .collect()
         })
         .collect())
-}
-/// Upstream `SessionEntry.created_at` (`scrapling/core/ai/server.py`) is
-/// `datetime.now(timezone.utc).isoformat()`: an ISO 8601 UTC timestamp with
-/// microsecond precision. The crate no longer depends on `chrono`, so the same
-/// shape is formatted straight from the system clock.
-fn rfc3339_micros_now() -> String {
-    rfc3339_micros(std::time::SystemTime::now())
-}
-
-fn rfc3339_micros(at: std::time::SystemTime) -> String {
-    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let days = i64::try_from(since.as_secs() / 86_400).unwrap_or(i64::MAX);
-    let seconds_of_day = since.as_secs() % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}+00:00",
-        seconds_of_day / 3_600,
-        (seconds_of_day % 3_600) / 60,
-        seconds_of_day % 60,
-        since.subsec_micros()
-    )
-}
-
-/// Howard Hinnant's `civil_from_days`: turn days since 1970-01-01 into a
-/// proleptic Gregorian date, without a calendar dependency.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let shifted = days + 719_468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = u32::try_from(day_of_year - (153 * month_index + 2) / 5 + 1).unwrap_or(1);
-    let month = u32::try_from(if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    })
-    .unwrap_or(1);
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 fn check_challenge(body: &str, status: Option<u16>) -> Result<(), BackendError> {
@@ -3857,7 +3490,7 @@ mod destination_policy_tests {
 
 #[cfg(test)]
 mod timestamp_tests {
-    use super::{civil_from_days, rfc3339_micros};
+    use super::time::{civil_from_days, rfc3339_micros};
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]

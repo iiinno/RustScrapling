@@ -223,6 +223,18 @@ def canonical_backend_hash(data: bytes) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def backend_sources(backend: Path) -> list[Path]:
+    """The backend is `backend.rs` plus the `backend/*.rs` submodules it declares.
+
+    Reading only the entry file would make a helper that moved into a submodule
+    (for example `parse_action`) look like it had been deleted.
+    """
+    module_dir = backend.parent / backend.stem
+    if not module_dir.is_dir():
+        return [backend]
+    return [backend, *sorted(module_dir.glob("*.rs"))]
+
+
 def executor_action_branches(backend: str) -> set[str]:
     """Source-only scan: branch presence does not establish full behavior.
 
@@ -243,8 +255,11 @@ def executor_action_branches(backend: str) -> set[str]:
     return set(re.findall(r'^\s*"([a-z_]+)"\s*=>\s*(?:\{|BrowserAction::)', after[match:stop], re.MULTILINE))
 
 
-def audit(api: dict, mcp: dict, rust_catalog: list[dict], catalog_bytes: bytes, backend_bytes: bytes, rust_symbols: dict | None = None) -> dict:
+def audit(api: dict, mcp: dict, rust_catalog: list[dict], catalog_bytes: bytes, backend_bytes: bytes, rust_symbols: dict | None = None, backend_modules: tuple[bytes, ...] = ()) -> dict:
     rust_symbols = rust_symbols or {}
+    # The entry file plus its submodules, in the order `backend_sources` lists
+    # them, so the fingerprint covers the whole backend rather than one file.
+    backend_source = b"\n".join((backend_bytes, *backend_modules))
     if api["upstream_sha"] != UPSTREAM_SHA or mcp["upstream_sha"] != UPSTREAM_SHA:
         raise ValueError("Wrong upstream SHA in inventory")
     tools = {tool["name"]: tool for tool in rust_catalog}
@@ -266,7 +281,7 @@ def audit(api: dict, mcp: dict, rust_catalog: list[dict], catalog_bytes: bytes, 
         mcp_rows.append(row)
     browser_actions = action_schema(tools.get("browser_actions", {}).get("inputSchema", {}))
     action_rows = compare_actions(mcp["actions"], browser_actions)
-    branches = executor_action_branches(backend_bytes.decode("utf-8"))
+    branches = executor_action_branches(backend_source.decode("utf-8"))
     for row in action_rows:
         row["executor_branch_present"] = row["name"] in branches
         row["runtime_status"] = "partial_unverified" if row["executor_branch_present"] else "unsupported_operation"
@@ -304,7 +319,7 @@ def audit(api: dict, mcp: dict, rust_catalog: list[dict], catalog_bytes: bytes, 
     return {
         "schema_version": 1, "upstream_sha": UPSTREAM_SHA,
         "rust_catalog_sha256": canonical_catalog_hash(catalog_bytes),
-        "rust_backend_sha256": canonical_backend_hash(backend_bytes),
+        "rust_backend_sha256": canonical_backend_hash(backend_source),
         "limitations": [
             "Audit compares source-level MCP arguments and schemas, not actual Pydantic runtime schema, description serialization or executor semantics.",
             "Selected classes and public-by-convention module functions are inventoried; built-in/external inherited APIs and dynamic exports still need review.",
@@ -396,7 +411,8 @@ def main() -> None:
     api = json.loads((args.inventory_dir / "UPSTREAM_API_V05.json").read_text(encoding="utf-8"))
     mcp = json.loads((args.inventory_dir / "MCP_ACTIONS_V05.json").read_text(encoding="utf-8"))
     raw = args.rust_tools.read_bytes()
-    report = audit(api, mcp, json.loads(raw), raw, args.rust_backend.read_bytes(), index_rust_functions(args.rust_root))
+    backend = [path.read_bytes() for path in backend_sources(args.rust_backend)]
+    report = audit(api, mcp, json.loads(raw), raw, backend[0], index_rust_functions(args.rust_root), tuple(backend[1:]))
     files = {
         args.inventory_dir / "PARITY_AUDIT.json": json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         args.inventory_dir / "PARITY_MATRIX.md": markdown(report),
