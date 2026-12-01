@@ -556,3 +556,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 修正: 適格判定は完了済み連鎖＝`self.segments + 当段`（index・boundary・after_stopを含む）で判定する。以後のrunは正しく計算される。
 - 再導出: run 46320073331の実測アーティファクト（chain-summary.json・各段summary）から修正後ロジックで再導出し、7条件すべて真（`segments_complete`・`duration_24h` 90,037.8s≧86,400・`no_failed_operations`・`boundaries_ok`・`stops_clean`・`slopes_within_bounds`・`handoff_probed`）→ **g10_eligible=true**。測定は実物で、集計ブールだけがバグだったため、26時間の再実行は不要と判断した（再実行は新しい情報を追加しない）。
 - G-10判定: **PASS**。証跡はrun 46320073331のartifact `g10-chain-evidence-fb3c44b1d98f36ae173682384421ce64d01d2b2f`（90日保存）。
+
+## D-038 弁別実験の結果: apnewsとscrapingcourseの挑戦ページは待機では置き換わらない（2026-12-01、`agent/diag-settle`）
+
+- 実験: `bench/diagnose_browser.py --settle-until 30`（navigate後、開いたページを2秒間隔で30秒ポーリングしtitle・本文長を記録。run 46609448336、`agent/diag-settle`、Chrome+Obscura両エンジン）。
+- 結果: apnews.com と scrapingcourse.com/cloudflare-challenge は**両エンジンとも30秒間 `Just a moment...` のまま本文長不変**（258/270字）。「待てば挑戦が解ける」仮説(H1)は棄却。本家が同一run内でapnewsをobscura経路で200にした観測(31.42秒・73,020字)は待機の効果ではなく、窓と指紋の揺れと判断する。
+- 帰結: apnews・scrapingcourseの差を縮める本体は **指紋側(IU-1 UA-CH metadata・IU-2 outer寸法、実装中)とIU-5(permissions許可)**。`browser_fetch`の待機段(IU-3)は今回の2 URLに対しては不要と判断し、実装しない。`solve_cloudflare`経由(IU-4)は別件としてソルバ本家一致(実装中)の後に評価する。
+- 記録: `--settle-until` は診断ツールの恒久フラグとして残す。blocked応答にstatus・本文長・`cf-ray`を載せる改善(IU-6)は将来の分類に効くので次波候補に積む。
