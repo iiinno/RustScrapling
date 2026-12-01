@@ -1243,7 +1243,7 @@ mod client_hints_tests {
         assert_eq!(
             client_hints_for("Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome-ish"),
             None,
-            "a User-Agent without a Chrome/{major} token has no brands to advertise"
+            "a User-Agent without a Chrome/{{major}} token has no brands to advertise"
         );
     }
 
