@@ -599,3 +599,16 @@ G-10の合格条件は24時間連続。hosted runnerの6時間上限のため本
 - リーク傾き（D-036の四分位中央値スロープ）: RSS 0.04MiB/h・一時プロファイル 0.0/h・FD/プロセス/Chrome/学習DB 0.0/h、いずれも上限内。最大RSS 24.7MiB（上限256MiBの約1/10）。初回run 46238391992は一過性ティアダウン観測をleast-squaresが偽陽性と読み、D-036で判定統計を修正した経緯を含む。
 - 適格フラグはD-037: 集計コードのオフバイワン（自段を数える前の`segments`判定）を修正し、実測アーティファクトから再導出して7条件すべて真。26時間の再実行は追加情報を生まないため不要と判断。
 - **これによりG-01〜G-13の全13ゲートがPASS。GA（本家Scrapling v0.5の機能互換・性能・品質・耐久の総合達成）を宣言する。** 統合ブランチ `integration/20261128` のPR #6 がマージ対象。
+
+## 2026-12-01 stealth/ソルバ改善後のG-04再計測(run 46630535704、head `8388397`)
+
+| モード | RustScrapling | 本家 | 差 |
+| --- | --- | --- | --- |
+| static | 117/141 | 116/141 | +0.7pt |
+| browser(Chrome) | 124/141 | 120/141 | +2.8pt |
+| 既定(Obscura+Chromeフォールバック) | **125/141** | 120/141 | **+3.5pt** |
+
+- カテゴリ差(既定): academic+1・bot-challenge+1・js-rendered+1・news+1・other+1、他0。**8カテゴリすべて本家以上を維持**。
+- 前回(GA時、`e7fd628`)は125/120と同率+3.5pt。差分の内訳が変わった(js-rendered+2・docs+1等、stealth改善の効果と窓揺れ)。
+- 統合済み改善: UA-CH `userAgentMetadata`(指紋表から導出)・outer* = screen整合・`Runtime.enable`送信除去(検知実測でrebrowser runtimeEnableLeak 🟢、run 46619148797)・`solve_cloudflare`再試行3回と待機の本家一致・U3受理層(空本文/JSシェル/204を成功にしない)。
+- wreq旧ALPS codepoint `0xCA34`欠損(D-030)は依存側未解決のため、staticのflask間欠429は継続。
