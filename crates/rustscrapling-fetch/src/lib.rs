@@ -10,7 +10,7 @@ use rustscrapling_http::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -34,7 +34,7 @@ pub trait BrowserBackend: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a>;
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FetchTier {
     Auto,
@@ -184,10 +184,63 @@ impl Default for FetchOptions {
         }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TierStats {
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub total_elapsed_ms: u64,
+    pub last_elapsed_ms: u64,
+}
+
+impl TierStats {
+    #[inline]
+    pub fn avg_elapsed_ms(&self) -> u64 {
+        self.total_elapsed_ms / self.attempts.max(1)
+    }
+
+    #[inline]
+    pub fn success_rate(&self) -> f64 {
+        self.successes as f64 / self.attempts.max(1) as f64
+    }
+
+    /// Composite score balancing reliability and speed: higher is better.
+    #[inline]
+    pub fn score(&self) -> f64 {
+        if self.successes == 0 {
+            return f64::NEG_INFINITY;
+        }
+        let speed_penalty = (self.avg_elapsed_ms() as f64 / 1000.0) * 0.05;
+        self.success_rate() - speed_penalty
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LearnedExport {
+    pub schema_version: u32,
+    /// Domain-only tier statistics (never contains URLs or page bodies).
+    pub domains: BTreeMap<String, BTreeMap<FetchTier, TierStats>>,
+}
+
+#[derive(Clone)]
 struct Learned {
-    tier: FetchTier,
+    tiers: BTreeMap<FetchTier, TierStats>,
     expires: Instant,
+}
+
+impl Learned {
+    fn best_tier(&self) -> Option<FetchTier> {
+        self.tiers
+            .iter()
+            .filter(|(_, st)| st.successes > 0)
+            .max_by(|(t_a, a), (t_b, b)| {
+                a.score()
+                    .partial_cmp(&b.score())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| t_b.cmp(t_a))
+            })
+            .map(|(tier, _)| *tier)
+    }
 }
 
 #[derive(Clone)]
@@ -213,8 +266,8 @@ impl Fetcher {
     pub async fn learned_tier(&self, url: &str) -> Option<FetchTier> {
         let domain = domain(url).ok()?;
         let mut map = self.learned.lock().await;
-        match map.get(&domain).copied() {
-            Some(entry) if entry.expires > Instant::now() => Some(entry.tier),
+        match map.get(&domain) {
+            Some(entry) if entry.expires > Instant::now() => entry.best_tier(),
             Some(_) => {
                 map.remove(&domain);
                 None
@@ -222,16 +275,76 @@ impl Fetcher {
             None => None,
         }
     }
-    async fn remember(&self, url: &str, tier: FetchTier) {
+
+    async fn record_outcome(&self, url: &str, tier: FetchTier, success: bool, elapsed_ms: u64) {
         if let Ok(domain) = domain(url) {
-            self.learned.lock().await.insert(
-                domain,
+            let mut map = self.learned.lock().await;
+            let now = Instant::now();
+            let entry = map.entry(domain).or_insert_with(|| Learned {
+                tiers: BTreeMap::new(),
+                expires: now + self.options.learning_ttl,
+            });
+            if entry.expires <= now {
+                entry.tiers.clear();
+            }
+            entry.expires = now + self.options.learning_ttl;
+            let stats = entry.tiers.entry(tier).or_default();
+            stats.attempts = stats.attempts.saturating_add(1);
+            if success {
+                stats.successes = stats.successes.saturating_add(1);
+            } else {
+                stats.failures = stats.failures.saturating_add(1);
+            }
+            stats.total_elapsed_ms = stats.total_elapsed_ms.saturating_add(elapsed_ms);
+            stats.last_elapsed_ms = elapsed_ms;
+        }
+    }
+
+    async fn remember(&self, url: &str, tier: FetchTier) {
+        self.record_outcome(url, tier, true, 0).await;
+    }
+
+    /// Export per-domain tier statistics (excluding URLs and content) for portability.
+    pub async fn export_learning(&self) -> LearnedExport {
+        let now = Instant::now();
+        let map = self.learned.lock().await;
+        let domains = map
+            .iter()
+            .filter(|(_, v)| v.expires > now)
+            .map(|(k, v)| (k.clone(), v.tiers.clone()))
+            .collect();
+        LearnedExport {
+            schema_version: 1,
+            domains,
+        }
+    }
+
+    pub async fn export_learning_json(&self) -> Result<String, String> {
+        let data = self.export_learning().await;
+        serde_json::to_string_pretty(&data).map_err(|e| format!("exporting learning data: {e}"))
+    }
+
+    /// Import per-domain tier statistics, resetting TTL from now.
+    pub async fn import_learning(&self, export: &LearnedExport) {
+        let now = Instant::now();
+        let mut map = self.learned.lock().await;
+        for (domain, tiers) in &export.domains {
+            map.insert(
+                domain.clone(),
                 Learned {
-                    tier,
-                    expires: Instant::now() + self.options.learning_ttl,
+                    tiers: tiers.clone(),
+                    expires: now + self.options.learning_ttl,
                 },
             );
         }
+    }
+
+    pub async fn import_learning_json(&self, json: &str) -> Result<usize, String> {
+        let parsed: LearnedExport =
+            serde_json::from_str(json).map_err(|e| format!("parsing learning export: {e}"))?;
+        let count = parsed.domains.len();
+        self.import_learning(&parsed).await;
+        Ok(count)
     }
     pub async fn fetch(
         &self,
@@ -257,13 +370,15 @@ impl Fetcher {
             if choice != FetchTier::Http && self.browser.is_none() {
                 break;
             }
+            let started = Instant::now();
             match self.attempt(&request, choice).await {
                 Ok(response) => {
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
                     if request.method == "HEAD" {
                         if (200..300).contains(&response.status) {
-                            self.remember(&request.url, choice).await;
+                            let ms = started.elapsed().as_millis() as u64;
+                            self.record_outcome(&request.url, choice, true, ms).await;
                         }
                         return Ok(response);
                     }
@@ -275,7 +390,8 @@ impl Fetcher {
                         &response.final_url,
                     ) else {
                         if (200..300).contains(&response.status) {
-                            self.remember(&request.url, choice).await;
+                            let ms = started.elapsed().as_millis() as u64;
+                            self.record_outcome(&request.url, choice, true, ms).await;
                         }
                         return Ok(response);
                     };
@@ -296,12 +412,16 @@ impl Fetcher {
                     if !escalatable(error.kind, self.options.detect_blocks) {
                         return Err(error);
                     }
+                    let ms = started.elapsed().as_millis() as u64;
+                    self.record_outcome(&request.url, choice, false, ms).await;
                     first_error.get_or_insert(error);
                 }
                 Err(err) => {
                     if !escalatable(err.kind, self.options.detect_blocks) {
                         return Err(err);
                     }
+                    let ms = started.elapsed().as_millis() as u64;
+                    self.record_outcome(&request.url, choice, false, ms).await;
                     first_error.get_or_insert(err);
                 }
             }
@@ -1086,4 +1206,34 @@ mod tests {
             (200, prose.as_slice())
         ));
     }
+
+    #[tokio::test]
+    async fn learning_prefers_faster_stable_tier_and_exports_domain_only() {
+        let http = HttpClient::new(rustscrapling_http::HttpOptions::default()).unwrap();
+        let fetcher = Fetcher::new(http, FetchOptions::default());
+
+        // Fast reliable HTTP vs slow Browser on domain A
+        fetcher.record_outcome("https://fast.example/page/1", FetchTier::Http, true, 15).await;
+        fetcher.record_outcome("https://fast.example/page/2", FetchTier::Browser, true, 1200).await;
+        assert_eq!(fetcher.learned_tier("https://fast.example/other").await, Some(FetchTier::Http));
+
+        // Failing HTTP vs reliable Browser on domain B
+        fetcher.record_outcome("https://js.example/1", FetchTier::Http, false, 30).await;
+        fetcher.record_outcome("https://js.example/2", FetchTier::Http, false, 30).await;
+        fetcher.record_outcome("https://js.example/3", FetchTier::Browser, true, 900).await;
+        assert_eq!(fetcher.learned_tier("https://js.example/4").await, Some(FetchTier::Browser));
+
+        let exported = fetcher.export_learning_json().await.unwrap();
+        assert!(!exported.contains("/page/1"));
+        assert!(exported.contains("fast.example"));
+
+        let fetcher2 = Fetcher::new(
+            HttpClient::new(rustscrapling_http::HttpOptions::default()).unwrap(),
+            FetchOptions::default(),
+        );
+        let count = fetcher2.import_learning_json(&exported).await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(fetcher2.learned_tier("https://js.example/x").await, Some(FetchTier::Browser));
+    }
+
 }
