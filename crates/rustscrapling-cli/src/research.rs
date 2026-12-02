@@ -70,7 +70,6 @@ pub struct ResearchArgs {
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub url: String,
-    pub title: Option<String>,
 }
 
 pub trait SearchProvider {
@@ -98,7 +97,10 @@ impl SearchProvider for CommandSearchProvider {
         };
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("search provider exited with {}: {err}", output.status));
+            return Err(format!(
+                "search provider exited with {}: {err}",
+                output.status
+            ));
         }
         let raw = String::from_utf8_lossy(&output.stdout);
         parse_provider_json(&raw, limit)
@@ -118,18 +120,9 @@ pub fn parse_provider_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, St
     };
     for item in arr {
         if let Some(u) = item.as_str() {
-            hits.push(SearchHit {
-                url: u.to_string(),
-                title: None,
-            });
+            hits.push(SearchHit { url: u.to_string() });
         } else if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
-            hits.push(SearchHit {
-                url: u.to_string(),
-                title: item
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-            });
+            hits.push(SearchHit { url: u.to_string() });
         }
     }
     hits.truncate(limit);

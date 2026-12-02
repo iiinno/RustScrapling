@@ -71,7 +71,19 @@ fn find_dom_path_for_text(dom: &Dom, needle: &str) -> String {
         if node.is_element()
             && matches!(
                 node.tag.as_ref(),
-                "p" | "li" | "blockquote" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "div" | "article" | "section"
+                "p" | "li"
+                    | "blockquote"
+                    | "pre"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "td"
+                    | "div"
+                    | "article"
+                    | "section"
             )
         {
             let text = crate::sanitize::normalize(&crate::sanitize::visible_text(dom, id));

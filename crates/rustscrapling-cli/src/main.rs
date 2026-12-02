@@ -20,8 +20,8 @@ use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rustscrapling_adaptive::{
-    append_audit_log, find_similar, relocate_with_report, RelocateAuditEntry,
-    RelocateDecision, SqliteStorage,
+    append_audit_log, find_similar, relocate_with_report, RelocateAuditEntry, RelocateDecision,
+    SqliteStorage,
 };
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::libxml_backend::{parse_html as parse_libxml, CompatOptions};
@@ -774,9 +774,13 @@ fn run() -> Result<(), String> {
                 );
                 Ok(())
             })
-        },
+        }
         Command::Research(args) => research::run(args),
-        Command::Replay { warc, query, format } => {
+        Command::Replay {
+            warc,
+            query,
+            format,
+        } => {
             let docs = rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref())?;
             for doc in docs {
                 if format == "jsonl" {
@@ -798,18 +802,25 @@ fn run() -> Result<(), String> {
             } => {
                 let pass = passphrase
                     .or_else(|| std::env::var("RUSTSCRAPLING_VAULT_PASSPHRASE").ok())
-                    .ok_or("passphrase required via --passphrase or RUSTSCRAPLING_VAULT_PASSPHRASE")?;
+                    .ok_or(
+                        "passphrase required via --passphrase or RUSTSCRAPLING_VAULT_PASSPHRASE",
+                    )?;
                 let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
                     vault_path: vault,
                     audit_log_path: audit_log,
                     telemetry_enabled: false,
                 });
                 v.set_secret(pass.as_bytes(), &scope, &key_id, &value)?;
-                println!("{}", json!({"schema_version": 1, "status": "stored", "scope": scope, "key_id": key_id}));
+                println!(
+                    "{}",
+                    json!({"schema_version": 1, "status": "stored", "scope": scope, "key_id": key_id})
+                );
                 Ok(())
             }
             VaultAction::List { vault } => {
-                let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig::new(vault));
+                let v = rustscrapling_fetch::LocalVault::new(
+                    rustscrapling_fetch::VaultConfig::new(vault),
+                );
                 let keys = v.list_keys()?;
                 println!("{}", json!({"schema_version": 1, "entries": keys}));
                 Ok(())
@@ -857,8 +868,8 @@ fn run() -> Result<(), String> {
                     Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
                     None => rustscrapling_fetch::PluginRegistry::discover_default(),
                 };
-                let val: serde_json::Value =
-                    serde_json::from_str(&payload).map_err(|e| format!("invalid payload JSON: {e}"))?;
+                let val: serde_json::Value = serde_json::from_str(&payload)
+                    .map_err(|e| format!("invalid payload JSON: {e}"))?;
                 let resp = reg.invoke_plugin(
                     &plugin_id,
                     &rustscrapling_fetch::PluginRequest::new(action, val),
@@ -888,7 +899,10 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("reading {}: {e}", file.display()))?;
                 let store = rustscrapling_fetch::LearningStore::open(&db)?;
                 let count = store.import_json(&raw)?;
-                println!("{}", json!({"schema_version": 1, "imported_records": count}));
+                println!(
+                    "{}",
+                    json!({"schema_version": 1, "imported_records": count})
+                );
                 Ok(())
             }
             LearningAction::Stats { db } => {
@@ -1050,7 +1064,8 @@ fn run() -> Result<(), String> {
                         .retrieve(id)
                         .map_err(|e| format!("retrieving from storage: {e}"))?
                     {
-                        let rep = relocate_with_report(&dom, root, &dict, percentage, 5, min_confidence);
+                        let rep =
+                            relocate_with_report(&dom, root, &dict, percentage, 5, min_confidence);
                         if let Some(log_path) = audit_log.as_deref() {
                             let entry = RelocateAuditEntry {
                                 timestamp_unix_ms: RelocateAuditEntry::now_unix_ms(),
@@ -1060,7 +1075,11 @@ fn run() -> Result<(), String> {
                                 threshold_percentage: rep.threshold_percentage,
                                 min_confidence: rep.min_confidence,
                                 abstain_reason: rep.abstain_reason.clone(),
-                                selected_paths: rep.selected.iter().map(|c| c.element_path.clone()).collect(),
+                                selected_paths: rep
+                                    .selected
+                                    .iter()
+                                    .map(|c| c.element_path.clone())
+                                    .collect(),
                                 top_k: rep.top_k.clone(),
                             };
                             append_audit_log(log_path, &entry)?;

@@ -94,7 +94,13 @@ fn entry_aad(scope: &str, key_id: &str) -> Vec<u8> {
 fn derive_key(passphrase: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; KEY_LEN]> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     let iters = NonZeroU32::new(iterations.max(1)).expect("non-zero iterations");
-    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, passphrase, &mut *key);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        passphrase,
+        &mut *key,
+    );
     key
 }
 
@@ -107,7 +113,8 @@ fn encrypt_secret(
     let rng = SystemRandom::new();
     let mut salt = [0u8; SALT_LEN];
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    rng.fill(&mut salt).map_err(|_| "CSPRNG salt generation failed")?;
+    rng.fill(&mut salt)
+        .map_err(|_| "CSPRNG salt generation failed")?;
     rng.fill(&mut nonce_bytes)
         .map_err(|_| "CSPRNG nonce generation failed")?;
 
@@ -165,7 +172,10 @@ fn decrypt_secret(
             Aad::from(&aad),
             &mut ciphertext,
         )
-        .map_err(|_| "AEAD decryption failed (wrong passphrase, tampered data, or scope mismatch)".to_string())?;
+        .map_err(|_| {
+            "AEAD decryption failed (wrong passphrase, tampered data, or scope mismatch)"
+                .to_string()
+        })?;
     Ok(Zeroizing::new(plaintext.to_vec()))
 }
 
@@ -208,8 +218,8 @@ impl LocalVault {
                     .map_err(|e| format!("creating vault directory: {e}"))?;
             }
         }
-        let json = serde_json::to_string_pretty(store)
-            .map_err(|e| format!("serializing vault: {e}"))?;
+        let json =
+            serde_json::to_string_pretty(store).map_err(|e| format!("serializing vault: {e}"))?;
         std::fs::write(&self.config.vault_path, json)
             .map_err(|e| format!("writing vault {}: {e}", self.config.vault_path.display()))?;
         restrict_file_permissions(&self.config.vault_path);
@@ -319,8 +329,8 @@ impl LocalVault {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("reading vault audit log: {e}"))?;
+        let raw =
+            std::fs::read_to_string(path).map_err(|e| format!("reading vault audit log: {e}"))?;
         let mut out = Vec::new();
         for line in raw.lines() {
             let t = line.trim();
@@ -363,7 +373,12 @@ mod tests {
 
         // Valid decryption succeeds
         let got = vault
-            .get_secret(pass, "api.search.example", "api_key", Some("https://api.search.example/v1"))
+            .get_secret(
+                pass,
+                "api.search.example",
+                "api_key",
+                Some("https://api.search.example/v1"),
+            )
             .unwrap();
         assert_eq!(got.as_deref(), Some(secret));
 
@@ -385,9 +400,14 @@ mod tests {
         assert!(!audit_raw.contains(secret));
         let records = vault.read_audit_log().unwrap();
         assert_eq!(records.len(), 2);
-        assert_eq!(records[1].destination.as_deref(), Some("https://api.search.example/v1"));
+        assert_eq!(
+            records[1].destination.as_deref(),
+            Some("https://api.search.example/v1")
+        );
 
-        assert!(vault.delete_secret("api.search.example", "api_key").unwrap());
+        assert!(vault
+            .delete_secret("api.search.example", "api_key")
+            .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

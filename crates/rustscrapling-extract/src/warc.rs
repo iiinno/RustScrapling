@@ -1,7 +1,9 @@
 //! ISO 28500 WARC/1.1 writer, reader, and deterministic provenance replay (§4.1).
 //! Supports both plain `.warc` and multi-member gzip `.warc.gz` archives.
 
-use crate::provenance::{extract_with_provenance, sha256_digest, ProvenanceDocument, ProvenanceMeta};
+use crate::provenance::{
+    extract_with_provenance, sha256_digest, ProvenanceDocument, ProvenanceMeta,
+};
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -130,8 +132,7 @@ fn encode_warc_record(record: &WarcRecord) -> Vec<u8> {
 pub fn append_warc_response(path: &Path, record: &WarcRecord) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("creating WARC directory: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("creating WARC directory: {e}"))?;
         }
     }
     let raw = encode_warc_record(record);
@@ -334,8 +335,16 @@ mod tests {
             let read = read_warc_responses(&path).unwrap();
             assert_eq!(read.len(), 1);
             assert!(read[0].record_id.starts_with("<urn:uuid:"));
-            assert!(read[0].block_digest.as_deref().unwrap().starts_with("sha256:"));
-            assert!(read[0].payload_digest.as_deref().unwrap().starts_with("sha256:"));
+            assert!(read[0]
+                .block_digest
+                .as_deref()
+                .unwrap()
+                .starts_with("sha256:"));
+            assert!(read[0]
+                .payload_digest
+                .as_deref()
+                .unwrap()
+                .starts_with("sha256:"));
 
             let replay1 = replay_warc_provenance(&path, Some("WARC")).unwrap();
             let replay2 = replay_warc_provenance(&path, Some("WARC")).unwrap();
