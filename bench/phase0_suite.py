@@ -1,15 +1,8 @@
 #!/usr/bin/env python3
-"""Phase 0 reproducible benchmark suite for RustScrapling (v2 plan section 3).
+"""Phase 0 reproducible benchmark suite for RustScrapling.
 
-Compares:
-  - rust_main (current main binary)
-  - rust_pre_pr9 (optional pre-PR#9 4f4de08 binary)
-  - python_scrapling (upstream Python Scrapling)
-
-Outputs:
-  - bench/results/phase0_raw.json
-  - bench/results/phase0_summary.json
-  - bench/results/phase0_report.md
+Compares RustScrapling (current main), optional pre-PR#9 binary, and upstream
+Python Scrapling under identical local server conditions.
 """
 from __future__ import annotations
 
@@ -22,11 +15,11 @@ import re
 import socketserver
 import statistics
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 import unicodedata
+from html.parser import HTMLParser
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -42,6 +35,25 @@ CATEGORY_MAP = {
     "forum": ["forum.html"],
     "docs": ["techdoc_code.html"],
     "japanese": ["article_ja.html"],
+}
+
+SYNTHETIC_JA_F1_FIXTURES = {
+    "japanese_ec": (
+        "<html><head><title>高性能ワイヤレスイヤホン - ECストア</title></head><body>"
+        "<nav>ホーム カート ログイン ヘルプ</nav>"
+        "<main data-gold='1'><h1>ノイズキャンセリングイヤホン Pro X</h1>"
+        "<p>価格: 24,800円（税込） 在庫あり・翌日配送対応。</p>"
+        "<p>最大36時間連続再生、マルチポイント接続、防水IPX5対応の最新モデルです。</p></main>"
+        "<footer>利用規約 プライバシーポリシー</footer></body></html>"
+    ),
+    "japanese_forum": (
+        "<html><head><title>Rust非同期処理の質問スレッド</title></head><body>"
+        "<header>掲示板トップ ランキング</header>"
+        "<article data-gold='1'><h1>Tokioでの同時実行数制限について</h1>"
+        "<p>Semaphoreを使うとホストごとの同時リクエスト数を安全に制限できます。</p>"
+        "<p>タイムアウトとサーキットブレーカーを組み合わせると過負荷を防げます。</p></article>"
+        "<aside>広告バナー</aside></body></html>"
+    ),
 }
 
 
@@ -80,9 +92,6 @@ def token_f1(gold: list[str], pred: list[str]) -> float:
 
 
 def extract_gold_text(html: str) -> str:
-    # Simple, deterministic extraction of data-gold="1" blocks via Python html.parser
-    from html.parser import HTMLParser
-
     class GoldParser(HTMLParser):
         def __init__(self) -> None:
             super().__init__()
@@ -90,8 +99,7 @@ def extract_gold_text(html: str) -> str:
             self.parts: list[str] = []
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            attr_map = dict(attrs)
-            if self.depth > 0 or attr_map.get("data-gold") == "1":
+            if self.depth > 0 or dict(attrs).get("data-gold") == "1":
                 self.depth += 1
 
         def handle_endtag(self, tag: str) -> None:
@@ -187,12 +195,30 @@ def make_targets() -> list[dict[str, Any]]:
         },
         {
             "id": "japanese_portal",
-            "category": "japanese",
-            "path": "/ja",
+            "category": "japanese_portal",
+            "path": "/ja-portal",
             "status": 200,
             "delay": 0.0,
-            "marker": "MARKER_JA_TOKYO_2026",
-            "html": f"<html><head><title>日本語ニュース</title></head><body><article><h1>速報</h1><p>MARKER_JA_TOKYO_2026 日本語記事の抽出ベンチマーク本文です。{filler}</p></article></body></html>",
+            "marker": "MARKER_JA_PORTAL_2026",
+            "html": f"<html><head><title>日本語ニュースポータル</title></head><body><article><h1>速報ニュース</h1><p>MARKER_JA_PORTAL_2026 日本語ポータル記事の本文抽出ベンチマークです。{filler}</p></article></body></html>",
+        },
+        {
+            "id": "japanese_ec",
+            "category": "japanese_ec",
+            "path": "/ja-ec",
+            "status": 200,
+            "delay": 0.0,
+            "marker": "MARKER_JA_EC_24800",
+            "html": f"<html><head><title>EC商品詳細</title></head><body><main><h1>ワイヤレスイヤホン Pro</h1><p>MARKER_JA_EC_24800 価格24,800円・在庫あり・翌日配送。{filler}</p></main></body></html>",
+        },
+        {
+            "id": "japanese_forum",
+            "category": "japanese_forum",
+            "path": "/ja-forum",
+            "status": 200,
+            "delay": 0.0,
+            "marker": "MARKER_JA_FORUM_TOKIO",
+            "html": f"<html><head><title>技術フォーラム</title></head><body><article><h1>Rust非同期スレッド</h1><p>MARKER_JA_FORUM_TOKIO Semaphoreで同時実行数を制御します。{filler}</p></article></body></html>",
         },
         {
             "id": "blocked_403",
@@ -299,16 +325,16 @@ def start_bench_server(targets: list[dict[str, Any]], crawl_pages: int = 150):
 def classify_failure(status: int | None, body_text: str, stderr_text: str, marker: str, timed_out: bool) -> str:
     low_err = stderr_text.lower()
     low_body = body_text.lower()
-    if timed_out or "timed out" in low_err or "timeout" in low_err:
+    if timed_out or "timed out" in low_err or "timeout" in low_err or "stage_timeout" in low_err:
         return "timeout"
-    if status is None or status == 0:
-        if "connection" in low_err or "refused" in low_err:
-            return "connection_error"
-        return "connection_error"
-    if "cf-challenge" in low_body or "just a moment" in low_body:
+    if "needs_rendering" in low_err or '"kind":"empty"' in low_err or '"kind": "empty"' in low_err:
+        return "empty_extraction"
+    if "cf-challenge" in low_body or "just a moment" in low_body or "just a moment" in low_err:
         return "challenge_page"
-    if status in (401, 403, 407, 429, 503):
+    if status in (401, 403, 407, 429, 503) or "source_refused" in low_err:
         return "blocked_response"
+    if status is None or status == 0:
+        return "connection_error"
     if not (200 <= status < 300):
         return "blocked_response"
     if not body_text.strip():
@@ -339,12 +365,16 @@ def run_rust_trial(rust_bin: str, base_url: str, target: dict[str, Any]) -> dict
         except json.JSONDecodeError:
             pass
     else:
-        # Check if stderr mentions HTTP status 403 etc.
         m = re.search(r"\b(401|403|404|407|429|500|502|503|504)\b", res["stderr"])
         if m:
             status = int(m.group(1))
-    # Fallback raw body check for challenge/empty detection
-    reason = classify_failure(status, text, res["stderr"], target["marker"], res["timed_out"] or (target["delay"] > 1.0 and status is None))
+    reason = classify_failure(
+        status,
+        text,
+        res["stderr"],
+        target["marker"],
+        res["timed_out"] or (target["delay"] > 1.0 and status is None),
+    )
     if target["id"] == "challenge_cf" and reason in ("blocked_response", "connection_error"):
         reason = "challenge_page"
     success = status is not None and 200 <= status < 300 and target["marker"] in text
@@ -393,6 +423,8 @@ def run_python_trial(py_bin: str, upstream_repo: str, base_url: str, target: dic
     reason = classify_failure(status, text or raw, res["stderr"] + res["stdout"], target["marker"], res["timed_out"])
     if target["id"] == "challenge_cf" and reason == "blocked_response":
         reason = "challenge_page"
+    if target["id"] == "empty_shell" and not text.strip():
+        reason = "empty_extraction"
     success = status is not None and 200 <= status < 300 and target["marker"] in text
     return {
         "status": status,
@@ -408,30 +440,33 @@ def run_python_trial(py_bin: str, upstream_repo: str, base_url: str, target: dic
 
 def eval_extraction_f1(rust_bin: str | None, pre_bin: str | None, py_bin: str | None, upstream_repo: str | None) -> dict[str, dict[str, float]]:
     out: dict[str, dict[str, float]] = {}
-    engines: list[tuple[str, str]] = []
-    if rust_bin:
-        engines.append(("rust_main", rust_bin))
-    if pre_bin:
-        engines.append(("rust_pre_pr9", pre_bin))
-
-    for name, bin_path in engines:
-        cat_scores: dict[str, list[float]] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        all_cases: dict[str, list[pathlib.Path]] = {}
         for cat, files in CATEGORY_MAP.items():
-            for fname in files:
-                fpath = FIXTURES / fname
-                if not fpath.exists():
-                    continue
-                gold = tokenize(extract_gold_text(fpath.read_text(encoding="utf-8")))
-                res = run_with_rusage([bin_path, "md", "--format", "text", str(fpath)])
-                pred = tokenize(res["stdout"]) if res["returncode"] == 0 else []
-                cat_scores.setdefault(cat, []).append(token_f1(gold, pred))
-        out[name] = {cat: round(statistics.mean(vals), 4) for cat, vals in cat_scores.items() if vals}
-        if out[name]:
-            out[name]["macro_avg"] = round(statistics.mean(out[name].values()), 4)
+            all_cases[cat] = [FIXTURES / f for f in files if (FIXTURES / f).exists()]
+        for cat, html in SYNTHETIC_JA_F1_FIXTURES.items():
+            p = tmp_dir / f"{cat}.html"
+            p.write_text(html, encoding="utf-8")
+            all_cases[cat] = [p]
 
-    if py_bin and upstream_repo and pathlib.Path(py_bin).exists():
-        py_script = r"""
-import sys, json
+        for name, bin_path in [("rust_main", rust_bin), ("rust_pre_pr9", pre_bin)]:
+            if not bin_path:
+                continue
+            cat_scores: dict[str, list[float]] = {}
+            for cat, paths in all_cases.items():
+                for fpath in paths:
+                    gold = tokenize(extract_gold_text(fpath.read_text(encoding="utf-8")))
+                    res = run_with_rusage([bin_path, "md", "--format", "text", str(fpath)])
+                    pred = tokenize(res["stdout"]) if res["returncode"] == 0 else []
+                    cat_scores.setdefault(cat, []).append(token_f1(gold, pred))
+            out[name] = {cat: round(statistics.mean(vals), 4) for cat, vals in cat_scores.items() if vals}
+            if out[name]:
+                out[name]["macro_avg"] = round(statistics.mean(out[name].values()), 4)
+
+        if py_bin and upstream_repo and pathlib.Path(py_bin).exists():
+            py_script = r"""
+import sys
 sys.path.insert(0, sys.argv[1])
 from scrapling import Selector
 from scrapling.core.shell import Convertor
@@ -439,29 +474,24 @@ sel = Selector(open(sys.argv[2], encoding="utf-8").read(), url="https://example.
 parts = list(Convertor._extract_content(sel, main_content_only=True, extraction_type="text"))
 print("\n".join(parts))
 """
-        env = dict(os.environ)
-        env.pop("PYTHONPATH", None)
-        cat_scores = {}
-        for cat, files in CATEGORY_MAP.items():
-            for fname in files:
-                fpath = FIXTURES / fname
-                if not fpath.exists():
-                    continue
-                gold = tokenize(extract_gold_text(fpath.read_text(encoding="utf-8")))
-                res = run_with_rusage([py_bin, "-I", "-c", py_script, upstream_repo, str(fpath)], env=env)
-                pred = tokenize(res["stdout"]) if res["returncode"] == 0 else []
-                cat_scores.setdefault(cat, []).append(token_f1(gold, pred))
-        out["python_scrapling"] = {cat: round(statistics.mean(vals), 4) for cat, vals in cat_scores.items() if vals}
-        if out["python_scrapling"]:
-            out["python_scrapling"]["macro_avg"] = round(statistics.mean(out["python_scrapling"].values()), 4)
-
+            env = dict(os.environ)
+            env.pop("PYTHONPATH", None)
+            cat_scores = {}
+            for cat, paths in all_cases.items():
+                for fpath in paths:
+                    gold = tokenize(extract_gold_text(fpath.read_text(encoding="utf-8")))
+                    res = run_with_rusage([py_bin, "-I", "-c", py_script, upstream_repo, str(fpath)], env=env)
+                    pred = tokenize(res["stdout"]) if res["returncode"] == 0 else []
+                    cat_scores.setdefault(cat, []).append(token_f1(gold, pred))
+            out["python_scrapling"] = {cat: round(statistics.mean(vals), 4) for cat, vals in cat_scores.items() if vals}
+            if out["python_scrapling"]:
+                out["python_scrapling"]["macro_avg"] = round(statistics.mean(out["python_scrapling"].values()), 4)
     return out
 
 
 def run_crawl_bench(base_url: str, pages: int, rust_bin: str | None, pre_bin: str | None, py_bin: str | None, upstream_repo: str | None) -> dict[str, dict[str, Any]]:
     crawl_out: dict[str, dict[str, Any]] = {}
     start_url = f"{base_url}/crawl/start"
-
     for name, bin_path in [("rust_main", rust_bin), ("rust_pre_pr9", pre_bin)]:
         if not bin_path:
             continue
@@ -480,7 +510,6 @@ def run_crawl_bench(base_url: str, pages: int, rust_bin: str | None, pre_bin: st
                 "peak_rss_mib": round(res["peak_rss_mib"], 2),
                 "pages_per_sec": round(ok / (res["wall_ms"] / 1000.0), 1) if res["wall_ms"] > 0 else 0.0,
             }
-
     if py_bin and upstream_repo and pathlib.Path(py_bin).exists():
         py_crawl = r"""
 import sys, json
@@ -577,7 +606,6 @@ def main() -> None:
     finally:
         srv.shutdown()
 
-    # Aggregate per engine
     engine_summary: dict[str, Any] = {}
     for eng in sorted({r["engine"] for r in raw_trials}):
         rows = [r for r in raw_trials if r["engine"] == eng]
@@ -617,15 +645,20 @@ def main() -> None:
         lines.append(
             f"| {eng} | {s['success_rate']*100:.1f}% ({s['success_count']}/{s['total_trials']}) | {s['p50_latency_ms']} | {s['p95_latency_ms']} | {s['mean_cpu_ms']} | {s['peak_rss_mib']} | {s['cost_per_successful_page']} |"
         )
-    lines.append("\n## 2. 抽出品質 (カテゴリ別 Token F1)\n")
-    lines.append("| エンジン | article | ec | forum | docs | japanese | macro_avg |")
-    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("\n## 2. 失敗理由内訳\n")
+    lines.append("| エンジン | 失敗理由分類 |")
+    lines.append("| :--- | :--- |")
+    for eng, s in engine_summary.items():
+        lines.append(f"| {eng} | `{json.dumps(s['failure_reasons'], ensure_ascii=False)}` |")
+    lines.append("\n## 3. 抽出品質 (カテゴリ別 Token F1)\n")
+    lines.append("| エンジン | article | ec | forum | docs | japanese | japanese_ec | japanese_forum | macro_avg |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for eng, s in engine_summary.items():
         f1 = s.get("extraction_f1", {})
         lines.append(
-            f"| {eng} | {f1.get('article','-')} | {f1.get('ec','-')} | {f1.get('forum','-')} | {f1.get('docs','-')} | {f1.get('japanese','-')} | {f1.get('macro_avg','-')} |"
+            f"| {eng} | {f1.get('article','-')} | {f1.get('ec','-')} | {f1.get('forum','-')} | {f1.get('docs','-')} | {f1.get('japanese','-')} | {f1.get('japanese_ec','-')} | {f1.get('japanese_forum','-')} | {f1.get('macro_avg','-')} |"
         )
-    lines.append("\n## 3. 150ページ並列クロール (concurrency=8)\n")
+    lines.append("\n## 4. 150ページ並列クロール (concurrency=8)\n")
     lines.append("| エンジン | 取得ページ数 | Wall (ms) | CPU (ms) | ピークRSS (MiB) | pages/s |")
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
     for eng, s in engine_summary.items():

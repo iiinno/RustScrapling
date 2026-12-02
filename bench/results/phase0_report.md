@@ -4,22 +4,26 @@
 
 | エンジン | 成功率 (成功/試行) | p50 (ms) | p95 (ms) | 平均CPU (ms) | ピークRSS (MiB) | 成功1ページあたりコスト |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| python_scrapling | 50.0% (15/30) | 231.4 | 242.32 | 235.39 | 51.58 | 3.9366 |
-| rust_main | 50.0% (15/30) | 6.6 | 6.95 | 5.6 | 21.73 | 2.6529 |
-| rust_pre_pr9 | 50.0% (15/30) | 5.68 | 6.66 | 5.04 | 21.73 | 2.6508 |
+| python_scrapling | 58.3% (21/36) | 217.66 | 228.02 | 217.97 | 51.61 | 3.3008 |
+| rust_main | 58.3% (21/36) | 5.7 | 6.1 | 4.65 | 21.7 | 2.2429 |
 
-## 2. 抽出品質 (カテゴリ別 Token F1)
+## 2. 失敗理由内訳
 
-| エンジン | article | ec | forum | docs | japanese | macro_avg |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| python_scrapling | 0.8294 | 0.6555 | 0.6483 | 0.7273 | 0.8889 | 0.7499 |
-| rust_main | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
-| rust_pre_pr9 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
+| エンジン | 失敗理由分類 |
+| :--- | :--- |
+| python_scrapling | `{"blocked_response": 3, "challenge_page": 3, "selector_mismatch": 6, "timeout": 3}` |
+| rust_main | `{"blocked_response": 3, "challenge_page": 3, "empty_extraction": 3, "selector_mismatch": 3, "timeout": 3}` |
 
-## 3. 150ページ並列クロール (concurrency=8)
+## 3. 抽出品質 (カテゴリ別 Token F1)
+
+| エンジン | article | ec | forum | docs | japanese | japanese_ec | japanese_forum | macro_avg |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| python_scrapling | 0.8294 | 0.6555 | 0.6483 | 0.7273 | 0.8889 | 0.8346 | 0.9182 | 0.786 |
+| rust_main | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
+
+## 4. 150ページ並列クロール (concurrency=8)
 
 | エンジン | 取得ページ数 | Wall (ms) | CPU (ms) | ピークRSS (MiB) | pages/s |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| python_scrapling | 150 | 610.53 | 433.37 | 54.47 | 245.7 |
-| rust_main | 150 | 1045.95 | 40.45 | 21.98 | 143.4 |
-| rust_pre_pr9 | 150 | 1086.04 | 41.79 | 23.23 | 138.1 |
+| python_scrapling | 150 | 1498.27 | 389.78 | 54.66 | 100.1 |
+| rust_main | 150 | 1027.01 | 27.88 | 21.95 | 146.1 |
