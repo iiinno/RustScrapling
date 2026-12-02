@@ -484,6 +484,26 @@ fn platform_hints(user_agent: &str) -> Option<(&'static str, String)> {
 
 /// Chrome's `architecture`: every identity here is an x86-64 desktop, which the
 /// User-Agent's own tokens confirm.
+/// Derive `navigator.platform` from the User-Agent string so
+/// `Emulation.setUserAgentOverride` aligns `navigator.platform` with both
+/// `navigator.userAgent` and `navigator.userAgentData.platform` (preventing
+/// Linux-host headless sessions spoofing Windows/macOS from leaking `Linux x86_64`).
+fn navigator_platform(user_agent: &str) -> Option<&'static str> {
+    if user_agent.contains("Windows") {
+        Some("Win32")
+    } else if user_agent.contains("Macintosh") || user_agent.contains("Mac OS X") {
+        Some("MacIntel")
+    } else if user_agent.contains("Linux") {
+        if user_agent.contains("aarch64") || user_agent.contains("ARM") {
+            Some("Linux aarch64")
+        } else {
+            Some("Linux x86_64")
+        }
+    } else {
+        None
+    }
+}
+
 fn architecture(user_agent: &str) -> &'static str {
     if user_agent.contains("aarch64") || user_agent.contains("ARM") {
         "arm"
@@ -615,6 +635,9 @@ impl BrowserPage {
             let mut params = json!({ "userAgent": agent });
             if let Some(locale) = &settings.locale {
                 params["acceptLanguage"] = locale.clone().into();
+            }
+            if let Some(platform) = navigator_platform(&agent) {
+                params["platform"] = platform.into();
             }
             // An override without metadata empties `navigator.userAgentData`
             // entirely, which is itself a mismatch signal (D-0xx). Playwright

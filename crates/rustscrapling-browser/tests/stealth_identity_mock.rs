@@ -174,6 +174,14 @@ async fn the_table_identity_reaches_the_page_as_one_identity() {
     let override_params = only(&commands, "Emulation.setUserAgentOverride");
     assert_eq!(override_params["userAgent"], entry.user_agent);
     assert_eq!(override_params["acceptLanguage"], entry.locale);
+    let expected_platform = if entry.user_agent.contains("Windows") {
+        "Win32"
+    } else if entry.user_agent.contains("Mac OS X") {
+        "MacIntel"
+    } else {
+        "Linux x86_64"
+    };
+    assert_eq!(override_params["platform"], expected_platform);
     let metadata = &override_params["userAgentMetadata"];
     // The metadata brands are the table's `Sec-CH-UA` header, in its order.
     assert_eq!(

@@ -611,17 +611,20 @@ impl BrowserClient {
                 });
             }
         }
-        page.raw("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
-            .await?;
-        // Like Playwright/patchright: keep document.hasFocus() and focus
-        // events consistent even when the tab is in the background.
-        page.raw(
+        // Pipeline independent setup commands concurrently over the multiplexed
+        // CDP transport to eliminate 1-2 sequential round-trips per page open.
+        // Like Playwright/patchright: keep document.hasFocus() and focus events
+        // consistent even when the tab is in the background.
+        let lifecycle = page.raw("Page.setLifecycleEventsEnabled", json!({"enabled": true}));
+        let focus = page.raw(
             "Emulation.setFocusEmulationEnabled",
             json!({"enabled": true}),
-        )
-        .await?;
+        );
         if capture_network {
-            page.raw("Network.enable", json!({})).await?;
+            let network = page.raw("Network.enable", json!({}));
+            tokio::try_join!(lifecycle, focus, network)?;
+        } else {
+            tokio::try_join!(lifecycle, focus)?;
         }
         Ok(page)
     }

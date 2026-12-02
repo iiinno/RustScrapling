@@ -66,10 +66,59 @@ fn trace_start() -> &'static std::time::Instant {
     START.get_or_init(std::time::Instant::now)
 }
 
+#[inline]
+fn trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some())
+}
+
 fn trace(message: std::fmt::Arguments<'_>) {
-    if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
+    if trace_enabled() {
         eprintln!("CDP t={}ms {message}", trace_start().elapsed().as_millis());
     }
+}
+
+/// Fast zero-allocation check for high-volume ignored CDP events before
+/// paying for a full JSON DOM parse. Handles compact and pretty-printed JSON.
+#[inline]
+fn is_unused_event_text(text: &str) -> bool {
+    let Some(pos) = text.find(r#""method""#) else {
+        return false;
+    };
+    let rest = &text[pos + r#""method""#.len()..];
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('"') else {
+        return false;
+    };
+    let Some(end) = rest.find('"') else {
+        return false;
+    };
+    let method = &rest[..end];
+    UNUSED_EVENTS.contains(&method)
+}
+
+#[derive(Deserialize)]
+struct IncomingFrame {
+    id: Option<u64>,
+    result: Option<Value>,
+    error: Option<Value>,
+    method: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    params: Option<Value>,
+}
+
+#[derive(Serialize)]
+struct OutgoingCommand<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 /// Events that are delivered for every response chunk but are not part of any
@@ -132,27 +181,35 @@ impl Connection {
                 let Ok(Message::Text(text)) = message else {
                     continue;
                 };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                if is_unused_event_text(&text) {
+                    continue;
+                }
+                let Ok(frame) = serde_json::from_str::<IncomingFrame>(&text) else {
                     continue;
                 };
                 let Some(this) = weak.upgrade() else {
                     break;
                 };
-                if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                if let Some(id) = frame.id {
                     trace(format_args!("recv id={id}"));
                     if let Some(sender) = this.pending.lock().await.remove(&id) {
-                        let outcome = if let Some(error) = value.get("error") {
+                        let outcome = if let Some(error) = frame.error {
                             Err(BrowserError::Protocol(error.to_string()))
                         } else {
-                            Ok(value.get("result").cloned().unwrap_or_else(|| json!({})))
+                            Ok(frame.result.unwrap_or_else(|| json!({})))
                         };
                         let _ = sender.send(outcome);
                     }
-                } else if let Ok(event) = serde_json::from_value::<CdpEvent>(value) {
-                    if UNUSED_EVENTS.contains(&event.method.as_str()) {
+                } else if let Some(method) = frame.method {
+                    if UNUSED_EVENTS.contains(&method.as_str()) {
                         continue;
                     }
-                    if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some()
+                    let event = CdpEvent {
+                        method,
+                        session_id: frame.session_id,
+                        params: frame.params.unwrap_or(Value::Null),
+                    };
+                    if trace_enabled()
                         && (event.method.starts_with("Page.")
                             || event.method.starts_with("Target."))
                     {
@@ -213,15 +270,18 @@ impl Connection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().await.insert(id, sender);
-        let mut message = json!({"id": id, "method": method, "params": params});
-        if let Some(session_id) = session_id {
-            message["sessionId"] = session_id.into();
-        }
-        if std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some() {
+        if trace_enabled() {
             trace(format_args!("send id={id} method={method}"));
         }
         self.history.lock().await.push(method.to_owned());
-        let data = Message::Text(message.to_string().into());
+        let payload = serde_json::to_string(&OutgoingCommand {
+            id,
+            method,
+            params: &params,
+            session_id,
+        })
+        .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        let data = Message::Text(payload.into());
         let deadline = tokio::time::Instant::now() + response_timeout;
         match tokio::time::timeout_at(deadline, async move {
             self.writer.lock().await.send(data).await
@@ -246,5 +306,41 @@ impl Connection {
                 Err(BrowserError::Timeout(method.into()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unused_event_fast_filter_matches_noisy_cdp_events() {
+        assert!(is_unused_event_text(
+            r#"{"method":"Network.dataReceived","params":{"requestId":"1","dataLength":4096}}"#
+        ));
+        assert!(is_unused_event_text(
+            r#"{ "method" : "Network.responseReceivedExtraInfo", "params": {} }"#
+        ));
+        assert!(!is_unused_event_text(
+            r#"{"method":"Network.responseReceived","params":{"requestId":"1"}}"#
+        ));
+        assert!(!is_unused_event_text(r#"{"id":7,"result":{}}"#));
+    }
+
+    #[test]
+    fn incoming_frame_parses_response_and_event_single_pass() {
+        let resp: IncomingFrame =
+            serde_json::from_str(r#"{"id":42,"result":{"ok":true}}"#).unwrap();
+        assert_eq!(resp.id, Some(42));
+        assert_eq!(resp.result.unwrap()["ok"], true);
+        assert!(resp.method.is_none());
+
+        let evt: IncomingFrame = serde_json::from_str(
+            r#"{"method":"Page.loadEventFired","sessionId":"s1","params":{"timestamp":1.5}}"#,
+        )
+        .unwrap();
+        assert!(evt.id.is_none());
+        assert_eq!(evt.method.as_deref(), Some("Page.loadEventFired"));
+        assert_eq!(evt.session_id.as_deref(), Some("s1"));
     }
 }
