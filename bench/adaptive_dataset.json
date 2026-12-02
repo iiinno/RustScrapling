@@ -1,0 +1,90 @@
+[
+  {
+    "id": "ec_price_class_rename",
+    "category": "ec",
+    "expect_adopted": true,
+    "save_css": ".price",
+    "expected_path": "/html/body/section/div/span",
+    "percentage": 40,
+    "min_confidence": 0.4,
+    "before_html": "<html><body><div id='shop'><div class='card'><h3 class='title'>Widget</h3><span class='price' data-sku='SKU-900'>$29.99</span></div></div></body></html>",
+    "after_html": "<html><body><section id='catalog'><div class='product-box'><h3 class='name'>Widget</h3><span class='amount' data-sku='SKU-900'>$29.99</span></div></section></body></html>"
+  },
+  {
+    "id": "article_headline_wrapper",
+    "category": "article",
+    "expect_adopted": true,
+    "save_css": "h1.headline",
+    "expected_path": "/html/body/main/article/header/h1",
+    "percentage": 40,
+    "min_confidence": 0.4,
+    "before_html": "<html><body><article><h1 class='headline' data-post='42'>RustScrapling Release Notes</h1><p>Summary body text</p></article></body></html>",
+    "after_html": "<html><body><main><article><header><h1 class='entry-title' data-post='42'>RustScrapling Release Notes</h1></header><p>Summary body text</p></article></main></body></html>"
+  },
+  {
+    "id": "japanese_news_item",
+    "category": "japanese",
+    "expect_adopted": true,
+    "save_css": ".news-link",
+    "expected_path": "/html/body/div/ul/li[2]/a",
+    "percentage": 40,
+    "min_confidence": 0.4,
+    "before_html": "<html><body><ul class='topics'><li><a href='/1'>天気予報</a></li><li><a class='news-link' href='/2' data-cat='tech'>Rust新機能の解説記事</a></li></ul></body></html>",
+    "after_html": "<html><body><div class='feed'><ul><li><a href='/1'>天気予報</a></li><li><a class='article-anchor' href='/2' data-cat='tech'>Rust新機能の解説記事</a></li></ul></div></body></html>"
+  },
+  {
+    "id": "forum_accepted_answer",
+    "category": "forum",
+    "expect_adopted": true,
+    "save_css": ".accepted-body",
+    "expected_path": "/html/body/main/section[2]/div",
+    "percentage": 40,
+    "min_confidence": 0.4,
+    "before_html": "<html><body><div class='thread'><div class='post'><p>Question text</p></div><div class='accepted-body' data-uid='u77'><p>Use intrusive arena links for zero-alloc DOM trees.</p></div></div></body></html>",
+    "after_html": "<html><body><main><section class='q'><p>Question text</p></section><section class='a'><div class='best-reply' data-uid='u77'><p>Use intrusive arena links for zero-alloc DOM trees.</p></div></section></main></body></html>"
+  },
+  {
+    "id": "docs_api_endpoint",
+    "category": "docs",
+    "expect_adopted": true,
+    "save_css": "code.endpoint",
+    "expected_path": "/html/body/article/pre/code",
+    "percentage": 40,
+    "min_confidence": 0.4,
+    "before_html": "<html><body><div class='doc'><pre><code class='endpoint' data-lang='http'>POST /v2/research/fetch</code></pre></div></body></html>",
+    "after_html": "<html><body><article><pre class='snippet'><code class='api-path' data-lang='http'>POST /v2/research/fetch</code></pre></article></body></html>"
+  },
+  {
+    "id": "negative_removed_target",
+    "category": "negative",
+    "expect_adopted": false,
+    "save_css": ".price",
+    "expected_path": null,
+    "percentage": 60,
+    "min_confidence": 0.6,
+    "before_html": "<html><body><div id='shop'><span class='price' data-sku='SKU-900'>$29.99</span></div></body></html>",
+    "after_html": "<html><body><main><footer><p>Copyright 2026 Store Inc.</p></footer></main></body></html>"
+  },
+  {
+    "id": "negative_decoy_unrelated",
+    "category": "negative",
+    "expect_adopted": false,
+    "save_css": "button.checkout",
+    "expected_path": null,
+    "percentage": 60,
+    "min_confidence": 0.6,
+    "before_html": "<html><body><form id='cart'><button class='checkout' data-action='buy'>Complete Purchase Now</button></form></body></html>",
+    "after_html": "<html><body><nav><a href='/help'>Help Center</a><span class='badge'>Sale</span></nav></body></html>"
+  },
+  {
+    "id": "negative_empty_page",
+    "category": "negative",
+    "expect_adopted": false,
+    "save_css": ".article-body",
+    "expected_path": null,
+    "percentage": 50,
+    "min_confidence": 0.5,
+    "before_html": "<html><body><article class='article-body' data-id='a9'>Deep technical analysis of HTTP/3 and TLS fingerprinting.</article></body></html>",
+    "after_html": "<html><body><div id='app'></div></body></html>"
+  }
+]
