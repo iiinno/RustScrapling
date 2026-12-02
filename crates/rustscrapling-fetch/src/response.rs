@@ -515,7 +515,7 @@ impl Response {
 
     /// `Selector.attrib`.
     pub fn attrib(&self) -> Vec<(String, String)> {
-        self.dom.node(self.root).attrs.clone()
+        self.dom.attrs_owned(self.root)
     }
 
     /// `Selector.__getitem__`: one attribute, or `None` when it is absent.
@@ -601,7 +601,7 @@ impl Response {
     /// `Selector.get`: the outer HTML of an element, the text of a text result.
     pub fn get(&self) -> String {
         match self.dom.node(self.root).kind {
-            NodeKind::Text => self.dom.node(self.root).data.clone(),
+            NodeKind::Text => self.dom.node(self.root).data.to_string(),
             _ => outer_html(&self.dom, self.root),
         }
     }
@@ -620,7 +620,7 @@ impl Response {
     /// `rustscrapling_select::pretty`.
     pub fn prettify(&self) -> Result<String, ResponseError> {
         if self.dom.node(self.root).kind == NodeKind::Text {
-            return Ok(self.dom.node(self.root).data.clone());
+            return Ok(self.dom.node(self.root).data.to_string());
         }
         Ok(rustscrapling_select::pretty::pretty_html(
             self.dom.as_ref(),
@@ -722,7 +722,7 @@ impl Response {
         let Some(path) = self.adaptive.storage_file.as_deref() else {
             let message = "adaptive storage needs `storage_args={\"storage_file\": \"...\"}`; \
                            upstream's default file lives inside its package directory";
-            return Err(ResponseError::Unsupported(message.into()));
+            return Err(ResponseError::Unsupported(message));
         };
         let url = self.url.as_str();
         SqliteStorage::open(path, Some(url))
@@ -765,7 +765,7 @@ impl Response {
             .chain(self.dom.ancestors(parent))
             .any(|node| {
                 let node = self.dom.node(node);
-                node.is_element() && ignore_tags.contains(&node.tag.as_str())
+                node.is_element() && ignore_tags.contains(&node.tag.as_ref())
             })
     }
 
