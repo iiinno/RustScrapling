@@ -83,20 +83,20 @@ pub fn element_to_dict(dom: &Dom, id: NodeId) -> ElementDict {
     for (k, v) in &node.attrs {
         let stripped = py_strip(v);
         if !stripped.is_empty() {
-            attributes.push((k.clone(), stripped.to_string()));
+            attributes.push((k.to_string(), stripped.to_string()));
         }
     }
     // Path: this element's tag preceded by element ancestors, root first.
-    let mut path = vec![node.tag.clone()];
+    let mut path = vec![node.tag.to_string()];
     let mut cur = element_parent(dom, id);
     while let Some(p) = cur {
-        path.push(dom.node(p).tag.clone());
+        path.push(dom.node(p).tag.to_string());
         cur = element_parent(dom, p);
     }
     path.reverse();
 
     let mut dict = ElementDict {
-        tag: node.tag.clone(),
+        tag: node.tag.to_string(),
         attributes,
         text: text_field(dom, id),
         path,
@@ -109,8 +109,12 @@ pub fn element_to_dict(dom: &Dom, id: NodeId) -> ElementDict {
 
     if let Some(parent) = element_parent(dom, id) {
         let pnode = dom.node(parent);
-        dict.parent_name = Some(pnode.tag.clone());
-        dict.parent_attribs = pnode.attrs.clone();
+        dict.parent_name = Some(pnode.tag.to_string());
+        dict.parent_attribs = pnode
+            .attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         dict.parent_text = text_field(dom, parent);
         // Sibling tags repeat heavily; intern through a per-call cache
         // so the global cache lock is taken at most once per distinct
@@ -124,7 +128,7 @@ pub fn element_to_dict(dom: &Dom, id: NodeId) -> ElementDict {
             .filter(|&c| c != id)
             .filter_map(|c| match dom.node(c).kind {
                 NodeKind::Element => {
-                    let tag = dom.node(c).tag.as_str();
+                    let tag = dom.node(c).tag.as_ref();
                     let arc = local_cache
                         .entry(tag)
                         .or_insert_with(|| intern_tag(tag))
@@ -143,7 +147,7 @@ pub fn element_to_dict(dom: &Dom, id: NodeId) -> ElementDict {
     let children: Vec<String> = dom
         .element_children(id)
         .iter()
-        .map(|&c| dom.node(c).tag.clone())
+        .map(|&c| dom.node(c).tag.to_string())
         .collect();
     if !children.is_empty() {
         dict.children = Some(children);

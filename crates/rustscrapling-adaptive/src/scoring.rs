@@ -98,7 +98,7 @@ fn cleaned_attr_view<'a>(dom: &'a Dom, id: NodeId) -> AttrView<'a> {
             if stripped.is_empty() {
                 None
             } else {
-                Some((k.as_str(), stripped))
+                Some((k.as_ref(), stripped))
             }
         })
         .collect()
@@ -108,7 +108,7 @@ fn raw_attr_view<'a>(dom: &'a Dom, id: NodeId) -> AttrView<'a> {
     dom.node(id)
         .attrs
         .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .map(|(k, v)| (k.as_ref(), v.as_str()))
         .collect()
 }
 
@@ -169,7 +169,7 @@ fn uniform_sibling_ratio(
     let cand_node = dom.node(candidate);
     let self_is_sibling_kind = matches!(cand_node.kind, NodeKind::Element | NodeKind::Comment);
     let self_matches = match cand_node.kind {
-        NodeKind::Element => SibRef::Tag(cand_node.tag.as_str()) == original_tag,
+        NodeKind::Element => SibRef::Tag(cand_node.tag.as_ref()) == original_tag,
         NodeKind::Comment => SibRef::Other == original_tag,
         _ => false,
     };
@@ -225,10 +225,10 @@ fn score_inner<'a>(
 
     // Candidate path as borrowed tag views, root first.
     caches.path_scratch.clear();
-    caches.path_scratch.push(node.tag.as_str());
+    caches.path_scratch.push(node.tag.as_ref());
     let mut cur = element_parent(dom, candidate);
     while let Some(p) = cur {
-        caches.path_scratch.push(dom.node(p).tag.as_str());
+        caches.path_scratch.push(dom.node(p).tag.as_ref());
         cur = element_parent(dom, p);
     }
     caches.path_scratch.reverse();
@@ -323,7 +323,7 @@ fn candidate_siblings_into<'a>(dom: &'a Dom, id: NodeId, out: &mut Vec<SibRef<'a
             .copied()
             .filter(|&c| c != id)
             .filter_map(|c| match dom.node(c).kind {
-                NodeKind::Element => Some(SibRef::Tag(dom.node(c).tag.as_str())),
+                NodeKind::Element => Some(SibRef::Tag(dom.node(c).tag.as_ref())),
                 NodeKind::Comment => Some(SibRef::Other),
                 _ => None,
             }),
@@ -382,8 +382,8 @@ fn get_attributes<'a>(dom: &'a Dom, id: NodeId, ignore: &[&str]) -> AttrView<'a>
     dom.node(id)
         .attrs
         .iter()
-        .filter(|(k, _)| !ignore.contains(&k.as_str()))
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .filter(|(k, _)| !ignore.contains(&k.as_ref()))
+        .map(|(k, v)| (k.as_ref(), v.as_str()))
         .collect()
 }
 
@@ -454,11 +454,11 @@ pub fn find_similar(
     // [count(ancestor::*) = depth]` and evaluates it from the document
     // root. Walking down to `depth` prunes all deeper subtrees and avoids
     // allocating a full descendants Vec.
-    let target_tag = dom.node(node).tag.as_str();
-    let parent_tag = element_parent(dom, node).map(|p| dom.node(p).tag.as_str());
+    let target_tag = dom.node(node).tag.as_ref();
+    let parent_tag = element_parent(dom, node).map(|p| dom.node(p).tag.as_ref());
     let grandparent_tag = element_parent(dom, node)
         .and_then(|p| element_parent(dom, p))
-        .map(|gp| dom.node(gp).tag.as_str());
+        .map(|gp| dom.node(gp).tag.as_ref());
 
     let Some(root) = dom.document_element() else {
         return Vec::new();
@@ -505,7 +505,7 @@ pub fn find_similar(
             }
             return;
         }
-        let next_parent = Some(cur_node.tag.as_str());
+        let next_parent = Some(cur_node.tag.as_ref());
         for &child in &cur_node.children {
             if dom.node(child).is_element() {
                 walk_depth(
@@ -612,7 +612,7 @@ fn summarize_uniform_parent(
     for &child in dom.children(parent) {
         let node = dom.node(child);
         let tag = match node.kind {
-            NodeKind::Element => SibRef::Tag(node.tag.as_str()),
+            NodeKind::Element => SibRef::Tag(node.tag.as_ref()),
             NodeKind::Comment => SibRef::Other,
             _ => continue,
         };
