@@ -272,13 +272,14 @@ impl NetworkCapture {
                 let Some(id) = id else {
                     return;
                 };
-                if !self
+                let Some(record) = self
                     .records
                     .iter()
-                    .any(|record| record.request_id.as_deref() == Some(id))
-                {
+                    .rev()
+                    .find(|record| record.request_id.as_deref() == Some(id))
+                else {
                     return;
-                }
+                };
                 self.finished.insert(id.to_owned());
                 if event
                     .params
@@ -288,9 +289,8 @@ impl NetworkCapture {
                 {
                     return;
                 }
-                if self.records.iter().any(|record| {
-                    record.request_id.as_deref() == Some(id) && eligible_api_body(record)
-                }) && !self.sensitive.contains(id)
+                if eligible_api_body(record)
+                    && !self.sensitive.contains(id)
                     && !self.ready.iter().any(|ready| ready == id)
                 {
                     self.ready.push_back(id.to_owned());
@@ -611,6 +611,26 @@ const RECORDED_REQUEST_HEADERS: &[&str] = &[
 /// Request-side headers, allow-listed by name and redacted by value.
 /// `Referer` goes through the same redaction as a recorded URL, since it can
 /// carry a query string with a token in it.
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn ends_with_ascii_ignore_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.is_char_boundary(s.len() - suffix.len())
+        && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 pub(crate) fn sanitized_request_headers(headers: Option<&Value>) -> BTreeMap<String, String> {
     let Some(headers) = headers.and_then(Value::as_object) else {
         return BTreeMap::new();
@@ -618,16 +638,17 @@ pub(crate) fn sanitized_request_headers(headers: Option<&Value>) -> BTreeMap<Str
     headers
         .iter()
         .filter_map(|(name, value)| {
-            let lower = name.to_ascii_lowercase();
-            let allowed = RECORDED_REQUEST_HEADERS.contains(&lower.as_str())
-                || lower.starts_with("sec-ch-ua")
-                || lower.starts_with("sec-fetch-")
-                || lower == "sec-gpc";
+            let allowed = RECORDED_REQUEST_HEADERS
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                || starts_with_ascii_ignore_case(name, "sec-ch-ua")
+                || starts_with_ascii_ignore_case(name, "sec-fetch-")
+                || name.eq_ignore_ascii_case("sec-gpc");
             if !allowed {
                 return None;
             }
             let value = value.as_str().filter(|value| value.len() <= 256)?;
-            let value = if lower == "referer" {
+            let value = if name.eq_ignore_ascii_case("referer") {
                 redact_network_url(value)
             } else if credential_marker(value) {
                 "[REDACTED]".to_owned()
@@ -651,44 +672,41 @@ fn request_content_type(headers: Option<&Value>) -> Option<String> {
 /// Values that look like a credential are never shown. The markers mirror the
 /// ones the response-body scrubber treats as secrets.
 fn credential_marker(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "bearer ",
-        "basic ",
-        "authorization:",
-        "set-cookie",
-        "password",
-        "token=",
-        "api_key=",
-        "apikey=",
-        "secret=",
-        "session=",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    const MARKERS: [&[u8]; 10] = [
+        b"bearer ",
+        b"basic ",
+        b"authorization:",
+        b"set-cookie",
+        b"password",
+        b"token=",
+        b"api_key=",
+        b"apikey=",
+        b"secret=",
+        b"session=",
+    ];
+    let bytes = text.as_bytes();
+    MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(bytes, marker))
 }
 
 /// Upstream `ResponseFactory._text_content`: only bodies that can be shown as
 /// text are recorded at all.
 fn is_text_content_type(content_type: &str) -> bool {
-    let value = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    value.starts_with("text/")
-        || value.ends_with("+json")
-        || value.ends_with("+xml")
-        || matches!(
-            value.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/javascript"
-                | "application/x-javascript"
-                | "application/graphql"
-                | "application/x-www-form-urlencoded"
-        )
+    let value = content_type.split(';').next().unwrap_or("").trim();
+    starts_with_ascii_ignore_case(value, "text/")
+        || ends_with_ascii_ignore_case(value, "+json")
+        || ends_with_ascii_ignore_case(value, "+xml")
+        || [
+            "application/json",
+            "application/xml",
+            "application/javascript",
+            "application/x-javascript",
+            "application/graphql",
+            "application/x-www-form-urlencoded",
+        ]
+        .iter()
+        .any(|allowed| value.eq_ignore_ascii_case(allowed))
 }
 
 /// Upstream keeps `request.post_data_buffer` as raw bytes. Rust stores text, so
@@ -743,19 +761,20 @@ pub(crate) fn redact_network_url(raw: &str) -> String {
     let _ = url.set_password(None);
     url.set_query(None);
     url.set_fragment(None);
-    let path = url.path().to_ascii_lowercase();
-    if [
-        "/auth/",
-        "/oauth",
-        "/token",
-        "/login",
-        "/signin",
-        "/sign-in",
-        "/password",
-        "/session",
-    ]
-    .iter()
-    .any(|segment| path.contains(segment))
+    const AUTH_SEGMENTS: [&[u8]; 8] = [
+        b"/auth/",
+        b"/oauth",
+        b"/token",
+        b"/login",
+        b"/signin",
+        b"/sign-in",
+        b"/password",
+        b"/session",
+    ];
+    let path_bytes = url.path().as_bytes();
+    if AUTH_SEGMENTS
+        .iter()
+        .any(|segment| contains_ascii_ignore_case(path_bytes, segment))
     {
         url.set_path("/[redacted-auth-path]");
     }
