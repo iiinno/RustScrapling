@@ -29,7 +29,7 @@ impl SelectionNode {
         match self {
             Self::Node(id) => match dom.node(*id).kind {
                 rustscrapling_dom::NodeKind::Text | rustscrapling_dom::NodeKind::Comment => {
-                    Selection::Text(dom.node(*id).data.clone())
+                    Selection::Text(dom.node(*id).data.to_string())
                 }
                 _ => Selection::Element(*id),
             },

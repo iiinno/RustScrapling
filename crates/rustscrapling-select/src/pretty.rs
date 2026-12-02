@@ -205,7 +205,7 @@ fn write_node(
         }
         NodeKind::Element => {
             let info = tag_info(&node.tag);
-            let tag = node.tag.as_str();
+            let tag = node.tag.as_ref();
             out.push('<');
             out.push_str(tag);
             write_attributes(dom, id, out);
@@ -256,7 +256,7 @@ fn write_node(
         }
         NodeKind::Text => {
             let raw = parent.is_some_and(|parent| {
-                let tag = dom.node(parent).tag.as_str();
+                let tag = dom.node(parent).tag.as_ref();
                 tag == "script" || tag == "style"
             });
             if raw {
@@ -309,7 +309,7 @@ fn write_after_element(
     let Some(parent) = parent else {
         return;
     };
-    let parent_tag = dom.node(parent).tag.as_str();
+    let parent_tag = dom.node(parent).tag.as_ref();
     if parent_tag.is_empty() || parent_tag.starts_with('p') {
         return;
     }

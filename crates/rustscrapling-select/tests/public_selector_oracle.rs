@@ -47,7 +47,7 @@ fn describe(dom: &Dom, item: &Selector<'_>) -> Value {
             json!({
                 "kind": "element", "path": dom.element_path(id), "tag": node.tag,
                 "text": dom.text(id), "tail": dom.tail(id), "text_content": dom.text_content(id),
-                "attrib": node.attrs.iter().map(|(key, value)| vec![key, value]).collect::<Vec<_>>()
+                "attrib": node.attrs.iter().map(|(key, value)| vec![key.as_ref(), value.as_str()]).collect::<Vec<_>>()
             })
         }
         None => json!({"kind": "text", "value": item.text()}),
