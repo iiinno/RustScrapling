@@ -236,6 +236,22 @@ enum Command {
     },
     /// Follow links according to a bounded TOML crawler specification.
     Crawl(crawler::CrawlArgs),
+    /// Emit version-matched agent skill definitions bundled with this binary.
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
+    /// Firecrawl-compatible /scrape JSON output adapter.
+    Scrape {
+        /// Target URL to scrape.
+        url: String,
+        /// Return main content markdown only (default true).
+        #[arg(long, default_value_t = true)]
+        only_main_content: bool,
+        /// Direct HTTP without environment proxies.
+        #[arg(long)]
+        direct: bool,
+    },
     /// Generate stable CSS and XPath selectors for an element.
     SelectorGen {
         target: String,
@@ -559,6 +575,64 @@ fn run() -> Result<(), String> {
         Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
+        Command::Skills { action } => match action {
+            SkillsAction::Get => {
+                let ver = env!("CARGO_PKG_VERSION");
+                println!(
+                    "---\nname: rustscrapling\nversion: {ver}\ndescription: High-performance Rust web scraping, adaptive extraction, and crawling CLI.\n---\n\n# RustScrapling CLI ({ver})\n\n- `rustscrapling get <URL> --format md|json`\n- `rustscrapling auto <URL>`\n- `rustscrapling scrape <URL>`\n- `rustscrapling crawl <spec.toml>`\n- `rustscrapling relocate <HTML> --id <ID> --report`\n- `rustscrapling mcp`"
+                );
+                Ok(())
+            }
+        },
+        Command::Scrape {
+            url,
+            only_main_content,
+            direct,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("creating runtime: {e}"))?;
+            rt.block_on(async move {
+                let http = rustscrapling_http::HttpClient::new(rustscrapling_http::HttpOptions {
+                    direct,
+                    ..Default::default()
+                })
+                .map_err(|e| format!("http init: {e}"))?;
+                let resp = http.get(url.clone()).await.map_err(|e| format!("scrape failed: {e}"))?;
+                let html = String::from_utf8_lossy(&resp.body);
+                let extracted = rustscrapling_extract::extract(
+                    &html,
+                    rustscrapling_extract::ExtractOptions {
+                        page_url: Some(&resp.final_url),
+                        query: None,
+                    },
+                )?;
+                let md = if only_main_content {
+                    extracted.markdown
+                } else {
+                    rustscrapling_extract::markdown(&html)?
+                };
+                let payload = json!({
+                    "success": (200..300).contains(&resp.status),
+                    "data": {
+                        "markdown": md,
+                        "html": extracted.html,
+                        "metadata": {
+                            "title": extracted.metadata.title,
+                            "sourceURL": resp.final_url,
+                            "statusCode": resp.status,
+                        }
+                    }
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| format!("serializing scrape JSON: {e}"))?
+                );
+                Ok(())
+            })
+        }
         Command::SelectorGen {
             target,
             css: css_expr,
@@ -783,6 +857,12 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// Print the version-matched SKILL.md for AI coding agents.
+    Get,
 }
 
 /// Upstream `scrapling` and `scrapling extract` are click groups: invoking one
