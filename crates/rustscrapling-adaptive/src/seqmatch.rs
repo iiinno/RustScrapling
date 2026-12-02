@@ -317,6 +317,9 @@ pub fn seq_ratio<T: Eq + Hash>(a: &[T], b: &[T]) -> f64 {
     if a == b {
         return 1.0;
     }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
     SequenceMatcher::new(a, b).ratio()
 }
 
@@ -465,6 +468,9 @@ fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
 pub fn str_ratio(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
     }
     // Attribute values and element texts are short; keep the char
     // sequences on the stack and use the allocation-free matcher.

@@ -50,22 +50,22 @@ pub fn clean_text(s: &str) -> String {
 /// (semantics: the element's first text-node child contains a character
 /// other than space/tab/CR/LF, which is exactly what normalize-space
 /// tests); the stage fixtures assert it agrees with the XPath form.
-fn targets_with_text(dom: &Dom, scope: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    dom.descendants_or_self(scope)
-        .into_iter()
-        .filter(move |&id| {
-            id != scope
-                && dom.node(id).is_element()
-                && dom
-                    .children(id)
-                    .iter()
-                    .find(|&&c| dom.node(c).kind == rustscrapling_dom::NodeKind::Text)
-                    .is_some_and(|&c| {
-                        dom.node(c)
-                            .data
-                            .chars()
-                            .any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r'))
-                    })
+/// Returns true when `id` has a first text-node child containing at least
+/// one non-ASCII-whitespace character (matching XPath `normalize-space(text())`).
+/// Used by `walk_targets_with_text` for both `find_by_text` and `find_by_regex`.
+/// Direct traversal avoids materializing an intermediate descendants Vec and
+/// allows `first_match: true` to stop immediately upon the first hit.
+/// Behavior matches the XPath form verified by the stage fixtures.
+fn has_non_ws_first_text(dom: &Dom, id: NodeId) -> bool {
+    dom.children(id)
+        .iter()
+        .find(|&&c| dom.node(c).kind == rustscrapling_dom::NodeKind::Text)
+        .is_some_and(|&c| {
+            dom.node(c)
+                .data
+                .as_bytes()
+                .iter()
+                .any(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
         })
 }
 
@@ -120,15 +120,14 @@ pub fn find_by_text(dom: &Dom, scope: NodeId, text: &str, opts: FindByTextOpts) 
         text.to_lowercase()
     };
     let mut results = Vec::new();
-    for node in targets_with_text(dom, scope) {
+    let query_ascii = query.is_ascii();
+    walk_targets_with_text(dom, scope, &mut |node| {
         let node_text = match_text_view(dom.text(node).unwrap_or(""), opts.clean_match);
+        // Fast-path ASCII case-insensitive exact match without allocating a
+        // lowercased copy of `node_text`.
         let hit = if opts.case_sensitive {
-            if opts.partial {
-                node_text.contains(&query)
-            } else {
-                node_text == query
-            }
-        } else if node_text.is_ascii() && query.is_ascii() && !opts.partial {
+            (opts.partial && node_text.contains(&query)) || (!opts.partial && node_text == query)
+        } else if query_ascii && !opts.partial && node_text.is_ascii() {
             node_text.eq_ignore_ascii_case(&query)
         } else {
             let lower = node_text.to_lowercase();
@@ -141,10 +140,11 @@ pub fn find_by_text(dom: &Dom, scope: NodeId, text: &str, opts: FindByTextOpts) 
         if hit {
             results.push(node);
             if opts.first_match {
-                break;
+                return std::ops::ControlFlow::Break(());
             }
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    });
     results
 }
 
@@ -178,16 +178,43 @@ pub fn find_by_regex(
         .case_insensitive(!opts.case_sensitive)
         .build()?;
     let mut results = Vec::new();
-    for node in targets_with_text(dom, scope) {
+    walk_targets_with_text(dom, scope, &mut |node| {
         let input = match_text_view(dom.text(node).unwrap_or(""), opts.clean_match);
         if re.is_match(&input) {
             results.push(node);
             if opts.first_match {
-                break;
+                return std::ops::ControlFlow::Break(());
             }
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    });
     Ok(results)
+}
+
+fn walk_targets_with_text(
+    dom: &Dom,
+    scope: NodeId,
+    visit: &mut impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+) {
+    fn rec(
+        dom: &Dom,
+        id: NodeId,
+        visit: &mut impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        for &child in dom.children(id) {
+            let node = dom.node(child);
+            if node.is_element() {
+                if has_non_ws_first_text(dom, child) {
+                    visit(child)?;
+                }
+                rec(dom, child, visit)?;
+            } else if node.kind == rustscrapling_dom::NodeKind::Document {
+                rec(dom, child, visit)?;
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+    let _ = rec(dom, scope, visit);
 }
 
 #[cfg(test)]

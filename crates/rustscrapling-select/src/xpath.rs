@@ -828,12 +828,12 @@ impl XParser {
 
 // ---------- evaluation ----------
 
-#[derive(Clone)]
-struct Ctx {
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
     node: XNode,
     position: usize,
     size: usize,
-    vars: HashMap<String, Value>,
+    vars: &'a HashMap<String, Value>,
 }
 
 pub fn xpath(
@@ -868,7 +868,7 @@ pub(crate) fn select_nodes(
         node: XNode::Node(scope),
         position: 1,
         size: 1,
-        vars: varmap,
+        vars: &varmap,
     };
     let value = eval(dom, &ast, &ctx)?;
     match value {
@@ -888,7 +888,7 @@ pub(crate) fn select_nodes(
     }
 }
 
-fn eval(dom: &Dom, expr: &Expr, ctx: &Ctx) -> Result<Value> {
+fn eval(dom: &Dom, expr: &Expr, ctx: &Ctx<'_>) -> Result<Value> {
     match expr {
         Expr::Literal(s) => Ok(Value::Str(s.clone())),
         Expr::Number(n) => Ok(Value::Num(*n)),
@@ -979,7 +979,7 @@ fn eval(dom: &Dom, expr: &Expr, ctx: &Ctx) -> Result<Value> {
     }
 }
 
-fn eval_steps(dom: &Dom, start: Vec<XNode>, steps: &[Step], ctx: &Ctx) -> Result<Vec<XNode>> {
+fn eval_steps(dom: &Dom, start: Vec<XNode>, steps: &[Step], ctx: &Ctx<'_>) -> Result<Vec<XNode>> {
     eval_steps_from_bases(dom, start, steps, ctx)
 }
 
@@ -987,10 +987,29 @@ fn eval_steps_from_bases(
     dom: &Dom,
     start: Vec<XNode>,
     steps: &[Step],
-    ctx: &Ctx,
+    ctx: &Ctx<'_>,
 ) -> Result<Vec<XNode>> {
     let mut current = start;
     for step in steps {
+        if step.via_slashslash
+            && step.axis == Axis::Child
+            && current.len() == 1
+            && step.predicates.iter().all(is_non_positional_predicate)
+        {
+            if let XNode::Node(base_id) = current[0] {
+                let mut next = Vec::new();
+                eval_fused_descendant_step(
+                    dom,
+                    base_id,
+                    &step.test,
+                    &step.predicates,
+                    ctx,
+                    &mut next,
+                )?;
+                current = next;
+                continue;
+            }
+        }
         if step.via_slashslash {
             // '//' expands to descendant-or-self::node() before the step.
             let mut expanded = Vec::new();
@@ -1019,13 +1038,13 @@ fn apply_predicates(
     dom: &Dom,
     mut nodes: Vec<XNode>,
     preds: &[Expr],
-    ctx: &Ctx,
+    ctx: &Ctx<'_>,
 ) -> Result<Vec<XNode>> {
     for pred in preds {
         let size = nodes.len();
         let mut kept = Vec::new();
         for (i, n) in nodes.iter().enumerate() {
-            let mut sub = ctx.clone();
+            let mut sub = *ctx;
             sub.node = *n;
             sub.position = i + 1;
             sub.size = size;
@@ -1438,8 +1457,97 @@ trait CtxNum {
     fn node_string_number(&self, dom: &Dom) -> f64;
 }
 
-impl CtxNum for Ctx {
+impl CtxNum for Ctx<'_> {
     fn node_string_number(&self, dom: &Dom) -> f64 {
         parse_xpath_number(&string_value(dom, self.node))
     }
+}
+
+/// Returns true when a predicate cannot depend on context `position()`, `last()`,
+/// or numeric positional indexing (so evaluating it per descendant yields the
+/// exact same result as grouping by parent first).
+fn is_non_positional_predicate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Eq(a, b, _) | Expr::Rel(a, b, _) | Expr::And(a, b) | Expr::Or(a, b) => {
+            !expr_uses_position(a) && !expr_uses_position(b)
+        }
+        Expr::Func(name, args) => {
+            matches!(
+                name.as_str(),
+                "not" | "contains" | "starts-with" | "boolean" | "string" | "normalize-space"
+            ) && args.iter().all(|a| !expr_uses_position(a))
+        }
+        Expr::Path {
+            absolute: false,
+            steps,
+        } => steps
+            .iter()
+            .all(|s| s.predicates.iter().all(|p| !expr_uses_position(p))),
+        _ => false,
+    }
+}
+
+fn expr_uses_position(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Number(_) | Expr::Variable(_) => false,
+        Expr::Neg(e) => expr_uses_position(e),
+        Expr::Or(a, b)
+        | Expr::And(a, b)
+        | Expr::Eq(a, b, _)
+        | Expr::Rel(a, b, _)
+        | Expr::Add(a, b, _)
+        | Expr::Mul(a, b, _)
+        | Expr::Union(a, b) => expr_uses_position(a) || expr_uses_position(b),
+        Expr::Func(name, args) => {
+            matches!(name.as_str(), "position" | "last") || args.iter().any(expr_uses_position)
+        }
+        Expr::Path { steps, .. } => steps
+            .iter()
+            .any(|s| s.predicates.iter().any(expr_uses_position)),
+        Expr::Filter(base, preds) => {
+            expr_uses_position(base) || preds.iter().any(expr_uses_position)
+        }
+        Expr::SlashPath(base, steps) => {
+            expr_uses_position(base)
+                || steps
+                    .iter()
+                    .any(|s| s.predicates.iter().any(expr_uses_position))
+        }
+    }
+}
+
+fn eval_fused_descendant_step(
+    dom: &Dom,
+    parent_id: NodeId,
+    test: &NodeTest,
+    predicates: &[Expr],
+    ctx: &Ctx<'_>,
+    out: &mut Vec<XNode>,
+) -> Result<()> {
+    for &child in dom.children(parent_id) {
+        let xn = XNode::Node(child);
+        if node_test_matches(dom, xn, test) {
+            let mut keep = true;
+            for pred in predicates {
+                let sub = Ctx {
+                    node: xn,
+                    position: 1,
+                    size: 1,
+                    vars: ctx.vars,
+                };
+                if !eval(dom, pred, &sub)?.to_bool(dom) {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                out.push(xn);
+            }
+        }
+        let child_node = dom.node(child);
+        if !child_node.children.is_empty() {
+            eval_fused_descendant_step(dom, child, test, predicates, ctx, out)?;
+        }
+    }
+    Ok(())
 }

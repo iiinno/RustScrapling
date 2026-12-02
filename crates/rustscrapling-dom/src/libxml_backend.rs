@@ -213,13 +213,14 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
         no_warning: true,
         no_blanks: true,
         huge: opts.huge_tree,
+        compact: true,
         encoding: opts.encoding.as_deref(),
         ..Default::default()
     };
     let doc = parser
         .parse_string_with_options(body, options)
         .map_err(|e| format!("libxml2 parse failed: {e:?}"))?;
-    let mut dom = Dom::new();
+    let mut dom = Dom::with_capacity((body.len() / 24).max(16));
     unsafe {
         let doc_ptr = doc.doc_ptr() as *mut xmlNode;
         if !doc_ptr.is_null() {
@@ -264,10 +265,14 @@ pub fn parse_html(input: &str, opts: &CompatOptions) -> Result<Dom, String> {
 unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_comments: bool) {
     let node_type: xmlElementType = (*node_ptr).type_;
     if node_type == xmlElementType_XML_ELEMENT_NODE {
-        let tag = cstr_to_string((*node_ptr).name as *const i8);
+        let tag_cow = cstr_to_cow((*node_ptr).name as *const i8);
+        let tag = if tag_cow.bytes().any(|b| b.is_ascii_uppercase()) {
+            tag_cow.to_ascii_lowercase()
+        } else {
+            tag_cow.into_owned()
+        };
         let (attrs, valueless) = ordered_attrs(node_ptr);
-        let id = dom.add_element(parent, &tag, attrs);
-        dom.nodes[id as usize].valueless_attrs = valueless;
+        let id = dom.add_element_owned(parent, tag, attrs, valueless);
         let mut child = (*node_ptr).children;
         while !child.is_null() {
             convert(child, id, dom, keep_comments);
@@ -276,19 +281,20 @@ unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_co
     } else if node_type == xmlElementType_XML_TEXT_NODE
         || node_type == xmlElementType_XML_CDATA_SECTION_NODE
     {
-        let content = cstr_to_string((*node_ptr).content as *const i8);
-        if !content.is_empty() {
-            dom.add_text(parent, &content);
+        let ptr = (*node_ptr).content as *const i8;
+        if !ptr.is_null() && *ptr != 0 {
+            let content = cstr_to_cow(ptr);
+            dom.add_text_cow(parent, content);
         }
     } else if node_type == xmlElementType_XML_COMMENT_NODE {
         if keep_comments {
-            let content = cstr_to_string((*node_ptr).content as *const i8);
+            let content = cstr_to_cow((*node_ptr).content as *const i8);
             dom.add_comment(parent, &content);
         }
     } else if node_type == xmlElementType_XML_DOCUMENT_TYPE_NODE
         || node_type == xmlElementType_XML_DTD_NODE
     {
-        let name = cstr_to_string((*node_ptr).name as *const i8);
+        let name = cstr_to_cow((*node_ptr).name as *const i8);
         dom.add_doctype(parent, &name);
     }
     // Other node kinds (processing instructions, entity refs) do not
@@ -299,33 +305,52 @@ unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_co
 /// The safe wrapper only exposes attributes as a hash map, which would
 /// lose the order that adaptive fingerprints depend on (Plan section 9.2).
 unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (Vec<(String, String)>, u64) {
-    let mut out = Vec::new();
+    let first_attr: *mut xmlAttr = (*node_ptr).properties;
+    if first_attr.is_null() {
+        return (Vec::new(), 0);
+    }
+    let mut count = 0usize;
+    let mut scan = first_attr;
+    while !scan.is_null() {
+        count += 1;
+        scan = (*scan).next;
+    }
+    let mut out = Vec::with_capacity(count);
     let mut valueless = 0u64;
-    let mut attr: *mut xmlAttr = (*node_ptr).properties;
+    let mut attr = first_attr;
     while !attr.is_null() {
-        let name = cstr_to_string((*attr).name as *const i8);
-        let mut value = String::new();
-        let mut child = (*attr).children;
-        if child.is_null() && out.len() < 64 {
-            valueless |= 1 << out.len();
-        }
-        while !child.is_null() {
-            if !(*child).content.is_null() {
-                value.push_str(&cstr_to_string((*child).content as *const i8));
+        let name = cstr_to_cow((*attr).name as *const i8).into_owned();
+        let child = (*attr).children;
+        let value = if child.is_null() {
+            if out.len() < 64 {
+                valueless |= 1 << out.len();
             }
-            child = (*child).next;
-        }
+            String::new()
+        } else if (*child).next.is_null() {
+            cstr_to_cow((*child).content as *const i8).into_owned()
+        } else {
+            let mut v = String::new();
+            let mut c = child;
+            while !c.is_null() {
+                if !(*c).content.is_null() {
+                    v.push_str(&cstr_to_cow((*c).content as *const i8));
+                }
+                c = (*c).next;
+            }
+            v
+        };
         out.push((name, value));
         attr = (*attr).next;
     }
     (out, valueless)
 }
 
-unsafe fn cstr_to_string(ptr: *const i8) -> String {
+#[inline]
+unsafe fn cstr_to_cow<'a>(ptr: *const i8) -> std::borrow::Cow<'a, str> {
     if ptr.is_null() {
-        return String::new();
+        return std::borrow::Cow::Borrowed("");
     }
-    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    CStr::from_ptr(ptr).to_string_lossy()
 }
 
 #[cfg(test)]
