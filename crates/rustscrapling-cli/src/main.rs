@@ -18,7 +18,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use rustscrapling_adaptive::{find_similar, relocate, SqliteStorage};
+use rustscrapling_adaptive::{
+    append_audit_log, find_similar, relocate, relocate_with_report, RelocateAuditEntry,
+    RelocateDecision, SqliteStorage,
+};
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::libxml_backend::{parse_html as parse_libxml, CompatOptions};
 use rustscrapling_dom::{Dom, NodeId};
@@ -369,6 +372,18 @@ enum Command {
         /// Use Scrapling-compatible libxml2 parsing.
         #[arg(long, conflicts_with = "parser")]
         compat: bool,
+        /// Number of top candidates to return in calibrated report / audit log.
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+        /// Minimum calibrated confidence in [0.0, 1.0] required to adopt a match.
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+        /// Optional JSONL audit log file path for recording relocate decisions.
+        #[arg(long)]
+        audit_log: Option<std::path::PathBuf>,
+        /// Output full calibrated report JSON (decision, abstain_reason, top_k, breakdown).
+        #[arg(long)]
+        report: bool,
         #[command(flatten)]
         output: OutputOptions,
     },
@@ -787,6 +802,10 @@ fn run() -> Result<(), String> {
             url,
             parser,
             compat,
+            top_k,
+            min_confidence,
+            audit_log,
+            report: report_mode,
             output,
         } => {
             let parser = if compat { "compat" } else { parser.as_str() };
@@ -800,7 +819,36 @@ fn run() -> Result<(), String> {
                 .retrieve(&id)
                 .map_err(|e| format!("retrieving from storage: {e}"))?
                 .ok_or_else(|| format!("no element saved under id '{id}'"))?;
-            let found = relocate(&dom, root, &dict, percentage);
+            let rep = relocate_with_report(&dom, root, &dict, percentage, top_k, min_confidence);
+            if let Some(log_path) = audit_log.as_deref() {
+                let entry = RelocateAuditEntry {
+                    timestamp_unix_ms: RelocateAuditEntry::now_unix_ms(),
+                    target_id: id.clone(),
+                    url: url.clone(),
+                    decision: rep.decision,
+                    threshold_percentage: rep.threshold_percentage,
+                    min_confidence: rep.min_confidence,
+                    abstain_reason: rep.abstain_reason.clone(),
+                    selected_paths: rep
+                        .selected
+                        .iter()
+                        .map(|c| c.element_path.clone())
+                        .collect(),
+                    top_k: rep.top_k.clone(),
+                };
+                append_audit_log(log_path, &entry)?;
+            }
+            if report_mode {
+                let out_json = serde_json::to_string_pretty(&rep)
+                    .map_err(|e| format!("serializing relocate report: {e}"))?;
+                println!("{out_json}");
+                return Ok(());
+            }
+            let found: Vec<_> = if rep.decision == RelocateDecision::Adopted {
+                rep.selected.iter().map(|c| c.node_id).collect()
+            } else {
+                Vec::new()
+            };
             output_results("relocate", parser, &dom, &found, &[], &output)?;
             Ok(())
         }

@@ -7,6 +7,7 @@
 //! candidate (the dict form is only needed for storage). Every ratio and
 //! rounding step is unchanged, so scores are bit-identical.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use rayon::prelude::*;
@@ -701,5 +702,343 @@ fn compute_parent_stats(
             (tag_ratio, parent_diff, parent_text_ratio, checks)
         }
         None => (0.0, 0.0, None, 0),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScoreBreakdown {
+    pub tag_match: f64,
+    pub text_similarity: Option<f64>,
+    pub attr_similarity: f64,
+    pub special_attr_similarity: Option<f64>,
+    pub path_similarity: f64,
+    pub parent_tag_similarity: Option<f64>,
+    pub parent_attr_similarity: Option<f64>,
+    pub parent_text_similarity: Option<f64>,
+    pub siblings_similarity: Option<f64>,
+    pub total_checks: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelocateCandidate {
+    pub node_id: NodeId,
+    pub tag: String,
+    pub element_path: String,
+    pub raw_score: f64,
+    pub confidence: f64,
+    pub breakdown: ScoreBreakdown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelocateDecision {
+    Adopted,
+    Abstained,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelocateReport {
+    pub decision: RelocateDecision,
+    pub threshold_percentage: i64,
+    pub min_confidence: f64,
+    pub selected: Vec<RelocateCandidate>,
+    pub top_k: Vec<RelocateCandidate>,
+    pub abstain_reason: Option<String>,
+}
+
+fn score_breakdown<'a>(
+    dom: &'a Dom,
+    ctx: &OriginalCtx<'a>,
+    candidate: NodeId,
+    caches: &mut ThreadCaches<'a>,
+) -> (f64, ScoreBreakdown) {
+    let node = dom.node(candidate);
+    let mut score: f64 = 0.0;
+    let mut checks: u32 = 0;
+
+    let tag_match = if ctx.tag == node.tag { 1.0 } else { 0.0 };
+    score += tag_match;
+    checks += 1;
+
+    let text_similarity = ctx.text.map(|text| {
+        let r = str_ratio(text, text_view(dom, candidate));
+        score += r;
+        checks += 1;
+        py_round2(r * 100.0) / 100.0
+    });
+
+    let candidate_attrs = cleaned_attr_view(dom, candidate);
+    let attr_raw = dict_diff_precomputed(&ctx.attr_keys, &ctx.attr_values, &candidate_attrs, None);
+    score += attr_raw;
+    checks += 1;
+    let attr_similarity = py_round2(attr_raw * 100.0) / 100.0;
+
+    let special_attr_similarity = if ctx.special_attrs.is_empty() {
+        None
+    } else {
+        let mut sum = 0.0;
+        for &(attrib, value) in &ctx.special_attrs {
+            let cand_val = view_lookup(&candidate_attrs, attrib).unwrap_or("");
+            let r = str_ratio(value, cand_val);
+            score += r;
+            sum += r;
+            checks += 1;
+        }
+        Some(py_round2((sum / ctx.special_attrs.len() as f64) * 100.0) / 100.0)
+    };
+
+    caches.path_scratch.clear();
+    caches.path_scratch.push(node.tag.as_ref());
+    let mut cur = element_parent(dom, candidate);
+    while let Some(p) = cur {
+        caches.path_scratch.push(dom.node(p).tag.as_ref());
+        cur = element_parent(dom, p);
+    }
+    caches.path_scratch.reverse();
+    let path_raw = seq_ratio(&ctx.path, &caches.path_scratch);
+    score += path_raw;
+    checks += 1;
+    let path_similarity = py_round2(path_raw * 100.0) / 100.0;
+
+    let mut parent_tag_similarity = None;
+    let mut parent_attr_similarity = None;
+    let mut parent_text_similarity = None;
+    if let Some(parent_name) = ctx.parent_name {
+        let parent = element_parent(dom, candidate);
+        let (tag_ratio, parent_diff, parent_text_ratio, parent_checks) =
+            compute_parent_stats(dom, ctx, parent_name, parent);
+        if parent_checks > 0 {
+            score += tag_ratio;
+            score += parent_diff;
+            if let Some(r) = parent_text_ratio {
+                score += r;
+            }
+            checks += parent_checks;
+            parent_tag_similarity = Some(py_round2(tag_ratio * 100.0) / 100.0);
+            parent_attr_similarity = Some(py_round2(parent_diff * 100.0) / 100.0);
+            parent_text_similarity = parent_text_ratio.map(|r| py_round2(r * 100.0) / 100.0);
+        }
+    }
+
+    let mut siblings_similarity = None;
+    if let Some(siblings) = ctx.siblings.as_deref() {
+        if !siblings.is_empty() {
+            candidate_siblings_into(dom, candidate, &mut caches.scratch);
+            let ratio = if siblings == caches.scratch.as_slice() {
+                1.0
+            } else {
+                seq_ratio(siblings, &caches.scratch)
+            };
+            score += ratio;
+            checks += 1;
+            siblings_similarity = Some(py_round2(ratio * 100.0) / 100.0);
+        }
+    }
+
+    let raw_score = py_round2((score / checks as f64) * 100.0);
+    (
+        raw_score,
+        ScoreBreakdown {
+            tag_match,
+            text_similarity,
+            attr_similarity,
+            special_attr_similarity,
+            path_similarity,
+            parent_tag_similarity,
+            parent_attr_similarity,
+            parent_text_similarity,
+            siblings_similarity,
+            total_checks: checks,
+        },
+    )
+}
+
+#[inline]
+fn calibrate_confidence(raw_score: f64, second_distinct_score: Option<f64>) -> f64 {
+    let base = (raw_score / 100.0).clamp(0.0, 1.0);
+    let calibrated = match second_distinct_score {
+        Some(second) if raw_score < 85.0 => {
+            let margin = ((raw_score - second).max(0.0) / 5.0).min(1.0);
+            base * (0.85 + 0.15 * margin)
+        }
+        _ => base,
+    };
+    (calibrated * 10_000.0).round() / 10_000.0
+}
+
+/// Calibrated relocation returning top-k candidates, per-feature score
+/// breakdowns, and explicit abstention when candidates fall below `percentage`
+/// or `min_confidence`.
+pub fn relocate_with_report(
+    dom: &Dom,
+    scope: NodeId,
+    original: &ElementDict,
+    percentage: i64,
+    top_k: usize,
+    min_confidence: f64,
+) -> RelocateReport {
+    let mut candidates = Vec::with_capacity(dom.nodes.len() / 2);
+    fn collect_descendant_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+        for &child in dom.children(id) {
+            let node = dom.node(child);
+            if node.is_element() {
+                out.push(child);
+                collect_descendant_elements(dom, child, out);
+            } else if node.kind == NodeKind::Document {
+                collect_descendant_elements(dom, child, out);
+            }
+        }
+    }
+    collect_descendant_elements(dom, scope, &mut candidates);
+    if candidates.is_empty() {
+        return RelocateReport {
+            decision: RelocateDecision::Abstained,
+            threshold_percentage: percentage,
+            min_confidence,
+            selected: Vec::new(),
+            top_k: Vec::new(),
+            abstain_reason: Some("no candidate elements under scope".to_string()),
+        };
+    }
+
+    let ctx = OriginalCtx::new(original);
+    let scores: Vec<f64> = candidates
+        .par_iter()
+        .map_init(ThreadCaches::default, |caches, &c| {
+            score_inner(dom, &ctx, c, caches, true)
+        })
+        .collect();
+
+    let mut ranked: Vec<(NodeId, f64)> = candidates.into_iter().zip(scores).collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let highest = ranked[0].1;
+    let second_distinct = ranked.iter().map(|(_, s)| *s).find(|&s| s < highest);
+    let k = top_k.max(1).min(ranked.len());
+    let mut caches = ThreadCaches::default();
+    let top_candidates: Vec<RelocateCandidate> = ranked
+        .iter()
+        .take(k)
+        .map(|&(node_id, _)| {
+            let (raw_score, breakdown) = score_breakdown(dom, &ctx, node_id, &mut caches);
+            let confidence = calibrate_confidence(raw_score, second_distinct);
+            RelocateCandidate {
+                node_id,
+                tag: dom.node(node_id).tag.to_string(),
+                element_path: dom.element_path(node_id),
+                raw_score,
+                confidence,
+                breakdown,
+            }
+        })
+        .collect();
+
+    let best_conf = top_candidates.first().map(|c| c.confidence).unwrap_or(0.0);
+    if highest < percentage as f64 {
+        RelocateReport {
+            decision: RelocateDecision::Abstained,
+            threshold_percentage: percentage,
+            min_confidence,
+            selected: Vec::new(),
+            top_k: top_candidates,
+            abstain_reason: Some(format!(
+                "best score {highest:.2} is below threshold {percentage}"
+            )),
+        }
+    } else if best_conf < min_confidence {
+        RelocateReport {
+            decision: RelocateDecision::Abstained,
+            threshold_percentage: percentage,
+            min_confidence,
+            selected: Vec::new(),
+            top_k: top_candidates,
+            abstain_reason: Some(format!(
+                "calibrated confidence {best_conf:.4} is below min_confidence {min_confidence:.4}"
+            )),
+        }
+    } else {
+        let selected: Vec<RelocateCandidate> = top_candidates
+            .iter()
+            .filter(|c| c.raw_score == highest)
+            .cloned()
+            .collect();
+        RelocateReport {
+            decision: RelocateDecision::Adopted,
+            threshold_percentage: percentage,
+            min_confidence,
+            selected,
+            top_k: top_candidates,
+            abstain_reason: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod confidence_tests {
+    use super::*;
+    use crate::audit::{append_audit_log, read_audit_log, RelocateAuditEntry};
+    use crate::dict::element_to_dict;
+    use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
+
+    #[test]
+    fn relocate_with_report_adopts_and_abstains_with_breakdown() {
+        let before = parse_html(
+            "<html><body><div id='shop'><span class='price' data-sku='A1'>$19.99</span></div></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let orig_node = before
+            .descendants_or_self(before.root)
+            .into_iter()
+            .find(|&n| before.node(n).tag == "span")
+            .unwrap();
+        let dict = element_to_dict(&before, orig_node);
+
+        let after_ok = parse_html(
+            "<html><body><section id='shop'><span class='cost' data-sku='A1'>$19.99</span><p>Other</p></section></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let root_ok = after_ok.document_element().unwrap();
+        let rep_ok = relocate_with_report(&after_ok, root_ok, &dict, 40, 3, 0.4);
+        assert_eq!(rep_ok.decision, RelocateDecision::Adopted);
+        assert_eq!(rep_ok.selected.len(), 1);
+        assert_eq!(rep_ok.selected[0].tag, "span");
+        assert!(rep_ok.selected[0].confidence >= 0.4);
+        assert!(!rep_ok.top_k.is_empty());
+
+        let after_missing = parse_html(
+            "<html><body><main><footer>Copyright 2026</footer></main></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let root_miss = after_missing.document_element().unwrap();
+        let rep_miss = relocate_with_report(&after_missing, root_miss, &dict, 60, 3, 0.6);
+        assert_eq!(rep_miss.decision, RelocateDecision::Abstained);
+        assert!(rep_miss.selected.is_empty());
+        assert!(rep_miss.abstain_reason.is_some());
+
+        let tmp = std::env::temp_dir().join("rustscrapling_adaptive_audit_test.jsonl");
+        let _ = std::fs::remove_file(&tmp);
+        let entry = RelocateAuditEntry {
+            timestamp_unix_ms: RelocateAuditEntry::now_unix_ms(),
+            target_id: "price_a1".into(),
+            url: Some("https://example.com".into()),
+            decision: rep_miss.decision,
+            threshold_percentage: rep_miss.threshold_percentage,
+            min_confidence: rep_miss.min_confidence,
+            abstain_reason: rep_miss.abstain_reason.clone(),
+            selected_paths: vec![],
+            top_k: rep_miss.top_k.clone(),
+        };
+        append_audit_log(&tmp, &entry).unwrap();
+        let read_back = read_audit_log(&tmp).unwrap();
+        assert_eq!(read_back.len(), 1);
+        assert_eq!(read_back[0].decision, RelocateDecision::Abstained);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
