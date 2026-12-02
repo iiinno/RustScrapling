@@ -466,18 +466,23 @@ impl FetcherConfig {
         &self,
         request_headers: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in &self.headers {
-            if !request_headers
-                .keys()
-                .any(|other| other.eq_ignore_ascii_case(name))
-            {
-                headers.insert(name.clone(), value.clone());
+        let mut headers: BTreeMap<String, String> = if request_headers.is_empty() {
+            self.headers.clone()
+        } else {
+            let mut map = BTreeMap::new();
+            for (name, value) in &self.headers {
+                if !request_headers
+                    .keys()
+                    .any(|other| other.eq_ignore_ascii_case(name))
+                {
+                    map.insert(name.clone(), value.clone());
+                }
             }
-        }
-        for (name, value) in request_headers {
-            headers.insert(name.clone(), value.clone());
-        }
+            for (name, value) in request_headers {
+                map.insert(name.clone(), value.clone());
+            }
+            map
+        };
         if self.stealthy_headers
             && !headers
                 .keys()
@@ -755,12 +760,21 @@ async fn dispatch(
             .keys()
             .any(|name| name.eq_ignore_ascii_case("cookie"))
     {
-        let cookie = args
+        let total_len: usize = args
             .cookies
             .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+            .map(|(k, v)| k.len() + 1 + v.len())
+            .sum::<usize>()
+            + args.cookies.len().saturating_sub(1) * 2;
+        let mut cookie = String::with_capacity(total_len);
+        for (idx, (name, value)) in args.cookies.iter().enumerate() {
+            if idx > 0 {
+                cookie.push_str("; ");
+            }
+            cookie.push_str(name);
+            cookie.push('=');
+            cookie.push_str(value);
+        }
         headers.insert("cookie".into(), cookie);
     }
     let (body, content_type) = build_body(args)?;
