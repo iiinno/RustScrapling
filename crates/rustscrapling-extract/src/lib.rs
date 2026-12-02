@@ -56,7 +56,7 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
         .into_iter()
         .filter(|&id| {
             matches!(
-                dom.node(id).tag.as_str(),
+                dom.node(id).tag.as_ref(),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
             ) && !sanitize::has_excluded_ancestor(dom, id, root)
         })
@@ -123,7 +123,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
             continue;
         }
         if !matches!(
-            node.tag.as_str(),
+            node.tag.as_ref(),
             "article" | "main" | "section" | "div" | "body"
         ) {
             continue;
@@ -147,7 +147,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
                     "article" | "content" | "entry" | "story" | "post" | "main" | "body"
                 )
             });
-        let structural_bonus = match node.tag.as_str() {
+        let structural_bonus = match node.tag.as_ref() {
             "article" => 440.0,
             "main" => 350.0,
             "body" => -450.0,
@@ -192,7 +192,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
                 .unwrap_or(body_id);
             // An <article> or <main> block is an explicit article signal; keep it
             // even when it is smaller than the main region.
-            let explicit = matches!(dom.node(best_id).tag.as_str(), "article" | "main");
+            let explicit = matches!(dom.node(best_id).tag.as_ref(), "article" | "main");
             let best_chars = stats[best_id as usize].chars as f64;
             let region_chars = stats[region as usize].chars as f64;
             if !explicit && best_chars < region_chars * 0.85 {
@@ -212,11 +212,11 @@ fn collect_paragraphs(dom: &Dom, root: NodeId) -> Vec<String> {
         .descendants_or_self(root)
         .into_iter()
         .filter(|&id| {
-            matches!(dom.node(id).tag.as_str(), "p" | "li" | "blockquote")
+            matches!(dom.node(id).tag.as_ref(), "p" | "li" | "blockquote")
                 && !sanitize::has_excluded_ancestor(dom, id, root)
                 // Don't duplicate nested list items and quoted paragraphs.
                 && !dom.ancestors(id).iter().take_while(|&&a| a != root)
-                    .any(|&a| matches!(dom.node(a).tag.as_str(), "p" | "li" | "blockquote"))
+                    .any(|&a| matches!(dom.node(a).tag.as_ref(), "p" | "li" | "blockquote"))
         })
         .map(|id| sanitize::normalize(&sanitize::visible_text(dom, id)))
         .filter(|value| !value.is_empty())

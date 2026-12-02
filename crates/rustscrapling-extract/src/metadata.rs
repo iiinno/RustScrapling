@@ -30,7 +30,7 @@ pub(crate) fn extract_metadata(dom: &Dom, page_url: Option<&str>) -> Metadata {
 
     for id in dom.descendants_or_self(dom.root) {
         let node = dom.node(id);
-        match node.tag.as_str() {
+        match node.tag.as_ref() {
             "title" => {
                 if title_tag.is_none() {
                     title_tag = non_empty(visible_text(dom, id));

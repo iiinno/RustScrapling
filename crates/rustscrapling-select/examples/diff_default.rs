@@ -17,7 +17,7 @@ fn describe(dom: &Dom, sel: &Selection) -> Value {
                 "text": dom.text(*id),
                 "tail": dom.tail(*id),
                 "text_content": dom.text_content(*id),
-                "attrib": node.attrs.iter().map(|(k, v)| vec![k.clone(), v.clone()]).collect::<Vec<_>>(),
+                "attrib": node.attrs.iter().map(|(k, v)| vec![k.to_string(), v.to_string()]).collect::<Vec<_>>(),
             })
         }
         Selection::Text(s) => serde_json::json!({"kind": "text", "value": s}),

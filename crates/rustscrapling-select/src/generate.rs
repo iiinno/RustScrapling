@@ -47,7 +47,7 @@ fn general_selection(dom: &Dom, el: NodeId, css: bool, full_path: bool) -> Strin
             }
         } else {
             let tag = dom.node(target).tag.clone();
-            let mut part = tag.clone();
+            let mut part = tag.to_string();
             // Position among same-tag element siblings.
             let sibs: Vec<NodeId> = dom
                 .element_siblings(target)
