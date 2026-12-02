@@ -22,8 +22,14 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod handoff;
+pub mod plugins;
 pub mod response;
+pub mod vault;
 
+pub use handoff::SessionHandoff;
+pub use plugins::{PlaybookSpec, PluginKind, PluginManifest, PluginRegistry};
+pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
     ResponseError, ResponseInit, Selected, SimilarOptions,
@@ -220,6 +226,18 @@ impl Fetcher {
                 None
             }
             None => None,
+        }
+    }
+    pub(crate) async fn remember_with_timing(&self, url: &str, tier: FetchTier, elapsed_ms: u64) {
+        if let Ok(domain) = domain(url) {
+            let _ = elapsed_ms;
+            self.learned.lock().await.insert(
+                domain,
+                Learned {
+                    tier,
+                    expires: Instant::now() + self.options.learning_ttl,
+                },
+            );
         }
     }
     async fn remember(&self, url: &str, tier: FetchTier) {
