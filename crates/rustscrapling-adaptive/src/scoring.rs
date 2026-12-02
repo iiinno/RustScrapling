@@ -14,20 +14,12 @@ use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use rustscrapling_select::text_search::clean_spaces;
 
 use crate::dict::{py_strip, ElementDict, SibTag};
-use crate::seqmatch::{py_round2, seq_ratio, str_ratio, SequenceMatcher};
+use crate::seqmatch::{py_round2, seq_ratio, str_ratio};
 
 type AttrView<'a> = smallvec::SmallVec<[(&'a str, &'a str); 8]>;
 type StrSliceVec<'a> = smallvec::SmallVec<[&'a str; 8]>;
 type ParentStats = (f64, f64, Option<f64>, u32);
 type UniformParentSummary = (usize, usize);
-
-fn dict_diff_precomputed(keys1: &[&str], values1: &[&str], dict2: &AttrView) -> f64 {
-    let keys2: StrSliceVec = dict2.iter().map(|(k, _)| *k).collect();
-    let values2: StrSliceVec = dict2.iter().map(|(_, v)| *v).collect();
-    let mut score = SequenceMatcher::new(keys1, &keys2).ratio() * 0.5;
-    score += SequenceMatcher::new(values1, &values2).ratio() * 0.5;
-    score
-}
 
 /// A sibling tag as a borrowed view: scoring compares thousands of
 /// these, so they must not carry allocation or refcount costs.
@@ -61,11 +53,21 @@ struct OriginalCtx<'a> {
 /// bit-identical to the uncached computation.
 #[derive(Default)]
 struct ThreadCaches<'a> {
+    /// Parent stage components by candidate-parent node:
+    /// (tag ratio, attributes dict diff, parent text ratio, checks).
     parents: HashMap<Option<NodeId>, ParentStats>,
     /// Per-parent `(total_elem_and_comment_children, matching_uniform_tag_children)`
     /// turning uniform sibling ratio checks from O(M^2) into O(M).
     uniform_parents: HashMap<NodeId, UniformParentSummary>,
+    /// Siblings ratio by the candidate's sibling list.
     siblings: HashMap<Vec<SibRef<'a>>, f64>,
+    /// Path similarity ratio keyed by candidate root-to-element tag path.
+    path_ratios: HashMap<smallvec::SmallVec<[&'a str; 12]>, f64>,
+    /// Attribute key sequence ratio keyed by candidate cleaned attribute names.
+    attr_key_ratios: HashMap<StrSliceVec<'a>, f64>,
+    /// Bounded cache of repeated `str_ratio` pairs (e.g., repeated class/text values)
+    /// so identical short attribute/text comparisons are computed once per worker.
+    str_ratios: HashMap<(&'a str, &'a str), f64>,
     scratch: Vec<SibRef<'a>>,
     path_scratch: smallvec::SmallVec<[&'a str; 12]>,
 }
@@ -197,16 +199,27 @@ fn score_inner<'a>(
     checks += 1;
 
     if let Some(text) = ctx.text {
-        score += str_ratio(text, text_view(dom, candidate));
+        score += cached_str_ratio(
+            text,
+            text_view(dom, candidate),
+            &mut caches.str_ratios,
+            use_cache,
+        );
         checks += 1;
     }
 
     let candidate_attrs = cleaned_attr_view(dom, candidate);
-    score += dict_diff_precomputed(&ctx.attr_keys, &ctx.attr_values, &candidate_attrs);
+    score += dict_diff_precomputed(
+        &ctx.attr_keys,
+        &ctx.attr_values,
+        &candidate_attrs,
+        use_cache.then_some(&mut caches.attr_key_ratios),
+    );
     checks += 1;
 
     for &(attrib, value) in &ctx.special_attrs {
-        score += str_ratio(value, view_lookup(&candidate_attrs, attrib).unwrap_or(""));
+        let cand_val = view_lookup(&candidate_attrs, attrib).unwrap_or("");
+        score += cached_str_ratio(value, cand_val, &mut caches.str_ratios, use_cache);
         checks += 1;
     }
 
@@ -219,7 +232,20 @@ fn score_inner<'a>(
         cur = element_parent(dom, p);
     }
     caches.path_scratch.reverse();
-    score += seq_ratio(&ctx.path, &caches.path_scratch);
+    let path_ratio = if use_cache {
+        if let Some(&r) = caches.path_ratios.get(&caches.path_scratch) {
+            r
+        } else {
+            let r = seq_ratio(&ctx.path, &caches.path_scratch);
+            if caches.path_ratios.len() < 1024 {
+                caches.path_ratios.insert(caches.path_scratch.clone(), r);
+            }
+            r
+        }
+    } else {
+        seq_ratio(&ctx.path, &caches.path_scratch)
+    };
+    score += path_ratio;
     checks += 1;
 
     if let Some(parent_name) = ctx.parent_name {
@@ -281,32 +307,6 @@ fn score_inner<'a>(
     }
 
     py_round2((score / checks as f64) * 100.0)
-}
-
-fn compute_parent_stats(
-    dom: &Dom,
-    ctx: &OriginalCtx<'_>,
-    parent_name: &str,
-    parent: Option<NodeId>,
-) -> ParentStats {
-    match parent {
-        Some(parent) => {
-            let tag_ratio = str_ratio(parent_name, &dom.node(parent).tag);
-            let candidate_parent_attrs = raw_attr_view(dom, parent);
-            let parent_diff = dict_diff_precomputed(
-                &ctx.parent_attr_keys,
-                &ctx.parent_attr_values,
-                &candidate_parent_attrs,
-            );
-            let mut checks = 2u32;
-            let parent_text_ratio = ctx.parent_text.map(|pt| {
-                checks += 1;
-                str_ratio(pt, text_view(dom, parent))
-            });
-            (tag_ratio, parent_diff, parent_text_ratio, checks)
-        }
-        None => (0.0, 0.0, None, 0),
-    }
 }
 
 /// The candidate's sibling tags (elements and comments), excluding the
@@ -622,4 +622,84 @@ fn summarize_uniform_parent(
         }
     }
     (total, matching)
+}
+
+#[inline]
+fn cached_str_ratio<'a>(
+    a: &'a str,
+    b: &'a str,
+    cache: &mut HashMap<(&'a str, &'a str), f64>,
+    use_cache: bool,
+) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if use_cache && b.len() <= 128 {
+        if let Some(&r) = cache.get(&(a, b)) {
+            return r;
+        }
+        let r = str_ratio(a, b);
+        if cache.len() < 4096 {
+            cache.insert((a, b), r);
+        }
+        r
+    } else {
+        str_ratio(a, b)
+    }
+}
+
+fn dict_diff_precomputed<'a>(
+    keys1: &[&str],
+    values1: &[&str],
+    dict2: &AttrView<'a>,
+    key_cache: Option<&mut HashMap<StrSliceVec<'a>, f64>>,
+) -> f64 {
+    let keys2: StrSliceVec<'a> = dict2.iter().map(|(k, _)| *k).collect();
+    let values2: StrSliceVec<'a> = dict2.iter().map(|(_, v)| *v).collect();
+    let key_ratio = if keys1 == keys2.as_slice() {
+        1.0
+    } else if let Some(cache) = key_cache {
+        if let Some(&r) = cache.get(&keys2) {
+            r
+        } else {
+            let r = seq_ratio(keys1, &keys2);
+            if cache.len() < 1024 {
+                cache.insert(keys2, r);
+            }
+            r
+        }
+    } else {
+        seq_ratio(keys1, &keys2)
+    };
+    key_ratio * 0.5 + seq_ratio(values1, &values2) * 0.5
+}
+
+fn compute_parent_stats(
+    dom: &Dom,
+    ctx: &OriginalCtx<'_>,
+    parent_name: &str,
+    parent: Option<NodeId>,
+) -> ParentStats {
+    match parent {
+        Some(parent) => {
+            let tag_ratio = str_ratio(parent_name, &dom.node(parent).tag);
+            let candidate_parent_attrs = raw_attr_view(dom, parent);
+            let parent_diff = dict_diff_precomputed(
+                &ctx.parent_attr_keys,
+                &ctx.parent_attr_values,
+                &candidate_parent_attrs,
+                None,
+            );
+            let mut checks = 2u32;
+            let parent_text_ratio = ctx.parent_text.map(|pt| {
+                checks += 1;
+                str_ratio(pt, text_view(dom, parent))
+            });
+            (tag_ratio, parent_diff, parent_text_ratio, checks)
+        }
+        None => (0.0, 0.0, None, 0),
+    }
 }
