@@ -258,6 +258,16 @@ enum Command {
         #[command(subcommand)]
         action: LearningAction,
     },
+    /// Manage AEAD-encrypted local credentials and access audit logs (§5.3).
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+    /// Inspect, validate, and invoke external plugins and site playbooks (§5.1–§5.2).
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
     /// Generate stable CSS and XPath selectors for an element.
     SelectorGen {
         target: String,
@@ -400,6 +410,60 @@ enum Command {
         report: bool,
         #[command(flatten)]
         output: OutputOptions,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultAction {
+    /// Encrypt and store a credential scoped to a domain or service.
+    Set {
+        #[arg(long, default_value = "rustscrapling_vault.json")]
+        vault: PathBuf,
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        value: String,
+        /// Passphrase (or set RUSTSCRAPLING_VAULT_PASSPHRASE).
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// List stored (scope, key_id) pairs without revealing secret values.
+    List {
+        #[arg(long, default_value = "rustscrapling_vault.json")]
+        vault: PathBuf,
+    },
+    /// Delete a stored credential.
+    Delete {
+        #[arg(long, default_value = "rustscrapling_vault.json")]
+        vault: PathBuf,
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        key_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginAction {
+    /// List discovered plugins and playbooks.
+    List {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Invoke an enabled plugin with a JSON action payload.
+    Run {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        plugin_id: String,
+        action: String,
+        #[arg(long, default_value = "{}")]
+        payload: String,
     },
 }
 
@@ -633,6 +697,90 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Vault { action } => match action {
+            VaultAction::Set {
+                vault,
+                audit_log,
+                scope,
+                key_id,
+                value,
+                passphrase,
+            } => {
+                let pass = passphrase
+                    .or_else(|| std::env::var("RUSTSCRAPLING_VAULT_PASSPHRASE").ok())
+                    .ok_or("passphrase required via --passphrase or RUSTSCRAPLING_VAULT_PASSPHRASE")?;
+                let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
+                    vault_path: vault,
+                    audit_log_path: audit_log,
+                    telemetry_enabled: false,
+                });
+                v.set_secret(pass.as_bytes(), &scope, &key_id, &value)?;
+                println!("{}", json!({"schema_version": 1, "status": "stored", "scope": scope, "key_id": key_id}));
+                Ok(())
+            }
+            VaultAction::List { vault } => {
+                let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig::new(vault));
+                let keys = v.list_keys()?;
+                println!("{}", json!({"schema_version": 1, "entries": keys}));
+                Ok(())
+            }
+            VaultAction::Delete {
+                vault,
+                audit_log,
+                scope,
+                key_id,
+            } => {
+                let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
+                    vault_path: vault,
+                    audit_log_path: audit_log,
+                    telemetry_enabled: false,
+                });
+                let deleted = v.delete_secret(&scope, &key_id)?;
+                println!("{}", json!({"schema_version": 1, "deleted": deleted}));
+                Ok(())
+            }
+        },
+        Command::Plugin { action } => match action {
+            PluginAction::List { dir } => {
+                let reg = match dir {
+                    Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
+                    None => rustscrapling_fetch::PluginRegistry::discover_default(),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "schema_version": 1,
+                        "plugins": reg.plugins,
+                        "playbooks": reg.playbooks,
+                    }))
+                    .map_err(|e| format!("serializing plugin list: {e}"))?
+                );
+                Ok(())
+            }
+            PluginAction::Run {
+                dir,
+                plugin_id,
+                action,
+                payload,
+            } => {
+                let reg = match dir {
+                    Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
+                    None => rustscrapling_fetch::PluginRegistry::discover_default(),
+                };
+                let val: serde_json::Value =
+                    serde_json::from_str(&payload).map_err(|e| format!("invalid payload JSON: {e}"))?;
+                let resp = reg.invoke_plugin(
+                    &plugin_id,
+                    &rustscrapling_fetch::PluginRequest::new(action, val),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp)
+                        .map_err(|e| format!("serializing plugin response: {e}"))?
+                );
+                Ok(())
+            }
+        },
         Command::Learning { action } => match action {
             LearningAction::Export { db, out } => {
                 let store = rustscrapling_fetch::LearningStore::open(&db)?;
