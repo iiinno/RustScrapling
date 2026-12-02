@@ -94,3 +94,11 @@ Plan 7.1節の表が正本。実装が進んだコマンドからここへ実装
 
 - RustScrapling の保存: 本家に合わせて JSON をバイト列で束縛し、BLOB として保存する。本家がそのまま読める（`oracle/verify_stage2.py` で JSON バイト同一を確認済み）。
 - RustScrapling の読取: BLOB と TEXT の両方を受ける。初期実装は BLOB のみを読もうとして、TEXT で保存された（=かつての Rust 自身が書いた）DB の読み戻しに失敗した。CLI スモークで検出し、保存=BLOB・読取=両対応に統一した。回帰テスト: `storage::tests::rust_written_db_roundtrips`。
+
+## 6. v2 拡張機能と Firecrawl `/scrape` 互換アダプタ
+
+- **Firecrawl v1 `/scrape` 互換アダプタ (`rustscrapling scrape <URL>`)**: `success`, `data.markdown`, `data.html`, `data.metadata.{title, description, author, sourceURL, statusCode}` を返す薄い互換 JSON アダプタを提供します（`--only-main-content`, `--direct`, `--timeout` 対応）。
+- **エージェント向けスキル出力 (`rustscrapling skills get`)**: 実行バイナリのバージョンに一致した `SKILL.md` を標準出力へ出力します。
+- **来歴・WARC 決定的リプレイ**: `crawl --warc <file.warc[.gz]>` / `research --warc` で ISO 28500 WARC/1.1（`WARC-Record-ID`, `WARC-Block-Digest`, `WARC-Payload-Digest` 付き）を保存し、`rustscrapling replay` で決定論的に再現できます。
+- **校正済み Adaptive 再特定**: `relocate --report --min-confidence <0..1> --audit-log <JSONL>` および `select --adaptive --min-confidence` により、低確信度候補を明示的に棄権（`abstained`）できます。
+- **永続 Tier 学習・プラグイン・AEAD ボルト**: `learning export/import/stats`、`plugin list/run`、`vault set/list/delete` を提供します。
