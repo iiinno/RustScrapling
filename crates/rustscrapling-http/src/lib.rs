@@ -6,11 +6,11 @@
 use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
@@ -958,24 +958,22 @@ impl HttpClient {
             }
         }
         let mut last_error = None;
-        // Trace-only values. They are prepared once and are unused when tracing
-        // is off (`RUSTSCRAPLING_HTTP_TRACE`).
-        let host = url
-            .host_str()
-            .map(guard::normalize_host)
-            .unwrap_or_default();
-        let port = url.port_or_known_default().unwrap_or(443);
-        let sent_headers = self
-            .trace
-            .as_ref()
-            .filter(|trace| trace.with_headers())
-            .map(|_| {
+        // Trace-only values: only allocate when tracing is actually enabled.
+        let trace_meta = self.trace.as_ref().map(|trace| {
+            let host = url
+                .host_str()
+                .map(guard::normalize_host)
+                .unwrap_or_default();
+            let port = url.port_or_known_default().unwrap_or(443);
+            let sent_headers = trace.with_headers().then(|| {
                 request
                     .headers
                     .iter()
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect::<Vec<_>>()
             });
+            (host, port, sent_headers)
+        });
         for attempt in 1..=max_attempts {
             let index = self
                 .options
@@ -991,8 +989,10 @@ impl HttpClient {
             let started = Instant::now();
             // The probe measures a separate connection, so its cost is reported
             // next to the request instead of inside it. Opt-in only.
-            let probe = match &self.trace {
-                Some(trace) if trace.probes() => trace.probe(&host, port).await,
+            let probe = match (&self.trace, &trace_meta) {
+                (Some(trace), Some((host, port, _))) if trace.probes() => {
+                    trace.probe(host, *port).await
+                }
                 _ => None,
             };
             let sent = Instant::now();
@@ -1009,18 +1009,25 @@ impl HttpClient {
                         continue;
                     }
                     let final_url = response.uri().to_string();
-                    let http_version = format!("{:?}", response.version());
+                    let http_version = match response.version() {
+                        http::Version::HTTP_11 => "HTTP/1.1".to_owned(),
+                        http::Version::HTTP_2 => "HTTP/2.0".to_owned(),
+                        http::Version::HTTP_10 => "HTTP/1.0".to_owned(),
+                        http::Version::HTTP_09 => "HTTP/0.9".to_owned(),
+                        http::Version::HTTP_3 => "HTTP/3.0".to_owned(),
+                        other => format!("{other:?}"),
+                    };
                     let remote = response.remote_addr();
                     let local = response.local_addr();
                     let content_length = response.content_length();
-                    let mut response_headers = Vec::new();
+                    let mut response_headers = Vec::with_capacity(response.headers().len());
                     for (name, value) in response.headers().iter() {
                         response_headers.push((
                             name.as_str().to_owned(),
                             String::from_utf8_lossy(value.as_bytes()).into_owned(),
                         ));
                     }
-                    response_headers.sort();
+                    response_headers.sort_unstable();
                     if content_length.is_some_and(|len| len > self.options.max_body_bytes as u64) {
                         return Err(HttpError::new(
                             ErrorKind::BodyTooLarge,
@@ -1028,7 +1035,12 @@ impl HttpClient {
                         )
                         .with_status(status));
                     }
-                    let mut body = Vec::new();
+                    let mut body = Vec::with_capacity(
+                        content_length
+                            .unwrap_or(0)
+                            .min(self.options.max_body_bytes as u64)
+                            as usize,
+                    );
                     let mut stream = response.bytes_stream();
                     while let Some(chunk) = stream.next().await {
                         let chunk = chunk
@@ -1057,7 +1069,7 @@ impl HttpClient {
                             bytes: body.len(),
                             remote,
                             local,
-                            sent_headers: sent_headers.as_deref(),
+                            sent_headers: trace_meta.as_ref().and_then(|(_, _, h)| h.as_deref()),
                             probe,
                             connect_ms: None,
                         });
@@ -1126,9 +1138,26 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(50u64.saturating_mul(1u64 << attempt.min(5)))
 }
 
+fn profile_map() -> &'static HashMap<String, Profile> {
+    static MAP: OnceLock<HashMap<String, Profile>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(Profile::VARIANTS.len());
+        for &variant in Profile::VARIANTS {
+            map.insert(format!("{variant:?}").to_ascii_lowercase(), variant);
+        }
+        map
+    })
+}
+
 fn emulation(profile: &str, headers: bool) -> Result<Emulation, HttpError> {
-    let normalized = profile.trim().to_ascii_lowercase().replace(['_', '-'], "");
-    let normalized = match normalized.as_str() {
+    let trimmed = profile.trim();
+    let mut normalized = String::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
+        if b != b'_' && b != b'-' {
+            normalized.push(b.to_ascii_lowercase() as char);
+        }
+    }
+    let key = match normalized.as_str() {
         "chrome" => "chrome149",
         "firefox" => "firefox151",
         "safari" => "safari26",
@@ -1136,17 +1165,14 @@ fn emulation(profile: &str, headers: bool) -> Result<Emulation, HttpError> {
         "opera" => "opera130",
         other => other,
     };
-    let selected = Profile::VARIANTS
-        .iter()
-        .find(|variant| format!("{variant:?}").to_ascii_lowercase() == normalized);
-    match selected {
-        Some(profile) => Ok(Emulation::builder()
-            .profile(*profile)
+    match profile_map().get(key) {
+        Some(&profile) => Ok(Emulation::builder()
+            .profile(profile)
             .headers(headers)
             .build()),
         None => Err(HttpError::new(
             ErrorKind::InvalidRequest,
-            format!("unsupported impersonate profile: {normalized}"),
+            format!("unsupported impersonate profile: {key}"),
         )),
     }
 }
@@ -1209,46 +1235,71 @@ fn proxy_from_url(raw: &str, scope: ProxyScope) -> Result<Proxy, HttpError> {
 /// Returns the decoded text and the name of the encoding that produced it, so
 /// callers can report which path fired instead of silently mojibake-ing.
 pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (String, &'static str) {
-    let from_header = charset_from_headers(headers)
+    let from_header = charset_from_headers_ref(headers)
         .and_then(|label| Encoding::for_label(label.trim().trim_matches('"').as_bytes()));
     let from_meta = || {
-        let head = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
-        let start = head.find("charset=")?;
-        let rest = head[start + "charset=".len()..].trim_start_matches(['"', '\'']);
-        let label: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        Encoding::for_label(label.as_bytes())
+        let head = &body[..body.len().min(2048)];
+        let start = head
+            .windows(8)
+            .position(|w| w.eq_ignore_ascii_case(b"charset="))?;
+        let mut rest = &head[start + 8..];
+        while let Some(&b) = rest.first() {
+            if b == b'"' || b == b'\'' {
+                rest = &rest[1..];
+            } else {
+                break;
+            }
+        }
+        let end = rest
+            .iter()
+            .position(|&b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            .unwrap_or(rest.len());
+        Encoding::for_label(&rest[..end])
     };
-    let encoding = from_header
+    let explicit = from_header
         .or_else(from_meta)
-        .or_else(|| Encoding::for_bom(body).map(|(encoding, _)| encoding))
-        .unwrap_or_else(|| {
-            if std::str::from_utf8(body).is_ok() {
-                return encoding_rs::UTF_8;
+        .or_else(|| Encoding::for_bom(body).map(|(encoding, _)| encoding));
+    let encoding = match explicit {
+        Some(enc) => enc,
+        None => {
+            let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+            if let Ok(utf8) = std::str::from_utf8(trimmed) {
+                return (utf8.to_owned(), encoding_rs::UTF_8.name());
             }
             let mut detector = chardetng::EncodingDetector::new();
             detector.feed(body, true);
-            detector.guess(tld_hint(url).as_deref(), true)
-        });
+            detector.guess(tld_hint_bytes(url), true)
+        }
+    };
+    if encoding == encoding_rs::UTF_8 {
+        let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+        if let Ok(utf8) = std::str::from_utf8(trimmed) {
+            return (utf8.to_owned(), encoding.name());
+        }
+    }
     let (text, _, _) = encoding.decode(body);
     (text.into_owned(), encoding.name())
 }
 
-/// The `charset` parameter of the `Content-Type` header, if any. Upstream
-/// `ResponseFactory._extract_encoding` reads the same parameter.
-pub fn charset_from_headers(headers: &[(String, String)]) -> Option<String> {
+fn charset_from_headers_ref(headers: &[(String, String)]) -> Option<&str> {
     headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .and_then(|(_, value)| {
             value.split(';').find_map(|part| {
-                part.trim()
-                    .strip_prefix("charset=")
-                    .map(|label| label.trim().to_owned())
+                let trimmed = part.trim();
+                let prefix = trimmed.get(..8)?;
+                prefix
+                    .eq_ignore_ascii_case("charset=")
+                    .then(|| trimmed[8..].trim())
             })
         })
+}
+
+/// The `charset` parameter of the `Content-Type` header, if any. Upstream
+/// `ResponseFactory._extract_encoding` reads the same parameter.
+pub fn charset_from_headers(headers: &[(String, String)]) -> Option<String> {
+    charset_from_headers_ref(headers).map(str::to_owned)
 }
 
 /// Decode `body` with an explicit encoding label, which is how upstream
@@ -1260,8 +1311,15 @@ pub fn decode_with_label(label: &str, body: &[u8]) -> Option<String> {
 }
 
 /// The top-level-domain label of the URL's host, used as a chardetng hint.
-fn tld_hint(url: &str) -> Option<Vec<u8>> {
-    let host = Url::parse(url).ok()?.host_str()?.to_owned();
+fn tld_hint_bytes(url: &str) -> Option<&[u8]> {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
     let label = host.rsplit('.').next()?;
-    (!label.is_empty() && label.len() >= 2).then(|| label.as_bytes().to_vec())
+    (!label.is_empty() && label.len() >= 2).then_some(label.as_bytes())
 }
