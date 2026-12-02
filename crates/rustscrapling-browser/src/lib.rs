@@ -2601,8 +2601,17 @@ async fn private_temp_dir() -> Result<PathBuf, BrowserError> {
 /// `obscura serve --ready-file` atomically writes
 /// `{"pid":..,"host":"127.0.0.1","port":N,"websocket_path":"/devtools/browser"}`
 /// once V8 is initialized and the port is bound.
+/// Startup polling backoff shared by the Obscura / Chrome ready waits:
+/// start at 10 ms and double up to the 100 ms cadence the fixed-interval
+/// loops used before, so a ready endpoint is noticed quickly without
+/// busy-spinning for the whole wait.
+fn startup_poll_interval(attempt: usize) -> Duration {
+    let shift = attempt.min(4) as u32;
+    Duration::from_millis((10u64 << shift).min(100))
+}
+
 async fn read_obscura_ready_file(path: &Path, child: &mut Child) -> Result<String, BrowserError> {
-    for _ in 0..150 {
+    for attempt in 0..160 {
         if let Ok(contents) = tokio::fs::read_to_string(path).await {
             if let Some(endpoint) = parse_obscura_ready(&contents) {
                 return Ok(endpoint);
@@ -2617,7 +2626,7 @@ async fn read_obscura_ready_file(path: &Path, child: &mut Child) -> Result<Strin
                 "Obscura exited before opening a CDP port".into(),
             ));
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(startup_poll_interval(attempt)).await;
     }
     Err(BrowserError::Timeout("Obscura ready file".into()))
 }
@@ -2641,7 +2650,7 @@ async fn read_debugging_endpoint(
     child: &mut Child,
 ) -> Result<String, BrowserError> {
     let path = profile.join("DevToolsActivePort");
-    for _ in 0..120 {
+    for attempt in 0..130 {
         if let Ok(contents) = tokio::fs::read_to_string(&path).await {
             let mut lines = contents.lines();
             if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
@@ -2659,7 +2668,7 @@ async fn read_debugging_endpoint(
                 "Chrome exited before opening a CDP port".into(),
             ));
         }
-        sleep(Duration::from_millis(100)).await;
+        sleep(startup_poll_interval(attempt)).await;
     }
     Err(BrowserError::Timeout("Chrome DevToolsActivePort".into()))
 }
