@@ -1,0 +1,9 @@
+{
+  "name": "rustscrapling",
+  "version": "0.1.0",
+  "description": "npm binary wrapper for RustScrapling CLI",
+  "bin": {
+    "rustscrapling": "bin/rustscrapling.js"
+  },
+  "license": "BSD-3-Clause"
+}
