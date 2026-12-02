@@ -109,12 +109,12 @@ fn string_value(dom: &Dom, n: XNode) -> String {
             .node(owner)
             .attrs
             .get(idx)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.to_string())
             .unwrap_or_default(),
         XNode::Node(id) => {
             let node = dom.node(id);
             match node.kind {
-                NodeKind::Text | NodeKind::Comment => node.data.clone(),
+                NodeKind::Text | NodeKind::Comment => node.data.to_string(),
                 _ => dom.text_content(id),
             }
         }
@@ -877,7 +877,7 @@ pub(crate) fn select_nodes(
             .map(|n| match n {
                 XNode::Node(id) => SelectionNode::Node(*id),
                 XNode::Attr(owner, idx) => {
-                    SelectionNode::Attribute(*owner, dom.node(*owner).attrs[*idx].0.clone())
+                    SelectionNode::Attribute(*owner, dom.node(*owner).attrs[*idx].0.to_string())
                 }
             })
             .collect()),
@@ -1376,12 +1376,12 @@ fn eval_function(dom: &Dom, name: &str, arg_exprs: &[Expr], ctx: &Ctx) -> Result
                     .node(owner)
                     .attrs
                     .get(idx)
-                    .map(|(k, _)| k.clone())
+                    .map(|(k, _)| k.to_string())
                     .unwrap_or_default(),
                 ("name", Some(XNode::Node(id))) => {
                     let n = dom.node(id);
                     if n.is_element() {
-                        n.tag.clone()
+                        n.tag.to_string()
                     } else {
                         String::new()
                     }
@@ -1395,7 +1395,7 @@ fn eval_function(dom: &Dom, name: &str, arg_exprs: &[Expr], ctx: &Ctx) -> Result
                 ("local-name", Some(XNode::Node(id))) => {
                     let n = dom.node(id);
                     if n.is_element() {
-                        n.tag.clone()
+                        n.tag.to_string()
                     } else {
                         String::new()
                     }
