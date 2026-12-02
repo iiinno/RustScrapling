@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use url::Url;
@@ -37,7 +37,7 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 pub struct DohResolver {
     endpoint: Url,
     client: Client,
-    cache: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+    cache: Arc<RwLock<HashMap<String, Arc<[IpAddr]>>>>,
 }
 
 impl DohResolver {
@@ -96,19 +96,21 @@ impl DohResolver {
         self.endpoint.as_str()
     }
 
-    fn cached(&self, host: &str) -> Option<Vec<IpAddr>> {
+    fn cached(&self, host: &str) -> Option<Arc<[IpAddr]>> {
         self.cache
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(host)
             .cloned()
     }
 
-    fn remember(&self, host: &str, addresses: &[IpAddr]) {
+    fn remember(&self, host: &str, addresses: Vec<IpAddr>) -> Arc<[IpAddr]> {
+        let shared: Arc<[IpAddr]> = Arc::from(addresses);
         self.cache
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(host.to_owned(), addresses.to_vec());
+            .insert(host.to_owned(), Arc::clone(&shared));
+        shared
     }
 
     async fn query(&self, name: &str, record_type: u16) -> Result<Vec<IpAddr>, HttpError> {
@@ -195,13 +197,12 @@ impl DestinationResolver for DohResolver {
                             format!("DNS-over-HTTPS returned no addresses for {host}"),
                         ));
                     }
-                    resolver.remember(&host, &addresses);
-                    addresses
+                    resolver.remember(&host, addresses)
                 }
             };
             Ok(addresses
-                .into_iter()
-                .map(|address| SocketAddr::new(address, port))
+                .iter()
+                .map(|&address| SocketAddr::new(address, port))
                 .collect())
         })
     }
@@ -320,27 +321,42 @@ pub(crate) fn parse_response(
         position = start + length;
     }
     // Follow the CNAME chain inside this answer before selecting addresses.
-    let mut names: HashSet<String> = HashSet::from([normalize_name(query_name)]);
-    loop {
-        let mut grown = false;
-        for record in &records {
-            if let Record::Cname { owner, target } = record {
-                if names.contains(owner) && names.insert(target.clone()) {
-                    grown = true;
+    // Fast path: most DNS responses contain no CNAME records, avoiding HashSet allocation.
+    let query_norm = normalize_name(query_name);
+    let has_cname = records
+        .iter()
+        .any(|record| matches!(record, Record::Cname { .. }));
+    let mut addresses: Vec<IpAddr> = if !has_cname {
+        records
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Address { owner, address } if owner == query_norm => Some(address),
+                _ => None,
+            })
+            .collect()
+    } else {
+        let mut names: HashSet<String> = HashSet::from([query_norm]);
+        loop {
+            let mut grown = false;
+            for record in &records {
+                if let Record::Cname { owner, target } = record {
+                    if names.contains(owner) && names.insert(target.clone()) {
+                        grown = true;
+                    }
                 }
             }
+            if !grown {
+                break;
+            }
         }
-        if !grown {
-            break;
-        }
-    }
-    let mut addresses: Vec<IpAddr> = records
-        .into_iter()
-        .filter_map(|record| match record {
-            Record::Address { owner, address } if names.contains(&owner) => Some(address),
-            _ => None,
-        })
-        .collect();
+        records
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Address { owner, address } if names.contains(&owner) => Some(address),
+                _ => None,
+            })
+            .collect()
+    };
     if record_type == 1 {
         addresses.retain(IpAddr::is_ipv4);
     } else if record_type == 28 {
@@ -361,7 +377,7 @@ fn normalize_name(name: &str) -> String {
 /// Read a possibly compressed name. Returns the name and the position just
 /// after it in the record being parsed (not after a jump target).
 fn read_name(message: &[u8], start: usize) -> Result<(String, usize), HttpError> {
-    let mut labels = Vec::new();
+    let mut out = String::with_capacity(32);
     let mut position = start;
     let mut end = None;
     let mut jumps = 0;
@@ -393,13 +409,28 @@ fn read_name(message: &[u8], start: usize) -> Result<(String, usize), HttpError>
             let label = message
                 .get(position + 1..position + 1 + length)
                 .ok_or_else(|| HttpError::new(ErrorKind::Dns, "truncated DNS label"))?;
-            labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+            if !out.is_empty() {
+                out.push('.');
+            }
+            match std::str::from_utf8(label) {
+                Ok(text) => {
+                    for ch in text.chars() {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                }
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(label);
+                    for ch in lossy.chars() {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                }
+            }
             position += 1 + length;
         } else {
             return Err(HttpError::new(ErrorKind::Dns, "invalid DNS label length"));
         }
     }
-    Ok((labels.join("."), end.unwrap_or(position)))
+    Ok((out, end.unwrap_or(position)))
 }
 
 #[cfg(test)]
