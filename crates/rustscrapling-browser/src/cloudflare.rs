@@ -89,18 +89,49 @@ pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
 /// Whether a `<script src=...>` tag contains `needle`. A plain substring test
 /// would also match preconnect hints and JavaScript string literals, and
 /// Cloudflare's Bot Fight Mode scripts live on ordinary pages.
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let first_upper = first.to_ascii_uppercase();
+    let last = needle.len() - 1;
+    let last_lower = needle[last].to_ascii_lowercase();
+    let mut i = 0;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i + last].to_ascii_lowercase() == last_lower
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn script_src_contains(html: &str, needle: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let needle_bytes = needle.as_bytes();
     let mut from = 0;
-    while let Some(position) = lower[from..].find(needle) {
-        let at = from + position;
-        if let Some(open) = lower[..at].rfind('<') {
-            let tag = &lower[open..at];
-            if tag.starts_with("<script") && !tag.contains('>') && tag.contains("src") {
+    while let Some(rel) = find_ascii_ci(&bytes[from..], needle_bytes) {
+        let at = from + rel;
+        if let Some(open) = bytes[..at].iter().rposition(|&b| b == b'<') {
+            let tag = &bytes[open..at];
+            if tag.len() >= 7
+                && tag[..7].eq_ignore_ascii_case(b"<script")
+                && !tag.contains(&b'>')
+                && find_ascii_ci(tag, b"src").is_some()
+            {
                 return true;
             }
         }
-        from = at + needle.len();
+        from = at + needle_bytes.len();
     }
     false
 }
@@ -450,10 +481,19 @@ fn press_delay() -> f64 {
 }
 
 fn nanos() -> u32 {
-    SystemTime::now()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos())
-        .unwrap_or_default()
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or_default();
+    let c = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    // SplitMix64 mixing so consecutive jitter(x)/jitter(y)/press_delay() calls
+    // within the same timer tick remain uncorrelated.
+    let mut z = t ^ c;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as u32
 }
 
 #[cfg(test)]
