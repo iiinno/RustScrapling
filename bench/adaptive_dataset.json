@@ -1,90 +1,82 @@
 [
   {
     "id": "ec_price_class_rename",
-    "category": "ec",
-    "expect_adopted": true,
-    "save_css": ".price",
-    "expected_path": "/html/body/section/div/span",
-    "percentage": 40,
-    "min_confidence": 0.4,
-    "before_html": "<html><body><div id='shop'><div class='card'><h3 class='title'>Widget</h3><span class='price' data-sku='SKU-900'>$29.99</span></div></div></body></html>",
-    "after_html": "<html><body><section id='catalog'><div class='product-box'><h3 class='name'>Widget</h3><span class='amount' data-sku='SKU-900'>$29.99</span></div></section></body></html>"
+    "expect_adopt": true,
+    "orig_css": "span.price",
+    "expected_tag": "span",
+    "before_html": "<html><body><div id='product'><h1>Widget Pro</h1><span class='price' data-sku='SKU-100'>$49.99</span></div></body></html>",
+    "after_html": "<html><body><section id='product'><h1>Widget Pro</h1><span class='sale-amount' data-sku='SKU-100'>$49.99</span><p>In stock</p></section></body></html>"
   },
   {
     "id": "article_headline_wrapper",
-    "category": "article",
-    "expect_adopted": true,
-    "save_css": "h1.headline",
-    "expected_path": "/html/body/main/article/header/h1",
-    "percentage": 40,
-    "min_confidence": 0.4,
-    "before_html": "<html><body><article><h1 class='headline' data-post='42'>RustScrapling Release Notes</h1><p>Summary body text</p></article></body></html>",
-    "after_html": "<html><body><main><article><header><h1 class='entry-title' data-post='42'>RustScrapling Release Notes</h1></header><p>Summary body text</p></article></main></body></html>"
+    "expect_adopt": true,
+    "orig_css": "h1.title",
+    "expected_tag": "h1",
+    "before_html": "<html><body><article><h1 class='title' data-role='headline'>Rust 2026 Release</h1><p>Body</p></article></body></html>",
+    "after_html": "<html><body><main><div class='wrap'><h1 class='post-heading' data-role='headline'>Rust 2026 Release</h1></div><p>Body</p></main></body></html>"
   },
   {
-    "id": "japanese_news_item",
-    "category": "japanese",
-    "expect_adopted": true,
-    "save_css": ".news-link",
-    "expected_path": "/html/body/div/ul/li[2]/a",
-    "percentage": 40,
-    "min_confidence": 0.4,
-    "before_html": "<html><body><ul class='topics'><li><a href='/1'>天気予報</a></li><li><a class='news-link' href='/2' data-cat='tech'>Rust新機能の解説記事</a></li></ul></body></html>",
-    "after_html": "<html><body><div class='feed'><ul><li><a href='/1'>天気予報</a></li><li><a class='article-anchor' href='/2' data-cat='tech'>Rust新機能の解説記事</a></li></ul></div></body></html>"
+    "id": "ja_ec_price_refactor",
+    "expect_adopt": true,
+    "orig_css": "span.yen",
+    "expected_tag": "span",
+    "before_html": "<html><body><div id='item-box'><h2>イヤホン Pro</h2><span class='yen' data-item='JP-9'>24,800円</span></div></body></html>",
+    "after_html": "<html><body><section id='item-box'><h2>イヤホン Pro</h2><div class='badge'>送料無料</div><span class='price-tax-in' data-item='JP-9'>24,800円</span></section></body></html>"
   },
   {
-    "id": "forum_accepted_answer",
-    "category": "forum",
-    "expect_adopted": true,
-    "save_css": ".accepted-body",
-    "expected_path": "/html/body/main/section[2]/div",
-    "percentage": 40,
-    "min_confidence": 0.4,
-    "before_html": "<html><body><div class='thread'><div class='post'><p>Question text</p></div><div class='accepted-body' data-uid='u77'><p>Use intrusive arena links for zero-alloc DOM trees.</p></div></div></body></html>",
-    "after_html": "<html><body><main><section class='q'><p>Question text</p></section><section class='a'><div class='best-reply' data-uid='u77'><p>Use intrusive arena links for zero-alloc DOM trees.</p></div></section></main></body></html>"
+    "id": "ja_news_lead_moved",
+    "expect_adopt": true,
+    "orig_css": "p.lead",
+    "expected_tag": "p",
+    "before_html": "<html><body><article id='news'><h1>速報</h1><p class='lead' data-sec='top'>新しい検索基盤が公開されました。</p></article></body></html>",
+    "after_html": "<html><body><article id='news'><header><h1>速報</h1></header><p class='summary-text' data-sec='top'>新しい検索基盤が公開されました。</p></article></body></html>"
   },
   {
-    "id": "docs_api_endpoint",
-    "category": "docs",
-    "expect_adopted": true,
-    "save_css": "code.endpoint",
-    "expected_path": "/html/body/article/pre/code",
-    "percentage": 40,
-    "min_confidence": 0.4,
-    "before_html": "<html><body><div class='doc'><pre><code class='endpoint' data-lang='http'>POST /v2/research/fetch</code></pre></div></body></html>",
-    "after_html": "<html><body><article><pre class='snippet'><code class='api-path' data-lang='http'>POST /v2/research/fetch</code></pre></article></body></html>"
+    "id": "docs_code_block_sibling_insert",
+    "expect_adopt": true,
+    "orig_css": "pre.install",
+    "expected_tag": "pre",
+    "before_html": "<html><body><section id='quickstart'><h2>Install</h2><pre class='install' data-lang='sh'>cargo install rustscrapling</pre></section></body></html>",
+    "after_html": "<html><body><section id='quickstart'><h2>Install</h2><p>Note: requires Rust 1.80+</p><pre class='code-snippet' data-lang='sh'>cargo install rustscrapling</pre></section></body></html>"
   },
   {
-    "id": "negative_removed_target",
-    "category": "negative",
-    "expect_adopted": false,
-    "save_css": ".price",
-    "expected_path": null,
-    "percentage": 60,
-    "min_confidence": 0.6,
-    "before_html": "<html><body><div id='shop'><span class='price' data-sku='SKU-900'>$29.99</span></div></body></html>",
-    "after_html": "<html><body><main><footer><p>Copyright 2026 Store Inc.</p></footer></main></body></html>"
+    "id": "forum_author_badge",
+    "expect_adopt": true,
+    "orig_css": "a.author",
+    "expected_tag": "a",
+    "before_html": "<html><body><div class='post' id='p1'><a class='author' href='/u/alice'>alice</a><p>Hello</p></div></body></html>",
+    "after_html": "<html><body><article class='post' id='p1'><span class='avatar'></span><a class='user-link' href='/u/alice'>alice</a><p>Hello</p></article></body></html>"
   },
   {
-    "id": "negative_decoy_unrelated",
-    "category": "negative",
-    "expect_adopted": false,
-    "save_css": "button.checkout",
-    "expected_path": null,
-    "percentage": 60,
-    "min_confidence": 0.6,
-    "before_html": "<html><body><form id='cart'><button class='checkout' data-action='buy'>Complete Purchase Now</button></form></body></html>",
-    "after_html": "<html><body><nav><a href='/help'>Help Center</a><span class='badge'>Sale</span></nav></body></html>"
+    "id": "deleted_price_should_abstain",
+    "expect_adopt": false,
+    "orig_css": "span.price",
+    "expected_tag": null,
+    "before_html": "<html><body><div id='product'><span class='price' data-sku='SKU-100'>$49.99</span></div></body></html>",
+    "after_html": "<html><body><main><footer>Copyright 2026 Example Corp</footer></main></body></html>"
   },
   {
-    "id": "negative_empty_page",
-    "category": "negative",
-    "expect_adopted": false,
-    "save_css": ".article-body",
-    "expected_path": null,
-    "percentage": 50,
-    "min_confidence": 0.5,
-    "before_html": "<html><body><article class='article-body' data-id='a9'>Deep technical analysis of HTTP/3 and TLS fingerprinting.</article></body></html>",
-    "after_html": "<html><body><div id='app'></div></body></html>"
+    "id": "deleted_ja_button_should_abstain",
+    "expect_adopt": false,
+    "orig_css": "button.buy-now",
+    "expected_tag": null,
+    "before_html": "<html><body><form id='cart'><button class='buy-now' data-action='checkout'>今すぐ購入</button></form></body></html>",
+    "after_html": "<html><body><nav><a href='/help'>ヘルプ</a><a href='/terms'>利用規約</a></nav></body></html>"
+  },
+  {
+    "id": "unrelated_table_should_abstain",
+    "expect_adopt": false,
+    "orig_css": "div.stock-ticker",
+    "expected_tag": null,
+    "before_html": "<html><body><aside id='finance'><div class='stock-ticker' data-symbol='RUST'>+4.2%</div></aside></body></html>",
+    "after_html": "<html><body><article><h1>Weather Forecast</h1><p>Sunny skies expected all week.</p></article></body></html>"
+  },
+  {
+    "id": "empty_maintenance_page_should_abstain",
+    "expect_adopt": false,
+    "orig_css": "section.comments",
+    "expected_tag": null,
+    "before_html": "<html><body><section class='comments' id='discussion'><h3>Comments (42)</h3></section></body></html>",
+    "after_html": "<html><body><main><p>503 Maintenance in progress.</p></main></body></html>"
   }
 ]

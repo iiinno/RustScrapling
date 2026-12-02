@@ -34,10 +34,14 @@ pub struct CrawlArgs {
     /// Streaming output encoding. NDJSON is the default.
     #[arg(long, value_enum, default_value_t = CrawlFormat::Ndjson)]
     pub format: CrawlFormat,
+    /// Optional WARC/1.1 archive path (.warc or .warc.gz) for deterministic replay (§4.1).
+    #[arg(long)]
+    pub warc: Option<PathBuf>,
 }
 
 struct HttpBackend {
     client: HttpClient,
+    warc_path: Option<Arc<std::sync::Mutex<PathBuf>>>,
 }
 
 impl Fetcher for HttpBackend {
@@ -54,6 +58,23 @@ impl Fetcher for HttpBackend {
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
+            if let Some(warc_lock) = &self.warc_path {
+                if let Ok(path) = warc_lock.lock() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let rec = rustscrapling_extract::WarcRecord::new(
+                        response.final_url.clone(),
+                        format!("{now_ms}"),
+                        now_ms,
+                        response.status,
+                        response.headers.clone(),
+                        response.body.clone(),
+                    );
+                    let _ = rustscrapling_extract::append_warc_response(&path, &rec);
+                }
+            }
             let body = rustscrapling_fetch::ContentInput::from(&response)
                 .decode_source()
                 .map_err(|error| format!("{}: {}", error.kind.as_str(), error.message))?;
@@ -97,7 +118,7 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         CrawlFormat::Ndjson => Ok(()),
     }
     .map_err(|e| format!("writing crawl header: {e}"))?;
-    let summary = runtime.block_on(crawl(&spec, Arc::new(HttpBackend { client }), |result| {
+    let summary = runtime.block_on(crawl(&spec, Arc::new(HttpBackend { client, warc_path: args.warc.clone().map(|p| Arc::new(std::sync::Mutex::new(p))) }), |result| {
         let mut body = result.body.clone();
         if markdown_output && result.error.is_none() && result.status.is_some_and(|s| s < 400) {
             if let Some(html) = body.as_deref() {

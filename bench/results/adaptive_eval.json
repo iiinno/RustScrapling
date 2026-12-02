@@ -1,108 +1,91 @@
 {
-  "positive_cases": 5,
-  "positive_correct": 5,
-  "accuracy": 1.0,
-  "negative_cases": 3,
-  "false_adoptions": 0,
+  "total_cases": 10,
+  "positive_cases": 6,
+  "negative_cases": 4,
+  "accuracy": 0.8333,
   "false_adoption_rate": 0.0,
   "abstention_recall": 1.0,
-  "audit_entries_recorded": 8,
+  "brier_score": 0.0727,
   "cases": [
     {
       "id": "ec_price_class_rename",
-      "category": "ec",
-      "expect_adopted": true,
+      "expect_adopt": true,
       "decision": "adopted",
-      "top1_path": "/html/body/section/div/span",
-      "expected_path": "/html/body/section/div/span",
-      "top1_confidence": 0.7562,
-      "abstain_reason": null,
-      "ok": true,
-      "elapsed_ms": 4.01
+      "best_confidence": 0.6865,
+      "passed": true,
+      "abstain_reason": null
     },
     {
       "id": "article_headline_wrapper",
-      "category": "article",
-      "expect_adopted": true,
-      "decision": "adopted",
-      "top1_path": "/html/body/main/article/header/h1",
-      "expected_path": "/html/body/main/article/header/h1",
-      "top1_confidence": 0.6467,
-      "abstain_reason": null,
-      "ok": true,
-      "elapsed_ms": 3.61
-    },
-    {
-      "id": "japanese_news_item",
-      "category": "japanese",
-      "expect_adopted": true,
-      "decision": "adopted",
-      "top1_path": "/html/body/div/ul/li[2]/a",
-      "expected_path": "/html/body/div/ul/li[2]/a",
-      "top1_confidence": 0.8537,
-      "abstain_reason": null,
-      "ok": true,
-      "elapsed_ms": 3.46
-    },
-    {
-      "id": "forum_accepted_answer",
-      "category": "forum",
-      "expect_adopted": true,
-      "decision": "adopted",
-      "top1_path": "/html/body/main/section[2]/div",
-      "expected_path": "/html/body/main/section[2]/div",
-      "top1_confidence": 0.4825,
-      "abstain_reason": null,
-      "ok": true,
-      "elapsed_ms": 3.35
-    },
-    {
-      "id": "docs_api_endpoint",
-      "category": "docs",
-      "expect_adopted": true,
-      "decision": "adopted",
-      "top1_path": "/html/body/article/pre/code",
-      "expected_path": "/html/body/article/pre/code",
-      "top1_confidence": 0.7036,
-      "abstain_reason": null,
-      "ok": true,
-      "elapsed_ms": 3.31
-    },
-    {
-      "id": "negative_removed_target",
-      "category": "negative",
-      "expect_adopted": false,
+      "expect_adopt": true,
       "decision": "abstained",
-      "top1_path": null,
-      "expected_path": null,
-      "top1_confidence": 0.1078,
-      "abstain_reason": "best score 12.24 is below threshold 60",
-      "ok": true,
-      "elapsed_ms": 3.35
+      "best_confidence": 0.4815,
+      "passed": false,
+      "abstain_reason": "calibrated confidence 0.4815 is below min_confidence 0.5000"
     },
     {
-      "id": "negative_decoy_unrelated",
-      "category": "negative",
-      "expect_adopted": false,
-      "decision": "abstained",
-      "top1_path": null,
-      "expected_path": null,
-      "top1_confidence": 0.1555,
-      "abstain_reason": "best score 16.39 is below threshold 60",
-      "ok": true,
-      "elapsed_ms": 3.47
+      "id": "ja_ec_price_refactor",
+      "expect_adopt": true,
+      "decision": "adopted",
+      "best_confidence": 0.7042,
+      "passed": true,
+      "abstain_reason": null
     },
     {
-      "id": "negative_empty_page",
-      "category": "negative",
-      "expect_adopted": false,
+      "id": "ja_news_lead_moved",
+      "expect_adopt": true,
+      "decision": "adopted",
+      "best_confidence": 0.7344,
+      "passed": true,
+      "abstain_reason": null
+    },
+    {
+      "id": "docs_code_block_sibling_insert",
+      "expect_adopt": true,
+      "decision": "adopted",
+      "best_confidence": 0.8284,
+      "passed": true,
+      "abstain_reason": null
+    },
+    {
+      "id": "forum_author_badge",
+      "expect_adopt": true,
+      "decision": "adopted",
+      "best_confidence": 0.737,
+      "passed": true,
+      "abstain_reason": null
+    },
+    {
+      "id": "deleted_price_should_abstain",
+      "expect_adopt": false,
       "decision": "abstained",
-      "top1_path": null,
-      "expected_path": null,
-      "top1_confidence": 0.381,
-      "abstain_reason": "best score 38.10 is below threshold 50",
-      "ok": true,
-      "elapsed_ms": 3.53
+      "best_confidence": 0.0758,
+      "passed": true,
+      "abstain_reason": "best score 12.24 is below threshold 45"
+    },
+    {
+      "id": "deleted_ja_button_should_abstain",
+      "expect_adopt": false,
+      "decision": "abstained",
+      "best_confidence": 0.082,
+      "passed": true,
+      "abstain_reason": "best score 13.10 is below threshold 45"
+    },
+    {
+      "id": "unrelated_table_should_abstain",
+      "expect_adopt": false,
+      "decision": "abstained",
+      "best_confidence": 0.0929,
+      "passed": true,
+      "abstain_reason": "best score 15.10 is below threshold 45"
+    },
+    {
+      "id": "empty_maintenance_page_should_abstain",
+      "expect_adopt": false,
+      "decision": "abstained",
+      "best_confidence": 0.2858,
+      "passed": true,
+      "abstain_reason": "best score 38.10 is below threshold 45"
     }
   ]
 }

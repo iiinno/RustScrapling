@@ -20,6 +20,7 @@ rustscrapling-spider = { path = "../rustscrapling-spider" }
 rustscrapling-daemon = { path = "../rustscrapling-daemon", features = ["fetch-integration"] }
 rustscrapling-mcp = { path = "../rustscrapling-mcp" }
 clap.workspace = true
+url.workspace = true
 # Direct dependency for the local time zone `setup_logger` needs (`localtime_r`
 # on Unix, `localtime_s` on Windows). Already in `Cargo.lock` through tokio/nix,
 # so this adds no new crate or version; reimplementing `struct tm` by hand would

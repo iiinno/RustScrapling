@@ -14,9 +14,9 @@ mod rank;
 mod sanitize;
 
 pub use metadata::Metadata;
-pub use provenance::{deterministic_hash, extract_with_provenance, ProvenanceBlock, ProvenanceDocument, ProvenanceMeta};
-pub use warc::{append_warc_response, read_warc_responses, replay_warc_provenance, WarcRecord};
+pub use provenance::{deterministic_hash, extract_with_provenance, sha256_digest, ProvenanceBlock, ProvenanceDocument, ProvenanceMeta};
 pub use rank::{rank_paragraphs, RankedParagraph};
+pub use warc::{append_warc_response, read_warc_responses, replay_warc_provenance, WarcRecord};
 
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use rustscrapling_dom::{Dom, NodeId, NodeKind};

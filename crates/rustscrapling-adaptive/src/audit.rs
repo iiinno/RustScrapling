@@ -1,7 +1,9 @@
+//! Append-only JSONL audit log for adaptive relocation decisions (§4.2).
+
 use crate::scoring::{RelocateCandidate, RelocateDecision};
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -38,26 +40,25 @@ pub fn append_audit_log(path: &Path, entry: &RelocateAuditEntry) -> Result<(), S
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|e| format!("opening audit log: {e}"))?;
+        .map_err(|e| format!("opening audit log {}: {e}", path.display()))?;
     let line = serde_json::to_string(entry)
         .map_err(|e| format!("serializing audit log entry: {e}"))?;
-    writeln!(file, "{line}").map_err(|e| format!("writing audit log: {e}"))?;
-    Ok(())
+    writeln!(file, "{line}")
+        .map_err(|e| format!("writing audit log {}: {e}", path.display()))
 }
 
 pub fn read_audit_log(path: &Path) -> Result<Vec<RelocateAuditEntry>, String> {
-    let file = File::open(path).map_err(|e| format!("reading audit log: {e}"))?;
-    let reader = BufReader::new(file);
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading audit log {}: {e}", path.display()))?;
     let mut entries = Vec::new();
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.map_err(|e| format!("reading audit log line {}: {e}", idx + 1))?;
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let entry: RelocateAuditEntry = serde_json::from_str(trimmed)
+        let parsed: RelocateAuditEntry = serde_json::from_str(trimmed)
             .map_err(|e| format!("parsing audit log line {}: {e}", idx + 1))?;
-        entries.push(entry);
+        entries.push(parsed);
     }
     Ok(entries)
 }
