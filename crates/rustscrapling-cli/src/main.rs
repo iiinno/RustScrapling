@@ -11,6 +11,7 @@ mod install;
 mod logging;
 mod network;
 mod open_browser;
+mod research;
 mod sessions;
 mod shell;
 
@@ -236,6 +237,8 @@ enum Command {
     },
     /// Follow links according to a bounded TOML crawler specification.
     Crawl(crawler::CrawlArgs),
+    /// Search via a pluggable provider, fetch, deduplicate, and emit cited Markdown/JSONL.
+    Research(research::ResearchArgs),
     /// Deterministically replay provenance extraction from a saved WARC archive.
     Replay {
         /// Path to the WARC/1.1 archive file.
@@ -570,6 +573,7 @@ fn run() -> Result<(), String> {
         Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
+        Command::Research(args) => research::run(args),
         Command::Replay { warc, query, format } => {
             let docs = rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref())?;
             for doc in docs {
