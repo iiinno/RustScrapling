@@ -47,10 +47,10 @@ fn summarize(dom: &Dom) -> CaseSummary {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for id in dom.descendants_or_self(root) {
         if dom.node(id).kind == NodeKind::Element {
-            *counts.entry(dom.node(id).tag.clone()).or_default() += 1;
+            *counts.entry(dom.node(id).tag.to_string()).or_default() += 1;
         }
     }
-    (root_tag, p_text, counts)
+    (root_tag.to_string(), p_text, counts)
 }
 
 fn run_case(case: &Value) -> Result<CaseSummary, String> {

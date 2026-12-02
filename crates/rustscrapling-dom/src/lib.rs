@@ -21,13 +21,13 @@ pub enum NodeKind {
 pub struct Node {
     pub kind: NodeKind,
     /// Element tag name, lowercased. Empty for non-element nodes.
-    pub tag: String,
+    pub tag: Cow<'static, str>,
     /// Attributes in source order (order matters for adaptive fingerprints).
-    pub attrs: Vec<(String, String)>,
+    pub attrs: AttrList,
     /// Character data for text, comment and doctype nodes.
-    pub data: String,
+    pub data: DomStr,
     pub parent: Option<NodeId>,
-    pub children: Vec<NodeId>,
+    pub children: ChildList,
     /// Bit `i` is set when attribute `i` (< 64) was written without a value
     /// (`<slot hidden>`); libxml2's HTML serializer prints those minimized.
     pub valueless_attrs: u64,
@@ -37,11 +37,11 @@ impl Node {
     fn new(kind: NodeKind) -> Self {
         Node {
             kind,
-            tag: String::new(),
-            attrs: Vec::new(),
-            data: String::new(),
+            tag: Cow::Borrowed(""),
+            attrs: AttrList::new(),
+            data: DomStr::new(),
             parent: None,
-            children: Vec::new(),
+            children: SmallVec::new(),
             valueless_attrs: 0,
         }
     }
@@ -95,8 +95,8 @@ impl Dom {
         attrs: Vec<(String, String)>,
     ) -> NodeId {
         let mut node = Node::new(NodeKind::Element);
-        node.tag = tag.to_ascii_lowercase();
-        node.attrs = attrs;
+        node.tag = intern_tag_lower(tag);
+        node.attrs = convert_attrs(attrs);
         self.append_child(parent, node)
     }
 
@@ -107,8 +107,8 @@ impl Dom {
 
     pub fn create_detached_element(&mut self, tag: &str, attrs: Vec<(String, String)>) -> NodeId {
         let mut node = Node::new(NodeKind::Element);
-        node.tag = tag.to_ascii_lowercase();
-        node.attrs = attrs;
+        node.tag = intern_tag_lower(tag);
+        node.attrs = convert_attrs(attrs);
         self.push(node)
     }
 
@@ -137,7 +137,7 @@ impl Dom {
     /// Remove a node from its parent (the node stays in the arena).
     pub fn detach(&mut self, child: NodeId) {
         if let Some(parent) = self.nodes[child as usize].parent.take() {
-            self.nodes[parent as usize].children.retain(|&c| c != child);
+            self.nodes[parent as usize].children.retain(|c| *c != child);
         }
     }
 
@@ -160,7 +160,7 @@ impl Dom {
             }
         }
         let mut node = Node::new(NodeKind::Text);
-        node.data = data.to_string();
+        node.data = DomStr::from_str_slice(data);
         let id = self.push(node);
         self.nodes[id as usize].parent = Some(parent);
         self.nodes[parent as usize].children.insert(pos, id);
@@ -176,19 +176,19 @@ impl Dom {
             }
         }
         let mut node = Node::new(NodeKind::Text);
-        node.data = data.to_string();
+        node.data = DomStr::from_str_slice(data);
         self.append_child(parent, node)
     }
 
     pub fn add_comment(&mut self, parent: NodeId, data: &str) -> NodeId {
         let mut node = Node::new(NodeKind::Comment);
-        node.data = data.to_string();
+        node.data = DomStr::from_str_slice(data);
         self.append_child(parent, node)
     }
 
     pub fn add_doctype(&mut self, parent: NodeId, data: &str) -> NodeId {
         let mut node = Node::new(NodeKind::Doctype);
-        node.data = data.to_string();
+        node.data = DomStr::from_str_slice(data);
         self.append_child(parent, node)
     }
 
@@ -357,7 +357,7 @@ impl Dom {
                 if same.len() > 1 {
                     parts.push(format!("{}[{}]", node.tag, self.same_tag_index(n)));
                 } else {
-                    parts.push(node.tag.clone());
+                    parts.push(node.tag.to_string());
                 }
             }
             cur = self.parent(n);
@@ -379,8 +379,8 @@ impl Dom {
     pub(crate) fn add_element_owned(
         &mut self,
         parent: NodeId,
-        tag: String,
-        attrs: Vec<(String, String)>,
+        tag: Cow<'static, str>,
+        attrs: AttrList,
         valueless_attrs: u64,
     ) -> NodeId {
         let mut node = Node::new(NodeKind::Element);
@@ -392,13 +392,22 @@ impl Dom {
 
     pub(crate) fn create_detached_element_owned(
         &mut self,
-        tag: String,
-        attrs: Vec<(String, String)>,
+        tag: Cow<'static, str>,
+        attrs: AttrList,
     ) -> NodeId {
         let mut node = Node::new(NodeKind::Element);
         node.tag = tag;
         node.attrs = attrs;
         self.push(node)
+    }
+
+    /// Return a node's attributes as owned `(String, String)` pairs.
+    pub fn attrs_owned(&self, id: NodeId) -> Vec<(String, String)> {
+        self.node(id)
+            .attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     pub(crate) fn add_text_cow(
@@ -413,7 +422,7 @@ impl Dom {
             }
         }
         let mut node = Node::new(NodeKind::Text);
-        node.data = data.into_owned();
+        node.data = DomStr::from(data);
         self.append_child(parent, node)
     }
 }
@@ -458,6 +467,254 @@ mod tests {
         let d2 = dom.add_element(body, "div", vec![]);
         assert_eq!(dom.element_path(d2), "/html/body/div[2]");
     }
+}
+
+/// Intern common HTML5 tag names as `&'static str` to avoid heap allocation per element.
+#[inline]
+pub(crate) fn intern_tag(tag: &str) -> Cow<'static, str> {
+    if let Some(s) = static_tag(tag) {
+        return Cow::Borrowed(s);
+    }
+    if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = tag.to_ascii_lowercase();
+        if let Some(s) = static_tag(&lower) {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(lower)
+        }
+    } else {
+        Cow::Owned(tag.to_owned())
+    }
+}
+
+#[inline]
+pub(crate) fn intern_tag_lower(tag: &str) -> Cow<'static, str> {
+    intern_tag(tag)
+}
+
+#[inline]
+fn static_tag(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "a" => "a",
+        "abbr" => "abbr",
+        "address" => "address",
+        "area" => "area",
+        "article" => "article",
+        "aside" => "aside",
+        "audio" => "audio",
+        "b" => "b",
+        "base" => "base",
+        "bdi" => "bdi",
+        "bdo" => "bdo",
+        "blockquote" => "blockquote",
+        "body" => "body",
+        "br" => "br",
+        "button" => "button",
+        "canvas" => "canvas",
+        "caption" => "caption",
+        "cite" => "cite",
+        "code" => "code",
+        "col" => "col",
+        "colgroup" => "colgroup",
+        "data" => "data",
+        "datalist" => "datalist",
+        "dd" => "dd",
+        "del" => "del",
+        "details" => "details",
+        "dfn" => "dfn",
+        "dialog" => "dialog",
+        "div" => "div",
+        "dl" => "dl",
+        "dt" => "dt",
+        "em" => "em",
+        "embed" => "embed",
+        "fieldset" => "fieldset",
+        "figcaption" => "figcaption",
+        "figure" => "figure",
+        "footer" => "footer",
+        "form" => "form",
+        "h1" => "h1",
+        "h2" => "h2",
+        "h3" => "h3",
+        "h4" => "h4",
+        "h5" => "h5",
+        "h6" => "h6",
+        "head" => "head",
+        "header" => "header",
+        "hgroup" => "hgroup",
+        "hr" => "hr",
+        "html" => "html",
+        "i" => "i",
+        "iframe" => "iframe",
+        "img" => "img",
+        "input" => "input",
+        "ins" => "ins",
+        "kbd" => "kbd",
+        "label" => "label",
+        "legend" => "legend",
+        "li" => "li",
+        "link" => "link",
+        "main" => "main",
+        "map" => "map",
+        "mark" => "mark",
+        "menu" => "menu",
+        "meta" => "meta",
+        "meter" => "meter",
+        "nav" => "nav",
+        "noscript" => "noscript",
+        "object" => "object",
+        "ol" => "ol",
+        "optgroup" => "optgroup",
+        "option" => "option",
+        "output" => "output",
+        "p" => "p",
+        "path" => "path",
+        "picture" => "picture",
+        "pre" => "pre",
+        "progress" => "progress",
+        "q" => "q",
+        "rp" => "rp",
+        "rt" => "rt",
+        "ruby" => "ruby",
+        "s" => "s",
+        "samp" => "samp",
+        "script" => "script",
+        "search" => "search",
+        "section" => "section",
+        "select" => "select",
+        "slot" => "slot",
+        "small" => "small",
+        "source" => "source",
+        "span" => "span",
+        "strong" => "strong",
+        "style" => "style",
+        "sub" => "sub",
+        "summary" => "summary",
+        "sup" => "sup",
+        "svg" => "svg",
+        "table" => "table",
+        "tbody" => "tbody",
+        "td" => "td",
+        "template" => "template",
+        "textarea" => "textarea",
+        "tfoot" => "tfoot",
+        "th" => "th",
+        "thead" => "thead",
+        "time" => "time",
+        "title" => "title",
+        "tr" => "tr",
+        "track" => "track",
+        "u" => "u",
+        "ul" => "ul",
+        "var" => "var",
+        "video" => "video",
+        "wbr" => "wbr",
+        _ => return None,
+    })
+}
+
+/// Intern common HTML attribute names as `&'static str`.
+#[inline]
+pub(crate) fn intern_attr(name: &str) -> Cow<'static, str> {
+    if let Some(s) = static_attr(name) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(name.to_owned())
+    }
+}
+
+#[inline]
+fn intern_attr_owned(name: String) -> Cow<'static, str> {
+    if let Some(s) = static_attr(&name) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(name)
+    }
+}
+
+#[inline]
+fn static_attr(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "class" => "class",
+        "id" => "id",
+        "href" => "href",
+        "src" => "src",
+        "style" => "style",
+        "type" => "type",
+        "name" => "name",
+        "value" => "value",
+        "rel" => "rel",
+        "target" => "target",
+        "title" => "title",
+        "alt" => "alt",
+        "width" => "width",
+        "height" => "height",
+        "role" => "role",
+        "lang" => "lang",
+        "dir" => "dir",
+        "tabindex" => "tabindex",
+        "hidden" => "hidden",
+        "disabled" => "disabled",
+        "checked" => "checked",
+        "selected" => "selected",
+        "readonly" => "readonly",
+        "required" => "required",
+        "placeholder" => "placeholder",
+        "action" => "action",
+        "method" => "method",
+        "for" => "for",
+        "content" => "content",
+        "property" => "property",
+        "charset" => "charset",
+        "http-equiv" => "http-equiv",
+        "itemprop" => "itemprop",
+        "itemscope" => "itemscope",
+        "itemtype" => "itemtype",
+        "aria-label" => "aria-label",
+        "aria-hidden" => "aria-hidden",
+        "aria-expanded" => "aria-expanded",
+        "aria-controls" => "aria-controls",
+        "aria-current" => "aria-current",
+        "aria-labelledby" => "aria-labelledby",
+        "aria-describedby" => "aria-describedby",
+        "data-id" => "data-id",
+        "data-testid" => "data-testid",
+        "data-state" => "data-state",
+        "data-value" => "data-value",
+        "loading" => "loading",
+        "decoding" => "decoding",
+        "srcset" => "srcset",
+        "sizes" => "sizes",
+        "media" => "media",
+        "async" => "async",
+        "defer" => "defer",
+        "crossorigin" => "crossorigin",
+        "integrity" => "integrity",
+        "viewbox" => "viewbox",
+        "d" => "d",
+        "fill" => "fill",
+        "stroke" => "stroke",
+        "xmlns" => "xmlns",
+        "colspan" => "colspan",
+        "rowspan" => "rowspan",
+        "scope" => "scope",
+        _ => return None,
+    })
+}
+
+pub mod dom_str;
+pub use dom_str::DomStr;
+use smallvec::SmallVec;
+use std::borrow::Cow;
+
+pub type AttrList = Vec<(Cow<'static, str>, DomStr)>;
+pub type ChildList = SmallVec<[NodeId; 4]>;
+
+fn convert_attrs(attrs: Vec<(String, String)>) -> AttrList {
+    attrs
+        .into_iter()
+        .map(|(k, v)| (intern_attr_owned(k), DomStr::from_owned(v)))
+        .collect()
 }
 
 pub mod html5_backend;
