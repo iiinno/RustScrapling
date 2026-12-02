@@ -61,6 +61,16 @@ impl DestinationResolver for SystemResolver {
 /// The pin table, the destination check and the MCP allowlist all compare
 /// hosts through this function, so `[::1].` and `INTERNAL.example.` address the
 /// same entry as `::1` and `internal.example` (D-024).
+pub(crate) fn is_normalized_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('[')
+        && !host.ends_with(']')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|b| !b.is_ascii_uppercase() && !b.is_ascii_whitespace())
+}
+
 pub fn normalize_host(host: &str) -> String {
     let host = host.trim().trim_end_matches('.');
     let host = host.strip_prefix('[').unwrap_or(host);
@@ -112,11 +122,16 @@ impl DestinationPins {
         for address in &mut addresses {
             address.set_port(0);
         }
+        let key = if is_normalized_host(host) {
+            host.to_owned()
+        } else {
+            normalize_host(host)
+        };
         let mut pins = self
             .pins
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pins.insert(normalize_host(host), Arc::new(addresses));
+        pins.insert(key, Arc::new(addresses));
     }
 
     pub(crate) fn pinned(&self, host: &str) -> Option<Arc<Vec<SocketAddr>>> {
@@ -124,7 +139,11 @@ impl DestinationPins {
             .pins
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pins.get(&normalize_host(host)).cloned()
+        if is_normalized_host(host) {
+            pins.get(host).cloned()
+        } else {
+            pins.get(&normalize_host(host)).cloned()
+        }
     }
 
     /// The checked addresses of `host`, without ports.
@@ -134,13 +153,37 @@ impl DestinationPins {
     }
 }
 
+struct PinnedAddrs {
+    addrs: Arc<Vec<SocketAddr>>,
+    idx: usize,
+}
+
+impl Iterator for PinnedAddrs {
+    type Item = SocketAddr;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let addr = *self.addrs.get(self.idx)?;
+        self.idx += 1;
+        Some(addr)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.addrs.len().saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
+}
+
 impl wreq::dns::Resolve for DestinationPins {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         if let Some(pinned) = self.pinned(name.as_str()) {
             if let Some(trace) = &self.trace {
                 trace.resolved(name.as_str(), std::time::Duration::ZERO, true, pinned.len());
             }
-            let addresses: wreq::dns::Addrs = Box::new(pinned.as_ref().clone().into_iter());
+            let addresses: wreq::dns::Addrs = Box::new(PinnedAddrs {
+                addrs: pinned,
+                idx: 0,
+            });
             return Box::pin(std::future::ready(Ok(addresses)));
         }
         // No checked address for this name: resolve it now through the

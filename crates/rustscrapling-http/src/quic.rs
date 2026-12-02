@@ -4,7 +4,7 @@
 use super::{ErrorKind, HttpError, HttpOptions, HttpResponse};
 use bytes::{Buf, Bytes};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use url::Url;
 use wreq::header::HeaderMap;
@@ -30,17 +30,39 @@ pub(super) fn can_attempt(options: &HttpOptions, url: &Url) -> bool {
         .any(|key| std::env::var_os(key).is_some())
 }
 
-fn roots(options: &HttpOptions) -> Result<rustls::RootCertStore, HttpError> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    let file = options
-        .ca_bundle
-        .clone()
-        .or_else(|| std::env::var_os("SSL_CERT_FILE").map(Into::into));
-    if let Some(path) = file {
+fn native_roots() -> &'static rustls::RootCertStore {
+    static NATIVE_ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
+    NATIVE_ROOTS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        roots
+    })
+}
+
+fn build_client_config(roots: rustls::RootCertStore) -> Result<quinn::ClientConfig, HttpError> {
+    // Both ring and aws-lc can be enabled transitively by the HTTP and QUIC
+    // stacks. Never rely on rustls' process-global CryptoProvider inference.
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| HttpError::new(ErrorKind::Tls, "HTTP/3 TLS protocol configuration failed"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|_| HttpError::new(ErrorKind::Tls, "invalid QUIC TLS configuration"))?;
+    Ok(quinn::ClientConfig::new(Arc::new(tls)))
+}
+
+fn client_config(options: &HttpOptions) -> Result<quinn::ClientConfig, HttpError> {
+    let env_bundle = std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from);
+    let custom_file = options.ca_bundle.as_ref().or(env_bundle.as_ref());
+    if let Some(path) = custom_file {
+        let mut roots = native_roots().clone();
         let bytes = std::fs::read(path)
             .map_err(|_| HttpError::new(ErrorKind::Tls, "could not read CA bundle"))?;
         let mut found = false;
@@ -57,14 +79,27 @@ fn roots(options: &HttpOptions) -> Result<rustls::RootCertStore, HttpError> {
                 "CA bundle contains no certificates",
             ));
         }
+        if roots.is_empty() {
+            return Err(HttpError::new(
+                ErrorKind::Tls,
+                "no trusted CA certificates available",
+            ));
+        }
+        return build_client_config(roots);
     }
-    if roots.is_empty() {
-        return Err(HttpError::new(
-            ErrorKind::Tls,
-            "no trusted CA certificates available",
-        ));
+
+    static DEFAULT_CONFIG: OnceLock<Result<quinn::ClientConfig, String>> = OnceLock::new();
+    let cached = DEFAULT_CONFIG.get_or_init(|| {
+        let roots = native_roots().clone();
+        if roots.is_empty() {
+            return Err("no trusted CA certificates available".to_owned());
+        }
+        build_client_config(roots).map_err(|e| e.message)
+    });
+    match cached {
+        Ok(cfg) => Ok(cfg.clone()),
+        Err(msg) => Err(HttpError::new(ErrorKind::Tls, msg.clone())),
     }
-    Ok(roots)
 }
 
 /// The URL host without IPv6 brackets, trailing dot or case.
@@ -124,19 +159,7 @@ pub(super) async fn fetch(
         .or_else(|| addrs.first())
         .ok_or_else(|| HttpError::new(ErrorKind::Dns, "HTTP/3 DNS lookup returned no addresses"))?;
 
-    // Both ring and aws-lc can be enabled transitively by the HTTP and QUIC
-    // stacks. Never rely on rustls' process-global CryptoProvider inference.
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| HttpError::new(ErrorKind::Tls, "HTTP/3 TLS protocol configuration failed"))?
-    .with_root_certificates(roots(options)?)
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|_| HttpError::new(ErrorKind::Tls, "invalid QUIC TLS configuration"))?;
-    let client_config = quinn::ClientConfig::new(Arc::new(tls));
+    let client_config = client_config(options)?;
     let bind: SocketAddr = if addr.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -195,27 +218,30 @@ pub(super) async fn fetch(
             .map_err(|_| HttpError::new(ErrorKind::Transport, "HTTP/3 response failed"))?;
         headers_at = Some(Instant::now());
         let status = response.status().as_u16();
-        let mut response_headers = Vec::new();
+        let mut response_headers = Vec::with_capacity(response.headers().len());
         for (name, value) in response.headers() {
             response_headers.push((
                 name.as_str().to_owned(),
                 String::from_utf8_lossy(value.as_bytes()).into_owned(),
             ));
         }
-        response_headers.sort();
-        if response
+        response_headers.sort_unstable();
+        let content_length = response
             .headers()
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|v| v > options.max_body_bytes as u64)
-        {
+            .and_then(|v| v.parse::<u64>().ok());
+        if content_length.is_some_and(|v| v > options.max_body_bytes as u64) {
             return Err(HttpError::new(
                 ErrorKind::BodyTooLarge,
                 "HTTP/3 response exceeds body limit",
             ));
         }
-        let mut received = Vec::new();
+        let mut received = Vec::with_capacity(
+            content_length
+                .unwrap_or(0)
+                .min(options.max_body_bytes as u64) as usize,
+        );
         while let Some(mut chunk) = stream
             .recv_data()
             .await
