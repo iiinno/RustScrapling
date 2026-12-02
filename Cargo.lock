@@ -2475,6 +2475,7 @@ dependencies = [
  "libxml",
  "markup5ever 0.39.0",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]

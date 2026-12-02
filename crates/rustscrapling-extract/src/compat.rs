@@ -246,7 +246,7 @@ fn sanitized_dropped(dom: &Dom, page: NodeId) -> HashSet<NodeId> {
         if !node.is_element() {
             continue;
         }
-        if NOISE_TAGS.contains(&node.tag.as_str()) || (id != page && is_hidden_element(dom, id)) {
+        if NOISE_TAGS.contains(&node.tag.as_ref()) || (id != page && is_hidden_element(dom, id)) {
             dropped.insert(id);
         }
     }
@@ -327,7 +327,7 @@ fn hidden_or_noise(dom: &Dom, root: NodeId) -> HashSet<NodeId> {
         // are not rendered either, so their text (e.g. hidden prompt
         // injection) is dropped too. Upstream only drops hidden <slot>s.
         let hidden_attribute = id != root && dom.attr(id, "hidden").is_some();
-        if NOISE_TAGS.contains(&node.tag.as_str())
+        if NOISE_TAGS.contains(&node.tag.as_ref())
             || (id != root && is_hidden_element(dom, id))
             || hidden_attribute
         {
@@ -560,10 +560,10 @@ impl Renderer<'_> {
                     }
                 }
                 out.push('>');
-                if VOID_TAGS.contains(&node.tag.as_str()) {
+                if VOID_TAGS.contains(&node.tag.as_ref()) {
                     return;
                 }
-                let raw = matches!(node.tag.as_str(), "script" | "style");
+                let raw = matches!(node.tag.as_ref(), "script" | "style");
                 for &child in self.dom.children(id) {
                     self.write(child, out, raw);
                 }
@@ -627,7 +627,7 @@ impl Renderer<'_> {
     fn collect_text(&self, id: NodeId, parts: &mut Vec<String>) {
         let node = self.dom.node(id);
         if self.dropped.contains(&id)
-            || (node.kind == NodeKind::Element && TEXT_IGNORED_TAGS.contains(&node.tag.as_str()))
+            || (node.kind == NodeKind::Element && TEXT_IGNORED_TAGS.contains(&node.tag.as_ref()))
         {
             return;
         }

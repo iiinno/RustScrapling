@@ -16,7 +16,7 @@
 //! Appendix-A page; the raw walk keeps the whole parse inside the
 //! stage-1 budget.
 
-use crate::{Dom, NodeId};
+use crate::{intern_attr, intern_tag, AttrList, Dom, DomStr, NodeId};
 use libxml::bindings::{
     xmlAttr, xmlElementType, xmlElementType_XML_CDATA_SECTION_NODE,
     xmlElementType_XML_COMMENT_NODE, xmlElementType_XML_DOCUMENT_TYPE_NODE,
@@ -266,11 +266,7 @@ unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_co
     let node_type: xmlElementType = (*node_ptr).type_;
     if node_type == xmlElementType_XML_ELEMENT_NODE {
         let tag_cow = cstr_to_cow((*node_ptr).name as *const i8);
-        let tag = if tag_cow.bytes().any(|b| b.is_ascii_uppercase()) {
-            tag_cow.to_ascii_lowercase()
-        } else {
-            tag_cow.into_owned()
-        };
+        let tag = intern_tag(&tag_cow);
         let (attrs, valueless) = ordered_attrs(node_ptr);
         let id = dom.add_element_owned(parent, tag, attrs, valueless);
         let mut child = (*node_ptr).children;
@@ -304,10 +300,10 @@ unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_co
 /// Attributes in document order, read from the libxml2 `xmlAttr` chain.
 /// The safe wrapper only exposes attributes as a hash map, which would
 /// lose the order that adaptive fingerprints depend on (Plan section 9.2).
-unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (Vec<(String, String)>, u64) {
+unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (AttrList, u64) {
     let first_attr: *mut xmlAttr = (*node_ptr).properties;
     if first_attr.is_null() {
-        return (Vec::new(), 0);
+        return (AttrList::new(), 0);
     }
     let mut count = 0usize;
     let mut scan = first_attr;
@@ -315,21 +311,21 @@ unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (Vec<(String, String)>, u64) 
         count += 1;
         scan = (*scan).next;
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = AttrList::with_capacity(count);
     let mut valueless = 0u64;
     let mut attr = first_attr;
     while !attr.is_null() {
-        let name = cstr_to_cow((*attr).name as *const i8).into_owned();
+        let name = intern_attr(&cstr_to_cow((*attr).name as *const i8));
         let child = (*attr).children;
         let value = if child.is_null() {
             if out.len() < 64 {
                 valueless |= 1 << out.len();
             }
-            String::new()
+            DomStr::new()
         } else if (*child).next.is_null() {
-            cstr_to_cow((*child).content as *const i8).into_owned()
+            DomStr::from(cstr_to_cow((*child).content as *const i8))
         } else {
-            let mut v = String::new();
+            let mut v = DomStr::new();
             let mut c = child;
             while !c.is_null() {
                 if !(*c).content.is_null() {
@@ -392,7 +388,7 @@ mod tests {
             .descendants_or_self(dom.root)
             .into_iter()
             .filter(|&n| dom.node(n).is_element())
-            .map(|n| dom.node(n).tag.clone())
+            .map(|n| dom.node(n).tag.to_string())
             .collect();
         assert!(!tags.iter().any(|t| t == "tbody"), "tags: {:?}", tags);
         assert!(tags.iter().any(|t| t == "tr"), "tags: {:?}", tags);
@@ -410,7 +406,7 @@ mod tests {
             .nodes
             .iter()
             .filter(|n| n.kind == NodeKind::Text)
-            .map(|n| n.data.clone())
+            .map(|n| n.data.to_string())
             .collect();
         assert_eq!(texts, vec!["\n  ", "First", "\n  ", "Second", "\n"]);
     }
@@ -428,7 +424,7 @@ mod tests {
             .node(div)
             .attrs
             .iter()
-            .map(|(k, _)| k.as_str())
+            .map(|(k, _)| k.as_ref())
             .collect();
         assert_eq!(names, vec!["z", "a", "m"]);
     }

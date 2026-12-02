@@ -405,7 +405,7 @@ impl<'dom> Selector<'dom> {
                 .node(id)
                 .attrs
                 .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
+                .map(|(key, value)| (key.as_ref(), value.as_str())),
         )
     }
 

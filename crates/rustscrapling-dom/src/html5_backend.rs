@@ -8,7 +8,7 @@
 //! are removed before parsing (html5ever would replace them with
 //! U+FFFD). Whitespace text is kept, as in libxml2 and in browsers.
 
-use crate::{Dom, NodeId, NodeKind};
+use crate::{intern_attr, intern_tag, AttrList, Dom, DomStr, NodeId, NodeKind};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{parse_document, ParseOpts};
 use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, TreeSink};
@@ -115,11 +115,11 @@ impl ArenaSink {
         self.names.borrow_mut().register(id, name);
     }
 
-    fn attr_pairs(attrs: Vec<Attribute>) -> Vec<(String, String)> {
+    fn attr_pairs(attrs: Vec<Attribute>) -> AttrList {
         if attrs.is_empty() {
-            return Vec::new();
+            return AttrList::new();
         }
-        let mut out = Vec::with_capacity(attrs.len());
+        let mut out = AttrList::with_capacity(attrs.len());
         for a in attrs {
             let key = if let Some(prefix) = &a.name.prefix {
                 let prefix_str: &str = prefix;
@@ -128,13 +128,12 @@ impl ArenaSink {
                 s.push_str(prefix_str);
                 s.push(':');
                 s.push_str(local_str);
-                s
+                Cow::Owned(s)
             } else {
-                let local_str: &str = &a.name.local;
-                local_str.to_owned()
+                intern_attr(&a.name.local)
             };
             let val_str: &str = &a.value;
-            out.push((key, val_str.to_owned()));
+            out.push((key, DomStr::from_str_slice(val_str)));
         }
         out
     }
@@ -189,11 +188,7 @@ impl TreeSink for ArenaSink {
         let pairs = Self::attr_pairs(attrs);
         let local_str: &str = &name.local;
         let is_template = local_str == "template";
-        let tag = if local_str.bytes().any(|b| b.is_ascii_uppercase()) {
-            local_str.to_ascii_lowercase()
-        } else {
-            local_str.to_owned()
-        };
+        let tag = intern_tag(local_str);
         let mut dom = self.dom.borrow_mut();
         let id = dom.create_detached_element_owned(tag, pairs);
         if is_template {
@@ -217,7 +212,7 @@ impl TreeSink for ArenaSink {
             let id = dom.create_detached(NodeKind::Comment);
             if self.keep_comments {
                 let text_str: &str = &text;
-                dom.nodes[id as usize].data = text_str.to_owned();
+                dom.nodes[id as usize].data = DomStr::from_str_slice(text_str);
             }
             id
         };
@@ -234,7 +229,7 @@ impl TreeSink for ArenaSink {
             let id = dom.create_detached(NodeKind::Comment);
             if self.keep_comments {
                 let data_str: &str = &data;
-                dom.nodes[id as usize].data = data_str.to_owned();
+                dom.nodes[id as usize].data = DomStr::from_str_slice(data_str);
             }
             id
         };
@@ -346,7 +341,7 @@ mod tests {
             .descendants_or_self(dom.root)
             .into_iter()
             .filter(|&n| dom.node(n).is_element())
-            .map(|n| dom.node(n).tag.clone())
+            .map(|n| dom.node(n).tag.to_string())
             .collect();
         assert!(tags.iter().any(|t| t == "tbody"), "tags: {:?}", tags);
     }

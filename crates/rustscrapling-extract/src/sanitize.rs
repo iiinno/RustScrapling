@@ -41,7 +41,7 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
         return false;
     }
     if matches!(
-        node.tag.as_str(),
+        node.tag.as_ref(),
         "head"
             | "script"
             | "style"
@@ -78,7 +78,7 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
         && !dom
             .descendants_or_self(id)
             .into_iter()
-            .any(|descendant| matches!(dom.node(descendant).tag.as_str(), "article" | "main"))
+            .any(|descendant| matches!(dom.node(descendant).tag.as_ref(), "article" | "main"))
     {
         return true;
     }
@@ -241,7 +241,7 @@ pub(crate) fn visible_text(dom: &Dom, id: NodeId) -> String {
         for &child in dom.children(id) {
             walk(dom, child, out);
         }
-        if BLOCK_TAGS.contains(&node.tag.as_str()) {
+        if BLOCK_TAGS.contains(&node.tag.as_ref()) {
             out.push(' ');
         }
     }
@@ -269,7 +269,7 @@ pub(crate) fn plain_text(dom: &Dom, id: NodeId) -> String {
         for &child in dom.children(id) {
             walk(dom, child, out);
         }
-        if BLOCK_TAGS.contains(&node.tag.as_str()) {
+        if BLOCK_TAGS.contains(&node.tag.as_ref()) {
             out.push('\n');
         }
     }
@@ -355,7 +355,7 @@ pub(crate) fn sanitized_html(dom: &Dom, id: NodeId, page_url: Option<&str>) -> S
         }
         // Limit renderable tags to HTML prose/formatting so a malformed DOM
         // cannot smuggle SVG/XML, foreign content, or custom active elements.
-        let tag = node.tag.as_str();
+        let tag = node.tag.as_ref();
         let allowed = matches!(
             tag,
             "a" | "abbr"
@@ -425,9 +425,9 @@ pub(crate) fn sanitized_html(dom: &Dom, id: NodeId, page_url: Option<&str>) -> S
             out.push('<');
             out.push_str(tag);
             for (name, value) in &node.attrs {
-                let safe_value = match (tag, name.as_str()) {
+                let safe_value = match (tag, name.as_ref()) {
                     ("a", "href") | ("img", "src") => safe_url(value, page_url),
-                    ("img", "alt") | (_, "title") | (_, "lang") => Some(value.clone()),
+                    ("img", "alt") | (_, "title") | (_, "lang") => Some(value.to_string()),
                     _ => None,
                 };
                 if let Some(value) = safe_value {

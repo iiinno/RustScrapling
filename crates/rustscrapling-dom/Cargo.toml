@@ -9,6 +9,7 @@ encoding_rs = "0.8"
 html5ever = "0.39"
 libxml = "0.3.23"
 markup5ever = "0.39"
+smallvec = { workspace = true }
 
 [dev-dependencies]
 base64 = "0.22"

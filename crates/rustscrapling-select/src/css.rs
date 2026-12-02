@@ -319,13 +319,13 @@ fn matches_pseudo(dom: &Dom, el: NodeId, pseudo: &PseudoClass) -> bool {
         }
         PseudoClass::Enabled => {
             matches!(
-                dom.node(el).tag.as_str(),
+                dom.node(el).tag.as_ref(),
                 "button" | "input" | "select" | "textarea" | "optgroup" | "option"
             ) && dom.attr(el, "disabled").is_none()
         }
         PseudoClass::Disabled => {
             matches!(
-                dom.node(el).tag.as_str(),
+                dom.node(el).tag.as_ref(),
                 "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
             ) && dom.attr(el, "disabled").is_some()
         }
@@ -334,7 +334,7 @@ fn matches_pseudo(dom: &Dom, el: NodeId, pseudo: &PseudoClass) -> bool {
                 || (dom.node(el).tag == "option" && dom.attr(el, "selected").is_some())
         }
         PseudoClass::Link => {
-            matches!(dom.node(el).tag.as_str(), "a" | "area" | "link")
+            matches!(dom.node(el).tag.as_ref(), "a" | "area" | "link")
                 && dom.attr(el, "href").is_some()
         }
     }
