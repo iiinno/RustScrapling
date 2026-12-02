@@ -1,0 +1,97 @@
+{
+  "python_scrapling": {
+    "total_trials": 30,
+    "success_count": 15,
+    "success_rate": 0.5,
+    "p50_latency_ms": 231.4,
+    "p95_latency_ms": 242.32,
+    "mean_cpu_ms": 235.39,
+    "peak_rss_mib": 51.58,
+    "cost_per_successful_page": 3.9366,
+    "failure_reasons": {
+      "blocked_response": 3,
+      "challenge_page": 3,
+      "selector_mismatch": 6,
+      "timeout": 3
+    },
+    "extraction_f1": {
+      "article": 0.8294,
+      "ec": 0.6555,
+      "forum": 0.6483,
+      "docs": 0.7273,
+      "japanese": 0.8889,
+      "macro_avg": 0.7499
+    },
+    "crawl_150": {
+      "pages": 150,
+      "wall_ms": 610.53,
+      "cpu_ms": 433.37,
+      "peak_rss_mib": 54.47,
+      "pages_per_sec": 245.7
+    }
+  },
+  "rust_main": {
+    "total_trials": 30,
+    "success_count": 15,
+    "success_rate": 0.5,
+    "p50_latency_ms": 6.6,
+    "p95_latency_ms": 6.95,
+    "mean_cpu_ms": 5.6,
+    "peak_rss_mib": 21.73,
+    "cost_per_successful_page": 2.6529,
+    "failure_reasons": {
+      "blocked_response": 3,
+      "challenge_page": 3,
+      "connection_error": 3,
+      "selector_mismatch": 3,
+      "timeout": 3
+    },
+    "extraction_f1": {
+      "article": 1.0,
+      "ec": 1.0,
+      "forum": 1.0,
+      "docs": 1.0,
+      "japanese": 1.0,
+      "macro_avg": 1.0
+    },
+    "crawl_150": {
+      "pages": 150,
+      "wall_ms": 1045.95,
+      "cpu_ms": 40.45,
+      "peak_rss_mib": 21.98,
+      "pages_per_sec": 143.4
+    }
+  },
+  "rust_pre_pr9": {
+    "total_trials": 30,
+    "success_count": 15,
+    "success_rate": 0.5,
+    "p50_latency_ms": 5.68,
+    "p95_latency_ms": 6.66,
+    "mean_cpu_ms": 5.04,
+    "peak_rss_mib": 21.73,
+    "cost_per_successful_page": 2.6508,
+    "failure_reasons": {
+      "blocked_response": 3,
+      "challenge_page": 3,
+      "connection_error": 3,
+      "selector_mismatch": 3,
+      "timeout": 3
+    },
+    "extraction_f1": {
+      "article": 1.0,
+      "ec": 1.0,
+      "forum": 1.0,
+      "docs": 1.0,
+      "japanese": 1.0,
+      "macro_avg": 1.0
+    },
+    "crawl_150": {
+      "pages": 150,
+      "wall_ms": 1086.04,
+      "cpu_ms": 41.79,
+      "peak_rss_mib": 23.23,
+      "pages_per_sec": 138.1
+    }
+  }
+}
