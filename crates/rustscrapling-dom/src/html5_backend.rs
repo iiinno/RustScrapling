@@ -27,7 +27,7 @@ pub fn parse_html(input: &str, opts: &Html5Options) -> Result<Dom, String> {
     // NUL removal at the str level (NUL is one byte in UTF-8). The
     // input is already valid UTF-8, so feed it in one tendril instead
     // of the incremental from_utf8 path, which revalidates in chunks.
-    let cleaned: Cow<'_, str> = if input.contains('\0') {
+    let cleaned: Cow<'_, str> = if input.as_bytes().contains(&0) {
         Cow::Owned(input.chars().filter(|c| *c != '\0').collect())
     } else {
         Cow::Borrowed(input)
@@ -122,11 +122,19 @@ impl ArenaSink {
         let mut out = Vec::with_capacity(attrs.len());
         for a in attrs {
             let key = if let Some(prefix) = &a.name.prefix {
-                format!("{}:{}", prefix, a.name.local)
+                let prefix_str: &str = prefix;
+                let local_str: &str = &a.name.local;
+                let mut s = String::with_capacity(prefix_str.len() + 1 + local_str.len());
+                s.push_str(prefix_str);
+                s.push(':');
+                s.push_str(local_str);
+                s
             } else {
-                a.name.local.to_string()
+                let local_str: &str = &a.name.local;
+                local_str.to_owned()
             };
-            out.push((key, a.value.to_string()));
+            let val_str: &str = &a.value;
+            out.push((key, val_str.to_owned()));
         }
         out
     }
@@ -204,8 +212,15 @@ impl TreeSink for ArenaSink {
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
-        let id = self.dom.borrow_mut().create_detached(NodeKind::Comment);
-        self.dom.borrow_mut().nodes[id as usize].data = text.to_string();
+        let id = {
+            let mut dom = self.dom.borrow_mut();
+            let id = dom.create_detached(NodeKind::Comment);
+            if self.keep_comments {
+                let text_str: &str = &text;
+                dom.nodes[id as usize].data = text_str.to_owned();
+            }
+            id
+        };
         self.register_name(id, None);
         id
     }
@@ -214,8 +229,15 @@ impl TreeSink for ArenaSink {
         // The arena has no processing-instruction kind; compat mode
         // drops PIs too. A detached comment node stands in so the
         // handle stays valid.
-        let id = self.dom.borrow_mut().create_detached(NodeKind::Comment);
-        self.dom.borrow_mut().nodes[id as usize].data = data.to_string();
+        let id = {
+            let mut dom = self.dom.borrow_mut();
+            let id = dom.create_detached(NodeKind::Comment);
+            if self.keep_comments {
+                let data_str: &str = &data;
+                dom.nodes[id as usize].data = data_str.to_owned();
+            }
+            id
+        };
         self.register_name(id, None);
         id
     }
