@@ -28,7 +28,7 @@
 //! from [`SpiderLogger::new`], so a broken `logging_format` never silently
 //! loses records.
 
-use std::fmt::{Display, Formatter};
+use std::fmt::{Display, Formatter, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -108,13 +108,20 @@ impl SpiderLogLevel {
 
     /// Case-insensitive level name, with Python's `FATAL` alias.
     pub fn from_name(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "debug" => Some(Self::Debug),
-            "info" => Some(Self::Info),
-            "warning" => Some(Self::Warning),
-            "error" => Some(Self::Error),
-            "critical" | "fatal" => Some(Self::Critical),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("debug") {
+            Some(Self::Debug)
+        } else if trimmed.eq_ignore_ascii_case("info") {
+            Some(Self::Info)
+        } else if trimmed.eq_ignore_ascii_case("warning") {
+            Some(Self::Warning)
+        } else if trimmed.eq_ignore_ascii_case("error") {
+            Some(Self::Error)
+        } else if trimmed.eq_ignore_ascii_case("critical") || trimmed.eq_ignore_ascii_case("fatal")
+        {
+            Some(Self::Critical)
+        } else {
+            None
         }
     }
 }
@@ -369,12 +376,24 @@ fn format_date(pieces: &[DatePiece], at: SystemTime) -> String {
     for piece in pieces {
         match piece {
             DatePiece::Literal(text) => out.push_str(text),
-            DatePiece::Year => out.push_str(&format!("{year:04}")),
-            DatePiece::Month => out.push_str(&format!("{month:02}")),
-            DatePiece::Day => out.push_str(&format!("{day:02}")),
-            DatePiece::Hour => out.push_str(&format!("{hour:02}")),
-            DatePiece::Minute => out.push_str(&format!("{minute:02}")),
-            DatePiece::Second => out.push_str(&format!("{second:02}")),
+            DatePiece::Year => {
+                let _ = write!(out, "{year:04}");
+            }
+            DatePiece::Month => {
+                let _ = write!(out, "{month:02}");
+            }
+            DatePiece::Day => {
+                let _ = write!(out, "{day:02}");
+            }
+            DatePiece::Hour => {
+                let _ = write!(out, "{hour:02}");
+            }
+            DatePiece::Minute => {
+                let _ = write!(out, "{minute:02}");
+            }
+            DatePiece::Second => {
+                let _ = write!(out, "{second:02}");
+            }
         }
     }
     out

@@ -59,7 +59,7 @@ pub struct SchedulerSnapshot {
     pub seen: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct HeapKey {
     priority: i32,
     counter: i64,
@@ -151,7 +151,7 @@ impl Scheduler {
             counter: self.counter,
             ticket,
         };
-        self.heap.push(key.clone());
+        self.heap.push(key);
         let stored = Entry { key, queued: entry };
         self.pending.insert(ticket, stored);
         true
@@ -191,23 +191,20 @@ impl Scheduler {
     /// Snapshot in dequeue order, including in-flight requests. The result is a
     /// copy: mutating it cannot change the scheduler.
     pub fn snapshot(&self) -> SchedulerSnapshot {
-        let mut ordered: Vec<&Entry> = Vec::new();
-        for entry in self.pending.values() {
-            ordered.push(entry);
-        }
-        for entry in self.inflight.values() {
-            ordered.push(entry);
-        }
-        ordered.sort_by(|left, right| right.key.cmp(&left.key));
+        let total = self.pending.len() + self.inflight.len();
+        let mut ordered: Vec<&Entry> = Vec::with_capacity(total);
+        ordered.extend(self.pending.values());
+        ordered.extend(self.inflight.values());
+        ordered.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.key));
         let mut entries = Vec::with_capacity(ordered.len());
         for entry in ordered {
             entries.push(entry.queued.clone());
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::with_capacity(self.seen.len());
         for fingerprint in &self.seen {
             seen.push(fingerprint.clone());
         }
-        seen.sort();
+        seen.sort_unstable();
         SchedulerSnapshot { entries, seen }
     }
 
@@ -215,6 +212,9 @@ impl Scheduler {
     /// fingerprints are assigned so the saved dequeue order is preserved.
     pub fn restore(&mut self, snapshot: &SchedulerSnapshot) {
         self.seen = snapshot.seen.iter().cloned().collect();
+        self.seen.reserve(snapshot.entries.len());
+        self.pending.reserve(snapshot.entries.len());
+        self.heap.reserve(snapshot.entries.len());
         let step = match self.config.crawl_strategy {
             CrawlStrategy::Bfs => 1,
             CrawlStrategy::Dfs => -1,
@@ -234,7 +234,7 @@ impl Scheduler {
                 counter: self.counter,
                 ticket,
             };
-            self.heap.push(key.clone());
+            self.heap.push(key);
             let stored = Entry {
                 key,
                 queued: queued.clone(),

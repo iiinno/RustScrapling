@@ -148,24 +148,31 @@ fn write_entry(root: &Path, hash: &str, bytes: &[u8]) -> Result<(), String> {
     written
 }
 
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn is_cacheable(page: &FetchPage) -> bool {
     if !(200..300).contains(&page.status) || page.body.len() > MAX_BODY_BYTES {
         return false;
     }
-    let prefix = page
+    let end = page
         .body
-        .chars()
-        .take(8192)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    ![
-        "cf-chl-",
-        "challenge-platform",
-        "cf-turnstile",
-        "captcha challenge",
-    ]
-    .iter()
-    .any(|needle| prefix.contains(needle))
+        .char_indices()
+        .nth(8192)
+        .map_or(page.body.len(), |(idx, _)| idx);
+    let prefix = &page.body.as_bytes()[..end];
+    const CHALLENGE_MARKERS: [&[u8]; 4] = [
+        b"cf-chl-",
+        b"challenge-platform",
+        b"cf-turnstile",
+        b"captcha challenge",
+    ];
+    !CHALLENGE_MARKERS
+        .iter()
+        .any(|needle| contains_ascii_ignore_case(prefix, needle))
 }
 
 impl Fetcher for CachingFetcher {
@@ -173,9 +180,10 @@ impl Fetcher for CachingFetcher {
         Box::pin(async move {
             // robots.txt must be checked against the current site policy;
             // saved pages may be replayed but permission is never replayed.
-            let robots = url::Url::parse(url)
-                .ok()
-                .is_some_and(|parsed| parsed.path() == "/robots.txt");
+            let robots = url.contains("/robots.txt")
+                && url::Url::parse(url)
+                    .ok()
+                    .is_some_and(|parsed| parsed.path() == "/robots.txt");
             if robots {
                 return self.upstream.fetch(url).await;
             }
