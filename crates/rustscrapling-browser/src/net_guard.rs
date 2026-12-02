@@ -100,7 +100,7 @@ pub const RELAY_MAX_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How often a running relay re-checks its idle and lifetime budgets.
 const RELAY_POLL: Duration = Duration::from_secs(2);
 /// Buffer for one relay direction.
-const RELAY_BUFFER_BYTES: usize = 16 * 1024;
+const RELAY_BUFFER_BYTES: usize = 64 * 1024;
 /// Refused host names kept for the caller; a page cannot grow this without
 /// bound. The record is a sliding window over the newest refusals so that a
 /// flood of distinct names cannot hide the refusal that made a call fail.
@@ -332,15 +332,21 @@ impl NetGuard {
     /// proxy port could otherwise make the guard dial itself and hold the
     /// sockets open.
     pub async fn check(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-        let host = normalize_host(host);
+        let normalized_buf;
+        let host = if is_normalized_host(host) {
+            host
+        } else {
+            normalized_buf = normalize_host(host);
+            normalized_buf.as_str()
+        };
         if host.is_empty() {
             return Err("the request has no destination host".to_owned());
         }
-        let allowed = self.allowed_hosts.contains(&host);
+        let allowed = self.allowed_hosts.iter().any(|h| h == host);
         let addresses = match host.parse::<IpAddr>() {
             Ok(address) => vec![SocketAddr::new(address, port)],
             Err(_) => {
-                let addresses = self.resolver.resolve(&host, port).await?;
+                let addresses = self.resolver.resolve(host, port).await?;
                 if addresses.is_empty() {
                     return Err(format!("could not resolve {host}"));
                 }
@@ -367,7 +373,7 @@ impl NetGuard {
                 .iter()
                 .any(|address| self.policy.is_internal(address.ip()))
         {
-            self.record_blocked(&host);
+            self.record_blocked(host);
             return Err(format!(
                 "{host} is a loopback/private/internal address; this policy only reaches public destinations"
             ));
@@ -825,18 +831,28 @@ extern "C" {
 /// `127.0.0.1`, so an IPv6 peer cannot be one of its clients.
 #[cfg(target_os = "linux")]
 fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let SocketAddr::V4(peer) = peer else {
         return None;
     };
     let octets = peer.ip().octets();
-    let key = format!(
-        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
-        octets[3],
-        octets[2],
-        octets[1],
-        octets[0],
-        peer.port()
-    );
+    let port = peer.port();
+    let key_bytes = [
+        HEX[(octets[3] >> 4) as usize],
+        HEX[(octets[3] & 0x0f) as usize],
+        HEX[(octets[2] >> 4) as usize],
+        HEX[(octets[2] & 0x0f) as usize],
+        HEX[(octets[1] >> 4) as usize],
+        HEX[(octets[1] & 0x0f) as usize],
+        HEX[(octets[0] >> 4) as usize],
+        HEX[(octets[0] & 0x0f) as usize],
+        b':',
+        HEX[((port >> 12) & 0x0f) as usize],
+        HEX[((port >> 8) & 0x0f) as usize],
+        HEX[((port >> 4) & 0x0f) as usize],
+        HEX[(port & 0x0f) as usize],
+    ];
+    let key = std::str::from_utf8(&key_bytes).expect("ASCII hex");
     let table = match std::fs::read_to_string("/proc/net/tcp") {
         Ok(table) => table,
         Err(error) => {
@@ -844,19 +860,23 @@ fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
             return None;
         }
     };
+    let mut rows = 0usize;
     for line in table.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // sl, local_address, rem_address, st, tx_queue:rx_queue,
-        // tr:tm->when, retrnsmt, uid, ...
-        if fields.len() < 8 || fields[1] != key.as_str() {
+        rows += 1;
+        let mut fields = line.split_ascii_whitespace();
+        let Some(_sl) = fields.next() else { continue };
+        let Some(local_addr) = fields.next() else {
+            continue;
+        };
+        if local_addr != key {
             continue;
         }
-        return fields[7].parse().ok();
+        // Columns after local_address: 2=rem_address, 3=st, 4=tx:rx, 5=tr:tm, 6=retrnsmt, 7=uid
+        if let Some(uid_col) = fields.nth(5) {
+            return uid_col.parse().ok();
+        }
     }
-    eprintln!(
-        "net_guard: uid row not found for {key} among {} tcp rows",
-        table.lines().count().saturating_sub(1)
-    );
+    eprintln!("net_guard: uid row not found for {key} among {rows} tcp rows");
     None
 }
 
@@ -865,6 +885,16 @@ fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
 /// The HTTP layer compares allowlists through
 /// `rustscrapling_http::normalize_host`; this is the same rule, kept here
 /// because the browser crate cannot depend on that crate (D-027).
+fn is_normalized_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('[')
+        && !host.ends_with(']')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|b| !b.is_ascii_uppercase() && !b.is_ascii_whitespace())
+}
+
 fn normalize_host(host: &str) -> String {
     let host = host.trim().trim_end_matches('.');
     let host = host.strip_prefix('[').unwrap_or(host);
@@ -928,9 +958,9 @@ fn rewrite_head(head: &[u8], method: &str, origin_form: &str) -> Vec<u8> {
             .iter()
             .position(|byte| *byte == b':')
             .unwrap_or(line.len());
-        let name = String::from_utf8_lossy(&line[..name_end]);
-        if name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
+        let name = &line[..name_end];
+        if name.eq_ignore_ascii_case(b"proxy-connection")
+            || name.eq_ignore_ascii_case(b"proxy-authorization")
         {
             continue;
         }
@@ -1086,9 +1116,9 @@ where
         if write.write_all(&buffer[..count]).await.is_err() {
             return;
         }
-        let _ = write.flush().await;
         activity.fetch_add(count as u64, Ordering::Relaxed);
     }
+    let _ = write.flush().await;
     let _ = write.shutdown().await;
 }
 
