@@ -11,6 +11,7 @@ mod install;
 mod logging;
 mod network;
 mod open_browser;
+mod research;
 mod sessions;
 mod shell;
 
@@ -19,7 +20,7 @@ use std::process::ExitCode;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use rustscrapling_adaptive::{
-    append_audit_log, find_similar, relocate, relocate_with_report, RelocateAuditEntry,
+    append_audit_log, find_similar, relocate_with_report, RelocateAuditEntry,
     RelocateDecision, SqliteStorage,
 };
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
@@ -239,9 +240,11 @@ enum Command {
     },
     /// Follow links according to a bounded TOML crawler specification.
     Crawl(crawler::CrawlArgs),
-    /// Deterministically replay provenance extraction from a saved WARC archive.
+    /// Search via RustXNG/SearXNG or pluggable provider, fetch concurrently, deduplicate, and emit cited Markdown/JSONL.
+    Research(research::ResearchArgs),
+    /// Deterministically replay provenance extraction from a saved WARC/1.1 (.warc / .warc.gz) archive.
     Replay {
-        /// Path to the WARC/1.1 archive file.
+        /// Path to the WARC/1.1 archive file (.warc or .warc.gz).
         warc: std::path::PathBuf,
         /// Optional research query for BM25 paragraph ranking.
         #[arg(long)]
@@ -249,6 +252,11 @@ enum Command {
         /// Output format: "md" (numbered footnotes) or "jsonl" (one block per line).
         #[arg(long, default_value = "md")]
         format: String,
+    },
+    /// Inspect, export, or import persistent domain-level acquisition tier learning statistics (§4.3).
+    Learning {
+        #[command(subcommand)]
+        action: LearningAction,
     },
     /// Generate stable CSS and XPath selectors for an element.
     SelectorGen {
@@ -321,6 +329,12 @@ enum Command {
         /// Page URL (separates adaptive storage by domain).
         #[arg(long)]
         url: Option<String>,
+        /// Minimum calibrated confidence in [0.0, 1.0] when --adaptive relocates an element.
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+        /// Optional JSONL audit log file path for recording adaptive relocation decisions.
+        #[arg(long)]
+        audit_log: Option<std::path::PathBuf>,
     },
     /// Find elements similar to the one matched by --css/--xpath.
     Similar {
@@ -386,6 +400,28 @@ enum Command {
         report: bool,
         #[command(flatten)]
         output: OutputOptions,
+    },
+}
+
+#[derive(Subcommand)]
+enum LearningAction {
+    /// Export domain-only tier learning statistics as portable JSON (no URLs or bodies).
+    Export {
+        #[arg(long, default_value = "rustscrapling_learning.db")]
+        db: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import domain-only tier learning statistics from JSON into the local SQLite store.
+    Import {
+        #[arg(long, default_value = "rustscrapling_learning.db")]
+        db: PathBuf,
+        file: PathBuf,
+    },
+    /// Show learned per-domain tier statistics from the local SQLite store.
+    Stats {
+        #[arg(long, default_value = "rustscrapling_learning.db")]
+        db: PathBuf,
     },
 }
 
@@ -585,6 +621,7 @@ fn run() -> Result<(), String> {
         Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
+        Command::Research(args) => research::run(args),
         Command::Replay { warc, query, format } => {
             let docs = rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref())?;
             for doc in docs {
@@ -596,6 +633,32 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Learning { action } => match action {
+            LearningAction::Export { db, out } => {
+                let store = rustscrapling_fetch::LearningStore::open(&db)?;
+                let json = store.export_json()?;
+                if let Some(path) = out {
+                    std::fs::write(&path, &json)
+                        .map_err(|e| format!("writing {}: {e}", path.display()))?;
+                } else {
+                    println!("{json}");
+                }
+                Ok(())
+            }
+            LearningAction::Import { db, file } => {
+                let raw = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("reading {}: {e}", file.display()))?;
+                let store = rustscrapling_fetch::LearningStore::open(&db)?;
+                let count = store.import_json(&raw)?;
+                println!("{}", json!({"schema_version": 1, "imported_records": count}));
+                Ok(())
+            }
+            LearningAction::Stats { db } => {
+                let store = rustscrapling_fetch::LearningStore::open(&db)?;
+                println!("{}", store.export_json()?);
+                Ok(())
+            }
+        },
         Command::SelectorGen {
             target,
             css: css_expr,
@@ -683,6 +746,8 @@ fn run() -> Result<(), String> {
             percentage,
             storage_file,
             url,
+            min_confidence,
+            audit_log,
         } => {
             let parser = if compat { "compat" } else { parser.as_str() };
             let dom = load_dom(&target, parser)?;
@@ -747,7 +812,24 @@ fn run() -> Result<(), String> {
                         .retrieve(id)
                         .map_err(|e| format!("retrieving from storage: {e}"))?
                     {
-                        results = relocate(&dom, root, &dict, percentage);
+                        let rep = relocate_with_report(&dom, root, &dict, percentage, 5, min_confidence);
+                        if let Some(log_path) = audit_log.as_deref() {
+                            let entry = RelocateAuditEntry {
+                                timestamp_unix_ms: RelocateAuditEntry::now_unix_ms(),
+                                target_id: id.clone(),
+                                url: url.clone(),
+                                decision: rep.decision,
+                                threshold_percentage: rep.threshold_percentage,
+                                min_confidence: rep.min_confidence,
+                                abstain_reason: rep.abstain_reason.clone(),
+                                selected_paths: rep.selected.iter().map(|c| c.element_path.clone()).collect(),
+                                top_k: rep.top_k.clone(),
+                            };
+                            append_audit_log(log_path, &entry)?;
+                        }
+                        if rep.decision == RelocateDecision::Adopted {
+                            results = rep.selected.iter().map(|c| c.node_id).collect();
+                        }
                     }
                 }
                 if auto_save {
