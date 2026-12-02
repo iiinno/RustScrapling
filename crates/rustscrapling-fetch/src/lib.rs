@@ -23,10 +23,16 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod handoff;
 pub mod learning;
+pub mod plugins;
 pub mod response;
+pub mod vault;
 
+pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
+pub use plugins::{PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse, PLUGIN_CONTRACT_VERSION};
+pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
@@ -345,6 +351,30 @@ impl Fetcher {
         if let Some(db_path) = &self.learning_db {
             if let Ok(store) = LearningStore::open(db_path) {
                 let _ = store.import_all(export);
+            }
+        }
+    }
+    /// Execute an HTTP fetch using a browser `SessionHandoff` and record handoff
+    /// success/failure in per-domain tier learning (§5.4 + §4.3).
+    pub async fn fetch_with_handoff(
+        &self,
+        mut request: HttpRequest,
+        handoff: &SessionHandoff,
+    ) -> Result<FetchResponse, FetchError> {
+        let _ = handoff.apply_to_http_request(&mut request);
+        let url = request.url.clone();
+        match self.fetch(request, FetchTier::Http).await {
+            Ok(resp) if resp.success() => {
+                self.record_handoff_outcome(&url, true).await;
+                Ok(resp)
+            }
+            Ok(resp) => {
+                self.record_handoff_outcome(&url, false).await;
+                Ok(resp)
+            }
+            Err(err) => {
+                self.record_handoff_outcome(&url, false).await;
+                Err(err)
             }
         }
     }

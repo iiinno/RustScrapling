@@ -17,3 +17,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["sync", "macros", "rt", "net", "io-util"] }
 url = { workspace = true }
+ring = "0.17"
+base64 = "0.23"
+zeroize = "1"
