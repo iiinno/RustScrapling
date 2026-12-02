@@ -3554,15 +3554,24 @@ pub fn ad_domains() -> &'static [&'static str] {
 /// upper case are normalised the way [`crate::BrowserPage::set_blocked_domains`]
 /// accepts them, and the result is sorted so the command payload is stable.
 pub fn resolve_blocked_domains(blocked: Option<&[String]>, block_ads: bool) -> Vec<String> {
+    let extra: Vec<String> = blocked
+        .into_iter()
+        .flatten()
+        .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if !block_ads {
+        let mut out = extra;
+        out.sort();
+        out.dedup();
+        return out;
+    }
+    if extra.is_empty() {
+        // AD_DOMAINS is already sorted and deduplicated.
+        return AD_DOMAINS.iter().map(|&d| d.to_owned()).collect();
+    }
     let mut domains = BTreeSet::new();
-    if block_ads {
-        domains.extend(AD_DOMAINS.iter().map(|domain| (*domain).to_owned()));
-    }
-    for domain in blocked.into_iter().flatten() {
-        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-        if !domain.is_empty() {
-            domains.insert(domain);
-        }
-    }
+    domains.extend(AD_DOMAINS.iter().map(|&d| d.to_owned()));
+    domains.extend(extra);
     domains.into_iter().collect()
 }

@@ -1990,20 +1990,14 @@ where
         return Vec::new();
     };
     // HTML's first <base href> inside <head> sets relative-link resolution.
-    // Keep the same safety checks as ordinary fetched and discovered URLs.
-    let base = dom
-        .descendants_or_self(dom.root)
-        .into_iter()
-        .find(|&id| {
-            dom.node(id).tag == "base"
-                && dom.attr(id, "href").is_some()
-                && dom.ancestors(id).iter().any(|&a| dom.node(a).tag == "head")
-        })
-        .and_then(|id| base.join(dom.attr(id, "href")?).ok())
+    // Keep the same safety checks as ordinary fetched and discovered URLs,
+    // and reuse the already-parsed DOM instead of parsing HTML a second time.
+    let base = find_head_base_href(&dom)
+        .and_then(|href| base.join(href).ok())
         .filter(|url| valid_url(url.as_str()).is_ok())
         .unwrap_or(base);
     extractor
-        .extract_limited(base.as_str(), html, limit, |candidate| {
+        .extract_limited_from_dom(&base, &dom, limit, |candidate| {
             valid_url(candidate).is_ok() && eligible(candidate)
         })
         .unwrap_or_default()
@@ -3167,6 +3161,32 @@ where
     summary.visited = visited.len();
     summary.remaining = scheduler.len().saturating_add(inflight.len());
     Ok(summary)
+}
+
+fn find_head_base_href(dom: &rustscrapling_dom::Dom) -> Option<&str> {
+    fn walk(
+        dom: &rustscrapling_dom::Dom,
+        id: rustscrapling_dom::NodeId,
+        in_head: bool,
+    ) -> Option<&str> {
+        let node = dom.node(id);
+        let now_in_head = in_head || (node.is_element() && node.tag == "head");
+        if in_head && node.is_element() && node.tag == "base" {
+            if let Some(href) = dom.attr(id, "href") {
+                return Some(href);
+            }
+        }
+        for &child in &node.children {
+            let cnode = dom.node(child);
+            if cnode.is_element() || cnode.kind == rustscrapling_dom::NodeKind::Document {
+                if let Some(found) = walk(dom, child, now_in_head) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(dom, dom.root, false)
 }
 
 #[cfg(test)]

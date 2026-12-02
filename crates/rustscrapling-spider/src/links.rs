@@ -272,7 +272,7 @@ impl LinkExtractor {
         base_url: &str,
         html: &str,
         limit: usize,
-        mut eligible: F,
+        eligible: F,
     ) -> Result<Vec<String>, SpiderFetchError>
     where
         F: FnMut(&str) -> bool,
@@ -284,34 +284,7 @@ impl LinkExtractor {
             .map_err(|_| SpiderFetchError::InvalidRequest("invalid response URL"))?;
         let dom = parse_html(html, &Html5Options::default())
             .map_err(|_| SpiderFetchError::InvalidRequest("invalid HTML document"))?;
-        let scopes = self.scopes(&dom)?;
-        let mut seen = HashSet::new();
-        let mut links = Vec::new();
-        for scope in scopes {
-            for node in dom.descendants_or_self(scope) {
-                if !self.tags.iter().any(|tag| tag == &dom.node(node).tag) {
-                    continue;
-                }
-                for attr in &self.attrs {
-                    let Some(value) = dom.attr(node, attr) else {
-                        continue;
-                    };
-                    let Some(url) = self.normalize(&base, value) else {
-                        continue;
-                    };
-                    if !self.passes(&url) || !eligible(&url) {
-                        continue;
-                    }
-                    if seen.insert(url.clone()) {
-                        links.push(url);
-                        if links.len() == limit {
-                            return Ok(links);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(links)
+        self.extract_limited_from_dom(&base, &dom, limit, eligible)
     }
 
     /// Search scopes, as upstream `LinkExtractor.extract`: the whole document
@@ -420,4 +393,69 @@ impl LinkExtractor {
             .iter()
             .any(|domain| host_matches(&host, domain))
     }
+
+    /// Extract links directly from an already-parsed DOM without reparsing HTML
+    /// or allocating an intermediate `descendants_or_self` Vec.
+    pub(crate) fn extract_limited_from_dom<F>(
+        &self,
+        base: &Url,
+        dom: &Dom,
+        limit: usize,
+        mut eligible: F,
+    ) -> Result<Vec<String>, SpiderFetchError>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let scopes = self.scopes(dom)?;
+        let mut seen = HashSet::new();
+        let mut links = Vec::new();
+        for scope in scopes {
+            let flow = walk_dom_links(dom, scope, &mut |node| {
+                let node_ref = dom.node(node);
+                if !node_ref.is_element() || !self.tags.iter().any(|tag| tag == &node_ref.tag) {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                for attr in &self.attrs {
+                    let Some(value) = dom.attr(node, attr) else {
+                        continue;
+                    };
+                    let Some(url) = self.normalize(base, value) else {
+                        continue;
+                    };
+                    if !self.passes(&url) || !eligible(&url) {
+                        continue;
+                    }
+                    if seen.insert(url.clone()) {
+                        links.push(url);
+                        if links.len() == limit {
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if flow.is_break() {
+                break;
+            }
+        }
+        Ok(links)
+    }
+}
+
+fn walk_dom_links(
+    dom: &Dom,
+    id: NodeId,
+    visit: &mut impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    visit(id)?;
+    for &child in dom.children(id) {
+        let node = dom.node(child);
+        if node.is_element() || node.kind == rustscrapling_dom::NodeKind::Document {
+            walk_dom_links(dom, child, visit)?;
+        }
+    }
+    std::ops::ControlFlow::Continue(())
 }
