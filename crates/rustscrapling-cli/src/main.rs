@@ -236,6 +236,17 @@ enum Command {
     },
     /// Follow links according to a bounded TOML crawler specification.
     Crawl(crawler::CrawlArgs),
+    /// Deterministically replay provenance extraction from a saved WARC archive.
+    Replay {
+        /// Path to the WARC/1.1 archive file.
+        warc: std::path::PathBuf,
+        /// Optional research query for BM25 paragraph ranking.
+        #[arg(long)]
+        query: Option<String>,
+        /// Output format: "md" (numbered footnotes) or "jsonl" (one block per line).
+        #[arg(long, default_value = "md")]
+        format: String,
+    },
     /// Generate stable CSS and XPath selectors for an element.
     SelectorGen {
         target: String,
@@ -559,6 +570,17 @@ fn run() -> Result<(), String> {
         Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
+        Command::Replay { warc, query, format } => {
+            let docs = rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref())?;
+            for doc in docs {
+                if format == "jsonl" {
+                    print!("{}", doc.to_jsonl()?);
+                } else {
+                    println!("{}", doc.to_footnote_markdown());
+                }
+            }
+            Ok(())
+        }
         Command::SelectorGen {
             target,
             css: css_expr,

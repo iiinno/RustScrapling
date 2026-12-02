@@ -6,12 +6,16 @@
 //! determine whether visible article prose is an instruction to an LLM.
 
 pub mod compat;
+pub mod provenance;
+pub mod warc;
 mod markdownify;
 mod metadata;
 mod rank;
 mod sanitize;
 
 pub use metadata::Metadata;
+pub use provenance::{deterministic_hash, extract_with_provenance, ProvenanceBlock, ProvenanceDocument, ProvenanceMeta};
+pub use warc::{append_warc_response, read_warc_responses, replay_warc_provenance, WarcRecord};
 pub use rank::{rank_paragraphs, RankedParagraph};
 
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
