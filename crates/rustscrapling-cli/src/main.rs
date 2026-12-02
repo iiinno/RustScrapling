@@ -240,6 +240,25 @@ enum Command {
     },
     /// Follow links according to a bounded TOML crawler specification.
     Crawl(crawler::CrawlArgs),
+    /// Emit version-matched AI agent skill definition (SKILL.md) bundled with this binary (§7).
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
+    /// Firecrawl v1 /scrape-compatible JSON output adapter (§7).
+    Scrape {
+        /// Target URL to scrape.
+        url: String,
+        /// Return main content markdown only (default true).
+        #[arg(long, default_value_t = true)]
+        only_main_content: bool,
+        /// Direct HTTP without environment proxies.
+        #[arg(long)]
+        direct: bool,
+        /// Request timeout in seconds.
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+    },
     /// Search via RustXNG/SearXNG or pluggable provider, fetch concurrently, deduplicate, and emit cited Markdown/JSONL.
     Research(research::ResearchArgs),
     /// Deterministically replay provenance extraction from a saved WARC/1.1 (.warc / .warc.gz) archive.
@@ -468,6 +487,12 @@ enum PluginAction {
 }
 
 #[derive(Subcommand)]
+enum SkillsAction {
+    /// Print the version-matched SKILL.md for AI coding agents.
+    Get,
+}
+
+#[derive(Subcommand)]
 enum LearningAction {
     /// Export domain-only tier learning statistics as portable JSON (no URLs or bodies).
     Export {
@@ -685,6 +710,71 @@ fn run() -> Result<(), String> {
         Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
+        Command::Skills { action } => match action {
+            SkillsAction::Get => {
+                let ver = env!("CARGO_PKG_VERSION");
+                println!(
+                    "---\nname: rustscrapling\nversion: {ver}\ndescription: High-performance Rust web acquisition, provenance extraction, adaptive relocation, and RustXNG research CLI.\n---\n\n# RustScrapling CLI (v{ver})\n\n## Core Acquisition & Extraction\n- `rustscrapling get <URL> --format md|json`\n- `rustscrapling auto <URL>`\n- `rustscrapling scrape <URL>` (Firecrawl v1 `/scrape` compatible JSON)\n- `rustscrapling crawl <spec.toml> --warc <out.warc.gz>`\n\n## Provenance, Replay & RustXNG Research\n- `rustscrapling research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n- `rustscrapling replay <file.warc.gz> --format md|jsonl`\n\n## Adaptive Selection & Calibration\n- `rustscrapling select <HTML> --css <SEL> --id <ID> --auto-save`\n- `rustscrapling relocate <HTML> --id <ID> --report --min-confidence 0.5 --audit-log audit.jsonl`\n\n## Tier Learning, Vault & Plugins\n- `rustscrapling learning export|import|stats`\n- `rustscrapling vault set|list|delete`\n- `rustscrapling plugin list|run`\n- `rustscrapling mcp`"
+                );
+                Ok(())
+            }
+        },
+        Command::Scrape {
+            url,
+            only_main_content,
+            direct,
+            timeout,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("creating runtime: {e}"))?;
+            rt.block_on(async move {
+                let http = rustscrapling_http::HttpClient::new(rustscrapling_http::HttpOptions {
+                    direct,
+                    timeout: std::time::Duration::from_secs(timeout),
+                    ..Default::default()
+                })
+                .map_err(|e| format!("http init: {e}"))?;
+                let resp = http
+                    .get(url.clone())
+                    .await
+                    .map_err(|e| format!("scrape failed: {e}"))?;
+                let html = String::from_utf8_lossy(&resp.body);
+                let extracted = rustscrapling_extract::extract(
+                    &html,
+                    rustscrapling_extract::ExtractOptions {
+                        page_url: Some(&resp.final_url),
+                        query: None,
+                    },
+                )?;
+                let md = if only_main_content {
+                    extracted.markdown
+                } else {
+                    rustscrapling_extract::markdown(&html)?
+                };
+                let payload = json!({
+                    "success": (200..300).contains(&resp.status),
+                    "data": {
+                        "markdown": md,
+                        "html": extracted.html,
+                        "metadata": {
+                            "title": extracted.metadata.title,
+                            "description": extracted.metadata.description,
+                            "author": extracted.metadata.author,
+                            "sourceURL": resp.final_url,
+                            "statusCode": resp.status,
+                        }
+                    }
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| format!("serializing scrape JSON: {e}"))?
+                );
+                Ok(())
+            })
+        },
         Command::Research(args) => research::run(args),
         Command::Replay { warc, query, format } => {
             let docs = rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref())?;
