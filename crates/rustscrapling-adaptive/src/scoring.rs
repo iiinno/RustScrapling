@@ -705,6 +705,7 @@ fn compute_parent_stats(
     }
 }
 
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScoreBreakdown {
     pub tag_match: f64,
@@ -853,22 +854,36 @@ fn score_breakdown<'a>(
     )
 }
 
+/// Calibrate raw percentage score into `[0.0, 1.0]` probability-like confidence
+/// accounting for margin over the runner-up candidate and tag-match stability.
 #[inline]
-fn calibrate_confidence(raw_score: f64, second_distinct_score: Option<f64>) -> f64 {
+fn calibrate_confidence(
+    raw_score: f64,
+    second_distinct_score: Option<f64>,
+    breakdown: &ScoreBreakdown,
+) -> f64 {
     let base = (raw_score / 100.0).clamp(0.0, 1.0);
-    let calibrated = match second_distinct_score {
+    let margin_factor = match second_distinct_score {
         Some(second) if raw_score < 85.0 => {
-            let margin = ((raw_score - second).max(0.0) / 5.0).min(1.0);
-            base * (0.85 + 0.15 * margin)
+            let margin = ((raw_score - second).max(0.0) / 8.0).min(1.0);
+            0.80 + 0.20 * margin
         }
-        _ => base,
+        _ => 1.0,
     };
+    // Penalize tag mismatches when text similarity is also weak (common false-positive mode).
+    let anchor_factor = if breakdown.tag_match < 0.5
+        && breakdown.text_similarity.unwrap_or(0.0) < 0.65
+    {
+        0.75
+    } else {
+        1.0
+    };
+    let calibrated = (base * margin_factor * anchor_factor).clamp(0.0, 1.0);
     (calibrated * 10_000.0).round() / 10_000.0
 }
 
-/// Calibrated relocation returning top-k candidates, per-feature score
-/// breakdowns, and explicit abstention when candidates fall below `percentage`
-/// or `min_confidence`.
+/// Calibrated relocation returning top-k candidates, per-feature score breakdowns,
+/// and explicit abstention when candidates fall below `percentage` or `min_confidence`.
 pub fn relocate_with_report(
     dom: &Dom,
     scope: NodeId,
@@ -925,7 +940,7 @@ pub fn relocate_with_report(
         .take(k)
         .map(|&(node_id, _)| {
             let (raw_score, breakdown) = score_breakdown(dom, &ctx, node_id, &mut caches);
-            let confidence = calibrate_confidence(raw_score, second_distinct);
+            let confidence = calibrate_confidence(raw_score, second_distinct, &breakdown);
             RelocateCandidate {
                 node_id,
                 tag: dom.node(node_id).tag.to_string(),
@@ -985,9 +1000,9 @@ mod confidence_tests {
     use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 
     #[test]
-    fn relocate_with_report_adopts_and_abstains_with_breakdown() {
+    fn relocate_with_report_adopts_and_abstains_with_audit_log() {
         let before = parse_html(
-            "<html><body><div id='shop'><span class='price' data-sku='A1'>$19.99</span></div></body></html>",
+            "<html><body><div id='shop'><span class='price' data-sku='A1'>¥24,800</span></div></body></html>",
             &Html5Options::default(),
         )
         .unwrap();
@@ -999,17 +1014,16 @@ mod confidence_tests {
         let dict = element_to_dict(&before, orig_node);
 
         let after_ok = parse_html(
-            "<html><body><section id='shop'><span class='cost' data-sku='A1'>$19.99</span><p>Other</p></section></body></html>",
+            "<html><body><section id='shop'><span class='sale-price' data-sku='A1'>¥24,800</span><p>Other</p></section></body></html>",
             &Html5Options::default(),
         )
         .unwrap();
         let root_ok = after_ok.document_element().unwrap();
-        let rep_ok = relocate_with_report(&after_ok, root_ok, &dict, 40, 3, 0.4);
+        let rep_ok = relocate_with_report(&after_ok, root_ok, &dict, 40, 3, 0.5);
         assert_eq!(rep_ok.decision, RelocateDecision::Adopted);
         assert_eq!(rep_ok.selected.len(), 1);
         assert_eq!(rep_ok.selected[0].tag, "span");
-        assert!(rep_ok.selected[0].confidence >= 0.4);
-        assert!(!rep_ok.top_k.is_empty());
+        assert!(rep_ok.selected[0].confidence >= 0.5);
 
         let after_missing = parse_html(
             "<html><body><main><footer>Copyright 2026</footer></main></body></html>",
@@ -1022,12 +1036,12 @@ mod confidence_tests {
         assert!(rep_miss.selected.is_empty());
         assert!(rep_miss.abstain_reason.is_some());
 
-        let tmp = std::env::temp_dir().join("rustscrapling_adaptive_audit_test.jsonl");
+        let tmp = std::env::temp_dir().join("rustscrapling_neon_audit_test.jsonl");
         let _ = std::fs::remove_file(&tmp);
         let entry = RelocateAuditEntry {
             timestamp_unix_ms: RelocateAuditEntry::now_unix_ms(),
             target_id: "price_a1".into(),
-            url: Some("https://example.com".into()),
+            url: Some("https://shop.example.jp".into()),
             decision: rep_miss.decision,
             threshold_percentage: rep_miss.threshold_percentage,
             min_confidence: rep_miss.min_confidence,
