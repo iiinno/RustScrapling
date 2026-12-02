@@ -1881,9 +1881,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2448,6 +2448,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "url",
  "zip",
 ]
 
@@ -2482,12 +2483,14 @@ dependencies = [
 name = "rustscrapling-extract"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "htmd",
  "regex",
  "rustscrapling-dom",
  "rustscrapling-select",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "url",
 ]
 
@@ -2495,8 +2498,11 @@ dependencies = [
 name = "rustscrapling-fetch"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "encoding_rs",
  "regex",
+ "ring",
+ "rusqlite",
  "rustscrapling-adaptive",
  "rustscrapling-dom",
  "rustscrapling-extract",
@@ -2506,6 +2512,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
