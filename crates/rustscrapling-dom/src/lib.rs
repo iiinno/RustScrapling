@@ -365,6 +365,57 @@ impl Dom {
         parts.reverse();
         format!("/{}", parts.join("/"))
     }
+
+    /// Create a DOM with preallocated node storage to reduce reallocations during parsing.
+    pub fn with_capacity(node_capacity: usize) -> Self {
+        let mut dom = Dom {
+            nodes: Vec::with_capacity(node_capacity.max(1)),
+            root: 0,
+        };
+        dom.root = dom.push(Node::new(NodeKind::Document));
+        dom
+    }
+
+    pub(crate) fn add_element_owned(
+        &mut self,
+        parent: NodeId,
+        tag: String,
+        attrs: Vec<(String, String)>,
+        valueless_attrs: u64,
+    ) -> NodeId {
+        let mut node = Node::new(NodeKind::Element);
+        node.tag = tag;
+        node.attrs = attrs;
+        node.valueless_attrs = valueless_attrs;
+        self.append_child(parent, node)
+    }
+
+    pub(crate) fn create_detached_element_owned(
+        &mut self,
+        tag: String,
+        attrs: Vec<(String, String)>,
+    ) -> NodeId {
+        let mut node = Node::new(NodeKind::Element);
+        node.tag = tag;
+        node.attrs = attrs;
+        self.push(node)
+    }
+
+    pub(crate) fn add_text_cow(
+        &mut self,
+        parent: NodeId,
+        data: std::borrow::Cow<'_, str>,
+    ) -> NodeId {
+        if let Some(&last) = self.nodes[parent as usize].children.last() {
+            if self.nodes[last as usize].kind == NodeKind::Text {
+                self.nodes[last as usize].data.push_str(&data);
+                return last;
+            }
+        }
+        let mut node = Node::new(NodeKind::Text);
+        node.data = data.into_owned();
+        self.append_child(parent, node)
+    }
 }
 
 #[cfg(test)]

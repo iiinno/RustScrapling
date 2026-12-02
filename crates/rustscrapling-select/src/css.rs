@@ -99,42 +99,46 @@ pub fn css(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<Selection>> {
 pub(crate) fn select_nodes(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<SelectionNode>> {
     let (groups, pseudo) = parse(selector)?;
     let mut out: Vec<SelectionNode> = Vec::new();
-    let mut seen: Vec<NodeId> = Vec::new();
-    for cand in candidates(dom, scope) {
+    // Pre-order traversal visits each element in the tree at most once, and the
+    // inner `break` emits each matching element at most once, so no O(n^2) `seen`
+    // dedup vector or intermediate `candidates` Vec is needed.
+    walk_elements(dom, scope, &mut |cand| {
         for g in &groups {
             if matches_complex(dom, cand, g) {
-                if !seen.contains(&cand) {
-                    seen.push(cand);
-                    match &pseudo {
-                        None => out.push(SelectionNode::Node(cand)),
-                        Some(Pseudo::Text) => {
-                            for &child in dom.children(cand) {
-                                if dom.node(child).kind == NodeKind::Text {
-                                    out.push(SelectionNode::Node(child));
-                                }
+                match &pseudo {
+                    None => out.push(SelectionNode::Node(cand)),
+                    Some(Pseudo::Text) => {
+                        for &child in dom.children(cand) {
+                            if dom.node(child).kind == NodeKind::Text {
+                                out.push(SelectionNode::Node(child));
                             }
                         }
-                        Some(Pseudo::Attr(name)) => {
-                            if dom.attr(cand, name).is_some() {
-                                out.push(SelectionNode::Attribute(cand, name.clone()));
-                            }
+                    }
+                    Some(Pseudo::Attr(name)) => {
+                        if dom.attr(cand, name).is_some() {
+                            out.push(SelectionNode::Attribute(cand, name.clone()));
                         }
                     }
                 }
                 break;
             }
         }
-    }
+    });
     Ok(out)
 }
 
-/// Elements under `scope` (including scope itself when it is an element
-/// in the document tree) in document order.
-fn candidates(dom: &Dom, scope: NodeId) -> Vec<NodeId> {
-    dom.descendants_or_self(scope)
-        .into_iter()
-        .filter(|&n| dom.node(n).is_element())
-        .collect()
+/// Visit every element under `scope` (including `scope` itself when it is an
+/// element) in document pre-order without allocating an intermediate Vec.
+fn walk_elements(dom: &Dom, id: NodeId, visit: &mut impl FnMut(NodeId)) {
+    let node = dom.node(id);
+    if node.is_element() {
+        visit(id);
+    }
+    for &child in &node.children {
+        if dom.node(child).is_element() || dom.node(child).kind == NodeKind::Document {
+            walk_elements(dom, child, visit);
+        }
+    }
 }
 
 fn matches_complex(dom: &Dom, el: NodeId, sel: &ComplexSelector) -> bool {
@@ -193,10 +197,14 @@ fn matches_compound(dom: &Dom, el: NodeId, comp: &Compound) -> bool {
             return false;
         }
     }
-    for class in &comp.classes {
-        let classes = dom.attr(el, "class").unwrap_or("");
-        if !classes.split_whitespace().any(|c| c == class) {
+    if !comp.classes.is_empty() {
+        let Some(classes) = dom.attr(el, "class") else {
             return false;
+        };
+        for class in &comp.classes {
+            if classes != class.as_str() && !classes.split_whitespace().any(|c| c == class) {
+                return false;
+            }
         }
     }
     for cond in &comp.attrs {

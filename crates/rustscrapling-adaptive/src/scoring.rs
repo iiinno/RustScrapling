@@ -8,7 +8,6 @@
 //! rounding step is unchanged, so scores are bit-identical.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use rayon::prelude::*;
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
@@ -18,15 +17,15 @@ use crate::dict::{py_strip, ElementDict, SibTag};
 use crate::seqmatch::{py_round2, seq_ratio, str_ratio, SequenceMatcher};
 
 type AttrView<'a> = smallvec::SmallVec<[(&'a str, &'a str); 8]>;
+type StrSliceVec<'a> = smallvec::SmallVec<[&'a str; 8]>;
 type ParentStats = (f64, f64, Option<f64>, u32);
+type UniformParentSummary = (usize, usize);
 
-fn dict_diff_views(dict1: &AttrView, dict2: &AttrView) -> f64 {
-    let keys1: smallvec::SmallVec<[&str; 8]> = dict1.iter().map(|(k, _)| *k).collect();
-    let keys2: smallvec::SmallVec<[&str; 8]> = dict2.iter().map(|(k, _)| *k).collect();
-    let values1: smallvec::SmallVec<[&str; 8]> = dict1.iter().map(|(_, v)| *v).collect();
-    let values2: smallvec::SmallVec<[&str; 8]> = dict2.iter().map(|(_, v)| *v).collect();
-    let mut score = SequenceMatcher::new(&keys1, &keys2).ratio() * 0.5;
-    score += SequenceMatcher::new(&values1, &values2).ratio() * 0.5;
+fn dict_diff_precomputed(keys1: &[&str], values1: &[&str], dict2: &AttrView) -> f64 {
+    let keys2: StrSliceVec = dict2.iter().map(|(k, _)| *k).collect();
+    let values2: StrSliceVec = dict2.iter().map(|(_, v)| *v).collect();
+    let mut score = SequenceMatcher::new(keys1, &keys2).ratio() * 0.5;
+    score += SequenceMatcher::new(values1, &values2).ratio() * 0.5;
     score
 }
 
@@ -38,20 +37,37 @@ enum SibRef<'a> {
     Other,
 }
 
-/// Memoization for the repeated sub-computations in a relocate sweep.
-/// Every cached value is a pure function of its key and of the fixed
-/// original dict, and components are cached separately so the caller
-/// adds them in the original order - scores stay bit-identical to the
-/// uncached computation; this only avoids recomputing the same ratio
-/// for the thousands of candidates that share a parent or a sibling
-/// list on real pages.
+/// Precomputed borrowed views of the fixed `original: ElementDict` reused
+/// across every candidate in a `relocate` sweep.
+struct OriginalCtx<'a> {
+    tag: &'a str,
+    text: Option<&'a str>,
+    attr_keys: StrSliceVec<'a>,
+    attr_values: StrSliceVec<'a>,
+    special_attrs: smallvec::SmallVec<[(&'static str, &'a str); 4]>,
+    path: smallvec::SmallVec<[&'a str; 12]>,
+    parent_name: Option<&'a str>,
+    parent_attr_keys: StrSliceVec<'a>,
+    parent_attr_values: StrSliceVec<'a>,
+    parent_text: Option<&'a str>,
+    siblings: Option<Vec<SibRef<'a>>>,
+    uniform_sibling_tag: Option<SibRef<'a>>,
+}
+
+/// Thread-local memoization for the repeated sub-computations in a `relocate`
+/// sweep. Each rayon worker owns its own `ThreadCaches` (zero lock contention).
+/// Every cached value is a pure function of its key and the fixed original dict,
+/// and components are added in the exact original order so scores stay
+/// bit-identical to the uncached computation.
 #[derive(Default)]
-pub struct ScoreCaches<'a> {
-    /// Parent stage components by candidate-parent node:
-    /// (tag ratio, attributes dict diff, parent text ratio, checks).
-    parents: Mutex<HashMap<Option<NodeId>, ParentStats>>,
-    /// Siblings ratio by the candidate's sibling list.
-    siblings: Mutex<HashMap<Vec<SibRef<'a>>, f64>>,
+struct ThreadCaches<'a> {
+    parents: HashMap<Option<NodeId>, ParentStats>,
+    /// Per-parent `(total_elem_and_comment_children, matching_uniform_tag_children)`
+    /// turning uniform sibling ratio checks from O(M^2) into O(M).
+    uniform_parents: HashMap<NodeId, UniformParentSummary>,
+    siblings: HashMap<Vec<SibRef<'a>>, f64>,
+    scratch: Vec<SibRef<'a>>,
+    path_scratch: smallvec::SmallVec<[&'a str; 12]>,
 }
 
 fn sib_refs(siblings: &[SibTag]) -> Vec<SibRef<'_>> {
@@ -108,26 +124,13 @@ fn element_parent(dom: &Dom, id: NodeId) -> Option<NodeId> {
         .filter(|&p| dom.node(p).kind == NodeKind::Element)
 }
 
-fn truthy(t: &Option<String>) -> Option<&str> {
-    t.as_deref().filter(|s| !s.is_empty())
-}
-
 /// Port of `Selector.__calculate_similarity_score`. Returns the score
 /// rounded to 2 decimals with Python's rounding, exactly like the
 /// original.
 pub fn calculate_similarity_score(dom: &Dom, original: &ElementDict, candidate: NodeId) -> f64 {
-    let refs: Option<Vec<SibRef>> = original.siblings.as_ref().map(|s| sib_refs(s));
-    let uniform = uniform_tag(refs.as_deref());
-    let mut scratch = Vec::new();
-    score_inner(
-        dom,
-        original,
-        refs.as_deref(),
-        uniform,
-        candidate,
-        &mut scratch,
-        None,
-    )
+    let ctx = OriginalCtx::new(original);
+    let mut caches = ThreadCaches::default();
+    score_inner(dom, &ctx, candidate, &mut caches, false)
 }
 
 fn uniform_tag<'a>(siblings: Option<&[SibRef<'a>]>) -> Option<SibRef<'a>> {
@@ -140,37 +143,39 @@ fn uniform_tag<'a>(siblings: Option<&[SibRef<'a>]>) -> Option<SibRef<'a>> {
 /// the original list is uniform, a candidate with no matching sibling tags
 /// has ratio 0, while an equally long, uniform list has ratio 1. Both are
 /// exact SequenceMatcher results and need no temporary sibling allocation.
+///
+/// Using a per-parent summary `(total_children, matching_children)` makes this
+/// O(1) amortized per candidate instead of O(M) per sibling.
 fn uniform_sibling_ratio(
     dom: &Dom,
     candidate: NodeId,
     original_len: usize,
     original_tag: SibRef<'_>,
+    uniform_parents: &mut HashMap<NodeId, UniformParentSummary>,
+    use_cache: bool,
 ) -> Option<f64> {
     let Some(parent) = element_parent(dom, candidate) else {
         return Some(0.0);
     };
-    let mut count = 0;
-    let mut seen_matching = false;
-    let mut all_matching = true;
-    for &child in dom.children(parent) {
-        if child == candidate {
-            continue;
-        }
-        let tag = match dom.node(child).kind {
-            NodeKind::Element => SibRef::Tag(dom.node(child).tag.as_str()),
-            NodeKind::Comment => SibRef::Other,
-            _ => continue,
-        };
-        count += 1;
-        if tag == original_tag {
-            seen_matching = true;
-        } else {
-            all_matching = false;
-        }
-    }
-    if !seen_matching {
+    let (total, matching) = if use_cache {
+        *uniform_parents
+            .entry(parent)
+            .or_insert_with(|| summarize_uniform_parent(dom, parent, original_tag))
+    } else {
+        summarize_uniform_parent(dom, parent, original_tag)
+    };
+    let cand_node = dom.node(candidate);
+    let self_is_sibling_kind = matches!(cand_node.kind, NodeKind::Element | NodeKind::Comment);
+    let self_matches = match cand_node.kind {
+        NodeKind::Element => SibRef::Tag(cand_node.tag.as_str()) == original_tag,
+        NodeKind::Comment => SibRef::Other == original_tag,
+        _ => false,
+    };
+    let sibling_count = total - usize::from(self_is_sibling_kind);
+    let matching_siblings = matching - usize::from(self_matches);
+    if matching_siblings == 0 {
         Some(0.0)
-    } else if all_matching && count == original_len {
+    } else if matching_siblings == sibling_count && sibling_count == original_len {
         Some(1.0)
     } else {
         None
@@ -179,85 +184,53 @@ fn uniform_sibling_ratio(
 
 fn score_inner<'a>(
     dom: &'a Dom,
-    original: &ElementDict,
-    original_siblings: Option<&[SibRef<'a>]>,
-    uniform_sibling_tag: Option<SibRef<'a>>,
+    ctx: &OriginalCtx<'a>,
     candidate: NodeId,
-    scratch: &mut Vec<SibRef<'a>>,
-    caches: Option<&ScoreCaches<'a>>,
+    caches: &mut ThreadCaches<'a>,
+    use_cache: bool,
 ) -> f64 {
     let node = dom.node(candidate);
     let mut score: f64 = 0.0;
     let mut checks: u32 = 0;
 
-    score += if original.tag == node.tag { 1.0 } else { 0.0 };
+    score += if ctx.tag == node.tag { 1.0 } else { 0.0 };
     checks += 1;
 
-    if let Some(text) = truthy(&original.text) {
+    if let Some(text) = ctx.text {
         score += str_ratio(text, text_view(dom, candidate));
         checks += 1;
     }
 
     let candidate_attrs = cleaned_attr_view(dom, candidate);
-    let original_attrs: AttrView = original
-        .attributes
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    score += dict_diff_views(&original_attrs, &candidate_attrs);
+    score += dict_diff_precomputed(&ctx.attr_keys, &ctx.attr_values, &candidate_attrs);
     checks += 1;
 
-    for attrib in ["class", "id", "href", "src"] {
-        if let Some(value) = view_lookup(&original_attrs, attrib).filter(|v| !v.is_empty()) {
-            score += str_ratio(value, view_lookup(&candidate_attrs, attrib).unwrap_or(""));
-            checks += 1;
-        }
+    for &(attrib, value) in &ctx.special_attrs {
+        score += str_ratio(value, view_lookup(&candidate_attrs, attrib).unwrap_or(""));
+        checks += 1;
     }
 
     // Candidate path as borrowed tag views, root first.
-    let mut candidate_path: smallvec::SmallVec<[&str; 12]> = smallvec::smallvec![node.tag.as_str()];
+    caches.path_scratch.clear();
+    caches.path_scratch.push(node.tag.as_str());
     let mut cur = element_parent(dom, candidate);
     while let Some(p) = cur {
-        candidate_path.push(dom.node(p).tag.as_str());
+        caches.path_scratch.push(dom.node(p).tag.as_str());
         cur = element_parent(dom, p);
     }
-    candidate_path.reverse();
-    let original_path: smallvec::SmallVec<[&str; 12]> =
-        original.path.iter().map(|s| s.as_str()).collect();
-    score += seq_ratio(&original_path, &candidate_path);
+    caches.path_scratch.reverse();
+    score += seq_ratio(&ctx.path, &caches.path_scratch);
     checks += 1;
 
-    if let Some(parent_name) = truthy(&original.parent_name) {
+    if let Some(parent_name) = ctx.parent_name {
         let parent = element_parent(dom, candidate);
-        let components = caches.and_then(|c| c.parents.lock().unwrap().get(&parent).copied());
-        let (tag_ratio, parent_diff, parent_text_ratio, parent_checks) = match components {
-            Some(cached) => cached,
-            None => {
-                let computed = match parent {
-                    Some(parent) => {
-                        let tag_ratio = str_ratio(parent_name, &dom.node(parent).tag);
-                        let original_parent_attrs: AttrView = original
-                            .parent_attribs
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str()))
-                            .collect();
-                        let candidate_parent_attrs = raw_attr_view(dom, parent);
-                        let parent_diff =
-                            dict_diff_views(&original_parent_attrs, &candidate_parent_attrs);
-                        let mut checks = 2u32;
-                        let parent_text_ratio = truthy(&original.parent_text).map(|pt| {
-                            checks += 1;
-                            str_ratio(pt, text_view(dom, parent))
-                        });
-                        (tag_ratio, parent_diff, parent_text_ratio, checks)
-                    }
-                    None => (0.0, 0.0, None, 0),
-                };
-                if let Some(c) = caches {
-                    c.parents.lock().unwrap().insert(parent, computed);
-                }
-                computed
-            }
+        let (tag_ratio, parent_diff, parent_text_ratio, parent_checks) = if use_cache {
+            *caches
+                .parents
+                .entry(parent)
+                .or_insert_with(|| compute_parent_stats(dom, ctx, parent_name, parent))
+        } else {
+            compute_parent_stats(dom, ctx, parent_name, parent)
         };
         // Added in the original order (tag, attributes, text).
         if parent_checks > 0 {
@@ -270,34 +243,35 @@ fn score_inner<'a>(
         }
     }
 
-    if let Some(siblings) = original_siblings {
+    if let Some(siblings) = ctx.siblings.as_deref() {
         if !siblings.is_empty() {
-            let ratio = match uniform_sibling_tag
-                .and_then(|tag| uniform_sibling_ratio(dom, candidate, siblings.len(), tag))
-            {
+            let ratio = match ctx.uniform_sibling_tag.and_then(|tag| {
+                uniform_sibling_ratio(
+                    dom,
+                    candidate,
+                    siblings.len(),
+                    tag,
+                    &mut caches.uniform_parents,
+                    use_cache,
+                )
+            }) {
                 Some(ratio) => ratio,
                 None => {
-                    candidate_siblings_into(dom, candidate, scratch);
-                    if siblings == scratch.as_slice() {
+                    candidate_siblings_into(dom, candidate, &mut caches.scratch);
+                    if siblings == caches.scratch.as_slice() {
                         1.0
-                    } else if let Some(c) = caches {
-                        // Release the lock before computing or inserting: a
-                        // guard held by the `match` scrutinee would make the
-                        // insert below re-lock the same mutex and deadlock
-                        // (found by the G-09 adaptive fuzz target).
-                        let cached = c.siblings.lock().unwrap().get(scratch.as_slice()).copied();
-                        match cached {
-                            Some(r) => r,
-                            None => {
-                                let r = seq_ratio(siblings, scratch);
-                                if scratch.len() <= 64 {
-                                    c.siblings.lock().unwrap().insert(scratch.clone(), r);
-                                }
-                                r
+                    } else if use_cache {
+                        if let Some(&r) = caches.siblings.get(caches.scratch.as_slice()) {
+                            r
+                        } else {
+                            let r = seq_ratio(siblings, &caches.scratch);
+                            if caches.scratch.len() <= 64 {
+                                caches.siblings.insert(caches.scratch.clone(), r);
                             }
+                            r
                         }
                     } else {
-                        seq_ratio(siblings, scratch)
+                        seq_ratio(siblings, &caches.scratch)
                     }
                 }
             };
@@ -307,6 +281,32 @@ fn score_inner<'a>(
     }
 
     py_round2((score / checks as f64) * 100.0)
+}
+
+fn compute_parent_stats(
+    dom: &Dom,
+    ctx: &OriginalCtx<'_>,
+    parent_name: &str,
+    parent: Option<NodeId>,
+) -> ParentStats {
+    match parent {
+        Some(parent) => {
+            let tag_ratio = str_ratio(parent_name, &dom.node(parent).tag);
+            let candidate_parent_attrs = raw_attr_view(dom, parent);
+            let parent_diff = dict_diff_precomputed(
+                &ctx.parent_attr_keys,
+                &ctx.parent_attr_values,
+                &candidate_parent_attrs,
+            );
+            let mut checks = 2u32;
+            let parent_text_ratio = ctx.parent_text.map(|pt| {
+                checks += 1;
+                str_ratio(pt, text_view(dom, parent))
+            });
+            (tag_ratio, parent_diff, parent_text_ratio, checks)
+        }
+        None => (0.0, 0.0, None, 0),
+    }
 }
 
 /// The candidate's sibling tags (elements and comments), excluding the
@@ -335,30 +335,27 @@ fn candidate_siblings_into<'a>(dom: &'a Dom, id: NodeId, out: &mut Vec<SibRef<'a
 /// in parallel, and return the elements tied at the highest score when
 /// that score reaches `percentage`.
 pub fn relocate(dom: &Dom, scope: NodeId, original: &ElementDict, percentage: i64) -> Vec<NodeId> {
-    let candidates: Vec<NodeId> = dom
-        .descendants_or_self(scope)
-        .into_iter()
-        .skip(1)
-        .filter(|&id| dom.node(id).is_element())
-        .collect();
+    let mut candidates = Vec::with_capacity(dom.nodes.len() / 2);
+    fn collect_descendant_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+        for &child in dom.children(id) {
+            let node = dom.node(child);
+            if node.is_element() {
+                out.push(child);
+                collect_descendant_elements(dom, child, out);
+            } else if node.kind == NodeKind::Document {
+                collect_descendant_elements(dom, child, out);
+            }
+        }
+    }
+    collect_descendant_elements(dom, scope, &mut candidates);
     if candidates.is_empty() {
         return Vec::new();
     }
-    let original_siblings: Option<Vec<SibRef>> = original.siblings.as_ref().map(|s| sib_refs(s));
-    let uniform = uniform_tag(original_siblings.as_deref());
-    let caches = ScoreCaches::default();
+    let ctx = OriginalCtx::new(original);
     let scores: Vec<f64> = candidates
         .par_iter()
-        .map_init(Vec::new, |scratch, &c| {
-            score_inner(
-                dom,
-                original,
-                original_siblings.as_deref(),
-                uniform,
-                c,
-                scratch,
-                Some(&caches),
-            )
+        .map_init(ThreadCaches::default, |caches, &c| {
+            score_inner(dom, &ctx, c, caches, true)
         })
         .collect();
     let highest = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -374,6 +371,13 @@ pub fn relocate(dom: &Dom, scope: NodeId, original: &ElementDict, percentage: i6
     }
 }
 
+fn truthy(t: &Option<String>) -> Option<&str> {
+    t.as_deref().filter(|s| !s.is_empty())
+}
+
+/// Borrowed attributes of `id` excluding any names in `ignore`, preserving
+/// document order so `are_alike` compares pairs in the exact same sequence as
+/// upstream `Selector.__are_alike`.
 fn get_attributes<'a>(dom: &'a Dom, id: NodeId, ignore: &[&str]) -> AttrView<'a> {
     dom.node(id)
         .attrs
@@ -384,18 +388,15 @@ fn get_attributes<'a>(dom: &'a Dom, id: NodeId, ignore: &[&str]) -> AttrView<'a>
 }
 
 /// Port of `Selector.__are_alike`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "preserve upstream similarity scoring inputs without an allocation-heavy context object"
-)]
+/// Reuses exact SequenceMatcher ratios for repeated attribute value pairs
+/// across sibling candidates without changing rounding or check counts.
 fn are_alike<'a>(
     dom: &'a Dom,
-    original: NodeId,
     original_attributes: &AttrView<'a>,
+    original_text: Option<&str>,
     candidate: NodeId,
     ignore_attributes: &[&str],
     similarity_threshold: f64,
-    match_text: bool,
     ratios: &mut HashMap<(&'a str, &'a str), f64>,
 ) -> bool {
     let candidate_attributes = get_attributes(dom, candidate, ignore_attributes);
@@ -419,10 +420,9 @@ fn are_alike<'a>(
         checks += 1;
     }
 
-    if match_text {
-        let original_text = clean_spaces(dom.text(original).unwrap_or(""));
+    if let Some(orig_text) = original_text {
         let candidate_text = clean_spaces(dom.text(candidate).unwrap_or(""));
-        score += str_ratio(&original_text, &candidate_text);
+        score += str_ratio(orig_text, &candidate_text);
         checks += 1;
     }
 
@@ -441,70 +441,185 @@ pub fn find_similar(
     ignore_attributes: &[&str],
     match_text: bool,
 ) -> Vec<NodeId> {
-    let depth = dom
-        .ancestors(node)
-        .iter()
-        .filter(|&&a| dom.node(a).is_element())
-        .count();
+    let mut depth = 0usize;
+    let mut cur = element_parent(dom, node);
+    while let Some(p) = cur {
+        depth += 1;
+        cur = element_parent(dom, p);
+    }
     let target_attrs = get_attributes(dom, node, ignore_attributes);
+    let original_text = match_text.then(|| clean_spaces(dom.text(node).unwrap_or("")));
 
     // Scrapling builds the XPath `//grandparent/parent/tag
     // [count(ancestor::*) = depth]` and evaluates it from the document
-    // root. The direct walk below selects exactly the same elements:
-    // tag chain at the top of the ancestor axis and total depth equal.
-    let mut path_parts = vec![dom.node(node).tag.clone()];
-    if let Some(parent) = dom.parent(node).filter(|&p| dom.node(p).is_element()) {
-        path_parts.insert(0, dom.node(parent).tag.clone());
-        if let Some(grandparent) = dom.parent(parent).filter(|&p| dom.node(p).is_element()) {
-            path_parts.insert(0, dom.node(grandparent).tag.clone());
-        }
-    }
+    // root. Walking down to `depth` prunes all deeper subtrees and avoids
+    // allocating a full descendants Vec.
+    let target_tag = dom.node(node).tag.as_str();
+    let parent_tag = element_parent(dom, node).map(|p| dom.node(p).tag.as_str());
+    let grandparent_tag = element_parent(dom, node)
+        .and_then(|p| element_parent(dom, p))
+        .map(|gp| dom.node(gp).tag.as_str());
+
     let Some(root) = dom.document_element() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    // Many elements in a product list share attribute values. Reuse exact
-    // SequenceMatcher results when identical value pairs recur.
     let mut ratios = HashMap::new();
-    for candidate in dom.descendants_or_self(root) {
-        if candidate == node || !dom.node(candidate).is_element() {
-            continue;
-        }
-        if dom.node(candidate).tag != path_parts[path_parts.len() - 1] {
-            continue;
-        }
-        // Depth check and tag chain via parent walks (no allocation):
-        // ancestors must number `depth`, and the nearest ones must be
-        // the parent/grandparent tags of path_parts, in order.
-        let mut chain_ok = true;
-        let mut ancestor_count = 0usize;
-        let mut cur = element_parent(dom, candidate);
-        let mut chain_iter = path_parts[..path_parts.len() - 1].iter().rev();
-        while let Some(p) = cur {
-            if let Some(part) = chain_iter.next() {
-                if &dom.node(p).tag != part {
-                    chain_ok = false;
-                    break;
-                }
+
+    #[expect(clippy::too_many_arguments)]
+    fn walk_depth<'a>(
+        dom: &'a Dom,
+        cur: NodeId,
+        cur_depth: usize,
+        target_depth: usize,
+        parent_tag_cur: Option<&'a str>,
+        grandparent_tag_cur: Option<&'a str>,
+        node: NodeId,
+        target_tag: &str,
+        parent_tag: Option<&str>,
+        grandparent_tag: Option<&str>,
+        target_attrs: &AttrView<'a>,
+        original_text: Option<&str>,
+        ignore_attributes: &[&str],
+        similarity_threshold: f64,
+        ratios: &mut HashMap<(&'a str, &'a str), f64>,
+        out: &mut Vec<NodeId>,
+    ) {
+        let cur_node = dom.node(cur);
+        if cur_depth == target_depth {
+            if cur != node
+                && cur_node.tag == target_tag
+                && parent_tag_cur == parent_tag
+                && grandparent_tag_cur == grandparent_tag
+                && are_alike(
+                    dom,
+                    target_attrs,
+                    original_text,
+                    cur,
+                    ignore_attributes,
+                    similarity_threshold,
+                    ratios,
+                )
+            {
+                out.push(cur);
             }
-            ancestor_count += 1;
-            cur = element_parent(dom, p);
+            return;
         }
-        if !chain_ok || ancestor_count != depth {
-            continue;
-        }
-        if are_alike(
-            dom,
-            node,
-            &target_attrs,
-            candidate,
-            ignore_attributes,
-            similarity_threshold,
-            match_text,
-            &mut ratios,
-        ) {
-            out.push(candidate);
+        let next_parent = Some(cur_node.tag.as_str());
+        for &child in &cur_node.children {
+            if dom.node(child).is_element() {
+                walk_depth(
+                    dom,
+                    child,
+                    cur_depth + 1,
+                    target_depth,
+                    next_parent,
+                    parent_tag_cur,
+                    node,
+                    target_tag,
+                    parent_tag,
+                    grandparent_tag,
+                    target_attrs,
+                    original_text,
+                    ignore_attributes,
+                    similarity_threshold,
+                    ratios,
+                    out,
+                );
+            }
         }
     }
+
+    walk_depth(
+        dom,
+        root,
+        0,
+        depth,
+        None,
+        None,
+        node,
+        target_tag,
+        parent_tag,
+        grandparent_tag,
+        &target_attrs,
+        original_text.as_deref(),
+        ignore_attributes,
+        similarity_threshold,
+        &mut ratios,
+        &mut out,
+    );
     out
+}
+
+impl<'a> OriginalCtx<'a> {
+    fn new(original: &'a ElementDict) -> Self {
+        let attr_keys: StrSliceVec<'a> = original
+            .attributes
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let attr_values: StrSliceVec<'a> = original
+            .attributes
+            .iter()
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let mut special_attrs = smallvec::SmallVec::new();
+        for attrib in ["class", "id", "href", "src"] {
+            if let Some((_, v)) = original.attributes.iter().find(|(k, _)| k == attrib) {
+                if !v.is_empty() {
+                    special_attrs.push((attrib, v.as_str()));
+                }
+            }
+        }
+        let path: smallvec::SmallVec<[&'a str; 12]> =
+            original.path.iter().map(|s| s.as_str()).collect();
+        let parent_attr_keys: StrSliceVec<'a> = original
+            .parent_attribs
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let parent_attr_values: StrSliceVec<'a> = original
+            .parent_attribs
+            .iter()
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let siblings: Option<Vec<SibRef<'a>>> = original.siblings.as_ref().map(|s| sib_refs(s));
+        let uniform_sibling_tag = uniform_tag(siblings.as_deref());
+        Self {
+            tag: original.tag.as_str(),
+            text: truthy(&original.text),
+            attr_keys,
+            attr_values,
+            special_attrs,
+            path,
+            parent_name: truthy(&original.parent_name),
+            parent_attr_keys,
+            parent_attr_values,
+            parent_text: truthy(&original.parent_text),
+            siblings,
+            uniform_sibling_tag,
+        }
+    }
+}
+
+fn summarize_uniform_parent(
+    dom: &Dom,
+    parent: NodeId,
+    original_tag: SibRef<'_>,
+) -> UniformParentSummary {
+    let mut total = 0usize;
+    let mut matching = 0usize;
+    for &child in dom.children(parent) {
+        let node = dom.node(child);
+        let tag = match node.kind {
+            NodeKind::Element => SibRef::Tag(node.tag.as_str()),
+            NodeKind::Comment => SibRef::Other,
+            _ => continue,
+        };
+        total += 1;
+        if tag == original_tag {
+            matching += 1;
+        }
+    }
+    (total, matching)
 }
