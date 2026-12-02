@@ -722,7 +722,7 @@ impl Response {
         let Some(path) = self.adaptive.storage_file.as_deref() else {
             let message = "adaptive storage needs `storage_args={\"storage_file\": \"...\"}`; \
                            upstream's default file lives inside its package directory";
-            return Err(ResponseError::Unsupported(message));
+            return Err(ResponseError::Unsupported(message.to_string()));
         };
         let url = self.url.as_str();
         SqliteStorage::open(path, Some(url))
