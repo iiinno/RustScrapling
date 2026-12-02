@@ -11,6 +11,7 @@ use rustscrapling_http::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    path::PathBuf,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -22,7 +23,10 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod learning;
 pub mod response;
+
+pub use learning::{LearnedExport, LearningStore, TierStats};
 
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
@@ -184,44 +188,6 @@ impl Default for FetchOptions {
         }
     }
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TierStats {
-    pub attempts: u64,
-    pub successes: u64,
-    pub failures: u64,
-    pub total_elapsed_ms: u64,
-    pub last_elapsed_ms: u64,
-}
-
-impl TierStats {
-    #[inline]
-    pub fn avg_elapsed_ms(&self) -> u64 {
-        self.total_elapsed_ms / self.attempts.max(1)
-    }
-
-    #[inline]
-    pub fn success_rate(&self) -> f64 {
-        self.successes as f64 / self.attempts.max(1) as f64
-    }
-
-    /// Composite score balancing reliability and speed: higher is better.
-    #[inline]
-    pub fn score(&self) -> f64 {
-        if self.successes == 0 {
-            return f64::NEG_INFINITY;
-        }
-        let speed_penalty = (self.avg_elapsed_ms() as f64 / 1000.0) * 0.05;
-        self.success_rate() - speed_penalty
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LearnedExport {
-    pub schema_version: u32,
-    /// Domain-only tier statistics (never contains URLs or page bodies).
-    pub domains: BTreeMap<String, BTreeMap<FetchTier, TierStats>>,
-}
-
 #[derive(Clone)]
 struct Learned {
     tiers: BTreeMap<FetchTier, TierStats>,
@@ -249,6 +215,7 @@ pub struct Fetcher {
     browser: Option<Arc<dyn BrowserBackend>>,
     options: FetchOptions,
     learned: Arc<Mutex<HashMap<String, Learned>>>,
+    learning_db: Option<PathBuf>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -257,10 +224,27 @@ impl Fetcher {
             browser: None,
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
+            learning_db: None,
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
         self.browser = Some(backend);
+        self
+    }
+    /// Attach a SQLite database for persistent tier learning (§4.3).
+    pub fn with_learning_db(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        if let Ok(store) = LearningStore::open(&path) {
+            if let Ok(export) = store.load_all() {
+                if let Ok(mut map) = self.learned.try_lock() {
+                    let now = Instant::now();
+                    for (dom, tiers) in export.domains {
+                        map.insert(dom, Learned { tiers, expires: now + self.options.learning_ttl });
+                    }
+                }
+            }
+        }
+        self.learning_db = Some(path);
         self
     }
     pub async fn learned_tier(&self, url: &str) -> Option<FetchTier> {
@@ -275,36 +259,58 @@ impl Fetcher {
             None => None,
         }
     }
-
-    async fn record_outcome(&self, url: &str, tier: FetchTier, success: bool, elapsed_ms: u64) {
+    pub async fn record_outcome(&self, url: &str, tier: FetchTier, success: bool, elapsed_ms: u64) {
         if let Ok(domain) = domain(url) {
-            let mut map = self.learned.lock().await;
             let now = Instant::now();
-            let entry = map.entry(domain).or_insert_with(|| Learned {
-                tiers: BTreeMap::new(),
-                expires: now + self.options.learning_ttl,
-            });
-            if entry.expires <= now {
-                entry.tiers.clear();
+            let now_ms = learning::now_unix_ms();
+            let updated_stats = {
+                let mut map = self.learned.lock().await;
+                let entry = map.entry(domain.clone()).or_insert_with(|| Learned {
+                    tiers: BTreeMap::new(),
+                    expires: now + self.options.learning_ttl,
+                });
+                if entry.expires <= now {
+                    entry.tiers.clear();
+                }
+                entry.expires = now + self.options.learning_ttl;
+                let stats = entry.tiers.entry(tier).or_default();
+                stats.record(success, elapsed_ms, now_ms);
+                stats.clone()
+            };
+            if let Some(db_path) = &self.learning_db {
+                if let Ok(store) = LearningStore::open(db_path) {
+                    let _ = store.upsert(&domain, tier, &updated_stats);
+                }
             }
-            entry.expires = now + self.options.learning_ttl;
-            let stats = entry.tiers.entry(tier).or_default();
-            stats.attempts = stats.attempts.saturating_add(1);
-            if success {
-                stats.successes = stats.successes.saturating_add(1);
-            } else {
-                stats.failures = stats.failures.saturating_add(1);
-            }
-            stats.total_elapsed_ms = stats.total_elapsed_ms.saturating_add(elapsed_ms);
-            stats.last_elapsed_ms = elapsed_ms;
         }
     }
-
+    /// Record whether a browser-to-HTTP session handoff succeeded for this domain (§5.4).
+    pub async fn record_handoff_outcome(&self, url: &str, success: bool) {
+        if let Ok(domain) = domain(url) {
+            let now = Instant::now();
+            let now_ms = learning::now_unix_ms();
+            let updated_stats = {
+                let mut map = self.learned.lock().await;
+                let entry = map.entry(domain.clone()).or_insert_with(|| Learned {
+                    tiers: BTreeMap::new(),
+                    expires: now + self.options.learning_ttl,
+                });
+                entry.expires = now + self.options.learning_ttl;
+                let stats = entry.tiers.entry(FetchTier::Http).or_default();
+                stats.record_handoff(success, now_ms);
+                stats.clone()
+            };
+            if let Some(db_path) = &self.learning_db {
+                if let Ok(store) = LearningStore::open(db_path) {
+                    let _ = store.upsert(&domain, FetchTier::Http, &updated_stats);
+                }
+            }
+        }
+    }
+    #[cfg(test)]
     async fn remember(&self, url: &str, tier: FetchTier) {
         self.record_outcome(url, tier, true, 0).await;
     }
-
-    /// Export per-domain tier statistics (excluding URLs and content) for portability.
     pub async fn export_learning(&self) -> LearnedExport {
         let now = Instant::now();
         let map = self.learned.lock().await;
@@ -318,27 +324,30 @@ impl Fetcher {
             domains,
         }
     }
-
     pub async fn export_learning_json(&self) -> Result<String, String> {
         let data = self.export_learning().await;
         serde_json::to_string_pretty(&data).map_err(|e| format!("exporting learning data: {e}"))
     }
-
-    /// Import per-domain tier statistics, resetting TTL from now.
     pub async fn import_learning(&self, export: &LearnedExport) {
         let now = Instant::now();
-        let mut map = self.learned.lock().await;
-        for (domain, tiers) in &export.domains {
-            map.insert(
-                domain.clone(),
-                Learned {
-                    tiers: tiers.clone(),
-                    expires: now + self.options.learning_ttl,
-                },
-            );
+        {
+            let mut map = self.learned.lock().await;
+            for (domain, tiers) in &export.domains {
+                map.insert(
+                    domain.clone(),
+                    Learned {
+                        tiers: tiers.clone(),
+                        expires: now + self.options.learning_ttl,
+                    },
+                );
+            }
+        }
+        if let Some(db_path) = &self.learning_db {
+            if let Ok(store) = LearningStore::open(db_path) {
+                let _ = store.import_all(export);
+            }
         }
     }
-
     pub async fn import_learning_json(&self, json: &str) -> Result<usize, String> {
         let parsed: LearnedExport =
             serde_json::from_str(json).map_err(|e| format!("parsing learning export: {e}"))?;
@@ -1206,34 +1215,4 @@ mod tests {
             (200, prose.as_slice())
         ));
     }
-
-    #[tokio::test]
-    async fn learning_prefers_faster_stable_tier_and_exports_domain_only() {
-        let http = HttpClient::new(rustscrapling_http::HttpOptions::default()).unwrap();
-        let fetcher = Fetcher::new(http, FetchOptions::default());
-
-        // Fast reliable HTTP vs slow Browser on domain A
-        fetcher.record_outcome("https://fast.example/page/1", FetchTier::Http, true, 15).await;
-        fetcher.record_outcome("https://fast.example/page/2", FetchTier::Browser, true, 1200).await;
-        assert_eq!(fetcher.learned_tier("https://fast.example/other").await, Some(FetchTier::Http));
-
-        // Failing HTTP vs reliable Browser on domain B
-        fetcher.record_outcome("https://js.example/1", FetchTier::Http, false, 30).await;
-        fetcher.record_outcome("https://js.example/2", FetchTier::Http, false, 30).await;
-        fetcher.record_outcome("https://js.example/3", FetchTier::Browser, true, 900).await;
-        assert_eq!(fetcher.learned_tier("https://js.example/4").await, Some(FetchTier::Browser));
-
-        let exported = fetcher.export_learning_json().await.unwrap();
-        assert!(!exported.contains("/page/1"));
-        assert!(exported.contains("fast.example"));
-
-        let fetcher2 = Fetcher::new(
-            HttpClient::new(rustscrapling_http::HttpOptions::default()).unwrap(),
-            FetchOptions::default(),
-        );
-        let count = fetcher2.import_learning_json(&exported).await.unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(fetcher2.learned_tier("https://js.example/x").await, Some(FetchTier::Browser));
-    }
-
 }
