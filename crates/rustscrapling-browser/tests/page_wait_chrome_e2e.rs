@@ -37,6 +37,19 @@ async fn serve(app_hits: Arc<AtomicUsize>) -> String {
                                 .to_owned(),
                         )
                     }
+                    "/navapp" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "text/html",
+                            format!(
+                                "<html><body><nav>{}</nav><main id=root>Loading</main><script>\
+                                 setTimeout(()=>fetch('/data').then(r=>r.text()).then(t=>{{\
+                                 document.getElementById('root').textContent=t;}}),1000);\
+                                 </script></body></html>",
+                                "<a href=/x>Navigation link text</a> ".repeat(12)
+                            ),
+                        )
+                    }
                     "/data" => {
                         tokio::time::sleep(Duration::from_millis(1500)).await;
                         ("text/plain", "Rendered after the load: ".repeat(10))
@@ -119,5 +132,27 @@ async fn wait_selector_waits_for_an_element_added_without_a_request() {
         "{}",
         response.body
     );
+    browser.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an explicitly configured Chrome for Testing binary"]
+async fn an_empty_main_region_is_waited_for_even_behind_long_navigation() {
+    // The navigation alone is over the thin-page threshold; the main region
+    // fills two and a half seconds after the load, after the network was
+    // already idle for a second.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = serve(Arc::clone(&hits)).await;
+    let browser = chrome().await;
+    let response = browser
+        .get(&format!("{base}/navapp"), BrowserGetOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        response.body.contains("Rendered after the load"),
+        "{}",
+        response.body
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     browser.shutdown().await.unwrap();
 }

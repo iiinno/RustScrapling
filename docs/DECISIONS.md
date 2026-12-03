@@ -695,3 +695,15 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `browser_adapter` の実 Chrome 試験（ignored）。3件の要求を同時に送り、localhost のサーバーで同時に処理中の数を数える。N=1 では 1、N=3 では 3 になること。上限を 1 バイトにすると、次の要求の前にブラウザが別のプロセスへ入れ替わり、元のプロセスが終了すること。上限未満なら入れ替わらないこと。子プロセスのメモリを数えることは単体試験で確かめる。
 - 互換影響: daemon は最大で Obscura と Chrome を3つずつ起動しうる。Chrome は Cloudflare のページでしか起動しない（D-041）。
 - 戻し方: `set_default_pool_size` の呼び出しを外すと、daemon も1つのブラウザに戻る。
+## D-048 薄いページかどうかは返す本文の量で判断し、ブラウザでは本文が出るまで待つ（2026-12-04、`fix/wait-for-main-content`）
+
+- 問題: 50 URL の比較で、note.com と mercari が本文なしで失敗していた。上流はどちらも取れていた。
+  - note.com の HTTP の本文は、見える文字がちょうど 202 字で、薄さのしきい値 200 字をわずかに超えていた。そのうち 189 字は `<title>`・ナビ・フッターで、本文として返す部分は 13 字だった。HTTP の結果がそのまま返っていた。
+  - ブラウザで読んでも、D-046 の自動待機はページ全体の文字数で薄さを測っていたので、ナビの文字で 120 字を超えて待たなかった。Obscura は、アプリのデータ要求が届く前に network idle と判断する。また Obscura は `Runtime.evaluate` の数値を浮動小数（`1505.0`）で返すので、整数として読むと値がなく、薄くないと扱っていた。
+- 決定:
+  - HTTP 段の薄さの判定（`MIN_USEFUL_TEXT`）には、抽出器がナビ・ヘッダー・フッター・head を除いて数えた本文の文字数（`ExtractionStats::page_chars`）を使う。見える文字が 2,000 字以上のページは抽出せずに薄くないと判断する。
+  - 待機の指定がないとき、ブラウザでは `<main>`（なければ `<body>`）の描画後の文字数を測る。120 字未満なら、300 ミリ秒ごとに測り直し、120 字に届くまで最大 8 秒待つ。network idle は待たない。`Runtime.evaluate` の数値は浮動小数として読む。
+- 証拠: 修正後の `auto` で、note.com は本文 1,906 字（markdown 14,287 字）、mercari は 454 字になった。修正前はどちらも失敗だった。quotes.toscrape.com/js/ と example.com の結果は変わらない。上流も取れない reddit・nowsecure・g2 は変わらない。
+- 試験: `content_acceptance.rs` の `menus_and_footers_do_not_make_an_empty_app_page_look_rendered` と、`page_wait_chrome_e2e.rs` の `an_empty_main_region_is_waited_for_even_behind_long_navigation`。どちらも修正前のコードでは失敗した。
+- 互換影響: 本文が薄い JavaScript のページは、HTTP の結果を返さずにブラウザ段へ上がり、最大 8 秒待つ。
+- 戻し方: `content_text_len` を `visible_text_len` に戻し、`wait_after_load` の本文待ちを外す。
