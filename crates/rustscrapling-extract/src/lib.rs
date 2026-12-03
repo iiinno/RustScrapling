@@ -246,3 +246,6 @@ fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) 
         .map(str::to_owned)
         .collect()
 }
+
+pub mod structured;
+pub use structured::{DualPathExtraction, StructuredPayload, StructuredSource};
