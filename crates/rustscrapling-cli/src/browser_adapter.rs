@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustscrapling_browser::{
-    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions,
+    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions, PageWait,
 };
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
@@ -129,13 +129,37 @@ impl BrowserLane {
         proxy: Option<String>,
         init_script: Option<InitScript>,
     ) -> Option<Arc<Self>> {
+        Self::open_with_wait(
+            chrome_path,
+            obscura_path,
+            endpoint,
+            proxy,
+            init_script,
+            PageWait::default(),
+        )
+    }
+
+    /// [`Self::open`] with upstream's post-load waits (`--network-idle`,
+    /// `--wait`, `--wait-selector`) applied to every page either engine reads.
+    pub fn open_with_wait(
+        chrome_path: Option<PathBuf>,
+        obscura_path: Option<PathBuf>,
+        endpoint: Option<String>,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+        wait: PageWait,
+    ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
-        let primary =
-            CdpBackend::with_source(lane.primary.clone(), proxy.clone(), init_script.clone());
+        let primary = CdpBackend::with_source(
+            lane.primary.clone(),
+            proxy.clone(),
+            init_script.clone(),
+            wait.clone(),
+        );
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
             Some(source) => {
-                let fallback = CdpBackend::with_source(source.clone(), proxy, init_script);
+                let fallback = CdpBackend::with_source(source.clone(), proxy, init_script, wait);
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
                     primary,
@@ -170,6 +194,8 @@ pub struct CdpBackend {
     proxy: Option<String>,
     /// Upstream `init_script`, applied to every page either engine opens.
     init_script: Option<InitScript>,
+    /// Upstream post-load waits for every page this engine reads.
+    wait: PageWait,
     headless: Mutex<Option<BrowserClient>>,
     headed: Mutex<Option<BrowserClient>>,
 }
@@ -179,12 +205,14 @@ impl CdpBackend {
         source: BrowserSource,
         proxy: Option<String>,
         init_script: Option<InitScript>,
+        wait: PageWait,
     ) -> Arc<Self> {
         Arc::new(Self {
             source,
             public_only: crate::policy::public_only(),
             proxy,
             init_script,
+            wait,
             headless: Mutex::new(None),
             headed: Mutex::new(None),
         })
@@ -321,6 +349,7 @@ impl CdpBackend {
             settings,
             referrer: Some("https://www.google.com/".into()),
             max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
+            wait: self.wait.clone(),
         }
     }
 }

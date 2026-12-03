@@ -374,6 +374,182 @@ pub(crate) fn safe_url(raw: &str, page_url: Option<&str>) -> Option<String> {
     Some(raw.to_owned())
 }
 
+/// True when a URL points to a status badge or GitHub camo proxy image that
+/// would otherwise burn hundreds of characters of `max_chars` before the prose.
+fn is_badge_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let path_only = lower.split(['?', '#']).next().unwrap_or_default();
+    if path_only.ends_with("/badge.svg")
+        || path_only.ends_with("/badge.png")
+        || path_only.ends_with("/badge")
+        || (path_only.contains("/actions/workflows/") && path_only.contains("badge"))
+    {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(&lower) {
+        if let Some(host) = parsed.host_str() {
+            if matches!(
+                host,
+                "img.shields.io"
+                    | "shields.io"
+                    | "badgen.net"
+                    | "flat.badgen.net"
+                    | "badge.fury.io"
+                    | "badges.gitter.im"
+                    | "forthebadge.com"
+            ) {
+                return true;
+            }
+            if matches!(
+                host,
+                "codecov.io" | "coveralls.io" | "travis-ci.org" | "travis-ci.com" | "circleci.com"
+            ) && path_only.contains("badge")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when an `<img>` element is a decorative status badge or tracking pixel.
+fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, page_url: Option<&str>) -> bool {
+    if ["width", "height"].iter().any(|k| {
+        dom.attr(id, k)
+            .is_some_and(|v| v.trim() == "0" || v.trim() == "1")
+    }) {
+        return true;
+    }
+    // GitHub serves every README image (screenshots and diagrams too) through
+    // camo; the original URL in `data-canonical-src` says whether it is a badge.
+    if let Some(canonical) = dom.attr(id, "data-canonical-src") {
+        return is_badge_url(canonical);
+    }
+    if let Some(src) = dom.attr(id, "src") {
+        if is_badge_url(src) {
+            return true;
+        }
+        if let Some(resolved) = safe_url(src, page_url) {
+            if is_badge_url(&resolved) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when an `<a>` element contains no non-whitespace text and only wraps
+/// badge/tracking images (e.g. GitHub README CI/license badges).
+fn is_badge_only_link(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    page_url: Option<&str>,
+) -> bool {
+    let mut saw_badge_img = false;
+    for desc in dom.descendants_or_self(id) {
+        if desc == id || excluded.contains(desc) {
+            continue;
+        }
+        let node = dom.node(desc);
+        match node.kind {
+            NodeKind::Text => {
+                if node.data.chars().any(|c| !c.is_whitespace()) {
+                    return false;
+                }
+            }
+            NodeKind::Element if node.tag == "img" => {
+                if is_badge_or_tracking_img(dom, desc, page_url) {
+                    saw_badge_img = true;
+                } else {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_badge_img
+}
+
+/// Extract a clean language token (e.g. `language-rust` -> `rust`) from `<pre>`
+/// or nested `<code>` class attributes so fenced code blocks keep their hint.
+fn code_language(dom: &Dom, id: NodeId) -> Option<String> {
+    let check = |node_id: NodeId| -> Option<String> {
+        let class = dom.attr(node_id, "class")?;
+        for token in class.split_whitespace() {
+            if let Some(lang) = token
+                .strip_prefix("language-")
+                .or_else(|| token.strip_prefix("lang-"))
+            {
+                if !lang.is_empty()
+                    && lang
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#'))
+                {
+                    return Some(lang.to_owned());
+                }
+            }
+        }
+        None
+    };
+    if let Some(lang) = check(id) {
+        return Some(lang);
+    }
+    for &child in dom.children(id) {
+        if dom.node(child).tag == "code" {
+            if let Some(lang) = check(child) {
+                return Some(lang);
+            }
+        }
+    }
+    None
+}
+
+/// Flatten `<pre>` contents to plain code text so syntax-highlighter wrappers
+/// (`<div class="cm-line">`, `<span class="line">`, `<br>`) do not turn into
+/// blank lines and trailing double-space hard breaks during HTML->Markdown.
+fn flatten_pre_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
+    fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
+        if excluded.contains(id) {
+            return;
+        }
+        let node = dom.node(id);
+        match node.kind {
+            NodeKind::Text => {
+                out.push_str(&node.data);
+            }
+            NodeKind::Element => {
+                let tag = node.tag.as_ref();
+                if tag == "br" {
+                    out.push('\n');
+                    return;
+                }
+                let is_line_block = matches!(tag, "div" | "p" | "li" | "tr");
+                let before = out.len();
+                if is_line_block && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                for &child in dom.children(id) {
+                    walk(dom, excluded, child, out);
+                }
+                if is_line_block && out.len() > before && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut raw = String::new();
+    for &child in dom.children(id) {
+        walk(dom, excluded, child, &mut raw);
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized.trim_matches('\n').to_owned()
+}
+
 pub(crate) fn sanitized_html(
     dom: &Dom,
     excluded: &Exclusions,
@@ -403,6 +579,27 @@ pub(crate) fn sanitized_html(
         // Limit renderable tags to HTML prose/formatting so a malformed DOM
         // cannot smuggle SVG/XML, foreign content, or custom active elements.
         let tag = node.tag.as_ref();
+        if tag == "pre" {
+            let code = flatten_pre_text(dom, excluded, id);
+            if !code.is_empty() {
+                out.push_str("<pre><code");
+                if let Some(lang) = code_language(dom, id) {
+                    out.push_str(" class=\"language-");
+                    out.push_str(&escape_html(&lang));
+                    out.push('"');
+                }
+                out.push('>');
+                out.push_str(&escape_html(&code));
+                out.push_str("</code></pre>");
+            }
+            return;
+        }
+        if tag == "img" && is_badge_or_tracking_img(dom, id, page_url) {
+            return;
+        }
+        if tag == "a" && is_badge_only_link(dom, excluded, id, page_url) {
+            return;
+        }
         let allowed = matches!(
             tag,
             "a" | "abbr"
@@ -460,14 +657,6 @@ pub(crate) fn sanitized_html(
                 | "ul"
                 | "var"
         );
-        if tag == "img"
-            && ["width", "height"].iter().any(|k| {
-                dom.attr(id, k)
-                    .is_some_and(|v| v.trim() == "0" || v.trim() == "1")
-            })
-        {
-            return;
-        }
         if allowed {
             out.push('<');
             out.push_str(tag);
@@ -500,4 +689,90 @@ pub(crate) fn sanitized_html(
     }
     write(dom, excluded, id, page_url, &mut output);
     output
+}
+
+#[cfg(test)]
+mod markdown_cleanup_tests {
+    use crate::{extract, ExtractOptions};
+
+    #[test]
+    fn code_blocks_preserve_original_newlines_without_blank_line_inflation() {
+        let html = r#"
+        <html><body><article>
+          <h1>Quick Start</h1>
+          <p>Create a button component in React to verify code block formatting.</p>
+          <pre><code class="language-jsx"><div class="cm-line"><span>function</span> MyButton() {</div><div class="cm-line">  return (</div><div class="cm-line">    &lt;button&gt;I'm a button&lt;/button&gt;</div><div class="cm-line">  );</div><div class="cm-line">}</div></code></pre>
+          <pre><code><span>line1</span><br><span>line2</span><br><span>line3</span></code></pre>
+        </article></body></html>
+        "#;
+        let page = extract(html, ExtractOptions::default()).expect("extract");
+        assert!(
+            page.markdown.contains(
+                "function MyButton() {\n  return (\n    <button>I'm a button</button>\n  );\n}"
+            ),
+            "unexpected markdown:\n{}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("line1\nline2\nline3"),
+            "unexpected br-based code block:\n{}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("function MyButton() {  \n"),
+            "code block must not insert trailing double spaces:\n{}",
+            page.markdown
+        );
+    }
+
+    #[test]
+    fn badge_links_and_camo_urls_are_omitted_so_prose_comes_first() {
+        let html = r#"
+        <html><body><article>
+          <p>
+            <a href="https://github.com/iiinno/RustScrapling/actions"><img src="https://camo.githubusercontent.com/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f43492d70617373696e672d677265656e" data-canonical-src="https://img.shields.io/badge/CI-passing-green" alt="CI"></a>
+            <a href="https://crates.io/crates/rustscrapling"><img src="https://img.shields.io/crates/v/rustscrapling.svg" alt="Crates.io"></a>
+            <a href="https://github.com/iiinno/RustScrapling/actions/workflows/ci.yml"><img src="https://github.com/iiinno/RustScrapling/actions/workflows/ci.yml/badge.svg" alt="Build"></a>
+          </p>
+          <h1>RustScrapling</h1>
+          <p>High-performance Rust web scraping library with adaptive selectors and stealth browser support.</p>
+          <p><img src="https://example.com/diagram.png" alt="Architecture diagram"></p>
+          <p><img src="https://camo.githubusercontent.com/abcdef/73637265656e73686f74" data-canonical-src="https://example.com/screenshot.png" alt="Screenshot"></p>
+        </article></body></html>
+        "#;
+        let page = extract(html, ExtractOptions::default()).expect("extract");
+        assert!(
+            !page
+                .markdown
+                .contains("camo.githubusercontent.com/0123456789"),
+            "camo badge URL leaked into markdown:\n{}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("img.shields.io"),
+            "shields.io badge URL leaked into markdown:\n{}",
+            page.markdown
+        );
+        assert!(
+            !page.markdown.contains("badge.svg"),
+            "workflow badge URL leaked into markdown:\n{}",
+            page.markdown
+        );
+        assert!(
+            page.markdown
+                .contains("High-performance Rust web scraping library"),
+            "article prose missing:\n{}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("https://example.com/diagram.png"),
+            "regular content image should be preserved:\n{}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("camo.githubusercontent.com/abcdef"),
+            "a README screenshot served through camo must be kept:\n{}",
+            page.markdown
+        );
+    }
 }

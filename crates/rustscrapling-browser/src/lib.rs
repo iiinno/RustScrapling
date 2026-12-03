@@ -155,7 +155,34 @@ pub struct BrowserGetOptions {
     /// Upstream `max_recorded_requests`: how many network responses the page
     /// keeps while `record_requests`/`capture_network` is on.
     pub max_recorded_requests: usize,
+    /// What to wait for after the load (and after a Cloudflare solve) before
+    /// the page is read: upstream `network_idle`, `wait` and `wait_selector`.
+    pub wait: PageWait,
 }
+
+/// Upstream's post-load waits, applied on the page that was navigated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageWait {
+    pub network_idle: bool,
+    pub wait_ms: Option<u64>,
+    pub wait_selector: Option<String>,
+}
+
+impl PageWait {
+    /// Whether the caller asked for any wait.
+    pub fn is_requested(&self) -> bool {
+        self.network_idle || self.wait_ms.is_some() || self.wait_selector.is_some()
+    }
+}
+
+/// Network-idle budget: polling or analytics can keep a page busy forever,
+/// so the wait gives up and the page is read as it is.
+const NETWORK_IDLE_WAIT_MS: f64 = 8_000.0;
+/// Upstream `wait_selector` uses the page timeout (30 s by default).
+const WAIT_SELECTOR_TIMEOUT_MS: f64 = 30_000.0;
+/// A page with fewer visible characters than this after the load is still
+/// rendering (a JavaScript shell); it gets a network-idle wait unasked (#38).
+const THIN_PAGE_TEXT: u64 = 120;
 
 impl Default for BrowserGetOptions {
     fn default() -> Self {
@@ -165,6 +192,7 @@ impl Default for BrowserGetOptions {
             settings: None,
             referrer: None,
             max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
+            wait: PageWait::default(),
         }
     }
 }
@@ -263,6 +291,56 @@ pub struct BrowserClient {
     /// Origins this client's pages committed (upstream `context._origins`).
     recorded: Arc<Mutex<Vec<String>>>,
     origin_tracker: tokio::task::JoinHandle<()>,
+}
+
+/// Apply the caller's post-load waits on the navigated page. Without any, a
+/// page that is still a JavaScript shell gets a bounded network-idle wait on
+/// the same page, so a single-page app is read after it rendered (#38).
+async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), BrowserError> {
+    let network_idle = wait.network_idle
+        || (!wait.is_requested()
+            && visible_text(page).await.unwrap_or(u64::MAX) < THIN_PAGE_TEXT
+            // A challenge is short too, but waiting on it only delays the
+            // engine that can clear it.
+            && cloudflare::detect_cloudflare(&page.source().await?).is_none());
+    if network_idle {
+        // Best effort, as upstream: a page that never goes idle is still read.
+        let _ = page
+            .run_actions(
+                &[BrowserAction::WaitLoad {
+                    state: LoadState::NetworkIdle,
+                    timeout_ms: NETWORK_IDLE_WAIT_MS,
+                }],
+                false,
+            )
+            .await;
+    }
+    if let Some(selector) = &wait.wait_selector {
+        page.run_actions(
+            &[BrowserAction::WaitElement {
+                target: selector.clone(),
+                state: ElementState::Visible,
+                timeout_ms: WAIT_SELECTOR_TIMEOUT_MS,
+            }],
+            false,
+        )
+        .await
+        .map_err(|error| {
+            BrowserError::Timeout(format!("waiting for selector `{selector}`: {error}"))
+        })?;
+    }
+    if let Some(milliseconds) = wait.wait_ms.filter(|&ms| ms > 0) {
+        sleep(Duration::from_millis(milliseconds)).await;
+    }
+    Ok(())
+}
+
+/// Visible text length of the page's body, as the page renders it.
+async fn visible_text(page: &BrowserPage) -> Option<u64> {
+    page.evaluate("document.body ? document.body.innerText.replace(/\\s+/g, '').length : 0")
+        .await
+        .ok()?
+        .as_u64()
 }
 
 impl BrowserClient {
@@ -699,6 +777,7 @@ impl BrowserClient {
                 cloudflare::settle_after_solve(tab, timeout_ms).await?;
             }
         }
+        wait_after_load(tab, &options.wait).await?;
         let body = tab.source().await?;
         let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
         // The document response is read out of the ring's companion list: a

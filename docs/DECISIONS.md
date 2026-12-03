@@ -670,3 +670,14 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定: 一つ目のページが拒否（403・429・challenge）で、二つ目のページが拒否でなければ、二つ目を採る。短すぎるページかどうかは、これまでどおり取得の方針（`content_defect`）が判断する。MCP の段階上げも同じ関数を使うので、同じ扱いになる。
 - 証拠: 修正前のリリースビルドでは作業用の状態ファイルで daemon を再起動したあとの1回目が 403 だった。`rustscrapling fetch` も 403 だった。修正後はどちらも状態 200 になった。`cargo test --workspace` は 975 件成功した。追加した試験2件（`a_short_page_behind_a_cleared_challenge_replaces_the_interstitial` と `ladder_page_improves` の検査）は、修正前のコードで失敗した。
 - 戻し方: `ladder_page_improves` から、拒否を越えたページを採る条件を外す。
+
+## D-046 描画の完了は、読み込んだ同じページの上で待つ（2026-12-04、`integrate/gemini-prs`）
+
+- 問題（issue #38）: `auto` のブラウザ段は JavaScript の描画を待たずに薄い本文を返していた。`network_idle`・`wait`・`wait_selector` を指定する口もなかった。#63 はこれを CLI 側で作り直していたが、薄いページを見つけると新しいタブで同じ URL をもう一度読み込んでいた。待機を指定すると Cloudflare を解く経路も通らなかった。
+- 決定:
+  - `BrowserGetOptions` に `wait`（`PageWait`）を足す。読み込み、Cloudflare を解いた後の安定待ち（D-043）、待機の順に、同じタブで処理する。network idle は最大 8 秒で打ち切り、そのときのページを読む。`wait_selector` の上限は上流のページ期限と同じ 30 秒で、超えたら型付きの `Timeout` にする。
+  - 待機の指定がないときは、描画後の見える文字（`innerText` の空白を除いた長さ）が 120 字未満のページだけ network idle を待つ。Cloudflare の challenge ページは待たない。challenge を越えられるエンジンへ早く渡すためである。文字数は `Runtime.evaluate` で読む。`Runtime.enable` は使わない（D-007）。
+  - CLI の `auto`・`fetch`・`stealth` に `--network-idle`・`--wait`・`--wait-selector` を足す。HTTP 段だけのコマンドでは型付きエラーで拒む。daemon の要求には載らないので、指定したときは daemon を通さずに取得する。
+- 試験: `crates/rustscrapling-browser/tests/page_wait_chrome_e2e.rs`（実 Chrome、localhost）。読み込み後に `fetch` で描画するページが1回のナビゲーションで描画後の本文になること。要求を出さずに要素を足すページで、`wait_selector` がその要素を待つこと。どちらも待機を外したコードでは失敗した。
+- 互換影響: 薄いページの取得が最大 8 秒遅くなることがある。
+- 戻し方: `get_on_default_page` から `wait_after_load` の呼び出しを外す。
