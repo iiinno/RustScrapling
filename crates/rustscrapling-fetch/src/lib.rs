@@ -932,18 +932,23 @@ const MIN_USEFUL_TEXT: usize = 200;
 /// must never be judged by length. Script and style bodies are excluded because
 /// a JavaScript shell can carry more code than prose.
 fn visible_text_len(body: &[u8]) -> Option<usize> {
-    let head = &body[..body.len().min(65_536)];
-    let lowered = String::from_utf8_lossy(head).to_ascii_lowercase();
-    let bytes = lowered.as_bytes();
+    // Markup is recognised from the head, but the text is counted over the
+    // whole document: news and app pages carry more than 64 KiB of inline CSS,
+    // JSON and scripts before the first paragraph, and counting only the head
+    // called those pages thin and sent them to the browser.
+    let head = String::from_utf8_lossy(&body[..body.len().min(65_536)]).to_ascii_lowercase();
+    let head = head.as_bytes();
     // Partial documents often omit <html> and <!doctype>, so any tag pair is
     // enough evidence that this is markup rather than JSON or an image.
-    let markup = bytes.windows(5).any(|w| w == b"<html")
-        || bytes.windows(9).any(|w| w == b"<!doctype")
-        || bytes.windows(5).any(|w| w == b"<body")
-        || (bytes.windows(4).any(|w| w == b"<div") && bytes.windows(5).any(|w| w == b"</div"));
+    let markup = head.windows(5).any(|w| w == b"<html")
+        || head.windows(9).any(|w| w == b"<!doctype")
+        || head.windows(5).any(|w| w == b"<body")
+        || (head.windows(4).any(|w| w == b"<div") && head.windows(5).any(|w| w == b"</div"));
     if !markup {
         return None;
     }
+    let lowered = body.to_ascii_lowercase();
+    let bytes = lowered.as_slice();
     const SCRIPT: &[u8] = b"<script";
     const SCRIPT_END: &[u8] = b"</script";
     const STYLE: &[u8] = b"<style";

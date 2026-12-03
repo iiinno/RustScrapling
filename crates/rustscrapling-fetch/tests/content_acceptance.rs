@@ -448,6 +448,35 @@ async fn a_browser_that_cannot_start_is_named_in_the_refusal() {
 }
 
 #[tokio::test]
+async fn an_article_behind_a_large_head_is_not_thin() {
+    // A news page ships well over 64 KiB of inline styles and scripts before
+    // its first paragraph; its article is still there over plain HTTP.
+    let mut page = String::from("<!doctype html><html><head><style>");
+    page.push_str(&".rule { color: red; }\n".repeat(4_000));
+    page.push_str("</style><script>");
+    page.push_str(&"window.__state = {\"key\": \"value\"};\n".repeat(4_000));
+    page.push_str("</script></head><body><article>");
+    page.push_str(&"<p>Article text that arrives after the heavy head.</p>".repeat(20));
+    page.push_str("</article></body></html>");
+    assert!(page.len() > 128 * 1024);
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", page.as_bytes());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("the article arrives over HTTP");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no browser for a complete page"
+    );
+    assert_eq!(response.tier, FetchTier::Http);
+}
+
+#[tokio::test]
 async fn a_short_static_page_does_not_start_a_browser() {
     let fixture = HttpFixture::new(
         200,
