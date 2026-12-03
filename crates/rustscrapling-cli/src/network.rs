@@ -15,8 +15,12 @@ use rustscrapling_daemon::{
     FetchTier as DaemonTier,
 };
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
+use rustscrapling_fetch::plugins::{
+    apply_playbook_extraction, apply_playbook_headers, default_proxy_pool, fetch_with_plugins,
+};
 use rustscrapling_fetch::{
     ContentInput, FetchError, FetchErrorKind, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+    PluginRegistry,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
@@ -248,6 +252,15 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             )
         })?;
         let mut request = HttpRequest::new(method, target);
+        if let Ok(parsed) = url::Url::parse(target) {
+            if let Some(host) = parsed.host_str() {
+                if let Ok(reg) = PluginRegistry::discover_default() {
+                    if let Some(pb) = reg.match_playbook(host) {
+                        apply_playbook_headers(&mut request, pb);
+                    }
+                }
+            }
+        }
         if let Some(data) = &options.data {
             request = request.body(data.as_bytes().to_vec());
         }
@@ -269,7 +282,8 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
     let decoded = ContentInput::from(&response)
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
-    let document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    attach_playbook_extraction(&mut document, &response.final_url, &decoded.source);
     emit_output(document, options, decoded.extracted.as_ref())
 }
 
@@ -336,8 +350,23 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
         }
-        let outcome =
-            tokio::time::timeout_at(deadline, fetcher.fetch(HttpRequest::get(target), tier)).await;
+        let outcome = tokio::time::timeout_at(deadline, async {
+            if let Ok(reg) = PluginRegistry::discover_default() {
+                if !reg.is_empty() {
+                    let pool = default_proxy_pool();
+                    return fetch_with_plugins(
+                        &fetcher,
+                        &reg,
+                        &pool,
+                        HttpRequest::get(target),
+                        tier,
+                    )
+                    .await;
+                }
+            }
+            fetcher.fetch(HttpRequest::get(target), tier).await
+        })
+        .await;
         // Close the browsers before the runtime goes away, so their throwaway
         // profiles are deleted while the child handles are still valid. This
         // also runs after the deadline, so a timed-out browser is not leaked.
@@ -362,6 +391,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
+    attach_playbook_extraction(&mut document, &proxy.final_url, &decoded.source);
     emit_output(document, options, decoded.extracted.as_ref())
 }
 
@@ -405,6 +435,33 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "truncated": false,
     });
     emit_output(document, options, Some(&parsed))
+}
+
+/// If a discovered playbook matches `final_url`'s host and defines
+/// `extract_selectors`, run them and attach `"playbook": {"id", "extracted"}`.
+fn attach_playbook_extraction(document: &mut Value, final_url: &str, html: &str) {
+    let Ok(parsed) = url::Url::parse(final_url) else {
+        return;
+    };
+    let Some(host) = parsed.host_str() else {
+        return;
+    };
+    let Ok(reg) = PluginRegistry::discover_default() else {
+        return;
+    };
+    let Some(playbook) = reg.match_playbook(host) else {
+        return;
+    };
+    if playbook.extract_selectors.is_empty() {
+        return;
+    }
+    let extracted = apply_playbook_extraction(html, playbook);
+    if !extracted.is_empty() {
+        document["playbook"] = json!({
+            "id": playbook.id,
+            "extracted": extracted,
+        });
+    }
 }
 
 fn response_document(

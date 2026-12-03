@@ -77,6 +77,24 @@ pub struct PlaybookSpec {
     pub extract_selectors: BTreeMap<String, String>,
 }
 
+impl PlaybookSpec {
+    /// Parse `preferred_tier` ("http", "browser", "headed") into a [`crate::FetchTier`].
+    pub fn preferred_fetch_tier(&self) -> Option<crate::FetchTier> {
+        match self
+            .preferred_tier
+            .as_deref()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "http" => Some(crate::FetchTier::Http),
+            "browser" => Some(crate::FetchTier::Browser),
+            "headed" => Some(crate::FetchTier::Headed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PluginRequest {
     pub contract_version: u32,
@@ -225,11 +243,50 @@ impl PluginRegistry {
         self.plugins.iter().find(|p| p.id == id && p.enabled)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty() && self.playbooks.is_empty()
+    }
+
     pub fn match_playbook(&self, domain: &str) -> Option<&PlaybookSpec> {
         let low = domain.to_ascii_lowercase();
         self.playbooks
             .iter()
             .find(|pb| domain_matches(&pb.domain_pattern, &low))
+    }
+
+    /// Find the first enabled provider plugin declaring `capability` whose
+    /// `domain_patterns` match `domain` (empty patterns match any domain).
+    pub fn find_provider_by_capability(
+        &self,
+        capability: &str,
+        domain: &str,
+    ) -> Option<&PluginManifest> {
+        let low = domain.to_ascii_lowercase();
+        self.plugins.iter().find(|p| {
+            p.enabled
+                && p.kind == PluginKind::Provider
+                && p.capabilities.iter().any(|c| c == capability)
+                && (p.domain_patterns.is_empty()
+                    || p.domain_patterns
+                        .iter()
+                        .any(|pat| domain_matches(pat, &low)))
+        })
+    }
+
+    /// Asynchronous wrapper around [`Self::invoke_plugin`] that runs the child
+    /// process on Tokio's blocking thread pool so async callers are never stalled.
+    pub async fn invoke_plugin_async(
+        &self,
+        plugin_id: &str,
+        request: PluginRequest,
+    ) -> Result<PluginResponse, String> {
+        let plugin = self
+            .find_plugin(plugin_id)
+            .cloned()
+            .ok_or_else(|| format!("enabled plugin '{plugin_id}' not found"))?;
+        tokio::task::spawn_blocking(move || invoke_manifest(&plugin, &request))
+            .await
+            .map_err(|e| format!("plugin task failed: {e}"))?
     }
 
     /// Execute an enabled plugin using the versioned JSON-over-stdin/stdout
@@ -243,43 +300,411 @@ impl PluginRegistry {
         let plugin = self
             .find_plugin(plugin_id)
             .ok_or_else(|| format!("enabled plugin '{plugin_id}' not found"))?;
+        invoke_manifest(plugin, request)
+    }
+}
 
-        let parts: Vec<&str> = plugin.entry.split_whitespace().collect();
-        if parts.is_empty() {
-            return Err(format!("plugin '{plugin_id}' has empty entry command"));
-        }
-        let mut cmd = Command::new(parts[0]);
-        if parts.len() > 1 {
-            cmd.args(&parts[1..]);
-        }
-        if let Some(dir) = &plugin.base_dir {
-            cmd.current_dir(dir);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+fn invoke_manifest(
+    plugin: &PluginManifest,
+    request: &PluginRequest,
+) -> Result<PluginResponse, String> {
+    let plugin_id = &plugin.id;
+    let parts: Vec<&str> = plugin.entry.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err(format!("plugin '{plugin_id}' has empty entry command"));
+    }
+    let mut cmd = Command::new(parts[0]);
+    if parts.len() > 1 {
+        cmd.args(&parts[1..]);
+    }
+    if let Some(dir) = &plugin.base_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-        let req_json = serde_json::to_string(request)
-            .map_err(|e| format!("serializing plugin request: {e}"))?;
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawning plugin '{plugin_id}' ({}): {e}", plugin.entry))?;
-        let output = run_bounded(
-            &mut child,
-            req_json.into_bytes(),
-            Duration::from_millis(plugin.timeout_ms),
+    let req_json =
+        serde_json::to_string(request).map_err(|e| format!("serializing plugin request: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawning plugin '{plugin_id}' ({}): {e}", plugin.entry))?;
+    let output = run_bounded(
+        &mut child,
+        req_json.into_bytes(),
+        Duration::from_millis(plugin.timeout_ms),
+    )
+    .map_err(|e| format!("plugin '{plugin_id}': {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "plugin '{plugin_id}' exited with {}: {err}",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<PluginResponse>(&stdout)
+        .map_err(|e| format!("invalid JSON response from plugin '{plugin_id}': {e}"))
+}
+
+/// Apply a playbook's CSS `extract_selectors` to decoded HTML and return
+/// non-empty trimmed text values keyed by selector field name.
+pub fn apply_playbook_extraction(html: &str, playbook: &PlaybookSpec) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if playbook.extract_selectors.is_empty() {
+        return out;
+    }
+    let Ok(dom) = rustscrapling_dom::html5_backend::parse_html(
+        html,
+        &rustscrapling_dom::html5_backend::Html5Options::default(),
+    ) else {
+        return out;
+    };
+    for (field, selector) in &playbook.extract_selectors {
+        if let Ok(nodes) = rustscrapling_select::css::css(&dom, dom.root, selector) {
+            let joined: Vec<String> = nodes
+                .into_iter()
+                .map(|item| {
+                    item.get(&dom)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|text| !text.is_empty())
+                .collect();
+            if !joined.is_empty() {
+                out.insert(field.clone(), joined.join("\n"));
+            }
+        }
+    }
+    out
+}
+
+/// Parse comma-separated proxy URLs from `RUSTSCRAPLING_PROXIES`.
+pub fn default_proxy_pool() -> Vec<String> {
+    std::env::var("RUSTSCRAPLING_PROXIES")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Apply a matched playbook's headers to `request` without overwriting headers
+/// explicitly set by the caller (case-insensitive).
+pub fn apply_playbook_headers(
+    request: &mut rustscrapling_http::HttpRequest,
+    playbook: &PlaybookSpec,
+) {
+    for (name, value) in &playbook.headers {
+        if !request
+            .headers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            request.headers.insert(name.clone(), value.clone());
+        }
+    }
+}
+
+fn proxy_client_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, rustscrapling_http::HttpClient>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, rustscrapling_http::HttpClient>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn http_client_for_proxy(proxy: &str) -> Result<rustscrapling_http::HttpClient, crate::FetchError> {
+    if let Ok(cache) = proxy_client_cache().lock() {
+        if let Some(client) = cache.get(proxy) {
+            return Ok(client.clone());
+        }
+    }
+    let options = rustscrapling_http::HttpOptions {
+        direct: false,
+        proxy: Some(proxy.to_owned()),
+        ..rustscrapling_http::HttpOptions::default()
+    };
+    let client = rustscrapling_http::HttpClient::new(options).map_err(crate::FetchError::from)?;
+    if let Ok(mut cache) = proxy_client_cache().lock() {
+        cache.insert(proxy.to_owned(), client.clone());
+    }
+    Ok(client)
+}
+
+async fn select_proxy(
+    registry: &PluginRegistry,
+    proxy_pool: &[String],
+    domain: &str,
+    url: &str,
+) -> Option<String> {
+    if proxy_pool.is_empty() {
+        return None;
+    }
+    let provider = registry.find_provider_by_capability("proxy_select", domain)?;
+    let payload = serde_json::json!({
+        "domain": domain,
+        "url": url,
+        "proxies": proxy_pool,
+    });
+    let resp = registry
+        .invoke_plugin_async(&provider.id, PluginRequest::new("select", payload))
+        .await
+        .ok()?;
+    if !resp.ok {
+        return None;
+    }
+    resp.data
+        .get("selected")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn report_proxy(
+    registry: &PluginRegistry,
+    domain: &str,
+    proxy: &str,
+    success: bool,
+    elapsed_ms: u64,
+) {
+    let Some(provider) = registry.find_provider_by_capability("proxy_report", domain) else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "proxy": proxy,
+        "domain": domain,
+        "success": success,
+        "elapsed_ms": elapsed_ms,
+    });
+    let _ = registry
+        .invoke_plugin_async(&provider.id, PluginRequest::new("report", payload))
+        .await;
+}
+
+async fn try_challenge_hook(
+    fetcher: &crate::Fetcher,
+    registry: &PluginRegistry,
+    request: &mut rustscrapling_http::HttpRequest,
+    domain: &str,
+    tier: crate::FetchTier,
+    status: Option<u16>,
+) -> Option<Result<crate::FetchResponse, crate::FetchError>> {
+    let provider = registry.find_provider_by_capability("challenge_hook", domain)?;
+    let payload = serde_json::json!({
+        "url": request.url,
+        "domain": domain,
+        "status": status,
+        "tier": tier,
+    });
+    let resp = registry
+        .invoke_plugin_async(&provider.id, PluginRequest::new("solve", payload))
+        .await
+        .ok()?;
+    if !resp.ok {
+        return None;
+    }
+    if let Some(body) = resp
+        .data
+        .get("html")
+        .or_else(|| resp.data.get("body"))
+        .and_then(Value::as_str)
+    {
+        let resolved_status = resp
+            .data
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(200);
+        let final_url = resp
+            .data
+            .get("final_url")
+            .and_then(Value::as_str)
+            .unwrap_or(&request.url)
+            .to_owned();
+        let mut headers = Vec::new();
+        if let Some(map) = resp.data.get("headers").and_then(Value::as_object) {
+            for (k, v) in map {
+                if let Some(val) = v.as_str() {
+                    headers.push((k.clone(), val.to_owned()));
+                }
+            }
+        }
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("content-type".into(), "text/html; charset=utf-8".into()));
+        }
+        let response = crate::FetchResponse {
+            status: resolved_status,
+            final_url,
+            headers,
+            body: body.as_bytes().to_vec(),
+            tier,
+            protocol: Some(format!("plugin:{}", provider.id)),
+        };
+        if crate::content_defect(
+            response.status,
+            &response.headers,
+            &response.body,
+            response.tier,
+            &response.final_url,
         )
-        .map_err(|e| format!("plugin '{plugin_id}': {e}"))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "plugin '{plugin_id}' exited with {}: {err}",
-                output.status
-            ));
+        .is_none()
+        {
+            return Some(Ok(response));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        serde_json::from_str::<PluginResponse>(&stdout)
-            .map_err(|e| format!("invalid JSON response from plugin '{plugin_id}': {e}"))
+        return None;
+    }
+    let mut mutated = false;
+    if let Some(map) = resp.data.get("headers").and_then(Value::as_object) {
+        for (k, v) in map {
+            if let Some(val) = v.as_str() {
+                request.headers.insert(k.clone(), val.to_owned());
+                mutated = true;
+            }
+        }
+    }
+    if let Some(cookie_str) = resp.data.get("cookie").and_then(Value::as_str) {
+        request
+            .headers
+            .insert("Cookie".into(), cookie_str.to_owned());
+        mutated = true;
+    } else if let Some(cookies) = resp.data.get("cookies").and_then(Value::as_object) {
+        let pairs: Vec<String> = cookies
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|val| format!("{k}={val}")))
+            .collect();
+        if !pairs.is_empty() {
+            request.headers.insert("Cookie".into(), pairs.join("; "));
+            mutated = true;
+        }
+    }
+    if mutated {
+        return Some(fetcher.fetch(request.clone(), tier).await);
+    }
+    None
+}
+
+/// Execute `fetcher.fetch` with LimitBreak-compatible plugin wiring (#47):
+/// - Matches domain playbooks to inject default headers and `preferred_tier`.
+/// - Invokes `proxy_select` / `proxy_report` providers when `proxy_pool` is non-empty.
+/// - Invokes `challenge_hook` (`action: "solve"`) when a request is blocked.
+pub async fn fetch_with_plugins(
+    fetcher: &crate::Fetcher,
+    registry: &PluginRegistry,
+    proxy_pool: &[String],
+    mut request: rustscrapling_http::HttpRequest,
+    tier: crate::FetchTier,
+) -> Result<crate::FetchResponse, crate::FetchError> {
+    if registry.is_empty() {
+        return fetcher.fetch(request, tier).await;
+    }
+    let dom = url::Url::parse(&request.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    let mut effective_tier = tier;
+    if let Some(playbook) = registry.match_playbook(&dom) {
+        apply_playbook_headers(&mut request, playbook);
+        if tier == crate::FetchTier::Auto && fetcher.learned_tier(&request.url).await.is_none() {
+            if let Some(preferred) = playbook.preferred_fetch_tier() {
+                // Only promote to Browser/Headed explicitly; HTTP remains Auto
+                // so escalation still works if HTTP is blocked or needs rendering.
+                if preferred != crate::FetchTier::Http {
+                    effective_tier = preferred;
+                }
+            }
+        }
+    }
+
+    // If an HTTP tier is being used and a `proxy_select` provider is active,
+    // route the HTTP attempt through the selected proxy and report outcome.
+    let use_proxy_plugin = matches!(
+        effective_tier,
+        crate::FetchTier::Http | crate::FetchTier::Auto
+    );
+    if use_proxy_plugin {
+        if let Some(proxy) = select_proxy(registry, proxy_pool, &dom, &request.url).await {
+            let started = Instant::now();
+            let proxied = match http_client_for_proxy(&proxy) {
+                Ok(client) => client
+                    .request(request.clone())
+                    .await
+                    .map(crate::FetchResponse::from)
+                    .map_err(crate::FetchError::from),
+                Err(err) => Err(err),
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match proxied {
+                Ok(resp) if resp.success() => {
+                    report_proxy(registry, &dom, &proxy, true, elapsed_ms).await;
+                    return Ok(resp);
+                }
+                Ok(resp) if resp.blocked() => {
+                    report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
+                    if let Some(Ok(solved)) = try_challenge_hook(
+                        fetcher,
+                        registry,
+                        &mut request,
+                        &dom,
+                        effective_tier,
+                        Some(resp.status),
+                    )
+                    .await
+                    {
+                        return Ok(solved);
+                    }
+                    if effective_tier == crate::FetchTier::Http {
+                        return Err(crate::FetchError {
+                            kind: crate::FetchErrorKind::Blocked,
+                            message: format!("HTTP {} blocked via proxy", resp.status),
+                            hint: "Try another proxy or browser tier".into(),
+                            status: Some(resp.status),
+                        });
+                    }
+                }
+                Ok(resp) => {
+                    report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
+                    if effective_tier == crate::FetchTier::Http {
+                        return Ok(resp);
+                    }
+                }
+                Err(err) => {
+                    report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
+                    if effective_tier == crate::FetchTier::Http {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    match fetcher.fetch(request.clone(), effective_tier).await {
+        Ok(resp) => Ok(resp),
+        Err(err) if err.kind == crate::FetchErrorKind::Blocked => {
+            if let Some(solved) = try_challenge_hook(
+                fetcher,
+                registry,
+                &mut request,
+                &dom,
+                effective_tier,
+                err.status,
+            )
+            .await
+            {
+                return solved;
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
     }
 }
 
