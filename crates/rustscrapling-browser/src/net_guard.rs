@@ -795,10 +795,10 @@ enum PeerGate {
 
 #[cfg(target_os = "linux")]
 fn peer_gate(stream: &TcpStream) -> PeerGate {
-    let Ok(peer) = stream.peer_addr() else {
+    let (Ok(peer), Ok(guard)) = (stream.peer_addr(), stream.local_addr()) else {
         return PeerGate::Unknown;
     };
-    match peer_socket_uid(peer) {
+    match peer_socket_uid(peer, guard) {
         Some(uid) if uid == current_uid() => PeerGate::SameUser,
         Some(_) => PeerGate::OtherUser,
         None => PeerGate::Unknown,
@@ -825,62 +825,80 @@ extern "C" {
     fn getuid() -> u32;
 }
 
-/// Owner uid of the socket whose *local* address is `peer`.
+/// Owner uid of the client socket of the connection from `peer` to `guard`.
 ///
 /// Linux does not implement `SO_PEERCRED` for TCP sockets (it answers with an
 /// all-zero `ucred`), so the peer's own socket is looked up in `/proc/net/tcp`:
 /// its `local_address` is the loopback address and ephemeral port we accepted,
-/// and its `uid` column is the uid that created it. The guard only listens on
-/// `127.0.0.1`, so an IPv6 peer cannot be one of its clients.
+/// its `rem_address` is the guard's listener, and its `uid` column is the uid
+/// that created it. The guard only listens on `127.0.0.1`, so an IPv6 peer
+/// cannot be one of its clients.
 #[cfg(target_os = "linux")]
-fn peer_socket_uid(peer: SocketAddr) -> Option<u32> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let SocketAddr::V4(peer) = peer else {
+fn peer_socket_uid(peer: SocketAddr, guard: SocketAddr) -> Option<u32> {
+    let (SocketAddr::V4(peer), SocketAddr::V4(guard)) = (peer, guard) else {
         return None;
     };
-    let octets = peer.ip().octets();
-    let port = peer.port();
-    let key_bytes = [
-        HEX[(octets[3] >> 4) as usize],
-        HEX[(octets[3] & 0x0f) as usize],
-        HEX[(octets[2] >> 4) as usize],
-        HEX[(octets[2] & 0x0f) as usize],
-        HEX[(octets[1] >> 4) as usize],
-        HEX[(octets[1] & 0x0f) as usize],
-        HEX[(octets[0] >> 4) as usize],
-        HEX[(octets[0] & 0x0f) as usize],
-        b':',
-        HEX[((port >> 12) & 0x0f) as usize],
-        HEX[((port >> 8) & 0x0f) as usize],
-        HEX[((port >> 4) & 0x0f) as usize],
-        HEX[(port & 0x0f) as usize],
-    ];
-    let key = std::str::from_utf8(&key_bytes).expect("ASCII hex");
     let table = match std::fs::read_to_string("/proc/net/tcp") {
         Ok(table) => table,
         Err(error) => {
-            eprintln!("net_guard: /proc/net/tcp read failed for {key}: {error}");
+            eprintln!("net_guard: /proc/net/tcp read failed: {error}");
             return None;
         }
     };
-    let mut rows = 0usize;
+    let uid = uid_in_table(&table, peer, guard);
+    if uid.is_none() {
+        eprintln!(
+            "net_guard: uid row not found for {} among {} tcp rows",
+            proc_address(peer),
+            table.lines().count().saturating_sub(1)
+        );
+    }
+    uid
+}
+
+/// TCP state `TIME_WAIT` in `/proc/net/tcp`.
+#[cfg(target_os = "linux")]
+const TCP_TIME_WAIT: &str = "06";
+
+/// The uid in the `/proc/net/tcp` row of the socket at `peer` connected to
+/// `guard`. Matching the local address alone is not enough: an earlier
+/// connection from the same ephemeral port can linger in `TIME_WAIT`, and
+/// such a row has no owner (uid 0), so taking it refused the guard's own
+/// clients as another user. Both addresses are matched, and `TIME_WAIT`
+/// rows are skipped.
+#[cfg(target_os = "linux")]
+fn uid_in_table(
+    table: &str,
+    peer: std::net::SocketAddrV4,
+    guard: std::net::SocketAddrV4,
+) -> Option<u32> {
+    let local = proc_address(peer);
+    let remote = proc_address(guard);
     for line in table.lines().skip(1) {
-        rows += 1;
         let mut fields = line.split_ascii_whitespace();
-        let Some(_sl) = fields.next() else { continue };
-        let Some(local_addr) = fields.next() else {
+        let (Some(_sl), Some(local_addr), Some(rem_addr), Some(state)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        if local_addr != key {
+        if local_addr != local || rem_addr != remote || state == TCP_TIME_WAIT {
             continue;
         }
-        // Columns after local_address: 2=rem_address, 3=st, 4=tx:rx, 5=tr:tm, 6=retrnsmt, 7=uid
-        if let Some(uid_col) = fields.nth(5) {
-            return uid_col.parse().ok();
-        }
+        // Columns after st: tx_queue:rx_queue, tr:tm->when, retrnsmt, uid.
+        return fields.nth(3).and_then(|uid| uid.parse().ok());
     }
-    eprintln!("net_guard: uid row not found for {key} among {rows} tcp rows");
     None
+}
+
+/// An IPv4 socket address as `/proc/net/tcp` prints it: the address as a
+/// little-endian 32-bit hex number, then the port in hex.
+#[cfg(target_os = "linux")]
+fn proc_address(address: std::net::SocketAddrV4) -> String {
+    format!(
+        "{:08X}:{:04X}",
+        u32::from_le_bytes(address.ip().octets()),
+        address.port()
+    )
 }
 
 /// `host` without IPv6 brackets, trailing dot or uppercase.
@@ -1289,16 +1307,41 @@ mod tests {
         let (server, _) = listener.accept().await.unwrap();
         let peer = server.peer_addr().unwrap();
         assert_eq!(
-            peer_socket_uid(peer),
+            peer_socket_uid(peer, address),
             Some(current_uid()),
             "the peer socket in /proc/net/tcp belongs to this user"
         );
         assert!(matches!(peer_gate(&server), PeerGate::SameUser));
         assert_eq!(
-            peer_socket_uid(SocketAddr::from(([127, 0, 0, 1], 1))),
+            peer_socket_uid(SocketAddr::from(([127, 0, 0, 1], 1)), address),
             None,
             "a port with no socket has no owner"
         );
         drop(client);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lingering_time_wait_row_is_not_the_peer() {
+        // 127.0.0.1:40960 connected to the guard on 127.0.0.1:9000 (uid
+        // 1000). Rows a busy host also holds: the same port's earlier
+        // connection to 8080 and to the guard itself, both in TIME_WAIT
+        // with no owner (uid 0), listed first.
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            \x20  0: 0100007F:A000 0100007F:1F90 06 00000000:00000000 03:00000F00 00000000     0        0 0 3 0000000000000000\n\
+            \x20  1: 0100007F:A000 0100007F:2328 06 00000000:00000000 03:00000F00 00000000     0        0 0 3 0000000000000000\n\
+            \x20  2: 0100007F:2328 0100007F:A000 01 00000000:00000000 00:00000000 00000000  1000        0 77 1 0000000000000000\n\
+            \x20  3: 0100007F:A000 0100007F:2328 01 00000000:00000000 00:00000000 00000000  1000        0 78 1 0000000000000000\n";
+        let peer = std::net::SocketAddrV4::new([127, 0, 0, 1].into(), 40960);
+        let guard = std::net::SocketAddrV4::new([127, 0, 0, 1].into(), 9000);
+        assert_eq!(proc_address(peer), "0100007F:A000");
+        assert_eq!(uid_in_table(table, peer, guard), Some(1000));
+        // Only the lingering rows: no live socket, no owner to compare.
+        let lingering: String = table
+            .lines()
+            .take(3)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(uid_in_table(&lingering, peer, guard), None);
     }
 }
