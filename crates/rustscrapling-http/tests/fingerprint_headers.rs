@@ -103,7 +103,9 @@ async fn the_direct_client_uses_the_configured_profile_headers() {
     assert_eq!(sent["accept-language"], "en-US,en;q=0.9");
     // The default profile is upstream's `chrome` alias (#40).
     assert!(sent["user-agent"].contains("Chrome/149"));
-    assert_eq!(sent["referer"], "https://www.google.com/");
+    // Only the upstream-compatible `Fetcher` sends upstream's Google referer
+    // (D-051).
+    assert!(!sent.contains_key("referer"));
     assert!(sent["sec-ch-ua"].contains("Google Chrome"));
 }
 
