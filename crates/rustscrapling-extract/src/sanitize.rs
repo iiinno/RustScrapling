@@ -400,7 +400,6 @@ fn is_badge_url(raw: &str) -> bool {
                     | "badge.fury.io"
                     | "badges.gitter.im"
                     | "forthebadge.com"
-                    | "camo.githubusercontent.com"
             ) {
                 return true;
             }
@@ -424,8 +423,10 @@ fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, page_url: Option<&str>) -> bo
     }) {
         return true;
     }
-    if dom.attr(id, "data-canonical-src").is_some_and(is_badge_url) {
-        return true;
+    // GitHub serves every README image (screenshots and diagrams too) through
+    // camo; the original URL in `data-canonical-src` says whether it is a badge.
+    if let Some(canonical) = dom.attr(id, "data-canonical-src") {
+        return is_badge_url(canonical);
     }
     if let Some(src) = dom.attr(id, "src") {
         if is_badge_url(src) {
@@ -729,18 +730,19 @@ mod markdown_cleanup_tests {
         let html = r#"
         <html><body><article>
           <p>
-            <a href="https://github.com/iiinno/RustScrapling/actions"><img src="https://camo.githubusercontent.com/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f43492d70617373696e672d677265656e" alt="CI"></a>
+            <a href="https://github.com/iiinno/RustScrapling/actions"><img src="https://camo.githubusercontent.com/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f43492d70617373696e672d677265656e" data-canonical-src="https://img.shields.io/badge/CI-passing-green" alt="CI"></a>
             <a href="https://crates.io/crates/rustscrapling"><img src="https://img.shields.io/crates/v/rustscrapling.svg" alt="Crates.io"></a>
             <a href="https://github.com/iiinno/RustScrapling/actions/workflows/ci.yml"><img src="https://github.com/iiinno/RustScrapling/actions/workflows/ci.yml/badge.svg" alt="Build"></a>
           </p>
           <h1>RustScrapling</h1>
           <p>High-performance Rust web scraping library with adaptive selectors and stealth browser support.</p>
           <p><img src="https://example.com/diagram.png" alt="Architecture diagram"></p>
+          <p><img src="https://camo.githubusercontent.com/abcdef/73637265656e73686f74" data-canonical-src="https://example.com/screenshot.png" alt="Screenshot"></p>
         </article></body></html>
         "#;
         let page = extract(html, ExtractOptions::default()).expect("extract");
         assert!(
-            !page.markdown.contains("camo.githubusercontent.com"),
+            !page.markdown.contains("camo.githubusercontent.com/0123456789"),
             "camo badge URL leaked into markdown:\n{}",
             page.markdown
         );
@@ -763,6 +765,11 @@ mod markdown_cleanup_tests {
         assert!(
             page.markdown.contains("https://example.com/diagram.png"),
             "regular content image should be preserved:\n{}",
+            page.markdown
+        );
+        assert!(
+            page.markdown.contains("camo.githubusercontent.com/abcdef"),
+            "a README screenshot served through camo must be kept:\n{}",
             page.markdown
         );
     }
