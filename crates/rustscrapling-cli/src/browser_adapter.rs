@@ -236,7 +236,12 @@ impl CdpBackend {
                     BrowserClient::launch(launch).await
                 }
             }
-            .map_err(|e| failed(&format!("Could not initialize CDP browser: {e}")))?;
+            .map_err(|e| FetchError {
+                // An engine that cannot start is the one failure the ladder
+                // hands to the other engine (D-041).
+                kind: FetchErrorKind::BrowserUnavailable,
+                ..failed(&format!("Could not initialize CDP browser: {e}"))
+            })?;
             *guard = Some(client);
         }
         Ok(guard)
@@ -282,72 +287,37 @@ impl BrowserBackend for CdpBackend {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             let browser = self.ensure_browser(headed).await?;
-            let response = browser
-                .as_ref()
-                .expect("initialized browser")
-                .get(url, self.get_options(headed))
-                .await
-                .map_err(|e| failed(&format!("CDP navigation failed: {e}")))?;
-            if response.blocked.is_some() {
-                // Upstream solves the interstitial before reporting a failure, so
-                // a Cloudflare page is retried through the same solver the MCP
-                // executor uses instead of being refused outright.
-                let page = browser
-                    .as_ref()
-                    .expect("initialized browser")
-                    .open_page(false)
-                    .await
-                    .map_err(|e| failed(&format!("CDP could not open a page: {e}")))?;
-                let outcome = match page.navigate(url, std::time::Duration::from_secs(30)).await {
-                    Ok(()) => rustscrapling_browser::solve_cloudflare(&page, 30_000.0)
+            let client = browser.as_ref().expect("initialized browser");
+            let options = self.get_options(headed);
+            let response = match self.source {
+                // Obscura cannot clear a Cloudflare challenge; its page goes
+                // back as it is, and the ladder sends a challenge to Chrome.
+                BrowserSource::Obscura(_) => client.get(url, options).await,
+                // Chrome clears the challenge on the same navigation, as
+                // upstream `solve_cloudflare` does (D-041).
+                BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => {
+                    client
+                        .get_solving_cloudflare(url, options, CLOUDFLARE_SOLVE_TIMEOUT_MS)
                         .await
-                        .map_err(|e| failed(&format!("Cloudflare solve failed: {e}"))),
-                    Err(error) => Err(failed(&format!("CDP navigation failed: {error}"))),
-                };
-                let reloaded = if outcome.is_ok() {
-                    Some(
-                        browser
-                            .as_ref()
-                            .expect("initialized browser")
-                            .get(url, self.get_options(headed))
-                            .await,
-                    )
-                } else {
-                    None
-                };
-                let _ = page.close().await;
-                if let Some(Ok(refreshed)) = reloaded {
-                    if refreshed.blocked.is_none() {
-                        let Some(status) = refreshed.status else {
-                            return Err(failed("CDP did not supply an HTTP status"));
-                        };
-                        return Ok(FetchResponse {
-                            status,
-                            final_url: refreshed.final_url,
-                            headers: refreshed.headers.into_iter().collect(),
-                            body: refreshed.body.into_bytes(),
-                            tier: if headed {
-                                FetchTier::Headed
-                            } else {
-                                FetchTier::Browser
-                            },
-                            protocol: Some("CDP".into()),
-                        });
-                    }
                 }
-                return Err(FetchError {
-                    kind: FetchErrorKind::Blocked,
-                    message: "Browser received a CAPTCHA or challenge page".into(),
-                    hint: "Site challenge remains unresolved; verify manually".into(),
-                    status: response.status,
-                });
             }
+            .map_err(|error| match error {
+                rustscrapling_browser::BrowserError::Blocked(message) => FetchError {
+                    kind: FetchErrorKind::Blocked,
+                    message,
+                    hint: "Site challenge remains unresolved; verify manually".into(),
+                    status: None,
+                },
+                other => failed(&format!("CDP navigation failed: {other}")),
+            })?;
             let status = response.status.ok_or_else(|| FetchError {
                 kind: FetchErrorKind::Transport,
                 message: "CDP did not supply an HTTP status for this navigation".into(),
                 hint: "Enable network capture or inspect the page".into(),
                 status: None,
             })?;
+            // A page that is still a challenge or a refusal is returned with
+            // its status; the fetch policy judges it (`content_defect`).
             Ok(FetchResponse {
                 status,
                 final_url: response.final_url,
@@ -363,6 +333,9 @@ impl BrowserBackend for CdpBackend {
         })
     }
 }
+
+/// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
+const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
 
 fn obscura_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {

@@ -1141,7 +1141,8 @@ fn cli_browser_tier_commands_use_obscura() {
     assert!(text_of(&stealth["content"]["text"]).contains("rendered-by-js"));
 
     let broken = run_cli(&["fetch", &page, "--obscura-path", "/missing"], &state);
-    assert_eq!(error_kind(&broken), "transport");
+    // An engine that cannot start is `unavailable` (D-041).
+    assert_eq!(error_kind(&broken), "unavailable");
 
     std::fs::remove_dir_all(root).unwrap();
 }

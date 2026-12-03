@@ -46,6 +46,13 @@ pub use response::{
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a>;
+
+    /// Fetch a page already seen behind a Cloudflare challenge. A backend with
+    /// several engines sends it straight to the one that can clear the
+    /// challenge (D-041); a single engine fetches it as any other page.
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        self.fetch(url, headed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -409,7 +416,7 @@ impl Fetcher {
     ) -> Result<FetchResponse, FetchError> {
         let _ = domain(&request.url)?;
         if tier != FetchTier::Auto {
-            return self.attempt(&request, tier).await;
+            return self.attempt(&request, tier, &mut false).await;
         }
         let initial = self
             .learned_tier(&request.url)
@@ -430,6 +437,9 @@ impl Fetcher {
         // JavaScript shell keeps its navigation text), but it still beats an
         // error when no later tier does better.
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
+        // Set when a tier answered with a Cloudflare challenge: the browser
+        // tier then goes straight to the engine that can clear it (D-041).
+        let mut cloudflare = false;
         for &choice in candidates {
             if choice != FetchTier::Http && self.browser.is_none() {
                 break;
@@ -440,7 +450,7 @@ impl Fetcher {
                 break;
             }
             let started = Instant::now();
-            match self.attempt(&request, choice).await {
+            match self.attempt(&request, choice, &mut cloudflare).await {
                 Ok(response) => {
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
@@ -542,10 +552,15 @@ impl Fetcher {
             status: None,
         }))
     }
+    /// One tier's attempt. `cloudflare` carries what earlier tiers saw: when
+    /// set, the browser is asked through [`BrowserBackend::fetch_cloudflare`];
+    /// when this tier's own answer is a Cloudflare challenge, it is set for the
+    /// tiers after it.
     async fn attempt(
         &self,
         req: &HttpRequest,
         tier: FetchTier,
+        cloudflare: &mut bool,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
             FetchTier::Http => self
@@ -569,12 +584,20 @@ impl Fetcher {
                     hint: "install and configure browser support".into(),
                     status: None,
                 })?;
-                let mut result = browser.fetch(&req.url, tier == FetchTier::Headed).await?;
+                let headed = tier == FetchTier::Headed;
+                let mut result = if *cloudflare {
+                    browser.fetch_cloudflare(&req.url, headed).await?
+                } else {
+                    browser.fetch(&req.url, headed).await?
+                };
                 result.tier = tier;
                 Ok(result)
             }
             FetchTier::Auto => unreachable!(),
         }?;
+        if cloudflare_challenge(&response.headers, &response.body) {
+            *cloudflare = true;
+        }
         // A HEAD response has no body by definition; every other 2xx candidate
         // must carry content the caller can actually use.
         if req.method != "HEAD" && (200..300).contains(&response.status) {
@@ -742,17 +765,21 @@ pub fn fallback_note(response: &FetchResponse) -> Option<FallbackNote> {
 ///
 /// This is the rule [`BrowserLadder`] applies, exposed for callers that own the
 /// browser session themselves (the MCP executor navigates one long-lived page
-/// and cannot hand the ladder a [`BrowserBackend`]). A refused or challenged
-/// page escalates as [`FallbackReason::Blocked`]; a document too thin to be an
-/// article escalates as [`FallbackReason::ThinContent`].
-pub fn ladder_page_reason(status: u16, body: &[u8]) -> Option<FallbackReason> {
-    if blocked_page(status, body) {
-        Some(FallbackReason::Blocked)
-    } else if visible_text_len(body).is_some_and(|visible| visible < MIN_USEFUL_TEXT) {
-        Some(FallbackReason::ThinContent)
-    } else {
-        None
-    }
+/// and cannot hand the ladder a [`BrowserBackend`]). Only a Cloudflare
+/// challenge escalates, as [`FallbackReason::Blocked`] (D-041): Chrome is the
+/// engine for Cloudflare, and every other page stays on the primary. The
+/// status is kept in the signature for the callers; a bare 403 is not a
+/// Cloudflare challenge.
+pub fn ladder_page_reason(_status: u16, body: &[u8]) -> Option<FallbackReason> {
+    is_challenge(body).then_some(FallbackReason::Blocked)
+}
+
+/// Whether a response is a Cloudflare challenge: the interstitial's own
+/// markers, or Cloudflare's `cf-mitigated: challenge` header (D-041).
+pub fn cloudflare_challenge(headers: &[(String, String)], body: &[u8]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge")
+    }) || is_challenge(body)
 }
 
 /// Whether the second engine's page should replace the primary's: it is a
@@ -765,19 +792,27 @@ pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bo
 
 /// Two browsers in priority order, used as a single [`BrowserBackend`].
 ///
-/// The primary is asked first. When it answers with a challenge, a page too thin
-/// to be an article, or a retryable failure, the secondary is asked once and its
-/// result is kept when it is at least as usable. The switch is recorded on the
-/// response `protocol` ([`FALLBACK_PROTOCOL_KEY`]) so a caller can tell that the
-/// configured default browser did not produce the page. When the secondary is
-/// absent from the deployment, nothing changes: the primary's typed error is
-/// returned as it was.
+/// The primary is asked first. The secondary is the Cloudflare engine (D-041):
+/// it is asked once when the primary answers with a Cloudflare challenge or
+/// cannot start, and its result is kept when it is at least as usable. A host
+/// seen behind Cloudflare is remembered, and its later pages go to the
+/// secondary directly. The switch is recorded on the response `protocol`
+/// ([`FALLBACK_PROTOCOL_KEY`]) so a caller can tell that the configured default
+/// browser did not produce the page. When the secondary is absent from the
+/// deployment, nothing changes: the primary's typed error is returned as it was.
 pub struct BrowserLadder {
     primary: Arc<dyn BrowserBackend>,
     secondary: Arc<dyn BrowserBackend>,
     primary_name: String,
     secondary_name: String,
+    /// Hosts seen behind Cloudflare, with when they were last seen.
+    cloudflare_hosts: std::sync::Mutex<HashMap<String, Instant>>,
 }
+
+/// How long a host stays on the Cloudflare engine after its last challenge.
+const CLOUDFLARE_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Bound on remembered Cloudflare hosts; the oldest is forgotten first.
+const MAX_CLOUDFLARE_HOSTS: usize = 4096;
 
 impl BrowserLadder {
     /// Wrap a primary and a fallback backend under the labels used in the note.
@@ -792,7 +827,62 @@ impl BrowserLadder {
             secondary,
             primary_name: primary_name.to_owned(),
             secondary_name: secondary_name.to_owned(),
+            cloudflare_hosts: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    fn remember_cloudflare(&self, url: &str) {
+        let Ok(host) = domain(url) else {
+            return;
+        };
+        let mut hosts = self
+            .cloudflare_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        hosts.retain(|_, seen| now.duration_since(*seen) < CLOUDFLARE_HOST_TTL);
+        if hosts.len() >= MAX_CLOUDFLARE_HOSTS && !hosts.contains_key(&host) {
+            if let Some(oldest) = hosts
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(host, _)| host.clone())
+            {
+                hosts.remove(&oldest);
+            }
+        }
+        hosts.insert(host, now);
+    }
+
+    fn known_cloudflare(&self, url: &str) -> bool {
+        let Ok(host) = domain(url) else {
+            return false;
+        };
+        self.cloudflare_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&host)
+            .is_some_and(|seen| seen.elapsed() < CLOUDFLARE_HOST_TTL)
+    }
+
+    /// Fetch on the Cloudflare engine. If it cannot start, the primary still
+    /// answers, so a deployment without Chrome keeps working as before.
+    async fn fetch_on_secondary(
+        &self,
+        url: &str,
+        headed: bool,
+    ) -> Result<FetchResponse, FetchError> {
+        match self.secondary.fetch_cloudflare(url, headed).await {
+            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => {
+                self.primary.fetch(url, headed).await
+            }
+            Ok(mut page) => {
+                // The configured default browser did not produce this page.
+                let note = self.switch_note(FallbackReason::Blocked, None);
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn switch_note(&self, reason: FallbackReason, status: Option<u16>) -> FallbackNote {
@@ -814,8 +904,18 @@ impl BrowserLadder {
 }
 
 impl BrowserBackend for BrowserLadder {
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.remember_cloudflare(url);
+            self.fetch_on_secondary(url, headed).await
+        })
+    }
+
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
+            if self.known_cloudflare(url) {
+                return self.fetch_on_secondary(url, headed).await;
+            }
             let primary = self.primary.fetch(url, headed).await;
             let reason = match &primary {
                 Ok(response) => ladder_defect(response),
@@ -824,6 +924,9 @@ impl BrowserBackend for BrowserLadder {
             let Some(reason) = reason else {
                 return primary;
             };
+            if reason == FallbackReason::Blocked {
+                self.remember_cloudflare(url);
+            }
             let primary_status = match &primary {
                 Ok(response) => response.status.into(),
                 Err(error) => error.status,
@@ -870,9 +973,10 @@ impl BrowserBackend for BrowserLadder {
     }
 }
 
-/// The defect that makes a primary browser result worth a second engine.
+/// The defect that makes a primary browser result worth a second engine: a
+/// Cloudflare challenge (D-041).
 fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
-    ladder_page_reason(response.status, &response.body)
+    cloudflare_challenge(&response.headers, &response.body).then_some(FallbackReason::Blocked)
 }
 
 /// A page a caller can work with: not a refusal, and not a JavaScript shell.
@@ -886,14 +990,10 @@ fn blocked_page(status: u16, body: &[u8]) -> bool {
     status == 403 || status == 429 || is_challenge(body)
 }
 
+/// A primary failure worth the second engine: only an engine that cannot
+/// start. A timeout or a navigation error stays the primary's answer (D-041).
 fn ladder_error_reason(kind: FetchErrorKind) -> Option<FallbackReason> {
-    match kind {
-        FetchErrorKind::Blocked => Some(FallbackReason::Blocked),
-        FetchErrorKind::Timeout => Some(FallbackReason::Timeout),
-        FetchErrorKind::BrowserUnavailable => Some(FallbackReason::Unavailable),
-        FetchErrorKind::Browser | FetchErrorKind::Transport => Some(FallbackReason::Error),
-        _ => None,
-    }
+    (kind == FetchErrorKind::BrowserUnavailable).then_some(FallbackReason::Unavailable)
 }
 
 fn domain(input: &str) -> Result<String, FetchError> {
@@ -1276,18 +1376,167 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_javascript_shell_escalates_without_being_called_a_block() {
+    async fn a_javascript_shell_stays_on_the_primary() {
         let primary = Scripted::new(Ok((200, shell())));
         let fallback = Scripted::new(Ok((200, article())));
-        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback.clone(), "chrome");
         let page = ladder
             .fetch("https://example.com/app", false)
             .await
             .unwrap();
+        assert!(fallback_note(&page).is_none());
+        assert_eq!(*fallback.calls.lock().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_bare_refusal_is_not_sent_to_chrome() {
+        let primary = Scripted::new(Ok((403, b"<html><body><p>no</p></body></html>".to_vec())));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback.clone(), "chrome");
+        let page = ladder.fetch("https://example.com/r", false).await.unwrap();
+        assert_eq!(page.status, 403);
+        assert_eq!(*fallback.calls.lock().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cloudflare_host_goes_straight_to_chrome_after_its_first_challenge() {
+        let obscura = Scripted::new(Ok((403, challenge())));
+        let chrome = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+        ladder.fetch("https://cf.example/a", false).await.unwrap();
+        let page = ladder.fetch("https://CF.example/b", false).await.unwrap();
+        assert!(page.success());
         assert_eq!(
-            fallback_note(&page).map(|note| note.reason),
-            Some(FallbackReason::ThinContent)
+            *obscura.calls.lock().await,
+            1,
+            "the second page skips Obscura"
         );
+        assert_eq!(*chrome.calls.lock().await, 2);
+        assert_eq!(
+            page.protocol.as_deref(),
+            Some("CDP; fallback=chrome; reason=blocked")
+        );
+        // Another host is not affected.
+        ladder.fetch("https://plain.example/", false).await.unwrap();
+        assert_eq!(*obscura.calls.lock().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_cloudflare_hint_skips_the_primary() {
+        let obscura = Scripted::new(Ok((200, article())));
+        let chrome = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+        ladder
+            .fetch_cloudflare("https://cf.example/", false)
+            .await
+            .unwrap();
+        ladder
+            .fetch("https://cf.example/next", false)
+            .await
+            .unwrap();
+        assert_eq!(*obscura.calls.lock().await, 0);
+        assert_eq!(*chrome.calls.lock().await, 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_startable_chrome_the_hint_falls_back_to_the_primary() {
+        let obscura = Scripted::new(Ok((200, article())));
+        let chrome = Scripted::new(Err(failure(FetchErrorKind::BrowserUnavailable)));
+        let ladder =
+            BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+        let page = ladder
+            .fetch_cloudflare("https://cf.example/", false)
+            .await
+            .unwrap();
+        assert!(page.success());
+        assert!(fallback_note(&page).is_none());
+        assert_eq!(*obscura.calls.lock().await, 1);
+    }
+
+    /// One local HTTP answer: a Cloudflare challenge flagged by its header.
+    async fn serve_cloudflare_challenge() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let body = "<html><body>one moment</body></html>";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\n\
+                     content-type: text/html\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    /// Records which entry point the fetcher used.
+    struct Routes {
+        plain: Arc<Mutex<usize>>,
+        cloudflare: Arc<Mutex<usize>>,
+    }
+    impl BrowserBackend for Routes {
+        fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+            Box::pin(async move {
+                *self.plain.lock().await += 1;
+                Err(FetchError {
+                    kind: FetchErrorKind::Timeout,
+                    message: format!("{url} timed out"),
+                    hint: String::new(),
+                    status: None,
+                })
+            })
+        }
+        fn fetch_cloudflare<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+            Box::pin(async move {
+                *self.cloudflare.lock().await += 1;
+                Ok(FetchResponse {
+                    status: 200,
+                    final_url: url.into(),
+                    headers: vec![],
+                    body: article(),
+                    tier: FetchTier::Browser,
+                    protocol: Some("CDP".into()),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_sends_an_http_cloudflare_challenge_to_the_cloudflare_engine() {
+        let url = serve_cloudflare_challenge().await;
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let routes = Arc::new(Routes {
+            plain: Arc::new(Mutex::new(0)),
+            cloudflare: Arc::new(Mutex::new(0)),
+        });
+        let fetcher = Fetcher::new(client, FetchOptions::default()).with_browser(routes.clone());
+        let page = fetcher
+            .fetch(HttpRequest::get(&url), FetchTier::Auto)
+            .await
+            .unwrap();
+        assert!(page.success());
+        assert_eq!(*routes.cloudflare.lock().await, 1);
+        assert_eq!(*routes.plain.lock().await, 0);
+    }
+
+    #[test]
+    fn the_cloudflare_header_alone_marks_a_challenge() {
+        let header = vec![("CF-Mitigated".to_owned(), "challenge".to_owned())];
+        assert!(cloudflare_challenge(&header, b"<html></html>"));
+        assert!(!cloudflare_challenge(&[], b"<html><body>403</body></html>"));
+        assert!(cloudflare_challenge(&[], &challenge()));
     }
 
     #[tokio::test]
@@ -1304,27 +1553,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_primary_timeout_is_refetched_and_recorded() {
+    async fn a_primary_timeout_stays_the_answer() {
         let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
         let fallback = Scripted::new(Ok((200, article())));
-        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
-        let page = ladder
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback.clone(), "chrome");
+        let error = ladder
             .fetch("https://example.com/slow", false)
             .await
-            .unwrap();
-        assert_eq!(
-            fallback_note(&page).map(|note| note.reason),
-            Some(FallbackReason::Timeout)
-        );
+            .unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::Timeout);
+        assert_eq!(*fallback.calls.lock().await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unstartable_primary_is_refetched_and_recorded() {
+        let primary = Scripted::new(Err(failure(FetchErrorKind::BrowserUnavailable)));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
+        let page = ladder.fetch("https://example.com/", false).await.unwrap();
         assert!(page
             .protocol
             .unwrap()
-            .contains("fallback=chrome; reason=timeout"));
+            .contains("fallback=chrome; reason=unavailable"));
     }
 
     #[tokio::test]
     async fn a_challenged_fallback_page_is_not_a_success() {
-        let primary = Scripted::new(Err(failure(FetchErrorKind::Timeout)));
+        let primary = Scripted::new(Err(failure(FetchErrorKind::BrowserUnavailable)));
         let fallback = Scripted::new(Ok((403, challenge())));
         let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
         let page = ladder.fetch("https://example.com/x", false).await.unwrap();
@@ -1334,7 +1589,7 @@ mod tests {
 
     #[tokio::test]
     async fn when_every_engine_fails_the_typed_error_names_both() {
-        let primary = Scripted::new(Err(failure(FetchErrorKind::Blocked)));
+        let primary = Scripted::new(Err(failure(FetchErrorKind::BrowserUnavailable)));
         let fallback = Scripted::new(Err(failure(FetchErrorKind::Browser)));
         let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback, "chrome");
         let error = ladder
@@ -1343,7 +1598,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, FetchErrorKind::Browser);
         assert!(
-            error.message.contains("chrome after obscura blocked"),
+            error.message.contains("chrome after obscura unavailable"),
             "{}",
             error.message
         );
@@ -1366,18 +1621,16 @@ mod tests {
     /// these two functions; they must agree with the ladder's own decisions.
     #[test]
     fn session_owners_share_the_ladder_policy() {
+        // A bare refusal is not Cloudflare: it stays on the primary (D-041).
         assert_eq!(
             ladder_page_reason(403, b"<html><body><p>refused</p></body></html>"),
-            Some(FallbackReason::Blocked)
+            None
         );
         assert_eq!(
             ladder_page_reason(200, &challenge()),
             Some(FallbackReason::Blocked)
         );
-        assert_eq!(
-            ladder_page_reason(200, &shell()),
-            Some(FallbackReason::ThinContent)
-        );
+        assert_eq!(ladder_page_reason(200, &shell()), None);
         assert_eq!(ladder_page_reason(200, &article()), None);
         // JSON is never judged by length, so it never escalates on thinness.
         assert_eq!(ladder_page_reason(200, br#"{"total":0}"#), None);

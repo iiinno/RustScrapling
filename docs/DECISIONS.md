@@ -600,3 +600,32 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 実測（同一 IP、Chrome for Testing 156.0.8078.80、headless）:
   - scrapingcourse の cloudflare-challenge: 修正後 4/4 通過。押下は1回で、所要は約13秒、status 200。修正前は 0/5 で、毎回3回押して `blocked` だった。本家は約17秒で通過した。
   - 回帰試験 `oopif_user_agent_chrome_e2e`（実 Chrome、127.0.0.1 と localhost のみ）: 修正後は通過する。上書きの配布を外すと、iframe に `HeadlessChrome/` が残って失敗する。
+
+## D-041 Chrome は Cloudflare 専用にし、Cloudflare と分かったページは Obscura を飛ばして Chrome で解く（2026-12-03、`feat/cloudflare-chrome-route`）
+
+- 背景: 所有者の決定（2026-12-03）。Cloudflare だけは本家と同じく Chrome を使い、その経路を限界まで最適化する。それ以外は Obscura で取る（`docs/PRINCIPLES.md`）。D-032 の梯子は Obscura の拒否・薄い本文・時間切れ・起動失敗のどれでも Chrome へ切り替えていた。issue #37 では、Cloudflare のページで Obscura が解けないソルバを 30 秒回し、`stage_timeout` になっていた。
+- 決定:
+  - 梯子が Chrome へ切り替えるのは、Obscura のページが Cloudflare の挑戦（挑戦ページの印、または `cf-mitigated: challenge`）のときと、Obscura が起動できないときだけにする。薄い本文・時間切れ・ナビゲーション失敗・Cloudflare 以外の 403 は Obscura の答えのまま返す。MCP の `ladder_page_reason` と `CaptureFailure::from_backend` も同じ規則にした。
+  - `auto` で HTTP 段が Cloudflare の挑戦を受けたら、ブラウザ段は `BrowserBackend::fetch_cloudflare` で Chrome へ直行する（Obscura を起動しない）。
+  - 梯子は Cloudflare と分かったホストを 24 時間（最大 4096 件）覚え、その後のページは最初から Chrome で取る。daemon が学習した `browser` 段から入っても Obscura を経由しない。記憶はプロセス内だけで、daemon を再起動すると消える。消えた後の最初の1件は、Obscura が挑戦ページをそのまま返し（ソルバは回さない）、梯子が Chrome へ回す。
+  - Chrome が起動できない配置では、`fetch_cloudflare` は Obscura へ戻る。Chrome の無い配置の挙動は変わらない。
+  - Chrome のソルバは同じナビゲーションの上で解く（`BrowserClient::get_solving_cloudflare`）。従来は「取得→挑戦なら別タブで開いて解く→もう一度取得」の3回のナビゲーションだった。挑戦が文書に無いページではソルバを呼ばない（検出の 5 秒の待ちを払わない）。Obscura ではソルバを回さない。
+  - 解いた後は、ネットワークが静まるまで（最大 5 秒、失敗しても続行）待ってから load と DOMContentLoaded を待つ。本家も解いた後に load を待つ。挑戦が消えて文書が入れ替わる途中で読むと、空のページ（`empty`）を返していた。
+  - 本家の一覧に無い `cType`（Stack Overflow の `precursor_interstitial`、2026-12）は、non-interactive と同じく待って解く。本家も検出できないが、Playwright が後でページを読むので結果的に通る。読み込み直後に読むと、挑戦の 403 を返していた。
+- 互換影響:
+  - CLI でブラウザが起動できないときのエラー種別は `transport` から `unavailable` に変わる（MCP の `browser_unavailable` と同じ意味）。梯子の記録も `reason=error` から `reason=unavailable` に変わる。D-032 の「CLI は起動失敗を `reason=error`」は置き換える。
+  - 既定の梯子は薄い本文や時間切れで Chrome へ切り替えなくなる。Chrome で取りたい呼び出し元は `--chrome-path`（MCP は `executable_path`）で固定できる。
+  - Cloudflare のホストへの2回目以降の取得では、Obscura を通らずに Chrome が答える。この場合の `protocol` は `CDP; fallback=chrome; reason=blocked` で、`status=` は付かない（Obscura に聞いていないため）。
+- 実測（2026-12-03、release ビルド、`auto`、Obscura 0.2.7 と Chrome for Testing 156.0.8078.80、headless、同一 IP）:
+
+  | URL | 結果 | 所要 | 本家（issue #37 の計測） |
+  |---|---|---|---|
+  | scrapingcourse.com/cloudflare-challenge | 200、62 字 | 13.3 秒 / 14.7 秒 | 18.5 秒 |
+  | stackoverflow.com/questions/11227809/... | 200、87,191 字 | 10.3 秒 | 13.8 秒 |
+  | www.producthunt.com | 200、3,890 字（Chrome 経由） | 2.0 秒 | 8.6 秒 |
+  | example.com | 200、911 字（Obscura のまま） | 0.7 秒 | — |
+
+  変更前の配備版では、上の3件はすべて `stage_timeout`（30 秒）だった。Stack Overflow は、`precursor_interstitial` の対応と解いた後の待ちを入れる前は、403（挑戦ページ）または `empty` で失敗した。
+- 試験: `rustscrapling-fetch` の `a_cloudflare_host_goes_straight_to_chrome_after_its_first_challenge`、`a_cloudflare_hint_skips_the_primary`、`without_a_startable_chrome_the_hint_falls_back_to_the_primary`、`auto_sends_an_http_cloudflare_challenge_to_the_cloudflare_engine`（localhost が `cf-mitigated` を返す）、`a_bare_refusal_is_not_sent_to_chrome`、`a_javascript_shell_stays_on_the_primary`、`a_primary_timeout_stays_the_answer`。`rustscrapling-browser` の `an_unlisted_interstitial_type_is_waited_out`。
+- 残る限界: Cloudflare ホストの記憶は daemon の再起動で消える（上記のとおり1件目は Obscura を一度通る）。reddit.com は本家も `blocked` で、この変更の対象外。
+- 戻し方: `BrowserBackend::fetch_cloudflare`、`cloudflare_challenge`、梯子の `cloudflare_hosts` と `fetch_on_secondary`、`Fetcher::attempt` の `cloudflare` 引数、`BrowserClient::get_solving_cloudflare` と `settle_after_solve`、`detect_cloudflare` の未登録 `cType` 分岐を外し、`ladder_page_reason`・`ladder_error_reason`・MCP の `from_backend` を D-032 の規則に戻す。

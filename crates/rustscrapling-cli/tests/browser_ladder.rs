@@ -116,7 +116,7 @@ fn an_unstartable_primary_is_recorded_as_a_chrome_fallback() {
     let receipt: Value = serde_json::from_slice(&output.stdout).expect("a JSON receipt");
     let protocol = receipt["protocol"].as_str().unwrap_or_default();
     assert!(protocol.contains("fallback=chrome"), "{receipt}");
-    assert!(protocol.contains("reason=error"), "{receipt}");
+    assert!(protocol.contains("reason=unavailable"), "{receipt}");
     assert_eq!(receipt["status"], 200, "{receipt}");
     let text = receipt["content"]["text"].as_str().unwrap_or_default();
     assert!(text.contains("Ladder fixture"), "{receipt}");
