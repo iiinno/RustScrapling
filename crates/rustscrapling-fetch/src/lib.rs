@@ -422,8 +422,21 @@ impl Fetcher {
             FetchTier::Auto => unreachable!(),
         };
         let mut first_error = None;
+        // Failures of the tiers after the first error, reported with it: a
+        // browser that cannot start must not hide behind the HTTP refusal.
+        let mut later_errors: Vec<String> = Vec::new();
+        // The most complete thin page seen so far. A page with less visible
+        // text than [`MIN_USEFUL_TEXT`] is escalated rather than returned (a
+        // JavaScript shell keeps its navigation text), but it still beats an
+        // error when no later tier does better.
+        let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         for &choice in candidates {
             if choice != FetchTier::Http && self.browser.is_none() {
+                break;
+            }
+            // A thin page was already found: a headed window is not opened to
+            // improve on it.
+            if choice == FetchTier::Headed && best_thin.is_some() {
                 break;
             }
             let started = Instant::now();
@@ -445,8 +458,38 @@ impl Fetcher {
                         response.tier,
                         &response.final_url,
                     ) else {
+                        let ms = started.elapsed().as_millis() as u64;
+                        let thin = (200..300).contains(&response.status)
+                            && self.options.detect_blocks
+                            && visible_text_len(&response.body)
+                                .is_some_and(|visible| visible < MIN_USEFUL_TEXT);
+                        // Only a thin HTTP page that runs scripts is rendered: a
+                        // short static page is what the page is, a thin browser
+                        // page too, and no headed window is opened for either.
+                        if thin
+                            && choice == FetchTier::Http
+                            && self.browser.is_some()
+                            && content::has_executable_script(&String::from_utf8_lossy(
+                                &response.body,
+                            ))
+                        {
+                            let visible = visible_text_len(&response.body).unwrap_or_default();
+                            if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
+                                best_thin = Some((visible, response, choice, ms));
+                            }
+                            continue;
+                        }
+                        if thin {
+                            let visible = visible_text_len(&response.body).unwrap_or_default();
+                            if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
+                                if seen > visible {
+                                    self.record_outcome(&request.url, tier, true, earlier_ms)
+                                        .await;
+                                    return Ok(earlier);
+                                }
+                            }
+                        }
                         if (200..300).contains(&response.status) {
-                            let ms = started.elapsed().as_millis() as u64;
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
                         return Ok(response);
@@ -457,7 +500,7 @@ impl Fetcher {
                     if !(200..300).contains(&response.status)
                         && error.kind != FetchErrorKind::Blocked
                     {
-                        return Ok(response);
+                        return Ok(best_thin.map_or(response, |(_, thin, ..)| thin));
                     }
                     // A refusal stays a failure, but the next tier may still
                     // serve the page. `detect_blocks=false` keeps the old
@@ -466,20 +509,30 @@ impl Fetcher {
                         return Ok(response);
                     }
                     if !escalatable(error.kind, self.options.detect_blocks) {
-                        return Err(error);
+                        return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
                     }
                     let ms = started.elapsed().as_millis() as u64;
                     self.record_outcome(&request.url, choice, false, ms).await;
-                    first_error.get_or_insert(error);
+                    note_failure(&mut first_error, &mut later_errors, choice, error);
                 }
                 Err(err) => {
                     if !escalatable(err.kind, self.options.detect_blocks) {
-                        return Err(err);
+                        return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
                     }
                     let ms = started.elapsed().as_millis() as u64;
                     self.record_outcome(&request.url, choice, false, ms).await;
-                    first_error.get_or_insert(err);
+                    note_failure(&mut first_error, &mut later_errors, choice, err);
                 }
+            }
+        }
+        if let Some((_, response, tier, ms)) = best_thin {
+            // No later tier produced more; the thin page is still the answer.
+            self.record_outcome(&request.url, tier, true, ms).await;
+            return Ok(response);
+        }
+        if let Some(error) = first_error.as_mut() {
+            if !later_errors.is_empty() {
+                error.message = format!("{}; then {}", error.message, later_errors.join("; "));
             }
         }
         Err(first_error.unwrap_or(FetchError {
@@ -536,6 +589,28 @@ impl Fetcher {
             }
         }
         Ok(response)
+    }
+}
+
+/// Keep the first failure as the typed answer and describe the later ones.
+fn note_failure(
+    first: &mut Option<FetchError>,
+    later: &mut Vec<String>,
+    tier: FetchTier,
+    error: FetchError,
+) {
+    if first.is_none() {
+        *first = Some(error);
+    } else {
+        let tier = serde_json::to_value(tier)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "tier".into());
+        later.push(format!(
+            "{tier} tier failed ({}): {}",
+            error.kind.as_str(),
+            error.message
+        ));
     }
 }
 

@@ -285,7 +285,7 @@ fn html_charset(body: &[u8]) -> Option<String> {
     None
 }
 
-fn has_executable_script(source: &str) -> bool {
+pub(crate) fn has_executable_script(source: &str) -> bool {
     let Ok(dom) = parse_html(source, &Html5Options::default()) else {
         return false;
     };
