@@ -7,11 +7,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const PLUGIN_CONTRACT_VERSION: u32 = 1;
+
+/// A plugin that prints more than this on stdout or stderr is stopped.
+const MAX_PLUGIN_OUTPUT: u64 = 16 * 1024 * 1024;
+/// Plugin directories nest at most this deep below the plugin root.
+const MAX_SCAN_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -29,7 +35,8 @@ pub struct PluginManifest {
     pub id: String,
     pub kind: PluginKind,
     pub version: String,
-    /// Command or relative script path executed when invoking this plugin.
+    /// Command executed when invoking this plugin, split on whitespace (no
+    /// shell, no quoting). It runs with the plugin root as working directory.
     pub entry: String,
     #[serde(default)]
     pub domain_patterns: Vec<String>,
@@ -37,9 +44,11 @@ pub struct PluginManifest {
     pub capabilities: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Wall-clock limit for one invocation; the plugin is killed when it is exceeded.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
-    /// Base directory containing the manifest (resolved at load time; not serialized).
+    /// The plugin root the manifest was found under (set at load time, not
+    /// serialized); `entry` runs with it as working directory.
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
 }
@@ -107,10 +116,14 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
-    /// Discover plugins from standard directories (`$RUSTSCRAPLING_PLUGIN_DIR`,
-    /// `~/.config/rustscrapling/plugins`, `.rustscrapling/plugins`).
-    /// Missing directories are silently ignored so core functionality never fails.
-    pub fn discover_default() -> Self {
+    /// Discover plugins from `$RUSTSCRAPLING_PLUGIN_DIR` and
+    /// `~/.config/rustscrapling/plugins`, in that order; for a repeated id the
+    /// first directory wins. Missing directories are skipped, but a manifest
+    /// that cannot be read or parsed is an error rather than a plugin that
+    /// silently disappears. The current directory is never searched: running
+    /// inside an untrusted checkout must not pick up its executables (pass
+    /// `--dir` for a project-local plugin directory).
+    pub fn discover_default() -> Result<Self, String> {
         let mut reg = Self::default();
         let mut dirs = Vec::new();
         if let Ok(env_dir) = std::env::var("RUSTSCRAPLING_PLUGIN_DIR") {
@@ -121,13 +134,12 @@ impl PluginRegistry {
         if let Ok(home) = std::env::var("HOME") {
             dirs.push(PathBuf::from(home).join(".config/rustscrapling/plugins"));
         }
-        dirs.push(PathBuf::from(".rustscrapling/plugins"));
         for d in dirs {
             if d.is_dir() {
-                let _ = reg.load_into(&d);
+                reg.load_into(&d)?;
             }
         }
-        reg
+        Ok(reg)
     }
 
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
@@ -140,17 +152,32 @@ impl PluginRegistry {
         if !dir.exists() {
             return Ok(());
         }
-        self.scan_recursive(dir, dir)
+        self.scan_recursive(dir, dir, 0)
     }
 
-    fn scan_recursive(&mut self, root: &Path, current: &Path) -> Result<(), String> {
+    fn scan_recursive(&mut self, root: &Path, current: &Path, depth: usize) -> Result<(), String> {
         let entries = std::fs::read_dir(current)
             .map_err(|e| format!("reading plugin dir {}: {e}", current.display()))?;
+        let mut entries: Vec<_> = entries
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("reading plugin dir {}: {e}", current.display()))?;
+        // Directory order is filesystem-dependent; sort so the first-wins
+        // rule for repeated ids is reproducible.
+        entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
             let path = entry.path();
-            if path.is_dir() {
-                self.scan_recursive(root, &path)?;
+            // `file_type` does not follow symlinks, so a link cannot loop the
+            // scan or pull in a tree outside the plugin root.
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("inspecting {}: {e}", path.display()))?;
+            if file_type.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    self.scan_recursive(root, &path, depth + 1)?;
+                }
+                continue;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -170,7 +197,9 @@ impl PluginRegistry {
                     ));
                 }
                 manifest.base_dir = Some(root.to_path_buf());
-                self.plugins.push(manifest);
+                if !self.plugins.iter().any(|p| p.id == manifest.id) {
+                    self.plugins.push(manifest);
+                }
             } else if name.ends_with(".playbook.json") {
                 let raw = std::fs::read_to_string(&path)
                     .map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -184,7 +213,9 @@ impl PluginRegistry {
                         PLUGIN_CONTRACT_VERSION
                     ));
                 }
-                self.playbooks.push(pb);
+                if !self.playbooks.iter().any(|p| p.id == pb.id) {
+                    self.playbooks.push(pb);
+                }
             }
         }
         Ok(())
@@ -201,7 +232,9 @@ impl PluginRegistry {
             .find(|pb| domain_matches(&pb.domain_pattern, &low))
     }
 
-    /// Execute an enabled plugin using the versioned JSON-over-stdin/stdout protocol.
+    /// Execute an enabled plugin using the versioned JSON-over-stdin/stdout
+    /// protocol. The plugin is killed when it runs past `timeout_ms` or prints
+    /// more than 16 MiB.
     pub fn invoke_plugin(
         &self,
         plugin_id: &str,
@@ -226,21 +259,17 @@ impl PluginRegistry {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let req_json = serde_json::to_string(request)
+            .map_err(|e| format!("serializing plugin request: {e}"))?;
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawning plugin '{plugin_id}' ({}): {e}", plugin.entry))?;
-
-        let req_json = serde_json::to_string(request)
-            .map_err(|e| format!("serializing plugin request: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(req_json.as_bytes())
-                .map_err(|e| format!("writing plugin stdin: {e}"))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("waiting for plugin '{plugin_id}': {e}"))?;
+        let output = run_bounded(
+            &mut child,
+            req_json.into_bytes(),
+            Duration::from_millis(plugin.timeout_ms),
+        )
+        .map_err(|e| format!("plugin '{plugin_id}': {e}"))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -252,6 +281,74 @@ impl PluginRegistry {
         serde_json::from_str::<PluginResponse>(&stdout)
             .map_err(|e| format!("invalid JSON response from plugin '{plugin_id}': {e}"))
     }
+}
+
+struct BoundedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Feed `input` to the child and collect its output on separate threads (so
+/// neither side can block on a full pipe), killing it at `timeout` or when an
+/// output stream exceeds `MAX_PLUGIN_OUTPUT`.
+fn run_bounded(
+    child: &mut Child,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<BoundedOutput, String> {
+    fn collect(
+        stream: Option<impl Read + Send + 'static>,
+    ) -> std::thread::JoinHandle<Result<Vec<u8>, String>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(stream) = stream {
+                stream
+                    .take(MAX_PLUGIN_OUTPUT + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("reading output: {e}"))?;
+            }
+            Ok(buf)
+        })
+    }
+    let stdin = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            // A plugin may exit without reading its input; that is its answer,
+            // not a write failure.
+            let _ = stdin.write_all(&input);
+        }
+    });
+    let stdout = collect(child.stdout.take());
+    let stderr = collect(child.stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("waiting: {e}"))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {} ms", timeout.as_millis()));
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let _ = writer.join();
+    let stdout = stdout
+        .join()
+        .map_err(|_| "stdout reader panicked".to_string())??;
+    let stderr = stderr
+        .join()
+        .map_err(|_| "stderr reader panicked".to_string())??;
+    if stdout.len() as u64 > MAX_PLUGIN_OUTPUT || stderr.len() as u64 > MAX_PLUGIN_OUTPUT {
+        return Err(format!("output exceeded {MAX_PLUGIN_OUTPUT} bytes"));
+    }
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 pub fn domain_matches(pattern: &str, domain: &str) -> bool {
@@ -270,16 +367,35 @@ pub fn domain_matches(pattern: &str, domain: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustscrapling-plugins-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn manifest(id: &str, entry: &str, timeout_ms: u64) -> String {
+        format!(
+            r#"{{"contract_version":1,"id":"{id}","kind":"provider","version":"0.1.0","entry":"{entry}","timeout_ms":{timeout_ms}}}"#
+        )
+    }
+
     #[test]
     fn loads_playbooks_and_executes_json_plugin() {
-        let dir = std::env::temp_dir().join("rustscrapling_neon_plugin_test");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch("echo");
         std::fs::create_dir_all(dir.join("providers")).unwrap();
         std::fs::create_dir_all(dir.join("playbooks")).unwrap();
-
+        std::fs::write(
+            dir.join("providers/echo.py"),
+            "import sys, json\nreq = json.load(sys.stdin)\nprint(json.dumps({'contract_version': 1, 'ok': True, 'data': {'echo': req['action']}}))\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join("providers/echo.plugin.json"),
-            r#"{"contract_version":1,"id":"echo-provider","kind":"provider","version":"0.1.0","entry":"python3 -c \"import sys,json; req=json.load(sys.stdin); print(json.dumps({'contract_version':1,'ok':True,'data':{'echo':req['action']}}))\"","domain_patterns":["*"],"enabled":true}"#,
+            manifest("echo-provider", "python3 providers/echo.py", 15_000),
         )
         .unwrap();
         std::fs::write(
@@ -292,21 +408,6 @@ mod tests {
         assert_eq!(reg.plugins.len(), 1);
         assert!(reg.match_playbook("sub.docs.rs").is_some());
         assert!(reg.match_playbook("example.com").is_none());
-
-        // Write a tiny script file to avoid shell quoting subtleties in split_whitespace
-        let script = dir.join("providers/echo.py");
-        std::fs::write(
-            &script,
-            "import sys, json\nreq = json.load(sys.stdin)\nprint(json.dumps({'contract_version': 1, 'ok': True, 'data': {'echo': req['action']}}))\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("providers/echo.plugin.json"),
-            r#"{"contract_version":1,"id":"echo-provider","kind":"provider","version":"0.1.0","entry":"python3 providers/echo.py","domain_patterns":["*"],"enabled":true}"#,
-        )
-        .unwrap();
-
-        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
         let resp = reg
             .invoke_plugin(
                 "echo-provider",
@@ -315,6 +416,63 @@ mod tests {
             .unwrap();
         assert!(resp.ok);
         assert_eq!(resp.data["echo"], "ping");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plugin_that_overruns_its_timeout_is_killed() {
+        let dir = scratch("timeout");
+        std::fs::write(
+            dir.join("slow.plugin.json"),
+            manifest("slow", "sleep 30", 200),
+        )
+        .unwrap();
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let started = Instant::now();
+        let error = reg
+            .invoke_plugin("slow", &PluginRequest::new("ping", serde_json::json!({})))
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_request_does_not_deadlock_a_plugin_that_answers_first() {
+        // `true` exits without reading stdin; a synchronous write of a payload
+        // larger than the pipe buffer would block or fail before the wait.
+        let dir = scratch("large");
+        std::fs::write(
+            dir.join("quiet.plugin.json"),
+            manifest("quiet", "true", 5_000),
+        )
+        .unwrap();
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let payload = serde_json::json!({ "blob": "x".repeat(4 * 1024 * 1024) });
+        let error = reg
+            .invoke_plugin("quiet", &PluginRequest::new("ping", payload))
+            .unwrap_err();
+        assert!(error.contains("invalid JSON response"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_does_not_hang_the_scan() {
+        let dir = scratch("loop");
+        std::os::unix::fs::symlink(&dir, dir.join("again")).unwrap();
+        std::fs::write(dir.join("ok.plugin.json"), manifest("ok", "true", 1_000)).unwrap();
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        assert_eq!(reg.plugins.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_manifest_is_reported() {
+        let dir = scratch("broken");
+        std::fs::write(dir.join("bad.plugin.json"), "{not json").unwrap();
+        let error = PluginRegistry::load_from_dir(&dir).unwrap_err();
+        assert!(error.contains("bad.plugin.json"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
