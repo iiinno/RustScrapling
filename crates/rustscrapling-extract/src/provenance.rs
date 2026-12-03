@@ -85,6 +85,7 @@ const BLOCK_TAGS: &[&str] = &[
 /// subtree size.
 struct BlockIndex<'d> {
     dom: &'d Dom,
+    excluded: crate::sanitize::Exclusions,
     /// Block elements in document order.
     blocks: Vec<NodeId>,
     texts: HashMap<NodeId, String>,
@@ -103,15 +104,16 @@ impl<'d> BlockIndex<'d> {
         Self {
             dom,
             blocks,
+            excluded: crate::sanitize::Exclusions::new(dom),
             texts: HashMap::new(),
         }
     }
 
     fn text(&mut self, id: NodeId) -> &str {
-        let dom = self.dom;
-        self.texts
-            .entry(id)
-            .or_insert_with(|| crate::sanitize::normalize(&crate::sanitize::visible_text(dom, id)))
+        let (dom, excluded) = (self.dom, &self.excluded);
+        self.texts.entry(id).or_insert_with(|| {
+            crate::sanitize::normalize(&crate::sanitize::visible_text(dom, excluded, id))
+        })
     }
 
     /// The first block (in document order) whose text contains the paragraph's

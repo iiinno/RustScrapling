@@ -5705,7 +5705,7 @@
         },
         {
           "crate": "rustscrapling-extract",
-          "line": 92,
+          "line": 93,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-extract/src/lib.rs"
         }
