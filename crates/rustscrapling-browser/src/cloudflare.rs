@@ -546,8 +546,29 @@ pub(crate) async fn settle_after_solve(
 ) -> Result<(), BrowserError> {
     best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
     wait_for_load(page, LoadState::Load, timeout_ms).await?;
-    wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
+    wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await?;
+    // A cleared interstitial can still be on its way to the page: Stack
+    // Overflow answers the retried request with a redirect to the canonical
+    // URL, and the load waits above returned on the document in between (476
+    // bytes, and the interstitial's 403 as the status). The page is read once
+    // two reads, `SETTLE_POLL` apart, agree on the URL and the document size.
+    let deadline = Instant::now() + SETTLE_WINDOW;
+    let mut previous = None;
+    loop {
+        let _ = wait_for_load(page, LoadState::Load, timeout_ms).await;
+        let current = (page.current_url().await?, page.source().await?.len());
+        if previous.as_ref() == Some(&current) || Instant::now() >= deadline {
+            return Ok(());
+        }
+        previous = Some(current);
+        sleep(SETTLE_POLL).await;
+    }
 }
+
+/// How long the page may keep changing after a solve before it is read as it
+/// is, and the pause between the two reads that must agree.
+const SETTLE_WINDOW: Duration = Duration::from_secs(10);
+const SETTLE_POLL: Duration = Duration::from_millis(300);
 
 /// Upstream `_wait_for_networkidle`, which logs and continues when the wait
 /// fails: a page that never goes idle is not a failed solve.

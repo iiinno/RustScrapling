@@ -643,3 +643,15 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `crates/rustscrapling-cli/tests/public_only.rs`。HTTP 段とブラウザ段（Obscura）がどちらも loopback を拒み、切り替えを外すと同じページを取れること。`--cdp-url` を拒むこと。切り替えの無い daemon には要求を渡さないこと。切り替えのある daemon は `status` で `public_only: true` を返し、自分でも拒むこと。値の解釈は `policy::tests`。
 - 配備: リサーチスタックでは daemon の unit と Router が起動する CLI の両方に `RUSTSCRAPLING_PUBLIC_ONLY=1` を設定する。
 - 戻し方: `crates/rustscrapling-cli/src/policy.rs` とその呼び出し、`CdpBackend::public_only`、`Status::public_only`・`DaemonConfig::public_only` を外す。
+
+## D-043 ページのネットワーク記録を常駐タスクで集め、Cloudflare を解いた後はページが落ち着くまで待つ（2026-12-03、`fix/cloudflare-reused-tab-status`）
+
+- 問題: 再配備後、daemon の Chrome タブで別のページを取った後に Stack Overflow を取ると、Cloudflare を解けていても状態コードが challenge の 403 になるか、本文が 476 バイトになった。原因は二つあった。
+  - ネットワーク記録はページを読むときに broadcast の受信口（容量 4096 件）からまとめて読み出していた。Cloudflare を解く数秒のあいだ誰も読まないので、重いページでは受信口が溢れた。読み出しは溢れ（`Lagged`）で止まり、状態コードを持つ最終文書の応答を取り逃した。状態コードは challenge の 403 のまま残った。
+  - 解いた直後のリダイレクトが着く前にページを読んでいた。
+- 決定:
+  - ネットワーク記録を集める作業を、ページを開いたときに起こす常駐タスク（`spawn_network_feed`）に移す。タスクはページが生きているあいだ受信口を読み続け、溢れても読み続ける。ページを読むときは、届いた分をタスクが読み終えるまで最大 200 ms 待つ。各ナビゲーションの待機ループとページ読み出し時の読み出しは削った。
+  - `settle_after_solve` の最後に、URL と本文の長さが 300 ms おきに2回続けて変わらなくなるまで待つ処理を足す。上限は 10 秒で、上限に達したらその時点の内容を返す。
+- 証拠: 実 Chrome 156 で、同じタブを使い回して scrapingcourse の Cloudflare ページ、Stack Overflow の質問2件、同じページを再度、の順に5件取った。修正前は2件目以降で 403 か 476 バイトだった。修正後は全件が状態 200 で、本文は Stack Overflow が 1.5〜1.8 MB、scrapingcourse が 4298 バイトだった。`cargo test --workspace` は 973 件成功、Chrome を使う ignored 試験は 24 件成功した。
+- 互換影響: 公開 API は変わらない。`capture_network` を立てたページごとにタスクが一つ増える。
+- 戻し方: `spawn_network_feed` と `NetworkFeed` を外し、`observe_network` の呼び出しを戻す。`settle_after_solve` の安定待ちを外す。
