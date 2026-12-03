@@ -35,9 +35,18 @@ impl Site {
     }
 
     fn serving(page: Vec<u8>) -> Self {
+        Self::serving_pages(vec![("/page", page)])
+    }
+
+    /// Several pages by path; `url` is the first one's.
+    fn serving_pages(pages: Vec<(&str, Vec<u8>)>) -> Self {
+        let pages: Vec<(String, Vec<u8>)> = pages
+            .into_iter()
+            .map(|(path, body)| (path.to_owned(), body))
+            .collect();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let url = format!("http://{}{}", listener.local_addr().unwrap(), pages[0].0);
         let version = Arc::new(AtomicUsize::new(1));
         let requests = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -71,8 +80,13 @@ impl Site {
                         let cleared = head.contains(&token)
                             && head
                                 .contains(&format!("user-agent: {}", AGENT.to_ascii_lowercase()));
+                        let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                        let page = pages
+                            .iter()
+                            .find(|(at, _)| *at == path)
+                            .map_or_else(|| pages[0].1.clone(), |(_, body)| body.clone());
                         let (status, extra, body) = if cleared {
-                            ("200 OK", "", page.clone())
+                            ("200 OK", "", page)
                         } else {
                             (
                                 "403 Forbidden",
@@ -184,21 +198,47 @@ async fn a_short_page_is_replayed_when_the_browser_read_no_more() {
 }
 
 #[tokio::test]
-async fn a_page_the_browser_had_to_render_is_left_to_the_browser() {
+async fn a_page_the_browser_had_to_render_is_still_read_by_the_browser() {
     // Over HTTP the page is an empty application shell; Chrome rendered it.
-    let shell =
-        b"<html><body><div id=app></div><script src=/app.js></script></body></html>".to_vec();
-    let site = Site::serving(shell);
+    let site = Site::serving(shell());
     let calls = Arc::new(AtomicUsize::new(0));
     let fetcher = rendering(&site, &calls, HttpOptions::default(), article());
     let get = || fetcher.fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto);
     for _ in 0..3 {
         assert_eq!(get().await.unwrap().tier, FetchTier::Browser);
     }
-    // First try over HTTP, the one replay, then the browser only: the host
-    // rests instead of paying a refused replay on every page.
-    assert_eq!(site.requests.load(Ordering::SeqCst), 2);
+    // The first try over HTTP, then one replay per page: the plain HTTP tier,
+    // which would only be challenged, is not asked again.
+    assert_eq!(site.requests.load(Ordering::SeqCst), 3);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_short_page_does_not_vouch_for_another_page_of_the_host() {
+    // scrapingcourse.com: the cleared challenge page is 55 characters, and
+    // /javascript-rendering is a 49-character shell until rendered. The
+    // first page's measure must not let the second through.
+    let site = Site::serving_pages(vec![("/challenge", short_page()), ("/app", shell())]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = rendering(&site, &calls, HttpOptions::default(), short_page());
+    let challenge = site.url.clone();
+    let app = challenge.replace("/challenge", "/app");
+    let get = |url: &str| fetcher.fetch(HttpRequest::get(url.to_owned()), FetchTier::Auto);
+    assert_eq!(get(&challenge).await.unwrap().tier, FetchTier::Browser);
+    assert_eq!(get(&challenge).await.unwrap().tier, FetchTier::Http);
+    assert_eq!(get(&app).await.unwrap().tier, FetchTier::Browser);
+    // The clearance still works for the short page.
+    assert_eq!(get(&challenge).await.unwrap().tier, FetchTier::Http);
+}
+
+fn shell() -> Vec<u8> {
+    b"<html><body><div id=app>Loading the application, please wait a moment</div><script src=/app.js></script></body></html>".to_vec()
+}
+
+fn short_page() -> Vec<u8> {
+    b"<html><body><main><h1>Challenge</h1><h2>You bypassed the challenge!</h2></main>\
+        <script>console.log(1)</script></body></html>"
+        .to_vec()
 }
 
 #[tokio::test]

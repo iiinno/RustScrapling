@@ -454,15 +454,23 @@ impl Fetcher {
     async fn fetch_auto(
         &self,
         request: HttpRequest,
-        initial: FetchTier,
+        mut initial: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        // A host whose challenge Chrome already cleared is read over HTTP with
-        // that clearance first (D-049); a refusal sends it down the ladder.
         // Only a Cloudflare host is ever learned on the headed tier (D-044);
         // without this a ladder that starts there would skip it.
         let mut cloudflare = initial == FetchTier::Headed;
-        if let Some(response) = self.replay_clearance(&request, &mut cloudflare).await {
-            return Ok(response);
+        // A host whose challenge Chrome already cleared is read over HTTP with
+        // that clearance first (D-049). When that is not the page, the plain
+        // HTTP tier would only be challenged: the ladder starts at the browser.
+        match self.replay_clearance(&request).await {
+            Some(Replay::Page(response)) => return Ok(*response),
+            Some(Replay::NeedsBrowser) => {
+                cloudflare = true;
+                if initial == FetchTier::Http {
+                    initial = FetchTier::Browser;
+                }
+            }
+            None => {}
         }
         let candidates = match initial {
             FetchTier::Http => &[FetchTier::Http, FetchTier::Browser, FetchTier::Headed][..],
@@ -596,52 +604,54 @@ impl Fetcher {
         }))
     }
     /// The page over HTTP with a kept Cloudflare clearance, when one applies
-    /// and the answer is a usable page. Anything else drops the clearance and
-    /// returns `None` for the ladder; a challenge sets `cloudflare` for it.
-    async fn replay_clearance(
-        &self,
-        request: &HttpRequest,
-        cloudflare: &mut bool,
-    ) -> Option<FetchResponse> {
+    /// (`None` when none does). A challenge, a refusal or a transport error
+    /// drops the clearance. A page the browser rendered more of keeps it: the
+    /// clearance worked, the page needs the browser.
+    async fn replay_clearance(&self, request: &HttpRequest) -> Option<Replay> {
         let (prepared, rendered_text) = self
             .clearances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prepare(request)?;
-        let usable = match self.http.request(prepared).await {
+        let (outcome, accepted) = match self.http.request(prepared).await {
             Ok(response) => {
                 let response = FetchResponse::from(response);
+                let defect = content_defect(
+                    response.status,
+                    &response.headers,
+                    &response.body,
+                    response.tier,
+                    &response.final_url,
+                );
+                let two_xx = (200..300).contains(&response.status);
                 if cloudflare_challenge(&response.headers, &response.body) {
-                    *cloudflare = true;
-                    None
-                } else if (200..300).contains(&response.status)
-                    && content_defect(
-                        response.status,
-                        &response.headers,
-                        &response.body,
-                        response.tier,
-                        &response.final_url,
-                    )
-                    .is_none()
-                    && !thinner_than_rendered(&response.body, rendered_text)
-                {
-                    Some(response)
+                    (Replay::NeedsBrowser, false)
+                } else if let Some(defect) = defect {
+                    if !two_xx && defect.kind != FetchErrorKind::Blocked {
+                        // A definitive answer (a 404) is the answer, as on
+                        // the ladder.
+                        (Replay::Page(Box::new(response)), true)
+                    } else {
+                        (Replay::NeedsBrowser, two_xx)
+                    }
+                } else if thinner_than_rendered(&response.body, rendered_text) {
+                    (Replay::NeedsBrowser, true)
                 } else {
-                    None
+                    (Replay::Page(Box::new(response)), true)
                 }
             }
-            Err(_) => None,
+            Err(_) => (Replay::NeedsBrowser, false),
         };
         let mut clearances = self
             .clearances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if usable.is_some() {
+        if accepted {
             clearances.confirm(&request.url);
         } else {
             clearances.refuse(&request.url);
         }
-        usable
+        Some(outcome)
     }
 
     /// One tier's attempt. `cloudflare` carries what earlier tiers saw: when
@@ -694,11 +704,11 @@ impl Fetcher {
             *cloudflare = true;
         } else if let Some(clearance) = clearance {
             if (200..300).contains(&response.status) {
-                let visible = content_text_len(&response.body).unwrap_or_default();
+                let rendered = content_text_len(&response.body).unwrap_or_default();
                 self.clearances
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .store(clearance.with_rendered_text(visible));
+                    .store(clearance, &req.url, rendered);
             }
         }
         // A HEAD response has no body by definition; every other 2xx candidate
@@ -1136,11 +1146,23 @@ fn domain(input: &str) -> Result<String, FetchError> {
 /// response is still returned rather than turning a usable page into an error.
 const MIN_USEFUL_TEXT: usize = 200;
 
-/// A replayed page that runs scripts and reads less than the browser read
-/// with the same clearance (or less than [`MIN_USEFUL_TEXT`] when that page
-/// was longer): rendering filled it, and HTTP cannot stand in for it.
-fn thinner_than_rendered(body: &[u8], rendered_text: usize) -> bool {
-    let needed = MIN_USEFUL_TEXT.min(rendered_text * 9 / 10);
+/// What a replay with a Cloudflare clearance gave (D-049).
+enum Replay {
+    /// The page, to return as it is.
+    Page(Box<FetchResponse>),
+    /// Not the page; plain HTTP would not get it either.
+    NeedsBrowser,
+}
+
+/// A replayed page that runs scripts and reads less than [`MIN_USEFUL_TEXT`],
+/// or less than the browser read on this same page when that was shorter:
+/// rendering filled it, and HTTP cannot stand in for it. The browser's
+/// measure is the page's own; another page of the host is judged by the
+/// general threshold.
+fn thinner_than_rendered(body: &[u8], rendered_text: Option<usize>) -> bool {
+    let needed = rendered_text.map_or(MIN_USEFUL_TEXT, |rendered| {
+        MIN_USEFUL_TEXT.min(rendered * 9 / 10)
+    });
     content_text_len(body).is_some_and(|text| text < needed)
         && content::has_executable_script(&String::from_utf8_lossy(body))
 }

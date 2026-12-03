@@ -37,9 +37,6 @@ pub struct Clearance {
     /// clearance running out; a refusal before that is the replay itself
     /// not working from here.
     worked: bool,
-    /// Text of the page the browser read with it (D-048). A replay that
-    /// reads as much is the same page, however short it is.
-    rendered_text: usize,
 }
 
 impl fmt::Debug for Clearance {
@@ -102,14 +99,8 @@ impl Clearance {
                 user_agent: user_agent.to_owned(),
                 expires_unix_s,
                 worked: false,
-                rendered_text: 0,
             })
         })
-    }
-
-    pub(crate) fn with_rendered_text(mut self, visible: usize) -> Self {
-        self.rendered_text = visible;
-        self
     }
 
     fn applies_to(&self, url: &Url, now: u64) -> bool {
@@ -137,15 +128,39 @@ impl Clearance {
     }
 }
 
-/// Clearances by cookie domain and path, and hosts whose replay was refused.
+/// Clearances by cookie domain and path, hosts whose replay was refused, and
+/// how much text the browser read on each page it read with a clearance.
 #[derive(Default)]
 pub(crate) struct ClearanceStore {
     clearances: HashMap<String, Clearance>,
     refused: HashMap<String, Instant>,
+    /// Text the browser read, by page (D-048's measure). A replay of that
+    /// page that reads as much is the same page, however short it is. The
+    /// measure belongs to one page: another page of the host may need
+    /// rendering that this one did not.
+    rendered: HashMap<String, usize>,
+}
+
+/// A page's key in [`ClearanceStore::rendered`]: its URL without a fragment.
+fn page_key(url: &str) -> Option<String> {
+    let mut url = Url::parse(url).ok()?;
+    url.set_fragment(None);
+    Some(url.into())
 }
 
 impl ClearanceStore {
-    pub(crate) fn store(&mut self, clearance: Clearance) {
+    /// Keep `clearance`, and the text the browser read on `page_url` with it.
+    pub(crate) fn store(&mut self, clearance: Clearance, page_url: &str, rendered_text: usize) {
+        if let Some(page) = page_key(page_url) {
+            if self.rendered.len() >= MAX_CLEARANCES && !self.rendered.contains_key(&page) {
+                // Unordered; any page may go. It only costs that page a replay
+                // judged by the general threshold.
+                if let Some(other) = self.rendered.keys().next().cloned() {
+                    self.rendered.remove(&other);
+                }
+            }
+            self.rendered.insert(page, rendered_text);
+        }
         let now = now_unix_s();
         self.clearances.retain(|_, kept| kept.expires_unix_s > now);
         let key = clearance.key();
@@ -162,11 +177,14 @@ impl ClearanceStore {
         self.clearances.insert(key, clearance);
     }
 
-    /// `request` with the clearance that applies to it, if any, and the
-    /// visible text the browser read with that clearance. A request that
-    /// already names its own cookies or agent is the caller's and is left
-    /// alone, as is anything but a plain GET.
-    pub(crate) fn prepare(&mut self, request: &HttpRequest) -> Option<(HttpRequest, usize)> {
+    /// `request` with the clearance that applies to it, if any, and the text
+    /// the browser read on that page, when it read it. A request that already
+    /// names its own cookies or agent is the caller's and is left alone, as is
+    /// anything but a plain GET.
+    pub(crate) fn prepare(
+        &mut self,
+        request: &HttpRequest,
+    ) -> Option<(HttpRequest, Option<usize>)> {
         if request.method != "GET" || request.body.is_some() {
             return None;
         }
@@ -190,7 +208,8 @@ impl ClearanceStore {
             .find(|clearance| clearance.applies_to(&url, now))?;
         let mut prepared = request.clone();
         clearance.apply(&mut prepared);
-        Some((prepared, clearance.rendered_text))
+        let rendered = page_key(&request.url).and_then(|page| self.rendered.get(&page).copied());
+        Some((prepared, rendered))
     }
 
     /// The replay to `url` was accepted.
@@ -294,7 +313,7 @@ mod tests {
             Clearance::from_cdp_cookies(&cookies, "https://www.example.com/a", UA).unwrap();
         assert_eq!(clearance.cookie.domain, ".example.com");
         let mut store = ClearanceStore::default();
-        store.store(clearance);
+        store.store(clearance, "https://www.example.com/a", 0);
         let prepared = store
             .prepare(&HttpRequest::get("https://www.example.com/b"))
             .unwrap()
@@ -349,6 +368,8 @@ mod tests {
                 UA,
             )
             .unwrap(),
+            "https://example.com/",
+            0,
         );
         let url = "https://example.com/";
         assert!(store
@@ -374,11 +395,11 @@ mod tests {
             )
             .unwrap()
         };
-        store.store(mint());
+        store.store(mint(), "https://example.com/", 0);
         store.confirm("https://example.com/");
         store.refuse("https://example.com/x");
         assert_eq!(store.len(), 0);
-        store.store(mint());
+        store.store(mint(), "https://example.com/", 0);
         assert!(store
             .prepare(&HttpRequest::get("https://example.com/"))
             .is_some());
@@ -395,11 +416,11 @@ mod tests {
             )
             .unwrap()
         };
-        store.store(mint());
+        store.store(mint(), "https://example.com/", 0);
         store.refuse("https://example.com/x");
         assert_eq!(store.len(), 0);
         // A fresh clearance is kept, but the host is not replayed for a while.
-        store.store(mint());
+        store.store(mint(), "https://example.com/", 0);
         assert!(store
             .prepare(&HttpRequest::get("https://example.com/"))
             .is_none());

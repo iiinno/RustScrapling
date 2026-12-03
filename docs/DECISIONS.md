@@ -749,3 +749,13 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - auto・`get`・daemon の HTTP 段は #75 より前と同じく referer なしで送る。
 - 試験: `http/src/lib.rs` の `default_options_use_upstream_chrome_and_add_no_referer`、`http/tests/fingerprint_headers.rs` の `the_direct_client_uses_the_configured_profile_headers`（referer がないこと）。本家互換の経路は `the_fetcher_sends_the_upstream_navigation_headers` と `upstream_fetcher_parity.rs` で Google の referer を確かめ続ける。実サイトでは、nytimes が auto で 0.9 秒（HTTP、4401 文字）に戻った。
 - 戻し方: `HttpClient::request` の中で、`stealthy_headers` のときに `STEALTH_REFERER` を足す処理を戻す。
+## D-052 clearance の再送で比べる本文の量はページごとに記録し、描画が要るページはブラウザから取り直す（D-049 の修正、2026-12-04、`fix/clearance-per-page`）
+
+- 問題: D-049 は、ブラウザが読んだ本文の量を clearance ごとに 1 つだけ記録した。同じホストの別のページの再送もその値と比べていた。scrapingcourse.com では、challenge ページ（55 文字）を読んだ後、`/javascript-rendering` の描画前のシェル（49 文字）を HTTP の再送で採り、本文の足りないページを成功として返した。配備後の 50 件の比較で見つかった。
+- 決定:
+  - ブラウザが読んだ本文の量は、ページ（フラグメントを除いた URL）ごとに記録する。再送したページは、そのページの値があればそれと比べ、なければ通常のしきい値（`MIN_USEFUL_TEXT`）と比べる。
+  - 再送が描画の要るページだったときは、clearance を捨てない。clearance は通っており、要るのはブラウザだからである。
+  - 再送でページが取れなかったときは、ラダーをブラウザ段から始め、Cloudflare を見たものとして扱う。clearance なしの HTTP は challenge を受けるだけだからである。
+  - 再送の答えが 404 のような確定した非 2xx なら、ラダーと同じくその答えを返す。
+- 試験: `fetch/tests/clearance_replay.rs` の `a_short_page_does_not_vouch_for_another_page_of_the_host`。値をホストで共有する形に戻すと落ちることを確かめた。`a_page_the_browser_had_to_render_is_still_read_by_the_browser` は、描画の要るページでも HTTP の要求が再送の 1 回だけで、clearance なしの HTTP を繰り返さないことを確かめる。実サイトでは、challenge ページの後の `/javascript-rendering` がブラウザで 313 文字になり、challenge ページは続けて HTTP の 0.3 秒で取れた。
+- 互換影響: 描画の要る Cloudflare のページはページごとに再送 1 回ぶん（0.3 秒前後）遅くなる。
