@@ -19,10 +19,18 @@ const CHALLENGE: &str = "<html><head><title>Just a moment...</title></head><body
 const CLEARED: &str = "<html><head><title>Cleared</title></head><body>\
 <main><h1>Cleared page</h1></main></body></html>";
 
+/// A landing page that loads Turnstile in its head without showing a widget
+/// (scrapingcourse.com).
+const CLEARED_WITH_TURNSTILE: &str = "<html><head><title>Cleared</title>\
+<script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script>\
+</head><body><main><h1>Cleared page</h1></main></body></html>";
+
 /// A page that clears itself after a fixed number of widget presses.
 struct Scripted {
     /// Presses the page accepts before it clears; `usize::MAX` never clears.
     clears_after: usize,
+    /// The document served once the challenge cleared.
+    cleared: &'static str,
     presses: AtomicUsize,
     log: Mutex<Vec<String>>,
 }
@@ -31,14 +39,19 @@ impl Scripted {
     fn new(clears_after: usize) -> Self {
         Self {
             clears_after,
+            cleared: CLEARED,
             presses: AtomicUsize::new(0),
             log: Mutex::new(Vec::new()),
         }
     }
 
+    fn is_cleared(&self) -> bool {
+        self.presses.load(Ordering::SeqCst) >= self.clears_after
+    }
+
     fn document(&self) -> &'static str {
-        if self.presses.load(Ordering::SeqCst) >= self.clears_after {
-            CLEARED
+        if self.is_cleared() {
+            self.cleared
         } else {
             CHALLENGE
         }
@@ -94,8 +107,14 @@ async fn serve(stream: tokio::net::TcpStream, state: Arc<Scripted>) {
             | "Emulation.setFocusEmulationEnabled"
             | "Runtime.releaseObjectGroup" => json!({}),
             "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+            // No out-of-process frames: the widget lives in the frame tree.
+            "Target.getTargets" => json!({"targetInfos": []}),
             // The widget is a child frame on the Turnstile challenge platform;
-            // its `<iframe>` element sits at (120, 240).
+            // its `<iframe>` element sits at (120, 240). It is gone once the
+            // challenge cleared.
+            "Page.getFrameTree" if state.is_cleared() => json!({"frameTree": {
+                "frame": {"id": "cf-tab", "url": "https://protected.example/"}
+            }}),
             "Page.getFrameTree" => json!({"frameTree": {
                 "frame": {"id": "cf-tab", "url": "https://protected.example/"},
                 "childFrames": [{"frame": {"id": "cf-widget",
@@ -149,9 +168,18 @@ async fn serve(stream: tokio::net::TcpStream, state: Arc<Scripted>) {
 }
 
 async fn scripted_page(clears_after: usize) -> (BrowserClient, Arc<Scripted>) {
+    scripted_page_landing_on(clears_after, CLEARED).await
+}
+
+async fn scripted_page_landing_on(
+    clears_after: usize,
+    cleared: &'static str,
+) -> (BrowserClient, Arc<Scripted>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
-    let state = Arc::new(Scripted::new(clears_after));
+    let mut scripted = Scripted::new(clears_after);
+    scripted.cleared = cleared;
+    let state = Arc::new(scripted);
     let served = Arc::clone(&state);
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
@@ -209,5 +237,22 @@ async fn a_challenge_that_never_clears_is_blocked_after_three_passes() {
         state.count("Input.dispatchMouseEvent(mousePressed)"),
         3,
         "a fourth solve pass must not start"
+    );
+}
+
+/// The clear wait polls for up to 10 s. A landing page that only loads
+/// Turnstile in its head is already cleared, so the solve returns well before
+/// that window ends; reading it as a challenge waited out the whole window.
+#[tokio::test]
+async fn a_landing_page_that_loads_turnstile_ends_the_clear_wait() {
+    let (client, state) = scripted_page_landing_on(1, CLEARED_WITH_TURNSTILE).await;
+    let page = client.open_page(false).await.expect("page");
+    let started = std::time::Instant::now();
+    solve_cloudflare(&page, 5_000.0).await.expect("solved");
+    assert_eq!(state.count("Input.dispatchMouseEvent(mousePressed)"), 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "the solve waited out the clear window: {:?}",
+        started.elapsed()
     );
 }
