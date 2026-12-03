@@ -412,6 +412,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "tier": "local",
         "protocol": null,
         "metadata": parsed.metadata,
+        "extraction": parsed.stats,
         "headings": parsed.headings,
         "paragraphs": parsed.paragraphs,
         "content": {"html":parsed.html,"text":parsed.text,"markdown":parsed.markdown},
@@ -435,6 +436,9 @@ fn response_document(
     let metadata = extracted
         .map(|page| json!(page.metadata))
         .unwrap_or_else(|| json!({}));
+    let extraction = extracted
+        .map(|page| json!(page.stats))
+        .unwrap_or_else(|| json!(null));
     let headings = extracted
         .map(|page| json!(page.headings))
         .unwrap_or_else(|| json!([]));
@@ -451,6 +455,7 @@ fn response_document(
         "attempts": response.attempts,
         "headers": response.headers,
         "metadata": metadata,
+        "extraction": extraction,
         "headings": headings,
         "paragraphs": paragraphs,
         "content": content,
