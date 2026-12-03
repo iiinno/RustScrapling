@@ -153,6 +153,8 @@ async fn the_table_identity_reaches_the_page_as_one_identity() {
             "Runtime.evaluate",
             "Emulation.setLocaleOverride",
             "Emulation.setUserAgentOverride",
+            // Out-of-process iframes get the same override as they attach.
+            "Target.setAutoAttach",
         ],
         "{commands:#?}"
     );
@@ -278,7 +280,9 @@ async fn an_engine_without_client_hints_sends_no_metadata() {
 
 /// The product path names no table row: it overrides the launched Chrome's own
 /// User-Agent. The hints then have to describe that Chrome, or the override
-/// would leave `navigator.userAgentData` empty.
+/// would leave `navigator.userAgentData` empty. The brands are left out, so
+/// Chrome reports its own brand list, GREASE pair and full version: a table
+/// brand list names a brand this binary does not ship (D-040).
 #[tokio::test]
 async fn the_launched_chrome_gets_hints_that_describe_it() {
     let (client, recorded) = mock_page(Window::State("normal")).await;
@@ -299,16 +303,16 @@ async fn the_launched_chrome_gets_hints_that_describe_it() {
     );
     let metadata = &override_params["userAgentMetadata"];
     assert_eq!(metadata["platform"], "Linux");
-    assert_eq!(
-        metadata["brands"],
-        json!([
-            {"brand": "Google Chrome", "version": "156"},
-            {"brand": "Chromium", "version": "156"},
-            {"brand": "Not_A Brand", "version": "24"},
-        ])
-    );
-    assert_eq!(metadata["fullVersionList"][0]["version"], "156.0.0.0");
+    assert!(metadata.get("brands").is_none(), "{metadata}");
+    assert!(metadata.get("fullVersionList").is_none(), "{metadata}");
+    assert_eq!(metadata["architecture"], "x86");
     assert_eq!(metadata["mobile"], false);
+    // The widget iframe of a Cloudflare challenge runs out of process and
+    // is paused on attach until it has the same override.
+    let auto_attach = only(&commands, "Target.setAutoAttach");
+    assert_eq!(auto_attach["autoAttach"], true);
+    assert_eq!(auto_attach["waitForDebuggerOnStart"], true);
+    assert_eq!(auto_attach["flatten"], true);
     let _ = page.close().await;
 }
 

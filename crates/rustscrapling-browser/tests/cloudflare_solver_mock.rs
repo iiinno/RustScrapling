@@ -94,6 +94,18 @@ async fn serve(stream: tokio::net::TcpStream, state: Arc<Scripted>) {
             | "Emulation.setFocusEmulationEnabled"
             | "Runtime.releaseObjectGroup" => json!({}),
             "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+            // The widget is a child frame on the Turnstile challenge platform;
+            // its `<iframe>` element sits at (120, 240).
+            "Page.getFrameTree" => json!({"frameTree": {
+                "frame": {"id": "cf-tab", "url": "https://protected.example/"},
+                "childFrames": [{"frame": {"id": "cf-widget",
+                    "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/"}}]
+            }}),
+            "DOM.getFrameOwner" => json!({"backendNodeId": 42, "nodeId": 0}),
+            "DOM.getBoxModel" => json!({"model": {
+                "width": 300, "height": 65,
+                "border": [120.0, 240.0, 420.0, 240.0, 420.0, 305.0, 120.0, 305.0]
+            }}),
             "DOM.getDocument" => json!({"root": {
                 "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
                 "localName": "", "nodeValue": ""
@@ -101,11 +113,10 @@ async fn serve(stream: tokio::net::TcpStream, state: Arc<Scripted>) {
             "DOM.getOuterHTML" => json!({"outerHTML": state.document()}),
             "Runtime.evaluate" => json!({"result": {"type": "string", "value": "complete"}}),
             "Runtime.callFunctionOn" => {
-                // The widget sits in a mounted Turnstile iframe at (120, 240).
                 let value = if ready_state {
                     json!("complete")
                 } else {
-                    json!({"frame": true, "box": {"x": 120.0, "y": 240.0}})
+                    Value::Null
                 };
                 json!({"result": {"type": "object", "value": value}})
             }

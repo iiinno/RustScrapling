@@ -258,43 +258,129 @@ async fn probe_widget(
     challenge: CloudflareChallenge,
     fallback: bool,
 ) -> Result<Probe, BrowserError> {
-    // Turnstile lives in a cross-origin iframe, so its box is measured from the
-    // top document, exactly as upstream's `frame_element().bounding_box()` does.
-    const SCRIPT: &str = r#"function(options) {
-        const corner = (element) => {
-            if (!element) return null;
-            const rect = element.getBoundingClientRect();
-            if (!rect.width || !rect.height) return null;
-            return { x: rect.x, y: rect.y };
-        };
-        const frames = [...document.querySelectorAll('iframe')];
-        const turnstile = frames.find((frame) =>
-            (frame.src || '').includes('challenges.cloudflare.com/cdn-cgi/challenge-platform/'));
-        const measured = corner(turnstile);
-        if (measured) return { frame: true, box: measured };
-        if (!options.fallback || options.embedded) return { frame: Boolean(turnstile), box: null };
+    // Upstream finds the widget with `page.frame(url=__CF_PATTERN__)`, which
+    // walks the browser's frame tree. Cloudflare mounts the iframe inside a
+    // closed shadow root, so `document.querySelectorAll('iframe')` never sees
+    // it: a DOM-only search waited out every poll and then clicked a fallback
+    // box late, three times over, and the challenge never cleared.
+    if let Some(frame_id) = challenge_frame_id(page).await? {
+        return Ok(Probe {
+            frame: true,
+            corner: frame_owner_corner(page, &frame_id).await,
+        });
+    }
+    if !fallback || challenge == CloudflareChallenge::Embedded {
+        return Ok(Probe {
+            frame: false,
+            corner: None,
+        });
+    }
+    // Upstream's box selector for an interstitial whose widget has no iframe.
+    const SCRIPT: &str = r#"function() {
         const boxes = document.querySelectorAll('.main-content p+div>div>div');
-        return { frame: Boolean(turnstile), box: corner(boxes[boxes.length - 1]) };
+        const element = boxes[boxes.length - 1];
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        return { x: rect.x, y: rect.y };
     }"#;
-    let argument = json!({
-        "embedded": challenge == CloudflareChallenge::Embedded,
-        "fallback": fallback,
-    });
-    let measured = page
-        .evaluate_expression(SCRIPT, Some(&argument), true)
-        .await?;
-    let corner = measured.get("box").and_then(|box_| {
-        box_.get("x")
-            .and_then(Value::as_f64)
-            .zip(box_.get("y").and_then(Value::as_f64))
-    });
+    let measured = page.evaluate_expression(SCRIPT, None, true).await?;
+    let corner = measured
+        .get("x")
+        .and_then(Value::as_f64)
+        .zip(measured.get("y").and_then(Value::as_f64));
     Ok(Probe {
-        frame: measured
-            .get("frame")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        frame: false,
         corner,
     })
+}
+
+/// Upstream `__CF_PATTERN__`: `^https?://challenges\.cloudflare\.com/cdn-cgi/challenge-platform/`.
+fn is_challenge_frame_url(url: &str) -> bool {
+    ["https://", "http://"].iter().any(|scheme| {
+        url.strip_prefix(scheme).is_some_and(|rest| {
+            rest.starts_with("challenges.cloudflare.com/cdn-cgi/challenge-platform/")
+        })
+    })
+}
+
+/// The id of the first frame in the page's frame tree whose URL is the
+/// Turnstile challenge platform, like upstream's `page.frame(url=...)`.
+async fn challenge_frame_id(page: &BrowserPage) -> Result<Option<String>, BrowserError> {
+    let tree = page.raw("Page.getFrameTree", json!({})).await?;
+    let mut pending = vec![&tree["frameTree"]];
+    while let Some(node) = pending.pop() {
+        let frame = &node["frame"];
+        if frame["url"].as_str().is_some_and(is_challenge_frame_url) {
+            return Ok(frame["id"].as_str().map(str::to_owned));
+        }
+        if let Some(children) = node["childFrames"].as_array() {
+            pending.extend(children.iter());
+        }
+    }
+    // A cross-origin widget runs out of process: Chrome lists it as an
+    // `iframe` target, not in this page's frame tree, and its frame id is its
+    // target id. Only a frame this page owns is taken, so a widget open in
+    // another tab of the same browser is never measured here.
+    let targets = page.raw("Target.getTargets", json!({})).await?;
+    for info in targets["targetInfos"].as_array().into_iter().flatten() {
+        if info["type"].as_str() != Some("iframe")
+            || !info["url"].as_str().is_some_and(is_challenge_frame_url)
+        {
+            continue;
+        }
+        let Some(id) = info["targetId"].as_str() else {
+            continue;
+        };
+        if page
+            .raw("DOM.getFrameOwner", json!({ "frameId": id }))
+            .await
+            .is_ok()
+        {
+            return Ok(Some(id.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Top-left viewport corner of the `<iframe>` element that owns `frame_id`,
+/// or `None` while it has no visible box (upstream `frame_element()
+/// .bounding_box()`). The owner is resolved by the browser, so a closed
+/// shadow root does not hide it.
+async fn frame_owner_corner(page: &BrowserPage, frame_id: &str) -> Option<(f64, f64)> {
+    let owner = page
+        .raw("DOM.getFrameOwner", json!({ "frameId": frame_id }))
+        .await
+        .ok()?;
+    let node = owner["backendNodeId"].as_i64()?;
+    let model = page
+        .raw("DOM.getBoxModel", json!({ "backendNodeId": node }))
+        .await
+        .ok()?;
+    let model = &model["model"];
+    if model["width"].as_f64()? <= 0.0 || model["height"].as_f64()? <= 0.0 {
+        return None;
+    }
+    let border: Vec<f64> = model["border"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    if border.len() != 8 {
+        return None;
+    }
+    let x = border
+        .iter()
+        .step_by(2)
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let y = border
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    Some((x, y))
 }
 
 /// Whether upstream's `page.frame(url=__CF_PATTERN__)` would find the widget.

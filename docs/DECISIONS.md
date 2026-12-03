@@ -584,3 +584,19 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - **rebrowser `runtimeEnableLeak` は 🟢（green）**。直近の旧実測（run 46218295580）では🔴だった。A/B同時投入のため enable送信除去と fresh-tab化のどちらが効いたかの切り分けはしない（実測値の改善のみ記録する）。
 - sannysoft の全セルは passed（HTMLの1行目表は `WebDriver Advanced: passed`）。`blocked_markers` の `present (failed)` は**ページ自身の検知スクリプトのソース文字列**へのマーカー誤照中であり、レンダリング結果の失敗ではない。マーカー照中はスクリプト本文を除外する形で次回調整する。
 - scrapingcourse 2件は引き続き `Just a moment...`。D-038の判断どおり指紋だけでは届かず、ソルバ経由(IU-4)が次手。
+
+## D-040 Cloudflare の managed challenge が解けなかった原因: 別プロセスの widget に UA 上書きが届いていなかった（2026-12-03、`fix/cloudflare-frame-tree`）
+
+- 症状: 本家 Scrapling は同じ Chrome for Testing 156 で scrapingcourse の managed challenge を1回の押下で通過するのに、RustScrapling は widget を押すたびに「Verifying you are human」へ戻り、3回で `blocked` になっていた。
+- 切り分け: 起動引数を本家と同一にしても、Accept-Language などの送信ヘッダが同一でも、DPR・配色・focus emulation を本家側に足しても結果は変わらなかった。本家のソルバを Playwright の pipe 起動のまま動かし、UA だけを CDP セッションで上書きすると、本家も同じく失敗した。違いは UA 上書きの範囲だった。
+- 原因: `Emulation.setUserAgentOverride` は送ったセッションにしか効かない。Turnstile の widget は別サイトの iframe で、Chrome では別プロセス（OOPIF）の別ターゲットになる。ページは `Chrome/156` を名乗り、widget は `HeadlessChrome/156` のままで、挑戦はこの食い違いを拒否していた。Playwright は context の User-Agent を auto-attach で全フレームのセッションへ配る。
+- 決定:
+  - ページに UA を上書きしたら `Target.setAutoAttach {waitForDebuggerOnStart: true, flatten: true}` を送る。子の iframe は停止状態で attach されるので、同じ上書きを送ってから `Runtime.runIfWaitingForDebugger` で再開する。孫の iframe も同様に扱う。worker は上書きせずにそのまま再開する。
+  - 起動引数 `--user-agent` は採らない。全フレームに効くが、Chrome が高エントロピーの UA-CH（`fullVersionList`・`uaFullVersion`）を空にするため、別の不整合になる。
+  - headless の既定 UA（呼び出し元の指定なし）では `userAgentMetadata` から `brands` と `fullVersionList` を外し、起動した Chrome 自身の値を使わせる。指紋表の `Google Chrome`・`Not_A Brand;v=24` は Chrome for Testing が持たない組で、実機の `Not:A-Brand;v=8` と食い違っていた。呼び出し元が UA を指定したときは従来どおり表の値を使う。
+  - widget の検出は frame tree と `Target.getTargets`（OOPIF）から行い、iframe 要素の箱は `DOM.getFrameOwner` と `DOM.getBoxModel` で測る。iframe は閉じた shadow root の中にあるため、`querySelectorAll('iframe')` では見つからない。
+  - 押下前に widget のチェックボックスを待つ処理は入れない。本家と同じく、箱が測れた時点で押す。待たないほうが速く、成功率も同じだった。
+- MCP の `browser_fetch` は、挑戦を通過してページが同じ URL を再読込すると、最初の 403 を status として返していた。`take_network` は文書応答を新しい順に並べるので、URL が一致する文書は前から探す。
+- 実測（同一 IP、Chrome for Testing 156.0.8078.80、headless）:
+  - scrapingcourse の cloudflare-challenge: 修正後 4/4 通過。押下は1回で、所要は約13秒、status 200。修正前は 0/5 で、毎回3回押して `blocked` だった。本家は約17秒で通過した。
+  - 回帰試験 `oopif_user_agent_chrome_e2e`（実 Chrome、127.0.0.1 と localhost のみ）: 修正後は通過する。上書きの配布を外すと、iframe に `HeadlessChrome/` が残って失敗する。

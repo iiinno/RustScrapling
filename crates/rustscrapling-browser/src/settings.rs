@@ -430,6 +430,23 @@ impl ClientHints {
             "formFactors": ["Desktop"],
         })
     }
+
+    /// `metadata` minus `brands` and `fullVersionList`, which Chrome then
+    /// fills from the launched build itself.
+    fn metadata_without_brands(&self) -> Value {
+        let mut metadata = self.metadata();
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.remove("brands");
+            fields.remove("fullVersionList");
+        }
+        metadata
+    }
+}
+
+/// Attach to every child target as it starts, paused until it is resumed, on
+/// the same flat connection.
+fn auto_attach() -> Value {
+    json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
 }
 
 /// Read a `Sec-CH-UA` header value back into its brands, keeping the header's
@@ -606,6 +623,14 @@ impl BrowserPage {
                     BrowserError::InvalidArgument(format!("Invalid locale '{locale}': {error}"))
                 })?;
         }
+        // A headless launch only renames `HeadlessChrome/` in its own
+        // User-Agent. Its brands stay the launched build's own: metadata
+        // without `brands` lets Chrome fill in its real brand list, GREASE
+        // pair and full version, as Playwright's `calculateUserAgentMetadata`
+        // does. A table identity here names a brand and GREASE pair this
+        // binary does not ship, and Cloudflare's managed challenge rejects
+        // that mismatch (D-040).
+        let own_metadata = settings.user_agent.is_none() && settings.headless;
         let user_agent = match &settings.user_agent {
             Some(agent) => Some(agent.clone()),
             None if settings.headless => {
@@ -642,17 +667,93 @@ impl BrowserPage {
             // An override without metadata empties `navigator.userAgentData`
             // entirely, which is itself a mismatch signal (D-0xx). Playwright
             // sends the metadata for the same reason (crPage
-            // `_updateUserAgent`); the brands are taken from the table, not
-            // left for the launched Chrome to invent.
-            if let Some(hints) = client_hints_for(&agent) {
-                params["userAgentMetadata"] = hints.metadata();
+            // `_updateUserAgent`). A caller's own agent takes the table's
+            // brands; the launched build's own agent keeps its own.
+            let metadata = if own_metadata {
+                client_hints_for(&agent).map(|hints| hints.metadata_without_brands())
+            } else {
+                client_hints_for(&agent).map(|hints| hints.metadata())
+            };
+            if let Some(metadata) = metadata {
+                params["userAgentMetadata"] = metadata;
             }
-            self.raw("Emulation.setUserAgentOverride", params).await?;
+            self.raw("Emulation.setUserAgentOverride", params.clone())
+                .await?;
+            self.override_child_frames(params).await;
         }
         if !settings.cookies.is_empty() {
             self.set_cookies(&settings.cookies).await?;
         }
         Ok(())
+    }
+
+    /// Give every out-of-process iframe of this page the override the page
+    /// itself got. `Emulation.setUserAgentOverride` reaches only the session
+    /// it is sent on, and Cloudflare's Turnstile widget is such an iframe: it
+    /// kept the `HeadlessChrome/` agent, and the managed challenge rejected
+    /// every press while the page and its widget disagreed (D-040).
+    /// Playwright does the same through auto-attach (crPage `_updateUserAgent`
+    /// runs for every frame session).
+    ///
+    /// Each child target is paused until it has the override, then resumed;
+    /// targets that are not frames (workers) are resumed unchanged. A browser
+    /// without auto-attach (Obscura) leaves the page as it was.
+    async fn override_child_frames(&self, params: Value) {
+        let mut events = self.connection.subscribe();
+        let connection = self.connection.clone();
+        let page_session = self.session_id.clone();
+        let task = tokio::spawn(async move {
+            let mut frames = std::collections::HashSet::from([page_session]);
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let parent = event.session_id.as_deref().unwrap_or_default();
+                match event.method.as_str() {
+                    "Target.attachedToTarget" if frames.contains(parent) => {
+                        let Some(child) = event.params["sessionId"].as_str() else {
+                            continue;
+                        };
+                        let child = child.to_owned();
+                        if event.params["targetInfo"]["type"] == "iframe" {
+                            frames.insert(child.clone());
+                            let _ = connection
+                                .send(
+                                    "Emulation.setUserAgentOverride",
+                                    params.clone(),
+                                    Some(&child),
+                                )
+                                .await;
+                            let _ = connection
+                                .send("Target.setAutoAttach", auto_attach(), Some(&child))
+                                .await;
+                        }
+                        let _ = connection
+                            .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&child))
+                            .await;
+                    }
+                    "Target.detachedFromTarget" if frames.contains(parent) => {
+                        if let Some(child) = event.params["sessionId"].as_str() {
+                            frames.remove(child);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let guard = crate::actions::MonitorGuard(task.abort_handle());
+        if self
+            .raw("Target.setAutoAttach", auto_attach())
+            .await
+            .is_ok()
+        {
+            *self
+                .child_overrides
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(guard);
+        }
     }
 
     /// Ask the browser window to become `width`x`height`, so
