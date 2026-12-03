@@ -101,7 +101,9 @@ async fn the_direct_client_uses_the_configured_profile_headers() {
     client.get(base).await.unwrap();
     let sent = headers(&requests.lock().unwrap()[0]);
     assert_eq!(sent["accept-language"], "en-US,en;q=0.9");
-    assert!(sent["user-agent"].contains("Chrome/147"));
+    // The default profile is upstream's `chrome` alias (#40).
+    assert!(sent["user-agent"].contains("Chrome/149"));
+    assert_eq!(sent["referer"], "https://www.google.com/");
     assert!(sent["sec-ch-ua"].contains("Google Chrome"));
 }
 
