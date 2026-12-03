@@ -371,10 +371,21 @@ impl BrowserBackend for CdpBackend {
             })?;
             // A page that is still a challenge or a refusal is returned with
             // its status; the fetch policy judges it (`content_defect`).
+            let mut headers: Vec<(String, String)> = response.headers.into_iter().collect();
+            if (200..300).contains(&status) && response.blocked.is_none() {
+                if let Some(cookie_header) =
+                    harvest_browser_clearance_cookies(client, &response.final_url).await
+                {
+                    headers.push((
+                        rustscrapling_fetch::clearance::CLEARANCE_COOKIE_HEADER.into(),
+                        cookie_header,
+                    ));
+                }
+            }
             Ok(FetchResponse {
                 status,
                 final_url: response.final_url,
-                headers: response.headers.into_iter().collect(),
+                headers,
                 body: response.body.into_bytes(),
                 tier: if headed {
                     FetchTier::Headed
@@ -389,6 +400,46 @@ impl BrowserBackend for CdpBackend {
 
 /// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
 const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
+
+/// Collect clearance cookies (and matching host cookies) from the browser's
+/// cookie jar so [`rustscrapling_fetch::Fetcher`] can replay subsequent
+/// requests over fast Rust HTTP without keeping the browser in the loop.
+async fn harvest_browser_clearance_cookies(
+    client: &BrowserClient,
+    final_url: &str,
+) -> Option<String> {
+    let host = url::Url::parse(final_url).ok()?.host_str()?.to_owned();
+    let state = client.save_cookies().await.ok()?;
+    let mut pairs = Vec::new();
+    let mut saw_clearance = false;
+    for cookie in state.cookies {
+        let Some(name) = cookie.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(value) = cookie.get("value").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let domain = cookie
+            .get("domain")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if name.is_empty()
+            || value.is_empty()
+            || !rustscrapling_fetch::clearance::cookie_domain_matches(domain, &host)
+        {
+            continue;
+        }
+        if rustscrapling_fetch::clearance::is_clearance_cookie_name(name) {
+            saw_clearance = true;
+        }
+        pairs.push(format!("{name}={value}"));
+    }
+    if saw_clearance && !pairs.is_empty() {
+        Some(pairs.join("; "))
+    } else {
+        None
+    }
+}
 
 fn obscura_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {
