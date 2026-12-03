@@ -6,15 +6,18 @@
 //! determine whether visible article prose is an instruction to an LLM.
 
 pub mod compat;
-pub mod provenance;
-pub mod warc;
 mod markdownify;
 mod metadata;
+pub mod provenance;
 mod rank;
 mod sanitize;
+pub mod warc;
 
 pub use metadata::Metadata;
-pub use provenance::{deterministic_hash, extract_with_provenance, sha256_digest, ProvenanceBlock, ProvenanceDocument, ProvenanceMeta};
+pub use provenance::{
+    deterministic_hash, extract_with_provenance, sha256_digest, ProvenanceBlock,
+    ProvenanceDocument, ProvenanceMeta,
+};
 pub use rank::{rank_paragraphs, RankedParagraph};
 pub use warc::{append_warc_response, read_warc_responses, replay_warc_provenance, WarcRecord};
 

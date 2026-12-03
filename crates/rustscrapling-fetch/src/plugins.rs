@@ -308,7 +308,10 @@ mod tests {
 
         let reg = PluginRegistry::load_from_dir(&dir).unwrap();
         let resp = reg
-            .invoke_plugin("echo-provider", &PluginRequest::new("ping", serde_json::json!({})))
+            .invoke_plugin(
+                "echo-provider",
+                &PluginRequest::new("ping", serde_json::json!({})),
+            )
             .unwrap();
         assert!(resp.ok);
         assert_eq!(resp.data["echo"], "ping");

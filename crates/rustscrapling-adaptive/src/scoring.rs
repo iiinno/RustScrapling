@@ -705,7 +705,6 @@ fn compute_parent_stats(
     }
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScoreBreakdown {
     pub tag_match: f64,
@@ -871,13 +870,12 @@ fn calibrate_confidence(
         _ => 1.0,
     };
     // Penalize tag mismatches when text similarity is also weak (common false-positive mode).
-    let anchor_factor = if breakdown.tag_match < 0.5
-        && breakdown.text_similarity.unwrap_or(0.0) < 0.65
-    {
-        0.75
-    } else {
-        1.0
-    };
+    let anchor_factor =
+        if breakdown.tag_match < 0.5 && breakdown.text_similarity.unwrap_or(0.0) < 0.65 {
+            0.75
+        } else {
+            1.0
+        };
     let calibrated = (base * margin_factor * anchor_factor).clamp(0.0, 1.0);
     (calibrated * 10_000.0).round() / 10_000.0
 }

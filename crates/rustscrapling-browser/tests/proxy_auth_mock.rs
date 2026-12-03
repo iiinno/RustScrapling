@@ -160,8 +160,11 @@ async fn proxy_credentials_are_supplied_only_in_the_auth_response() {
         .with_proxy_auth(Some(ProxyAuth::new(USER, MARKER)));
     let page = client.open_page(false).await.unwrap();
     ready_rx.recv().await.expect("the mock challenged the page");
+    // The counter moves before the answer is sent from a spawned task, so wait
+    // for the mock to have received the answer itself.
     wait_for("the auth answer", || {
         page.interception_counts().credentials_provided == 1
+            && !find(&log, "Fetch.continueWithAuth").is_empty()
     })
     .await;
 
@@ -234,6 +237,7 @@ async fn a_site_challenge_is_cancelled_and_sends_no_credential() {
     ready_rx.recv().await.expect("the mock challenged the page");
     wait_for("the cancel answer", || {
         page.interception_counts().auth_challenges == 1
+            && !find(&log, "Fetch.continueWithAuth").is_empty()
     })
     .await;
 

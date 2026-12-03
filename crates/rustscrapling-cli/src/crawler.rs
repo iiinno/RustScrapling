@@ -118,30 +118,40 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         CrawlFormat::Ndjson => Ok(()),
     }
     .map_err(|e| format!("writing crawl header: {e}"))?;
-    let summary = runtime.block_on(crawl(&spec, Arc::new(HttpBackend { client, warc_path: args.warc.clone().map(|p| Arc::new(std::sync::Mutex::new(p))) }), |result| {
-        let mut body = result.body.clone();
-        if markdown_output && result.error.is_none() && result.status.is_some_and(|s| s < 400) {
-            if let Some(html) = body.as_deref() {
-                body = rustscrapling_extract::extract(
-                    html,
-                    rustscrapling_extract::ExtractOptions {
-                        page_url: Some(&result.url),
-                        query: None,
-                    },
-                )
-                .ok()
-                .map(|page| page.markdown);
+    let summary = runtime.block_on(crawl(
+        &spec,
+        Arc::new(HttpBackend {
+            client,
+            warc_path: args
+                .warc
+                .clone()
+                .map(|p| Arc::new(std::sync::Mutex::new(p))),
+        }),
+        |result| {
+            let mut body = result.body.clone();
+            if markdown_output && result.error.is_none() && result.status.is_some_and(|s| s < 400) {
+                if let Some(html) = body.as_deref() {
+                    body = rustscrapling_extract::extract(
+                        html,
+                        rustscrapling_extract::ExtractOptions {
+                            page_url: Some(&result.url),
+                            query: None,
+                        },
+                    )
+                    .ok()
+                    .map(|page| page.markdown);
+                }
             }
-        }
-        write_record(
-            &mut writer,
-            args.format,
-            &mut first,
-            result,
-            body.as_deref(),
-        )
-        .map_err(|e| format!("writing crawl output: {e}"))
-    }))?;
+            write_record(
+                &mut writer,
+                args.format,
+                &mut first,
+                result,
+                body.as_deref(),
+            )
+            .map_err(|e| format!("writing crawl output: {e}"))
+        },
+    ))?;
     match args.format {
         CrawlFormat::Json => writer.write_all(b"\n]\n"),
         CrawlFormat::Xml => writer.write_all(b"</crawl>\n"),

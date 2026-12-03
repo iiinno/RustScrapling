@@ -270,7 +270,10 @@ mod tests {
         let imported = store2.import_json(&json).unwrap();
         assert_eq!(imported, 1);
         let loaded = store2.load_all().unwrap();
-        assert_eq!(loaded.domains["docs.rs"][&FetchTier::Http].handoff_successes, 1);
+        assert_eq!(
+            loaded.domains["docs.rs"][&FetchTier::Http].handoff_successes,
+            1
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&path2);

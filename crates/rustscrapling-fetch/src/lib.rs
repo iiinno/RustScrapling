@@ -11,8 +11,8 @@ use rustscrapling_http::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
     future::Future,
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -31,7 +31,10 @@ pub mod vault;
 
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
-pub use plugins::{PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse, PLUGIN_CONTRACT_VERSION};
+pub use plugins::{
+    PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
+    PLUGIN_CONTRACT_VERSION,
+};
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 
 pub use response::{
@@ -245,7 +248,13 @@ impl Fetcher {
                 if let Ok(mut map) = self.learned.try_lock() {
                     let now = Instant::now();
                     for (dom, tiers) in export.domains {
-                        map.insert(dom, Learned { tiers, expires: now + self.options.learning_ttl });
+                        map.insert(
+                            dom,
+                            Learned {
+                                tiers,
+                                expires: now + self.options.learning_ttl,
+                            },
+                        );
                     }
                 }
             }
