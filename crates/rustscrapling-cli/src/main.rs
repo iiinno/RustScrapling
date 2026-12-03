@@ -763,7 +763,8 @@ fn run() -> Result<(), String> {
                     .await
                     .map_err(|e| format!("scrape failed: {e}"))?;
                 // The same charset resolution as `get`: header, <meta>, BOM, UTF-8.
-                let html = rustscrapling_fetch::ContentInput::from(&resp)
+                let input = rustscrapling_fetch::ContentInput::from(&resp);
+                let html = input
                     .decode_source()
                     .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
                 let extracted = rustscrapling_extract::extract(
@@ -771,6 +772,7 @@ fn run() -> Result<(), String> {
                     rustscrapling_extract::ExtractOptions {
                         page_url: Some(&resp.final_url),
                         query: None,
+                        content_language: input.header("content-language"),
                     },
                 )?;
                 let md = if only_main_content {
@@ -787,6 +789,7 @@ fn run() -> Result<(), String> {
                             "title": extracted.metadata.title,
                             "description": extracted.metadata.description,
                             "author": extracted.metadata.author,
+                            "language": extracted.metadata.language,
                             "sourceURL": resp.final_url,
                             "statusCode": resp.status,
                         }

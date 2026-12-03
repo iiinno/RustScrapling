@@ -60,11 +60,16 @@ impl<'a> ContentInput<'a> {
         }
     }
 
-    fn content_type(&self) -> &str {
+    /// The first value of a response header, matched case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
         self.headers
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map_or("", |(_, value)| value.as_str())
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn content_type(&self) -> &str {
+        self.header("content-type").unwrap_or_default()
     }
 
     fn browser_dom(&self) -> bool {
@@ -199,6 +204,7 @@ impl<'a> ContentInput<'a> {
                 ExtractOptions {
                     page_url: Some(self.url),
                     query,
+                    content_language: self.header("content-language"),
                 },
             )
             .map_err(|_| self.failure(FetchErrorKind::DecodeFailed, "HTML extraction failed"))?;
@@ -500,6 +506,21 @@ mod tests {
             attempts: 1,
             http3_attempted: false,
         }
+    }
+
+    #[test]
+    fn content_language_header_reaches_the_metadata() {
+        let mut page = response(
+            b"<html><body><p>Inhalt des Artikels</p></body></html>".to_vec(),
+            "text/html; charset=utf-8",
+        );
+        page.headers
+            .push(("Content-Language".into(), "de_de, en".into()));
+        let parsed = ContentInput::from(&page).extract(None).unwrap();
+        assert_eq!(
+            parsed.extracted.unwrap().metadata.language.as_deref(),
+            Some("de-DE")
+        );
     }
 
     #[test]
