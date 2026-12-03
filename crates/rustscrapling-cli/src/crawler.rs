@@ -41,7 +41,7 @@ pub struct CrawlArgs {
 
 struct HttpBackend {
     client: HttpClient,
-    warc_path: Option<Arc<std::sync::Mutex<PathBuf>>>,
+    warc: Option<Arc<rustscrapling_extract::WarcWriter>>,
 }
 
 impl Fetcher for HttpBackend {
@@ -58,22 +58,21 @@ impl Fetcher for HttpBackend {
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
-            if let Some(warc_lock) = &self.warc_path {
-                if let Ok(path) = warc_lock.lock() {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let rec = rustscrapling_extract::WarcRecord::new(
-                        response.final_url.clone(),
-                        format!("{now_ms}"),
-                        now_ms,
-                        response.status,
-                        response.headers.clone(),
-                        response.body.clone(),
-                    );
-                    let _ = rustscrapling_extract::append_warc_response(&path, &rec);
-                }
+            if let Some(warc) = &self.warc {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let rec = rustscrapling_extract::WarcRecord::new(
+                    response.final_url.clone(),
+                    now_ms,
+                    response.status,
+                    response.headers.clone(),
+                    response.body.clone(),
+                );
+                // A page missing from the archive must not look archived.
+                warc.append(&rec)
+                    .map_err(|e| format!("warc_write_failed: {e}"))?;
             }
             let body = rustscrapling_fetch::ContentInput::from(&response)
                 .decode_source()
@@ -118,15 +117,14 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         CrawlFormat::Ndjson => Ok(()),
     }
     .map_err(|e| format!("writing crawl header: {e}"))?;
+    // Open the archive before crawling so a bad path fails fast.
+    let warc = match &args.warc {
+        Some(path) => Some(Arc::new(rustscrapling_extract::WarcWriter::create(path)?)),
+        None => None,
+    };
     let summary = runtime.block_on(crawl(
         &spec,
-        Arc::new(HttpBackend {
-            client,
-            warc_path: args
-                .warc
-                .clone()
-                .map(|p| Arc::new(std::sync::Mutex::new(p))),
-        }),
+        Arc::new(HttpBackend { client, warc }),
         |result| {
             let mut body = result.body.clone();
             if markdown_output && result.error.is_none() && result.status.is_some_and(|s| s < 400) {

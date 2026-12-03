@@ -6,9 +6,11 @@
 use clap::{Args, ValueEnum};
 use rustscrapling_extract::{
     extract_with_provenance, sha256_digest, ProvenanceDocument, ProvenanceMeta, WarcRecord,
+    WarcWriter,
 };
-use rustscrapling_fetch::{FetchOptions, FetchTier, Fetcher};
+use rustscrapling_fetch::{ContentInput, FetchOptions, FetchTier, Fetcher};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
+use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
@@ -17,6 +19,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ResearchFormat {
+    /// Markdown with numbered, mechanically generated footnotes.
+    #[default]
+    Md,
+    /// One provenance block per line.
+    Jsonl,
+}
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum)]
 pub enum ResearchTier {
@@ -30,6 +41,8 @@ pub struct ResearchArgs {
     /// Research question / query passed to the search provider and BM25 ranker.
     pub query: String,
     /// External search provider command (or set RUSTSCRAPLING_SEARCH_PROVIDER_CMD).
+    /// It is split on whitespace and run without a shell; `{query}` inside an
+    /// argument is replaced by the query, otherwise the query is the last argument.
     #[arg(long)]
     pub provider_cmd: Option<String>,
     /// RustXNG / SearXNG or generic JSON search endpoint (or set RUSTXNG_ENDPOINT / RUSTSCRAPLING_SEARCH_PROVIDER_URL).
@@ -50,15 +63,16 @@ pub struct ResearchArgs {
     /// Maximum concurrent fetch tasks.
     #[arg(long, default_value_t = 6)]
     pub concurrency: usize,
-    /// Acquisition tier: "auto" (default) or "http".
+    /// Acquisition tier: "auto" (default; escalates to Obscura or Chrome when
+    /// one is installed, as `rustscrapling auto` does) or "http".
     #[arg(long, value_enum, default_value_t = ResearchTier::Auto)]
     pub tier: ResearchTier,
     /// Optional WARC/1.1 archive path (.warc or .warc.gz) to record fetched pages for replay.
     #[arg(long)]
     pub warc: Option<PathBuf>,
-    /// Output format: "md" (citable footnotes) or "jsonl" (provenance blocks).
-    #[arg(long, default_value = "md")]
-    pub format: String,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ResearchFormat::Md)]
+    pub format: ResearchFormat,
     /// Direct HTTP without environment proxies.
     #[arg(long)]
     pub direct: bool,
@@ -80,21 +94,33 @@ pub struct CommandSearchProvider {
     pub cmd_template: String,
 }
 
+impl CommandSearchProvider {
+    /// The provider's argv. The query is always one argument of its own (or
+    /// part of one), never shell text: a query such as `$(rm -rf ~)` reaches
+    /// the provider verbatim instead of being executed.
+    pub fn argv(&self, query: &str) -> Result<Vec<String>, String> {
+        let mut argv: Vec<String> = self
+            .cmd_template
+            .split_whitespace()
+            .map(|part| part.replace("{query}", query))
+            .collect();
+        if argv.is_empty() {
+            return Err("search provider command is empty".into());
+        }
+        if !self.cmd_template.contains("{query}") {
+            argv.push(query.to_string());
+        }
+        Ok(argv)
+    }
+}
+
 impl SearchProvider for CommandSearchProvider {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
-        let output = if self.cmd_template.contains("{query}") {
-            let cmdline = self.cmd_template.replace("{query}", query);
-            StdCommand::new("sh")
-                .arg("-c")
-                .arg(cmdline)
-                .output()
-                .map_err(|e| format!("running search provider command: {e}"))?
-        } else {
-            StdCommand::new(&self.cmd_template)
-                .arg(query)
-                .output()
-                .map_err(|e| format!("running search provider command: {e}"))?
-        };
+        let argv = self.argv(query)?;
+        let output = StdCommand::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .map_err(|e| format!("running search provider command {:?}: {e}", argv[0]))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -141,7 +167,9 @@ pub fn canonicalize_url(raw: &str) -> String {
         .query_pairs()
         .filter(|(k, _)| {
             let low = k.to_ascii_lowercase();
-            !low.starts_with("utm_") && low != "fbclid" && low != "gclid" && low != "ref"
+            // `ref` is not stripped: on sites such as GitHub it selects
+            // different content (`?ref=<branch>`).
+            !low.starts_with("utm_") && low != "fbclid" && low != "gclid"
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -205,6 +233,83 @@ pub fn build_search_endpoint_url(
     Ok(parsed.to_string())
 }
 
+/// One fetched page that yielded citable blocks.
+struct Fetched {
+    order: usize,
+    digest: String,
+    doc: ProvenanceDocument,
+}
+
+/// Why a candidate URL produced no document.
+struct Skipped {
+    url: String,
+    kind: String,
+    message: String,
+}
+
+fn skipped(url: &str, kind: &str, message: impl Into<String>) -> Skipped {
+    Skipped {
+        url: url.to_string(),
+        kind: kind.to_string(),
+        message: message.into(),
+    }
+}
+
+async fn fetch_one(
+    fetcher: &Fetcher,
+    url: String,
+    tier: FetchTier,
+    query: &str,
+    warc: Option<&WarcWriter>,
+) -> Result<(String, ProvenanceDocument), Skipped> {
+    let resp = fetcher
+        .fetch(HttpRequest::get(url.clone()), tier)
+        .await
+        .map_err(|e| skipped(&url, e.kind.as_str(), e.message))?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Some(writer) = warc {
+        let rec = WarcRecord::new(
+            resp.final_url.clone(),
+            now_ms,
+            resp.status,
+            resp.headers.clone(),
+            resp.body.clone(),
+        );
+        writer
+            .append(&rec)
+            .map_err(|e| skipped(&url, "warc_write_failed", e))?;
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(skipped(
+            &url,
+            "http_status",
+            format!("status {}", resp.status),
+        ));
+    }
+    // The same charset resolution as `get`/`auto`: header, <meta>, BOM, UTF-8.
+    let html = ContentInput::from(&resp)
+        .decode_source()
+        .map_err(|e| skipped(&url, e.kind.as_str(), e.message))?;
+    let digest = sha256_digest(html.as_bytes());
+    let doc = extract_with_provenance(
+        &html,
+        &ProvenanceMeta {
+            source_url: resp.final_url,
+            fetched_at_unix_ms: now_ms,
+            status: resp.status,
+        },
+        Some(query),
+    )
+    .map_err(|e| skipped(&url, "extract_failed", e))?;
+    if doc.blocks.is_empty() {
+        return Err(skipped(&url, "empty_extraction", "no citable text blocks"));
+    }
+    Ok((digest, doc))
+}
+
 pub fn run(args: ResearchArgs) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -249,6 +354,12 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 .get(search_url)
                 .await
                 .map_err(|e| format!("querying search provider URL: {e}"))?;
+            if !(200..300).contains(&resp.status) {
+                return Err(format!(
+                    "search provider answered HTTP {} (is the JSON format enabled?)",
+                    resp.status
+                ));
+            }
             let raw = String::from_utf8_lossy(&resp.body);
             let hits = parse_provider_json(&raw, args.max_urls)?;
             candidate_urls.extend(hits.into_iter().map(|h| h.url));
@@ -259,79 +370,94 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             return Err("no URLs from search provider or --url; specify --provider-url (or RUSTXNG_ENDPOINT), --provider-cmd, or --url".into());
         }
 
-        let fetcher = Arc::new(Fetcher::new(http, FetchOptions::default()));
-        let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
         let tier = match args.tier {
             ResearchTier::Http => FetchTier::Http,
             ResearchTier::Auto => FetchTier::Auto,
         };
+        let mut fetcher = Fetcher::new(http, FetchOptions::default());
+        // `auto` escalates to a browser exactly like `rustscrapling auto`:
+        // Obscura first, Chrome as fallback, whichever is installed.
+        let lane = match args.tier {
+            ResearchTier::Auto => crate::browser_adapter::BrowserLane::open(None, None, None, None, None),
+            ResearchTier::Http => None,
+        };
+        if let Some(lane) = &lane {
+            fetcher = fetcher.with_browser(lane.backend());
+        }
+        let fetcher = Arc::new(fetcher);
+        let warc = match &args.warc {
+            Some(path) => Some(Arc::new(WarcWriter::create(path)?)),
+            None => None,
+        };
+        let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
         let query = Arc::new(args.query.clone());
-        let warc_lock = args.warc.clone().map(|p| Arc::new(std::sync::Mutex::new(p)));
 
         let mut join_set = JoinSet::new();
-        for (order_idx, url) in urls.into_iter().enumerate() {
+        for (order, url) in urls.into_iter().enumerate() {
             let fetcher = Arc::clone(&fetcher);
             let sem = Arc::clone(&sem);
             let query = Arc::clone(&query);
-            let warc_lock = warc_lock.clone();
+            let warc = warc.clone();
             join_set.spawn(async move {
-                let _permit = sem.acquire().await.ok()?;
-                let resp = fetcher.fetch(HttpRequest::get(url), tier).await.ok()?;
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                if let Some(warc_path) = &warc_lock {
-                    if let Ok(path) = warc_path.lock() {
-                        let rec = WarcRecord::new(
-                            resp.final_url.clone(),
-                            format!("{now_ms}"),
-                            now_ms,
-                            resp.status,
-                            resp.headers.clone(),
-                            resp.body.clone(),
-                        );
-                        let _ = rustscrapling_extract::append_warc_response(&path, &rec);
-                    }
-                }
-                let html = String::from_utf8_lossy(&resp.body);
-                let digest = sha256_digest(html.as_bytes());
-                let doc = extract_with_provenance(
-                    &html,
-                    &ProvenanceMeta {
-                        source_url: resp.final_url,
-                        fetched_at_unix_ms: now_ms,
-                        status: resp.status,
-                    },
-                    Some(&query),
-                )
-                .ok()?;
-                if doc.blocks.is_empty() {
-                    return None;
-                }
-                Some((order_idx, digest, doc))
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
+                let (digest, doc) = fetch_one(&fetcher, url, tier, &query, warc.as_deref()).await?;
+                Ok::<_, Skipped>(Fetched { order, digest, doc })
             });
         }
 
-        let mut fetched: Vec<(usize, String, ProvenanceDocument)> = Vec::new();
+        let mut fetched: Vec<Fetched> = Vec::new();
+        let mut failures: Vec<Skipped> = Vec::new();
         while let Some(res) = join_set.join_next().await {
-            if let Ok(Some(item)) = res {
-                fetched.push(item);
+            match res {
+                Ok(Ok(item)) => fetched.push(item),
+                Ok(Err(skip)) => failures.push(skip),
+                Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
             }
         }
-        // Preserve deterministic search-ranking order across concurrent tasks
-        fetched.sort_by_key(|(idx, _, _)| *idx);
+        if let Some(lane) = lane {
+            lane.shutdown().await;
+        }
+        // Preserve the search ranking despite concurrent completion.
+        fetched.sort_by_key(|f| f.order);
+
+        // Every skipped URL is reported (stderr, one JSON object per line) so
+        // a short answer is never mistaken for a complete one.
+        for skip in &failures {
+            eprintln!(
+                "{}",
+                json!({
+                    "schema_version": 1,
+                    "event": "research_skipped",
+                    "url": skip.url,
+                    "error_kind": skip.kind,
+                    "message": skip.message,
+                })
+            );
+        }
 
         let mut seen_digests = HashSet::new();
-        for (_, digest, doc) in fetched {
-            if !seen_digests.insert(digest) {
+        let mut emitted = 0usize;
+        for item in fetched {
+            if !seen_digests.insert(item.digest) {
                 continue;
             }
-            if args.format == "jsonl" {
-                print!("{}", doc.to_jsonl()?);
-            } else {
-                println!("{}", doc.to_footnote_markdown());
+            emitted += 1;
+            match args.format {
+                ResearchFormat::Jsonl => print!("{}", item.doc.to_jsonl()?),
+                ResearchFormat::Md => println!("{}", item.doc.to_footnote_markdown()),
             }
+        }
+        if failures.iter().any(|f| f.kind == "warc_write_failed") {
+            return Err("the WARC archive is incomplete; see the research_skipped lines".into());
+        }
+        if emitted == 0 {
+            return Err(format!(
+                "no page yielded citable text ({} skipped; see the research_skipped lines)",
+                failures.len()
+            ));
         }
         Ok(())
     })
@@ -373,5 +499,61 @@ mod tests {
         assert!(url.contains("format=json"));
         assert!(url.contains("categories=it%2Cscience"));
         assert!(url.contains("language=ja-JP"));
+    }
+
+    #[test]
+    fn the_query_is_one_argument_and_never_shell_text() {
+        let templated = CommandSearchProvider {
+            cmd_template: "search-tool --json --q={query}".into(),
+        };
+        let hostile = "x; touch /tmp/pwned $(id) `id`";
+        assert_eq!(
+            templated.argv(hostile).unwrap(),
+            vec!["search-tool", "--json", &format!("--q={hostile}")]
+        );
+        let bare = CommandSearchProvider {
+            cmd_template: "search-tool --json".into(),
+        };
+        assert_eq!(
+            bare.argv(hostile).unwrap(),
+            vec!["search-tool", "--json", hostile]
+        );
+        let empty = CommandSearchProvider {
+            cmd_template: "  ".into(),
+        };
+        assert!(empty.argv("q").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hostile_query_is_not_executed_by_the_provider_command() {
+        let marker = std::env::temp_dir().join(format!(
+            "rustscrapling-research-pwned-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        // `echo` prints its arguments; the old `sh -c` path would have run `touch`.
+        let provider = CommandSearchProvider {
+            cmd_template: "echo {query}".into(),
+        };
+        let query = format!("[]; touch {}", marker.display());
+        let error = provider.search(&query, 5).unwrap_err();
+        assert!(error.contains("invalid search provider JSON"), "{error}");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn ref_parameters_select_different_pages() {
+        assert_eq!(
+            deduplicate_urls(
+                [
+                    "https://github.com/o/r/blob/x?ref=main".to_string(),
+                    "https://github.com/o/r/blob/x?ref=dev".to_string(),
+                ],
+                10
+            )
+            .len(),
+            2
+        );
     }
 }
