@@ -82,6 +82,7 @@ async fn localhost_authenticated_ipc_singleflight_revalidation_rate_and_shutdown
         site_interval: Duration::from_millis(80),
         learning_ttl: Duration::from_millis(1000),
         request_timeout: Duration::from_secs(5),
+        public_only: false,
     };
     let backend = Arc::new(FixtureBackend::default());
     let server = DaemonServer::start(config.clone(), backend.clone())
@@ -226,6 +227,7 @@ async fn network_search_tracks_completed_fetches_without_query_strings() {
         site_interval: Duration::ZERO,
         learning_ttl: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
+        public_only: false,
     };
     let server = DaemonServer::start(config.clone(), Arc::new(FixtureBackend::default()))
         .await
@@ -299,6 +301,7 @@ async fn cache_and_learning_survive_restart_but_credentials_do_not() {
         site_interval: Duration::ZERO,
         learning_ttl: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
+        public_only: false,
     };
     let url = "http://example.test/article";
     let first_backend = Arc::new(FixtureBackend::default());
@@ -387,6 +390,7 @@ async fn expired_and_corrupted_persistent_rows_are_not_restored() {
         site_interval: Duration::ZERO,
         learning_ttl: Duration::from_millis(150),
         request_timeout: Duration::from_secs(5),
+        public_only: false,
     };
     let first = DaemonServer::start(config.clone(), Arc::new(FixtureBackend::default()))
         .await
@@ -459,6 +463,7 @@ async fn revalidation_with_no_store_removes_old_disk_entry() {
         site_interval: Duration::ZERO,
         learning_ttl: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
+        public_only: false,
     };
     let server = DaemonServer::start(config.clone(), Arc::new(Private304Backend))
         .await

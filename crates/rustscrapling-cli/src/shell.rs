@@ -286,6 +286,7 @@ impl Shell {
         if let Some(seconds) = flags.timeout {
             options.timeout = Duration::from_secs(seconds);
         }
+        crate::policy::guard_http(&mut options);
         let target = with_params(url, &flags.params);
         let mut request = HttpRequest::new(method, target.clone());
         for (key, value) in &flags.headers {

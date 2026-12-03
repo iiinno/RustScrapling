@@ -629,3 +629,17 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `rustscrapling-fetch` の `a_cloudflare_host_goes_straight_to_chrome_after_its_first_challenge`、`a_cloudflare_hint_skips_the_primary`、`without_a_startable_chrome_the_hint_falls_back_to_the_primary`、`auto_sends_an_http_cloudflare_challenge_to_the_cloudflare_engine`（localhost が `cf-mitigated` を返す）、`a_bare_refusal_is_not_sent_to_chrome`、`a_javascript_shell_stays_on_the_primary`、`a_primary_timeout_stays_the_answer`。`rustscrapling-browser` の `an_unlisted_interstitial_type_is_waited_out`。
 - 残る限界: Cloudflare ホストの記憶は daemon の再起動で消える（上記のとおり1件目は Obscura を一度通る）。reddit.com は本家も `blocked` で、この変更の対象外。
 - 戻し方: `BrowserBackend::fetch_cloudflare`、`cloudflare_challenge`、梯子の `cloudflare_hosts` と `fetch_on_secondary`、`Fetcher::attempt` の `cloudflare` 引数、`BrowserClient::get_solving_cloudflare` と `settle_after_solve`、`detect_cloudflare` の未登録 `cType` 分岐を外し、`ladder_page_reason`・`ladder_error_reason`・MCP の `from_backend` を D-032 の規則に戻す。
+
+## D-042 `RUSTSCRAPLING_PUBLIC_ONLY` で CLI と daemon の取得を公開アドレスに限る（2026-12-03、`feat/public-only`）
+
+- 問題（issue #44）: 内部ネットワーク宛ての制限はネットワークに公開した MCP（D-014・D-024・D-027）にしかなかった。リサーチスタックは検索結果やエージェント由来の URL を CLI と daemon に渡す。Router が確かめるのは最初の URL だけなので、リダイレクトやページ自身の読み込みで 127.0.0.1 の各サービスに届きえた。
+- 決定:
+  - 環境変数 `RUSTSCRAPLING_PUBLIC_ONLY` を、プロセス全体の切り替えにする。未設定・空・`0`・`false`・`no`・`off` で無効、それ以外の値はすべて有効とする（綴りを誤っても守りが開かない）。
+  - HTTP 段: `block_internal_destinations` を立てる。接続時に解決したアドレスを検査して固定するので、リダイレクトの各段も DNS rebinding も同じ検査を通る（D-014・D-023）。環境変数のプロキシは参照しない（`direct`）。プロキシは宛先を自分で解決し、検査したアドレスと接続先が一致しなくなるためである。明示したプロキシは HTTP クライアントが型付きエラーで拒む（D-024）。
+  - ブラウザ段: 起動する Obscura と Chrome の通信を、すべて D-027 の guard（loopback のプロキシ）に通す。リダイレクト・サブリソース・ページの `fetch()`・iframe を含む。guard が1件でも拒んだら、取得全体を `invalid_request` で拒む。MCP と同じ扱いで、ほかの段やエンジンでは取り直さない。外部のブラウザに繋ぐ `--cdp-url` は guard を入れられないので拒む。内部アドレスの判定には HTTP 層の `is_internal_address` を使い、二つの経路で判定がずれないようにする。
+  - MCP: CLI の `mcp`、`extract`、daemon が抱える MCP の実行部は `block_private` で動く（D-024 の上限も入る）。
+  - daemon: `Status` に `public_only` を載せる。切り替えが有効な CLI は、`public_only` でない daemon に要求を渡さず、自分で（守りを入れて）取得する。セッション操作は daemon にしか無いので、型付きエラーで拒む。古い daemon の応答に `public_only` が無いときは `false` と読む。
+- 互換影響: 変数を設定しない限り挙動は変わらない。`Status` の JSON に `public_only` が増える。`DaemonConfig` に `public_only` が増える（構造体リテラルで作る呼び出し元は欄を足す）。
+- 試験: `crates/rustscrapling-cli/tests/public_only.rs`。HTTP 段とブラウザ段（Obscura）がどちらも loopback を拒み、切り替えを外すと同じページを取れること。`--cdp-url` を拒むこと。切り替えの無い daemon には要求を渡さないこと。切り替えのある daemon は `status` で `public_only: true` を返し、自分でも拒むこと。値の解釈は `policy::tests`。
+- 配備: リサーチスタックでは daemon の unit と Router が起動する CLI の両方に `RUSTSCRAPLING_PUBLIC_ONLY=1` を設定する。
+- 戻し方: `crates/rustscrapling-cli/src/policy.rs` とその呼び出し、`CdpBackend::public_only`、`Status::public_only`・`DaemonConfig::public_only` を外す。

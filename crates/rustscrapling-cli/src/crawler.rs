@@ -102,8 +102,9 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("initializing crawler runtime: {e}"))?;
-    let client = HttpClient::new(HttpOptions::default())
-        .map_err(|e| format!("initializing HTTP client: {e}"))?;
+    let mut options = HttpOptions::default();
+    crate::policy::guard_http(&mut options);
+    let client = HttpClient::new(options).map_err(|e| format!("initializing HTTP client: {e}"))?;
     // Keep a handle for the opt-in network trace summary
     // (`RUSTSCRAPLING_HTTP_TRACE`); the backend is the one that fetches.
     let trace_client = client.clone();

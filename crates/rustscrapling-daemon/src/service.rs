@@ -55,6 +55,12 @@ pub struct DaemonConfig {
     /// Budget of one fetch, learned-route retry included, and of reading an
     /// IPC request frame.
     pub request_timeout: Duration,
+    /// Whether the process fetches only public destinations
+    /// (`RUSTSCRAPLING_PUBLIC_ONLY`, D-042). The daemon does not enforce it
+    /// itself — the fetcher and tool host it is given do — but it reports it in
+    /// [`Status`], so a client under the same policy never hands its request
+    /// to a daemon without it.
+    pub public_only: bool,
 }
 
 impl Default for DaemonConfig {
@@ -72,6 +78,7 @@ impl Default for DaemonConfig {
             // The CLI hands the daemon only requests with its default 30 s
             // total budget, and stops waiting when that runs out.
             request_timeout: Duration::from_secs(30),
+            public_only: false,
         }
     }
 }
@@ -442,6 +449,7 @@ impl Shared {
                 .iter()
                 .filter(|(_, r)| r.expires > Instant::now())
                 .count(),
+            public_only: self.config.public_only,
         }
     }
 }

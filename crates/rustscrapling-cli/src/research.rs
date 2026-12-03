@@ -336,12 +336,14 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             candidate_urls.extend(hits.into_iter().map(|h| h.url));
         }
 
-        let http = HttpClient::new(HttpOptions {
+        let mut options = HttpOptions {
             direct: args.direct,
             timeout: std::time::Duration::from_secs(args.timeout),
             ..HttpOptions::default()
-        })
-        .map_err(|e| format!("initializing HTTP client: {e}"))?;
+        };
+        crate::policy::guard_http(&mut options);
+        let http = HttpClient::new(options)
+            .map_err(|e| format!("initializing HTTP client: {e}"))?;
 
         if let Some(endpoint) = &provider_url {
             let search_url = build_search_endpoint_url(

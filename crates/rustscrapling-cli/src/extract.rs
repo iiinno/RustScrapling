@@ -359,7 +359,7 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
         None => None,
     };
     let server = RustScraplingMcp::with_backend(std::sync::Arc::new(
-        rustscrapling_mcp::RuntimeBackend::new()
+        crate::policy::mcp_backend()
             .with_dns_over_https(pair(args.dns_over_https, args.no_dns_over_https, false))
             .with_init_script(init_script),
     ));
@@ -458,7 +458,7 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
         match &args.command {
             ExtractCommand::Get(a) => {
                 call(
-                    &RustScraplingMcp::default(),
+                    &crate::policy::mcp_server(),
                     "make_request",
                     Value::Object(http_arguments("GET", a, format)?),
                 )
@@ -466,7 +466,7 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
             }
             ExtractCommand::Delete(a) => {
                 call(
-                    &RustScraplingMcp::default(),
+                    &crate::policy::mcp_server(),
                     "make_request",
                     Value::Object(http_arguments("DELETE", a, format)?),
                 )
@@ -474,7 +474,7 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
             }
             ExtractCommand::Post(a) => {
                 call(
-                    &RustScraplingMcp::default(),
+                    &crate::policy::mcp_server(),
                     "make_request",
                     Value::Object(http_arguments("POST", a, format)?),
                 )
@@ -482,7 +482,7 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
             }
             ExtractCommand::Put(a) => {
                 call(
-                    &RustScraplingMcp::default(),
+                    &crate::policy::mcp_server(),
                     "make_request",
                     Value::Object(http_arguments("PUT", a, format)?),
                 )
