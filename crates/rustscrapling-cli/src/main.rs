@@ -435,6 +435,10 @@ enum Command {
 #[derive(Subcommand)]
 enum VaultAction {
     /// Encrypt and store a credential scoped to a domain or service.
+    ///
+    /// The secret is read from standard input (or --value-file) and the
+    /// passphrase from RUSTSCRAPLING_VAULT_PASSPHRASE (or --passphrase-file),
+    /// never from the command line, where `ps` and shell history would keep them.
     Set {
         #[arg(long, default_value = "rustscrapling_vault.json")]
         vault: PathBuf,
@@ -444,11 +448,12 @@ enum VaultAction {
         scope: String,
         #[arg(long)]
         key_id: String,
+        /// Read the secret from this file instead of standard input.
         #[arg(long)]
-        value: String,
-        /// Passphrase (or set RUSTSCRAPLING_VAULT_PASSPHRASE).
+        value_file: Option<PathBuf>,
+        /// Read the passphrase from this file instead of RUSTSCRAPLING_VAULT_PASSPHRASE.
         #[arg(long)]
-        passphrase: Option<String>,
+        passphrase_file: Option<PathBuf>,
     },
     /// List stored (scope, key_id) pairs without revealing secret values.
     List {
@@ -512,6 +517,23 @@ enum LearningAction {
         #[arg(long, default_value = "rustscrapling_learning.db")]
         db: PathBuf,
     },
+}
+
+/// Drop one trailing newline (`\n` or `\r\n`) that `echo` or an editor added.
+fn trim_line_end(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
+fn read_secret_line(path: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map(trim_line_end)
+        .map_err(|e| format!("reading {}: {e}", path.display()))
 }
 
 fn load_dom(target: &str, parser: &str) -> Result<Dom, String> {
@@ -797,18 +819,33 @@ fn run() -> Result<(), String> {
                 audit_log,
                 scope,
                 key_id,
-                value,
-                passphrase,
+                value_file,
+                passphrase_file,
             } => {
-                let pass = passphrase
-                    .or_else(|| std::env::var("RUSTSCRAPLING_VAULT_PASSPHRASE").ok())
-                    .ok_or(
-                        "passphrase required via --passphrase or RUSTSCRAPLING_VAULT_PASSPHRASE",
-                    )?;
+                let pass = match passphrase_file {
+                    Some(path) => read_secret_line(&path)?,
+                    None => std::env::var("RUSTSCRAPLING_VAULT_PASSPHRASE").map_err(|_| {
+                        "passphrase required via RUSTSCRAPLING_VAULT_PASSPHRASE or --passphrase-file"
+                            .to_string()
+                    })?,
+                };
+                let value = match value_file {
+                    Some(path) => read_secret_line(&path)?,
+                    None => {
+                        use std::io::Read;
+                        let mut raw = String::new();
+                        std::io::stdin()
+                            .read_to_string(&mut raw)
+                            .map_err(|e| format!("reading the secret from standard input: {e}"))?;
+                        trim_line_end(raw)
+                    }
+                };
+                if value.is_empty() {
+                    return Err("the secret to store is empty".into());
+                }
                 let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
                     vault_path: vault,
                     audit_log_path: audit_log,
-                    telemetry_enabled: false,
                 });
                 v.set_secret(pass.as_bytes(), &scope, &key_id, &value)?;
                 println!(
@@ -834,7 +871,6 @@ fn run() -> Result<(), String> {
                 let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
                     vault_path: vault,
                     audit_log_path: audit_log,
-                    telemetry_enabled: false,
                 });
                 let deleted = v.delete_secret(&scope, &key_id)?;
                 println!("{}", json!({"schema_version": 1, "deleted": deleted}));
@@ -845,7 +881,7 @@ fn run() -> Result<(), String> {
             PluginAction::List { dir } => {
                 let reg = match dir {
                     Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
-                    None => rustscrapling_fetch::PluginRegistry::discover_default(),
+                    None => rustscrapling_fetch::PluginRegistry::discover_default()?,
                 };
                 println!(
                     "{}",
@@ -866,7 +902,7 @@ fn run() -> Result<(), String> {
             } => {
                 let reg = match dir {
                     Some(d) => rustscrapling_fetch::PluginRegistry::load_from_dir(&d)?,
-                    None => rustscrapling_fetch::PluginRegistry::discover_default(),
+                    None => rustscrapling_fetch::PluginRegistry::discover_default()?,
                 };
                 let val: serde_json::Value = serde_json::from_str(&payload)
                     .map_err(|e| format!("invalid payload JSON: {e}"))?;
