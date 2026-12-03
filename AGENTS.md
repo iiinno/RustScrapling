@@ -1,9 +1,11 @@
 # RustScrapling — instructions for coding agents
 
-Read **`Plan.md` first** (v4: fastest path to production use). The former GA
+Read **`docs/PRINCIPLES.md` first** (the design principles and the owner's
+decisions), then **`Plan.md`** (v5). The former GA
 acceptance contract is frozen in `docs/PLAN_GA_CONTRACT.md`. The pinned Python upstream is `D4Vinci/Scrapling` at
 `95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0` (Scrapling v0.5).
-`HANDOFF.md` describes the current integration state and unmerged branches.
+`HANDOFF.md` is a historical handoff note from 2026-11-03 (Plan v3) and is
+out of date; prefer `docs/PRINCIPLES.md` and `Plan.md`.
 
 - Target: functionally complete Rust reimplementation of Scrapling v0.5,
   including Selector/Adaptive, HTTP, Browser, Spider, CLI, daemon and MCP.

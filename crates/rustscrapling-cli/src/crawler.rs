@@ -134,7 +134,7 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
                         html,
                         rustscrapling_extract::ExtractOptions {
                             page_url: Some(&result.url),
-                            query: None,
+                            ..Default::default()
                         },
                     )
                     .ok()

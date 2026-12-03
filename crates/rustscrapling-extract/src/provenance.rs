@@ -188,6 +188,7 @@ pub fn extract_with_provenance(
         ExtractOptions {
             page_url: Some(&meta.source_url),
             query,
+            ..Default::default()
         },
     )?;
 

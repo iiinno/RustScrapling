@@ -34,6 +34,9 @@ pub struct ExtractOptions<'a> {
     pub page_url: Option<&'a str>,
     /// Optional search query. If set, paragraphs are ordered by BM25 score.
     pub query: Option<&'a str>,
+    /// The HTTP `Content-Language` header value, the last-resort source of
+    /// [`Metadata::language`] after `<html lang>` and `og:locale`.
+    pub content_language: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -57,7 +60,8 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
 /// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
     let excluded = sanitize::Exclusions::new(dom);
-    let metadata = metadata::extract_metadata(dom, &excluded, options.page_url);
+    let metadata =
+        metadata::extract_metadata(dom, &excluded, options.page_url, options.content_language);
     let root = best_content_node(dom, &excluded).unwrap_or(dom.root);
     let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
     let markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
