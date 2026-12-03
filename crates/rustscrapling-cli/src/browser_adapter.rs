@@ -203,6 +203,14 @@ impl CdpBackend {
     ) -> Result<tokio::sync::MutexGuard<'_, Option<BrowserClient>>, FetchError> {
         let slot = if headed { &self.headed } else { &self.headless };
         let mut guard = slot.lock().await;
+        // A browser that died (crash, OOM kill) stays dead: without this a
+        // long-lived daemon failed every later browser request until restart.
+        // The dead client is shut down first so its throwaway profile goes.
+        if guard.as_ref().is_some_and(BrowserClient::is_disconnected) {
+            if let Some(dead) = guard.take() {
+                let _ = dead.shutdown().await;
+            }
+        }
         if guard.is_none() {
             let client = match &self.source {
                 BrowserSource::Endpoint(url) => BrowserClient::connect(url)

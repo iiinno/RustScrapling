@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -143,6 +143,9 @@ pub(crate) struct Connection {
     next_id: AtomicU64,
     events: broadcast::Sender<CdpEvent>,
     history: Mutex<Vec<String>>,
+    /// Set when the WebSocket's reader ends: the browser exited, crashed or
+    /// was killed, and every later command would fail.
+    closed: Arc<AtomicBool>,
 }
 
 impl Connection {
@@ -174,8 +177,10 @@ impl Connection {
             next_id: AtomicU64::new(0),
             events,
             history: Mutex::new(Vec::new()),
+            closed: Arc::new(AtomicBool::new(false)),
         });
         let weak = Arc::downgrade(&this);
+        let closed = Arc::clone(&this.closed);
         tokio::spawn(async move {
             while let Some(message) = reader.next().await {
                 let Ok(Message::Text(text)) = message else {
@@ -218,6 +223,7 @@ impl Connection {
                     let _ = this.events.send(event);
                 }
             }
+            closed.store(true, Ordering::SeqCst);
             if let Some(this) = weak.upgrade() {
                 for (_, sender) in this.pending.lock().await.drain() {
                     let _ = sender.send(Err(BrowserError::Disconnected));
@@ -225,6 +231,11 @@ impl Connection {
             }
         });
         Ok(this)
+    }
+
+    /// Whether the browser end of the WebSocket has gone away.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
