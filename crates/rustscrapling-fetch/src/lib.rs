@@ -224,7 +224,9 @@ pub struct Fetcher {
     browser: Option<Arc<dyn BrowserBackend>>,
     options: FetchOptions,
     learned: Arc<Mutex<HashMap<String, Learned>>>,
-    learning_db: Option<PathBuf>,
+    /// One SQLite connection for the fetcher's lifetime; reopening it for
+    /// every outcome cost a file open and schema check per request.
+    learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -241,26 +243,39 @@ impl Fetcher {
         self
     }
     /// Attach a SQLite database for persistent tier learning (§4.3).
-    pub fn with_learning_db(mut self, path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        if let Ok(store) = LearningStore::open(&path) {
-            if let Ok(export) = store.load_all() {
-                if let Ok(mut map) = self.learned.try_lock() {
-                    let now = Instant::now();
-                    for (dom, tiers) in export.domains {
-                        map.insert(
-                            dom,
-                            Learned {
-                                tiers,
-                                expires: now + self.options.learning_ttl,
-                            },
-                        );
-                    }
-                }
+    ///
+    /// Fails when the database cannot be opened or read, instead of running
+    /// without the persistence the caller asked for.
+    pub fn with_learning_db(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path: PathBuf = path.into();
+        let store = LearningStore::open(&path)?;
+        let export = store.load_all()?;
+        {
+            let mut map = self.learned.try_lock().map_err(|_| {
+                "tier learning is in use; attach the database before fetching".to_string()
+            })?;
+            let now = Instant::now();
+            for (dom, tiers) in export.domains {
+                map.insert(
+                    dom,
+                    Learned {
+                        tiers,
+                        expires: now + self.options.learning_ttl,
+                    },
+                );
             }
         }
-        self.learning_db = Some(path);
-        self
+        self.learning_db = Some(Arc::new(std::sync::Mutex::new(store)));
+        Ok(self)
+    }
+    /// Persist one domain's statistics. Learning is advisory: a write error
+    /// must not fail the fetch it describes, so it is dropped here.
+    fn persist(&self, domain: &str, tier: FetchTier, stats: &TierStats) {
+        if let Some(store) = &self.learning_db {
+            if let Ok(store) = store.lock() {
+                let _ = store.upsert(domain, tier, stats);
+            }
+        }
     }
     pub async fn learned_tier(&self, url: &str) -> Option<FetchTier> {
         let domain = domain(url).ok()?;
@@ -292,11 +307,7 @@ impl Fetcher {
                 stats.record(success, elapsed_ms, now_ms);
                 stats.clone()
             };
-            if let Some(db_path) = &self.learning_db {
-                if let Ok(store) = LearningStore::open(db_path) {
-                    let _ = store.upsert(&domain, tier, &updated_stats);
-                }
-            }
+            self.persist(&domain, tier, &updated_stats);
         }
     }
     /// Record whether a browser-to-HTTP session handoff succeeded for this domain (§5.4).
@@ -315,11 +326,7 @@ impl Fetcher {
                 stats.record_handoff(success, now_ms);
                 stats.clone()
             };
-            if let Some(db_path) = &self.learning_db {
-                if let Ok(store) = LearningStore::open(db_path) {
-                    let _ = store.upsert(&domain, FetchTier::Http, &updated_stats);
-                }
-            }
+            self.persist(&domain, FetchTier::Http, &updated_stats);
         }
     }
     #[cfg(test)]
@@ -357,8 +364,8 @@ impl Fetcher {
                 );
             }
         }
-        if let Some(db_path) = &self.learning_db {
-            if let Ok(store) = LearningStore::open(db_path) {
+        if let Some(store) = &self.learning_db {
+            if let Ok(store) = store.lock() {
                 let _ = store.import_all(export);
             }
         }
@@ -1093,6 +1100,56 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind, FetchErrorKind::InvalidRequest);
+    }
+    #[tokio::test]
+    async fn learned_tiers_survive_a_restart_through_the_database() {
+        let db = std::env::temp_dir().join(format!(
+            "rustscrapling-learning-restart-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let client = || {
+            HttpClient::new(HttpOptions {
+                direct: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let first = Fetcher::new(client(), FetchOptions::default())
+            .with_learning_db(&db)
+            .unwrap();
+        first
+            .record_outcome("https://js.example/a", FetchTier::Http, false, 40)
+            .await;
+        first
+            .record_outcome("https://js.example/b", FetchTier::Browser, true, 900)
+            .await;
+        drop(first);
+
+        let second = Fetcher::new(client(), FetchOptions::default())
+            .with_learning_db(&db)
+            .unwrap();
+        assert_eq!(
+            second.learned_tier("https://js.example/c").await,
+            Some(FetchTier::Browser)
+        );
+        let _ = std::fs::remove_file(&db);
+    }
+    #[tokio::test]
+    async fn an_unopenable_learning_database_is_an_error() {
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("rustscrapling-learning-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory is not a database file.
+        assert!(Fetcher::new(client, FetchOptions::default())
+            .with_learning_db(&dir)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[tokio::test]
     async fn expired_learning_is_ignored() {
