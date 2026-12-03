@@ -662,3 +662,11 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `crates/rustscrapling-fetch/tests/content_acceptance.rs` の `only_a_cloudflare_challenge_opens_a_headed_window` と `a_browser_that_cannot_start_is_named_in_the_refusal`。Cloudflare でない 403 では Browser 段だけを試し、Cloudflare の challenge では Browser 段のあとに Headed 段を試すこと。どちらも修正前のコードでは失敗した。
 - 互換影響: Cloudflare でないページで Browser 段が失敗したとき、Headed 段は試さずに最初の型付きエラーを返す。
 - 戻し方: `Fetcher::fetch` の段の選択で、Headed 段の条件から `!cloudflare` を外す。
+
+## D-045 二つ目のエンジンが challenge を越えたページは、本文が短くても一つ目の challenge ページより優先する（2026-12-04、`fix/ladder-prefers-cleared-challenge`）
+
+- 問題: daemon を再起動した直後、学習済みの段が `browser` のホストへの最初の Cloudflare 取得が 403（`source_refused`）になった。2回目からは成功した。daemon を通さない `rustscrapling fetch` でも同じ失敗が毎回起きた。
+- 原因: 再起動で「Cloudflare だったホスト」の記憶（メモリ上、D-041）が消える。学習済みの段は SQLite に残るので、要求は `BrowserLadder::fetch` に入る。Obscura が challenge ページ（403）を返し、Chrome が challenge を越えたページ（200）を返す。ここで `ladder_page_improves` は、Chrome のページが使える分量（`MIN_USEFUL_TEXT`）に足りず、見える文字も challenge ページより少ないと判断した。そのため Obscura の 403 が返っていた。scrapingcourse の検証ページのように、challenge の裏のページは短いことがある。
+- 決定: 一つ目のページが拒否（403・429・challenge）で、二つ目のページが拒否でなければ、二つ目を採る。短すぎるページかどうかは、これまでどおり取得の方針（`content_defect`）が判断する。MCP の段階上げも同じ関数を使うので、同じ扱いになる。
+- 証拠: 修正前のリリースビルドでは作業用の状態ファイルで daemon を再起動したあとの1回目が 403 だった。`rustscrapling fetch` も 403 だった。修正後はどちらも状態 200 になった。`cargo test --workspace` は 975 件成功した。追加した試験2件（`a_short_page_behind_a_cleared_challenge_replaces_the_interstitial` と `ladder_page_improves` の検査）は、修正前のコードで失敗した。
+- 戻し方: `ladder_page_improves` から、拒否を越えたページを採る条件を外す。

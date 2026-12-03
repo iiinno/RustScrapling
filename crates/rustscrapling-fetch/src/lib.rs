@@ -784,9 +784,14 @@ pub fn cloudflare_challenge(headers: &[(String, String)], body: &[u8]) -> bool {
 }
 
 /// Whether the second engine's page should replace the primary's: it is a
-/// usable page, or it carries more of the document than the primary's did.
+/// usable page, it got past a refusal the primary's page still shows, or it
+/// carries more of the document than the primary's did. A cleared challenge
+/// wins even when the page behind it is short: the interstitial often has
+/// more text than that page, and keeping it returned the challenge's 403
+/// (D-045).
 pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bool {
     usable_page(fallback.0, fallback.1)
+        || (blocked_page(primary.0, primary.1) && !blocked_page(fallback.0, fallback.1))
         || visible_text_len(fallback.1).unwrap_or_default()
             > visible_text_len(primary.1).unwrap_or_default()
 }
@@ -1377,6 +1382,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_page_behind_a_cleared_challenge_replaces_the_interstitial() {
+        // Obscura's interstitial has more visible text than the short page
+        // Chrome reaches behind it; the 403 must not win (D-045).
+        let interstitial = format!(
+            "<html><head><title>Just a moment...</title></head><body><p>{}</p>\
+<script>window._cf_chl_opt={{}};</script></body></html>",
+            "Verifying you are human. This may take a few seconds. ".repeat(3)
+        )
+        .into_bytes();
+        let cleared = b"<html><body><h1>You bypassed the challenge</h1></body></html>".to_vec();
+        let obscura = Scripted::new(Ok((403, interstitial)));
+        let chrome = Scripted::new(Ok((200, cleared.clone())));
+        let ladder =
+            BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+        let page = ladder
+            .fetch("https://example.com/protected", false)
+            .await
+            .unwrap();
+        assert_eq!(page.status, 200);
+        assert_eq!(page.body, cleared);
+        assert_eq!(*chrome.calls.lock().await, 1);
+    }
+
+    #[tokio::test]
     async fn a_javascript_shell_stays_on_the_primary() {
         let primary = Scripted::new(Ok((200, shell())));
         let fallback = Scripted::new(Ok((200, article())));
@@ -1644,6 +1673,28 @@ mod tests {
         assert!(!ladder_page_improves(
             (403, interstitial.as_slice()),
             (200, prose.as_slice())
+        ));
+        // A short page behind a cleared challenge still replaces the
+        // interstitial, which has more visible text (D-045).
+        let cleared = b"<html><head><title>Cloudflare Challenge</title></head><body>\
+<h1>You bypassed the Cloudflare challenge! :D</h1></body></html>";
+        let wordy_interstitial = format!(
+            "<html><head><title>Just a moment...</title></head><body><p>{}</p>\
+<p>Performance and security by Cloudflare</p></body></html>",
+            "Verifying you are human. This may take a few seconds. ".repeat(3)
+        );
+        assert!(
+            visible_text_len(wordy_interstitial.as_bytes()) > visible_text_len(cleared),
+            "the fixture must reproduce the shorter cleared page"
+        );
+        assert!(ladder_page_improves(
+            (200, cleared),
+            (403, wordy_interstitial.as_bytes())
+        ));
+        // Two refusals: the second engine's is not preferred for being one.
+        assert!(!ladder_page_improves(
+            (403, b"<html><body>denied</body></html>"),
+            (403, wordy_interstitial.as_bytes())
         ));
     }
 }
