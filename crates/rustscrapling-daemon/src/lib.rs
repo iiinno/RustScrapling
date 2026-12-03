@@ -8,6 +8,7 @@ mod persistence;
 mod protocol;
 mod service;
 
+pub use persistence::learned_routes;
 pub use protocol::{
     DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
     NetworkRecord, Status,

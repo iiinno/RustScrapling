@@ -268,6 +268,45 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
         .any(|(key, _)| key.eq_ignore_ascii_case(name))
 }
 
+/// The routes a daemon database holds: host, tier and seconds left, for
+/// `learning stats` (#42). Read-only; a database without the table has none.
+pub fn learned_routes(database: &Path) -> Result<Vec<(String, FetchTier, u64)>, String> {
+    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("opening {}: {e}", database.display()))?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'daemon_learning'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("reading {}: {e}", database.display()))?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let now = now_ms();
+    let mut stmt = conn
+        .prepare(
+            "SELECT host, tier, expires_ms FROM daemon_learning
+             WHERE expires_ms > ?1 ORDER BY host",
+        )
+        .map_err(|e| format!("reading daemon routes: {e}"))?;
+    let rows = stmt
+        .query_map(params![now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| format!("reading daemon routes: {e}"))?;
+    Ok(rows
+        .flatten()
+        .filter_map(|(host, tier, expires)| {
+            tier_from_str(&tier).map(|tier| (host, tier, ((expires - now) / 1000) as u64))
+        })
+        .collect())
+}
+
 fn tier_as_str(tier: FetchTier) -> &'static str {
     match tier {
         FetchTier::Auto => "auto",

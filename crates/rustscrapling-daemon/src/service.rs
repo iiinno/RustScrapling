@@ -100,7 +100,15 @@ struct Cached {
 struct Learned {
     tier: FetchTier,
     expires: Instant,
+    /// When an `auto` request for the host last ran the ladder from its
+    /// cheapest tier; `None` not since this daemon started (#42).
+    probed: Option<Instant>,
 }
+
+/// How often a host learned on a browser tier is tried from HTTP again. A
+/// page that once needed a browser (a transient block, a since-fixed
+/// misjudgement) otherwise stays on it until the route expires (#42).
+const REPROBE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 type Inflight = OnceCell<Result<FetchResult, DaemonError>>;
 
@@ -149,8 +157,16 @@ impl Shared {
                     .learning
                     .into_iter()
                     .filter_map(|(host, tier, remaining)| {
-                        now.checked_add(remaining)
-                            .map(|expires| (host, Learned { tier, expires }))
+                        now.checked_add(remaining).map(|expires| {
+                            (
+                                host,
+                                Learned {
+                                    tier,
+                                    expires,
+                                    probed: None,
+                                },
+                            )
+                        })
                     })
                     .collect(),
             ),
@@ -231,8 +247,19 @@ impl Shared {
         if original_tier == FetchTier::Auto {
             let mut learned = self.learning.lock().await;
             learned.retain(|_, record| record.expires > Instant::now());
-            if let Some(tier) = learned.get(&host).map(|record| record.tier) {
-                request.tier = tier;
+            if let Some(record) = learned.get_mut(&host) {
+                let due = record.tier != FetchTier::Http
+                    && record
+                        .probed
+                        .is_none_or(|at| at.elapsed() >= REPROBE_INTERVAL);
+                // A due route runs the ladder from HTTP once; the requests
+                // after it keep the route until the next probe.
+                request.tier = if due {
+                    record.probed = Some(Instant::now());
+                    FetchTier::Http
+                } else {
+                    record.tier
+                };
                 request.learned_route = true;
             }
         }
@@ -330,13 +357,21 @@ impl Shared {
             ));
         }
         if learnable(&result) {
-            self.learning.lock().await.insert(
+            let mut learning = self.learning.lock().await;
+            // The route's own successes do not postpone its next probe.
+            let probed = learning
+                .get(&host)
+                .and_then(|record| record.probed)
+                .or_else(|| Some(Instant::now()));
+            learning.insert(
                 host.clone(),
                 Learned {
                     tier: result.tier,
                     expires: Instant::now() + self.config.learning_ttl,
+                    probed,
                 },
             );
+            drop(learning);
             self.persistence
                 .save_learning(host, result.tier, self.config.learning_ttl)
                 .await;

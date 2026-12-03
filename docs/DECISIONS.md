@@ -724,3 +724,18 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: clearance の単体試験（取り出す Cookie の範囲、partition、期限、呼び出し側の指定を上書きしないこと、Debug に値が出ないこと、断られたときの扱い）。`fetch/tests/clearance_replay.rs` では、Cookie と UA を確かめる localhost のサーバーで次を確かめる。2回目から HTTP で取れること。clearance が替わったら Chrome で取り直し、その後また HTTP に戻ること。短いページも再送で取れること。描画が要るページは再送を続けないこと。public-only の guard が再送も拒むこと。実サイトでは、scratch の daemon で1回目 14.3 秒（Chrome）、2〜5回目 0.27〜0.85 秒（HTTP）だった。
 - 互換影響: 成功した応答の `tier` は Cloudflare のホストでも `http` になりうる。
 - 戻し方: `Fetcher::fetch_auto` の先頭にある `replay_clearance` の呼び出しを外す。
+
+## D-050 daemon がブラウザ段で覚えたホストは、再起動の直後と 10 分ごとに HTTP から試し直す（2026-12-04、`fix/daemon-reprobe`）
+
+- 問題（issue #42）:
+  - daemon は auto で取れた段をホスト単位で 24 時間覚え（`daemon_learning`）、期限内はその段から始めていた。安い段は覚えた段で失敗したときしか試さなかった。
+  - 一時的な誤判定や、その後の修正で HTTP で取れるようになったホストも、覚えた間はブラウザのままだった。2026-12-04 の配備直後、www.reddit.com は browser と覚えたまま毎回 30 秒で時間切れになった。同じビルドを daemon なしで動かすと、HTTP で 1 秒未満に本文が取れた。
+  - `learning stats` は `tier_learning` 表だけを読み、daemon の学習は見えなかった。
+- 決定:
+  - 覚えた段が HTTP 以外のホストは、最後に HTTP から試してから 10 分たっていれば、次の auto の要求を HTTP から始まるラダーで処理する（`Fetcher::fetch_from`、D-049）。ラダーの途中で上の段へ上がれるので、本当にブラウザが要るページは今までどおり取れる。試し直しにかかるのは、そのページへの HTTP 要求 1 回ぶんである。
+  - 試し直しの時刻はメモリにだけ置く。再起動で読み込んだ学習はまだ試していない扱いにするので、再起動後の最初の要求で試し直す。
+  - 試し直す時刻は覚えた段で成功しても先へ延ばさない。延ばすと、成功が続くホストは試し直されない。
+  - `learning stats --db <daemon の sqlite>` は、daemon の学習を `daemon_routes`（ホストごとの段と残り秒数）として一緒に出す。
+- 試験: `daemon/tests/reprobe.rs`。ブラウザでしか取れないページを返す backend で次を確かめる。新しく覚えた段は次の要求でそのまま使うこと。再起動の後は最初の要求を HTTP から始め、その次の要求は覚えた段に戻ること。`learned_routes` が daemon の学習を返すこと。実データでは、本番の学習（reddit が browser）を写した scratch の daemon で、reddit が 1.1 秒（HTTP）で取れ、学習が http に変わった。
+- 互換影響: ブラウザ段のホストでは 10 分に 1 回、HTTP の要求が 1 回増える。
+- 戻し方: `REPROBE_INTERVAL` の判定を外し、覚えた段をそのまま使う。
