@@ -12,6 +12,17 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub(crate) const STATE_FILE_ENV: &str = "RUSTSCRAPLING_DAEMON_STATE_FILE";
+const DAEMON_WARMUP_ENV: &str = "RUSTSCRAPLING_DAEMON_WARMUP";
+
+fn daemon_warmup_enabled() -> bool {
+    match std::env::var(DAEMON_WARMUP_ENV) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
@@ -64,8 +75,8 @@ pub(crate) fn typed_error(err: &DaemonError) -> String {
         "timeout" | "stage_timeout" | "io" => "Check whether the local daemon is still running",
         "invalid_request" => "Check the requested URL and HTTP method",
         "blocked" | "source_refused" => "Respect the source access restrictions",
-        "unavailable" | "browser_unavailable" | "browser" => {
-            "Configure a compatible Chrome browser"
+        "unavailable" | "browser_unavailable" | "browser" | "browser_not_ready" => {
+            "Configure a compatible Chrome browser or wait for daemon browser warmup"
         }
         "empty" | "needs_rendering" => "Use a browser tier or inspect the source content",
         "decode_failed" => "Inspect the declared charset",
@@ -199,9 +210,20 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     };
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
-    if let Some(browser) = BrowserLane::open(None, None, None, None, None) {
+    let browser_lane = BrowserLane::open(None, None, None, None, None);
+    let warmup_task = if let Some(browser) = &browser_lane {
         fetcher = fetcher.with_browser(browser.backend());
-    }
+        if daemon_warmup_enabled() {
+            let warm = std::sync::Arc::clone(browser);
+            Some(tokio::spawn(async move {
+                let _ = warm.warmup().await;
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
     // stay alive for the next (the same core the MCP server runs).
     let tools: std::sync::Arc<dyn rustscrapling_daemon::ToolHost> =
@@ -209,10 +231,17 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;
-    daemon
+    let outcome = daemon
         .wait_or_terminate()
         .await
-        .map_err(|e| typed_error(&e))
+        .map_err(|e| typed_error(&e));
+    if let Some(task) = warmup_task {
+        task.abort();
+    }
+    if let Some(browser) = browser_lane {
+        browser.shutdown().await;
+    }
+    outcome
 }
 
 /// Daemon-side adapter from IPC tool calls to the MCP executor.

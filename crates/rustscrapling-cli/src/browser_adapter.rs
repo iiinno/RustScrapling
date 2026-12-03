@@ -2,7 +2,9 @@
 //! The default browser Page/FrameManager abstraction is never instantiated.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustscrapling_browser::{
     BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions,
@@ -154,6 +156,16 @@ impl BrowserLane {
         Arc::clone(&self.backend)
     }
 
+    /// Eagerly launch and probe the primary headless browser so the first
+    /// request after daemon startup does not pay cold-start latency or hit an
+    /// uninitialized renderer.
+    pub async fn warmup(&self) -> Result<(), FetchError> {
+        if let Some(primary) = self.launched.first() {
+            primary.warmup().await?;
+        }
+        Ok(())
+    }
+
     /// Close every browser this lane launched, inside the runtime that owns it.
     pub async fn shutdown(&self) {
         for backend in &self.launched {
@@ -162,6 +174,13 @@ impl BrowserLane {
     }
 }
 
+/// Short settle delay before retrying once when the very first navigation on a
+/// freshly launched browser returns a thin HTML shell.
+const COLD_START_THIN_SETTLE: Duration = Duration::from_millis(250);
+/// Minimum visible text characters expected from a hydrated HTML document
+/// (matches `rustscrapling-fetch`'s `MIN_USEFUL_TEXT`).
+const MIN_USEFUL_HTML_TEXT: usize = 120;
+
 pub struct CdpBackend {
     source: BrowserSource,
     proxy: Option<String>,
@@ -169,6 +188,9 @@ pub struct CdpBackend {
     init_script: Option<InitScript>,
     headless: Mutex<Option<BrowserClient>>,
     headed: Mutex<Option<BrowserClient>>,
+    /// True after a fresh headless browser is launched until its first real
+    /// navigation completes, enabling one cold-start thin-body retry.
+    first_navigation: AtomicBool,
 }
 
 impl CdpBackend {
@@ -183,7 +205,25 @@ impl CdpBackend {
             init_script,
             headless: Mutex::new(None),
             headed: Mutex::new(None),
+            first_navigation: AtomicBool::new(true),
         })
+    }
+
+    /// Launch the headless browser and exercise one `open_page` + `close`
+    /// cycle so CDP target creation and the renderer are warm before the first
+    /// real request arrives.
+    pub async fn warmup(&self) -> Result<(), FetchError> {
+        let guard = self.ensure_browser(false).await?;
+        let client = guard.as_ref().expect("initialized browser");
+        let page = client
+            .open_page(false)
+            .await
+            .map_err(|e| failed(&format!("CDP warmup could not open a page: {e}")))?;
+        if let Some(settings) = &self.get_options(false).settings {
+            let _ = page.apply_settings(settings).await;
+        }
+        let _ = page.close().await;
+        Ok(())
     }
 
     /// Close every browser this backend launched, inside the runtime that owns
@@ -237,6 +277,9 @@ impl CdpBackend {
                 }
             }
             .map_err(|e| failed(&format!("Could not initialize CDP browser: {e}")))?;
+            if !headed {
+                self.first_navigation.store(true, Ordering::Release);
+            }
             *guard = Some(client);
         }
         Ok(guard)
@@ -282,12 +325,34 @@ impl BrowserBackend for CdpBackend {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             let browser = self.ensure_browser(headed).await?;
-            let response = browser
+            let options = self.get_options(headed);
+            let mut response = browser
                 .as_ref()
                 .expect("initialized browser")
-                .get(url, self.get_options(headed))
+                .get(url, options.clone())
                 .await
                 .map_err(|e| failed(&format!("CDP navigation failed: {e}")))?;
+            let is_first_nav = !headed && self.first_navigation.swap(false, Ordering::AcqRel);
+            if is_first_nav
+                && response.blocked.is_none()
+                && response.status.is_some_and(|s| (200..300).contains(&s))
+                && is_thin_html_body(&response.body)
+            {
+                tokio::time::sleep(COLD_START_THIN_SETTLE).await;
+                if let Ok(retried) = browser
+                    .as_ref()
+                    .expect("initialized browser")
+                    .get(url, options)
+                    .await
+                {
+                    if retried.blocked.is_none()
+                        && visible_html_text_len(&retried.body)
+                            > visible_html_text_len(&response.body)
+                    {
+                        response = retried;
+                    }
+                }
+            }
             if response.blocked.is_some() {
                 // Upstream solves the interstitial before reporting a failure, so
                 // a Cloudflare page is retried through the same solver the MCP
@@ -412,6 +477,93 @@ fn chrome_executable() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Count visible text characters in an HTML document, skipping `<script>`,
+/// `<style>`, `<noscript>`, comments, and tag markup.
+fn visible_html_text_len(body: &str) -> usize {
+    let mut visible = 0usize;
+    let mut in_tag = false;
+    let mut in_ignored: Option<&'static str> = None;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end_tag) = in_ignored {
+            if bytes[i..].len() >= end_tag.len()
+                && bytes[i..i + end_tag.len()].eq_ignore_ascii_case(end_tag.as_bytes())
+            {
+                i += end_tag.len();
+                in_ignored = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_tag && bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                if let Some(end) = body[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            let rest = &bytes[i + 1..];
+            for (open, close) in [
+                ("script", "</script>"),
+                ("style", "</style>"),
+                ("noscript", "</noscript>"),
+            ] {
+                if rest.len() >= open.len()
+                    && rest[..open.len()].eq_ignore_ascii_case(open.as_bytes())
+                    && rest
+                        .get(open.len())
+                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                {
+                    if let Some(gt) = body[i..].find('>') {
+                        i += gt + 1;
+                        in_ignored = Some(close);
+                    } else {
+                        i = bytes.len();
+                    }
+                    break;
+                }
+            }
+            if in_ignored.is_some() {
+                continue;
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = body[i..].chars().next() {
+            if !ch.is_whitespace() {
+                visible += 1;
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    visible
+}
+
+/// True when `body` is empty or looks like an HTML document whose visible text
+/// is thinner than [`MIN_USEFUL_HTML_TEXT`]. Non-HTML payloads (e.g. short
+/// JSON or plain text) are not flagged.
+fn is_thin_html_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let looks_html = trimmed.contains('<') && trimmed.contains('>');
+    looks_html && visible_html_text_len(trimmed) < MIN_USEFUL_HTML_TEXT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +616,323 @@ mod tests {
         assert_eq!(single.primary.label(), "chrome");
         assert!(single.fallback.is_none());
         assert!(lane_for(None, None, None, None, None).is_none());
+    }
+
+    #[test]
+    fn thin_html_body_detects_empty_and_script_shells_without_flagging_rich_pages() {
+        assert!(is_thin_html_body(""));
+        assert!(is_thin_html_body("<html><head><script>var a = 'long script content that must not count as visible text at all 1234567890 1234567890 1234567890';</script></head><body><div id='app'>Loading</div></body></html>"));
+        assert!(!is_thin_html_body(r#"{"ok":true}"#));
+        let rich = format!(
+            "<html><body><article>{}</article></body></html>",
+            "Rust ".repeat(40)
+        );
+        assert!(!is_thin_html_body(&rich));
+    }
+
+    // Minimal pure-Rust RFC 6455 mock CDP server so we can verify warmup and
+    // cold-start thin-body retry end-to-end without adding external crates.
+    fn sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn ws_write_text(stream: &mut std::net::TcpStream, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let payload = text.as_bytes();
+        let mut header = vec![0x81u8];
+        if payload.len() < 126 {
+            header.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            header.push(126);
+            header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            header.push(127);
+            header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        stream.write_all(&header)?;
+        stream.write_all(payload)?;
+        stream.flush()
+    }
+
+    fn ws_read_text(stream: &mut std::net::TcpStream) -> std::io::Result<Option<String>> {
+        use std::io::Read;
+        let mut head = [0u8; 2];
+        if stream.read_exact(&mut head).is_err() {
+            return Ok(None);
+        }
+        let opcode = head[0] & 0x0f;
+        if opcode == 0x8 {
+            return Ok(None);
+        }
+        let masked = (head[1] & 0x80) != 0;
+        let mut len = (head[1] & 0x7f) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext)?;
+            len = u16::from_be_bytes(ext) as usize;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext)?;
+            len = u64::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask)?;
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        if masked {
+            for (i, byte) in buf.iter_mut().enumerate() {
+                *byte ^= mask[i % 4];
+            }
+        }
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    fn spawn_mock_cdp(bodies: Vec<String>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nav_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nav_count_bg = Arc::clone(&nav_count);
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut key = String::new();
+                {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some(rest) = line.strip_prefix("Sec-WebSocket-Key:") {
+                            key = rest.trim().to_owned();
+                        }
+                        line.clear();
+                    }
+                }
+                let accept = b64_encode(&sha1_digest(
+                    format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+                ));
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+
+                let mut current_url = String::from("about:blank");
+                let mut current_body_idx = 0usize;
+                let mut target_seq = 0usize;
+                while let Ok(Some(msg)) = ws_read_text(&mut stream) {
+                    let v: serde_json::Value = match serde_json::from_str(&msg) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                    let session_id = v
+                        .get("sessionId")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_owned);
+                    let reply = |stream: &mut std::net::TcpStream, result: serde_json::Value| {
+                        let mut payload = serde_json::json!({ "id": id, "result": result });
+                        if let Some(ref sid) = session_id {
+                            payload["sessionId"] = serde_json::json!(sid);
+                        }
+                        let _ = ws_write_text(stream, &payload.to_string());
+                    };
+                    match method {
+                        "Target.createTarget" => {
+                            target_seq += 1;
+                            reply(
+                                &mut stream,
+                                serde_json::json!({ "targetId": format!("t-{target_seq}") }),
+                            );
+                        }
+                        "Target.attachToTarget" => {
+                            reply(
+                                &mut stream,
+                                serde_json::json!({ "sessionId": format!("s-{target_seq}") }),
+                            );
+                        }
+                        "Page.getFrameTree" => {
+                            reply(
+                                &mut stream,
+                                serde_json::json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
+                            );
+                        }
+                        "Page.navigate" => {
+                            current_url = v
+                                .pointer("/params/url")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("https://example.com/")
+                                .to_owned();
+                            let idx = nav_count_bg.fetch_add(1, Ordering::SeqCst);
+                            current_body_idx = idx.min(bodies.len().saturating_sub(1));
+                            let loader = format!("loader-{idx}");
+                            reply(
+                                &mut stream,
+                                serde_json::json!({ "frameId": "main-frame", "loaderId": loader }),
+                            );
+                            std::thread::sleep(Duration::from_millis(15));
+                            if let Some(ref sid) = session_id {
+                                let net_ev = serde_json::json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": sid,
+                                    "params": {
+                                        "requestId": format!("req-{idx}"),
+                                        "type": "Document",
+                                        "response": {
+                                            "url": current_url,
+                                            "status": 200,
+                                            "headers": { "content-type": "text/html; charset=utf-8" }
+                                        }
+                                    }
+                                });
+                                let _ = ws_write_text(&mut stream, &net_ev.to_string());
+                                let nav_ev = serde_json::json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": sid,
+                                    "params": { "frame": { "id": "main-frame", "loaderId": loader, "url": current_url } }
+                                });
+                                let _ = ws_write_text(&mut stream, &nav_ev.to_string());
+                                let load_ev = serde_json::json!({
+                                    "method": "Page.loadEventFired",
+                                    "sessionId": sid,
+                                    "params": { "timestamp": 1.0 }
+                                });
+                                let _ = ws_write_text(&mut stream, &load_ev.to_string());
+                            }
+                        }
+                        "DOM.getDocument" => {
+                            reply(
+                                &mut stream,
+                                serde_json::json!({ "root": { "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "" } }),
+                            );
+                        }
+                        "DOM.getOuterHTML" => {
+                            let html = bodies.get(current_body_idx).cloned().unwrap_or_default();
+                            reply(&mut stream, serde_json::json!({ "outerHTML": html }));
+                        }
+                        "Runtime.evaluate" => {
+                            reply(
+                                &mut stream,
+                                serde_json::json!({ "result": { "type": "string", "value": current_url } }),
+                            );
+                        }
+                        _ => {
+                            reply(&mut stream, serde_json::json!({}));
+                        }
+                    }
+                }
+            }
+        });
+        (format!("ws://{addr}/devtools/browser"), nav_count)
+    }
+
+    #[tokio::test]
+    async fn warmup_and_cold_start_thin_body_retry_recovers_full_document() {
+        let thin = "<html><body><div id='root'>Loading...</div></body></html>".to_owned();
+        let full = format!(
+            "<html><body><main>{}</main></body></html>",
+            "Qiita article content about Rust async patterns. ".repeat(10)
+        );
+        let tiny_static = "<html><body><p>Short static page</p></body></html>".to_owned();
+        let (endpoint, nav_count) = spawn_mock_cdp(vec![thin, full.clone(), tiny_static.clone()]);
+
+        let backend = CdpBackend::with_source(BrowserSource::Endpoint(endpoint), None, None);
+        // Warmup connects and probes a target without performing a URL navigation.
+        backend.warmup().await.expect("warmup succeeds");
+        assert_eq!(nav_count.load(Ordering::SeqCst), 0);
+
+        // First real navigation returns a thin shell, so CdpBackend retries once
+        // and recovers the hydrated document.
+        let first = backend
+            .fetch("https://qiita.com/", false)
+            .await
+            .expect("first fetch succeeds");
+        assert_eq!(String::from_utf8_lossy(&first.body), full);
+        assert_eq!(nav_count.load(Ordering::SeqCst), 2);
+
+        // Second navigation on the now-warm browser does NOT retry a short static page.
+        let second = backend
+            .fetch("https://example.com/short", false)
+            .await
+            .expect("second fetch succeeds");
+        assert_eq!(String::from_utf8_lossy(&second.body), tiny_static);
+        assert_eq!(nav_count.load(Ordering::SeqCst), 3);
+
+        backend.shutdown().await;
     }
 }
