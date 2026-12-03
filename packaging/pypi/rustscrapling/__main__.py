@@ -4,6 +4,17 @@ import shutil
 import subprocess
 import sys
 
+# Set on the child so a PATH lookup that lands on another copy of this wrapper
+# fails instead of re-launching wrappers forever.
+_GUARD = "RUSTSCRAPLING_WRAPPER_ACTIVE"
+
+
+def _is_self(candidate: str) -> bool:
+    try:
+        return pathlib.Path(candidate).resolve() == pathlib.Path(sys.argv[0]).resolve()
+    except OSError:
+        return False
+
 
 def _find_binary() -> str:
     env_bin = os.environ.get("RUSTSCRAPLING_BIN")
@@ -13,14 +24,25 @@ def _find_binary() -> str:
     if bundled.is_file():
         return str(bundled)
     found = shutil.which("rustscrapling")
-    if found:
+    # The console script this package installs is also called `rustscrapling`,
+    # so PATH may return this wrapper itself.
+    if found and not _is_self(found) and _GUARD not in os.environ:
         return found
     raise FileNotFoundError("rustscrapling binary not found; set RUSTSCRAPLING_BIN or install the platform wheel")
 
 
 def main() -> int:
-    binary = _find_binary()
-    return subprocess.call([binary, *sys.argv[1:]])
+    try:
+        binary = _find_binary()
+    except FileNotFoundError as error:
+        print(f"rustscrapling: {error}", file=sys.stderr)
+        return 127
+    env = dict(os.environ, **{_GUARD: "1"})
+    argv = [binary, *sys.argv[1:]]
+    if os.name != "nt":
+        # Replace this process so signals and the exit status reach the binary directly.
+        os.execve(binary, argv, env)
+    return subprocess.call(argv, env=env)
 
 
 if __name__ == "__main__":

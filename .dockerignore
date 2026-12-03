@@ -1,0 +1,14 @@
+# Build context: only what `cargo build` needs. Keep worktrees, the upstream
+# oracle checkout, build output and local state (cookies, profiles, vaults) out.
+.git
+target
+_workspace
+oracle/scrapling-src
+stage0-trials
+bench/results
+**/*.warc
+**/*.warc.gz
+**/rustscrapling_vault.json
+**/*.db
+.env
+.env.*

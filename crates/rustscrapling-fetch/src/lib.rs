@@ -26,6 +26,7 @@ pub type BrowserFuture<'a> =
 pub mod handoff;
 pub mod learning;
 pub mod plugins;
+mod private_file;
 pub mod response;
 pub mod vault;
 
