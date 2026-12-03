@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex, OnceCell};
-use tokio::time::{sleep_until, timeout, Instant};
+use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use url::Url;
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -52,6 +52,8 @@ pub struct DaemonConfig {
     pub state_file: PathBuf,
     pub site_interval: Duration,
     pub learning_ttl: Duration,
+    /// Budget of one fetch, learned-route retry included, and of reading an
+    /// IPC request frame.
     pub request_timeout: Duration,
 }
 
@@ -67,7 +69,9 @@ impl Default for DaemonConfig {
             state_file: dir.join("rustscrapling").join("daemon.json"),
             site_interval: Duration::from_millis(200),
             learning_ttl: Duration::from_secs(86400),
-            request_timeout: Duration::from_secs(60),
+            // The CLI hands the daemon only requests with its default 30 s
+            // total budget, and stops waiting when that runs out.
+            request_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -213,6 +217,10 @@ impl Shared {
             .expect("validated in fetch")
             .to_ascii_lowercase();
         let original_tier = request.tier;
+        // One deadline covers the learned-route attempt and its retry through
+        // `auto`. Work that outlives the caller's budget only holds the
+        // browser the next request is waiting for.
+        let deadline = Instant::now() + self.config.request_timeout;
         if original_tier == FetchTier::Auto {
             let mut learned = self.learning.lock().await;
             learned.retain(|_, record| record.expires > Instant::now());
@@ -266,12 +274,9 @@ impl Shared {
             *next = Instant::now() + self.config.site_interval;
         }
         self.upstream.fetch_add(1, Ordering::Relaxed);
-        let mut result = timeout(
-            self.config.request_timeout,
-            self.backend.fetch(request.clone()),
-        )
-        .await
-        .map_err(|_| DaemonError::new("timeout", "upstream fetch exceeded deadline"))?;
+        let mut result = timeout_at(deadline, self.backend.fetch(request.clone()))
+            .await
+            .map_err(|_| DaemonError::new("timeout", "upstream fetch exceeded deadline"))?;
         // A learned browser route might have gone stale; let the policy retry
         // from HTTP only for an error the other tier can plausibly fix.
         if result.as_ref().err().is_some_and(retryable_backend_error)
@@ -281,12 +286,9 @@ impl Shared {
             request.tier = FetchTier::Auto;
             tokio::time::sleep(self.config.site_interval).await;
             self.upstream.fetch_add(1, Ordering::Relaxed);
-            result = timeout(
-                self.config.request_timeout,
-                self.backend.fetch(request.clone()),
-            )
-            .await
-            .map_err(|_| DaemonError::new("timeout", "fallback fetch exceeded deadline"))?;
+            result = timeout_at(deadline, self.backend.fetch(request.clone()))
+                .await
+                .map_err(|_| DaemonError::new("timeout", "fallback fetch exceeded deadline"))?;
         }
         let result = result?;
         self.record_network(&request, &result).await;
