@@ -103,10 +103,12 @@ async fn a_javascript_shell_is_read_after_it_rendered_on_the_same_page() {
 async fn wait_selector_waits_for_an_element_added_without_a_request() {
     let base = serve(Arc::new(AtomicUsize::new(0))).await;
     let browser = chrome().await;
-    let mut options = BrowserGetOptions::default();
-    options.wait = PageWait {
-        wait_selector: Some("#done".into()),
-        ..PageWait::default()
+    let options = BrowserGetOptions {
+        wait: PageWait {
+            wait_selector: Some("#done".into()),
+            ..PageWait::default()
+        },
+        ..BrowserGetOptions::default()
     };
     let response = browser.get(&format!("{base}/late"), options).await.unwrap();
     // The element itself, not the script text that creates it.
