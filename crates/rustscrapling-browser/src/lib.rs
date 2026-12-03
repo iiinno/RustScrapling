@@ -653,6 +653,18 @@ impl BrowserClient {
             *page = Some(created);
         }
         let tab = page.as_ref().expect("initialized above");
+        Self::fetch_in_page(tab, url, &options).await
+    }
+
+    /// Shared navigation, document-response matching, and block-detection
+    /// path used by both [`Self::get`] and [`Self::get_ephemeral`]. Keeping
+    /// this in one place ensures sub-resource bursts cannot evict the main
+    /// document status and non-Cloudflare blocks stay detected.
+    async fn fetch_in_page(
+        tab: &BrowserPage,
+        url: &str,
+        options: &BrowserGetOptions,
+    ) -> Result<BrowserResponse, BrowserError> {
         if options.capture_network && !tab.network_enabled {
             tab.raw("Network.enable", json!({})).await?;
         }
@@ -662,24 +674,12 @@ impl BrowserClient {
             .await?;
         let body = tab.source().await?;
         let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
-        // The document response is read out of the ring's companion list: a
-        // burst of sub-resource events must not evict the navigation's own
-        // status and headers before the caller asks for them.
         let (network, documents) = if options.capture_network {
             tab.take_network_and_documents().await
         } else {
             (Vec::new(), Vec::new())
         };
-        let matching_url = redact_network_url(&final_url);
-        let response = documents
-            .iter()
-            .rev()
-            .find(|entry| entry.url == matching_url)
-            .or_else(|| documents.last());
-        let status = response.and_then(|entry| entry.status);
-        let headers = response
-            .map(|entry| entry.headers.clone())
-            .unwrap_or_default();
+        let (status, headers) = match_document_response(&documents, &final_url);
         let blocked = detect_block(&body, status, &headers);
         Ok(BrowserResponse {
             status,
@@ -2356,6 +2356,48 @@ impl BrowserPage {
             )
             .await?;
         Ok(())
+    }
+}
+
+fn match_document_response(
+    documents: &[NetworkRecord],
+    final_url: &str,
+) -> (Option<u16>, BTreeMap<String, String>) {
+    let matching_url = redact_network_url(final_url);
+    let doc = documents
+        .iter()
+        .rev()
+        .find(|entry| entry.url == matching_url)
+        .or_else(|| documents.last());
+    doc.map(|entry| (entry.status, entry.headers.clone()))
+        .unwrap_or_default()
+}
+
+impl BrowserClient {
+    /// Navigate `url` in a dedicated ephemeral CDP target using the exact same
+    /// document-matching and block-detection logic as [`Self::get`], then close
+    /// the target before returning (#41, #43).
+    pub async fn get_ephemeral(
+        &self,
+        url: &str,
+        options: BrowserGetOptions,
+    ) -> Result<BrowserResponse, BrowserError> {
+        let tab = self.open_page(options.capture_network).await?;
+        let outcome = async {
+            if let Some(settings) = &options.settings {
+                tab.apply_settings(settings).await?;
+            }
+            Self::fetch_in_page(&tab, url, &options).await
+        }
+        .await;
+        let _ = tab.close().await;
+        outcome
+    }
+
+    /// OS process ID of the browser process launched and owned by this client,
+    /// if any (`None` for externally attached CDP endpoints) (#43).
+    pub fn child_pid(&self) -> Option<u32> {
+        self.owned_child.as_ref().and_then(Child::id)
     }
 }
 
