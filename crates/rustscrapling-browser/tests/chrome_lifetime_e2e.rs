@@ -9,7 +9,7 @@
 #![cfg(target_os = "linux")]
 
 use rustscrapling_browser::{BrowserClient, LaunchOptions};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn chrome_binary() -> Option<PathBuf> {
@@ -45,9 +45,10 @@ fn endpoint_port(endpoint: &str) -> u16 {
         .expect("endpoint has a port")
 }
 
-/// The direct child of this process that runs `chrome`.
-fn chrome_child(chrome: &Path) -> Option<u32> {
-    let chrome = std::fs::canonicalize(chrome).ok()?;
+/// The direct child of this process that is the launched Chrome. It is
+/// found by its launch switch, not its executable: `/usr/bin/google-chrome`
+/// is a wrapper script that execs `/opt/google/chrome/chrome`.
+fn chrome_child() -> Option<u32> {
     let me = std::process::id();
     std::fs::read_dir("/proc")
         .ok()?
@@ -63,8 +64,12 @@ fn chrome_child(chrome: &Path) -> Option<u32> {
                 .nth(1)?
                 .parse()
                 .ok()?;
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-            (ppid == me && exe == chrome).then_some(pid)
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            // Chrome rewrites its argv into one space-separated string, so
+            // look for the switch anywhere in it.
+            let switch = b"--remote-debugging-port=0";
+            let launched = cmdline.windows(switch.len()).any(|part| part == switch);
+            (ppid == me && launched).then_some(pid)
         })
 }
 
@@ -112,10 +117,10 @@ fn chrome_does_not_outlive_the_thread_that_launched_it() {
 #[ignore = "requires Chrome; set RUSTSCRAPLING_CHROME_FOR_TESTING"]
 async fn chrome_stays_in_the_cgroup_of_its_owner() {
     let chrome = chrome_binary().expect("Chrome binary");
-    let client = BrowserClient::launch(LaunchOptions::new(chrome.clone()))
+    let client = BrowserClient::launch(LaunchOptions::new(chrome))
         .await
         .expect("Chrome launches");
-    let pid = chrome_child(&chrome).expect("Chrome is a child of this process");
+    let pid = chrome_child().expect("Chrome is a child of this process");
     tokio::time::sleep(Duration::from_secs(2)).await;
     let chrome_cgroup = cgroup_of(&pid.to_string());
     client.shutdown().await.expect("shutdown");
