@@ -938,9 +938,18 @@ fn cli_single_shot_operations_and_typed_errors() {
     let markdown = stdout_text(&run_cli(&["get", &article], &state));
     assert!(markdown.contains("marker /article"), "{markdown}");
 
+    // The page is thin and fills a paragraph from a script, so `auto` renders
+    // it when the deployment has a browser (Obscura or Chrome on PATH) and
+    // answers over HTTP when it has none. Either way the article arrives.
     let auto = json_ok(&run_cli(&["auto", &article], &state));
-    assert_eq!(auto["tier"], "http");
     assert_eq!(auto["status"], 200);
+    let auto_text = text_of(&auto["content"]["text"]);
+    assert!(auto_text.contains("marker /article"), "{auto}");
+    match auto["tier"].as_str() {
+        Some("http") => {}
+        Some("browser") => assert!(auto_text.contains("rendered-by-js"), "{auto}"),
+        other => panic!("unexpected tier {other:?}: {auto}"),
+    }
 
     let saved_path = root.join("article.json");
     let saved_arg = saved_path.to_str().unwrap();
