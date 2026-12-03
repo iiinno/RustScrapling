@@ -41,6 +41,8 @@ where
                     "localName":"","nodeValue":""
                 }}),
                 "DOM.getOuterHTML" => json!({"outerHTML":"<html><body>new document</body></html>"}),
+                // The thin-page check reads the rendered text length (#38).
+                "Runtime.evaluate" => json!({"result":{"type":"number","value":1000}}),
                 other => panic!("unexpected CDP command: {other}"),
             };
             ws.send(Message::Text(
@@ -204,6 +206,8 @@ async fn source_retries_after_the_document_was_replaced() {
                         json!({"outerHTML":"<html><body>replaced document</body></html>"})
                     }
                 }
+                // The thin-page check reads the rendered text length (#38).
+                "Runtime.evaluate" => json!({"result":{"type":"number","value":1000}}),
                 other => panic!("unexpected CDP command: {other}"),
             };
             let mut message = json!({"id":request["id"],"result":result});
@@ -271,6 +275,8 @@ async fn a_top_level_response_with_an_unexpected_type_keeps_its_status() {
                 "DOM.getOuterHTML" => {
                     json!({"outerHTML":"<html><body>typed document</body></html>"})
                 }
+                // The thin-page check reads the rendered text length (#38).
+                "Runtime.evaluate" => json!({"result":{"type":"number","value":1000}}),
                 other => panic!("unexpected CDP command: {other}"),
             };
             ws.send(Message::Text(
@@ -349,6 +355,8 @@ async fn the_document_response_survives_more_than_the_record_ring() {
                 | "Emulation.setFocusEmulationEnabled"
                 | "Network.enable" => json!({}),
                 "Page.navigate" => json!({"frameId":TARGET,"loaderId":"nav-loader"}),
+                // The thin-page check reads the rendered text length (#38).
+                "Runtime.evaluate" => json!({"result":{"type":"number","value":1000}}),
                 other => panic!("unexpected CDP command: {other}"),
             };
             ws.send(Message::Text(
