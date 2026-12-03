@@ -282,7 +282,7 @@ pub struct HttpOptions {
 impl Default for HttpOptions {
     fn default() -> Self {
         Self {
-            impersonate: Some("chrome_147".into()),
+            impersonate: Some("chrome".into()),
             stealthy_headers: true,
             proxy: None,
             proxies: BTreeMap::new(),
@@ -890,6 +890,12 @@ impl HttpClient {
                 .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid header value"))?;
             headers.insert(name, value);
         }
+        if self.options.stealthy_headers && !headers.contains_key(wreq::header::REFERER) {
+            headers.insert(
+                wreq::header::REFERER,
+                HeaderValue::from_static(crate::fetcher::STEALTH_REFERER),
+            );
+        }
 
         let retry_allowed = self.options.retry_non_idempotent
             || matches!(
@@ -1322,4 +1328,81 @@ fn tld_hint_bytes(url: &str) -> Option<&[u8]> {
     };
     let label = host.rsplit('.').next()?;
     (!label.is_empty() && label.len() >= 2).then_some(label.as_bytes())
+}
+
+#[cfg(test)]
+mod stealth_default_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_header_echo_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        req.len(),
+                        req
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn default_options_align_with_upstream_chrome_and_stealth_referer() {
+        let defaults = HttpOptions::default();
+        assert_eq!(defaults.impersonate.as_deref(), Some("chrome"));
+        assert!(defaults.stealthy_headers);
+
+        let url = spawn_header_echo_server().await;
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            retries: 0,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let res = client.get(&url).await.unwrap();
+        let echoed = String::from_utf8_lossy(&res.body).to_ascii_lowercase();
+        assert!(
+            echoed.contains("referer: https://www.google.com/"),
+            "missing stealth referer in:\n{echoed}"
+        );
+
+        let mut custom = HttpRequest::get(&url);
+        custom
+            .headers
+            .insert("Referer".into(), "https://example.org/from".into());
+        let res_custom = client.request(custom).await.unwrap();
+        let echoed_custom = String::from_utf8_lossy(&res_custom.body).to_ascii_lowercase();
+        assert!(
+            echoed_custom.contains("referer: https://example.org/from"),
+            "explicit referer was overwritten:\n{echoed_custom}"
+        );
+
+        let plain = HttpClient::new(HttpOptions {
+            direct: true,
+            retries: 0,
+            stealthy_headers: false,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let res_plain = plain.get(&url).await.unwrap();
+        let echoed_plain = String::from_utf8_lossy(&res_plain.body).to_ascii_lowercase();
+        assert!(
+            !echoed_plain.contains("referer:"),
+            "referer should be omitted when stealthy_headers=false:\n{echoed_plain}"
+        );
+    }
 }
