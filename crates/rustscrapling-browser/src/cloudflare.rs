@@ -77,6 +77,15 @@ pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
             return Some(challenge);
         }
     }
+    // An interstitial whose `cType` upstream does not list (Stack Overflow
+    // serves `precursor_interstitial`, 2026-12) is waited out like the
+    // non-interactive page: it either clears itself or turns into one of the
+    // types above, which the solver then handles. Upstream passes these only
+    // because Playwright reads the page later; reading at load returned the
+    // interstitial's 403 (D-041).
+    if html.contains("_cf_chl_opt") && html.contains("cType: '") {
+        return Some(CloudflareChallenge::NonInteractive);
+    }
     // Upstream: `script[src*="challenges.cloudflare.com/turnstile/v"]`.
     // A Turnstile widget embedded in a form is not an interstitial; the
     // caller treats it as already cleared, exactly like `_challenge_cleared`.
@@ -526,6 +535,20 @@ async fn wait_for_load(
         })
 }
 
+/// Upstream's fetch, after `_cloudflare_solver`: "make sure the page is fully
+/// loaded after the captcha" with `wait_for_load_state("load")` and
+/// `("domcontentloaded")`. A cleared interstitial reloads the document, and
+/// reading it at once returned the empty page between the two; the network
+/// idle wait (5 s at most, best effort) lets that navigation land (D-041).
+pub(crate) async fn settle_after_solve(
+    page: &BrowserPage,
+    timeout_ms: f64,
+) -> Result<(), BrowserError> {
+    best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
+    wait_for_load(page, LoadState::Load, timeout_ms).await?;
+    wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
+}
+
 /// Upstream `_wait_for_networkidle`, which logs and continues when the wait
 /// fails: a page that never goes idle is not a failed solve.
 async fn best_effort_network_idle(page: &BrowserPage, timeout_ms: f64) {
@@ -600,6 +623,19 @@ mod tests {
             detect_cloudflare("<script>{cType: 'interactive'}</script>"),
             Some(CloudflareChallenge::Interactive)
         );
+    }
+
+    #[test]
+    fn an_unlisted_interstitial_type_is_waited_out() {
+        assert_eq!(
+            detect_cloudflare(
+                "<title>Just a moment...</title><script>window._cf_chl_opt = \
+                 {cRay: 'a6',cType: 'precursor_interstitial'};</script>"
+            ),
+            Some(CloudflareChallenge::NonInteractive)
+        );
+        // `cType` outside the interstitial script is not a challenge.
+        assert_eq!(detect_cloudflare("<p>cType: 'x'</p>"), None);
     }
 
     #[test]

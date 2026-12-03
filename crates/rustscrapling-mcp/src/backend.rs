@@ -1413,7 +1413,14 @@ impl RuntimeBackend {
         }
         let fetched = fetched.map_err(CaptureFailure::from_backend)?;
         if let Err(error) = check_challenge(&fetched.body, fetched.status) {
-            return Err(CaptureFailure::new(error, FallbackReason::Blocked, true));
+            // Only a Cloudflare challenge goes to the other engine (D-041).
+            let cloudflare =
+                ladder_page_reason(fetched.status.unwrap_or(0), fetched.body.as_bytes()).is_some();
+            return Err(CaptureFailure::new(
+                error,
+                FallbackReason::Blocked,
+                cloudflare,
+            ));
         }
         Ok(Capture {
             status: fetched.status,
@@ -1508,7 +1515,6 @@ impl RuntimeBackend {
             )
         };
         let Some(reason) = ladder_page_reason(primary.status.unwrap_or(0), primary.body.as_bytes())
-            .or_else(|| challenge_reason(&primary))
         else {
             return Ok((primary, None));
         };
@@ -2200,17 +2206,15 @@ impl CaptureFailure {
         }
     }
 
-    /// Classify a CDP failure by the ladder's own retry kinds.
+    /// Classify a CDP failure by the ladder's own retry kinds. Only a
+    /// challenge the solver could not clear and an engine that cannot start
+    /// go to the other engine; a timeout or a navigation error stays the
+    /// primary's answer (D-041).
     fn from_backend(error: BackendError) -> Self {
         let (reason, escalate) = match error.kind.as_str() {
             "blocked" => (FallbackReason::Blocked, true),
-            "timeout" => (FallbackReason::Timeout, true),
+            "timeout" => (FallbackReason::Timeout, false),
             "browser_unavailable" => (FallbackReason::Unavailable, true),
-            "browser"
-            | "browser_io"
-            | "browser_protocol"
-            | "browser_disconnected"
-            | "transport" => (FallbackReason::Error, true),
             _ => (FallbackReason::Error, false),
         };
         Self {
@@ -3160,8 +3164,8 @@ mod destination_policy_tests {
         );
     }
 
-    /// A challenged or thin page is exactly what the ladder retries on the
-    /// fallback engine; a usable article is never retried.
+    /// A Cloudflare challenge is exactly what the ladder retries on the
+    /// fallback engine; a thin page or a usable article is never retried.
     #[test]
     fn a_session_capture_uses_the_ladder_retry_policy() {
         let capture = |body: &str, status: Option<u16>| Fetched {
@@ -3189,9 +3193,10 @@ mod destination_policy_tests {
             Some(200),
         );
         assert_eq!(challenge_reason(&shell), None);
+        // A thin page stays on the primary: Chrome is for Cloudflare (D-041).
         assert_eq!(
             ladder_page_reason(shell.status.unwrap_or(0), shell.body.as_bytes()),
-            Some(FallbackReason::ThinContent)
+            None
         );
         let prose = "This article explains how a crawler resolves links. ".repeat(20);
         let article = capture(

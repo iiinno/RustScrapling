@@ -645,6 +645,31 @@ impl BrowserClient {
         url: &str,
         options: BrowserGetOptions,
     ) -> Result<BrowserResponse, BrowserError> {
+        self.get_on_default_page(url, options, None).await
+    }
+
+    /// [`Self::get`] that clears a Cloudflare challenge on the same navigation,
+    /// as upstream `solve_cloudflare` does: the page is read once the solver
+    /// has finished, with the status of the document that replaced the
+    /// interstitial. A challenge that stays is a typed
+    /// [`BrowserError::Blocked`]; any other block is returned as it is, with
+    /// `blocked` set, for the caller to judge.
+    pub async fn get_solving_cloudflare(
+        &self,
+        url: &str,
+        options: BrowserGetOptions,
+        solve_timeout_ms: f64,
+    ) -> Result<BrowserResponse, BrowserError> {
+        self.get_on_default_page(url, options, Some(solve_timeout_ms))
+            .await
+    }
+
+    async fn get_on_default_page(
+        &self,
+        url: &str,
+        options: BrowserGetOptions,
+        solve_timeout_ms: Option<f64>,
+    ) -> Result<BrowserResponse, BrowserError> {
         let mut page = self.default_page.lock().await;
         if page.is_none() {
             let created = self.open_page(options.capture_network).await?;
@@ -661,6 +686,15 @@ impl BrowserClient {
             .await?;
         tab.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
             .await?;
+        if let Some(timeout_ms) = solve_timeout_ms {
+            // Only an interstitial already in the document is solved: the
+            // solver's own detection polls for a while, which an ordinary page
+            // must not pay.
+            if cloudflare::detect_cloudflare(&tab.source().await?).is_some() {
+                cloudflare::solve_cloudflare(tab, timeout_ms).await?;
+                cloudflare::settle_after_solve(tab, timeout_ms).await?;
+            }
+        }
         let body = tab.source().await?;
         let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
         // The document response is read out of the ring's companion list: a
