@@ -498,3 +498,38 @@ async fn a_short_static_page_does_not_start_a_browser() {
     );
     assert_eq!(response.tier, FetchTier::Http);
 }
+
+fn html_defect(body: &str) -> Option<FetchErrorKind> {
+    rustscrapling_fetch::content_defect(
+        200,
+        &[("content-type".into(), "text/html; charset=utf-8".into())],
+        body.as_bytes(),
+        FetchTier::Http,
+        "https://example.test/r/rust/",
+    )
+    .map(|error| error.kind)
+}
+
+#[test]
+fn a_bot_check_served_as_200_is_a_refusal() {
+    // Reddit's interstitial: 200, ~160 KiB of scripts and a one-line prompt.
+    let mut page = String::from("<!doctype html><html><head><title>Reddit</title><script>");
+    page.push_str(&"var telemetry = 1;\n".repeat(8_000));
+    page.push_str(
+        "</script></head><body><div><h1>Prove your humanity</h1><p>We\u{2019}re committed to \
+         safety and security. But not for bots. Complete the challenge below and let us know \
+         you\u{2019}re a real person.</p></div><footer>Reddit, Inc. All rights reserved.</footer>\
+         </body></html>",
+    );
+    assert_eq!(html_defect(&page), Some(FetchErrorKind::Blocked));
+}
+
+#[test]
+fn an_article_about_captchas_is_not_a_bot_check() {
+    let mut page = String::from("<html><body><article><h1>Why sites ask: are you a robot?</h1>");
+    page.push_str(
+        &"<p>CAPTCHA prompts such as prove your humanity are studied here.</p>".repeat(60),
+    );
+    page.push_str("</article></body></html>");
+    assert_eq!(html_defect(&page), None);
+}
