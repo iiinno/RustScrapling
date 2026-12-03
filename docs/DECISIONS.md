@@ -655,3 +655,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 証拠: 実 Chrome 156 で、同じタブを使い回して scrapingcourse の Cloudflare ページ、Stack Overflow の質問2件、同じページを再度、の順に5件取った。修正前は2件目以降で 403 か 476 バイトだった。修正後は全件が状態 200 で、本文は Stack Overflow が 1.5〜1.8 MB、scrapingcourse が 4298 バイトだった。`cargo test --workspace` は 973 件成功、Chrome を使う ignored 試験は 24 件成功した。
 - 互換影響: 公開 API は変わらない。`capture_network` を立てたページごとにタスクが一つ増える。
 - 戻し方: `spawn_network_feed` と `NetworkFeed` を外し、`observe_network` の呼び出しを戻す。`settle_after_solve` の安定待ちを外す。
+## D-044 自動の段階上げで Headed 段を使うのは Cloudflare の challenge を見たときだけにする（2026-12-04、`fix/headed-only-for-cloudflare`）
+
+- 問題: 自動の段階上げ（Http → Browser → Headed）は、Browser 段が失敗するとページの種類を問わず Headed 段へ上がっていた。Obscura には headed がないので、Headed 段は窓つきの Chrome を起こす。D-041 で Chrome は Cloudflare 専用と決めたのに、Cloudflare でない拒否や起動失敗でも Chrome が立っていた。リサーチスタックの daemon は利用者のデスクトップの `DISPLAY` を引き継ぐので、取得のたびに窓が開きうる。daemon で Chrome が2つ立ち、タスク数が増えていた原因もこれだった。
+- 決定: 自動の段階上げはそれまでの段で Cloudflare の challenge を見たときだけ Headed 段を試す。薄いページがすでに手元にあるときは、これまでどおり Headed 段を試さない。学習した段が Headed のときや、利用者が Headed 段を指定したときは変わらない。
+- 試験: `crates/rustscrapling-fetch/tests/content_acceptance.rs` の `only_a_cloudflare_challenge_opens_a_headed_window` と `a_browser_that_cannot_start_is_named_in_the_refusal`。Cloudflare でない 403 では Browser 段だけを試し、Cloudflare の challenge では Browser 段のあとに Headed 段を試すこと。どちらも修正前のコードでは失敗した。
+- 互換影響: Cloudflare でないページで Browser 段が失敗したとき、Headed 段は試さずに最初の型付きエラーを返す。
+- 戻し方: `Fetcher::fetch` の段の選択で、Headed 段の条件から `!cloudflare` を外す。
