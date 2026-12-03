@@ -470,10 +470,10 @@ impl Fetcher {
                         &response.final_url,
                     ) else {
                         let ms = started.elapsed().as_millis() as u64;
+                        let content = content_text_len(&response.body);
                         let thin = (200..300).contains(&response.status)
                             && self.options.detect_blocks
-                            && visible_text_len(&response.body)
-                                .is_some_and(|visible| visible < MIN_USEFUL_TEXT);
+                            && content.is_some_and(|visible| visible < MIN_USEFUL_TEXT);
                         // Only a thin HTTP page that runs scripts is rendered: a
                         // short static page is what the page is, a thin browser
                         // page too, and no headed window is opened for either.
@@ -484,14 +484,14 @@ impl Fetcher {
                                 &response.body,
                             ))
                         {
-                            let visible = visible_text_len(&response.body).unwrap_or_default();
+                            let visible = content.unwrap_or_default();
                             if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
                                 best_thin = Some((visible, response, choice, ms));
                             }
                             continue;
                         }
                         if thin {
-                            let visible = visible_text_len(&response.body).unwrap_or_default();
+                            let visible = content.unwrap_or_default();
                             if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
                                 if seen > visible {
                                     self.record_outcome(&request.url, tier, true, earlier_ms)
@@ -1037,6 +1037,25 @@ const MIN_USEFUL_TEXT: usize = 200;
 /// Visible text length of an HTML body, or `None` when the body is not HTML and
 /// must never be judged by length. Script and style bodies are excluded because
 /// a JavaScript shell can carry more code than prose.
+/// Text of the page a caller would get: the visible text outside navigation,
+/// headers, footers and the document head, as the extractor counts it. A JS
+/// app's server HTML can carry enough menu and footer text to pass
+/// [`MIN_USEFUL_TEXT`] while its content is still a spinner (note.com: 202
+/// visible characters, 13 of them outside the page chrome). `None` for
+/// non-HTML bodies. A page with plenty of visible text is not parsed.
+fn content_text_len(body: &[u8]) -> Option<usize> {
+    let visible = visible_text_len(body)?;
+    if visible >= MIN_USEFUL_TEXT * 10 {
+        return Some(visible);
+    }
+    let source = String::from_utf8_lossy(body);
+    Some(
+        rustscrapling_extract::extract(&source, rustscrapling_extract::ExtractOptions::default())
+            .map(|page| page.stats.page_chars)
+            .unwrap_or(visible),
+    )
+}
+
 fn visible_text_len(body: &[u8]) -> Option<usize> {
     // Markup is recognised from the head, but the text is counted over the
     // whole document: news and app pages carry more than 64 KiB of inline CSS,

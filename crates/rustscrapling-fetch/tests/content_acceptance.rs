@@ -395,6 +395,35 @@ async fn a_thin_http_page_is_rendered_by_the_browser() {
     assert_eq!(response.body, article());
 }
 
+/// A JavaScript app whose server HTML carries over 200 visible characters of
+/// menus and footer while its main region is a spinner (note.com's shape).
+fn nav_heavy_shell() -> Vec<u8> {
+    let links = "<a href=/tag/x>Trending topic link</a> ".repeat(8);
+    format!(
+        "<html><head><title>Example app title</title></head><body>\
+         <header><nav>{links}</nav></header><main id=main><h1>app</h1>\
+         <div class=spinner></div></main><footer><nav>{links}</nav></footer>\
+         <script src=/app.js></script></body></html>"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn menus_and_footers_do_not_make_an_empty_app_page_look_rendered() {
+    let body = nav_heavy_shell();
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", &body);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("the rendered page must be returned");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the browser was not asked");
+    assert_eq!(response.tier, FetchTier::Browser);
+}
+
 #[tokio::test]
 async fn a_thin_http_page_survives_a_browser_that_cannot_start() {
     let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);

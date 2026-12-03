@@ -180,9 +180,13 @@ impl PageWait {
 const NETWORK_IDLE_WAIT_MS: f64 = 8_000.0;
 /// Upstream `wait_selector` uses the page timeout (30 s by default).
 const WAIT_SELECTOR_TIMEOUT_MS: f64 = 30_000.0;
-/// A page with fewer visible characters than this after the load is still
-/// rendering (a JavaScript shell); it gets a network-idle wait unasked (#38).
+/// A page whose main region has fewer visible characters than this after the
+/// load is still rendering (a JavaScript shell); it is given time to render
+/// unasked (#38).
 const THIN_PAGE_TEXT: u64 = 120;
+/// How long a thin page is given to render, and how often it is checked.
+const CONTENT_WAIT_MS: u64 = 8_000;
+const CONTENT_POLL: Duration = Duration::from_millis(300);
 
 impl Default for BrowserGetOptions {
     fn default() -> Self {
@@ -294,16 +298,10 @@ pub struct BrowserClient {
 }
 
 /// Apply the caller's post-load waits on the navigated page. Without any, a
-/// page that is still a JavaScript shell gets a bounded network-idle wait on
-/// the same page, so a single-page app is read after it rendered (#38).
+/// page whose main region is still empty is polled until its content appears
+/// (bounded), so a single-page app is read after it rendered (#38).
 async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), BrowserError> {
-    let network_idle = wait.network_idle
-        || (!wait.is_requested()
-            && visible_text(page).await.unwrap_or(u64::MAX) < THIN_PAGE_TEXT
-            // A challenge is short too, but waiting on it only delays the
-            // engine that can clear it.
-            && cloudflare::detect_cloudflare(&page.source().await?).is_none());
-    if network_idle {
+    if wait.network_idle {
         // Best effort, as upstream: a page that never goes idle is still read.
         let _ = page
             .run_actions(
@@ -314,6 +312,22 @@ async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), Brow
                 false,
             )
             .await;
+    } else if !wait.is_requested()
+        && main_text(page).await.unwrap_or(u64::MAX) < THIN_PAGE_TEXT
+        // A challenge is short too, but waiting on it only delays the engine
+        // that can clear it.
+        && cloudflare::detect_cloudflare(&page.source().await?).is_none()
+    {
+        // Wait for the content itself rather than for the network: Obscura
+        // reports idle before an app's data request lands, and a page's
+        // navigation text alone made the whole body look rendered (note.com).
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
+        while tokio::time::Instant::now() < deadline {
+            sleep(CONTENT_POLL).await;
+            if main_text(page).await.unwrap_or(u64::MAX) >= THIN_PAGE_TEXT {
+                break;
+            }
+        }
     }
     if let Some(selector) = &wait.wait_selector {
         page.run_actions(
@@ -335,12 +349,20 @@ async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), Brow
     Ok(())
 }
 
-/// Visible text length of the page's body, as the page renders it.
-async fn visible_text(page: &BrowserPage) -> Option<u64> {
-    page.evaluate("document.body ? document.body.innerText.replace(/\\s+/g, '').length : 0")
-        .await
-        .ok()?
-        .as_u64()
+/// Rendered text length of the page's main region (`<main>` or
+/// `role=main`), or of the body when it has none. Navigation and footers sit
+/// outside `<main>`, so an app still loading its content reads as thin.
+async fn main_text(page: &BrowserPage) -> Option<u64> {
+    page.evaluate(
+        "(() => { const m = document.querySelector('main, [role=main]'); \
+         const t = (m || document.body || {}).innerText || ''; \
+         return t.replace(/\\s+/g, '').length; })()",
+    )
+    .await
+    .ok()?
+    // Obscura answers numbers as floats (`1505.0`), Chrome as integers.
+    .as_f64()
+    .map(|length| length as u64)
 }
 
 impl BrowserClient {
