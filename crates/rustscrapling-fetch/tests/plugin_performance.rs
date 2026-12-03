@@ -1,19 +1,22 @@
 //! Verifies and benchmarks #48:
-//! - Persistent NDJSON Python worker eliminates ~35ms/call subprocess startup overhead.
-//! - Native Rust EWMA weighted-proxy-rotator executes in microseconds with exact LimitBreak parity.
+//! - Persistent NDJSON Python worker eliminates per-call subprocess startup overhead.
+//! - Persistent worker enforces `timeout_ms` and `MAX_PLUGIN_OUTPUT` bounds, killing stalled/oversized workers.
+//! - Non-idempotent actions (e.g. `report`) are never automatically retried after a worker crash.
 
 use rustscrapling_fetch::{PluginRegistry, PluginRequest};
 use serde_json::json;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn scratch_dir(name: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "rustscrapling-perf48-{name}-{}-{nanos}",
+        "rustscrapling-perf48-{name}-{}-{seq}-{nanos}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -21,7 +24,7 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn persistent_worker_and_native_rotator_eliminate_per_call_python_startup() {
+fn persistent_worker_eliminates_per_call_python_startup() {
     let dir = scratch_dir("bench");
     std::fs::create_dir_all(dir.join("providers")).unwrap();
 
@@ -80,23 +83,6 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    // Native Rust weighted-proxy-rotator
-    std::fs::write(
-        dir.join("providers/native-rotator.plugin.json"),
-        r#"{
-          "contract_version": 1,
-          "id": "weighted-proxy-rotator",
-          "kind": "provider",
-          "version": "0.2.0",
-          "entry": "python3 providers/oneshot.py",
-          "capabilities": ["proxy_select", "proxy_report"],
-          "enabled": true,
-          "runtime": "native",
-          "timeout_ms": 5000
-        }"#,
-    )
-    .unwrap();
-
     let reg = PluginRegistry::load_from_dir(&dir).unwrap();
     let req = PluginRequest::new(
         "select",
@@ -121,54 +107,119 @@ for line in sys.stdin:
     assert_eq!(responses.len(), n);
     assert!(responses.iter().all(|r| r.ok));
 
-    // 3. Native Rust weighted-proxy-rotator (measure N calls + verify EWMA cooldown)
-    let t2 = Instant::now();
-    for _ in 0..n {
-        let resp = reg.invoke_plugin("weighted-proxy-rotator", &req).unwrap();
-        assert!(resp.ok);
-    }
-    let native_ms = t2.elapsed().as_secs_f64() * 1000.0;
-
-    // Verify native EWMA + 3-failure cooldown behavior
-    for _ in 0..3 {
-        let rep = reg
-            .invoke_plugin(
-                "weighted-proxy-rotator",
-                &PluginRequest::new(
-                    "report",
-                    json!({"proxy": "http://bad:8080", "success": false, "elapsed_ms": 500.0}),
-                ),
-            )
-            .unwrap();
-        assert!(rep.ok);
-    }
-    let sel = reg
-        .invoke_plugin(
-            "weighted-proxy-rotator",
-            &PluginRequest::new(
-                "select",
-                json!({"proxies": ["http://bad:8080", "http://good:8080"]}),
-            ),
-        )
-        .unwrap();
-    assert_eq!(sel.data["selected"], "http://good:8080");
-
     eprintln!(
-        "BENCH #48 ({n} calls): oneshot_py={oneshot_ms:.2}ms ({:.2}ms/call) | persistent_py={persistent_ms:.2}ms ({:.3}ms/call, {:.1}x faster) | native_rust={native_ms:.3}ms ({:.4}ms/call, {:.0}x faster)",
+        "BENCH #48 ({n} calls): oneshot_py={oneshot_ms:.2}ms ({:.2}ms/call) | persistent_py={persistent_ms:.2}ms ({:.3}ms/call, {:.1}x faster)",
         oneshot_ms / n as f64,
         persistent_ms / n as f64,
         oneshot_ms / persistent_ms.max(0.001),
-        native_ms / n as f64,
-        oneshot_ms / native_ms.max(0.0001),
     );
     assert!(
         persistent_ms * 5.0 < oneshot_ms,
         "expected >5x speedup for persistent worker: oneshot={oneshot_ms:.2}ms persistent={persistent_ms:.2}ms"
     );
-    assert!(
-        native_ms < persistent_ms,
-        "expected native Rust to beat persistent Python: native={native_ms:.3}ms persistent={persistent_ms:.2}ms"
-    );
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn persistent_worker_enforces_timeout_and_recovers_on_next_call() {
+    let dir = scratch_dir("timeout");
+    std::fs::create_dir_all(dir.join("providers")).unwrap();
+    std::fs::write(
+        dir.join("providers/stall.py"),
+        r#"import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["action"] == "stall":
+        time.sleep(10)
+    sys.stdout.write(json.dumps({"contract_version": 1, "ok": True, "data": {"echo": req["action"]}}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("providers/stall.plugin.json"),
+        r#"{
+          "contract_version": 1,
+          "id": "stall-py",
+          "kind": "provider",
+          "version": "0.1.0",
+          "entry": "python3 providers/stall.py",
+          "capabilities": ["proxy_select"],
+          "enabled": true,
+          "persistent": true,
+          "timeout_ms": 200
+        }"#,
+    )
+    .unwrap();
+
+    let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+    let started = Instant::now();
+    let err = reg
+        .invoke_plugin("stall-py", &PluginRequest::new("stall", json!({})))
+        .unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Lock was released and dead worker was killed: next call respawns cleanly.
+    let ok = reg
+        .invoke_plugin("stall-py", &PluginRequest::new("select", json!({})))
+        .unwrap();
+    assert!(ok.ok);
+    assert_eq!(ok.data["echo"], "select");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn persistent_worker_never_retries_non_idempotent_action_twice() {
+    let dir = scratch_dir("noretry");
+    std::fs::create_dir_all(dir.join("providers")).unwrap();
+    let counter_file = dir.join("calls.txt");
+    std::fs::write(
+        dir.join("providers/crash_on_report.py"),
+        format!(
+            r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["action"] == "report":
+        with open({counter:?}, "a") as f:
+            f.write("1\n")
+        sys.exit(1)
+    sys.stdout.write(json.dumps({{"contract_version": 1, "ok": True, "data": {{}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            counter = counter_file.to_string_lossy().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("providers/crash.plugin.json"),
+        r#"{
+          "contract_version": 1,
+          "id": "crash-report-py",
+          "kind": "provider",
+          "version": "0.1.0",
+          "entry": "python3 providers/crash_on_report.py",
+          "capabilities": ["proxy_report"],
+          "enabled": true,
+          "persistent": true,
+          "timeout_ms": 2000
+        }"#,
+    )
+    .unwrap();
+
+    let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+    // Warm up the worker with an idempotent health call so it is already running.
+    assert!(
+        reg.invoke_plugin("crash-report-py", &PluginRequest::new("health", json!({})))
+            .unwrap()
+            .ok
+    );
+    // Now send non-idempotent `report`: worker crashes after recording once; must NOT be retried.
+    assert!(reg
+        .invoke_plugin("crash-report-py", &PluginRequest::new("report", json!({})))
+        .is_err());
+    let calls = std::fs::read_to_string(&counter_file).unwrap();
+    assert_eq!(calls.lines().count(), 1, "report must not be retried twice");
     let _ = std::fs::remove_dir_all(dir);
 }

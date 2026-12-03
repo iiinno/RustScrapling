@@ -49,13 +49,9 @@ pub struct PluginManifest {
     pub timeout_ms: u64,
     /// Keep the plugin process alive across calls using newline-delimited JSON
     /// (one JSON request line on stdin -> one JSON response line on stdout),
-    /// avoiding ~35ms per-call Python startup overhead (#48).
+    /// avoiding per-call subprocess startup overhead (#48).
     #[serde(default)]
     pub persistent: bool,
-    /// Optional execution runtime override (e.g. `"native"` for built-in Rust
-    /// providers such as `weighted-proxy-rotator`) (#48).
-    #[serde(default)]
-    pub runtime: Option<String>,
     /// The plugin root the manifest was found under (set at load time, not
     /// serialized); `entry` runs with it as working directory.
     #[serde(skip)]
@@ -313,8 +309,8 @@ impl PluginRegistry {
     }
 
     /// Execute a batch of requests against an enabled plugin (#48).
-    /// Persistent and native plugins reuse their warm state across all items
-    /// without respawning a child process per request.
+    /// Persistent plugins reuse their warm worker across all items without
+    /// respawning a child process per request.
     pub fn invoke_plugin_batch(
         &self,
         plugin_id: &str,
@@ -331,20 +327,6 @@ impl PluginRegistry {
     }
 }
 
-fn use_native_runtime(plugin: &PluginManifest) -> bool {
-    if plugin
-        .runtime
-        .as_deref()
-        .is_some_and(|r| r.eq_ignore_ascii_case("native"))
-    {
-        return true;
-    }
-    std::env::var("RUSTSCRAPLING_NATIVE_PLUGINS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        && plugin.id == "weighted-proxy-rotator"
-}
-
 fn use_persistent_worker(plugin: &PluginManifest) -> bool {
     plugin.persistent
         || std::env::var("RUSTSCRAPLING_PLUGIN_PERSISTENT")
@@ -356,11 +338,6 @@ fn invoke_manifest(
     plugin: &PluginManifest,
     request: &PluginRequest,
 ) -> Result<PluginResponse, String> {
-    if use_native_runtime(plugin) {
-        if let Some(resp) = invoke_native_builtin(plugin, request) {
-            return resp;
-        }
-    }
     if use_persistent_worker(plugin) {
         return invoke_persistent(plugin, request);
     }
@@ -825,10 +802,59 @@ pub async fn fetch_with_plugins(
     }
 }
 
+fn read_line_bounded(
+    reader: &mut impl std::io::BufRead,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("reading from persistent plugin: {e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if (buf.len() as u64).saturating_add(take as u64) > max_bytes {
+                return Err(format!("output exceeded {max_bytes} bytes"));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if (buf.len() as u64).saturating_add(available.len() as u64) > max_bytes {
+            return Err(format!("output exceeded {max_bytes} bytes"));
+        }
+        buf.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("invalid UTF-8 response from persistent plugin: {e}"))
+}
+
+enum ExchangeError {
+    Transport(String),
+    Fatal(String),
+}
+
+impl ExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transport(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
 struct PersistentWorker {
     child: Child,
     stdin: std::io::BufWriter<std::process::ChildStdin>,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
 }
 
 impl PersistentWorker {
@@ -863,37 +889,67 @@ impl PersistentWorker {
             .stdout
             .take()
             .ok_or_else(|| format!("persistent plugin '{plugin_id}' missing stdout"))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            loop {
+                match read_line_bounded(&mut reader, MAX_PLUGIN_OUTPUT) {
+                    Ok(Some(line)) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(Err("persistent plugin closed stdout (EOF)".into()));
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin: std::io::BufWriter::new(stdin),
-            stdout: std::io::BufReader::new(stdout),
+            rx,
         })
     }
 
-    fn exchange(&mut self, request: &PluginRequest) -> Result<PluginResponse, String> {
-        use std::io::BufRead;
+    fn exchange(
+        &mut self,
+        request: &PluginRequest,
+        timeout: Duration,
+    ) -> Result<PluginResponse, ExchangeError> {
         let mut line = serde_json::to_string(request)
-            .map_err(|e| format!("serializing plugin request: {e}"))?;
+            .map_err(|e| ExchangeError::Fatal(format!("serializing plugin request: {e}")))?;
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
-            .map_err(|e| format!("writing to persistent plugin: {e}"))?;
+            .map_err(|e| ExchangeError::Transport(format!("writing to persistent plugin: {e}")))?;
         self.stdin
             .flush()
-            .map_err(|e| format!("flushing persistent plugin: {e}"))?;
-        let mut resp_line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut resp_line)
-            .map_err(|e| format!("reading from persistent plugin: {e}"))?;
-        if n == 0 {
-            return Err("persistent plugin closed stdout (EOF)".into());
-        }
-        if resp_line.len() as u64 > MAX_PLUGIN_OUTPUT {
-            return Err(format!("output exceeded {MAX_PLUGIN_OUTPUT} bytes"));
-        }
-        serde_json::from_str::<PluginResponse>(&resp_line)
-            .map_err(|e| format!("invalid JSON response from persistent plugin: {e}"))
+            .map_err(|e| ExchangeError::Transport(format!("flushing persistent plugin: {e}")))?;
+        let resp_line = match self.rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) if err.contains("exceeded") => return Err(ExchangeError::Fatal(err)),
+            Ok(Err(err)) => return Err(ExchangeError::Transport(err)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(ExchangeError::Fatal(format!(
+                    "timed out after {} ms",
+                    timeout.as_millis()
+                )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ExchangeError::Transport(
+                    "persistent plugin closed stdout (EOF)".into(),
+                ));
+            }
+        };
+        serde_json::from_str::<PluginResponse>(&resp_line).map_err(|e| {
+            ExchangeError::Fatal(format!("invalid JSON response from persistent plugin: {e}"))
+        })
     }
 
     fn kill_and_wait(&mut self) {
@@ -908,17 +964,11 @@ impl Drop for PersistentWorker {
     }
 }
 
-fn persistent_worker_pool() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<Option<PersistentWorker>>>>,
-> {
-    static POOL: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                String,
-                std::sync::Arc<std::sync::Mutex<Option<PersistentWorker>>>,
-            >,
-        >,
-    > = std::sync::OnceLock::new();
+type WorkerSlot = std::sync::Arc<std::sync::Mutex<Option<PersistentWorker>>>;
+type WorkerPool = std::sync::Mutex<std::collections::HashMap<String, WorkerSlot>>;
+
+fn persistent_worker_pool() -> &'static WorkerPool {
+    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -929,6 +979,10 @@ fn worker_key(plugin: &PluginManifest) -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!("{}|{}|{}", plugin.id, dir, plugin.entry)
+}
+
+fn is_idempotent_action(action: &str) -> bool {
+    matches!(action, "health" | "select")
 }
 
 fn invoke_persistent(
@@ -947,190 +1001,32 @@ fn invoke_persistent(
     let mut guard = slot
         .lock()
         .map_err(|_| format!("persistent plugin '{}' lock poisoned", plugin.id))?;
-    // Try existing worker first; if it exited or failed I/O, respawn once.
-    for attempt in 0..2 {
-        if guard.is_none() {
+    let timeout = Duration::from_millis(plugin.timeout_ms);
+    let mut attempt = 0u8;
+    loop {
+        let was_existing = guard.is_some();
+        if !was_existing {
             *guard = Some(PersistentWorker::spawn(plugin)?);
         }
         let worker = guard.as_mut().expect("worker initialized");
-        match worker.exchange(request) {
+        match worker.exchange(request, timeout) {
             Ok(resp) => return Ok(resp),
             Err(err) => {
                 if let Some(mut dead) = guard.take() {
                     dead.kill_and_wait();
                 }
-                if attempt == 1 {
-                    return Err(format!("plugin '{}': {err}", plugin.id));
+                let can_retry = attempt == 0
+                    && was_existing
+                    && matches!(err, ExchangeError::Transport(_))
+                    && is_idempotent_action(&request.action);
+                if can_retry {
+                    attempt += 1;
+                    continue;
                 }
+                return Err(format!("plugin '{}': {}", plugin.id, err.into_message()));
             }
         }
     }
-    Err(format!("plugin '{}': worker retry exhausted", plugin.id))
-}
-
-/// In-process Rust EWMA weighted proxy rotator matching LimitBreak's
-/// `providers/proxy_rotator.py` scoring and 3-failure 60s cooldown contract (#48).
-#[derive(Debug, Clone)]
-struct NativeProxyStats {
-    ok: u64,
-    fail: u64,
-    ewma_ms: f64,
-    cooldown_until_secs: f64,
-}
-
-impl Default for NativeProxyStats {
-    fn default() -> Self {
-        Self {
-            ok: 1,
-            fail: 0,
-            ewma_ms: 100.0,
-            cooldown_until_secs: 0.0,
-        }
-    }
-}
-
-impl NativeProxyStats {
-    fn score(&self, now_secs: f64) -> f64 {
-        if self.cooldown_until_secs > now_secs {
-            return -1.0;
-        }
-        let denom = (self.ok + self.fail).max(1) as f64;
-        (self.ok as f64 / denom) - (self.ewma_ms / 10_000.0)
-    }
-}
-
-fn native_proxy_state(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, NativeProxyStats>> {
-    static STATE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, NativeProxyStats>>,
-    > = std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-fn now_secs_f64() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-fn invoke_native_builtin(
-    plugin: &PluginManifest,
-    request: &PluginRequest,
-) -> Option<Result<PluginResponse, String>> {
-    let is_proxy_rotator = plugin.id == "weighted-proxy-rotator"
-        || plugin
-            .capabilities
-            .iter()
-            .any(|c| c == "proxy_select" || c == "proxy_report");
-    if !is_proxy_rotator {
-        return None;
-    }
-    let now = now_secs_f64();
-    let mut state = match native_proxy_state().lock() {
-        Ok(guard) => guard,
-        Err(_) => return Some(Err("native proxy rotator lock poisoned".into())),
-    };
-    let resp = match request.action.as_str() {
-        "health" => PluginResponse {
-            contract_version: PLUGIN_CONTRACT_VERSION,
-            ok: true,
-            data: serde_json::json!({ "tracked": state.len(), "runtime": "native" }),
-            error: None,
-        },
-        "select" => {
-            let proxies: Vec<String> = request
-                .payload
-                .get("proxies")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if proxies.is_empty() {
-                PluginResponse {
-                    contract_version: PLUGIN_CONTRACT_VERSION,
-                    ok: false,
-                    data: Value::Null,
-                    error: Some("no proxies provided".into()),
-                }
-            } else {
-                let mut ranked = proxies;
-                ranked.sort_by(|a, b| {
-                    let sa = state.get(a).cloned().unwrap_or_default().score(now);
-                    let sb = state.get(b).cloned().unwrap_or_default().score(now);
-                    sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let selected = ranked[0].clone();
-                PluginResponse {
-                    contract_version: PLUGIN_CONTRACT_VERSION,
-                    ok: true,
-                    data: serde_json::json!({ "selected": selected, "ranked": ranked }),
-                    error: None,
-                }
-            }
-        }
-        "report" => {
-            let proxy = request
-                .payload
-                .get("proxy")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let success = request
-                .payload
-                .get("success")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let elapsed_ms = request
-                .payload
-                .get("elapsed_ms")
-                .and_then(Value::as_f64)
-                .unwrap_or(100.0);
-            let entry = state
-                .entry(proxy.clone())
-                .or_insert_with(|| NativeProxyStats {
-                    ok: 0,
-                    fail: 0,
-                    ewma_ms: elapsed_ms,
-                    cooldown_until_secs: 0.0,
-                });
-            if success {
-                entry.ok = entry.ok.saturating_add(1);
-                entry.cooldown_until_secs = 0.0;
-            } else {
-                entry.fail = entry.fail.saturating_add(1);
-                if entry.fail >= 3 {
-                    entry.cooldown_until_secs = now + 60.0;
-                }
-            }
-            entry.ewma_ms = 0.3 * elapsed_ms + 0.7 * entry.ewma_ms;
-            PluginResponse {
-                contract_version: PLUGIN_CONTRACT_VERSION,
-                ok: true,
-                data: serde_json::json!({
-                    "proxy": proxy,
-                    "stats": {
-                        "ok": entry.ok,
-                        "fail": entry.fail,
-                        "ewma_ms": entry.ewma_ms,
-                        "cooldown_until": entry.cooldown_until_secs,
-                    }
-                }),
-                error: None,
-            }
-        }
-        other => PluginResponse {
-            contract_version: PLUGIN_CONTRACT_VERSION,
-            ok: false,
-            data: Value::Null,
-            error: Some(format!("unknown action: {other}")),
-        },
-    };
-    Some(Ok(resp))
 }
 
 struct BoundedOutput {
