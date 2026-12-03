@@ -164,6 +164,9 @@ impl BrowserLane {
 
 pub struct CdpBackend {
     source: BrowserSource,
+    /// `RUSTSCRAPLING_PUBLIC_ONLY`: launched browsers egress through the D-027
+    /// guard, and an attached browser (`--cdp-url`) is refused (D-042).
+    public_only: bool,
     proxy: Option<String>,
     /// Upstream `init_script`, applied to every page either engine opens.
     init_script: Option<InitScript>,
@@ -179,6 +182,7 @@ impl CdpBackend {
     ) -> Arc<Self> {
         Arc::new(Self {
             source,
+            public_only: crate::policy::public_only(),
             proxy,
             init_script,
             headless: Mutex::new(None),
@@ -213,6 +217,13 @@ impl CdpBackend {
         }
         if guard.is_none() {
             let client = match &self.source {
+                BrowserSource::Endpoint(_) if self.public_only => {
+                    // The guard is installed at launch; a browser someone else
+                    // started egresses on its own.
+                    return Err(public_only_refusal(
+                        "an attached browser (--cdp-url) cannot be held to public destinations",
+                    ));
+                }
                 BrowserSource::Endpoint(url) => BrowserClient::connect(url)
                     .await
                     .map(|client| client.with_init_script(self.init_script.clone())),
@@ -225,6 +236,9 @@ impl CdpBackend {
                     let mut launch = ObscuraOptions::new(path);
                     launch.proxy = self.proxy.clone();
                     launch.init_script = self.init_script.clone();
+                    if self.public_only {
+                        launch.net_guard = Some(public_net_guard());
+                    }
                     BrowserClient::launch_obscura(launch).await
                 }
                 BrowserSource::Chrome(path) => {
@@ -233,6 +247,9 @@ impl CdpBackend {
                     launch.proxy = self.proxy.clone();
                     launch.extra_args = rustscrapling_browser::upstream_launch_args(!headed);
                     launch.init_script = self.init_script.clone();
+                    if self.public_only {
+                        launch.net_guard = Some(public_net_guard());
+                    }
                     BrowserClient::launch(launch).await
                 }
             }
@@ -245,6 +262,31 @@ impl CdpBackend {
             *guard = Some(client);
         }
         Ok(guard)
+    }
+}
+
+/// The HTTP layer's own classification, so the browser guard and the HTTP
+/// client cannot disagree about what is internal (as in the MCP server).
+struct InternalAddresses;
+
+impl rustscrapling_browser::AddressPolicy for InternalAddresses {
+    fn is_internal(&self, address: std::net::IpAddr) -> bool {
+        rustscrapling_http::is_internal_address(address)
+    }
+}
+
+fn public_net_guard() -> rustscrapling_browser::NetGuard {
+    rustscrapling_browser::NetGuard::new(Arc::new(InternalAddresses))
+}
+
+/// A refusal under `RUSTSCRAPLING_PUBLIC_ONLY`. It is a policy answer, not a
+/// page defect, so no other tier or engine retries it.
+fn public_only_refusal(detail: &str) -> FetchError {
+    FetchError {
+        kind: FetchErrorKind::InvalidRequest,
+        message: format!("RUSTSCRAPLING_PUBLIC_ONLY: {detail}"),
+        hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
+        status: None,
     }
 }
 
@@ -289,7 +331,7 @@ impl BrowserBackend for CdpBackend {
             let browser = self.ensure_browser(headed).await?;
             let client = browser.as_ref().expect("initialized browser");
             let options = self.get_options(headed);
-            let response = match self.source {
+            let fetched = match self.source {
                 // Obscura cannot clear a Cloudflare challenge; its page goes
                 // back as it is, and the ladder sends a challenge to Chrome.
                 BrowserSource::Obscura(_) => client.get(url, options).await,
@@ -309,7 +351,18 @@ impl BrowserBackend for CdpBackend {
                     status: None,
                 },
                 other => failed(&format!("CDP navigation failed: {other}")),
-            })?;
+            });
+            // The guard refused a destination this page reached for (a
+            // redirect hop, a subresource, a script's request): the fetch is
+            // refused as a whole, as the MCP server does (D-027).
+            let refused = client.take_blocked_destinations();
+            if !refused.is_empty() {
+                return Err(public_only_refusal(&format!(
+                    "refused internal destinations: {}",
+                    refused.join(", ")
+                )));
+            }
+            let response = fetched?;
             let status = response.status.ok_or_else(|| FetchError {
                 kind: FetchErrorKind::Transport,
                 message: "CDP did not supply an HTTP status for this navigation".into(),

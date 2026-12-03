@@ -61,6 +61,10 @@ pub struct Status {
     pub coalesced_requests: u64,
     pub cache_entries: usize,
     pub learned_sites: usize,
+    /// The daemon fetches only public destinations (D-042). Absent from an
+    /// older daemon's answer, which is read as `false`.
+    #[serde(default)]
+    pub public_only: bool,
 }
 
 /// Sanitized metadata for one completed upstream daemon fetch.

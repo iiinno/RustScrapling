@@ -54,6 +54,7 @@ async fn unauthenticated_malformed_oversized_and_stalled_requests_are_refused() 
         site_interval: Duration::from_millis(10),
         learning_ttl: Duration::from_secs(60),
         request_timeout: Duration::from_millis(500),
+        public_only: false,
     };
     let backend = Arc::new(CountingBackend::default());
     let tools = Arc::new(CountingTools::default());

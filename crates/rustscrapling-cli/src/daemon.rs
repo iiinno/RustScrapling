@@ -45,6 +45,7 @@ enum Action {
 fn config(path: Option<PathBuf>) -> DaemonConfig {
     DaemonConfig {
         state_file: path.unwrap_or_else(state_file),
+        public_only: crate::policy::public_only(),
         ..DaemonConfig::default()
     }
 }
@@ -193,10 +194,11 @@ async fn start(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
 }
 
 async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
-    let options = HttpOptions {
+    let mut options = HttpOptions {
         direct,
         ..HttpOptions::default()
     };
+    crate::policy::guard_http(&mut options);
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
     if let Some(browser) = BrowserLane::open(None, None, None, None, None) {
@@ -205,7 +207,7 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
     // stay alive for the next (the same core the MCP server runs).
     let tools: std::sync::Arc<dyn rustscrapling_daemon::ToolHost> =
-        std::sync::Arc::new(McpToolHost(rustscrapling_mcp::RustScraplingMcp::default()));
+        std::sync::Arc::new(McpToolHost(crate::policy::mcp_server()));
     let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;

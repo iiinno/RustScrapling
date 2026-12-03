@@ -135,6 +135,7 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
     if let Some(profile) = &args.impersonate {
         options.impersonate = Some(profile.clone());
     }
+    crate::policy::guard_http(&mut options);
     options
 }
 
@@ -204,6 +205,17 @@ async fn request_via_daemon(
     else {
         return Ok(None);
     };
+    // A daemon started without RUSTSCRAPLING_PUBLIC_ONLY would fetch what
+    // this process must refuse; the request is fetched here instead (D-042).
+    if crate::policy::public_only()
+        && !client
+            .status()
+            .await
+            .map_err(|e| daemon::typed_error(&e))?
+            .public_only
+    {
+        return Ok(None);
+    }
     let mut request = DaemonFetchRequest::get(url);
     request.tier = tier;
     client

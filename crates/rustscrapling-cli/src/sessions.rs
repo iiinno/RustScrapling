@@ -209,6 +209,21 @@ pub(crate) fn run_session(args: SessionArgs) -> Result<(), String> {
                     "Run rustscrapling daemon start",
                 )
             })?;
+        // Sessions exist only in the daemon, so a daemon without
+        // RUSTSCRAPLING_PUBLIC_ONLY cannot host this process's calls (D-042).
+        if crate::policy::public_only()
+            && !client
+                .status()
+                .await
+                .map_err(|e| daemon::typed_error(&e))?
+                .public_only
+        {
+            return Err(cli_error(
+                "invalid_request",
+                "RUSTSCRAPLING_PUBLIC_ONLY is set here but the running daemon was started without it",
+                "Restart the daemon with RUSTSCRAPLING_PUBLIC_ONLY=1",
+            ));
+        }
         client
             .tool(name.clone(), arguments)
             .await

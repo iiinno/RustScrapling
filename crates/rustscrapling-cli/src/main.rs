@@ -11,6 +11,7 @@ mod install;
 mod logging;
 mod network;
 mod open_browser;
+mod policy;
 mod research;
 mod sessions;
 mod shell;
@@ -123,10 +124,10 @@ fn run_mcp(args: McpArgs) -> Result<(), String> {
             args.host.as_str(),
             "127.0.0.1" | "localhost" | "::1" | "[::1]"
         );
-    let policy = rustscrapling_mcp::NetworkPolicy {
+    let policy = policy::mcp_policy(rustscrapling_mcp::NetworkPolicy {
         block_private: exposed && !args.allow_private_network,
         allowed_internal_hosts: args.allow_internal_host.clone(),
-    };
+    });
     let server = rustscrapling_mcp::RustScraplingMcp::with_backend(std::sync::Arc::new(
         rustscrapling_mcp::RuntimeBackend::with_policy(policy),
     ));
@@ -752,12 +753,14 @@ fn run() -> Result<(), String> {
                 .build()
                 .map_err(|e| format!("creating runtime: {e}"))?;
             rt.block_on(async move {
-                let http = rustscrapling_http::HttpClient::new(rustscrapling_http::HttpOptions {
+                let mut options = rustscrapling_http::HttpOptions {
                     direct,
                     timeout: std::time::Duration::from_secs(timeout),
                     ..Default::default()
-                })
-                .map_err(|e| format!("http init: {e}"))?;
+                };
+                policy::guard_http(&mut options);
+                let http = rustscrapling_http::HttpClient::new(options)
+                    .map_err(|e| format!("http init: {e}"))?;
                 let resp = http
                     .get(url.clone())
                     .await
