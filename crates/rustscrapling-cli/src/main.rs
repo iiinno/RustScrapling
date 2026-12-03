@@ -964,7 +964,24 @@ fn run() -> Result<(), String> {
             }
             LearningAction::Stats { db } => {
                 let store = rustscrapling_fetch::LearningStore::open(&db)?;
-                println!("{}", store.export_json()?);
+                let mut report: serde_json::Value = serde_json::from_str(&store.export_json()?)
+                    .map_err(|e| format!("reading learning export: {e}"))?;
+                // A daemon database also holds the daemon's own routes (#42).
+                let routes = rustscrapling_daemon::learned_routes(&db)?;
+                if !routes.is_empty() {
+                    report["daemon_routes"] = routes
+                        .into_iter()
+                        .map(|(host, tier, expires_in_s)| {
+                            (host, json!({"tier": tier, "expires_in_s": expires_in_s}))
+                        })
+                        .collect::<serde_json::Map<_, _>>()
+                        .into();
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| format!("writing learning stats: {e}"))?
+                );
                 Ok(())
             }
         },
