@@ -576,13 +576,17 @@ impl BrowserClient {
         // For page targets the main frame id equals the target id.
         let (monitor, monitor_guard) =
             actions::spawn_monitor(&self.connection, session_id.clone(), id.clone());
+        let network = Arc::new(Mutex::new(NetworkCapture::default()));
+        let network_feed = capture_network
+            .then(|| spawn_network_feed(&self.connection, session_id.clone(), &network));
         let page = BrowserPage {
             connection: self.connection.clone(),
             main_frame: id.clone(),
             target_id: id,
             session_id,
             events: Mutex::new(events),
-            network: Mutex::new(NetworkCapture::default()),
+            network,
+            network_feed,
             network_enabled: capture_network,
             monitor,
             _monitor_guard: monitor_guard,
@@ -1210,8 +1214,54 @@ pub struct BrowserPage {
     child_overrides: std::sync::Mutex<Option<actions::MonitorGuard>>,
     session_id: String,
     events: Mutex<tokio::sync::broadcast::Receiver<CdpEvent>>,
-    network: Mutex<NetworkCapture>,
+    /// Fed by [`spawn_network_feed`] while the page lives, not when the page
+    /// is read: a Cloudflare solve keeps a page busy for seconds, and a heavy
+    /// page's events overflowed the broadcast buffer in between, losing the
+    /// document response that carries the page's status (D-043).
+    network: Arc<Mutex<NetworkCapture>>,
+    network_feed: Option<NetworkFeed>,
     network_enabled: bool,
+}
+
+/// The task that records this page's network events as they arrive.
+struct NetworkFeed {
+    _guard: actions::MonitorGuard,
+    /// Set when the feed has read every event the transport has delivered.
+    caught_up: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn spawn_network_feed(
+    connection: &Arc<Connection>,
+    session_id: String,
+    capture: &Arc<Mutex<NetworkCapture>>,
+) -> NetworkFeed {
+    use std::sync::atomic::Ordering;
+    let mut events = connection.subscribe();
+    let capture = Arc::clone(capture);
+    let caught_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = Arc::clone(&caught_up);
+    let task = tokio::spawn(async move {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                // Events lost to an overflow cannot be replayed; the feed
+                // keeps reading so the rest of the page is still recorded.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            flag.store(false, Ordering::Release);
+            if event.session_id.as_deref() == Some(session_id.as_str()) {
+                capture.lock().await.observe(&event);
+            }
+            if events.is_empty() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    });
+    NetworkFeed {
+        _guard: actions::MonitorGuard(task.abort_handle()),
+        caught_up,
+    }
 }
 
 struct StorageContext {
@@ -1441,9 +1491,6 @@ impl BrowserPage {
                 tokio::select! {
                     response = &mut navigate => break response,
                     event = receiver.recv() => match event {
-                        Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
-                            self.observe_network(&event).await;
-                        }
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(_) => return Err(BrowserError::Disconnected),
                     },
@@ -1586,7 +1633,6 @@ impl BrowserPage {
                             }
                             _ => {}
                         }
-                        self.observe_network(&event).await;
                     }
                     // The transport drops high-volume events it does not use
                     // (Network.dataReceived and *ExtraInfo), so a lag here
@@ -1625,14 +1671,10 @@ impl BrowserPage {
                     ) {
                         quiet_until = tokio::time::Instant::now() + SETTLE_QUIET;
                     }
-                    self.observe_network(&event).await;
                 }
                 Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
             }
-        }
-        while let Ok(event) = receiver.try_recv() {
-            self.observe_network(&event).await;
         }
         Ok(())
     }
@@ -2083,32 +2125,24 @@ impl BrowserPage {
         Ok(())
     }
 
-    async fn observe_network(&self, event: &CdpEvent) {
-        if self.network_enabled && event.session_id.as_deref() == Some(self.session_id.as_str()) {
-            self.network.lock().await.observe(event);
-        }
-    }
-
-    /// Consume pending CDP events for this page. A short grace window allows
-    /// in-flight API responses to finish after the top-level load event.
+    /// Let the network feed record what the transport has delivered, then
+    /// give in-flight API responses a short grace window after the top-level
+    /// load event.
     async fn collect_network_events(&self) {
-        if !self.network_enabled {
+        use std::sync::atomic::Ordering;
+        let Some(feed) = &self.network_feed else {
             return;
-        }
-        let mut receiver = self.events.lock().await;
-        while let Ok(event) = receiver.try_recv() {
-            self.observe_network(&event).await;
-        }
-        if !self.network.lock().await.awaiting_api_completion() {
-            return;
+        };
+        tokio::task::yield_now().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        while !feed.caught_up.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
-        while self.network.lock().await.awaiting_api_completion() {
-            match tokio::time::timeout_at(deadline, receiver.recv()).await {
-                Ok(Ok(event)) => self.observe_network(&event).await,
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                _ => break,
-            }
+        while self.network.lock().await.awaiting_api_completion()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
