@@ -739,3 +739,13 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `daemon/tests/reprobe.rs`。ブラウザでしか取れないページを返す backend で次を確かめる。新しく覚えた段は次の要求でそのまま使うこと。再起動の後は最初の要求を HTTP から始め、その次の要求は覚えた段に戻ること。`learned_routes` が daemon の学習を返すこと。実データでは、本番の学習（reddit が browser）を写した scratch の daemon で、reddit が 1.1 秒（HTTP）で取れ、学習が http に変わった。
 - 互換影響: ブラウザ段のホストでは 10 分に 1 回、HTTP の要求が 1 回増える。
 - 戻し方: `REPROBE_INTERVAL` の判定を外し、覚えた段をそのまま使う。
+
+## D-051 HTTP クライアントは自分では referer を付けない。本家の Google の referer は本家互換の Fetcher だけが付ける（2026-12-04、`fix/auto-no-google-referer`）
+
+- 問題: #75 で取り込んだ #61 は `stealthy_headers` のときに HTTP クライアントのすべての要求へ `Referer: https://www.google.com/` を付けた。本家 v0.5 の静的取得と同じ値だが、auto・`get`・daemon の HTTP 段にも付くようになった。配備後の 50 件の比較で、前回まで HTTP で取れていた www.nytimes.com が 403 になった。同じ指紋で比べると、referer なしの旧版と同じサイトの referer では 200、Google の referer では 403 だった。指紋を `chrome_147` に戻しても 403 のままで、指紋は原因ではなかった。
+- 決定:
+  - `HttpClient` は referer を付けない。呼び出し側が指定した referer はそのまま送る。
+  - 本家互換の `Fetcher`（`FetcherConfig`、`extract get` などの経路）は、本家どおり Google の referer を付ける。
+  - auto・`get`・daemon の HTTP 段は #75 より前と同じく referer なしで送る。
+- 試験: `http/src/lib.rs` の `default_options_use_upstream_chrome_and_add_no_referer`、`http/tests/fingerprint_headers.rs` の `the_direct_client_uses_the_configured_profile_headers`（referer がないこと）。本家互換の経路は `the_fetcher_sends_the_upstream_navigation_headers` と `upstream_fetcher_parity.rs` で Google の referer を確かめ続ける。実サイトでは、nytimes が auto で 0.9 秒（HTTP、4401 文字）に戻った。
+- 戻し方: `HttpClient::request` の中で、`stealthy_headers` のときに `STEALTH_REFERER` を足す処理を戻す。

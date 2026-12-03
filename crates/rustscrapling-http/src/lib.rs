@@ -890,12 +890,6 @@ impl HttpClient {
                 .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid header value"))?;
             headers.insert(name, value);
         }
-        if self.options.stealthy_headers && !headers.contains_key(wreq::header::REFERER) {
-            headers.insert(
-                wreq::header::REFERER,
-                HeaderValue::from_static(crate::fetcher::STEALTH_REFERER),
-            );
-        }
 
         let retry_allowed = self.options.retry_non_idempotent
             || matches!(
@@ -1360,8 +1354,11 @@ mod stealth_default_tests {
         format!("http://{addr}/")
     }
 
+    // The client adds no referer of its own (D-051): upstream's Google
+    // referer belongs to the upstream-compatible `Fetcher` (`FetcherConfig`),
+    // and sent on every request it had nytimes refuse pages it serves without.
     #[tokio::test]
-    async fn default_options_align_with_upstream_chrome_and_stealth_referer() {
+    async fn default_options_use_upstream_chrome_and_add_no_referer() {
         let defaults = HttpOptions::default();
         assert_eq!(defaults.impersonate.as_deref(), Some("chrome"));
         assert!(defaults.stealthy_headers);
@@ -1376,8 +1373,8 @@ mod stealth_default_tests {
         let res = client.get(&url).await.unwrap();
         let echoed = String::from_utf8_lossy(&res.body).to_ascii_lowercase();
         assert!(
-            echoed.contains("referer: https://www.google.com/"),
-            "missing stealth referer in:\n{echoed}"
+            !echoed.contains("referer:"),
+            "the client must not add a referer:\n{echoed}"
         );
 
         let mut custom = HttpRequest::get(&url);
