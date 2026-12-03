@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::browser_adapter::BrowserLane;
+use crate::browser_adapter::{BrowserLane, BrowserWaitPolicy};
 use crate::daemon;
 use clap::{Args, ValueEnum};
 
@@ -86,6 +86,15 @@ pub struct RequestOptions {
     /// file that changes later does not change this run.
     #[arg(long, value_name = "PATH")]
     pub init_script: Option<PathBuf>,
+    /// Wait for network idle after page load in browser tiers (auto/fetch/stealth).
+    #[arg(long)]
+    pub network_idle: bool,
+    /// Additional wait in milliseconds after page load in browser tiers.
+    #[arg(long, value_name = "MS")]
+    pub wait: Option<u64>,
+    /// Wait for a CSS selector to become visible in browser tiers.
+    #[arg(long, value_name = "CSS")]
+    pub wait_selector: Option<String>,
 }
 
 /// Validate `--init-script` before a browser is started, so a bad path is an
@@ -111,6 +120,13 @@ fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
         return Err(error(
             "invalid_arguments",
             "--init-script needs a browser tier",
+            "Use `rustscrapling fetch`, `rustscrapling stealth` or `rustscrapling auto`",
+        ));
+    }
+    if options.network_idle || options.wait.is_some() || options.wait_selector.is_some() {
+        return Err(error(
+            "invalid_arguments",
+            "--network-idle, --wait, and --wait-selector need a browser tier",
             "Use `rustscrapling fetch`, `rustscrapling stealth` or `rustscrapling auto`",
         ));
     }
@@ -185,9 +201,12 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.obscura_path.is_none()
         && options.cdp_url.is_none()
         && options.data.is_none()
-        // The daemon owns its browser, so a per-command script cannot travel in
-        // its typed request: use the direct path instead of dropping it.
+        // The daemon owns its browser, so per-command script or wait overrides
+        // cannot travel in its typed request: use the direct path instead.
         && options.init_script.is_none()
+        && !options.network_idle
+        && options.wait.is_none()
+        && options.wait_selector.is_none()
 }
 
 async fn request_via_daemon(
@@ -338,12 +357,18 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let mut fetcher = Fetcher::new(client, FetchPolicy::default());
         // Obscura is the default browser and Chrome the fallback; an explicit
         // engine flag pins the run to that engine alone.
-        let lane = BrowserLane::open(
+        let wait_policy = BrowserWaitPolicy {
+            network_idle: options.network_idle,
+            wait_ms: options.wait,
+            wait_selector: options.wait_selector.clone(),
+        };
+        let lane = BrowserLane::open_with_wait(
             options.chrome_path.clone(),
             options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
             init_script,
+            wait_policy,
         );
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
