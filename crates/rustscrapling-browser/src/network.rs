@@ -922,3 +922,58 @@ pub(crate) fn sanitized_api_body(raw: &str, mime_type: Option<&str>) -> Option<S
         None
     }
 }
+
+/// Extract 2xx XHR/Fetch JSON response pairs `(redacted_url, body)` from
+/// recorded browser network traffic for Dual-Path structured extraction.
+pub fn extract_xhr_json_records(records: &[NetworkRecord]) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|rec| {
+            let status_ok = rec.status.is_some_and(|s| (200..300).contains(&s));
+            let is_xhr_or_json = rec
+                .resource_type
+                .as_deref()
+                .is_some_and(|rt| rt.eq_ignore_ascii_case("xhr") || rt.eq_ignore_ascii_case("fetch"))
+                || rec
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("json"));
+            status_ok && is_xhr_or_json
+        })
+        .filter_map(|rec| {
+            let body = rec.body.as_deref()?.trim();
+            if !(body.starts_with('{') || body.starts_with('[')) {
+                return None;
+            }
+            Some((rec.url.clone(), body.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod dual_path_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_only_2xx_xhr_and_json_records() {
+        let mut ok_xhr = NetworkRecord::from_url("https://api.example.com/items");
+        ok_xhr.status = Some(200);
+        ok_xhr.resource_type = Some("Fetch".into());
+        ok_xhr.mime_type = Some("application/json".into());
+        ok_xhr.body = Some(r#"{"items":[{"title":"Hello World"}]}"#.into());
+
+        let mut err_xhr = NetworkRecord::from_url("https://api.example.com/fail");
+        err_xhr.status = Some(403);
+        err_xhr.resource_type = Some("XHR".into());
+        err_xhr.body = Some(r#"{"error":"denied"}"#.into());
+
+        let mut img = NetworkRecord::from_url("https://cdn.example.com/a.png");
+        img.status = Some(200);
+        img.resource_type = Some("Image".into());
+        img.body = None;
+
+        let extracted = extract_xhr_json_records(&[ok_xhr, err_xhr, img]);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, "https://api.example.com/items");
+    }
+}
