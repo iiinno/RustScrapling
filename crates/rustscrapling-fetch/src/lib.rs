@@ -2,6 +2,7 @@
 //! and a 24-hour per-host success memory. This is a library for the daemon
 //! and CLI, not an HTTP server.
 
+pub mod clearance;
 mod content;
 pub use content::{content_defect, ContentInput, DecodedContent};
 
@@ -30,6 +31,7 @@ mod private_file;
 pub mod response;
 pub mod vault;
 
+pub use clearance::Clearance;
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
 pub use plugins::{
@@ -72,6 +74,11 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
     pub tier: FetchTier,
     pub protocol: Option<String>,
+    /// Cloudflare clearance the browser tier collected (D-049). The fetcher
+    /// keeps it and takes it off the response: it is never serialized or
+    /// handed back.
+    #[serde(skip)]
+    pub clearance: Option<Clearance>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -109,6 +116,7 @@ impl From<HttpResponse> for FetchResponse {
             body: r.body,
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
+            clearance: None,
         }
     }
 }
@@ -235,6 +243,8 @@ pub struct Fetcher {
     /// One SQLite connection for the fetcher's lifetime; reopening it for
     /// every outcome cost a file open and schema check per request.
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
+    /// Cloudflare clearances replayed over HTTP (D-049).
+    clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -244,6 +254,7 @@ impl Fetcher {
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
+            clearances: Arc::default(),
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
@@ -418,10 +429,41 @@ impl Fetcher {
         if tier != FetchTier::Auto {
             return self.attempt(&request, tier, &mut false).await;
         }
-        let initial = self
+        let start = self
             .learned_tier(&request.url)
             .await
             .unwrap_or(FetchTier::Http);
+        self.fetch_auto(request, start).await
+    }
+
+    /// The automatic ladder from `start` rather than from the tier this
+    /// fetcher learned, for a caller that keeps its own routes (the daemon).
+    /// `start` is where the ladder begins, not the only tier it may use.
+    pub async fn fetch_from(
+        &self,
+        request: HttpRequest,
+        start: FetchTier,
+    ) -> Result<FetchResponse, FetchError> {
+        let _ = domain(&request.url)?;
+        if start == FetchTier::Auto {
+            return self.fetch(request, FetchTier::Auto).await;
+        }
+        self.fetch_auto(request, start).await
+    }
+
+    async fn fetch_auto(
+        &self,
+        request: HttpRequest,
+        initial: FetchTier,
+    ) -> Result<FetchResponse, FetchError> {
+        // A host whose challenge Chrome already cleared is read over HTTP with
+        // that clearance first (D-049); a refusal sends it down the ladder.
+        // Only a Cloudflare host is ever learned on the headed tier (D-044);
+        // without this a ladder that starts there would skip it.
+        let mut cloudflare = initial == FetchTier::Headed;
+        if let Some(response) = self.replay_clearance(&request, &mut cloudflare).await {
+            return Ok(response);
+        }
         let candidates = match initial {
             FetchTier::Http => &[FetchTier::Http, FetchTier::Browser, FetchTier::Headed][..],
             FetchTier::Browser => &[FetchTier::Browser, FetchTier::Headed][..],
@@ -437,9 +479,9 @@ impl Fetcher {
         // JavaScript shell keeps its navigation text), but it still beats an
         // error when no later tier does better.
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
-        // Set when a tier answered with a Cloudflare challenge: the browser
-        // tier then goes straight to the engine that can clear it (D-041).
-        let mut cloudflare = false;
+        // `cloudflare` is set when a tier (or the clearance replay) answered
+        // with a Cloudflare challenge: the browser tier then goes straight to
+        // the engine that can clear it (D-041).
         for &choice in candidates {
             if choice != FetchTier::Http && self.browser.is_none() {
                 break;
@@ -553,6 +595,55 @@ impl Fetcher {
             status: None,
         }))
     }
+    /// The page over HTTP with a kept Cloudflare clearance, when one applies
+    /// and the answer is a usable page. Anything else drops the clearance and
+    /// returns `None` for the ladder; a challenge sets `cloudflare` for it.
+    async fn replay_clearance(
+        &self,
+        request: &HttpRequest,
+        cloudflare: &mut bool,
+    ) -> Option<FetchResponse> {
+        let (prepared, rendered_text) = self
+            .clearances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prepare(request)?;
+        let usable = match self.http.request(prepared).await {
+            Ok(response) => {
+                let response = FetchResponse::from(response);
+                if cloudflare_challenge(&response.headers, &response.body) {
+                    *cloudflare = true;
+                    None
+                } else if (200..300).contains(&response.status)
+                    && content_defect(
+                        response.status,
+                        &response.headers,
+                        &response.body,
+                        response.tier,
+                        &response.final_url,
+                    )
+                    .is_none()
+                    && !thinner_than_rendered(&response.body, rendered_text)
+                {
+                    Some(response)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        let mut clearances = self
+            .clearances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if usable.is_some() {
+            clearances.confirm(&request.url);
+        } else {
+            clearances.refuse(&request.url);
+        }
+        usable
+    }
+
     /// One tier's attempt. `cloudflare` carries what earlier tiers saw: when
     /// set, the browser is asked through [`BrowserBackend::fetch_cloudflare`];
     /// when this tier's own answer is a Cloudflare challenge, it is set for the
@@ -596,8 +687,19 @@ impl Fetcher {
             }
             FetchTier::Auto => unreachable!(),
         }?;
+        // The clearance stays with the fetcher, whatever the page (D-049).
+        let mut response = response;
+        let clearance = response.clearance.take();
         if cloudflare_challenge(&response.headers, &response.body) {
             *cloudflare = true;
+        } else if let Some(clearance) = clearance {
+            if (200..300).contains(&response.status) {
+                let visible = content_text_len(&response.body).unwrap_or_default();
+                self.clearances
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .store(clearance.with_rendered_text(visible));
+            }
         }
         // A HEAD response has no body by definition; every other 2xx candidate
         // must carry content the caller can actually use.
@@ -1034,6 +1136,15 @@ fn domain(input: &str) -> Result<String, FetchError> {
 /// response is still returned rather than turning a usable page into an error.
 const MIN_USEFUL_TEXT: usize = 200;
 
+/// A replayed page that runs scripts and reads less than the browser read
+/// with the same clearance (or less than [`MIN_USEFUL_TEXT`] when that page
+/// was longer): rendering filled it, and HTTP cannot stand in for it.
+fn thinner_than_rendered(body: &[u8], rendered_text: usize) -> bool {
+    let needed = MIN_USEFUL_TEXT.min(rendered_text * 9 / 10);
+    content_text_len(body).is_some_and(|text| text < needed)
+        && content::has_executable_script(&String::from_utf8_lossy(body))
+}
+
 /// Visible text length of an HTML body, or `None` when the body is not HTML and
 /// must never be judged by length. Script and style bodies are excluded because
 /// a JavaScript shell can carry more code than prose.
@@ -1161,6 +1272,7 @@ mod tests {
                     body: b"actual content".to_vec(),
                     tier: FetchTier::Browser,
                     protocol: None,
+                    clearance: None,
                 })
             })
         }
@@ -1191,6 +1303,7 @@ mod tests {
                     body,
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    clearance: None,
                 })
             })
         }
@@ -1224,6 +1337,7 @@ mod tests {
             body: shell(),
             tier: FetchTier::Http,
             protocol: None,
+            clearance: None,
         };
         assert_eq!(
             content_defect(
@@ -1247,6 +1361,7 @@ mod tests {
             body: article(),
             tier: FetchTier::Http,
             protocol: None,
+            clearance: None,
         };
         assert!(response.success());
     }
@@ -1375,6 +1490,29 @@ mod tests {
             .remember("http://example.com", FetchTier::Headed)
             .await;
         assert_eq!(fetcher.learned_tier("http://EXAMPLE.COM").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_host_learned_on_the_headed_tier_is_still_fetched_there() {
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let chrome = Scripted::new(Ok((200, article())));
+        let fetcher = Fetcher::new(client, FetchOptions::default()).with_browser(chrome.clone());
+        fetcher
+            .remember("https://example.com/", FetchTier::Headed)
+            .await;
+        let page = fetcher
+            .fetch(
+                HttpRequest::get("https://example.com/page"),
+                FetchTier::Auto,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.tier, FetchTier::Headed);
+        assert_eq!(*chrome.calls.lock().await, 1);
     }
 
     #[tokio::test]
@@ -1553,6 +1691,7 @@ mod tests {
                     body: article(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    clearance: None,
                 })
             })
         }

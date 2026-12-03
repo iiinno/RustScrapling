@@ -1,0 +1,273 @@
+//! D-049: a Cloudflare clearance collected by the browser tier is replayed
+//! over HTTP, and dropped when the site stops accepting it.
+use rustscrapling_fetch::{
+    BrowserBackend, BrowserFuture, Clearance, FetchOptions, FetchResponse, FetchTier, Fetcher,
+};
+use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
+use serde_json::json;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) Chrome/156.0.0.0 Safari/537.36";
+
+fn article() -> Vec<u8> {
+    let prose = "A page behind Cloudflare, read once the challenge is passed. ".repeat(20);
+    format!("<html><body><article><p>{prose}</p></article></body></html>").into_bytes()
+}
+
+/// A Cloudflare-like site: the page for `cf_clearance=token-v{version}` sent
+/// with [`AGENT`], the challenge for anything else.
+struct Site {
+    url: String,
+    version: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Site {
+    fn new() -> Self {
+        Self::serving(article())
+    }
+
+    fn serving(page: Vec<u8>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let version = Arc::new(AtomicUsize::new(1));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (current, count, stopping) = (
+            Arc::clone(&version),
+            Arc::clone(&requests),
+            Arc::clone(&stop),
+        );
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !stopping.load(Ordering::SeqCst) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut buffer = [0; 4096];
+                        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            let size = socket.read(&mut buffer).unwrap_or(0);
+                            if size == 0 {
+                                break;
+                            }
+                            request.extend_from_slice(&buffer[..size]);
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let token =
+                            format!("cf_clearance=token-v{}", current.load(Ordering::SeqCst));
+                        let cleared = head.contains(&token)
+                            && head
+                                .contains(&format!("user-agent: {}", AGENT.to_ascii_lowercase()));
+                        let (status, extra, body) = if cleared {
+                            ("200 OK", "", page.clone())
+                        } else {
+                            (
+                                "403 Forbidden",
+                                "cf-mitigated: challenge\r\n",
+                                b"<html><head><title>Just a moment...</title></head><body>cloudflare</body></html>"
+                                    .to_vec(),
+                            )
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = socket.write_all(&response);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("site accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            url,
+            version,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Chrome that clears the challenge: the page, and the clearance the site
+/// currently issues.
+struct Chrome {
+    calls: Arc<AtomicUsize>,
+    version: Arc<AtomicUsize>,
+    rendered: Vec<u8>,
+}
+
+impl BrowserBackend for Chrome {
+    fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let cookie = json!({
+                "name": "cf_clearance",
+                "value": format!("token-v{}", self.version.load(Ordering::SeqCst)),
+                "domain": "127.0.0.1",
+                "path": "/",
+                "expires": -1.0,
+                "secure": false,
+            });
+            Ok(FetchResponse {
+                status: 200,
+                final_url: url.into(),
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: self.rendered.clone(),
+                tier: FetchTier::Browser,
+                protocol: Some("CDP".into()),
+                clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
+            })
+        })
+    }
+}
+
+fn fetcher(site: &Site, calls: &Arc<AtomicUsize>, http: HttpOptions) -> Fetcher {
+    rendering(site, calls, http, article())
+}
+
+fn rendering(
+    site: &Site,
+    calls: &Arc<AtomicUsize>,
+    http: HttpOptions,
+    rendered: Vec<u8>,
+) -> Fetcher {
+    Fetcher::new(HttpClient::new(http).unwrap(), FetchOptions::default()).with_browser(Arc::new(
+        Chrome {
+            calls: Arc::clone(calls),
+            version: Arc::clone(&site.version),
+            rendered,
+        },
+    ))
+}
+
+#[tokio::test]
+async fn a_short_page_is_replayed_when_the_browser_read_no_more() {
+    // scrapingcourse.com's cleared page has 55 characters of text and a
+    // script; it is the whole page, in Chrome and over HTTP alike.
+    let short = b"<html><body><main><h1>Challenge</h1><h2>You bypassed the challenge!</h2></main>\
+        <script>console.log(1)</script></body></html>"
+        .to_vec();
+    let site = Site::serving(short.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = rendering(&site, &calls, HttpOptions::default(), short);
+    let get = || fetcher.fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto);
+    assert_eq!(get().await.unwrap().tier, FetchTier::Browser);
+    assert_eq!(get().await.unwrap().tier, FetchTier::Http);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_page_the_browser_had_to_render_is_left_to_the_browser() {
+    // Over HTTP the page is an empty application shell; Chrome rendered it.
+    let shell =
+        b"<html><body><div id=app></div><script src=/app.js></script></body></html>".to_vec();
+    let site = Site::serving(shell);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = rendering(&site, &calls, HttpOptions::default(), article());
+    let get = || fetcher.fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto);
+    for _ in 0..3 {
+        assert_eq!(get().await.unwrap().tier, FetchTier::Browser);
+    }
+    // First try over HTTP, the one replay, then the browser only: the host
+    // rests instead of paying a refused replay on every page.
+    assert_eq!(site.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_cleared_host_is_read_over_http_until_its_clearance_runs_out() {
+    let site = Site::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = fetcher(&site, &calls, HttpOptions::default());
+    let get = || fetcher.fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto);
+
+    let first = get().await.unwrap();
+    assert_eq!(first.tier, FetchTier::Browser);
+    assert!(
+        first.clearance.is_none(),
+        "the clearance stays with the fetcher"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    for _ in 0..2 {
+        let replayed = get().await.unwrap();
+        assert_eq!(replayed.tier, FetchTier::Http);
+        assert_eq!(replayed.status, 200);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no browser while it holds");
+
+    // The site rotates its clearance: the refused replay goes to Chrome,
+    // which collects the new one, and HTTP carries on with it.
+    site.version.store(2, Ordering::SeqCst);
+    assert_eq!(get().await.unwrap().tier, FetchTier::Browser);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(get().await.unwrap().tier, FetchTier::Http);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_callers_own_agent_is_not_replaced_by_the_clearance() {
+    let site = Site::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = fetcher(&site, &calls, HttpOptions::default());
+    fetcher
+        .fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto)
+        .await
+        .unwrap();
+    let own = fetcher
+        .fetch(
+            HttpRequest::get(site.url.clone()).header("User-Agent", "caller/1"),
+            FetchTier::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(own.tier, FetchTier::Browser);
+}
+
+#[tokio::test]
+async fn a_public_only_client_never_sends_a_replay_to_an_internal_address() {
+    let site = Site::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let guarded = HttpOptions {
+        block_internal_destinations: true,
+        ..HttpOptions::default()
+    };
+    let fetcher = fetcher(&site, &calls, guarded);
+    for _ in 0..2 {
+        let _ = fetcher
+            .fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto)
+            .await;
+    }
+    assert_eq!(
+        site.requests.load(Ordering::SeqCst),
+        0,
+        "the guard refuses the replay like any other HTTP request"
+    );
+}

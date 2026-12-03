@@ -17,31 +17,32 @@ impl FetchBackend for FetcherBackend {
                 FetchTier::Browser => PolicyTier::Browser,
                 FetchTier::Headed => PolicyTier::Headed,
             };
-            let response = self
-                .0
-                .fetch(http, policy_tier)
-                .await
-                .map_err(|e| DaemonError {
-                    kind: e.kind.as_str().into(),
-                    status: e.status,
-                    // Never relay backend/URL/proxy diagnostic text over IPC:
-                    // it may contain userinfo or proxy credentials.
-                    message: "acquisition backend request failed".into(),
-                    hint: match e.kind {
-                        FetchErrorKind::Timeout => "Increase timeout or retry later",
-                        FetchErrorKind::Tls => "Check CA trust",
-                        FetchErrorKind::Dns => "Check DNS and hostname",
-                        FetchErrorKind::Blocked => "Respect source access restrictions",
-                        FetchErrorKind::BrowserUnavailable => "Configure a compatible browser",
-                        FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
-                            "Use a browser tier or inspect the source content"
-                        }
-                        FetchErrorKind::DecodeFailed => "Inspect the declared charset",
-                        FetchErrorKind::Proxy => "Check proxy configuration",
-                        _ => "Inspect request parameters and retry",
+            let response = if request.learned_route {
+                self.0.fetch_from(http, policy_tier).await
+            } else {
+                self.0.fetch(http, policy_tier).await
+            }
+            .map_err(|e| DaemonError {
+                kind: e.kind.as_str().into(),
+                status: e.status,
+                // Never relay backend/URL/proxy diagnostic text over IPC:
+                // it may contain userinfo or proxy credentials.
+                message: "acquisition backend request failed".into(),
+                hint: match e.kind {
+                    FetchErrorKind::Timeout => "Increase timeout or retry later",
+                    FetchErrorKind::Tls => "Check CA trust",
+                    FetchErrorKind::Dns => "Check DNS and hostname",
+                    FetchErrorKind::Blocked => "Respect source access restrictions",
+                    FetchErrorKind::BrowserUnavailable => "Configure a compatible browser",
+                    FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
+                        "Use a browser tier or inspect the source content"
                     }
-                    .into(),
-                })?;
+                    FetchErrorKind::DecodeFailed => "Inspect the declared charset",
+                    FetchErrorKind::Proxy => "Check proxy configuration",
+                    _ => "Inspect request parameters and retry",
+                }
+                .into(),
+            })?;
             let tier = match response.tier {
                 PolicyTier::Auto => FetchTier::Auto,
                 PolicyTier::Http => FetchTier::Http,

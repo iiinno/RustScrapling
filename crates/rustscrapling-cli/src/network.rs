@@ -350,6 +350,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                     DaemonTier::Headed => FetchTier::Headed,
                 },
                 protocol: result.protocol,
+                clearance: None,
             });
         }
         let client = HttpClient::new(transport_options(options))
