@@ -243,8 +243,8 @@ impl PluginRegistry {
         self.plugins.iter().find(|p| p.id == id && p.enabled)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty() && self.playbooks.is_empty()
+    pub fn has_entries(&self) -> bool {
+        !self.plugins.is_empty() || !self.playbooks.is_empty()
     }
 
     pub fn match_playbook(&self, domain: &str) -> Option<&PlaybookSpec> {
@@ -410,28 +410,66 @@ pub fn apply_playbook_headers(
     }
 }
 
-fn proxy_client_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, rustscrapling_http::HttpClient>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, rustscrapling_http::HttpClient>>,
-    > = std::sync::OnceLock::new();
+type ProxyClientCache =
+    std::sync::Mutex<std::collections::HashMap<String, rustscrapling_http::HttpClient>>;
+
+fn proxy_client_cache() -> &'static ProxyClientCache {
+    static CACHE: std::sync::OnceLock<ProxyClientCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn http_client_for_proxy(proxy: &str) -> Result<rustscrapling_http::HttpClient, crate::FetchError> {
-    if let Ok(cache) = proxy_client_cache().lock() {
-        if let Some(client) = cache.get(proxy) {
-            return Ok(client.clone());
+fn proxy_cache_key(base: &rustscrapling_http::HttpOptions, proxy: &str) -> Option<String> {
+    // Do not share cached clients when caller-supplied dynamic state (cookie jar
+    // or custom destination resolver) is attached.
+    if base.cookie_jar.is_some() || base.destination_resolver.is_some() {
+        return None;
+    }
+    Some(format!(
+        "{proxy}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+        base.impersonate,
+        base.stealthy_headers,
+        base.retries,
+        base.timeout.as_millis(),
+        base.connect_timeout.as_millis(),
+        base.read_timeout.as_millis(),
+        base.follow_redirects,
+        base.protocol,
+        base.max_body_bytes,
+        base.retry_non_idempotent,
+        base.ca_bundle,
+        base.verify_tls,
+        base.cookie_store,
+        base.safe_redirects,
+        base.max_redirects,
+        base.retry_on_status,
+        base.block_internal_destinations,
+        base.allowed_internal_hosts,
+        base.dns_over_https,
+    ))
+}
+
+fn http_client_for_proxy(
+    base: &rustscrapling_http::HttpOptions,
+    proxy: &str,
+) -> Result<rustscrapling_http::HttpClient, crate::FetchError> {
+    let cache_key = proxy_cache_key(base, proxy);
+    if let Some(key) = cache_key.as_deref() {
+        if let Ok(cache) = proxy_client_cache().lock() {
+            if let Some(client) = cache.get(key) {
+                return Ok(client.clone());
+            }
         }
     }
-    let options = rustscrapling_http::HttpOptions {
-        direct: false,
-        proxy: Some(proxy.to_owned()),
-        ..rustscrapling_http::HttpOptions::default()
-    };
+    let mut options = base.clone();
+    options.direct = false;
+    options.proxy = Some(proxy.to_owned());
+    options.proxies.clear();
+    options.proxy_rotator = None;
     let client = rustscrapling_http::HttpClient::new(options).map_err(crate::FetchError::from)?;
-    if let Ok(mut cache) = proxy_client_cache().lock() {
-        cache.insert(proxy.to_owned(), client.clone());
+    if let Some(key) = cache_key {
+        if let Ok(mut cache) = proxy_client_cache().lock() {
+            cache.insert(key, client.clone());
+        }
     }
     Ok(client)
 }
@@ -603,7 +641,7 @@ pub async fn fetch_with_plugins(
     mut request: rustscrapling_http::HttpRequest,
     tier: crate::FetchTier,
 ) -> Result<crate::FetchResponse, crate::FetchError> {
-    if registry.is_empty() {
+    if !registry.has_entries() {
         return fetcher.fetch(request, tier).await;
     }
     let dom = url::Url::parse(&request.url)
@@ -634,7 +672,7 @@ pub async fn fetch_with_plugins(
     if use_proxy_plugin {
         if let Some(proxy) = select_proxy(registry, proxy_pool, &dom, &request.url).await {
             let started = Instant::now();
-            let proxied = match http_client_for_proxy(&proxy) {
+            let proxied = match http_client_for_proxy(fetcher.http_options(), &proxy) {
                 Ok(client) => client
                     .request(request.clone())
                     .await
@@ -644,37 +682,53 @@ pub async fn fetch_with_plugins(
             };
             let elapsed_ms = started.elapsed().as_millis() as u64;
             match proxied {
-                Ok(resp) if resp.success() => {
-                    report_proxy(registry, &dom, &proxy, true, elapsed_ms).await;
-                    return Ok(resp);
-                }
-                Ok(resp) if resp.blocked() => {
-                    report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
-                    if let Some(Ok(solved)) = try_challenge_hook(
-                        fetcher,
-                        registry,
-                        &mut request,
-                        &dom,
-                        effective_tier,
-                        Some(resp.status),
-                    )
-                    .await
-                    {
-                        return Ok(solved);
-                    }
-                    if effective_tier == crate::FetchTier::Http {
-                        return Err(crate::FetchError {
-                            kind: crate::FetchErrorKind::Blocked,
-                            message: format!("HTTP {} blocked via proxy", resp.status),
-                            hint: "Try another proxy or browser tier".into(),
-                            status: Some(resp.status),
-                        });
-                    }
-                }
                 Ok(resp) => {
-                    report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
-                    if effective_tier == crate::FetchTier::Http {
-                        return Ok(resp);
+                    let defect = if request.method == "HEAD" {
+                        None
+                    } else {
+                        crate::content_defect(
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            resp.tier,
+                            &resp.final_url,
+                        )
+                    };
+                    match defect {
+                        None if (200..300).contains(&resp.status) => {
+                            report_proxy(registry, &dom, &proxy, true, elapsed_ms).await;
+                            return Ok(resp);
+                        }
+                        None => {
+                            report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
+                            if effective_tier == crate::FetchTier::Http {
+                                return Ok(resp);
+                            }
+                        }
+                        Some(err) if err.kind == crate::FetchErrorKind::Blocked => {
+                            report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
+                            if let Some(Ok(solved)) = try_challenge_hook(
+                                fetcher,
+                                registry,
+                                &mut request,
+                                &dom,
+                                effective_tier,
+                                err.status.or(Some(resp.status)),
+                            )
+                            .await
+                            {
+                                return Ok(solved);
+                            }
+                            if effective_tier == crate::FetchTier::Http {
+                                return Err(err);
+                            }
+                        }
+                        Some(err) => {
+                            report_proxy(registry, &dom, &proxy, false, elapsed_ms).await;
+                            if effective_tier == crate::FetchTier::Http {
+                                return Err(err);
+                            }
+                        }
                     }
                 }
                 Err(err) => {

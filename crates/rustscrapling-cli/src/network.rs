@@ -226,6 +226,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             "Set --timeout to a positive number",
         ));
     }
+    let plugins = PluginRegistry::discover_default()
+        .ok()
+        .filter(PluginRegistry::has_entries);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -252,9 +255,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             )
         })?;
         let mut request = HttpRequest::new(method, target);
-        if let Ok(parsed) = url::Url::parse(target) {
-            if let Some(host) = parsed.host_str() {
-                if let Ok(reg) = PluginRegistry::discover_default() {
+        if let Some(reg) = plugins.as_ref() {
+            if let Ok(parsed) = url::Url::parse(target) {
+                if let Some(host) = parsed.host_str() {
                     if let Some(pb) = reg.match_playbook(host) {
                         apply_playbook_headers(&mut request, pb);
                     }
@@ -283,7 +286,12 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
     let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
-    attach_playbook_extraction(&mut document, &response.final_url, &decoded.source);
+    attach_playbook_extraction(
+        &mut document,
+        &response.final_url,
+        &decoded.source,
+        plugins.as_ref(),
+    );
     emit_output(document, options, decoded.extracted.as_ref())
 }
 
@@ -300,6 +308,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     // Upstream validates `init_script` while the config is built, so a bad path
     // fails before any browser starts.
     let init_script = browser_init_script(options)?;
+    let plugins = PluginRegistry::discover_default()
+        .ok()
+        .filter(PluginRegistry::has_entries);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -351,18 +362,10 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             fetcher = fetcher.with_browser(lane.backend());
         }
         let outcome = tokio::time::timeout_at(deadline, async {
-            if let Ok(reg) = PluginRegistry::discover_default() {
-                if !reg.is_empty() {
-                    let pool = default_proxy_pool();
-                    return fetch_with_plugins(
-                        &fetcher,
-                        &reg,
-                        &pool,
-                        HttpRequest::get(target),
-                        tier,
-                    )
+            if let Some(reg) = plugins.as_ref() {
+                let pool = default_proxy_pool();
+                return fetch_with_plugins(&fetcher, reg, &pool, HttpRequest::get(target), tier)
                     .await;
-                }
             }
             fetcher.fetch(HttpRequest::get(target), tier).await
         })
@@ -391,7 +394,12 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
-    attach_playbook_extraction(&mut document, &proxy.final_url, &decoded.source);
+    attach_playbook_extraction(
+        &mut document,
+        &proxy.final_url,
+        &decoded.source,
+        plugins.as_ref(),
+    );
     emit_output(document, options, decoded.extracted.as_ref())
 }
 
@@ -439,14 +447,19 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
 
 /// If a discovered playbook matches `final_url`'s host and defines
 /// `extract_selectors`, run them and attach `"playbook": {"id", "extracted"}`.
-fn attach_playbook_extraction(document: &mut Value, final_url: &str, html: &str) {
+fn attach_playbook_extraction(
+    document: &mut Value,
+    final_url: &str,
+    html: &str,
+    plugins: Option<&PluginRegistry>,
+) {
+    let Some(reg) = plugins else {
+        return;
+    };
     let Ok(parsed) = url::Url::parse(final_url) else {
         return;
     };
     let Some(host) = parsed.host_str() else {
-        return;
-    };
-    let Ok(reg) = PluginRegistry::discover_default() else {
         return;
     };
     let Some(playbook) = reg.match_playbook(host) else {

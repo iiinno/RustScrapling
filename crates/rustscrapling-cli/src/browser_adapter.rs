@@ -236,8 +236,12 @@ impl BrowserHandle {
         guard.as_ref().is_none_or(BrowserClient::is_disconnected)
     }
 
-    fn rss_bytes(&self) -> Option<u64> {
-        child_processes_rss_bytes()
+    async fn rss_bytes(&self) -> Option<u64> {
+        let pid = {
+            let guard = self.client.read().await;
+            guard.as_ref().and_then(BrowserClient::child_pid)
+        }?;
+        process_tree_rss_bytes(pid)
     }
 
     async fn shutdown(&self) {
@@ -329,9 +333,7 @@ impl CdpBackend {
         if let Some(existing) = guard.as_ref() {
             if existing.is_disconnected().await {
                 if let Some(dead) = guard.take() {
-                    tokio::spawn(async move {
-                        dead.shutdown().await;
-                    });
+                    dead.shutdown().await;
                 }
             }
         }
@@ -379,98 +381,33 @@ impl CdpBackend {
         let over_rss = self.policy.max_rss_bytes > 0
             && handle
                 .rss_bytes()
+                .await
                 .is_some_and(|rss| rss >= self.policy.max_rss_bytes);
         if !over_pages && !over_rss {
             return;
         }
+        // Hold the slot mutex while shutting down the retired browser so the
+        // old process exits and releases its memory before any incoming fetch
+        // can launch its replacement (prevents temporary 2x browser OOM).
         let mut guard = self.slot(headed).current.lock().await;
         if guard
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, handle))
         {
             if let Some(retired) = guard.take() {
-                tokio::spawn(async move {
-                    retired.shutdown().await;
-                });
+                retired.shutdown().await;
             }
         }
     }
 }
 
-/// Navigate `url` in a dedicated ephemeral CDP target and always close that
-/// target before returning (#41, #43).
-///
-/// Using `open_page` directly bypasses `BrowserClient::default_page`'s mutex so
-/// multiple concurrent requests run in parallel over one multiplexed WebSocket,
-/// and closing the target after every fetch releases page DOM/JS heap memory.
-async fn fetch_in_ephemeral_target(
-    browser: &BrowserClient,
-    url: &str,
-    options: BrowserGetOptions,
-) -> Result<rustscrapling_browser::BrowserResponse, rustscrapling_browser::BrowserError> {
-    let tab = browser.open_page(options.capture_network).await?;
-    let outcome = async {
-        if let Some(settings) = &options.settings {
-            tab.apply_settings(settings).await?;
-        }
-        tab.set_max_recorded_requests(options.max_recorded_requests)
-            .await?;
-        tab.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
-            .await?;
-        let body = tab.source().await?;
-        let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
-        let network = if options.capture_network {
-            tab.take_network().await
-        } else {
-            Vec::new()
-        };
-        let document = network
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.resource_type.as_deref() == Some("Document") && entry.status.is_some()
-            })
-            .or_else(|| network.iter().rev().find(|entry| entry.status.is_some()));
-        let status = document.and_then(|entry| entry.status);
-        let headers = document
-            .map(|entry| entry.headers.clone())
-            .unwrap_or_default();
-        let blocked = rustscrapling_browser::detect_cloudflare(&body)
-            .map(|_| rustscrapling_browser::BlockKind::CloudflareChallenge);
-        Ok(rustscrapling_browser::BrowserResponse {
-            status,
-            final_url,
-            body,
-            headers,
-            blocked,
-            network,
-        })
-    }
-    .await;
-    let _ = tab.close().await;
-    outcome
-}
-
-/// Sum resident set size (RSS) in bytes of all child processes owned by this
-/// process (e.g. warmed Obscura/Chrome processes) on Linux via `/proc` (#43).
+/// Sum resident set size (RSS) in bytes of `root_pid` and all of its
+/// descendant processes on Linux via `/proc` (#43).
 #[cfg(target_os = "linux")]
-fn child_processes_rss_bytes() -> Option<u64> {
+fn process_tree_rss_bytes(root_pid: u32) -> Option<u64> {
     let page_size = 4096u64;
-    let self_pid = std::process::id();
     let mut visited = std::collections::HashSet::new();
-    visited.insert(self_pid);
-    let mut stack = Vec::new();
-    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{self_pid}/task")) {
-        for entry in tasks.flatten() {
-            if let Ok(children) = std::fs::read_to_string(entry.path().join("children")) {
-                for child in children.split_whitespace() {
-                    if let Ok(pid) = child.parse::<u32>() {
-                        stack.push(pid);
-                    }
-                }
-            }
-        }
-    }
+    let mut stack = vec![root_pid];
     let mut total = 0u64;
     let mut any = false;
     while let Some(pid) = stack.pop() {
@@ -503,7 +440,7 @@ fn child_processes_rss_bytes() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn child_processes_rss_bytes() -> Option<u64> {
+fn process_tree_rss_bytes(_root_pid: u32) -> Option<u64> {
     None
 }
 
@@ -557,7 +494,8 @@ impl BrowserBackend for CdpBackend {
                 let browser = guard
                     .as_ref()
                     .ok_or_else(|| failed("browser was shut down during request"))?;
-                let response = fetch_in_ephemeral_target(browser, url, self.get_options(headed))
+                let response = browser
+                    .get_ephemeral(url, self.get_options(headed))
                     .await
                     .map_err(|e| failed(&format!("CDP navigation failed: {e}")))?;
                 if response.blocked.is_some() {
@@ -576,9 +514,7 @@ impl BrowserBackend for CdpBackend {
                         Err(error) => Err(failed(&format!("CDP navigation failed: {error}"))),
                     };
                     let reloaded = if outcome.is_ok() {
-                        Some(
-                            fetch_in_ephemeral_target(browser, url, self.get_options(headed)).await,
-                        )
+                        Some(browser.get_ephemeral(url, self.get_options(headed)).await)
                     } else {
                         None
                     };
