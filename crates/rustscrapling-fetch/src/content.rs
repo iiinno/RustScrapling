@@ -174,7 +174,7 @@ impl<'a> ContentInput<'a> {
             ));
         }
         let html = self.is_html(&source);
-        if html && content_text_len(&source) == 0 {
+        if html && content_text_len(&source) == 0 && !rustscrapling_extract::structured::has_rich_structured_payload(&source) {
             return Some(self.empty_or_renderable(&source));
         }
         if !html && source.trim().is_empty() {
@@ -199,7 +199,7 @@ impl<'a> ContentInput<'a> {
         let source = self.decode_source()?;
         let html = self.is_html(&source);
         let extracted = if html {
-            let page = extract(
+            let mut page = extract(
                 &source,
                 ExtractOptions {
                     page_url: Some(self.url),
@@ -209,7 +209,20 @@ impl<'a> ContentInput<'a> {
             )
             .map_err(|_| self.failure(FetchErrorKind::DecodeFailed, "HTML extraction failed"))?;
             if page.markdown.trim().is_empty() {
-                return Err(self.empty_or_renderable(&source));
+                let payloads =
+                    rustscrapling_extract::structured::extract_structured_from_html(&source);
+                let synthesized =
+                    rustscrapling_extract::structured::synthesize_readable_text(&payloads);
+                if payloads
+                    .iter()
+                    .any(|p| p.estimated_text_chars >= rustscrapling_extract::structured::MIN_RICH_STRUCTURED_CHARS)
+                    && !synthesized.trim().is_empty()
+                {
+                    page.text = synthesized.clone();
+                    page.markdown = synthesized;
+                } else {
+                    return Err(self.empty_or_renderable(&source));
+                }
             }
             Some(page)
         } else {
@@ -612,5 +625,32 @@ mod tests {
     fn short_visible_paragraph_is_usable() {
         let body = response(b"<html><body><p>OK</p></body></html>".to_vec(), "text/html");
         assert!(ContentInput::from(&body).defect().is_none());
+    }
+}
+
+#[cfg(test)]
+mod tier0_structured_tests {
+    use super::*;
+
+    #[test]
+    fn next_data_spa_shell_passes_tier0_without_browser() {
+        let html = br#"<!doctype html><html><head><title>News</title></head><body>
+            <div id="__next"></div>
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"article":{"headline":"Tier 0 Extraction Works",
+            "articleBody":"Full article content embedded in Next.js hydration JSON so RustScrapling can extract it directly over HTTP without launching headless Chrome."}}}}
+            </script>
+        </body></html>"#;
+        let input = ContentInput::new(
+            200,
+            &[],
+            html,
+            FetchTier::Http,
+            "https://news.example.com/tier0",
+        );
+        assert!(input.defect().is_none(), "rich __NEXT_DATA__ must not require browser rendering");
+        let decoded = input.extract(None).expect("Tier 0 extraction must succeed");
+        let page = decoded.extracted.expect("HTML page extracted");
+        assert!(page.markdown.contains("Tier 0 Extraction Works"));
     }
 }
