@@ -439,6 +439,13 @@ impl BrowserClient {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
+        // With a session bus, Chrome moves itself into its own systemd scope
+        // (`app-org.chromium.Chromium-<pid>.scope`) shortly after start. It
+        // then leaves the caller's cgroup, so a service's MemoryMax no longer
+        // counts it and stopping the service does not stop it. Chrome needs no
+        // session bus here (`--password-store=basic`), so it gets none.
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+        die_with_parent(&mut cmd);
         // A spawn that never started leaves an unused profile behind; remove it
         // before returning, or repeated failures fill the temp directory with
         // empty rustscrapling-cdp-* directories.
@@ -2672,15 +2679,13 @@ fn visible_text_chars(html: &str) -> usize {
     count
 }
 
-/// Obscura (and, on Linux, its workers) must not outlive the process that owns
-/// them. `kill_on_drop` only runs when this process unwinds normally; a
-/// caller's timeout (SIGTERM) or a crash would leave the server running, so on
-/// Linux the kernel kills it when the spawning thread exits. The thread that
-/// launches a browser is the runtime thread that owns the client, which lives
-/// as long as the client.
-///
-/// Only the Obscura launch sets this: Chrome's existing launch behaviour is
-/// left as it is on the integration branch.
+/// A launched browser (Chrome, or Obscura and, on Linux, its workers) must not
+/// outlive the process that owns it. `kill_on_drop` only runs when this
+/// process unwinds normally; a caller's timeout (SIGTERM), a crash or a test
+/// binary that exits with the client still alive would leave the browser
+/// running, so on Linux the kernel kills it when the spawning thread exits.
+/// The thread that launches a browser is the runtime thread that owns the
+/// client, which lives as long as the client.
 fn die_with_parent(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {

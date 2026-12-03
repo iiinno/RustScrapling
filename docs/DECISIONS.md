@@ -759,3 +759,12 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 再送の答えが 404 のような確定した非 2xx なら、ラダーと同じくその答えを返す。
 - 試験: `fetch/tests/clearance_replay.rs` の `a_short_page_does_not_vouch_for_another_page_of_the_host`。値をホストで共有する形に戻すと落ちることを確かめた。`a_page_the_browser_had_to_render_is_still_read_by_the_browser` は、描画の要るページでも HTTP の要求が再送の 1 回だけで、clearance なしの HTTP を繰り返さないことを確かめる。実サイトでは、challenge ページの後の `/javascript-rendering` がブラウザで 313 文字になり、challenge ページは続けて HTTP の 0.3 秒で取れた。
 - 互換影響: 描画の要る Cloudflare のページはページごとに再送 1 回ぶん（0.3 秒前後）遅くなる。
+
+## D-053 起動した Chrome は所有者のスレッドと一緒に終わり、所有者の cgroup に留まる（2026-12-04、`fix/chrome-dies-with-owner`）
+
+- 問題: Chrome は `kill_on_drop` だけで止めていた。所有者が正常に巻き戻らないとき（試験バイナリが client を持ったまま終わる、呼び出し側の timeout、異常終了）は、Chrome が丸ごと残った。手元では `cargo test` のたびに 1 組（約 1.3 GB）が残り、6 組が数時間動き続けていた。さらにセッションの D-Bus があると、Chrome は起動の約 70 ms 後に自分を `app-org.chromium.Chromium-<pid>.scope` へ移す。本番の daemon の Chrome もサービスの cgroup の外にいたため、`MemoryMax=4G` は Chrome を数えず、サービスを止めても Chrome は止まらなかった。
+- 決定:
+  - Chrome にも Obscura と同じ `PR_SET_PDEATHSIG`（`die_with_parent`）を付ける。起動したスレッドが終わると、カーネルが Chrome を止める。本体が止まれば子プロセスも数秒で終わることを確かめた。
+  - Chrome には `DBUS_SESSION_BUS_ADDRESS=disabled:` を渡し、セッションの D-Bus を使わせない。`--password-store=basic` なので D-Bus は要らない。Chrome は呼び出し元の cgroup に留まる。
+- 試験: `browser/tests/chrome_lifetime_e2e.rs`（実 Chrome、`--ignored`）。`chrome_does_not_outlive_the_thread_that_launched_it` は、client を捨てずにスレッドを終え、CDP のポートが閉じることを確かめる。`chrome_stays_in_the_cgroup_of_its_owner` は、生きたセッションバスの下で Chrome の cgroup が試験プロセスと同じことを確かめる。どちらも修正前は落ちた。browser クレートの試験は `--include-ignored` で 34 本すべて通り、終了後に残った Chrome は 0 だった。
+- 互換影響: Chrome は D-Bus を使う機能（キーリング、通知、メディアキー）を使えない。取得には使っていない。
