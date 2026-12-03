@@ -1,8 +1,10 @@
 //! Browser-to-HTTP session handoff (§5.4).
 //!
-//! Safely transfers domain-scoped cookies, User-Agent, and extra headers from a
-//! browser session into the fast HTTP acquisition tier without leaking cookies
-//! across unrelated domains or sending expired/HTTPS-only cookies over HTTP.
+//! Transfers domain-scoped cookies, the User-Agent and extra headers from a
+//! browser session into the HTTP tier. Cookies follow RFC 6265 domain and path
+//! matching and are never sent expired or, when `Secure`, over plain HTTP.
+//! Extra headers (which may carry credentials) go only to the session's
+//! `origin_domain` and its subdomains. Saved handoffs are owner-only files.
 
 use rustscrapling_http::HttpRequest;
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::private_file;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandoffCookie {
@@ -43,6 +47,33 @@ pub struct SessionHandoff {
     pub captured_at_unix_ms: u64,
 }
 
+/// RFC 6265 §5.1.3 domain-match: `host` equals `domain` or is a subdomain of it.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// RFC 6265 §5.1.4 path-match: `/app` matches `/app` and `/app/x`, not `/apple`.
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    let cookie_path = if cookie_path.is_empty() {
+        "/"
+    } else {
+        cookie_path
+    };
+    match request_path.strip_prefix(cookie_path) {
+        Some(rest) => rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/'),
+        None => false,
+    }
+}
+
+/// Set `name` to `value`, replacing any existing header that differs only in case.
+fn set_header(req: &mut HttpRequest, name: &str, value: String) {
+    req.headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+    req.headers.insert(name.to_string(), value);
+}
+
 impl SessionHandoff {
     pub fn cookie_matches_url(cookie: &HandoffCookie, url: &Url, now_unix_s: u64) -> bool {
         if let Some(exp) = cookie.expires_unix_s {
@@ -58,16 +89,28 @@ impl SessionHandoff {
         };
         let host_low = host.to_ascii_lowercase();
         let dom_low = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+        if dom_low.is_empty() {
+            return false;
+        }
         let domain_ok = if cookie.domain.starts_with('.') {
-            host_low == dom_low || host_low.ends_with(&format!(".{dom_low}"))
+            domain_matches(&host_low, &dom_low)
         } else {
             host_low == dom_low
         };
-        if !domain_ok {
-            return false;
-        }
-        let req_path = url.path();
-        req_path.starts_with(&cookie.path)
+        domain_ok && path_matches(url.path(), &cookie.path)
+    }
+
+    /// Whether `url` belongs to the session's origin (the domain or a subdomain).
+    fn is_origin(&self, url: &Url) -> bool {
+        let origin = self
+            .origin_domain
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        !origin.is_empty()
+            && url
+                .host_str()
+                .is_some_and(|host| domain_matches(&host.to_ascii_lowercase(), &origin))
     }
 
     /// Apply domain-scoped cookies, User-Agent, and extra headers to an `HttpRequest`.
@@ -87,35 +130,23 @@ impl SessionHandoff {
             .collect();
         let cookie_count = matching.len();
         if !matching.is_empty() {
-            req.headers
-                .insert("Cookie".to_string(), matching.join("; "));
+            set_header(req, "Cookie", matching.join("; "));
         }
         if let Some(ua) = &self.user_agent {
-            req.headers.insert("User-Agent".to_string(), ua.clone());
+            set_header(req, "User-Agent", ua.clone());
         }
-        for (k, v) in &self.extra_headers {
-            req.headers.insert(k.clone(), v.clone());
+        if self.is_origin(&parsed) {
+            for (k, v) in &self.extra_headers {
+                set_header(req, k, v.clone());
+            }
         }
         Ok(cookie_count)
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("creating handoff dir: {e}"))?;
-            }
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serializing session handoff: {e}"))?;
-        std::fs::write(path, json)
-            .map_err(|e| format!("writing session handoff {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        private_file::write_atomic(path, json.as_bytes())
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
@@ -168,8 +199,47 @@ mod tests {
         let mut req_http = HttpRequest::get("http://sub.example.com/app/dashboard");
         assert_eq!(handoff.apply_to_http_request(&mut req_http).unwrap(), 0);
 
-        // Unrelated domain must NOT receive `sid`
+        // Unrelated domain must NOT receive `sid`, nor the session's extra headers
         let mut req_evil = HttpRequest::get("https://evil.com/app/dashboard");
         assert_eq!(handoff.apply_to_http_request(&mut req_evil).unwrap(), 0);
+        assert!(!req_evil.headers.contains_key("Accept-Language"));
+        assert!(req_ok.headers.contains_key("Accept-Language"));
+
+        // A suffix that is not a label boundary is a different site
+        let mut req_lookalike = HttpRequest::get("https://notexample.com/app/dashboard");
+        assert_eq!(
+            handoff.apply_to_http_request(&mut req_lookalike).unwrap(),
+            0
+        );
+        assert!(!req_lookalike.headers.contains_key("Accept-Language"));
+    }
+
+    #[test]
+    fn cookie_paths_match_on_segment_boundaries() {
+        assert!(path_matches("/app", "/app"));
+        assert!(path_matches("/app/x", "/app"));
+        assert!(path_matches("/app/x", "/app/"));
+        assert!(path_matches("/anything", "/"));
+        assert!(!path_matches("/apple", "/app"));
+        assert!(!path_matches("/", "/app"));
+    }
+
+    #[test]
+    fn handoff_headers_replace_existing_ones_regardless_of_case() {
+        let handoff = SessionHandoff {
+            origin_domain: "example.com".into(),
+            user_agent: Some("Handoff/1.0".into()),
+            ..SessionHandoff::default()
+        };
+        let mut req = HttpRequest::get("https://example.com/");
+        req.headers.insert("user-agent".into(), "Old/0.1".into());
+        handoff.apply_to_http_request(&mut req).unwrap();
+        let agents: Vec<_> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .collect();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].1, "Handoff/1.0");
     }
 }
