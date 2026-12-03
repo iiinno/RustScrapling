@@ -338,7 +338,7 @@ impl BrowserClient {
         }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         // A spawn that never started leaves an unused profile behind; remove it
         // before returning, or repeated failures fill the temp directory with
         // empty rustscrapling-cdp-* directories.
@@ -349,12 +349,13 @@ impl BrowserClient {
                 return Err(BrowserError::Io(error.to_string()));
             }
         };
+        let stderr_tail = StderrTail::drain(child.stderr.take());
         let endpoint = match read_debugging_endpoint(&profile, &mut child).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let _ = child.kill().await;
                 discard_profile(&profile).await;
-                return Err(error);
+                return Err(stderr_tail.annotate(error).await);
             }
         };
         let connection = match Connection::connect(&endpoint).await {
@@ -2646,6 +2647,63 @@ fn parse_obscura_ready(contents: &str) -> Option<String> {
     }
     // Always connect over loopback; the server was told to bind there.
     Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
+/// The last bytes Chrome wrote to stderr, kept so a launch that never opens
+/// its CDP port says why (sandbox, D-Bus, missing library) instead of only
+/// "timeout". The pipe is drained for the whole life of the process: an
+/// unread pipe would block Chrome once the kernel buffer fills.
+struct StderrTail(Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>);
+
+impl StderrTail {
+    const LIMIT: usize = 4096;
+
+    fn drain(stderr: Option<tokio::process::ChildStderr>) -> Self {
+        let tail = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        if let Some(mut stderr) = stderr {
+            let sink = Arc::clone(&tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut tail = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    tail.extend(&buf[..n]);
+                    let excess = tail.len().saturating_sub(Self::LIMIT);
+                    tail.drain(..excess);
+                }
+            });
+        }
+        Self(tail)
+    }
+
+    /// Append the captured stderr to a launch error. Waits briefly so output
+    /// written just before a crash is not lost to the reader task.
+    async fn annotate(&self, error: BrowserError) -> BrowserError {
+        sleep(Duration::from_millis(100)).await;
+        let bytes: Vec<u8> = {
+            let tail = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            tail.iter().copied().collect()
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            return error;
+        }
+        let with = |message: String| {
+            format!(
+                "{message}; Chrome stderr (last {} bytes): {text}",
+                bytes.len()
+            )
+        };
+        match error {
+            BrowserError::Timeout(message) => BrowserError::Timeout(with(message)),
+            BrowserError::Io(message) => BrowserError::Io(with(message)),
+            other => other,
+        }
+    }
 }
 
 async fn read_debugging_endpoint(
