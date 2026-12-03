@@ -249,8 +249,8 @@ enum Command {
     Scrape {
         /// Target URL to scrape.
         url: String,
-        /// Return main content markdown only (default true).
-        #[arg(long, default_value_t = true)]
+        /// Return main content markdown only (`--only-main-content false` for the whole page).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         only_main_content: bool,
         /// Direct HTTP without environment proxies.
         #[arg(long)]
@@ -268,9 +268,9 @@ enum Command {
         /// Optional research query for BM25 paragraph ranking.
         #[arg(long)]
         query: Option<String>,
-        /// Output format: "md" (numbered footnotes) or "jsonl" (one block per line).
-        #[arg(long, default_value = "md")]
-        format: String,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = research::ResearchFormat::Md)]
+        format: research::ResearchFormat,
     },
     /// Inspect, export, or import persistent domain-level acquisition tier learning statistics (§4.3).
     Learning {
@@ -762,7 +762,10 @@ fn run() -> Result<(), String> {
                     .get(url.clone())
                     .await
                     .map_err(|e| format!("scrape failed: {e}"))?;
-                let html = String::from_utf8_lossy(&resp.body);
+                // The same charset resolution as `get`: header, <meta>, BOM, UTF-8.
+                let html = rustscrapling_fetch::ContentInput::from(&resp)
+                    .decode_source()
+                    .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
                 let extracted = rustscrapling_extract::extract(
                     &html,
                     rustscrapling_extract::ExtractOptions {
@@ -803,12 +806,24 @@ fn run() -> Result<(), String> {
             query,
             format,
         } => {
-            let docs = rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref())?;
+            // Decode each record the way the live fetch did, so replay of a
+            // Shift_JIS page yields the same text instead of mojibake.
+            let docs =
+                rustscrapling_extract::replay_warc_provenance(&warc, query.as_deref(), |rec| {
+                    rustscrapling_fetch::ContentInput::new(
+                        rec.status,
+                        &rec.headers,
+                        &rec.body,
+                        rustscrapling_fetch::FetchTier::Http,
+                        &rec.target_uri,
+                    )
+                    .decode_source()
+                    .map_err(|e| format!("{}: {}: {}", rec.target_uri, e.kind.as_str(), e.message))
+                })?;
             for doc in docs {
-                if format == "jsonl" {
-                    print!("{}", doc.to_jsonl()?);
-                } else {
-                    println!("{}", doc.to_footnote_markdown());
+                match format {
+                    research::ResearchFormat::Jsonl => print!("{}", doc.to_jsonl()?),
+                    research::ResearchFormat::Md => println!("{}", doc.to_footnote_markdown()),
                 }
             }
             Ok(())

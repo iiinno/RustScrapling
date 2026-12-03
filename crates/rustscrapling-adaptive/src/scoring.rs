@@ -331,34 +331,45 @@ fn candidate_siblings_into<'a>(dom: &'a Dom, id: NodeId, out: &mut Vec<SibRef<'a
     );
 }
 
-/// Port of `Selector.relocate`: score every element below `scope`
-/// (the scope element itself is not a candidate, matching XPath `.//*`),
-/// in parallel, and return the elements tied at the highest score when
-/// that score reaches `percentage`.
-pub fn relocate(dom: &Dom, scope: NodeId, original: &ElementDict, percentage: i64) -> Vec<NodeId> {
-    let mut candidates = Vec::with_capacity(dom.nodes.len() / 2);
-    fn collect_descendant_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+/// Every element below `scope` in document order (the scope element itself is
+/// not a candidate, matching XPath `.//*`).
+fn relocation_candidates(dom: &Dom, scope: NodeId) -> Vec<NodeId> {
+    fn collect(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
         for &child in dom.children(id) {
             let node = dom.node(child);
             if node.is_element() {
                 out.push(child);
-                collect_descendant_elements(dom, child, out);
+                collect(dom, child, out);
             } else if node.kind == NodeKind::Document {
-                collect_descendant_elements(dom, child, out);
+                collect(dom, child, out);
             }
         }
     }
-    collect_descendant_elements(dom, scope, &mut candidates);
+    let mut candidates = Vec::with_capacity(dom.nodes.len() / 2);
+    collect(dom, scope, &mut candidates);
+    candidates
+}
+
+/// Scores of `candidates`, computed in parallel with per-worker caches.
+fn relocation_scores<'a>(dom: &'a Dom, ctx: &OriginalCtx<'a>, candidates: &[NodeId]) -> Vec<f64> {
+    candidates
+        .par_iter()
+        .map_init(ThreadCaches::default, |caches, &c| {
+            score_inner(dom, ctx, c, caches, true)
+        })
+        .collect()
+}
+
+/// Port of `Selector.relocate`: score every element below `scope`
+/// in parallel, and return the elements tied at the highest score when
+/// that score reaches `percentage`.
+pub fn relocate(dom: &Dom, scope: NodeId, original: &ElementDict, percentage: i64) -> Vec<NodeId> {
+    let candidates = relocation_candidates(dom, scope);
     if candidates.is_empty() {
         return Vec::new();
     }
     let ctx = OriginalCtx::new(original);
-    let scores: Vec<f64> = candidates
-        .par_iter()
-        .map_init(ThreadCaches::default, |caches, &c| {
-            score_inner(dom, &ctx, c, caches, true)
-        })
-        .collect();
+    let scores = relocation_scores(dom, &ctx, &candidates);
     let highest = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if highest >= percentage as f64 {
         candidates
@@ -890,19 +901,7 @@ pub fn relocate_with_report(
     top_k: usize,
     min_confidence: f64,
 ) -> RelocateReport {
-    let mut candidates = Vec::with_capacity(dom.nodes.len() / 2);
-    fn collect_descendant_elements(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
-        for &child in dom.children(id) {
-            let node = dom.node(child);
-            if node.is_element() {
-                out.push(child);
-                collect_descendant_elements(dom, child, out);
-            } else if node.kind == NodeKind::Document {
-                collect_descendant_elements(dom, child, out);
-            }
-        }
-    }
-    collect_descendant_elements(dom, scope, &mut candidates);
+    let candidates = relocation_candidates(dom, scope);
     if candidates.is_empty() {
         return RelocateReport {
             decision: RelocateDecision::Abstained,
@@ -915,12 +914,7 @@ pub fn relocate_with_report(
     }
 
     let ctx = OriginalCtx::new(original);
-    let scores: Vec<f64> = candidates
-        .par_iter()
-        .map_init(ThreadCaches::default, |caches, &c| {
-            score_inner(dom, &ctx, c, caches, true)
-        })
-        .collect();
+    let scores = relocation_scores(dom, &ctx, &candidates);
 
     let mut ranked: Vec<(NodeId, f64)> = candidates.into_iter().zip(scores).collect();
     ranked.sort_by(|a, b| {
@@ -931,23 +925,31 @@ pub fn relocate_with_report(
 
     let highest = ranked[0].1;
     let second_distinct = ranked.iter().map(|(_, s)| *s).find(|&s| s < highest);
-    let k = top_k.max(1).min(ranked.len());
     let mut caches = ThreadCaches::default();
+    let mut describe = |node_id: NodeId| {
+        let (raw_score, breakdown) = score_breakdown(dom, &ctx, node_id, &mut caches);
+        let confidence = calibrate_confidence(raw_score, second_distinct, &breakdown);
+        RelocateCandidate {
+            node_id,
+            tag: dom.node(node_id).tag.to_string(),
+            element_path: dom.element_path(node_id),
+            raw_score,
+            confidence,
+            breakdown,
+        }
+    };
+    let k = top_k.max(1).min(ranked.len());
     let top_candidates: Vec<RelocateCandidate> = ranked
         .iter()
         .take(k)
-        .map(|&(node_id, _)| {
-            let (raw_score, breakdown) = score_breakdown(dom, &ctx, node_id, &mut caches);
-            let confidence = calibrate_confidence(raw_score, second_distinct, &breakdown);
-            RelocateCandidate {
-                node_id,
-                tag: dom.node(node_id).tag.to_string(),
-                element_path: dom.element_path(node_id),
-                raw_score,
-                confidence,
-                breakdown,
-            }
-        })
+        .map(|&(node_id, _)| describe(node_id))
+        .collect();
+    // `relocate` returns every element tied at the top score, however many;
+    // the report must adopt the same set even when it exceeds `top_k`.
+    let tied: Vec<NodeId> = ranked
+        .iter()
+        .take_while(|(_, score)| *score == highest)
+        .map(|&(node_id, _)| node_id)
         .collect();
 
     let best_conf = top_candidates.first().map(|c| c.confidence).unwrap_or(0.0);
@@ -974,10 +976,15 @@ pub fn relocate_with_report(
             )),
         }
     } else {
-        let selected: Vec<RelocateCandidate> = top_candidates
-            .iter()
-            .filter(|c| c.raw_score == highest)
-            .cloned()
+        let selected: Vec<RelocateCandidate> = tied
+            .into_iter()
+            .map(|node_id| {
+                top_candidates
+                    .iter()
+                    .find(|c| c.node_id == node_id)
+                    .cloned()
+                    .unwrap_or_else(|| describe(node_id))
+            })
             .collect();
         RelocateReport {
             decision: RelocateDecision::Adopted,
@@ -1052,5 +1059,60 @@ mod confidence_tests {
         assert_eq!(read_back.len(), 1);
         assert_eq!(read_back[0].decision, RelocateDecision::Abstained);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn the_report_adopts_every_tie_that_relocate_returns() {
+        let items: String = (0..12).map(|_| "<li class='item'>Same</li>").collect();
+        let before = parse_html(
+            &format!("<html><body><ul>{items}</ul></body></html>"),
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let first_li = before
+            .descendants_or_self(before.root)
+            .into_iter()
+            .find(|&n| before.node(n).tag == "li")
+            .unwrap();
+        let dict = element_to_dict(&before, first_li);
+        let root = before.document_element().unwrap();
+
+        let expected = relocate(&before, root, &dict, 0);
+        assert_eq!(expected.len(), 12);
+        let report = relocate_with_report(&before, root, &dict, 0, 5, 0.0);
+        assert_eq!(report.decision, RelocateDecision::Adopted);
+        assert_eq!(report.top_k.len(), 5);
+        let adopted: Vec<NodeId> = report.selected.iter().map(|c| c.node_id).collect();
+        assert_eq!(adopted, expected);
+    }
+
+    #[test]
+    fn breakdown_scores_equal_the_cached_relocate_scores() {
+        let before = parse_html(
+            "<html><body><div id='shop'><span class='price' data-sku='A1'>¥24,800</span></div></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let orig = before
+            .descendants_or_self(before.root)
+            .into_iter()
+            .find(|&n| before.node(n).tag == "span")
+            .unwrap();
+        let dict = element_to_dict(&before, orig);
+        let after = parse_html(
+            "<html><body><section id='shop'><ul><li class='p'>1</li><li class='price'>¥24,800</li>\
+             <!-- c --><li>x</li></ul><span class='sale-price' data-sku='A1'>¥24,800</span></section></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let root = after.document_element().unwrap();
+        let ctx = OriginalCtx::new(&dict);
+        let candidates = relocation_candidates(&after, root);
+        let cached = relocation_scores(&after, &ctx, &candidates);
+        let mut caches = ThreadCaches::default();
+        for (&node, &score) in candidates.iter().zip(&cached) {
+            let (raw, _) = score_breakdown(&after, &ctx, node, &mut caches);
+            assert_eq!(raw, score, "node {node}");
+        }
     }
 }

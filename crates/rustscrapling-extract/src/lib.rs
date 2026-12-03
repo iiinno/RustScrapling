@@ -19,7 +19,10 @@ pub use provenance::{
     ProvenanceDocument, ProvenanceMeta,
 };
 pub use rank::{rank_paragraphs, RankedParagraph};
-pub use warc::{append_warc_response, read_warc_responses, replay_warc_provenance, WarcRecord};
+pub use warc::{
+    append_warc_response, read_warc_responses, replay_warc_provenance, warc_date_from_unix_ms,
+    WarcRecord, WarcWriter,
+};
 
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
