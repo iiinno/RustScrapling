@@ -2375,25 +2375,29 @@ async fn fetch_on_page(
     }
     let (body, final_url) = outcome?;
     let network = page.take_network().await;
-    let status = network
-        .iter()
-        .rev()
-        .find(|record| {
-            record.url == final_url && record.resource_type.as_deref() == Some("Document")
-        })
-        .or_else(|| {
-            network
-                .iter()
-                .rev()
-                .find(|record| record.resource_type.as_deref() == Some("Document"))
-        })
-        .and_then(|record| record.status);
+    let status = document_status(&network, &final_url);
     Ok(Fetched {
         body,
         final_url,
         status,
         network,
     })
+}
+
+/// The HTTP status of the document `fetch_on_page` returns. `take_network`
+/// puts the document responses first, newest first. A page that navigated
+/// again on its own (a Cloudflare challenge that cleared and reloaded to the
+/// same URL) holds several documents for `final_url`; the newest is the one
+/// whose body is returned, so that scan runs forward. Without a URL match the
+/// oldest document is the page's own navigation rather than a later iframe's.
+fn document_status(network: &[NetworkRecord], final_url: &str) -> Option<u16> {
+    let document = |record: &&NetworkRecord| record.resource_type.as_deref() == Some("Document");
+    network
+        .iter()
+        .filter(document)
+        .find(|record| record.url == final_url)
+        .or_else(|| network.iter().rev().find(document))
+        .and_then(|record| record.status)
 }
 
 /// Upstream `additional_args` for this call: the Playwright context options
@@ -2736,6 +2740,42 @@ fn default_chrome() -> Option<PathBuf> {
 #[cfg(test)]
 mod network_tests {
     use super::*;
+
+    fn document(url: &str, status: u16) -> NetworkRecord {
+        let mut record = NetworkRecord::from_url(url);
+        record.status = Some(status);
+        record.resource_type = Some("Document".into());
+        record
+    }
+
+    #[test]
+    fn the_status_is_the_newest_document_for_the_final_url() {
+        // `take_network` order after a Cloudflare challenge cleared and the
+        // page reloaded itself: newest document first, the 403 interstitial
+        // last.
+        let url = "https://www.example.test/protected";
+        let network = vec![
+            document(url, 200),
+            document("https://challenges.example.test/widget", 200),
+            document(url, 403),
+            record(1, None),
+        ];
+        assert_eq!(document_status(&network, url), Some(200));
+    }
+
+    #[test]
+    fn without_a_url_match_the_status_is_the_page_navigation() {
+        let network = vec![
+            document("https://frame.example.test/", 204),
+            document("https://www.example.test/?q=1", 403),
+            record(1, None),
+        ];
+        assert_eq!(
+            document_status(&network, "https://www.example.test/"),
+            Some(403)
+        );
+        assert_eq!(document_status(&[record(1, None)], "https://x.test/"), None);
+    }
 
     fn record(index: usize, body: Option<String>) -> NetworkRecord {
         let mut record = NetworkRecord::from_url(format!("https://example.test/api/{index}"));

@@ -274,7 +274,7 @@ impl PageMonitor {
 }
 
 /// Aborts the page monitor when the owning page is dropped.
-pub(crate) struct MonitorGuard(tokio::task::AbortHandle);
+pub(crate) struct MonitorGuard(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for MonitorGuard {
     fn drop(&mut self) {

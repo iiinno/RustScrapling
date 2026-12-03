@@ -606,9 +606,18 @@ fn serve_cdp(
                 navigated = url.to_owned();
                 serde_json::json!({"frameId": "mock-tab", "loaderId": "nav-loader"})
             }
-            "Page.getFrameTree" => serde_json::json!({"frameTree": {"frame": {
-                "id": "mock-tab", "loaderId": "nav-loader", "url": navigated.clone()
-            }}}),
+            // The challenge mounts its Turnstile widget as a child frame whose
+            // `<iframe>` element sits at (120, 240).
+            "Page.getFrameTree" => serde_json::json!({"frameTree": {
+                "frame": {"id": "mock-tab", "loaderId": "nav-loader", "url": navigated.clone()},
+                "childFrames": [{"frame": {"id": "mock-widget",
+                    "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/"}}]
+            }}),
+            "DOM.getFrameOwner" => serde_json::json!({"backendNodeId": 42, "nodeId": 0}),
+            "DOM.getBoxModel" => serde_json::json!({"model": {
+                "width": 300, "height": 65,
+                "border": [120.0, 240.0, 420.0, 240.0, 420.0, 305.0, 120.0, 305.0]
+            }}),
             "DOM.getDocument" => serde_json::json!({"root": {
                 "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
                 "localName": "", "nodeValue": ""
@@ -626,16 +635,15 @@ fn serve_cdp(
             "Runtime.evaluate" => {
                 serde_json::json!({"result": {"type": "string", "value": "complete"}})
             }
-            // The solver's widget measurement sees a mounted Turnstile iframe
-            // whose box sits at (120, 240); a `wait_selector` count sees exactly
-            // one match; the stability wait reads a finished document.
+            // A `wait_selector` count sees exactly one match; the stability
+            // wait reads a finished document.
             "Runtime.callFunctionOn" => {
                 let value = if query {
                     serde_json::json!([1, true])
                 } else if ready_state {
                     serde_json::json!("complete")
                 } else {
-                    serde_json::json!({"frame": true, "box": {"x": 120.0, "y": 240.0}})
+                    serde_json::Value::Null
                 };
                 serde_json::json!({"result": {"type": "object", "value": value}})
             }
@@ -781,7 +789,7 @@ fn extract_fetch_solve_cloudflare_runs_the_browser_solver() {
     assert!(solved.contains("Cleared page"), "{solved}");
     assert!(!solved.contains("Verifying you are human"), "{solved}");
     assert!(
-        count(&methods, "Page.createIsolatedWorld") >= 1
+        count(&methods, "DOM.getFrameOwner") >= 1
             && count(&methods, "Input.dispatchMouseEvent") >= 2,
         "the browser-layer solver never ran: {methods:?}"
     );

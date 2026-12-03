@@ -586,6 +586,7 @@ impl BrowserClient {
             network_enabled: capture_network,
             monitor,
             _monitor_guard: monitor_guard,
+            child_overrides: std::sync::Mutex::new(None),
         };
         page.raw("Page.enable", json!({})).await?;
         // Upstream's Playwright answers the proxy's `407` inside the browser.
@@ -1170,6 +1171,9 @@ pub struct BrowserPage {
     main_frame: String,
     monitor: Arc<actions::PageMonitor>,
     _monitor_guard: actions::MonitorGuard,
+    /// Applies this page's User-Agent override to its out-of-process
+    /// iframes as they attach (`BrowserPage::override_child_frames`).
+    child_overrides: std::sync::Mutex<Option<actions::MonitorGuard>>,
     session_id: String,
     events: Mutex<tokio::sync::broadcast::Receiver<CdpEvent>>,
     network: Mutex<NetworkCapture>,

@@ -44,6 +44,7 @@ async fn mock_page() -> (BrowserClient, Arc<Mutex<Vec<Value>>>) {
                 | "Network.setBlockedURLs"
                 | "Emulation.setLocaleOverride"
                 | "Emulation.setUserAgentOverride"
+                | "Target.setAutoAttach"
                 | "Emulation.setDeviceMetricsOverride"
                 | "Emulation.setTouchEmulationEnabled"
                 | "Security.setIgnoreCertificateErrors"
@@ -105,6 +106,7 @@ async fn every_supported_option_reaches_the_page() {
             "Runtime.evaluate",
             "Emulation.setLocaleOverride",
             "Emulation.setUserAgentOverride",
+            "Target.setAutoAttach",
             "Emulation.setDeviceMetricsOverride",
             "Emulation.setTouchEmulationEnabled",
             "Security.setIgnoreCertificateErrors",
