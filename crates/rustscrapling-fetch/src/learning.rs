@@ -233,9 +233,35 @@ impl LearningStore {
         Ok(count)
     }
 
+    /// Load active `daemon_learning` rows from either this database (if it has
+    /// the table) or the configured daemon SQLite sibling (#42).
+    pub fn load_daemon_learning(&self) -> BTreeMap<String, DaemonLearnedEntry> {
+        let mut entries = read_daemon_learning_from_conn(&self.conn);
+        if let Some(daemon_db) = default_daemon_sqlite_path() {
+            if daemon_db.is_file() {
+                for (host, entry) in load_daemon_learning_from_sqlite(&daemon_db) {
+                    entries.entry(host).or_insert(entry);
+                }
+            }
+        }
+        entries
+    }
+
     pub fn export_json(&self) -> Result<String, String> {
         let data = self.load_all()?;
-        serde_json::to_string_pretty(&data).map_err(|e| format!("serializing learning export: {e}"))
+        let daemon_learning = self.load_daemon_learning();
+        if daemon_learning.is_empty() {
+            serde_json::to_string_pretty(&data)
+                .map_err(|e| format!("serializing learning export: {e}"))
+        } else {
+            let merged = serde_json::json!({
+                "schema_version": data.schema_version,
+                "domains": data.domains,
+                "daemon_learning": daemon_learning,
+            });
+            serde_json::to_string_pretty(&merged)
+                .map_err(|e| format!("serializing learning export: {e}"))
+        }
     }
 
     pub fn import_json(&self, raw: &str) -> Result<usize, String> {
@@ -243,6 +269,75 @@ impl LearningStore {
             serde_json::from_str(raw).map_err(|e| format!("parsing learning export: {e}"))?;
         self.import_all(&parsed)
     }
+}
+
+/// One active host record read from the daemon's `daemon_learning` table (#42).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonLearnedEntry {
+    pub tier: FetchTier,
+    pub expires_unix_ms: u64,
+    pub remaining_secs: u64,
+}
+
+fn default_daemon_sqlite_path() -> Option<std::path::PathBuf> {
+    let state_file = std::env::var_os("RUSTSCRAPLING_DAEMON_STATE_FILE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let dir = if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+            } else {
+                std::env::var_os("HOME").map(std::path::PathBuf::from)
+            }?;
+            Some(dir.join("rustscrapling").join("daemon.json"))
+        })?;
+    let mut name = state_file.file_name()?.to_os_string();
+    name.push(".sqlite3");
+    Some(state_file.with_file_name(name))
+}
+
+fn read_daemon_learning_from_conn(conn: &Connection) -> BTreeMap<String, DaemonLearnedEntry> {
+    let mut out = BTreeMap::new();
+    let Ok(mut stmt) =
+        conn.prepare("SELECT host, tier, expires_ms FROM daemon_learning WHERE expires_ms > ?1")
+    else {
+        return out;
+    };
+    let now = now_unix_ms() as i64;
+    let Ok(rows) = stmt.query_map(params![now], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) else {
+        return out;
+    };
+    for (host, tier_s, expires_ms) in rows.flatten() {
+        if let Some(tier) = str_to_tier(&tier_s) {
+            if expires_ms > now {
+                out.insert(
+                    host,
+                    DaemonLearnedEntry {
+                        tier,
+                        expires_unix_ms: expires_ms as u64,
+                        remaining_secs: ((expires_ms - now) as u64) / 1000,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Read active entries from a daemon SQLite database (`daemon.json.sqlite3`).
+pub fn load_daemon_learning_from_sqlite(path: &Path) -> BTreeMap<String, DaemonLearnedEntry> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let Ok(conn) = Connection::open_with_flags(path, flags) else {
+        return BTreeMap::new();
+    };
+    read_daemon_learning_from_conn(&conn)
 }
 
 #[cfg(test)]
@@ -277,5 +372,51 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn export_json_includes_active_daemon_learning_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "rustscrapling_daemon_learning_stats_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = LearningStore::open(&path).unwrap();
+        let future_ms = (now_unix_ms() + 3_600_000) as i64;
+        let past_ms = now_unix_ms().saturating_sub(60_000) as i64;
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS daemon_learning (
+                    host TEXT PRIMARY KEY NOT NULL,
+                    tier TEXT NOT NULL,
+                    expires_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO daemon_learning(host, tier, expires_ms) VALUES (?1, ?2, ?3)",
+                params!["techcrunch.com", "browser", future_ms],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO daemon_learning(host, tier, expires_ms) VALUES (?1, ?2, ?3)",
+                params!["expired.example", "browser", past_ms],
+            )
+            .unwrap();
+
+        let json = store.export_json().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed["daemon_learning"]["techcrunch.com"]["tier"],
+            "browser"
+        );
+        assert!(parsed["daemon_learning"].get("expired.example").is_none());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

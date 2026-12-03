@@ -76,6 +76,29 @@ impl Default for DaemonConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProbePolicy {
+    interval: Duration,
+    every: u64,
+}
+
+impl ProbePolicy {
+    fn from_env() -> Self {
+        let interval_secs = std::env::var("RUSTSCRAPLING_DAEMON_PROBE_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(600);
+        let every = std::env::var("RUSTSCRAPLING_DAEMON_PROBE_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5);
+        Self {
+            interval: Duration::from_secs(interval_secs),
+            every,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StateFile {
     version: u8,
@@ -93,6 +116,8 @@ struct Cached {
 struct Learned {
     tier: FetchTier,
     expires: Instant,
+    hits_since_probe: u64,
+    last_probe: Instant,
 }
 
 type Inflight = OnceCell<Result<FetchResult, DaemonError>>;
@@ -101,6 +126,7 @@ struct Shared {
     backend: Arc<dyn FetchBackend>,
     tools: Option<Arc<dyn ToolHost>>,
     config: DaemonConfig,
+    probe_policy: ProbePolicy,
     persistence: Persistence,
     inflight: Mutex<HashMap<String, Arc<Inflight>>>,
     hosts: Mutex<HashMap<String, Arc<Mutex<Instant>>>>,
@@ -124,6 +150,7 @@ impl Shared {
             backend,
             tools: None,
             config,
+            probe_policy: ProbePolicy::from_env(),
             persistence,
             inflight: Mutex::new(HashMap::new()),
             hosts: Mutex::new(HashMap::new()),
@@ -142,8 +169,17 @@ impl Shared {
                     .learning
                     .into_iter()
                     .filter_map(|(host, tier, remaining)| {
-                        now.checked_add(remaining)
-                            .map(|expires| (host, Learned { tier, expires }))
+                        now.checked_add(remaining).map(|expires| {
+                            (
+                                host,
+                                Learned {
+                                    tier,
+                                    expires,
+                                    hits_since_probe: 0,
+                                    last_probe: now,
+                                },
+                            )
+                        })
                     })
                     .collect(),
             ),
@@ -222,10 +258,26 @@ impl Shared {
         // browser the next request is waiting for.
         let deadline = Instant::now() + self.config.request_timeout;
         if original_tier == FetchTier::Auto {
+            let now = Instant::now();
             let mut learned = self.learning.lock().await;
-            learned.retain(|_, record| record.expires > Instant::now());
-            if let Some(tier) = learned.get(&host).map(|record| record.tier) {
-                request.tier = tier;
+            learned.retain(|_, record| record.expires > now);
+            if let Some(record) = learned.get_mut(&host) {
+                let expensive = matches!(record.tier, FetchTier::Browser | FetchTier::Headed);
+                let due_by_count = self.probe_policy.every > 0
+                    && record.hits_since_probe + 1 >= self.probe_policy.every;
+                let due_by_time = !self.probe_policy.interval.is_zero()
+                    && now.saturating_duration_since(record.last_probe)
+                        >= self.probe_policy.interval;
+                if expensive && (due_by_count || due_by_time) {
+                    // Explore cheaper tiers via `auto` so hosts temporarily
+                    // learned as Browser can recover to fast HTTP (#42).
+                    record.hits_since_probe = 0;
+                    record.last_probe = now;
+                    request.tier = FetchTier::Auto;
+                } else {
+                    record.hits_since_probe = record.hits_since_probe.saturating_add(1);
+                    request.tier = record.tier;
+                }
             }
         }
         let cached = if request.method == "GET" {
@@ -321,13 +373,22 @@ impl Shared {
             ));
         }
         if learnable(&result) {
-            self.learning.lock().await.insert(
+            let now = Instant::now();
+            let mut learned = self.learning.lock().await;
+            let (hits_since_probe, last_probe) = match learned.get(&host) {
+                Some(prev) if prev.tier == result.tier => (prev.hits_since_probe, prev.last_probe),
+                _ => (0, now),
+            };
+            learned.insert(
                 host.clone(),
                 Learned {
                     tier: result.tier,
-                    expires: Instant::now() + self.config.learning_ttl,
+                    expires: now + self.config.learning_ttl,
+                    hits_since_probe,
+                    last_probe,
                 },
             );
+            drop(learned);
             self.persistence
                 .save_learning(host, result.tier, self.config.learning_ttl)
                 .await;
