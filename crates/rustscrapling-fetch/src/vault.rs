@@ -1,10 +1,12 @@
-//! Production-grade local credential vault (§5.3).
+//! Local credential vault (§5.3).
 //!
 //! Uses `ring` AEAD (`CHACHA20_POLY1305`) with per-entry PBKDF2-HMAC-SHA256
-//! (100,000 iterations), CSPRNG 16-byte salt and 12-byte nonce, AAD bound to
-//! `(scope, key_id)`, and `Zeroizing` key material. Credentials never leave the
-//! local machine; telemetry is disabled by default; every operation is recorded
-//! in an append-only audit log without secret values.
+//! (600,000 iterations, the OWASP 2023 figure), a CSPRNG 16-byte salt and
+//! 12-byte nonce, AAD bound to `(scope, key_id)`, and `Zeroizing` key
+//! material. The vault and its audit log are owner-only files; the vault is
+//! replaced atomically under an advisory lock, and every entry is sealed with
+//! the same passphrase. The audit log records operations without secret
+//! values. Nothing is sent anywhere: the vault has no network code.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
@@ -12,14 +14,19 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const PBKDF2_ITERATIONS: u32 = 100_000;
+use crate::private_file;
+
+const PBKDF2_ITERATIONS: u32 = 600_000;
+/// Entries written before the iteration count was raised still open, but a
+/// file cannot lower the work factor below this or demand an unbounded one.
+const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
@@ -28,8 +35,6 @@ const KEY_LEN: usize = 32;
 pub struct VaultConfig {
     pub vault_path: PathBuf,
     pub audit_log_path: Option<PathBuf>,
-    /// Telemetry is strictly disabled by default (§5.3).
-    pub telemetry_enabled: bool,
 }
 
 impl VaultConfig {
@@ -37,7 +42,6 @@ impl VaultConfig {
         Self {
             vault_path: vault_path.into(),
             audit_log_path: None,
-            telemetry_enabled: false,
         }
     }
 }
@@ -83,6 +87,23 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Entries are stored under `scope::key_id`; a scope containing `::` would
+/// collide with another `(scope, key_id)` pair, so names are checked first.
+fn validate_names(scope: &str, key_id: &str) -> Result<(), String> {
+    for (what, value) in [("scope", scope), ("key_id", key_id)] {
+        if value.trim().is_empty() {
+            return Err(format!("vault {what} cannot be empty"));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(format!("vault {what} cannot contain control characters"));
+        }
+    }
+    if scope.contains("::") {
+        return Err("vault scope cannot contain `::`".into());
+    }
+    Ok(())
+}
+
 fn entry_key(scope: &str, key_id: &str) -> String {
     format!("{scope}::{key_id}")
 }
@@ -91,9 +112,19 @@ fn entry_aad(scope: &str, key_id: &str) -> Vec<u8> {
     format!("rustscrapling-vault-v2\0{scope}\0{key_id}").into_bytes()
 }
 
-fn derive_key(passphrase: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; KEY_LEN]> {
+fn derive_key(
+    passphrase: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
+        return Err(format!(
+            "vault entry asks for {iterations} PBKDF2 iterations; \
+             accepted range is {MIN_PBKDF2_ITERATIONS}..={MAX_PBKDF2_ITERATIONS}"
+        ));
+    }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    let iters = NonZeroU32::new(iterations.max(1)).expect("non-zero iterations");
+    let iters = NonZeroU32::new(iterations).expect("checked above");
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
         iters,
@@ -101,7 +132,7 @@ fn derive_key(passphrase: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8;
         passphrase,
         &mut *key,
     );
-    key
+    Ok(key)
 }
 
 fn encrypt_secret(
@@ -118,7 +149,7 @@ fn encrypt_secret(
     rng.fill(&mut nonce_bytes)
         .map_err(|_| "CSPRNG nonce generation failed")?;
 
-    let key_bytes = derive_key(passphrase, &salt, PBKDF2_ITERATIONS);
+    let key_bytes = derive_key(passphrase, &salt, PBKDF2_ITERATIONS)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &*key_bytes)
         .map_err(|_| "initializing AEAD key failed")?;
     let sealing_key = LessSafeKey::new(unbound);
@@ -160,7 +191,7 @@ fn decrypt_secret(
         .decode(&entry.ciphertext_b64)
         .map_err(|e| format!("invalid ciphertext base64: {e}"))?;
 
-    let key_bytes = derive_key(passphrase, &salt, entry.iterations);
+    let key_bytes = derive_key(passphrase, &salt, entry.iterations)?;
     let unbound = UnboundKey::new(&CHACHA20_POLY1305, &*key_bytes)
         .map_err(|_| "initializing AEAD key failed")?;
     let opening_key = LessSafeKey::new(unbound);
@@ -178,15 +209,6 @@ fn decrypt_secret(
         })?;
     Ok(Zeroizing::new(plaintext.to_vec()))
 }
-
-#[cfg(unix)]
-fn restrict_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict_file_permissions(_path: &Path) {}
 
 pub struct LocalVault {
     config: VaultConfig,
@@ -212,18 +234,9 @@ impl LocalVault {
     }
 
     fn save_store(&self, store: &StoredVault) -> Result<(), String> {
-        if let Some(parent) = self.config.vault_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("creating vault directory: {e}"))?;
-            }
-        }
         let json =
             serde_json::to_string_pretty(store).map_err(|e| format!("serializing vault: {e}"))?;
-        std::fs::write(&self.config.vault_path, json)
-            .map_err(|e| format!("writing vault {}: {e}", self.config.vault_path.display()))?;
-        restrict_file_permissions(&self.config.vault_path);
-        Ok(())
+        private_file::write_atomic(&self.config.vault_path, json.as_bytes())
     }
 
     fn record_audit(
@@ -236,12 +249,6 @@ impl LocalVault {
         let Some(path) = &self.config.audit_log_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("creating vault audit directory: {e}"))?;
-            }
-        }
         let rec = VaultAuditRecord {
             timestamp_unix_ms: now_unix_ms(),
             key_id: key_id.to_string(),
@@ -249,15 +256,9 @@ impl LocalVault {
             destination: destination.map(str::to_string),
             action: action.to_string(),
         };
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("opening vault audit log: {e}"))?;
+        let mut f = private_file::open_append(path)?;
         let line = serde_json::to_string(&rec).map_err(|e| format!("serializing audit: {e}"))?;
-        writeln!(f, "{line}").map_err(|e| format!("writing vault audit log: {e}"))?;
-        restrict_file_permissions(path);
-        Ok(())
+        writeln!(f, "{line}").map_err(|e| format!("writing vault audit log: {e}"))
     }
 
     /// Store an AEAD-encrypted credential scoped to `scope` (domain or service name).
@@ -271,7 +272,20 @@ impl LocalVault {
         if passphrase.is_empty() {
             return Err("vault passphrase cannot be empty".into());
         }
+        validate_names(scope, key_id)?;
+        let _lock = private_file::lock_exclusive(&self.config.vault_path)?;
         let mut store = self.load_store()?;
+        // One passphrase per vault: opening any existing entry proves the
+        // caller holds it, so a typo cannot seal entries nobody can open
+        // together.
+        if let Some((stored_key, entry)) = store.entries.iter().next() {
+            let (stored_scope, stored_id) = stored_key
+                .split_once("::")
+                .ok_or_else(|| format!("malformed vault entry name {stored_key:?}"))?;
+            decrypt_secret(passphrase, stored_scope, stored_id, entry).map_err(|_| {
+                "the passphrase does not open the existing vault entries".to_string()
+            })?;
+        }
         let encrypted = encrypt_secret(passphrase, scope, key_id, secret.as_bytes())?;
         store.entries.insert(entry_key(scope, key_id), encrypted);
         self.save_store(&store)?;
@@ -287,6 +301,7 @@ impl LocalVault {
         key_id: &str,
         destination: Option<&str>,
     ) -> Result<Option<String>, String> {
+        validate_names(scope, key_id)?;
         let store = self.load_store()?;
         let Some(entry) = store.entries.get(&entry_key(scope, key_id)) else {
             return Ok(None);
@@ -300,6 +315,8 @@ impl LocalVault {
 
     /// Delete a credential from the vault.
     pub fn delete_secret(&self, scope: &str, key_id: &str) -> Result<bool, String> {
+        validate_names(scope, key_id)?;
+        let _lock = private_file::lock_exclusive(&self.config.vault_path)?;
         let mut store = self.load_store()?;
         let removed = store.entries.remove(&entry_key(scope, key_id)).is_some();
         if removed {
@@ -349,29 +366,34 @@ impl LocalVault {
 mod tests {
     use super::*;
 
-    #[test]
-    fn aead_vault_encrypts_authenticates_and_audits_without_leaking() {
-        let dir = std::env::temp_dir().join("rustscrapling_neon_aead_vault_test");
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rustscrapling-vault-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cfg = VaultConfig {
+        dir
+    }
+
+    fn vault_in(dir: &std::path::Path) -> LocalVault {
+        LocalVault::new(VaultConfig {
             vault_path: dir.join("vault.json"),
             audit_log_path: Some(dir.join("audit.jsonl")),
-            telemetry_enabled: false,
-        };
-        let vault = LocalVault::new(cfg);
-        assert!(!vault.config().telemetry_enabled);
+        })
+    }
 
+    #[test]
+    fn aead_vault_encrypts_authenticates_and_audits_without_leaking() {
+        let dir = scratch("roundtrip");
+        let vault = vault_in(&dir);
         let pass = b"strong-local-passphrase-2026";
         let secret = "sk-live-secret-token-9999";
         vault
             .set_secret(pass, "api.search.example", "api_key", secret)
             .unwrap();
 
-        // Vault file on disk must not contain plaintext secret
         let raw_disk = std::fs::read_to_string(dir.join("vault.json")).unwrap();
         assert!(!raw_disk.contains(secret));
+        assert!(raw_disk.contains("\"iterations\": 600000"), "{raw_disk}");
 
-        // Valid decryption succeeds
         let got = vault
             .get_secret(
                 pass,
@@ -381,13 +403,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(got.as_deref(), Some(secret));
-
-        // Wrong passphrase must fail AEAD authentication
         assert!(vault
             .get_secret(b"wrong-passphrase", "api.search.example", "api_key", None)
             .is_err());
-
-        // Cross-scope lookup must not return the secret
         assert_eq!(
             vault
                 .get_secret(pass, "evil.example", "api_key", None)
@@ -395,7 +413,6 @@ mod tests {
             None
         );
 
-        // Audit log must record access and never contain secret
         let audit_raw = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
         assert!(!audit_raw.contains(secret));
         let records = vault.read_audit_log().unwrap();
@@ -405,9 +422,74 @@ mod tests {
             Some("https://api.search.example/v1")
         );
 
+        assert_eq!(
+            vault.list_keys().unwrap(),
+            vec![("api.search.example".to_string(), "api_key".to_string())]
+        );
         assert!(vault
             .delete_secret("api.search.example", "api_key")
             .unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["vault.json", "audit.jsonl"] {
+                let mode = std::fs::metadata(dir.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_passphrase_cannot_join_an_existing_vault() {
+        let dir = scratch("passphrase");
+        let vault = vault_in(&dir);
+        vault.set_secret(b"first", "a.example", "k", "v").unwrap();
+        let error = vault
+            .set_secret(b"second", "b.example", "k", "v")
+            .unwrap_err();
+        assert!(error.contains("does not open"), "{error}");
+        vault.set_secret(b"first", "b.example", "k", "v").unwrap();
+        assert_eq!(vault.list_keys().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_that_would_collide_or_hide_are_refused() {
+        let dir = scratch("names");
+        let vault = vault_in(&dir);
+        for (scope, key) in [("a::b", "c"), ("", "k"), ("s", " "), ("s", "k\n")] {
+            assert!(
+                vault.set_secret(b"p", scope, key, "v").is_err(),
+                "{scope:?} {key:?}"
+            );
+        }
+        assert!(!dir.join("vault.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_cannot_lower_or_inflate_the_work_factor() {
+        let dir = scratch("iterations");
+        let vault = vault_in(&dir);
+        vault.set_secret(b"p", "a.example", "k", "v").unwrap();
+        let path = dir.join("vault.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for forged in ["1", "4294967295"] {
+            std::fs::write(
+                &path,
+                raw.replace(
+                    "\"iterations\": 600000",
+                    &format!("\"iterations\": {forged}"),
+                ),
+            )
+            .unwrap();
+            let error = vault.get_secret(b"p", "a.example", "k", None).unwrap_err();
+            assert!(error.contains("PBKDF2 iterations"), "{error}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
