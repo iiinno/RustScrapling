@@ -710,6 +710,7 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         body: upstream_page.to_vec(),
         tier: FetchTier::Http,
         protocol: None,
+        clearance: None,
     };
     // `Response.url`, `.status`, `.headers` and `.body`, then `.encoding`.
     assert_eq!(response.final_url, "http://example.com/page");

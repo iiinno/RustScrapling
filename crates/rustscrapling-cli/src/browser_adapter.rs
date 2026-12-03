@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rustscrapling_browser::{
     BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions, PageWait,
 };
+use rustscrapling_fetch::{clearance::CLEARANCE_COOKIE, Clearance};
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
     FetchTier,
@@ -593,9 +594,22 @@ impl BrowserBackend for CdpBackend {
                 hint: "Enable network capture or inspect the page".into(),
                 status: None,
             })?;
+            // Chrome launched here hands over the Cloudflare clearance it holds
+            // for the page, for the fetcher to replay over HTTP (D-049). An
+            // attached browser (`--cdp-url`) is the user's own: nothing is
+            // taken from it.
+            let clearance = if matches!(self.source, BrowserSource::Chrome(_))
+                && response.blocked.is_none()
+                && (200..300).contains(&status)
+            {
+                browser_clearance(client, &response.final_url).await
+            } else {
+                None
+            };
             // A page that is still a challenge or a refusal is returned with
             // its status; the fetch policy judges it (`content_defect`).
             Ok(FetchResponse {
+                clearance,
                 status,
                 final_url: response.final_url,
                 headers: response.headers.into_iter().collect(),
@@ -609,6 +623,20 @@ impl BrowserBackend for CdpBackend {
             })
         })
     }
+}
+
+/// The `cf_clearance` cookie `client` holds for `page_url`, with the agent of
+/// the page it was issued on. A failed read only costs the replay.
+async fn browser_clearance(client: &BrowserClient, page_url: &str) -> Option<Clearance> {
+    let cookies = client.save_cookies().await.ok()?.cookies;
+    if !cookies
+        .iter()
+        .any(|cookie| cookie.get("name").and_then(|name| name.as_str()) == Some(CLEARANCE_COOKIE))
+    {
+        return None;
+    }
+    let user_agent = client.default_page_user_agent().await.ok()??;
+    Clearance::from_cdp_cookies(&cookies, page_url, &user_agent)
 }
 
 /// Upstream `solve_cloudflare` uses the page timeout (30 s by default).

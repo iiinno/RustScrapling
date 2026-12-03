@@ -773,6 +773,20 @@ impl BrowserClient {
             .await
     }
 
+    /// `navigator.userAgent` of the default page: the agent the cookies it
+    /// collected were issued to. `None` before the first [`Self::get`].
+    pub async fn default_page_user_agent(&self) -> Result<Option<String>, BrowserError> {
+        let page = self.default_page.lock().await;
+        let Some(tab) = page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(tab
+            .evaluate("navigator.userAgent")
+            .await?
+            .as_str()
+            .map(str::to_owned))
+    }
+
     async fn get_on_default_page(
         &self,
         url: &str,

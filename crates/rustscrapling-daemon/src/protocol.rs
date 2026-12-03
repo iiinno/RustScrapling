@@ -21,6 +21,11 @@ pub struct FetchRequest {
     pub body: Option<Vec<u8>>,
     #[serde(default = "default_tier")]
     pub tier: FetchTier,
+    /// Set by the daemon when `tier` is its learned route for an `auto`
+    /// request: the acquisition policy runs its own ladder from that tier
+    /// rather than that tier alone (D-049). Never read from a client.
+    #[serde(skip)]
+    pub learned_route: bool,
 }
 
 fn default_method() -> String {
@@ -38,6 +43,7 @@ impl FetchRequest {
             headers: BTreeMap::new(),
             body: None,
             tier: FetchTier::Auto,
+            learned_route: false,
         }
     }
 }

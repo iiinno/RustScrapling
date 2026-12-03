@@ -707,3 +707,20 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `content_acceptance.rs` の `menus_and_footers_do_not_make_an_empty_app_page_look_rendered` と、`page_wait_chrome_e2e.rs` の `an_empty_main_region_is_waited_for_even_behind_long_navigation`。どちらも修正前のコードでは失敗した。
 - 互換影響: 本文が薄い JavaScript のページは、HTTP の結果を返さずにブラウザ段へ上がり、最大 8 秒待つ。
 - 戻し方: `content_text_len` を `visible_text_len` に戻し、`wait_after_load` の本文待ちを外す。
+
+## D-049 Chrome が越えた Cloudflare の clearance を、同じ UA の HTTP で再利用する（2026-12-04、`feat/clearance-reuse`）
+
+- 問題:
+  - Cloudflare のホストは challenge を一度越えた後もページごとに Chrome を開いていた（D-041）。scrapingcourse.com の challenge ページでは、daemon の2回目以降でも1件あたり約 5.8 秒かかった。
+  - #70（issue #65）は再利用の形を示したが、レビューで次の欠陥が見つかった。Chrome の UA を渡していない。Cookie をレスポンスヘッダで受け渡している。リダイレクト先のホストの Cookie を元のホストへ送る。`__cf_bm` やログイン Cookie まで取り込む。値を Debug に出す。
+- 実測: Headed の Chrome が challenge を越えた後、その `cf_clearance` と Chrome の `navigator.userAgent` を付けて HTTP クライアント（wreq）で取り直すと、200 で同じページが返った。UA を既定のままにすると 403 の challenge になった。TLS の指紋の違いはこのサイトでは拒否の理由にならなかった。
+- 決定:
+  - 起動した Chrome（`--cdp-url` で接続したブラウザは除く）が 2xx のページを読んだら、そのページに送られる `cf_clearance` だけを取り出す。発行先の UA として、同じタブの `navigator.userAgent` を一緒に持つ。Cloudflare は `cf_clearance` を Partitioned で発行するので、partition がページ自身のサイトのものは取り、別のサイトのものは取らない。
+  - 受け渡しは `FetchResponse.clearance` という型付きの欄で行う。この欄は serialize しない。Fetcher が受け取った時点で応答から外すので、呼び出し側には渡らない。値はメモリにだけ置き、ファイルにもログにも出さない。Debug 出力にも値を出さない。
+  - Auto の取得では適用できる clearance があれば最初に HTTP で再送する。Cookie の照合は RFC 6265 の domain・path・Secure と期限に従う。呼び出し側が Cookie や User-Agent を指定した要求と、GET 以外の要求には付けない。
+  - 再送が challenge、取得の失敗、またはブラウザが読んだ本文より明らかに薄いスクリプト付きのページ（描画が要るページ）だったら、clearance を捨ててラダーに戻る。一度通った clearance が断られたのは期限切れなので、捨てるだけにする。新しい clearance が最初の再送で断られたら、そのホストを1時間ブラウザだけにする。送信元の IP が変わるプロキシで、毎回の再送が無駄になるのを防ぐためである。
+  - daemon が覚えた段は、Fetcher にその段だけを指定するのでなく、その段から始める Auto として渡す（`Fetcher::fetch_from`）。これで daemon でも再送が働く。
+  - 学習した段が Headed のときは、Cloudflare を見たものとしてラダーを始める。Headed を学ぶのは Cloudflare のホストだけ（D-044）だが、これまでは Headed から始まるラダーが Headed を飛ばして失敗していた。
+- 試験: clearance の単体試験（取り出す Cookie の範囲、partition、期限、呼び出し側の指定を上書きしないこと、Debug に値が出ないこと、断られたときの扱い）。`fetch/tests/clearance_replay.rs` では、Cookie と UA を確かめる localhost のサーバーで次を確かめる。2回目から HTTP で取れること。clearance が替わったら Chrome で取り直し、その後また HTTP に戻ること。短いページも再送で取れること。描画が要るページは再送を続けないこと。public-only の guard が再送も拒むこと。実サイトでは、scratch の daemon で1回目 14.3 秒（Chrome）、2〜5回目 0.27〜0.85 秒（HTTP）だった。
+- 互換影響: 成功した応答の `tier` は Cloudflare のホストでも `http` になりうる。
+- 戻し方: `Fetcher::fetch_auto` の先頭にある `replay_clearance` の呼び出しを外す。

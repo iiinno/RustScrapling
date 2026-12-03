@@ -233,6 +233,7 @@ impl Shared {
             learned.retain(|_, record| record.expires > Instant::now());
             if let Some(tier) = learned.get(&host).map(|record| record.tier) {
                 request.tier = tier;
+                request.learned_route = true;
             }
         }
         let cached = if request.method == "GET" {
@@ -291,6 +292,7 @@ impl Shared {
             && original_tier == FetchTier::Auto
         {
             request.tier = FetchTier::Auto;
+            request.learned_route = false;
             tokio::time::sleep(self.config.site_interval).await;
             self.upstream.fetch_add(1, Ordering::Relaxed);
             result = timeout_at(deadline, self.backend.fetch(request.clone()))
