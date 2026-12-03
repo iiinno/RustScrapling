@@ -50,6 +50,22 @@ async fn serve(app_hits: Arc<AtomicUsize>) -> String {
                             ),
                         )
                     }
+                    "/turnstileapp" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        // An ordinary page that loads Turnstile in its head
+                        // (scrapingcourse.com). The source names the
+                        // Turnstile script, so it reads as an embedded
+                        // challenge; the path keeps it on this server.
+                        (
+                            "text/html",
+                            "<html><head><script src=\"/challenges.cloudflare.com/turnstile/v0/api.js\" \
+                             async defer></script></head><body><main id=root>Loading</main><script>\
+                             fetch('/data').then(r=>r.text()).then(t=>{\
+                             document.getElementById('root').textContent=t;});\
+                             </script></body></html>"
+                                .to_owned(),
+                        )
+                    }
                     "/data" => {
                         tokio::time::sleep(Duration::from_millis(1500)).await;
                         ("text/plain", "Rendered after the load: ".repeat(10))
@@ -146,6 +162,28 @@ async fn an_empty_main_region_is_waited_for_even_behind_long_navigation() {
     let browser = chrome().await;
     let response = browser
         .get(&format!("{base}/navapp"), BrowserGetOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        response.body.contains("Rendered after the load"),
+        "{}",
+        response.body
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    browser.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an explicitly configured Chrome for Testing binary"]
+async fn a_page_that_only_loads_turnstile_is_still_waited_for() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = serve(Arc::clone(&hits)).await;
+    let browser = chrome().await;
+    let response = browser
+        .get(
+            &format!("{base}/turnstileapp"),
+            BrowserGetOptions::default(),
+        )
         .await
         .unwrap();
     assert!(
