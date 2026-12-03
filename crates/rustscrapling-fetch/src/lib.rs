@@ -444,9 +444,10 @@ impl Fetcher {
             if choice != FetchTier::Http && self.browser.is_none() {
                 break;
             }
-            // A thin page was already found: a headed window is not opened to
-            // improve on it.
-            if choice == FetchTier::Headed && best_thin.is_some() {
+            // A headed window is Chrome's last try at a Cloudflare challenge
+            // (D-041, D-044). Any other failure, or a thin page already in
+            // hand, is not worth opening a window for.
+            if choice == FetchTier::Headed && (!cloudflare || best_thin.is_some()) {
                 break;
             }
             let started = Instant::now();

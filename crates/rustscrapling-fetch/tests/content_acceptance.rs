@@ -427,14 +427,17 @@ async fn a_thin_http_page_without_a_browser_is_returned_as_is() {
 #[tokio::test]
 async fn a_browser_that_cannot_start_is_named_in_the_refusal() {
     let fixture = HttpFixture::new(403, "text/html; charset=utf-8", b"refused");
+    let calls = Arc::new(AtomicUsize::new(0));
     let fetcher =
         Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(FailingBrowser {
-            calls: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::clone(&calls),
         }));
     let error = fetcher
         .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
         .await
         .expect_err("every tier failed");
+    // Not a Cloudflare challenge: no headed window after the browser failed.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     // The first refusal stays the typed answer; the browser's failure is said.
     assert_eq!(error.kind, FetchErrorKind::Blocked, "{error:?}");
     assert!(
@@ -532,4 +535,54 @@ fn an_article_about_captchas_is_not_a_bot_check() {
     );
     page.push_str("</article></body></html>");
     assert_eq!(html_defect(&page), None);
+}
+
+/// Records whether each call asked for a headed window and fails it.
+struct HeadedRecorder {
+    headed: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl BrowserBackend for HeadedRecorder {
+    fn fetch<'a>(&'a self, _url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.headed.lock().unwrap().push(headed);
+            Err(rustscrapling_fetch::FetchError {
+                kind: FetchErrorKind::Blocked,
+                message: "still refused".into(),
+                hint: String::new(),
+                status: Some(403),
+            })
+        })
+    }
+}
+
+async fn headed_calls(body: &'static [u8]) -> Vec<bool> {
+    let fixture = HttpFixture::new(403, "text/html; charset=utf-8", body);
+    let headed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fetcher =
+        Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(HeadedRecorder {
+            headed: Arc::clone(&headed),
+        }));
+    let _ = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect_err("every tier failed");
+    let calls = headed.lock().unwrap().clone();
+    calls
+}
+
+#[tokio::test]
+async fn only_a_cloudflare_challenge_opens_a_headed_window() {
+    assert_eq!(
+        headed_calls(b"<html><body>refused</body></html>").await,
+        [false]
+    );
+    assert_eq!(
+        headed_calls(
+            b"<html><head><title>Just a moment...</title></head>\
+<body>Cloudflare</body></html>"
+        )
+        .await,
+        [false, true]
+    );
 }
