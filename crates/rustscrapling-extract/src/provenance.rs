@@ -3,9 +3,10 @@
 
 use crate::{extract_dom, ExtractOptions};
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
-use rustscrapling_dom::Dom;
+use rustscrapling_dom::{Dom, NodeId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,60 +62,111 @@ pub fn deterministic_hash(bytes: &[u8]) -> String {
     sha256_digest(bytes)
 }
 
-fn find_dom_path_for_text(dom: &Dom, needle: &str) -> String {
-    let probe: String = needle.chars().take(48).collect();
-    if probe.is_empty() {
-        return "/html/body".to_string();
-    }
-    for id in dom.descendants_or_self(dom.root) {
-        let node = dom.node(id);
-        if node.is_element()
-            && matches!(
-                node.tag.as_ref(),
-                "p" | "li"
-                    | "blockquote"
-                    | "pre"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "td"
-                    | "div"
-                    | "article"
-                    | "section"
-            )
-        {
-            let text = crate::sanitize::normalize(&crate::sanitize::visible_text(dom, id));
-            if text.contains(&probe) {
-                // Prefer the most specific (deepest) block element matching the probe.
-                let has_more_specific_child = dom.children(id).iter().any(|&cid| {
-                    dom.node(cid).is_element()
-                        && crate::sanitize::normalize(&crate::sanitize::visible_text(dom, cid))
-                            .contains(&probe)
-                });
-                if !has_more_specific_child {
-                    return dom.element_path(id);
-                }
-            }
-        }
-    }
-    "/html/body".to_string()
+const BLOCK_TAGS: &[&str] = &[
+    "p",
+    "li",
+    "blockquote",
+    "pre",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "td",
+    "div",
+    "article",
+    "section",
+];
+
+/// Finds the DOM path of the block element that holds a paragraph. Each
+/// element's normalized visible text is computed once and reused across
+/// paragraphs; recomputing it per paragraph made long pages quadratic in the
+/// subtree size.
+struct BlockIndex<'d> {
+    dom: &'d Dom,
+    /// Block elements in document order.
+    blocks: Vec<NodeId>,
+    texts: HashMap<NodeId, String>,
 }
 
-fn locate_in_raw_html(raw_html: &str, block_text: &str) -> (Option<usize>, Option<usize>) {
+impl<'d> BlockIndex<'d> {
+    fn new(dom: &'d Dom) -> Self {
+        let blocks = dom
+            .descendants_or_self(dom.root)
+            .into_iter()
+            .filter(|&id| {
+                let node = dom.node(id);
+                node.is_element() && BLOCK_TAGS.contains(&node.tag.as_ref())
+            })
+            .collect();
+        Self {
+            dom,
+            blocks,
+            texts: HashMap::new(),
+        }
+    }
+
+    fn text(&mut self, id: NodeId) -> &str {
+        let dom = self.dom;
+        self.texts
+            .entry(id)
+            .or_insert_with(|| crate::sanitize::normalize(&crate::sanitize::visible_text(dom, id)))
+    }
+
+    /// The first block (in document order) whose text contains the paragraph's
+    /// first 48 characters and has no element child that also contains them.
+    fn path_for(&mut self, needle: &str) -> String {
+        let probe: String = needle.chars().take(48).collect();
+        if probe.is_empty() {
+            return "/html/body".to_string();
+        }
+        for i in 0..self.blocks.len() {
+            let id = self.blocks[i];
+            if !self.text(id).contains(&probe) {
+                continue;
+            }
+            let children: Vec<NodeId> = self
+                .dom
+                .children(id)
+                .iter()
+                .copied()
+                .filter(|&c| self.dom.node(c).is_element())
+                .collect();
+            if !children.into_iter().any(|c| self.text(c).contains(&probe)) {
+                return self.dom.element_path(id);
+            }
+        }
+        "/html/body".to_string()
+    }
+}
+
+/// Byte span of `block_text` (or, when inline markup splits it, its longest
+/// literal prefix of 48/24/12 characters) in the raw HTML. The search starts
+/// at `from`, the previous block's position, because paragraphs appear in
+/// document order; it falls back to the whole source.
+fn locate_in_raw_html(
+    raw_html: &str,
+    block_text: &str,
+    from: usize,
+) -> (Option<usize>, Option<usize>) {
     if block_text.is_empty() {
         return (None, None);
     }
-    if let Some(pos) = raw_html.find(block_text) {
+    let find = |needle: &str| {
+        raw_html
+            .get(from..)
+            .and_then(|tail| tail.find(needle))
+            .map(|pos| pos + from)
+            .or_else(|| raw_html.find(needle))
+    };
+    if let Some(pos) = find(block_text) {
         return (Some(pos), Some(block_text.len()));
     }
-    // Try progressively shorter prefixes to handle inline tags/entities inside paragraphs.
     for take_chars in [48usize, 24, 12] {
         let prefix: String = block_text.chars().take(take_chars).collect();
         if prefix.chars().count() >= 6 {
-            if let Some(pos) = raw_html.find(&prefix) {
+            if let Some(pos) = find(&prefix) {
                 return (Some(pos), Some(prefix.len()));
             }
         }
@@ -149,10 +201,21 @@ pub fn extract_with_provenance(
             .collect()
     };
 
+    let mut index = BlockIndex::new(&dom);
+    // Extracted paragraphs come from the body, so start looking there; the
+    // title or a meta description often repeats the first sentence.
+    let mut cursor = raw_html
+        .as_bytes()
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b"<body"))
+        .unwrap_or(0);
     for (idx, text) in sources.into_iter().enumerate() {
         let content_hash = sha256_digest(text.as_bytes());
-        let dom_path = find_dom_path_for_text(&dom, &text);
-        let (html_byte_offset, html_byte_len) = locate_in_raw_html(raw_html, &text);
+        let dom_path = index.path_for(&text);
+        let (html_byte_offset, html_byte_len) = locate_in_raw_html(raw_html, &text, cursor);
+        if let (Some(offset), Some(len)) = (html_byte_offset, html_byte_len) {
+            cursor = offset + len;
+        }
         blocks.push(ProvenanceBlock {
             index: idx + 1,
             text,
@@ -249,5 +312,28 @@ mod tests {
         assert!(md.contains("sha256:"));
         let jsonl = doc.to_jsonl().unwrap();
         assert_eq!(jsonl.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_repeated_sentence_is_located_after_the_previous_paragraph() {
+        // The title repeats the first paragraph; its span must be the body copy.
+        let html = "<html><head><title>Rust parses every page quickly and safely today.</title></head>\
+            <body><article><p>Rust parses every page quickly and safely today.</p>\
+            <p>A second paragraph follows the first one in document order here.</p></article></body></html>";
+        let meta = ProvenanceMeta {
+            source_url: "https://example.com/".into(),
+            fetched_at_unix_ms: 0,
+            status: 200,
+        };
+        let doc = extract_with_provenance(html, &meta, None).unwrap();
+        let body_start = html.find("<body>").unwrap();
+        for block in &doc.blocks {
+            let offset = block.html_byte_offset.unwrap();
+            assert!(offset > body_start, "{block:?}");
+            assert_eq!(
+                &html[offset..offset + block.html_byte_len.unwrap()],
+                block.text
+            );
+        }
     }
 }
