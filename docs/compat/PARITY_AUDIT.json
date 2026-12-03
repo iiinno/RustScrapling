@@ -5154,7 +5154,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 184,
+          "line": 190,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/content.rs"
         },
@@ -5535,7 +5535,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-daemon",
-          "line": 978,
+          "line": 1063,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/service.rs"
         },
@@ -5615,7 +5615,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-daemon",
-          "line": 978,
+          "line": 1063,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/service.rs"
         },
@@ -5705,7 +5705,7 @@
         },
         {
           "crate": "rustscrapling-extract",
-          "line": 92,
+          "line": 93,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-extract/src/lib.rs"
         }
@@ -6165,7 +6165,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-daemon",
-          "line": 978,
+          "line": 1063,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/service.rs"
         },
@@ -8130,7 +8130,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 184,
+          "line": 190,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/content.rs"
         },
@@ -8782,7 +8782,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-daemon",
-          "line": 978,
+          "line": 1063,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/service.rs"
         },
@@ -9841,7 +9841,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 184,
+          "line": 190,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/content.rs"
         },
@@ -10070,7 +10070,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-daemon",
-          "line": 978,
+          "line": 1063,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/service.rs"
         },

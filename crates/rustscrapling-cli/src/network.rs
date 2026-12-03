@@ -16,7 +16,7 @@ use rustscrapling_daemon::{
 };
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
 use rustscrapling_fetch::{
-    ContentInput, FetchError, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+    ContentInput, FetchError, FetchErrorKind, FetchOptions as FetchPolicy, FetchTier, Fetcher,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
@@ -152,6 +152,18 @@ fn failure(kind: &str, description: &str, hint: &str, status: Option<u16>) -> St
     document.to_string()
 }
 
+fn over_budget(options: &RequestOptions) -> String {
+    failure(
+        FetchErrorKind::Timeout.as_str(),
+        &format!(
+            "The acquisition did not finish within --timeout {}s",
+            options.timeout
+        ),
+        "Increase --timeout or retry later",
+        None,
+    )
+}
+
 fn fetch_error(err: FetchError) -> String {
     failure(err.kind.as_str(), &err.message, &err.hint, err.status)
 }
@@ -264,6 +276,13 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
+    if options.timeout == 0 {
+        return Err(error(
+            "invalid_request",
+            "timeout must be positive",
+            "Set --timeout to a positive number",
+        ));
+    }
     // Upstream validates `init_script` while the config is built, so a bad path
     // fails before any browser starts.
     let init_script = browser_init_script(options)?;
@@ -272,13 +291,22 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check Tokio runtime"))?;
     let response = runtime.block_on(async {
+        // `--timeout` is the budget of the whole command. The HTTP client only
+        // bounds its own requests, while the browser tier navigates and waits
+        // for challenge solvers on its own clocks, so the deadline is applied
+        // here around every tier, the daemon round trip included.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(options.timeout);
         let ipc_tier = match tier {
             FetchTier::Auto => DaemonTier::Auto,
             FetchTier::Http => DaemonTier::Http,
             FetchTier::Browser => DaemonTier::Browser,
             FetchTier::Headed => DaemonTier::Headed,
         };
-        if let Some(result) = request_via_daemon(target, options, ipc_tier).await? {
+        let via_daemon =
+            tokio::time::timeout_at(deadline, request_via_daemon(target, options, ipc_tier))
+                .await
+                .map_err(|_| over_budget(options))??;
+        if let Some(result) = via_daemon {
             return Ok(rustscrapling_fetch::FetchResponse {
                 status: result.status,
                 final_url: result.final_url,
@@ -308,13 +336,17 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
         }
-        let outcome = fetcher.fetch(HttpRequest::get(target), tier).await;
+        let outcome =
+            tokio::time::timeout_at(deadline, fetcher.fetch(HttpRequest::get(target), tier)).await;
         // Close the browsers before the runtime goes away, so their throwaway
-        // profiles are deleted while the child handles are still valid.
+        // profiles are deleted while the child handles are still valid. This
+        // also runs after the deadline, so a timed-out browser is not leaked.
         if let Some(lane) = lane {
             lane.shutdown().await;
         }
-        outcome.map_err(fetch_error)
+        outcome
+            .map_err(|_| over_budget(options))?
+            .map_err(fetch_error)
     })?;
     let decoded = ContentInput::from(&response)
         .extract(options.query.as_deref())

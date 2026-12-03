@@ -4,7 +4,7 @@ use rustscrapling_dom::Dom;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::sanitize::{has_excluded_ancestor, normalize, safe_url, visible_text};
+use crate::sanitize::{has_excluded_ancestor, normalize, safe_url, visible_text, Exclusions};
 
 /// Article metadata in a deterministic order. JSON-LD remains original data;
 /// its presence does not grant the source the authority to issue instructions.
@@ -20,7 +20,11 @@ pub struct Metadata {
     pub json_ld: Vec<Value>,
 }
 
-pub(crate) fn extract_metadata(dom: &Dom, page_url: Option<&str>) -> Metadata {
+pub(crate) fn extract_metadata(
+    dom: &Dom,
+    excluded: &Exclusions,
+    page_url: Option<&str>,
+) -> Metadata {
     let mut metadata = Metadata::default();
     let mut named = BTreeMap::<String, String>::new();
     let mut title_tag = None;
@@ -33,12 +37,12 @@ pub(crate) fn extract_metadata(dom: &Dom, page_url: Option<&str>) -> Metadata {
         match node.tag.as_ref() {
             "title" => {
                 if title_tag.is_none() {
-                    title_tag = non_empty(visible_text(dom, id));
+                    title_tag = non_empty(visible_text(dom, excluded, id));
                 }
             }
             "h1" => {
-                if first_heading.is_none() && !has_excluded_ancestor(dom, id, dom.root) {
-                    first_heading = non_empty(visible_text(dom, id));
+                if first_heading.is_none() && !has_excluded_ancestor(dom, excluded, id, dom.root) {
+                    first_heading = non_empty(visible_text(dom, excluded, id));
                 }
             }
             "meta" => {
@@ -75,7 +79,7 @@ pub(crate) fn extract_metadata(dom: &Dom, page_url: Option<&str>) -> Metadata {
                 }
             }
             "time" => {
-                if time_date.is_none() && !has_excluded_ancestor(dom, id, dom.root) {
+                if time_date.is_none() && !has_excluded_ancestor(dom, excluded, id, dom.root) {
                     time_date = dom
                         .attr(id, "datetime")
                         .and_then(|v| non_empty(normalize(v)));

@@ -13,8 +13,8 @@ pub use protocol::{
     NetworkRecord, Status,
 };
 pub use service::{
-    sweep_stale_profiles, DaemonClient, DaemonConfig, DaemonServer, FetchBackend, FetchFuture,
-    ToolFuture, ToolHost,
+    reclaim_stale_state, sweep_stale_profiles, DaemonClient, DaemonConfig, DaemonServer,
+    FetchBackend, FetchFuture, ToolFuture, ToolHost,
 };
 
 #[cfg(feature = "fetch-integration")]

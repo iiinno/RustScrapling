@@ -162,6 +162,12 @@ impl<'a> ContentInput<'a> {
         if is_challenge(source.as_bytes()) {
             return Some(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
         }
+        if self.is_html(&source) && is_interstitial(&source) {
+            return Some(self.failure(
+                FetchErrorKind::Blocked,
+                "Source returned a bot check instead of the page",
+            ));
+        }
         let html = self.is_html(&source);
         if html && content_text_len(&source) == 0 {
             return Some(self.empty_or_renderable(&source));
@@ -285,7 +291,7 @@ fn html_charset(body: &[u8]) -> Option<String> {
     None
 }
 
-fn has_executable_script(source: &str) -> bool {
+pub(crate) fn has_executable_script(source: &str) -> bool {
     let Ok(dom) = parse_html(source, &Html5Options::default()) else {
         return false;
     };
@@ -310,8 +316,20 @@ fn has_executable_script(source: &str) -> bool {
 /// `<head>`, `<title>`, `<script>`, `<style>` and comments do not count as
 /// content: a page that only carries a title or a script tag is not usable.
 fn content_text_len(source: &str) -> usize {
-    let bytes = source.as_bytes();
     let mut count = 0usize;
+    walk_text(source, |byte| {
+        if !byte.is_ascii_whitespace() {
+            count += 1;
+        }
+        true
+    });
+    count
+}
+
+/// Feeds the bytes of body text outside comments, `<head>`, `<script>`,
+/// `<style>`, `<title>` and tags to `visit`, until it returns `false`.
+fn walk_text(source: &str, mut visit: impl FnMut(u8) -> bool) {
+    let bytes = source.as_bytes();
     let mut index = 0usize;
     while index < bytes.len() {
         let rest = &bytes[index..];
@@ -337,14 +355,65 @@ fn content_text_len(source: &str) -> usize {
         }
         if rest[0] == b'<' {
             index += skip_tag(rest);
+            // Adjacent elements are separate words.
+            if !visit(b' ') {
+                return;
+            }
             continue;
         }
-        if !rest[0].is_ascii_whitespace() {
-            count += 1;
+        if !visit(rest[0]) {
+            return;
         }
         index += 1;
     }
-    count
+}
+
+/// An interstitial is a page whose whole body is the bot check: a short body
+/// text that asks the visitor to prove they are human. Articles that discuss
+/// CAPTCHAs are long, so only bodies under this many bytes are inspected.
+const INTERSTITIAL_MAX_TEXT: usize = 2_000;
+
+/// Prompts that bot-check pages show as their entire content. Reddit's
+/// "Prove your humanity" page arrives as a 200 with 160 KiB of scripts, so
+/// neither the status nor the Cloudflare markers in [`is_challenge`] see it.
+const INTERSTITIAL_PROMPTS: &[&str] = &[
+    "prove your humanity",
+    "verify you are human",
+    "verify that you are human",
+    "are you a robot",
+    "complete the challenge below",
+    "press & hold to confirm you are",
+    "pardon our interruption",
+    "please enable js and disable any ad blocker",
+    "request unsuccessful. incapsula incident id",
+];
+
+pub(crate) fn is_interstitial(source: &str) -> bool {
+    let mut text = Vec::with_capacity(512);
+    let mut too_long = false;
+    walk_text(source, |byte| {
+        if text.len() >= INTERSTITIAL_MAX_TEXT {
+            too_long = true;
+            return false;
+        }
+        let collapsed =
+            byte.is_ascii_whitespace() && text.last().is_none_or(|last: &u8| *last == b' ');
+        if !collapsed {
+            text.push(if byte.is_ascii_whitespace() {
+                b' '
+            } else {
+                byte.to_ascii_lowercase()
+            });
+        }
+        true
+    });
+    if too_long {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&text).replace('\u{2019}', "'");
+    INTERSTITIAL_PROMPTS
+        .iter()
+        .any(|prompt| text.contains(prompt))
 }
 
 /// Whether `bytes` begins with the tag `name` rather than a longer tag such as

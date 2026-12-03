@@ -56,11 +56,12 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
 
 /// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
-    let metadata = metadata::extract_metadata(dom, options.page_url);
-    let root = best_content_node(dom).unwrap_or(dom.root);
-    let html = sanitize::sanitized_html(dom, root, options.page_url);
+    let excluded = sanitize::Exclusions::new(dom);
+    let metadata = metadata::extract_metadata(dom, &excluded, options.page_url);
+    let root = best_content_node(dom, &excluded).unwrap_or(dom.root);
+    let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
     let markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
-    let text = sanitize::plain_text(dom, root);
+    let text = sanitize::plain_text(dom, &excluded, root);
     let headings = dom
         .descendants_or_self(root)
         .into_iter()
@@ -68,13 +69,13 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
             matches!(
                 dom.node(id).tag.as_ref(),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            ) && !sanitize::has_excluded_ancestor(dom, id, root)
+            ) && !sanitize::has_excluded_ancestor(dom, &excluded, id, root)
         })
-        .map(|id| sanitize::normalize(&sanitize::visible_text(dom, id)))
+        .map(|id| sanitize::normalize(&sanitize::visible_text(dom, &excluded, id)))
         .filter(|s| !s.is_empty())
         .collect();
     let paragraphs = rank::rank_paragraphs(
-        &collect_paragraphs(dom, root),
+        &collect_paragraphs(dom, &excluded, root),
         options.query.unwrap_or_default(),
     );
     Ok(ExtractedPage {
@@ -93,7 +94,7 @@ pub fn markdown(html: &str) -> Result<String, String> {
     Ok(extract(html, ExtractOptions::default())?.markdown)
 }
 
-fn best_content_node(dom: &Dom) -> Option<NodeId> {
+fn best_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> Option<NodeId> {
     // Compute text, hyperlink and paragraph statistics once. Rewalking every
     // candidate would grow quadratically on large category/listing pages.
     #[derive(Clone, Copy, Default)]
@@ -105,7 +106,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
     let order = dom.descendants_or_self(dom.root);
     let mut stats = vec![Stats::default(); dom.nodes.len()];
     for &id in order.iter().rev() {
-        if sanitize::excluded(dom, id) {
+        if excluded.contains(id) {
             continue;
         }
         let node = dom.node(id);
@@ -129,7 +130,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
     let mut best: Option<(NodeId, f64)> = None;
     for &id in &order {
         let node = dom.node(id);
-        if !node.is_element() || sanitize::has_excluded_ancestor(dom, id, dom.root) {
+        if !node.is_element() || sanitize::has_excluded_ancestor(dom, excluded, id, dom.root) {
             continue;
         }
         if !matches!(
@@ -196,7 +197,7 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
                     let node = dom.node(id);
                     stats[id as usize].chars * 2 >= body_stats.chars
                         && (node.tag == "main" || dom.attr(id, "role") == Some("main"))
-                        && !sanitize::has_excluded_ancestor(dom, id, dom.root)
+                        && !sanitize::has_excluded_ancestor(dom, excluded, id, dom.root)
                 })
                 .max_by_key(|&id| stats[id as usize].chars)
                 .unwrap_or(body_id);
@@ -217,24 +218,24 @@ fn best_content_node(dom: &Dom) -> Option<NodeId> {
     })
 }
 
-fn collect_paragraphs(dom: &Dom, root: NodeId) -> Vec<String> {
+fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) -> Vec<String> {
     let paragraphs: Vec<_> = dom
         .descendants_or_self(root)
         .into_iter()
         .filter(|&id| {
             matches!(dom.node(id).tag.as_ref(), "p" | "li" | "blockquote")
-                && !sanitize::has_excluded_ancestor(dom, id, root)
+                && !sanitize::has_excluded_ancestor(dom, excluded, id, root)
                 // Don't duplicate nested list items and quoted paragraphs.
                 && !dom.ancestors(id).iter().take_while(|&&a| a != root)
                     .any(|&a| matches!(dom.node(a).tag.as_ref(), "p" | "li" | "blockquote"))
         })
-        .map(|id| sanitize::normalize(&sanitize::visible_text(dom, id)))
+        .map(|id| sanitize::normalize(&sanitize::visible_text(dom, excluded, id)))
         .filter(|value| !value.is_empty())
         .collect();
     if !paragraphs.is_empty() {
         return paragraphs;
     }
-    let text = sanitize::plain_text(dom, root);
+    let text = sanitize::plain_text(dom, excluded, root);
     text.split('\n')
         .map(str::trim)
         .filter(|s| !s.is_empty())

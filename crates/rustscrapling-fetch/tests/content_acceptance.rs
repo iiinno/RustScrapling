@@ -352,3 +352,184 @@ async fn a_refused_http_page_still_reaches_the_browser_tier() {
     assert!(response.success());
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
 }
+
+/// A JavaScript page served over HTTP keeps its navigation text, so it is not
+/// empty; it is still too thin to trust while a browser can render it.
+const JS_SHELL_WITH_NAV: &[u8] =
+    b"<html><body><nav><a href=/>Quotes to Scrape</a> <a href=/login>Login</a></nav>\
+<div id=app></div><script>render()</script></body></html>";
+
+struct FailingBrowser {
+    calls: Arc<AtomicUsize>,
+}
+
+impl BrowserBackend for FailingBrowser {
+    fn fetch<'a>(&'a self, _url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(rustscrapling_fetch::FetchError {
+                kind: FetchErrorKind::Browser,
+                message:
+                    "Could not initialize CDP browser: Chrome exited before opening a CDP port"
+                        .into(),
+                hint: "check the browser".into(),
+                status: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_thin_http_page_is_rendered_by_the_browser() {
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("the rendered page must be returned");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the browser was not asked");
+    assert_eq!(response.tier, FetchTier::Browser);
+    assert_eq!(response.body, article());
+}
+
+#[tokio::test]
+async fn a_thin_http_page_survives_a_browser_that_cannot_start() {
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher =
+        Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(FailingBrowser {
+            calls: Arc::clone(&calls),
+        }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("the thin page is still better than an error");
+    // Browser only: a headed window is not opened to improve a thin page.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(response.tier, FetchTier::Http);
+    assert_eq!(response.body, JS_SHELL_WITH_NAV);
+}
+
+#[tokio::test]
+async fn a_thin_http_page_without_a_browser_is_returned_as_is() {
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let fetcher = Fetcher::new(client(), FetchOptions::default());
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("without a browser the HTTP page is the answer");
+    assert_eq!(response.tier, FetchTier::Http);
+}
+
+#[tokio::test]
+async fn a_browser_that_cannot_start_is_named_in_the_refusal() {
+    let fixture = HttpFixture::new(403, "text/html; charset=utf-8", b"refused");
+    let fetcher =
+        Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(FailingBrowser {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+    let error = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect_err("every tier failed");
+    // The first refusal stays the typed answer; the browser's failure is said.
+    assert_eq!(error.kind, FetchErrorKind::Blocked, "{error:?}");
+    assert!(
+        error.message.contains("browser tier failed (")
+            && error
+                .message
+                .contains("Chrome exited before opening a CDP port"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn an_article_behind_a_large_head_is_not_thin() {
+    // A news page ships well over 64 KiB of inline styles and scripts before
+    // its first paragraph; its article is still there over plain HTTP.
+    let mut page = String::from("<!doctype html><html><head><style>");
+    page.push_str(&".rule { color: red; }\n".repeat(4_000));
+    page.push_str("</style><script>");
+    page.push_str(&"window.__state = {\"key\": \"value\"};\n".repeat(4_000));
+    page.push_str("</script></head><body><article>");
+    page.push_str(&"<p>Article text that arrives after the heavy head.</p>".repeat(20));
+    page.push_str("</article></body></html>");
+    assert!(page.len() > 128 * 1024);
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", page.as_bytes());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("the article arrives over HTTP");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no browser for a complete page"
+    );
+    assert_eq!(response.tier, FetchTier::Http);
+}
+
+#[tokio::test]
+async fn a_short_static_page_does_not_start_a_browser() {
+    let fixture = HttpFixture::new(
+        200,
+        "text/html; charset=utf-8",
+        b"<html><body><p>Short static notice.</p></body></html>",
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let response = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect("a short page is still a page");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "rendering cannot add text without scripts"
+    );
+    assert_eq!(response.tier, FetchTier::Http);
+}
+
+fn html_defect(body: &str) -> Option<FetchErrorKind> {
+    rustscrapling_fetch::content_defect(
+        200,
+        &[("content-type".into(), "text/html; charset=utf-8".into())],
+        body.as_bytes(),
+        FetchTier::Http,
+        "https://example.test/r/rust/",
+    )
+    .map(|error| error.kind)
+}
+
+#[test]
+fn a_bot_check_served_as_200_is_a_refusal() {
+    // Reddit's interstitial: 200, ~160 KiB of scripts and a one-line prompt.
+    let mut page = String::from("<!doctype html><html><head><title>Reddit</title><script>");
+    page.push_str(&"var telemetry = 1;\n".repeat(8_000));
+    page.push_str(
+        "</script></head><body><div><h1>Prove your humanity</h1><p>We\u{2019}re committed to \
+         safety and security. But not for bots. Complete the challenge below and let us know \
+         you\u{2019}re a real person.</p></div><footer>Reddit, Inc. All rights reserved.</footer>\
+         </body></html>",
+    );
+    assert_eq!(html_defect(&page), Some(FetchErrorKind::Blocked));
+}
+
+#[test]
+fn an_article_about_captchas_is_not_a_bot_check() {
+    let mut page = String::from("<html><body><article><h1>Why sites ask: are you a robot?</h1>");
+    page.push_str(
+        &"<p>CAPTCHA prompts such as prove your humanity are studied here.</p>".repeat(60),
+    );
+    page.push_str("</article></body></html>");
+    assert_eq!(html_defect(&page), None);
+}

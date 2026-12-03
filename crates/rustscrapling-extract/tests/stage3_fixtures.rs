@@ -284,3 +284,26 @@ fn jsonld_author_cycle_or_unresolved_reference_does_not_leak_ids() {
     assert_eq!(output.metadata.title.as_deref(), Some("Cycle article"));
     assert_eq!(output.metadata.author, None);
 }
+
+/// A Tailwind grid that names its columns after the sidebar wraps the article
+/// on react.dev; the name must not drop the content it lays out.
+#[test]
+fn a_layout_grid_named_after_its_sidebar_keeps_the_article() {
+    let links = (0..60)
+        .map(|i| format!("<li><a href=\"/learn/{i}\">Chapter {i} of the guide</a></li>"))
+        .collect::<String>();
+    let prose = "Welcome to the React documentation, which explains components. ".repeat(12);
+    let html = format!(
+        "<html><body><div id=\"__next\"><div class=\"grid lg:grid-cols-sidebar-content 2xl:grid-cols-sidebar-content-toc\">\
+         <div class=\"lg:-mt-16\"><aside><nav><ul>{links}</ul></nav></aside></div>\
+         <main class=\"min-w-0\"><article><h1>Quick Start</h1><p>{prose}</p></article></main>\
+         </div></div></body></html>"
+    );
+    let page = rustscrapling_extract::extract(&html, Default::default()).unwrap();
+    assert!(page.markdown.contains("Quick Start"), "{}", page.markdown);
+    assert!(page.markdown.contains("Welcome to the React documentation"));
+    assert!(
+        !page.markdown.contains("Chapter 7 of the guide"),
+        "the sidebar leaked"
+    );
+}
