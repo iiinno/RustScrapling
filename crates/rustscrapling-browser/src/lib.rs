@@ -314,9 +314,14 @@ async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), Brow
             .await;
     } else if !wait.is_requested()
         && main_text(page).await.unwrap_or(u64::MAX) < THIN_PAGE_TEXT
-        // A challenge is short too, but waiting on it only delays the engine
-        // that can clear it.
-        && cloudflare::detect_cloudflare(&page.source().await?).is_none()
+        // An interstitial is short too, but waiting on it only delays the
+        // engine that can clear it. An embedded Turnstile is not one: a page
+        // that merely loads Turnstile in its head (scrapingcourse.com) still
+        // renders its content after the load.
+        && !matches!(
+            cloudflare::detect_cloudflare(&page.source().await?),
+            Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
+        )
     {
         // Wait for the content itself rather than for the network: Obscura
         // reports idle before an app's data request lands, and a page's

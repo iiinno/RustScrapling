@@ -768,3 +768,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - Chrome には `DBUS_SESSION_BUS_ADDRESS=disabled:` を渡し、セッションの D-Bus を使わせない。`--password-store=basic` なので D-Bus は要らない。Chrome は呼び出し元の cgroup に留まる。
 - 試験: `browser/tests/chrome_lifetime_e2e.rs`（実 Chrome、`--ignored`）。`chrome_does_not_outlive_the_thread_that_launched_it` は、client を捨てずにスレッドを終え、CDP のポートが閉じることを確かめる。`chrome_stays_in_the_cgroup_of_its_owner` は、生きたセッションバスの下で Chrome の cgroup が試験プロセスと同じことを確かめる。どちらも修正前は落ちた。browser クレートの試験は `--include-ignored` で 34 本すべて通り、終了後に残った Chrome は 0 だった。
 - 互換影響: Chrome は D-Bus を使う機能（キーリング、通知、メディアキー）を使えない。取得には使っていない。
+
+## D-054 head で Turnstile を読み込むだけのページでも、ブラウザは本文が出るまで待つ（D-048 の修正、2026-12-04、`fix/embedded-turnstile-waits-for-content`）
+
+- 問題: D-048 の本文待ちは、Cloudflare の challenge を見たページでは待たない。この判定に `detect_cloudflare` の結果をそのまま使っていたため、`<head>` で Turnstile の `api.js` を読み込むだけの通常のページ（`Embedded`）でも待ちを飛ばしていた。scrapingcourse.com の `/javascript-rendering` は、`<main>` の本文が 49 字の時点で Obscura から読まれ、商品のないシェル（markdown 115 字）が成功として返った。Cloudflare が Obscura に challenge を出さない日は、Chrome にも上がらず、毎回この結果になった。
+- 決定: 本文待ちを飛ばすのは、待機画面型の challenge（`NonInteractive`・`Managed`・`Interactive`）を見たときだけにする。`Embedded` のページは通常のページとして本文を待つ。
+- 試験: `browser/tests/page_wait_chrome_e2e.rs` の `a_page_that_only_loads_turnstile_is_still_waited_for`。修正前は落ちた。実サイトでは、修正後の `auto` が Obscura だけで markdown 2,495 字を 5〜7 秒で取れた（修正前は 115 字、約 2 秒）。
+- 互換影響: Turnstile を読み込む薄いページは、最大 8 秒の本文待ちが入る。
