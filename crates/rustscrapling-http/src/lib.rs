@@ -780,6 +780,11 @@ impl HttpClient {
         self.request(HttpRequest::get(url)).await
     }
 
+    /// The [`HttpOptions`] this client was built with.
+    pub fn options(&self) -> &HttpOptions {
+        &self.options
+    }
+
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         // A client that must refuse internal destinations validates every hop,
         // so it has to walk redirects itself even when only the first request is

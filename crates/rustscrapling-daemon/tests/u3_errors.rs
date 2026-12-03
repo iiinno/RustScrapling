@@ -3,6 +3,7 @@ use rustscrapling_daemon::{
     FetchResult, FetchTier,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,8 +51,10 @@ async fn after_learning(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "rustscrapling-u3-daemon-{}-{stamp}",
+        "rustscrapling-u3-daemon-{}-{seq}-{stamp}",
         std::process::id()
     ));
     #[cfg(unix)]

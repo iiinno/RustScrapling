@@ -75,7 +75,7 @@ fn cached_default_plugins() -> Option<&'static rustscrapling_fetch::PluginRegist
         .get_or_init(|| {
             rustscrapling_fetch::PluginRegistry::discover_default()
                 .ok()
-                .filter(|reg| !reg.is_empty())
+                .filter(|reg| reg.has_entries())
         })
         .as_ref()
 }

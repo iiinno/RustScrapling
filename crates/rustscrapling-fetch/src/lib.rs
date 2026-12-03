@@ -590,6 +590,10 @@ impl Fetcher {
         }
         Ok(response)
     }
+    /// The underlying HTTP client options used by this fetcher.
+    pub fn http_options(&self) -> &rustscrapling_http::HttpOptions {
+        self.http.options()
+    }
 }
 
 /// Keep the first failure as the typed answer and describe the later ones.
