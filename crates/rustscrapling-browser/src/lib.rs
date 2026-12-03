@@ -610,6 +610,11 @@ impl BrowserClient {
         self.connection.is_closed()
     }
 
+    /// Process id of a browser this client launched (none when attached).
+    pub fn process_id(&self) -> Option<u32> {
+        self.owned_child.as_ref().and_then(Child::id)
+    }
+
     /// Browser-level DevTools WebSocket, suitable for attaching a second client.
     pub fn cdp_endpoint(&self) -> &str {
         &self.endpoint

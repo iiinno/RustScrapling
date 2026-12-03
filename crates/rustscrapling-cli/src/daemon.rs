@@ -193,6 +193,8 @@ async fn start(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     Err(json!({"schema_version":1,"error":{"kind":"timeout","message":"Daemon did not become ready","hint":"Check daemon status and state directory permissions"}}).to_string())
 }
 
+const DAEMON_BROWSER_POOL: usize = 3;
+
 async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let mut options = HttpOptions {
         direct,
@@ -201,6 +203,9 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     crate::policy::guard_http(&mut options);
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
+    // The daemon serves overlapping requests: three browsers per engine run
+    // them in parallel instead of in a queue (#41).
+    crate::browser_adapter::set_default_pool_size(DAEMON_BROWSER_POOL);
     if let Some(browser) = BrowserLane::open(None, None, None, None, None) {
         fetcher = fetcher.with_browser(browser.backend());
     }
