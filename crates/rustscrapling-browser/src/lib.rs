@@ -343,7 +343,6 @@ async fn visible_text(page: &BrowserPage) -> Option<u64> {
         .as_u64()
 }
 
-
 impl BrowserClient {
     /// Launch Chrome/Chrome for Testing with a private ephemeral profile and
     /// a random loopback CDP port. No shared personal browser profiles.

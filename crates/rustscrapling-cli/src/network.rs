@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::browser_adapter::{BrowserLane, BrowserWaitPolicy};
+use crate::browser_adapter::BrowserLane;
 use crate::daemon;
 use clap::{Args, ValueEnum};
 
@@ -357,7 +357,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let mut fetcher = Fetcher::new(client, FetchPolicy::default());
         // Obscura is the default browser and Chrome the fallback; an explicit
         // engine flag pins the run to that engine alone.
-        let wait_policy = BrowserWaitPolicy {
+        let wait_policy = rustscrapling_browser::PageWait {
             network_idle: options.network_idle,
             wait_ms: options.wait,
             wait_selector: options.wait_selector.clone(),

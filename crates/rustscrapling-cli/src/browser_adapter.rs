@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustscrapling_browser::{
-    BrowserAction, BrowserClient, BrowserGetOptions, ElementState, InitScript, LaunchOptions,
-    LoadState, ObscuraOptions,
+    BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions, PageWait,
 };
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
@@ -113,36 +112,16 @@ fn lane_for(
 ///
 /// The ladder decision itself lives in `rustscrapling-fetch`; this type only
 /// owns the launched engines so a command can close them inside its runtime.
-/// Post-navigation rendering wait policy for browser fetches (`--network-idle`,
-/// `--wait`, `--wait-selector`). Even with all fields off/None, a thin 2xx HTML
-/// shell (< 120 visible chars) automatically waits best-effort for network idle
-/// so JS-rendered SPAs can hydrate before returning.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BrowserWaitPolicy {
-    pub network_idle: bool,
-    pub wait_ms: Option<u64>,
-    pub wait_selector: Option<String>,
-}
-
-impl BrowserWaitPolicy {
-    pub fn is_explicit(&self) -> bool {
-        self.network_idle || self.wait_ms.is_some() || self.wait_selector.is_some()
-    }
-}
-
-/// Bounded best-effort network-idle wait (8 s) so pages with persistent
-/// analytics/websockets never consume the full 30 s fetch deadline.
-const NETWORK_IDLE_WAIT_MS: f64 = 8_000.0;
-const WAIT_SELECTOR_TIMEOUT_MS: f64 = 10_000.0;
-const MIN_HYDRATED_HTML_TEXT: usize = 120;
-
 pub struct BrowserLane {
     backend: Arc<dyn BrowserBackend>,
     launched: Vec<Arc<CdpBackend>>,
 }
 
 impl BrowserLane {
-    /// Build the configured browsers with the default wait policy.
+    /// Build the configured browsers. `None` means the deployment has no
+    /// browser at all; callers keep their typed "browser unavailable" error.
+    /// `init_script` is the already-validated upstream `init_script`: every
+    /// page either engine opens runs it before the page's own scripts.
     pub fn open(
         chrome_path: Option<PathBuf>,
         obscura_path: Option<PathBuf>,
@@ -156,18 +135,19 @@ impl BrowserLane {
             endpoint,
             proxy,
             init_script,
-            BrowserWaitPolicy::default(),
+            PageWait::default(),
         )
     }
 
-    /// Build the configured browsers with an explicit [`BrowserWaitPolicy`].
+    /// [`Self::open`] with upstream's post-load waits (`--network-idle`,
+    /// `--wait`, `--wait-selector`) applied to every page either engine reads.
     pub fn open_with_wait(
         chrome_path: Option<PathBuf>,
         obscura_path: Option<PathBuf>,
         endpoint: Option<String>,
         proxy: Option<String>,
         init_script: Option<InitScript>,
-        wait: BrowserWaitPolicy,
+        wait: PageWait,
     ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
         let primary = CdpBackend::with_source(
@@ -214,7 +194,8 @@ pub struct CdpBackend {
     proxy: Option<String>,
     /// Upstream `init_script`, applied to every page either engine opens.
     init_script: Option<InitScript>,
-    wait: BrowserWaitPolicy,
+    /// Upstream post-load waits for every page this engine reads.
+    wait: PageWait,
     headless: Mutex<Option<BrowserClient>>,
     headed: Mutex<Option<BrowserClient>>,
 }
@@ -224,7 +205,7 @@ impl CdpBackend {
         source: BrowserSource,
         proxy: Option<String>,
         init_script: Option<InitScript>,
-        wait: BrowserWaitPolicy,
+        wait: PageWait,
     ) -> Arc<Self> {
         Arc::new(Self {
             source,
@@ -368,6 +349,7 @@ impl CdpBackend {
             settings,
             referrer: Some("https://www.google.com/".into()),
             max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
+            wait: self.wait.clone(),
         }
     }
 }
@@ -378,35 +360,27 @@ impl BrowserBackend for CdpBackend {
             let browser = self.ensure_browser(headed).await?;
             let client = browser.as_ref().expect("initialized browser");
             let options = self.get_options(headed);
-            let fetched = if self.wait.is_explicit() {
-                fetch_with_wait_policy(client, url, &options, &self.wait).await
-            } else {
-                match self.source {
-                    // Obscura cannot clear a Cloudflare challenge; its page goes
-                    // back as it is, and the ladder sends a challenge to Chrome.
-                    BrowserSource::Obscura(_) => client.get(url, options.clone()).await,
-                    // Chrome clears the challenge on the same navigation, as
-                    // upstream `solve_cloudflare` does (D-041).
-                    BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => {
-                        client
-                            .get_solving_cloudflare(
-                                url,
-                                options.clone(),
-                                CLOUDFLARE_SOLVE_TIMEOUT_MS,
-                            )
-                            .await
-                    }
+            let fetched = match self.source {
+                // Obscura cannot clear a Cloudflare challenge; its page goes
+                // back as it is, and the ladder sends a challenge to Chrome.
+                BrowserSource::Obscura(_) => client.get(url, options).await,
+                // Chrome clears the challenge on the same navigation, as
+                // upstream `solve_cloudflare` does (D-041).
+                BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => {
+                    client
+                        .get_solving_cloudflare(url, options, CLOUDFLARE_SOLVE_TIMEOUT_MS)
+                        .await
                 }
-                .map_err(|error| match error {
-                    rustscrapling_browser::BrowserError::Blocked(message) => FetchError {
-                        kind: FetchErrorKind::Blocked,
-                        message,
-                        hint: "Site challenge remains unresolved; verify manually".into(),
-                        status: None,
-                    },
-                    other => failed(&format!("CDP navigation failed: {other}")),
-                })
-            };
+            }
+            .map_err(|error| match error {
+                rustscrapling_browser::BrowserError::Blocked(message) => FetchError {
+                    kind: FetchErrorKind::Blocked,
+                    message,
+                    hint: "Site challenge remains unresolved; verify manually".into(),
+                    status: None,
+                },
+                other => failed(&format!("CDP navigation failed: {other}")),
+            });
             // The guard refused a destination this page reached for (a
             // redirect hop, a subresource, a script's request): the fetch is
             // refused as a whole, as the MCP server does (D-027).
@@ -417,38 +391,7 @@ impl BrowserBackend for CdpBackend {
                     refused.join(", ")
                 )));
             }
-            let mut response = fetched?;
-            // Automatic JS hydration guard: when a 2xx non-blocked page arrives
-            // as a thin HTML shell (< 120 visible chars) with no explicit wait
-            // flags, wait best-effort for network idle so SPA frameworks finish
-            // rendering before returning.
-            if !self.wait.is_explicit()
-                && response.blocked.is_none()
-                && response.status.is_some_and(|s| (200..300).contains(&s))
-                && is_thin_html_shell(&response.body)
-            {
-                let auto_wait = BrowserWaitPolicy {
-                    network_idle: true,
-                    wait_ms: None,
-                    wait_selector: None,
-                };
-                let hydrated = fetch_with_wait_policy(client, url, &options, &auto_wait).await;
-                let refused = client.take_blocked_destinations();
-                if !refused.is_empty() {
-                    return Err(public_only_refusal(&format!(
-                        "refused internal destinations: {}",
-                        refused.join(", ")
-                    )));
-                }
-                if let Ok(hydrated) = hydrated {
-                    if hydrated.blocked.is_none()
-                        && visible_html_text_len(&hydrated.body)
-                            > visible_html_text_len(&response.body)
-                    {
-                        response = hydrated;
-                    }
-                }
-            }
+            let response = fetched?;
             let status = response.status.ok_or_else(|| FetchError {
                 kind: FetchErrorKind::Transport,
                 message: "CDP did not supply an HTTP status for this navigation".into(),
@@ -475,193 +418,6 @@ impl BrowserBackend for CdpBackend {
 
 /// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
 const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
-
-/// Navigate on a dedicated page and apply the requested post-load wait steps
-/// (`network_idle`, `wait_selector`, `wait_ms`) before reading the DOM source.
-async fn fetch_with_wait_policy(
-    client: &BrowserClient,
-    url: &str,
-    options: &BrowserGetOptions,
-    wait: &BrowserWaitPolicy,
-) -> Result<rustscrapling_browser::BrowserResponse, FetchError> {
-    let page = client
-        .open_page(options.capture_network)
-        .await
-        .map_err(|e| failed(&format!("CDP could not open a page: {e}")))?;
-    let outcome = async {
-        if let Some(settings) = &options.settings {
-            page.apply_settings(settings)
-                .await
-                .map_err(|e| failed(&format!("CDP settings failed: {e}")))?;
-        }
-        page.set_max_recorded_requests(options.max_recorded_requests)
-            .await
-            .map_err(|e| failed(&format!("CDP network config failed: {e}")))?;
-        page.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
-            .await
-            .map_err(|e| failed(&format!("CDP navigation failed: {e}")))?;
-        if wait.network_idle {
-            // Best-effort network idle, matching upstream StealthyFetcher: a
-            // page with long-lived polling/analytics still returns its DOM.
-            let _ = page
-                .run_actions(
-                    &[BrowserAction::WaitLoad {
-                        state: LoadState::NetworkIdle,
-                        timeout_ms: NETWORK_IDLE_WAIT_MS,
-                    }],
-                    false,
-                )
-                .await;
-        }
-        if let Some(selector) = &wait.wait_selector {
-            page.run_actions(
-                &[BrowserAction::WaitElement {
-                    target: selector.clone(),
-                    state: ElementState::Visible,
-                    timeout_ms: WAIT_SELECTOR_TIMEOUT_MS,
-                }],
-                false,
-            )
-            .await
-            .map_err(|e| FetchError {
-                kind: FetchErrorKind::Timeout,
-                message: format!("Timed out waiting for selector `{selector}`: {e}"),
-                hint: "Check --wait-selector or increase --timeout".into(),
-                status: None,
-            })?;
-        }
-        if let Some(ms) = wait.wait_ms.filter(|&ms| ms > 0) {
-            let _ = page
-                .run_actions(
-                    &[BrowserAction::WaitTime {
-                        milliseconds: ms as f64,
-                    }],
-                    false,
-                )
-                .await;
-        }
-        let body = page
-            .source()
-            .await
-            .map_err(|e| failed(&format!("CDP could not read page source: {e}")))?;
-        let final_url = page.current_url().await.unwrap_or_else(|_| url.to_owned());
-        let network = if options.capture_network {
-            page.take_network().await
-        } else {
-            Vec::new()
-        };
-        let doc = network
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.resource_type.as_deref() == Some("Document") && entry.url == final_url
-            })
-            .or_else(|| {
-                network
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.resource_type.as_deref() == Some("Document"))
-            })
-            .or_else(|| network.iter().rev().find(|entry| entry.url == final_url))
-            .or_else(|| network.last());
-        let status = doc.and_then(|entry| entry.status);
-        let headers = doc.map(|entry| entry.headers.clone()).unwrap_or_default();
-        let blocked = rustscrapling_browser::detect_block(&body, status, &headers);
-        Ok(rustscrapling_browser::BrowserResponse {
-            status,
-            final_url,
-            body,
-            headers,
-            blocked,
-            network,
-        })
-    }
-    .await;
-    let _ = page.close().await;
-    outcome
-}
-
-fn visible_html_text_len(body: &str) -> usize {
-    let mut visible = 0usize;
-    let mut in_tag = false;
-    let mut in_ignored: Option<&'static str> = None;
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(end_tag) = in_ignored {
-            if bytes[i..].len() >= end_tag.len()
-                && bytes[i..i + end_tag.len()].eq_ignore_ascii_case(end_tag.as_bytes())
-            {
-                i += end_tag.len();
-                in_ignored = None;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if !in_tag && bytes[i] == b'<' {
-            if bytes[i..].starts_with(b"<!--") {
-                if let Some(end) = body[i + 4..].find("-->") {
-                    i += 4 + end + 3;
-                    continue;
-                }
-                break;
-            }
-            let rest = &bytes[i + 1..];
-            for (open, close) in [
-                ("script", "</script>"),
-                ("style", "</style>"),
-                ("noscript", "</noscript>"),
-            ] {
-                if rest.len() >= open.len()
-                    && rest[..open.len()].eq_ignore_ascii_case(open.as_bytes())
-                    && rest
-                        .get(open.len())
-                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-                {
-                    if let Some(gt) = body[i..].find('>') {
-                        i += gt + 1;
-                        in_ignored = Some(close);
-                    } else {
-                        i = bytes.len();
-                    }
-                    break;
-                }
-            }
-            if in_ignored.is_some() {
-                continue;
-            }
-            in_tag = true;
-            i += 1;
-            continue;
-        }
-        if in_tag {
-            if bytes[i] == b'>' {
-                in_tag = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(ch) = body[i..].chars().next() {
-            if !ch.is_whitespace() {
-                visible += 1;
-            }
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    visible
-}
-
-fn is_thin_html_shell(body: &str) -> bool {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let looks_html = trimmed.contains('<') && trimmed.contains('>');
-    looks_html && visible_html_text_len(trimmed) < MIN_HYDRATED_HTML_TEXT
-}
 
 fn obscura_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {
@@ -763,35 +519,5 @@ mod tests {
         assert_eq!(single.primary.label(), "chrome");
         assert!(single.fallback.is_none());
         assert!(lane_for(None, None, None, None, None).is_none());
-    }
-
-    #[test]
-    fn wait_policy_explicit_detection_and_thin_shell_check() {
-        assert!(!BrowserWaitPolicy::default().is_explicit());
-        assert!(BrowserWaitPolicy {
-            network_idle: true,
-            ..Default::default()
-        }
-        .is_explicit());
-        assert!(BrowserWaitPolicy {
-            wait_ms: Some(500),
-            ..Default::default()
-        }
-        .is_explicit());
-        assert!(BrowserWaitPolicy {
-            wait_selector: Some("#content".into()),
-            ..Default::default()
-        }
-        .is_explicit());
-
-        assert!(is_thin_html_shell(
-            "<html><head><script>window.__DATA__ = 'long payload ignored as visible text 1234567890 1234567890 1234567890';</script></head><body><div id='root'>Loading...</div></body></html>"
-        ));
-        assert!(!is_thin_html_shell(r#"{"status":"ok"}"#));
-        let hydrated = format!(
-            "<html><body><main>{}</main></body></html>",
-            "Rendered JavaScript article content. ".repeat(10)
-        );
-        assert!(!is_thin_html_shell(&hydrated));
     }
 }
