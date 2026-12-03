@@ -2722,7 +2722,8 @@ async fn read_debugging_endpoint(
     child: &mut Child,
 ) -> Result<String, BrowserError> {
     let path = profile.join("DevToolsActivePort");
-    for attempt in 0..130 {
+    let started = std::time::Instant::now();
+    for attempt in 0.. {
         if let Ok(contents) = tokio::fs::read_to_string(&path).await {
             let mut lines = contents.lines();
             if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
@@ -2740,10 +2741,22 @@ async fn read_debugging_endpoint(
                 "Chrome exited before opening a CDP port".into(),
             ));
         }
+        if started.elapsed() >= CHROME_STARTUP_TIMEOUT {
+            break;
+        }
         sleep(startup_poll_interval(attempt)).await;
     }
-    Err(BrowserError::Timeout("Chrome DevToolsActivePort".into()))
+    Err(BrowserError::Timeout(format!(
+        "Chrome DevToolsActivePort after {:.1} s",
+        started.elapsed().as_secs_f64()
+    )))
 }
+
+/// How long a launched Chrome may take to write `DevToolsActivePort`:
+/// Playwright's launch `timeout` default, 30 s. The former budget of 130 polls
+/// (about 12.75 s) was shorter, and on a cold CI runner Chrome was still
+/// starting — logging to stderr — when it ran out (issue #49).
+const CHROME_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 mod cdp_endpoint_tests {
