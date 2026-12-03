@@ -7,11 +7,15 @@ Python Scrapling under identical local server conditions.
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import http.server
 import json
 import os
 import pathlib
+import platform
 import re
+import sys
 import socketserver
 import statistics
 import subprocess
@@ -554,12 +558,71 @@ def percentile(vals: list[float], p: float) -> float:
     return s[idx]
 
 
+def _git(repo: pathlib.Path, *args: str) -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _sha256(path: str | None) -> str | None:
+    if not path:
+        return None
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def _version(cmd: list[str]) -> str | None:
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (out.stdout or out.stderr).strip() or None
+
+
+def run_metadata(args: argparse.Namespace, rust_bin: str, pre_bin: str | None, py_bin: str | None, upstream_repo: str | None) -> dict[str, Any]:
+    """Everything needed to tie a result file to the code and machine that produced it.
+
+    A number without its commit, binary hash and upstream pin cannot be
+    reproduced or compared, so every output carries this block.
+    """
+    status = _git(ROOT, "status", "--porcelain")
+    return {
+        "schema_version": 1,
+        "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "repo_commit": _git(ROOT, "rev-parse", "HEAD"),
+        "repo_dirty": bool(status) if status is not None else None,
+        "rust_bin": {"path": rust_bin, "sha256": _sha256(rust_bin), "version": _version([rust_bin, "--version"])},
+        "pre_pr9_bin": (
+            {"path": pre_bin, "sha256": _sha256(pre_bin), "version": _version([pre_bin, "--version"])} if pre_bin else None
+        ),
+        "upstream": (
+            {"repo_commit": _git(pathlib.Path(upstream_repo), "rev-parse", "HEAD"), "python": _version([py_bin, "--version"])}
+            if py_bin and upstream_repo
+            else None
+        ),
+        "host": {
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "python": sys.version.split()[0],
+        },
+        "args": {"trials": args.trials, "crawl_pages": args.crawl_pages},
+        "targets": "localhost fixtures served by this script (not live sites)",
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="RustScrapling Phase 0 Benchmark Suite")
     ap.add_argument("--rust-bin", default=str(ROOT / "target" / "release" / "rustscrapling"))
     ap.add_argument("--pre-pr9-bin", default="")
-    ap.add_argument("--upstream-repo", default="/home/spark/scrapling-upstream")
-    ap.add_argument("--upstream-python", default="/home/spark/scrapling-venv/bin/python")
+    ap.add_argument("--upstream-repo", default="", help="checkout of D4Vinci/Scrapling at the pinned SHA")
+    ap.add_argument("--upstream-python", default="", help="python with Scrapling's dependencies installed")
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--crawl-pages", type=int, default=150)
     ap.add_argument("--out-dir", default=str(RESULTS_DIR))
@@ -568,10 +631,21 @@ def main() -> None:
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    rust_bin = args.rust_bin if pathlib.Path(args.rust_bin).exists() else None
-    pre_bin = args.pre_pr9_bin if args.pre_pr9_bin and pathlib.Path(args.pre_pr9_bin).exists() else None
-    py_bin = args.upstream_python if pathlib.Path(args.upstream_python).exists() else None
-    upstream_repo = args.upstream_repo if pathlib.Path(args.upstream_repo).exists() else None
+    # A missing binary or upstream must stop the run or be said out loud: a
+    # report that silently drops an engine reads like a complete comparison.
+    if not pathlib.Path(args.rust_bin).is_file():
+        sys.exit(f"--rust-bin {args.rust_bin} does not exist; build it with `cargo build --release --locked -p rustscrapling-cli`")
+    rust_bin = args.rust_bin
+    if args.pre_pr9_bin and not pathlib.Path(args.pre_pr9_bin).is_file():
+        sys.exit(f"--pre-pr9-bin {args.pre_pr9_bin} does not exist")
+    pre_bin = args.pre_pr9_bin or None
+    py_bin = args.upstream_python if args.upstream_python and pathlib.Path(args.upstream_python).exists() else None
+    upstream_repo = args.upstream_repo if args.upstream_repo and pathlib.Path(args.upstream_repo).exists() else None
+    if (args.upstream_python or args.upstream_repo) and not (py_bin and upstream_repo):
+        sys.exit("--upstream-repo and --upstream-python must both exist to compare with Python Scrapling")
+    if not (py_bin and upstream_repo):
+        print("warning: no --upstream-repo/--upstream-python; the report has no Python Scrapling column", file=sys.stderr)
+    metadata = run_metadata(args, rust_bin, pre_bin, py_bin, upstream_repo)
 
     targets = make_targets()
     srv = start_bench_server(targets, crawl_pages=args.crawl_pages)
@@ -635,10 +709,23 @@ def main() -> None:
             "crawl_150": crawl_summary.get(eng, {}),
         }
 
-    (out_dir / "phase0_raw.json").write_text(json.dumps(raw_trials, indent=2, ensure_ascii=False), encoding="utf-8")
-    (out_dir / "phase0_summary.json").write_text(json.dumps(engine_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_dir / "phase0_raw.json").write_text(
+        json.dumps({"metadata": metadata, "trials": raw_trials}, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    (out_dir / "phase0_summary.json").write_text(
+        json.dumps({"metadata": metadata, "engines": engine_summary}, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
 
-    lines = ["# RustScrapling Phase 0 Benchmark Report\n", "## 1. 取得成功率・レイテンシ・資源・成功1ページあたりコスト\n"]
+    lines = ["# RustScrapling Phase 0 Benchmark Report\n", "## 0. 計測条件\n"]
+    lines.append(f"- コミット: `{metadata['repo_commit']}`(未コミットの変更: {metadata['repo_dirty']})")
+    lines.append(f"- Rust バイナリ: `{metadata['rust_bin']['sha256']}`({metadata['rust_bin']['version']})")
+    if metadata["upstream"]:
+        lines.append(f"- 本家 Scrapling: `{metadata['upstream']['repo_commit']}`({metadata['upstream']['python']})")
+    else:
+        lines.append("- 本家 Scrapling: 比較なし")
+    lines.append(f"- 環境: {metadata['host']['platform']}、CPU {metadata['host']['cpu_count']}、{metadata['generated_at_utc']}")
+    lines.append(f"- 対象: {metadata['targets']}\n")
+    lines.append("## 1. 取得成功率・レイテンシ・資源・成功1ページあたりコスト\n")
     lines.append("| エンジン | 成功率 (成功/試行) | p50 (ms) | p95 (ms) | 平均CPU (ms) | ピークRSS (MiB) | 成功1ページあたりコスト |")
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for eng, s in engine_summary.items():

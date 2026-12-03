@@ -17,7 +17,13 @@
 
 ## 1 コマンド再実行手順
 ```bash
-cargo build --release -p rustscrapling-cli
-python3 bench/phase0_suite.py --trials 3 --crawl-pages 150
+cargo build --release --locked -p rustscrapling-cli
+python3 bench/phase0_suite.py --trials 3 --crawl-pages 150 \
+  --upstream-repo /path/to/Scrapling --upstream-python /path/to/venv/bin/python
 ```
 出力は `bench/results/phase0_raw.json`、`bench/results/phase0_summary.json`、`bench/results/phase0_report.md` に生成されます。
+本家と比べないときは `--upstream-*` を省きます。その場合、報告には「比較なし」と書かれます。
+
+各出力には計測条件(`metadata`)を書き込みます。内容は、計測したコミットと未コミットの変更の有無、バイナリの sha256 と版、本家のコミット、OS・CPU 数、日時、試行数です。
+計測条件の分からない数値は比べようがないため、`phase0_*` の結果はリポジトリに置きません(`.gitignore` 対象)。
+数値を PR や文書で引くときは、生成した `phase0_summary.json` の `metadata` も一緒に示してください。
