@@ -742,7 +742,9 @@ mod markdown_cleanup_tests {
         "#;
         let page = extract(html, ExtractOptions::default()).expect("extract");
         assert!(
-            !page.markdown.contains("camo.githubusercontent.com/0123456789"),
+            !page
+                .markdown
+                .contains("camo.githubusercontent.com/0123456789"),
             "camo badge URL leaked into markdown:\n{}",
             page.markdown
         );

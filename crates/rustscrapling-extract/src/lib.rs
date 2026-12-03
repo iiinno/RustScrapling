@@ -47,6 +47,7 @@ pub struct ExtractedPage {
     pub markdown: String,
     pub text: String,
     pub headings: Vec<String>,
+    /// In document order without a query, decreasing relevance with one.
     pub paragraphs: Vec<RankedParagraph>,
     pub stats: ExtractionStats,
 }
@@ -57,6 +58,7 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
     extract_dom(&dom, options)
 }
 
+/// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
     let excluded = sanitize::Exclusions::new(dom);
     let metadata =
@@ -93,7 +95,8 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
     })
 }
 
-/// Convert the main article content to Markdown (omitting page chrome).
+/// Convert the main article content to Markdown, with the same exclusions as
+/// [`extract`]. Unlike converting a whole page, this omits page chrome.
 pub fn markdown(html: &str) -> Result<String, String> {
     Ok(extract(html, ExtractOptions::default())?.markdown)
 }
@@ -292,6 +295,7 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
         stats: build_stats(page_chars, extracted_chars, false),
     }
 }
+
 fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) -> Vec<String> {
     let paragraphs: Vec<_> = dom
         .descendants_or_self(root)
