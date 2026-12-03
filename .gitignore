@@ -4,3 +4,6 @@ oracle/.venv/
 oracle/scrapling-src/
 *.db
 !fixtures/*.db
+
+# Phase 0 の結果は計測条件ごとに変わるため、生成物をコミットしない
+bench/results/phase0_*
