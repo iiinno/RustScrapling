@@ -97,7 +97,7 @@ Plan 7.1節の表が正本。実装が進んだコマンドからここへ実装
 
 ## 6. v2 拡張機能と Firecrawl `/scrape` 互換アダプタ
 
-- **Firecrawl v1 `/scrape` 互換アダプタ (`rustscrapling scrape <URL>`)**: `success`, `data.markdown`, `data.html`, `data.metadata.{title, description, author, sourceURL, statusCode}` を返す薄い互換 JSON アダプタを提供します（`--only-main-content`, `--direct`, `--timeout` 対応）。
+- **Firecrawl v1 `/scrape` 互換アダプタ (`rustscrapling scrape <URL>`)**: `success`, `data.markdown`, `data.html`, `data.metadata.{title, description, author, language, sourceURL, statusCode}` を返す薄い互換 JSON アダプタを提供します（`--only-main-content`, `--direct`, `--timeout` 対応）。
 - **エージェント向けスキル出力 (`rustscrapling skills get`)**: 実行バイナリのバージョンに一致した `SKILL.md` を標準出力へ出力します。
 - **来歴・WARC 決定的リプレイ**: `crawl --warc <file.warc[.gz]>` / `research --warc` で ISO 28500 WARC/1.1（`WARC-Record-ID`, `WARC-Block-Digest`, `WARC-Payload-Digest` 付き）を保存し、`rustscrapling replay` で決定論的に再現できます。
 - **校正済み Adaptive 再特定**: `relocate --report --min-confidence <0..1> --audit-log <JSONL>` および `select --adaptive --min-confidence` により、低確信度候補を明示的に棄権（`abstained`）できます。

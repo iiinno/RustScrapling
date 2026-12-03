@@ -7,6 +7,7 @@ fn article_and_metadata_fixture() {
     let options = ExtractOptions {
         page_url: Some("https://news.example/entry/123"),
         query: None,
+        content_language: None,
     };
     let output = extract(source, options).unwrap();
     assert_eq!(
@@ -75,6 +76,7 @@ fn malicious_markup_is_inert_and_hidden_instructions_are_removed() {
         ExtractOptions {
             page_url: Some("https://safe.example/article"),
             query: None,
+            content_language: None,
         },
     )
     .unwrap();
@@ -127,6 +129,7 @@ fn jsonld_graph_and_technical_markdown_fixture() {
         ExtractOptions {
             page_url: Some("https://docs.example/docs/"),
             query: Some("search terms relevance"),
+            content_language: None,
         },
     )
     .unwrap();
@@ -164,6 +167,7 @@ fn credential_bearing_urls_are_not_emitted_in_article_or_canonical_metadata() {
         ExtractOptions {
             page_url: Some("https://news.example/source"),
             query: None,
+            content_language: None,
         },
     )
     .unwrap();
@@ -185,6 +189,7 @@ fn credential_bearing_urls_are_not_emitted_in_article_or_canonical_metadata() {
         ExtractOptions {
             page_url: Some("https://name:password@news.example/source"),
             query: None,
+            content_language: None,
         },
     )
     .unwrap();
@@ -209,6 +214,7 @@ fn protocol_relative_credentials_and_backslash_authorities_are_rejected() {
             ExtractOptions {
                 page_url,
                 query: None,
+                content_language: None,
             },
         )
         .unwrap();

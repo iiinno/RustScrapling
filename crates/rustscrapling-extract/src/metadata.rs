@@ -16,6 +16,10 @@ pub struct Metadata {
     pub published_at: Option<String>,
     pub modified_at: Option<String>,
     pub canonical_url: Option<String>,
+    /// The page language as a BCP 47 tag: `<html lang>`, then `og:locale`,
+    /// then the first HTTP `Content-Language` value. `None` when no source
+    /// carries a well-formed tag.
+    pub language: Option<String>,
     pub open_graph: BTreeMap<String, String>,
     pub json_ld: Vec<Value>,
 }
@@ -24,8 +28,10 @@ pub(crate) fn extract_metadata(
     dom: &Dom,
     excluded: &Exclusions,
     page_url: Option<&str>,
+    content_language: Option<&str>,
 ) -> Metadata {
     let mut metadata = Metadata::default();
+    let mut html_lang = None;
     let mut named = BTreeMap::<String, String>::new();
     let mut title_tag = None;
     let mut first_heading = None;
@@ -35,6 +41,13 @@ pub(crate) fn extract_metadata(
     for id in dom.descendants_or_self(dom.root) {
         let node = dom.node(id);
         match node.tag.as_ref() {
+            "html" => {
+                // Only the document element states the page language. A
+                // blank or malformed `lang` defers to the later sources.
+                if html_lang.is_none() {
+                    html_lang = Some(dom.attr(id, "lang").and_then(language_tag));
+                }
+            }
             "title" => {
                 if title_tag.is_none() {
                     title_tag = non_empty(visible_text(dom, excluded, id));
@@ -186,7 +199,71 @@ pub(crate) fn extract_metadata(
             })
         })
         .or_else(|| page_url.and_then(|value| safe_url(value, None)));
+    metadata.language = html_lang
+        .flatten()
+        .or_else(|| {
+            named
+                .get("og:locale")
+                .map(String::as_str)
+                .and_then(language_tag)
+        })
+        .or_else(|| {
+            // `Content-Language` lists every audience language; the first one
+            // is the closest to "the" language of the page.
+            content_language
+                .and_then(|value| value.split(',').next())
+                .and_then(language_tag)
+        });
     metadata
+}
+
+/// Normalize a language tag to BCP 47 form, or `None` when it is not one.
+///
+/// Accepts the `ll_CC` locale spelling of `og:locale` by reading `_` as `-`,
+/// and applies the RFC 5646 §2.1.1 case conventions (`en-US`, `zh-Hant-TW`).
+/// Only the `language[-script][-region][-variant...]` shape with extensions
+/// and private use is accepted; wildcards and free text are rejected.
+fn language_tag(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    let subtags = raw.split(['-', '_']).collect::<Vec<_>>();
+    let primary = subtags[0];
+    if !(2..=8).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut tag = primary.to_ascii_lowercase();
+    // Case conventions apply until the first singleton (extension or `x`).
+    let mut after_singleton = false;
+    for subtag in &subtags[1..] {
+        if subtag.is_empty()
+            || subtag.len() > 8
+            || !subtag.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        let normalized = if subtag.len() == 1 {
+            after_singleton = true;
+            subtag.to_ascii_lowercase()
+        } else if after_singleton {
+            subtag.to_ascii_lowercase()
+        } else if subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            subtag.to_ascii_uppercase()
+        } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let lower = subtag.to_ascii_lowercase();
+            lower[..1].to_ascii_uppercase() + &lower[1..]
+        } else {
+            subtag.to_ascii_lowercase()
+        };
+        tag.push('-');
+        tag.push_str(&normalized);
+    }
+    // A trailing singleton (`en-x`) has no subtags and is malformed.
+    if subtags.last().is_some_and(|last| last.len() == 1) {
+        return None;
+    }
+    Some(tag)
 }
 
 fn non_empty(text: String) -> Option<String> {
@@ -315,4 +392,80 @@ fn article_objects(value: &Value) -> Vec<&Value> {
     }
     walk(value, &mut candidates);
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
+
+    use super::*;
+
+    fn language(html: &str, content_language: Option<&str>) -> Option<String> {
+        let dom = parse_html(html, &Html5Options::default()).unwrap();
+        extract_metadata(&dom, &Exclusions::new(&dom), None, content_language).language
+    }
+
+    const OG_EN_US: &str = r#"<meta property="og:locale" content="en_US">"#;
+
+    #[test]
+    fn html_lang_wins_over_og_locale_and_content_language() {
+        let html = format!(r#"<html lang="ja"><head>{OG_EN_US}</head><body>本文</body></html>"#);
+        assert_eq!(language(&html, Some("de")).as_deref(), Some("ja"));
+    }
+
+    #[test]
+    fn og_locale_is_normalized_to_bcp47() {
+        let html = format!("<html><head>{OG_EN_US}</head><body>text</body></html>");
+        assert_eq!(language(&html, Some("de")).as_deref(), Some("en-US"));
+    }
+
+    #[test]
+    fn content_language_takes_its_first_value() {
+        let html = "<html><body>text</body></html>";
+        assert_eq!(
+            language(html, Some(" de-DE , en")).as_deref(),
+            Some("de-DE")
+        );
+    }
+
+    #[test]
+    fn no_source_yields_none() {
+        assert_eq!(language("<html><body>text</body></html>", None), None);
+    }
+
+    #[test]
+    fn blank_or_malformed_values_yield_none_and_defer() {
+        for lang in ["", "   ", "*", "en us", "e", "en-", "en-x", "123", "en--US"] {
+            let html = format!(r#"<html lang="{lang}"><body>text</body></html>"#);
+            assert_eq!(language(&html, None), None, "lang={lang:?}");
+            assert_eq!(
+                language(&html, Some("fr")).as_deref(),
+                Some("fr"),
+                "lang={lang:?} must defer to Content-Language"
+            );
+        }
+        let blank_og = r#"<html><head><meta property="og:locale" content=" "></head></html>"#;
+        assert_eq!(language(blank_og, Some("")), None);
+        assert_eq!(language(blank_og, Some(" , en")), None);
+    }
+
+    #[test]
+    fn tags_follow_rfc5646_case_conventions() {
+        for (raw, expected) in [
+            ("EN", "en"),
+            ("en-us", "en-US"),
+            ("zh_hant_tw", "zh-Hant-TW"),
+            ("es-419", "es-419"),
+            ("de-CH-1996", "de-CH-1996"),
+            ("en-US-x-Twain", "en-US-x-twain"),
+        ] {
+            assert_eq!(language_tag(raw).as_deref(), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_the_document_element_lang_counts() {
+        let html = r#"<html><body><p lang="fr">bonjour</p></body></html>"#;
+        assert_eq!(language(html, None), None);
+    }
 }

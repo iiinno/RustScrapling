@@ -389,6 +389,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         ExtractOptions {
             page_url: None,
             query: options.query.as_deref(),
+            content_language: None,
         },
     )
     .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?;
