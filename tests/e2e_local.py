@@ -109,7 +109,11 @@ class CliSmoke(unittest.TestCase):
     def test_auto_tier_and_blocked_error(self):
         result = self.cli("auto", self.url + "/article", "--format", "json", "--direct")
         self.assertEqual(result["schema_version"], 1)
-        self.assertEqual(result["tier"], "http")
+        # The article is under 200 visible characters and carries a script, so
+        # `auto` renders it when a browser is installed (CI has Chrome) and
+        # answers over HTTP otherwise. Either way the article arrives.
+        self.assertIn(result["tier"], ("http", "browser"))
+        self.assertIn("deterministic local web extraction", result["content"]["text"])
         failure = self.cli("get", self.url + "/blocked", "--direct", ok=False)
         self.assertEqual(json.loads(failure.stderr)["error"]["kind"], "source_refused")
 

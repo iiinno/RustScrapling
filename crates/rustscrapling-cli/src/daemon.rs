@@ -112,23 +112,25 @@ pub fn run(args: DaemonArgs) -> Result<(), String> {
     }
 }
 
+fn start_refusal(err: &DaemonError) -> String {
+    match err.kind.as_str() {
+        "already_running" => json!({"schema_version":1,"error":{"kind":"already_running","message":"Daemon is already running","hint":"Use daemon status"}}).to_string(),
+        "stale_state" => json!({"schema_version":1,"error":{"kind":"stale_state","message":"An inactive daemon state file exists","hint":"Inspect it before moving or deleting it"}}).to_string(),
+        _ => typed_error(err),
+    }
+}
+
 fn not_running() -> String {
     json!({"schema_version":1,"error":{"kind":"not_running","message":"No active local daemon","hint":"Run rustscrapling daemon start"}}).to_string()
 }
 
 async fn start(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
-    if DaemonClient::discover(&cfg.state_file)
+    // A live daemon is `already_running`; a state file left by a daemon that
+    // provably died (crash, OOM kill, reboot) is removed; anything uncertain
+    // stays `stale_state` and is never replaced.
+    rustscrapling_daemon::reclaim_stale_state(&cfg.state_file)
         .await
-        .map_err(|e| typed_error(&e))?
-        .is_some()
-    {
-        return Err(json!({"schema_version":1,"error":{"kind":"already_running","message":"Daemon is already running","hint":"Use daemon status"}}).to_string());
-    }
-    if cfg.state_file.exists() {
-        // Never delete an unknown stale state file automatically; it could
-        // belong to a slow or temporarily inaccessible daemon.
-        return Err(json!({"schema_version":1,"error":{"kind":"stale_state","message":"An inactive daemon state file exists","hint":"Inspect it before moving or deleting it"}}).to_string());
-    }
+        .map_err(|e| start_refusal(&e))?;
     let executable = std::env::current_exe().map_err(|_| {
         json!({
             "schema_version":1,
@@ -207,7 +209,10 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;
-    daemon.wait().await.map_err(|e| typed_error(&e))
+    daemon
+        .wait_or_terminate()
+        .await
+        .map_err(|e| typed_error(&e))
 }
 
 /// Daemon-side adapter from IPC tool calls to the MCP executor.

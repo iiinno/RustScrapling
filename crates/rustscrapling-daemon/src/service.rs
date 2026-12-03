@@ -612,6 +612,7 @@ impl DaemonServer {
         tools: Option<Arc<dyn ToolHost>>,
     ) -> Result<Self, DaemonError> {
         sweep_stale_profiles();
+        reclaim_stale_state(&config.state_file).await?;
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(io_err)?;
         let address = listener.local_addr().map_err(io_err)?.to_string();
         let mut bytes = [0_u8; 32];
@@ -669,6 +670,90 @@ impl DaemonServer {
             .await
             .map_err(|e| DaemonError::new("task", e.to_string()))
     }
+
+    /// [`Self::wait`], but SIGTERM/SIGINT (Ctrl-C on Windows) stop the daemon
+    /// the same way an authenticated `Stop` does. A service manager stops a
+    /// daemon with a signal; without this the state file outlives the process
+    /// and every later start has to reclaim it.
+    pub async fn wait_or_terminate(mut self) -> Result<(), DaemonError> {
+        tokio::select! {
+            finished = &mut self.task => {
+                return finished.map_err(|e| DaemonError::new("task", e.to_string()));
+            }
+            received = terminate_signal() => received?,
+        }
+        sweep_own_profiles();
+        let _ = self.stop.send(true);
+        self.wait().await
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_signal() -> Result<(), DaemonError> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate()).map_err(io_err)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(io_err)?;
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn terminate_signal() -> Result<(), DaemonError> {
+    tokio::signal::ctrl_c().await.map_err(io_err)
+}
+
+/// Removes a state file whose daemon is provably gone, so a crash, an OOM kill
+/// or a reboot does not leave the daemon unable to start until somebody deletes
+/// the file by hand. A live daemon is never replaced: when it answers this is
+/// `already_running`, and when it cannot be ruled out the file is kept and the
+/// start is refused with `stale_state`.
+pub async fn reclaim_stale_state(path: &Path) -> Result<(), DaemonError> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let client = DaemonClient::from_state_file(path)?;
+    let answered = timeout(Duration::from_secs(5), client.status()).await;
+    if matches!(answered, Ok(Ok(_))) {
+        return Err(DaemonError::new(
+            "already_running",
+            "a daemon is already serving this state file",
+        ));
+    }
+    if holder_may_be_alive(&client.state).await {
+        return Err(DaemonError::new(
+            "stale_state",
+            "an inactive daemon state file exists and its process may still be running",
+        ));
+    }
+    std::fs::remove_file(path).map_err(io_err)
+}
+
+/// Linux names the process behind the recorded pid. Anything other than a
+/// running RustScrapling binary cannot be the daemon, including a pid reused
+/// after a reboot. A replaced binary shows as `... (deleted)`, which still
+/// counts as RustScrapling.
+#[cfg(target_os = "linux")]
+async fn holder_may_be_alive(state: &StateFile) -> bool {
+    match std::fs::read_link(format!("/proc/{}/exe", state.pid)) {
+        Ok(exe) => exe
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("rustscrapling")),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Without a process table to consult, only a refused connection proves that
+/// nothing serves the recorded loopback port: a live daemon keeps listening
+/// until it removes its own state file.
+#[cfg(not(target_os = "linux"))]
+async fn holder_may_be_alive(state: &StateFile) -> bool {
+    !matches!(
+        timeout(Duration::from_secs(3), TcpStream::connect(&state.address)).await,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 async fn serve(
@@ -1054,4 +1139,56 @@ async fn write_frame<T: Serialize>(stream: &mut TcpStream, object: &T) -> Result
     }
     stream.write_all(&data).await.map_err(io_err)?;
     stream.write_all(b"\n").await.map_err(io_err)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod stale_state_tests {
+    use super::*;
+
+    fn private_state(name: &str, pid: u32) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustscrapling-reclaim-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        restrict_directory(&dir).unwrap();
+        // A loopback port nobody listens on: bound, then released.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let path = dir.join("daemon.json");
+        let state = StateFile {
+            version: 1,
+            address,
+            token: "a".repeat(64),
+            pid,
+        };
+        write_state(&path, &state).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_dead_holder_is_reclaimed() {
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let pid = exited.id();
+        exited.wait().unwrap();
+        let path = private_state("dead", pid);
+        reclaim_stale_state(&path).await.unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_running_rustscrapling_holder_is_never_replaced() {
+        // This test binary is `rustscrapling_daemon-*`, so its own pid stands in
+        // for a daemon that is alive but not answering.
+        let path = private_state("alive", std::process::id());
+        let refused = reclaim_stale_state(&path).await.unwrap_err();
+        assert_eq!(refused.kind, "stale_state");
+        assert!(path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 }

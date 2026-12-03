@@ -35,7 +35,38 @@ const BLOCK_TAGS: &[&str] = &[
     "ul",
 ];
 
-pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
+/// Which nodes are left out of extracted content, decided once per document.
+///
+/// Whether a node is chrome can depend on its subtree (an `<aside>` or a
+/// `sidebar`-named wrapper that holds the `<main>` is kept), so the decision is
+/// precomputed bottom-up instead of rescanning a subtree for every ancestor
+/// check: that rescan made large pages quadratic.
+pub(crate) struct Exclusions(Vec<bool>);
+
+impl Exclusions {
+    pub(crate) fn new(dom: &Dom) -> Self {
+        let mut wraps = vec![false; dom.nodes.len()];
+        for &id in dom.descendants_or_self(dom.root).iter().rev() {
+            let own = matches!(dom.node(id).tag.as_ref(), "article" | "main")
+                || dom.attr(id, "role") == Some("main");
+            wraps[id as usize] = own || dom.children(id).iter().any(|&child| wraps[child as usize]);
+        }
+        Self(
+            (0..dom.nodes.len())
+                .map(|index| excluded(dom, index as NodeId, wraps[index]))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn contains(&self, id: NodeId) -> bool {
+        self.0.get(id as usize).copied().unwrap_or(false)
+    }
+}
+
+/// `wraps_main` says whether the node is or contains an `<article>`, a
+/// `<main>` or a `role="main"` region: the explicit content signals that
+/// outrank a name.
+fn excluded(dom: &Dom, id: NodeId, wraps_main: bool) -> bool {
     let node = dom.node(id);
     if node.kind != NodeKind::Element {
         return false;
@@ -74,12 +105,7 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
     // An <aside> is chrome unless it wraps an <article> or <main>: kernel.org
     // publishes its release table in <aside><article>, so dropping every
     // <aside> would lose the page (docs/DECISIONS.md D-018).
-    if node.tag == "aside"
-        && !dom
-            .descendants_or_self(id)
-            .into_iter()
-            .any(|descendant| matches!(dom.node(descendant).tag.as_ref(), "article" | "main"))
-    {
+    if node.tag == "aside" && !wraps_main {
         return true;
     }
     if dom.attr(id, "hidden").is_some() || dom.attr(id, "inert").is_some() {
@@ -142,7 +168,12 @@ pub(crate) fn excluded(dom: &Dom, id: NodeId) -> bool {
             return true;
         }
     }
-    chrome_names(dom, id)
+    // Class and id words are a guess; an element that wraps the page's
+    // <article> or <main> is the layout around the content, not chrome.
+    // Tailwind names its grid templates after their columns
+    // (`lg:grid-cols-sidebar-content` on react.dev), and pages wrap the
+    // article in `with-sidebar` containers.
+    chrome_names(dom, id) && !wraps_main
 }
 
 /// Class or id parts that mark site chrome. Every hyphen/underscore separated
@@ -210,9 +241,14 @@ fn chrome_names(dom: &Dom, id: NodeId) -> bool {
     })
 }
 
-pub(crate) fn has_excluded_ancestor(dom: &Dom, mut id: NodeId, root: NodeId) -> bool {
+pub(crate) fn has_excluded_ancestor(
+    dom: &Dom,
+    excluded: &Exclusions,
+    mut id: NodeId,
+    root: NodeId,
+) -> bool {
     loop {
-        if excluded(dom, id) {
+        if excluded.contains(id) {
             return true;
         }
         if id == root {
@@ -225,10 +261,10 @@ pub(crate) fn has_excluded_ancestor(dom: &Dom, mut id: NodeId, root: NodeId) -> 
     }
 }
 
-pub(crate) fn visible_text(dom: &Dom, id: NodeId) -> String {
+pub(crate) fn visible_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
     let mut result = String::new();
-    fn walk(dom: &Dom, id: NodeId, out: &mut String) {
-        if excluded(dom, id) {
+    fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
+        if excluded.contains(id) {
             return;
         }
         let node = dom.node(id);
@@ -239,13 +275,13 @@ pub(crate) fn visible_text(dom: &Dom, id: NodeId) -> String {
             out.push(' ');
         }
         for &child in dom.children(id) {
-            walk(dom, child, out);
+            walk(dom, excluded, child, out);
         }
         if BLOCK_TAGS.contains(&node.tag.as_ref()) {
             out.push(' ');
         }
     }
-    walk(dom, id, &mut result);
+    walk(dom, excluded, id, &mut result);
     normalize(&result)
 }
 
@@ -253,10 +289,10 @@ pub(crate) fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(crate) fn plain_text(dom: &Dom, id: NodeId) -> String {
+pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
     let mut result = String::new();
-    fn walk(dom: &Dom, id: NodeId, out: &mut String) {
-        if excluded(dom, id) {
+    fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
+        if excluded.contains(id) {
             return;
         }
         let node = dom.node(id);
@@ -267,13 +303,13 @@ pub(crate) fn plain_text(dom: &Dom, id: NodeId) -> String {
             out.push('\n');
         }
         for &child in dom.children(id) {
-            walk(dom, child, out);
+            walk(dom, excluded, child, out);
         }
         if BLOCK_TAGS.contains(&node.tag.as_ref()) {
             out.push('\n');
         }
     }
-    walk(dom, id, &mut result);
+    walk(dom, excluded, id, &mut result);
     let mut lines = Vec::new();
     for line in result.lines() {
         let line = normalize(line);
@@ -338,10 +374,21 @@ pub(crate) fn safe_url(raw: &str, page_url: Option<&str>) -> Option<String> {
     Some(raw.to_owned())
 }
 
-pub(crate) fn sanitized_html(dom: &Dom, id: NodeId, page_url: Option<&str>) -> String {
+pub(crate) fn sanitized_html(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    page_url: Option<&str>,
+) -> String {
     let mut output = String::new();
-    fn write(dom: &Dom, id: NodeId, page_url: Option<&str>, out: &mut String) {
-        if excluded(dom, id) {
+    fn write(
+        dom: &Dom,
+        excluded: &Exclusions,
+        id: NodeId,
+        page_url: Option<&str>,
+        out: &mut String,
+    ) {
+        if excluded.contains(id) {
             return;
         }
         let node = dom.node(id);
@@ -442,7 +489,7 @@ pub(crate) fn sanitized_html(dom: &Dom, id: NodeId, page_url: Option<&str>) -> S
         }
         if !matches!(tag, "br" | "hr" | "img") {
             for &child in dom.children(id) {
-                write(dom, child, page_url, out);
+                write(dom, excluded, child, page_url, out);
             }
             if allowed {
                 out.push_str("</");
@@ -451,6 +498,6 @@ pub(crate) fn sanitized_html(dom: &Dom, id: NodeId, page_url: Option<&str>) -> S
             }
         }
     }
-    write(dom, id, page_url, &mut output);
+    write(dom, excluded, id, page_url, &mut output);
     output
 }

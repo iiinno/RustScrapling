@@ -675,3 +675,67 @@ fn daemon_hosted_sessions_survive_between_cli_processes() {
     std::env::remove_var("RUSTSCRAPLING_STATE_DIR");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A service manager stops the daemon with SIGTERM, and a crash or an OOM kill
+/// gives it no chance to clean up. Neither may leave a state file that blocks
+/// the next start until somebody deletes it by hand.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_ended_by_a_signal_restarts_without_manual_cleanup() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "rustscrapling-daemon-signal-{}-{stamp}",
+        std::process::id()
+    ));
+    let state = root.join("private").join("daemon.json");
+    let _cleanup = Cleanup(state.clone());
+    let signal = |name: &str, pid: &str| {
+        let sent = Command::new("kill").args([name, pid]).status().unwrap();
+        assert!(sent.success(), "kill {name} {pid}");
+    };
+
+    // SIGTERM to a foreground `serve`, as systemd sends on stop.
+    let mut served = Command::new(binary())
+        .args(["daemon", "--state-file"])
+        .arg(&state)
+        .args(["serve", "--direct"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if command(&["daemon", "status"], &state).status.success() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    json_ok(&command(&["daemon", "status"], &state));
+    signal("-TERM", &served.id().to_string());
+    assert!(served.wait().unwrap().success(), "SIGTERM is a clean stop");
+    wait_for_stop(&state);
+
+    // SIGKILL leaves the file behind; the next start reclaims it.
+    let started = json_ok(&command(&["daemon", "start", "--direct"], &state));
+    let pid = started["daemon"]["status"]["pid"].to_string();
+    signal("-KILL", &pid);
+    for _ in 0..200 {
+        if std::fs::read_link(format!("/proc/{pid}/exe")).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        state.exists(),
+        "a killed daemon cannot remove its own state"
+    );
+    assert_eq!(
+        json_ok(&command(&["daemon", "start", "--direct"], &state))["daemon"]["started"],
+        true
+    );
+    json_ok(&command(&["daemon", "stop"], &state));
+    wait_for_stop(&state);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -525,6 +525,13 @@ impl BrowserClient {
         self
     }
 
+    /// The browser closed its DevTools connection: it exited, crashed or was
+    /// killed (for example by the OOM killer). Nothing sent through this
+    /// client can succeed any more; launch or connect a new one.
+    pub fn is_disconnected(&self) -> bool {
+        self.connection.is_closed()
+    }
+
     /// Browser-level DevTools WebSocket, suitable for attaching a second client.
     pub fn cdp_endpoint(&self) -> &str {
         &self.endpoint

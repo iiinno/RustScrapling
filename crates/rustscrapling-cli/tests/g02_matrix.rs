@@ -318,6 +318,22 @@ fn wait_for_state_gone(state: &Path) {
     panic!("the daemon did not remove its state file");
 }
 
+/// `stop` replies before the process exits, so a reclaim test waits until the
+/// recorded daemon can no longer be the holder of its state file.
+fn wait_for_daemon_exit(state: &Value) {
+    for _ in 0..200 {
+        #[cfg(target_os = "linux")]
+        let gone = std::fs::read_link(format!("/proc/{}/exe", state["pid"])).is_err();
+        #[cfg(not(target_os = "linux"))]
+        let gone = std::net::TcpStream::connect(state["address"].as_str().unwrap()).is_err();
+        if gone {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the stopped daemon did not exit");
+}
+
 fn daemon_status(state: &Path) -> Value {
     json_ok(&run_cli(&["daemon", "status"], state))
 }
@@ -922,9 +938,18 @@ fn cli_single_shot_operations_and_typed_errors() {
     let markdown = stdout_text(&run_cli(&["get", &article], &state));
     assert!(markdown.contains("marker /article"), "{markdown}");
 
+    // The page is thin and fills a paragraph from a script, so `auto` renders
+    // it when the deployment has a browser (Obscura or Chrome on PATH) and
+    // answers over HTTP when it has none. Either way the article arrives.
     let auto = json_ok(&run_cli(&["auto", &article], &state));
-    assert_eq!(auto["tier"], "http");
     assert_eq!(auto["status"], 200);
+    let auto_text = text_of(&auto["content"]["text"]);
+    assert!(auto_text.contains("marker /article"), "{auto}");
+    match auto["tier"].as_str() {
+        Some("http") => {}
+        Some("browser") => assert!(auto_text.contains("rendered-by-js"), "{auto}"),
+        other => panic!("unexpected tier {other:?}: {auto}"),
+    }
 
     let saved_path = root.join("article.json");
     let saved_arg = saved_path.to_str().unwrap();
@@ -1232,7 +1257,8 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     assert!(daemon_requests(&state) >= before + 3);
 
     // Restart: the state file of a stopped daemon means "no daemon" (never a
-    // silent fallback or an invented session) and `start` refuses to replace it.
+    // silent fallback or an invented session), and once its process is gone
+    // `start` reclaims the file instead of needing a manual delete.
     let stale = private.clone();
     stop_daemon(&state);
     let stopped = run_cli(&["session", "list"], &state);
@@ -1247,9 +1273,7 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     }
     let restarting = run_cli(&["session", "list"], &state);
     assert_eq!(error_kind(&restarting), "not_running");
-    let over_stale = run_cli(&["daemon", "start"], &state);
-    assert_eq!(error_kind(&over_stale), "stale_state");
-    std::fs::remove_file(&state).unwrap();
+    wait_for_daemon_exit(&serde_json::from_str::<Value>(&stale).unwrap());
     let restarted = start_daemon(&state);
     let fresh = json_ok(&run_cli(&["session", "list"], &state));
     assert_eq!(list_of(&fresh["result"]["result"]).len(), 0);
