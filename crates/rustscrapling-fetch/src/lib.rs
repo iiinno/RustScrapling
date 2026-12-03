@@ -232,9 +232,8 @@ pub struct Fetcher {
     browser: Option<Arc<dyn BrowserBackend>>,
     options: FetchOptions,
     learned: Arc<Mutex<HashMap<String, Learned>>>,
-    /// One SQLite connection for the fetcher's lifetime; reopening it for
-    /// every outcome cost a file open and schema check per request.
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
+    clearance: clearance::ClearanceVault,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -244,6 +243,7 @@ impl Fetcher {
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
+            clearance: clearance::ClearanceVault::new(),
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
@@ -414,14 +414,31 @@ impl Fetcher {
         request: HttpRequest,
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        let _ = domain(&request.url)?;
+        let host = domain(&request.url)?;
         if tier != FetchTier::Auto {
-            return self.attempt(&request, tier, &mut false).await;
+            let mut req = request;
+            if tier == FetchTier::Http {
+                self.clearance.apply_to_request(&host, &mut req).await;
+            }
+            let mut response = self.attempt(&req, tier, &mut false).await?;
+            if matches!(tier, FetchTier::Browser | FetchTier::Headed) {
+                self.clearance
+                    .harvest_from_response(&host, &mut response)
+                    .await;
+            }
+            return Ok(response);
         }
-        let initial = self
-            .learned_tier(&request.url)
-            .await
-            .unwrap_or(FetchTier::Http);
+        let has_clearance = self.clearance.lookup(&host).await.is_some();
+        let initial = if has_clearance {
+            // Clearance Mint: when a browser tier previously minted a valid
+            // WAF clearance for this host, downgrade back to fast Rust HTTP
+            // first and only re-escalate if the clearance is rejected.
+            FetchTier::Http
+        } else {
+            self.learned_tier(&request.url)
+                .await
+                .unwrap_or(FetchTier::Http)
+        };
         let candidates = match initial {
             FetchTier::Http => &[FetchTier::Http, FetchTier::Browser, FetchTier::Headed][..],
             FetchTier::Browser => &[FetchTier::Browser, FetchTier::Headed][..],
@@ -450,8 +467,23 @@ impl Fetcher {
                 break;
             }
             let started = Instant::now();
-            match self.attempt(&request, choice, &mut cloudflare).await {
-                Ok(response) => {
+            let mut attempt_req = request.clone();
+            let used_clearance = if choice == FetchTier::Http {
+                self.clearance
+                    .apply_to_request(&host, &mut attempt_req)
+                    .await
+            } else {
+                false
+            };
+            match self.attempt(&attempt_req, choice, &mut cloudflare).await {
+                Ok(mut response) => {
+                    if matches!(choice, FetchTier::Browser | FetchTier::Headed)
+                        && (200..300).contains(&response.status)
+                    {
+                        self.clearance
+                            .harvest_from_response(&host, &mut response)
+                            .await;
+                    }
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
                     if request.method == "HEAD" {
@@ -520,6 +552,9 @@ impl Fetcher {
                     }
                     if !escalatable(error.kind, self.options.detect_blocks) {
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
+                    }
+                    if used_clearance {
+                        self.clearance.invalidate(&host).await;
                     }
                     let ms = started.elapsed().as_millis() as u64;
                     self.record_outcome(&request.url, choice, false, ms).await;
@@ -1116,6 +1151,8 @@ fn is_challenge(body: &[u8]) -> bool {
         .iter()
         .any(|needle| page.contains(needle))
 }
+
+pub mod clearance;
 
 #[cfg(test)]
 mod tests {
