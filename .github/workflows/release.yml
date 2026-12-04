@@ -1,0 +1,89 @@
+name: Release
+
+# A version tag (v0.1.0, ...) builds the locked Linux binary, runs the release
+# smoke test, and attaches the archive, SBOM, third-party licenses and
+# SHA256SUMS to a *draft* GitHub release. The owner reviews and publishes the
+# draft by hand; nothing is published automatically.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, for example v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and draft the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Check that the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/rustscrapling-cli/Cargo.toml | head -1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "tag $TAG does not match rustscrapling-cli version $version" >&2
+            exit 1
+          fi
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config libxml2-dev nasm
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build locked release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Smoke test
+        run: scripts/release_smoke.sh target/release/rustscrapling target/release-smoke
+      - name: SBOM and third-party licenses
+        run: |
+          python3 scripts/sbom.py --out target/release-smoke/SBOM.cdx.json
+          python3 scripts/third_party_licenses.py --out target/release-smoke/THIRD_PARTY_LICENSES.md
+      - name: Package
+        run: |
+          name="rustscrapling-${TAG}-x86_64-unknown-linux-gnu"
+          stage="target/dist/$name"
+          mkdir -p "$stage"
+          cp target/release-smoke/rustscrapling "$stage/"
+          cp LICENSE NOTICE README.md CHANGELOG.md "$stage/"
+          cp -r licenses "$stage/licenses"
+          cp target/release-smoke/THIRD_PARTY_LICENSES.md target/release-smoke/SBOM.cdx.json \
+            target/release-smoke/manifest.json "$stage/"
+          tar -C target/dist --owner=0 --group=0 --numeric-owner --sort=name \
+            --mtime="@$(git log -1 --format=%ct)" -czf "target/dist/$name.tar.gz" "$name"
+          cp target/release-smoke/SBOM.cdx.json target/dist/
+          (cd target/dist && sha256sum "$name.tar.gz" SBOM.cdx.json > SHA256SUMS && cat SHA256SUMS)
+      - name: Release notes from CHANGELOG
+        run: |
+          python3 - "$TAG" > target/dist/NOTES.md <<'PY'
+          import re, sys
+          tag = sys.argv[1].lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          match = re.search(rf"^## \[?{re.escape(tag)}\]?.*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
+          print(match.group(1).strip() if match else f"See CHANGELOG.md for {sys.argv[1]}.")
+          PY
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="rustscrapling-${TAG}-x86_64-unknown-linux-gnu"
+          gh release create "$TAG" --draft --verify-tag --title "RustScrapling $TAG" \
+            --notes-file target/dist/NOTES.md \
+            "target/dist/$name.tar.gz" target/dist/SBOM.cdx.json target/dist/SHA256SUMS
