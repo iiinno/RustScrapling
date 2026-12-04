@@ -622,6 +622,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         message: format!("RUSTSCRAPLING_PUBLIC_ONLY: {detail}"),
         hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
         status: None,
+        waf_vendor: None,
     }
 }
 
@@ -632,6 +633,7 @@ fn failed(message: &str) -> FetchError {
         hint: "Check --obscura-path, --chrome-path, --cdp-url, proxy, and browser permissions"
             .into(),
         status: None,
+        waf_vendor: None,
     }
 }
 
@@ -686,6 +688,7 @@ impl BrowserBackend for CdpBackend {
                     message,
                     hint: "Site challenge remains unresolved; verify manually".into(),
                     status: None,
+                    waf_vendor: None,
                 },
                 other => failed(&format!("CDP navigation failed: {other}")),
             });
@@ -705,6 +708,7 @@ impl BrowserBackend for CdpBackend {
                 message: "CDP did not supply an HTTP status for this navigation".into(),
                 hint: "Enable network capture or inspect the page".into(),
                 status: None,
+                waf_vendor: None,
             })?;
             // Chrome launched here hands over the Cloudflare clearance it holds
             // for the page, for the fetcher to replay over HTTP (D-049). An
