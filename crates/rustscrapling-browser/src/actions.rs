@@ -308,6 +308,18 @@ pub(crate) fn spawn_monitor(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break,
             };
+            // The page's own detach arrives on its parent session and names
+            // this session in its params. A `Target.detachedFromTarget` inside
+            // this session is a child (an out-of-process iframe or a worker)
+            // leaving, which happens on most cross-site navigations; stopping
+            // there left the page without lifecycle events and its paused
+            // requests unanswered (D-057).
+            if event.method == "Target.detachedFromTarget"
+                && event.params.get("sessionId").and_then(Value::as_str)
+                    == Some(session_id.as_str())
+            {
+                break;
+            }
             if event.session_id.as_deref() != Some(session_id.as_str()) {
                 continue;
             }
@@ -532,7 +544,7 @@ pub(crate) fn spawn_monitor(
                         let _ = connection.send(method, params, Some(&session)).await;
                     });
                 }
-                "Inspector.detached" | "Target.detachedFromTarget" => break,
+                "Inspector.detached" => break,
                 _ => {}
             }
         }
