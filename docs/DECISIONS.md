@@ -792,3 +792,9 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - Obscura のページと、challenge を解いていないページは従来どおり最大 8 秒待つ。Obscura はアプリのデータ要求が届く前に idle と報告するからである（D-048）。`Embedded` だけのページも解いたことにしない。
 - 試験: `browser/src/lib.rs` の `solved_page_wait_tests`（実 Chrome、`--ignored`）。`a_still_page_after_a_solve_ends_the_content_wait_early` は、静かな短いページで 4 秒未満に終わり、解いていなければ 8 秒待つことを確かめる。`a_request_in_flight_after_a_solve_is_still_waited_for` は、ロードの 1 秒後に出て 2.5 秒かかる要求の結果を読むことを確かめる。静けさの判定を外すと前者が、実行中の要求の扱いを外すと後者が落ちた。実サイトの冷えた取得は 3 回で 7.6・8.8・9.5 秒になった（D-055 の後は約 14 秒、本家は 18.5 秒）。
 - 互換影響: challenge を解いた後で、ロードから 2 秒以上たってから要求を出すページは、その結果を待たずに読む。
+
+## D-057 ページの監視は、子ターゲットの離脱では止めない（2026-12-04、`fix/monitor-survives-child-detach`）
+
+- 問題: ページの監視タスク（`spawn_monitor`）は、自分のセッションに届いた `Target.detachedFromTarget` で終わっていた。このイベントは子（別プロセスの iframe や worker）が離れたときに届く。サイトをまたぐ移動ではたいてい届く。ページ自身の離脱は親のセッションに届くので、この行は子の離脱で監視を止めるだけだった。監視が止まると、そのタブは lifecycle を受け取らない。public-only ガードが止めた要求にも応答しない。配備中の daemon では、Chrome の既定タブで medium.com を開いた後に scrapingcourse.com の challenge を解くと、widget を押した後の `networkIdle` 待ちが 30 秒の制限まで終わらなかった。比較の実行で cloudflare-challenge だけが落ちていた原因はこれである。
+- 決定: 監視を終えるのは、`Inspector.detached` と、params の `sessionId` がこのページのセッションである `Target.detachedFromTarget` だけにする。子の離脱は無視する。
+- 試験: `browser/tests/page_monitor_child_detach.rs`。`a_child_target_detaching_does_not_stop_the_page_monitor` は、修正前は 5 秒の待ちで落ちた。`the_page_detaching_stops_the_page_monitor` は、ページ自身の離脱の判定を外すと落ちた。実サイトでは、修正前は medium.com、javascript-rendering、cloudflare-challenge の順の取得で 3 件目が 30 秒で落ちた。修正後は 13.2 秒で着地ページの本文を取れた。
