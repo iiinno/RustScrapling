@@ -83,10 +83,12 @@ impl Fetcher {
         start: FetchTier,
         hedge_browser: bool,
     ) -> Result<FetchResponse, FetchError> {
-        let _ = domain(&request.url)?;
+        let host = domain(&request.url)?;
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
         }
+        let mut request = request;
+        let _ = self.apply_limitbreak_playbook(&host, &mut request);
         self.fetch_auto_with_hedge(request, start, hedge_browser)
             .await
     }

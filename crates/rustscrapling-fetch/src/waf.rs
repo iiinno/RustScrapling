@@ -53,11 +53,7 @@ impl fmt::Display for WafVendor {
 /// Returns `None` for normal content responses (even when served behind a CDN
 /// such as Cloudflare or Akamai) and for generic refusals without recognizable
 /// vendor markers.
-pub fn classify_waf(
-    status: u16,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> Option<WafVendor> {
+pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> Option<WafVendor> {
     let body_prefix = &body[..body.len().min(32 * 1024)];
     let body_lower = String::from_utf8_lossy(body_prefix).to_ascii_lowercase();
     let refused_status = matches!(status, 403 | 429 | 503);
@@ -67,8 +63,7 @@ pub fn classify_waf(
         return Some(WafVendor::Cloudflare);
     }
     if refused_status
-        && (has_header_containing(headers, "server", "cloudflare")
-            || has_header(headers, "cf-ray"))
+        && (has_header_containing(headers, "server", "cloudflare") || has_header(headers, "cf-ray"))
         && (body_lower.contains("cloudflare")
             || body_lower.contains("attention required")
             || body_lower.contains("cf-error")
@@ -210,8 +205,7 @@ mod tests {
 
     #[test]
     fn normal_200_pages_behind_cdns_are_not_classified_as_waf_blocks() {
-        let html =
-            b"<html><body><main>Normal article content served via CDN.</main></body></html>";
+        let html = b"<html><body><main>Normal article content served via CDN.</main></body></html>";
         assert_eq!(
             classify_waf(
                 200,
