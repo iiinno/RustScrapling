@@ -1,11 +1,13 @@
-//! Cloudflare clearance reused over HTTP (D-049).
+//! Cloudflare clearance reused over HTTP (D-049, #69).
 //!
 //! Chrome that cleared a Cloudflare challenge holds a `cf_clearance` cookie
-//! issued to its User-Agent and egress address. Sent with that same agent,
-//! the HTTP tier reads the host's later pages in a fraction of a second
-//! instead of a browser navigation. Only that one cookie is taken: no login
-//! or tracking cookie of the page leaves the browser. Clearances live in
-//! memory only and are never serialized, logged or handed to callers.
+//! issued to its User-Agent and egress address. Sent with that same agent and
+//! egress, the HTTP tier reads the host's later pages in a fraction of a
+//! second instead of a browser navigation. Only that one cookie is taken: no
+//! login or tracking cookie of the page leaves the browser. Clearances are
+//! scoped by `(host, egress)` so changing egress never replays a mismatched
+//! clearance, live in memory only, and never serialize or log cookie values
+//! or proxy credentials.
 
 use crate::handoff::{HandoffCookie, SessionHandoff};
 use rustscrapling_http::HttpRequest;
@@ -17,21 +19,57 @@ use url::Url;
 
 /// The cookie Cloudflare issues once a challenge is passed.
 pub const CLEARANCE_COOKIE: &str = "cf_clearance";
+/// Canonical egress label for direct (non-proxied) connections.
+pub const DIRECT_EGRESS: &str = "direct";
 
 /// Lifetime given to a clearance whose cookie carries no expiry.
 const SESSION_CLEARANCE_TTL: Duration = Duration::from_secs(30 * 60);
 /// Bound on kept clearances; the one expiring first is dropped first.
 const MAX_CLEARANCES: usize = 1024;
-/// How long a host whose fresh clearance was refused goes to the browser
-/// only. A clearance tied to another egress address (a rotating proxy) would
-/// otherwise cost one refused HTTP request on every page.
+/// How long a `(host, egress)` whose fresh clearance was refused goes to the
+/// browser only. A clearance tied to another egress address (a rotating proxy)
+/// would otherwise cost one refused HTTP request on every page.
 const REFUSED_REPLAY_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// One host's Cloudflare clearance and the agent it was issued to.
+/// Normalize an optional proxy URL or egress label into a credential-free
+/// egress key suitable for scoping clearances and diagnostics (#69).
+///
+/// Any embedded proxy username, password, query string, or fragment is
+/// stripped so credentials never enter keys, logs, or debug output.
+pub fn normalize_egress(proxy_or_label: Option<&str>) -> String {
+    let Some(raw) = proxy_or_label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DIRECT_EGRESS.to_owned();
+    };
+    if let Ok(mut parsed) = Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if let Some(host) = parsed.host_str() {
+            let host = host.to_ascii_lowercase();
+            return match parsed.port() {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            };
+        }
+    }
+    let without_creds = raw.rsplit_once('@').map_or(raw, |(_, host)| host);
+    let cleaned = without_creds.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        DIRECT_EGRESS.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// One host's Cloudflare clearance, the agent it was issued to, and the
+/// credential-free egress identity it belongs to.
 #[derive(Clone)]
 pub struct Clearance {
     cookie: HandoffCookie,
     user_agent: String,
+    egress: String,
     expires_unix_s: u64,
     /// A replay with it was accepted once. Its later refusal is the
     /// clearance running out; a refusal before that is the replay itself
@@ -41,9 +79,11 @@ pub struct Clearance {
 
 impl fmt::Debug for Clearance {
     // The cookie value is a credential for the site; it never reaches a log.
+    // `egress` is always credential-free via `normalize_egress`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Clearance")
             .field("domain", &self.cookie.domain)
+            .field("egress", &self.egress)
             .field("expires_unix_s", &self.expires_unix_s)
             .finish_non_exhaustive()
     }
@@ -97,21 +137,39 @@ impl Clearance {
             Some(Self {
                 cookie,
                 user_agent: user_agent.to_owned(),
+                egress: DIRECT_EGRESS.to_owned(),
                 expires_unix_s,
                 worked: false,
             })
         })
     }
 
-    fn applies_to(&self, url: &Url, now: u64) -> bool {
-        self.expires_unix_s > now && SessionHandoff::cookie_matches_url(&self.cookie, url, now)
+    /// Tag this clearance with the normalized egress identity (proxy URL or
+    /// `None` for direct) on which the challenge was cleared (#69).
+    pub fn with_egress(mut self, proxy_or_label: Option<&str>) -> Self {
+        self.egress = normalize_egress(proxy_or_label);
+        self
     }
 
-    fn key(&self) -> String {
-        format!(
-            "{}{}",
-            self.cookie.domain.to_ascii_lowercase(),
-            self.cookie.path
+    /// Credential-free egress identity this clearance is bound to.
+    pub fn egress(&self) -> &str {
+        &self.egress
+    }
+
+    fn applies_to(&self, url: &Url, egress: &str, now: u64) -> bool {
+        self.egress == egress
+            && self.expires_unix_s > now
+            && SessionHandoff::cookie_matches_url(&self.cookie, url, now)
+    }
+
+    fn key(&self) -> (String, String) {
+        (
+            self.egress.clone(),
+            format!(
+                "{}{}",
+                self.cookie.domain.to_ascii_lowercase(),
+                self.cookie.path
+            ),
         )
     }
 
@@ -128,12 +186,13 @@ impl Clearance {
     }
 }
 
-/// Clearances by cookie domain and path, hosts whose replay was refused, and
-/// how much text the browser read on each page it read with a clearance.
+/// Clearances keyed by `(egress, cookie domain+path)`, `(host, egress)` pairs
+/// whose replay was refused, and how much text the browser read on each page
+/// it read with a clearance (#69).
 #[derive(Default)]
 pub(crate) struct ClearanceStore {
-    clearances: HashMap<String, Clearance>,
-    refused: HashMap<String, Instant>,
+    clearances: HashMap<(String, String), Clearance>,
+    refused: HashMap<(String, String), Instant>,
     /// Text the browser read, by page (D-048's measure). A replay of that
     /// page that reads as much is the same page, however short it is. The
     /// measure belongs to one page: another page of the host may need
@@ -177,13 +236,21 @@ impl ClearanceStore {
         self.clearances.insert(key, clearance);
     }
 
-    /// `request` with the clearance that applies to it, if any, and the text
-    /// the browser read on that page, when it read it. A request that already
-    /// names its own cookies or agent is the caller's and is left alone, as is
-    /// anything but a plain GET.
+    /// `request` with the direct-egress clearance that applies to it, if any.
     pub(crate) fn prepare(
         &mut self,
         request: &HttpRequest,
+    ) -> Option<(HttpRequest, Option<usize>)> {
+        self.prepare_for_egress(request, None)
+    }
+
+    /// `request` with the clearance that applies to it for `proxy_or_label`, if
+    /// any, and the text the browser read on that page, when it read it. A
+    /// clearance from a different egress is never replayed (#69).
+    pub(crate) fn prepare_for_egress(
+        &mut self,
+        request: &HttpRequest,
+        proxy_or_label: Option<&str>,
     ) -> Option<(HttpRequest, Option<usize>)> {
         if request.method != "GET" || request.body.is_some() {
             return None;
@@ -195,46 +262,61 @@ impl ClearanceStore {
         }
         let url = Url::parse(&request.url).ok()?;
         let host = url.host_str()?.to_ascii_lowercase();
-        if let Some(refused_at) = self.refused.get(&host) {
+        let egress = normalize_egress(proxy_or_label);
+        let refused_key = (host, egress.clone());
+        if let Some(refused_at) = self.refused.get(&refused_key) {
             if refused_at.elapsed() < REFUSED_REPLAY_TTL {
                 return None;
             }
-            self.refused.remove(&host);
+            self.refused.remove(&refused_key);
         }
         let now = now_unix_s();
         let clearance = self
             .clearances
             .values()
-            .find(|clearance| clearance.applies_to(&url, now))?;
+            .find(|clearance| clearance.applies_to(&url, &egress, now))?;
         let mut prepared = request.clone();
         clearance.apply(&mut prepared);
         let rendered = page_key(&request.url).and_then(|page| self.rendered.get(&page).copied());
         Some((prepared, rendered))
     }
 
-    /// The replay to `url` was accepted.
+    /// The direct-egress replay to `url` was accepted.
     pub(crate) fn confirm(&mut self, url: &str) {
+        self.confirm_for_egress(url, None);
+    }
+
+    /// The replay to `url` on `proxy_or_label` was accepted (#69).
+    pub(crate) fn confirm_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
         let Ok(url) = Url::parse(url) else {
             return;
         };
+        let egress = normalize_egress(proxy_or_label);
         let now = now_unix_s();
         for clearance in self.clearances.values_mut() {
-            if clearance.applies_to(&url, now) {
+            if clearance.applies_to(&url, &egress, now) {
                 clearance.worked = true;
             }
         }
     }
 
-    /// The replay to `url` was refused: its clearance is dropped. One that
-    /// never worked also sends the host to the browser for a while.
+    /// The direct-egress replay to `url` was refused.
     pub(crate) fn refuse(&mut self, url: &str) {
+        self.refuse_for_egress(url, None);
+    }
+
+    /// The replay to `url` on `proxy_or_label` was refused: its clearance for
+    /// that egress is dropped. One that never worked rests only `(host, egress)`
+    /// without affecting other egresses (#69).
+    pub(crate) fn refuse_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
         let Ok(url) = Url::parse(url) else {
             return;
         };
+        let egress = normalize_egress(proxy_or_label);
         let now = now_unix_s();
         let mut ran_out = false;
         self.clearances.retain(|_, clearance| {
-            let applies = clearance.applies_to(&url, now);
+            let applies = clearance.applies_to(&url, &egress, now);
             ran_out |= applies && clearance.worked;
             !applies
         });
@@ -247,7 +329,7 @@ impl ClearanceStore {
                     .retain(|_, at| at.elapsed() < REFUSED_REPLAY_TTL);
             }
             self.refused
-                .insert(host.to_ascii_lowercase(), Instant::now());
+                .insert((host.to_ascii_lowercase(), egress), Instant::now());
         }
     }
 
@@ -427,14 +509,71 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_never_shows_the_cookie_value() {
+    fn debug_output_never_shows_the_cookie_value_or_proxy_credentials() {
         let clearance = Clearance::from_cdp_cookies(
             &[cdp_cookie(CLEARANCE_COOKIE, ".example.com")],
             "https://example.com/",
             UA,
         )
-        .unwrap();
+        .unwrap()
+        .with_egress(Some(
+            "http://alice:top-secret-pw@proxy-a.example:8080/path?token=xyz",
+        ));
+        assert_eq!(clearance.egress(), "http://proxy-a.example:8080");
         let shown = format!("{clearance:?}");
         assert!(!shown.contains("secret-value"), "{shown}");
+        assert!(!shown.contains("alice"), "{shown}");
+        assert!(!shown.contains("top-secret-pw"), "{shown}");
+        assert!(!shown.contains("token=xyz"), "{shown}");
+    }
+
+    #[test]
+    fn clearances_are_scoped_by_egress_and_never_replayed_across_egresses() {
+        let mut store = ClearanceStore::default();
+        let mut cookie_a = cdp_cookie(CLEARANCE_COOKIE, ".example.com");
+        cookie_a["value"] = json!("token-proxy-a");
+        let mut cookie_b = cdp_cookie(CLEARANCE_COOKIE, ".example.com");
+        cookie_b["value"] = json!("token-proxy-b");
+
+        let clearance_a = Clearance::from_cdp_cookies(&[cookie_a], "https://example.com/", UA)
+            .unwrap()
+            .with_egress(Some("http://user:pw@proxy-a.example:8080"));
+        let clearance_b = Clearance::from_cdp_cookies(&[cookie_b], "https://example.com/", UA)
+            .unwrap()
+            .with_egress(Some("http://proxy-b.example:8080"));
+
+        store.store(clearance_a, "https://example.com/", 0);
+        store.store(clearance_b, "https://example.com/", 0);
+        assert_eq!(store.len(), 2);
+
+        let req = HttpRequest::get("https://example.com/next");
+        // Direct egress must not replay either proxy clearance.
+        assert!(store.prepare(&req).is_none());
+        // Proxy A gets only token-proxy-a.
+        let prep_a = store
+            .prepare_for_egress(&req, Some("http://proxy-a.example:8080"))
+            .unwrap()
+            .0;
+        assert_eq!(prep_a.headers["Cookie"], "cf_clearance=token-proxy-a");
+        // Proxy B gets only token-proxy-b.
+        let prep_b = store
+            .prepare_for_egress(&req, Some("http://proxy-b.example:8080"))
+            .unwrap()
+            .0;
+        assert_eq!(prep_b.headers["Cookie"], "cf_clearance=token-proxy-b");
+        // An unknown egress gets nothing.
+        assert!(store
+            .prepare_for_egress(&req, Some("http://proxy-c.example:8080"))
+            .is_none());
+
+        // Refusing proxy A rests only (example.com, proxy-a) and leaves proxy B intact.
+        store.refuse_for_egress("https://example.com/next", Some("http://proxy-a.example:8080"));
+        assert_eq!(store.len(), 1);
+        assert!(store
+            .prepare_for_egress(&req, Some("http://proxy-a.example:8080"))
+            .is_none());
+        assert!(store
+            .prepare_for_egress(&req, Some("http://proxy-b.example:8080"))
+            .is_some());
     }
 }
