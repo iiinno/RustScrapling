@@ -35,8 +35,8 @@ pub use clearance::Clearance;
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
 pub use plugins::{
-    PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
-    PLUGIN_CONTRACT_VERSION,
+    PlaybookSpec, PluginKind, PluginManifest, PluginProtocol, PluginRegistry, PluginRequest,
+    PluginResponse, PLUGIN_CONTRACT_VERSION,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 
