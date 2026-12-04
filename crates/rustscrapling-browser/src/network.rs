@@ -8,7 +8,49 @@
 use crate::CdpEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Classification of an in-flight request for solved-page stillness tracking.
+/// Data requests and scripts hold stillness while in flight and reset the quiet
+/// clock on non-empty completion; stylesheets hold stillness only while in
+/// flight so static assets finishing after parse never stretch the quiet window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InFlightResource {
+    Data { empty: bool },
+    Script { empty: bool, blocking: bool },
+    Stylesheet,
+}
+
+pub(crate) fn classify_request_type(kind: Option<&str>) -> Option<InFlightResource> {
+    match kind {
+        None | Some("Document" | "XHR" | "Fetch" | "EventSource") => {
+            Some(InFlightResource::Data { empty: false })
+        }
+        Some("Script") => Some(InFlightResource::Script {
+            empty: false,
+            blocking: false,
+        }),
+        Some("Stylesheet") => Some(InFlightResource::Stylesheet),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_empty_response(params: &Value) -> bool {
+    let status = params.pointer("/response/status").and_then(Value::as_u64);
+    if matches!(status, Some(204 | 205 | 304)) {
+        return true;
+    }
+    params
+        .pointer("/response/headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .is_some_and(|len| len.trim() == "0")
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct NetworkRecord {
@@ -129,6 +171,10 @@ pub(crate) struct NetworkCapture {
     pub(crate) finished: HashSet<String>,
     pub(crate) sensitive: HashSet<String>,
     pub(crate) ready: VecDeque<String>,
+    /// Currently in-flight tracked requests (data, script, stylesheet) so
+    /// post-solve stillness knows about requests that started before
+    /// `DOMContentLoaded`.
+    pub(crate) in_flight: HashMap<String, InFlightResource>,
 }
 
 /// Request-side data from `Network.requestWillBeSent`.
@@ -152,6 +198,7 @@ impl Default for NetworkCapture {
             finished: HashSet::new(),
             sensitive: HashSet::new(),
             ready: VecDeque::new(),
+            in_flight: HashMap::new(),
         }
     }
 }
@@ -180,6 +227,7 @@ impl NetworkCapture {
         self.finished.clear();
         self.sensitive.clear();
         self.ready.clear();
+        self.in_flight.clear();
     }
 
     pub(crate) fn observe(&mut self, event: &CdpEvent) {
@@ -199,10 +247,17 @@ impl NetworkCapture {
                     }
                 }
                 let Some(id) = id else { return };
+                let kind = event.params.get("type").and_then(Value::as_str);
+                if let Some(resource) = classify_request_type(kind) {
+                    self.in_flight.insert(id.to_owned(), resource);
+                }
                 self.record_request(id, event.params.get("request"));
             }
             "Page.frameNavigated" => {
                 if event.params.pointer("/frame/parentId").is_none() {
+                    // Requests belonging to the replaced document cannot affect
+                    // the new document's stillness once it commits.
+                    self.in_flight.clear();
                     if let Some(url) = event
                         .params
                         .pointer("/frame/url")
@@ -215,6 +270,14 @@ impl NetworkCapture {
             }
             "Network.responseReceived" => {
                 if let Some(id) = id {
+                    let empty = is_empty_response(&event.params);
+                    if let Some(slot) = self.in_flight.get_mut(id) {
+                        match slot {
+                            InFlightResource::Data { empty: flag }
+                            | InFlightResource::Script { empty: flag, .. } => *flag = empty,
+                            InFlightResource::Stylesheet => {}
+                        }
+                    }
                     self.records
                         .retain(|record| record.request_id.as_deref() != Some(id));
                     self.finished.remove(id);
@@ -272,6 +335,7 @@ impl NetworkCapture {
                 let Some(id) = id else {
                     return;
                 };
+                self.in_flight.remove(id);
                 let Some(record) = self
                     .records
                     .iter()
@@ -298,6 +362,7 @@ impl NetworkCapture {
             }
             "Network.loadingFailed" => {
                 if let Some(id) = id {
+                    self.in_flight.remove(id);
                     self.finished.insert(id.to_owned());
                     self.ready.retain(|ready| ready != id);
                     if let Some(record) = self

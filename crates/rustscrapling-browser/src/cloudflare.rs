@@ -521,21 +521,34 @@ async fn wait_for_non_interactive(
     timeout_ms: f64,
 ) -> Result<bool, BrowserError> {
     let deadline = Instant::now() + NON_INTERACTIVE_WINDOW;
+    let mut last_read: Option<Instant> = None;
+    let mut last_loader = page.main_loader_id();
     loop {
         let notified = page.monitor_notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let mut wait_cap = NON_INTERACTIVE_POLL;
         if !page.is_main_navigating() {
-            let html = page.source_with_shadow(false).await?;
-            if detect_cloudflare(&html) != Some(CloudflareChallenge::NonInteractive) {
-                break;
+            let loader = page.main_loader_id();
+            let elapsed_since_read = last_read.map(|at| at.elapsed());
+            let should_read = loader != last_loader
+                || elapsed_since_read.is_none_or(|elapsed| elapsed >= NON_INTERACTIVE_POLL);
+            if should_read {
+                last_loader = loader;
+                last_read = Some(Instant::now());
+                let html = page.source_with_shadow(false).await?;
+                if detect_cloudflare(&html) != Some(CloudflareChallenge::NonInteractive) {
+                    break;
+                }
+            } else if let Some(elapsed) = elapsed_since_read {
+                wait_cap = NON_INTERACTIVE_POLL.saturating_sub(elapsed);
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let _ = tokio::time::timeout(remaining.min(NON_INTERACTIVE_POLL), notified).await;
+        let _ = tokio::time::timeout(remaining.min(wait_cap), notified).await;
     }
     wait_for_parsed(page, timeout_ms).await?;
     challenge_cleared(page).await
@@ -644,7 +657,11 @@ pub(crate) async fn settle_after_solve(
             .saturating_duration_since(Instant::now())
             .as_secs_f64()
             * 1000.0;
-        wait_for_parsed(page, remaining_ms.max(1.0)).await?;
+        match wait_for_parsed(page, remaining_ms.max(1.0)).await {
+            Ok(()) => {}
+            Err(BrowserError::Timeout(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        }
         let current_loader = page.main_loader_id();
         if current_loader != verified_loader {
             verified_loader = current_loader;

@@ -219,13 +219,27 @@ struct DialogReply {
     prompt_text: Option<String>,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NavigationState {
+    #[default]
+    Idle,
+    /// A cross-document main-frame navigation started while `from_loader` was
+    /// active. Late lifecycle events still tagged with `from_loader` belong to
+    /// the outgoing document and cannot clear this state.
+    CrossDocument { from_loader: Option<String> },
+}
+
+impl NavigationState {
+    pub(crate) fn is_navigating(&self) -> bool {
+        matches!(self, Self::CrossDocument { .. })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MonitorState {
     pub(crate) loader_id: Option<String>,
     pub(crate) lifecycle: HashSet<String>,
-    /// True between main-frame `Page.frameStartedNavigating` and the
-    /// matching commit (`Page.frameNavigated`) or stop (`Page.frameStoppedLoading`).
-    pub(crate) navigating: bool,
+    pub(crate) navigation: NavigationState,
     dialog_replies: VecDeque<DialogReply>,
     dialog_error: Option<(usize, String)>,
     mouse: (f64, f64),
@@ -357,7 +371,15 @@ pub(crate) fn spawn_monitor(
                         state.lifecycle.insert(name.to_owned());
                     }
                     if matches!(name, "DOMContentLoaded" | "load") {
-                        state.navigating = false;
+                        let stale_outgoing = matches!(
+                            &state.navigation,
+                            NavigationState::CrossDocument {
+                                from_loader: Some(prev),
+                            } if state.loader_id.as_deref() == Some(prev.as_str())
+                        );
+                        if !stale_outgoing {
+                            state.navigation = NavigationState::Idle;
+                        }
                     }
                     drop(state);
                     shared.changed.notify_waiters();
@@ -375,15 +397,24 @@ pub(crate) fn spawn_monitor(
                     if event.params.get("frameId").and_then(Value::as_str)
                         == Some(main_frame.as_str())
                     {
-                        shared.lock().navigating = true;
-                        shared.changed.notify_waiters();
+                        let same_document = matches!(
+                            event.params.get("navigationType").and_then(Value::as_str),
+                            Some("sameDocument" | "historySameDocument")
+                        );
+                        if !same_document {
+                            let mut state = shared.lock();
+                            let from_loader = state.loader_id.clone();
+                            state.navigation = NavigationState::CrossDocument { from_loader };
+                            drop(state);
+                            shared.changed.notify_waiters();
+                        }
                     }
                 }
                 "Page.frameStoppedLoading" => {
                     if event.params.get("frameId").and_then(Value::as_str)
                         == Some(main_frame.as_str())
                     {
-                        shared.lock().navigating = false;
+                        shared.lock().navigation = NavigationState::Idle;
                         shared.changed.notify_waiters();
                     }
                 }
@@ -391,7 +422,7 @@ pub(crate) fn spawn_monitor(
                     if event.params.pointer("/frame/parentId").is_none() {
                         let mut state = shared.lock();
                         state.world = None;
-                        state.navigating = false;
+                        state.navigation = NavigationState::Idle;
                         let url = event
                             .params
                             .pointer("/frame/url")
@@ -435,12 +466,13 @@ pub(crate) fn spawn_monitor(
                     if event.params.get("frameId").and_then(Value::as_str)
                         == Some(main_frame.as_str())
                     {
+                        let mut state = shared.lock();
+                        state.navigation = NavigationState::Idle;
                         if let Some(url) = event.params.get("url").and_then(Value::as_str) {
-                            let mut state = shared.lock();
                             state.navigated_url = Some(url.to_owned());
-                            drop(state);
-                            shared.changed.notify_waiters();
                         }
+                        drop(state);
+                        shared.changed.notify_waiters();
                     }
                 }
                 "Page.javascriptDialogOpening" => {

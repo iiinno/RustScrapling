@@ -888,3 +888,661 @@ async fn a_non_data_subresource_does_not_reset_solved_page_stillness() {
         "Image subresources reset Stillness and delayed exit: {elapsed:?}"
     );
 }
+
+/// S-1: A slow JavaScript bundle (2 s response) in flight after a solved
+/// challenge must keep `Stillness` open until it finishes and its subsequent
+/// XHR renders the page body.
+#[tokio::test]
+async fn a_slow_script_bundle_keeps_stillness_open_until_its_xhr_renders_content() {
+    use rustscrapling_browser::BrowserGetOptions;
+    use std::sync::atomic::AtomicU8;
+    use std::time::{Duration, Instant};
+
+    // 0 = interstitial, 1 = thin shell while bundle downloads, 2 = rendered after XHR
+    let stage = Arc::new(AtomicU8::new(0));
+    let stage_server = Arc::clone(&stage);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = accept_async(stream).await.expect("CDP handshake");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        loop {
+            tokio::select! {
+                Some(event) = ev_rx.recv() => {
+                    let _ = socket.send(Message::Text(event.to_string().into())).await;
+                }
+                msg = socket.next() => {
+                    let Some(Ok(Message::Text(raw))) = msg else { break };
+                    let command: Value = serde_json::from_str(&raw).expect("CDP command");
+                    let method = command["method"].as_str().unwrap_or_default();
+                    let cur = stage_server.load(Ordering::SeqCst);
+                    let result = match method {
+                        "Target.createTarget" => json!({"targetId": "cf-tab"}),
+                        "Target.attachToTarget" => json!({"sessionId": "cf-page"}),
+                        "Page.enable"
+                        | "Page.setLifecycleEventsEnabled"
+                        | "Emulation.setFocusEmulationEnabled"
+                        | "Network.enable"
+                        | "Runtime.releaseObjectGroup" => json!({}),
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+                        "Page.navigate" => {
+                            let st = Arc::clone(&stage_server);
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "chl-loader",
+                                        "url": "https://spa.example/"
+                                    }}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "chl-loader", "name": "load"}
+                                }));
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                st.store(1, Ordering::SeqCst);
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-doc",
+                                        "type": "Document",
+                                        "response": {"url": "https://spa.example/", "status": 200, "headers": {}}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "spa-loader",
+                                        "url": "https://spa.example/"
+                                    }}
+                                }));
+                                // Slow JS bundle starts downloading before DOMContentLoaded.
+                                let _ = tx.send(json!({
+                                    "method": "Network.requestWillBeSent",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-bundle",
+                                        "type": "Script",
+                                        "request": {"url": "https://spa.example/bundle.js"}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "spa-loader", "name": "DOMContentLoaded"}
+                                }));
+                                // Bundle responds after 2.0 s (> SOLVED_PAGE_QUIET 1.2 s).
+                                tokio::time::sleep(Duration::from_millis(2_000)).await;
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-bundle",
+                                        "type": "Script",
+                                        "response": {"url": "https://spa.example/bundle.js", "status": 200, "headers": {"content-length": "524288"}}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Network.loadingFinished",
+                                    "sessionId": "cf-page",
+                                    "params": {"requestId": "req-bundle", "encodedDataLength": 524288}
+                                }));
+                                // Script executes and fires an XHR 200 ms later.
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                let _ = tx.send(json!({
+                                    "method": "Network.requestWillBeSent",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-xhr",
+                                        "type": "XHR",
+                                        "request": {"url": "https://spa.example/api/article"}
+                                    }
+                                }));
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-xhr",
+                                        "type": "XHR",
+                                        "response": {"url": "https://spa.example/api/article", "status": 200, "headers": {"content-length": "256"}}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Network.loadingFinished",
+                                    "sessionId": "cf-page",
+                                    "params": {"requestId": "req-xhr", "encodedDataLength": 256}
+                                }));
+                                st.store(2, Ordering::SeqCst);
+                            });
+                            json!({"frameId": "cf-tab", "loaderId": "chl-loader"})
+                        }
+                        "Page.getFrameTree" => json!({"frameTree": {
+                            "frame": {"id": "cf-tab", "url": "https://spa.example/"}
+                        }}),
+                        "DOM.getDocument" => json!({"root": {
+                            "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                            "localName": "", "nodeValue": ""
+                        }}),
+                        "DOM.getOuterHTML" => {
+                            let html = match cur {
+                                0 => PRECURSOR_INTERSTITIAL,
+                                1 => "<html><body><main></main></body></html>",
+                                _ => "<html><body><main>Rendered after slow script bundle and XHR fetch with plenty of visible article text to exceed the thin page threshold.</main></body></html>",
+                            };
+                            json!({"outerHTML": html})
+                        }
+                        "Runtime.evaluate" => {
+                            let len = if cur >= 2 { 220 } else { 0 };
+                            json!({"result": {"type": "number", "value": len}})
+                        }
+                        "Runtime.callFunctionOn" => {
+                            json!({"result": {"type": "object", "value": "complete"}})
+                        }
+                        other => panic!("unexpected CDP method: {other}"),
+                    };
+                    let reply = json!({"id": command["id"], "result": result});
+                    let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.expect("connect");
+    let started = Instant::now();
+    let response = client
+        .get_solving_cloudflare(
+            "https://spa.example/",
+            BrowserGetOptions {
+                capture_network: true,
+                capture_network_bodies: false,
+                ..BrowserGetOptions::default()
+            },
+            15_000.0,
+        )
+        .await
+        .expect("fetched");
+    let elapsed = started.elapsed();
+    assert_eq!(response.status, Some(200));
+    assert!(
+        response.body.contains("Rendered after slow script bundle"),
+        "returned empty shell before 2 s script + XHR completed (elapsed={elapsed:?}): {}",
+        response.body
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2_400),
+        "exited before slow script bundle finished: {elapsed:?}"
+    );
+}
+
+/// S-2: Transient `Runtime.evaluate` failures in `main_text` (e.g. execution
+/// context torn down during document swap) must be treated as unknown and keep
+/// waiting instead of reading as `u64::MAX` ("already rendered").
+#[tokio::test]
+async fn a_transient_main_text_failure_does_not_end_the_content_wait_early() {
+    use rustscrapling_browser::BrowserGetOptions;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    let cleared = Arc::new(AtomicBool::new(false));
+    let rendered = Arc::new(AtomicBool::new(false));
+    let eval_calls = Arc::new(AtomicUsize::new(0));
+    let cleared_server = Arc::clone(&cleared);
+    let rendered_server = Arc::clone(&rendered);
+    let eval_calls_server = Arc::clone(&eval_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = accept_async(stream).await.expect("CDP handshake");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        loop {
+            tokio::select! {
+                Some(event) = ev_rx.recv() => {
+                    let _ = socket.send(Message::Text(event.to_string().into())).await;
+                }
+                msg = socket.next() => {
+                    let Some(Ok(Message::Text(raw))) = msg else { break };
+                    let command: Value = serde_json::from_str(&raw).expect("CDP command");
+                    let method = command["method"].as_str().unwrap_or_default();
+                    let is_cleared = cleared_server.load(Ordering::SeqCst);
+                    let is_rendered = rendered_server.load(Ordering::SeqCst);
+                    if method == "Runtime.evaluate" {
+                        let n = eval_calls_server.fetch_add(1, Ordering::SeqCst);
+                        let reply = if n < 3 {
+                            json!({
+                                "id": command["id"],
+                                "error": {"code": -32000, "message": "Cannot find context with specified id"}
+                            })
+                        } else {
+                            let len = if is_rendered { 240 } else { 0 };
+                            json!({"id": command["id"], "result": {"result": {"type": "number", "value": len}}})
+                        };
+                        let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                        continue;
+                    }
+                    let result = match method {
+                        "Target.createTarget" => json!({"targetId": "cf-tab"}),
+                        "Target.attachToTarget" => json!({"sessionId": "cf-page"}),
+                        "Page.enable"
+                        | "Page.setLifecycleEventsEnabled"
+                        | "Emulation.setFocusEmulationEnabled"
+                        | "Network.enable"
+                        | "Runtime.releaseObjectGroup" => json!({}),
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+                        "Page.navigate" => {
+                            let flag = Arc::clone(&cleared_server);
+                            let done = Arc::clone(&rendered_server);
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "chl-loader",
+                                        "url": "https://swap.example/"
+                                    }}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "chl-loader", "name": "load"}
+                                }));
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                flag.store(true, Ordering::SeqCst);
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-doc",
+                                        "type": "Document",
+                                        "response": {"url": "https://swap.example/", "status": 200, "headers": {}}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "swap-loader",
+                                        "url": "https://swap.example/"
+                                    }}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "swap-loader", "name": "DOMContentLoaded"}
+                                }));
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                done.store(true, Ordering::SeqCst);
+                            });
+                            json!({"frameId": "cf-tab", "loaderId": "chl-loader"})
+                        }
+                        "Page.getFrameTree" => json!({"frameTree": {
+                            "frame": {"id": "cf-tab", "url": "https://swap.example/"}
+                        }}),
+                        "DOM.getDocument" => json!({"root": {
+                            "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                            "localName": "", "nodeValue": ""
+                        }}),
+                        "DOM.getOuterHTML" => {
+                            let html = if !is_cleared {
+                                PRECURSOR_INTERSTITIAL
+                            } else if !is_rendered {
+                                "<html><body><main></main></body></html>"
+                            } else {
+                                "<html><body><main>Full document rendered after transient execution context swap error recovered cleanly.</main></body></html>"
+                            };
+                            json!({"outerHTML": html})
+                        }
+                        "Runtime.callFunctionOn" => {
+                            json!({"result": {"type": "object", "value": "complete"}})
+                        }
+                        other => panic!("unexpected CDP method: {other}"),
+                    };
+                    let reply = json!({"id": command["id"], "result": result});
+                    let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.expect("connect");
+    let response = client
+        .get_solving_cloudflare(
+            "https://swap.example/",
+            BrowserGetOptions {
+                capture_network: true,
+                capture_network_bodies: false,
+                ..BrowserGetOptions::default()
+            },
+            15_000.0,
+        )
+        .await
+        .expect("fetched");
+    assert_eq!(response.status, Some(200));
+    assert!(
+        response.body.contains("Full document rendered"),
+        "exited early on Runtime.evaluate failure: {}",
+        response.body
+    );
+    assert!(eval_calls.load(Ordering::SeqCst) >= 4);
+}
+
+/// S-3: When a post-solve redirect in `settle_after_solve` exceeds the settle
+/// budget before `DOMContentLoaded` arrives, `settle_after_solve` must fall
+/// back to `Ok` (D-058) instead of failing the whole fetch with `Timeout`.
+#[tokio::test]
+async fn settle_after_solve_returns_ok_when_post_solve_parse_times_out() {
+    use rustscrapling_browser::BrowserGetOptions;
+    use std::sync::atomic::AtomicU8;
+    use std::time::Duration;
+
+    // 0 = interstitial, 1 = 403 redirect stub (parsed), 2 = slow canonical doc (never fires DCL)
+    let stage = Arc::new(AtomicU8::new(0));
+    let stage_server = Arc::clone(&stage);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = accept_async(stream).await.expect("CDP handshake");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        loop {
+            tokio::select! {
+                Some(event) = ev_rx.recv() => {
+                    let _ = socket.send(Message::Text(event.to_string().into())).await;
+                }
+                msg = socket.next() => {
+                    let Some(Ok(Message::Text(raw))) = msg else { break };
+                    let command: Value = serde_json::from_str(&raw).expect("CDP command");
+                    let method = command["method"].as_str().unwrap_or_default();
+                    let cur = stage_server.load(Ordering::SeqCst);
+                    let result = match method {
+                        "Target.createTarget" => json!({"targetId": "cf-tab"}),
+                        "Target.attachToTarget" => json!({"sessionId": "cf-page"}),
+                        "Page.enable"
+                        | "Page.setLifecycleEventsEnabled"
+                        | "Emulation.setFocusEmulationEnabled"
+                        | "Network.enable"
+                        | "Runtime.releaseObjectGroup" => json!({}),
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+                        "Page.navigate" => {
+                            let st = Arc::clone(&stage_server);
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-chl",
+                                        "type": "Document",
+                                        "response": {"url": "https://slow-parse.example/q", "status": 403, "headers": {}}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "chl-loader",
+                                        "url": "https://slow-parse.example/q"
+                                    }}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "chl-loader", "name": "load"}
+                                }));
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                st.store(1, Ordering::SeqCst);
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "stub-loader",
+                                        "url": "https://slow-parse.example/q"
+                                    }}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "stub-loader", "name": "DOMContentLoaded"}
+                                }));
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                st.store(2, Ordering::SeqCst);
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-canon",
+                                        "type": "Document",
+                                        "response": {"url": "https://slow-parse.example/canonical", "status": 200, "headers": {}}
+                                    }
+                                }));
+                                // Commit without DOMContentLoaded (readyState stays "loading").
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "canon-loader",
+                                        "url": "https://slow-parse.example/canonical"
+                                    }}
+                                }));
+                            });
+                            json!({"frameId": "cf-tab", "loaderId": "chl-loader"})
+                        }
+                        "Page.getFrameTree" => json!({"frameTree": {
+                            "frame": {"id": "cf-tab", "url": "https://slow-parse.example/canonical"}
+                        }}),
+                        "DOM.getDocument" => json!({"root": {
+                            "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                            "localName": "", "nodeValue": ""
+                        }}),
+                        "DOM.getOuterHTML" => {
+                            let html = match cur {
+                                0 => PRECURSOR_INTERSTITIAL,
+                                1 => REDIRECT_STUB,
+                                _ => CANONICAL_ARTICLE,
+                            };
+                            json!({"outerHTML": html})
+                        }
+                        "Runtime.evaluate" => json!({"result": {"type": "number", "value": 200}}),
+                        "Runtime.callFunctionOn" => {
+                            let state = if cur >= 2 { "loading" } else { "interactive" };
+                            json!({"result": {"type": "object", "value": state}})
+                        }
+                        other => panic!("unexpected CDP method: {other}"),
+                    };
+                    let reply = json!({"id": command["id"], "result": result});
+                    let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.expect("connect");
+    let response = client
+        .get_solving_cloudflare(
+            "https://slow-parse.example/q",
+            BrowserGetOptions {
+                capture_network: true,
+                capture_network_bodies: false,
+                ..BrowserGetOptions::default()
+            },
+            700.0,
+        )
+        .await
+        .expect("settle timeout must fall back to Ok and read the page");
+    assert_eq!(response.status, Some(200));
+    assert!(response.body.contains("Canonical article content"));
+}
+
+/// S-4: A same-document navigation (`frameStartedNavigating` followed only by
+/// `navigatedWithinDocument`) must clear `navigating`, and a stale outgoing
+/// document's `load` event must not clear a new cross-document navigation early.
+#[tokio::test]
+async fn same_document_nav_and_stale_load_keep_navigating_accurate() {
+    use rustscrapling_browser::BrowserGetOptions;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let cleared = Arc::new(AtomicBool::new(false));
+    let cleared_server = Arc::clone(&cleared);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = accept_async(stream).await.expect("CDP handshake");
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        loop {
+            tokio::select! {
+                Some(event) = ev_rx.recv() => {
+                    let _ = socket.send(Message::Text(event.to_string().into())).await;
+                }
+                msg = socket.next() => {
+                    let Some(Ok(Message::Text(raw))) = msg else { break };
+                    let command: Value = serde_json::from_str(&raw).expect("CDP command");
+                    let method = command["method"].as_str().unwrap_or_default();
+                    let is_cleared = cleared_server.load(Ordering::SeqCst);
+                    let result = match method {
+                        "Target.createTarget" => json!({"targetId": "cf-tab"}),
+                        "Target.attachToTarget" => json!({"sessionId": "cf-page"}),
+                        "Page.enable"
+                        | "Page.setLifecycleEventsEnabled"
+                        | "Emulation.setFocusEmulationEnabled"
+                        | "Network.enable"
+                        | "Runtime.releaseObjectGroup" => json!({}),
+                        "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+                        "Page.navigate" => {
+                            let flag = Arc::clone(&cleared_server);
+                            let tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "chl-loader",
+                                        "url": "https://spa-router.example/"
+                                    }}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "chl-loader", "name": "load"}
+                                }));
+                                // 1) Cross-document navigation starts while outgoing chl-loader fires a stale load.
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameStartedNavigating",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "navigationType": "differentDocument"}
+                                }));
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                // Stale outgoing load must NOT clear navigating.
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "chl-loader", "name": "load"}
+                                }));
+                                // New document commits 200 ms later.
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                flag.store(true, Ordering::SeqCst);
+                                let _ = tx.send(json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": "cf-page",
+                                    "params": {
+                                        "requestId": "req-doc",
+                                        "type": "Document",
+                                        "response": {"url": "https://spa-router.example/", "status": 200, "headers": {}}
+                                    }
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": "cf-page",
+                                    "params": {"frame": {
+                                        "id": "cf-tab",
+                                        "loaderId": "app-loader",
+                                        "url": "https://spa-router.example/"
+                                    }}
+                                }));
+                                // 2) SPA router performs a same-document navigation without frameStoppedLoading.
+                                let _ = tx.send(json!({
+                                    "method": "Page.frameStartedNavigating",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab"}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.navigatedWithinDocument",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "url": "https://spa-router.example/#/article"}
+                                }));
+                                let _ = tx.send(json!({
+                                    "method": "Page.lifecycleEvent",
+                                    "sessionId": "cf-page",
+                                    "params": {"frameId": "cf-tab", "loaderId": "app-loader", "name": "DOMContentLoaded"}
+                                }));
+                            });
+                            json!({"frameId": "cf-tab", "loaderId": "chl-loader"})
+                        }
+                        "Page.getFrameTree" => json!({"frameTree": {
+                            "frame": {"id": "cf-tab", "url": "https://spa-router.example/#/article"}
+                        }}),
+                        "DOM.getDocument" => json!({"root": {
+                            "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                            "localName": "", "nodeValue": ""
+                        }}),
+                        "DOM.getOuterHTML" => {
+                            json!({"outerHTML": if is_cleared { CANONICAL_ARTICLE } else { PRECURSOR_INTERSTITIAL }})
+                        }
+                        "Runtime.evaluate" => json!({"result": {"type": "number", "value": 200}}),
+                        "Runtime.callFunctionOn" => {
+                            json!({"result": {"type": "object", "value": "interactive"}})
+                        }
+                        other => panic!("unexpected CDP method: {other}"),
+                    };
+                    let reply = json!({"id": command["id"], "result": result});
+                    let _ = socket.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.expect("connect");
+    let started = Instant::now();
+    let response = client
+        .get_solving_cloudflare(
+            "https://spa-router.example/",
+            BrowserGetOptions {
+                capture_network: true,
+                capture_network_bodies: false,
+                ..BrowserGetOptions::default()
+            },
+            15_000.0,
+        )
+        .await
+        .expect("fetched");
+    let elapsed = started.elapsed();
+    assert_eq!(response.status, Some(200));
+    assert_eq!(response.final_url, "https://spa-router.example/#/article");
+    assert!(response.body.contains("Canonical article content"));
+    assert!(
+        elapsed >= Duration::from_millis(280),
+        "stale outgoing load cleared navigating prematurely: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "same-document navigation left navigating stuck: {elapsed:?}"
+    );
+}

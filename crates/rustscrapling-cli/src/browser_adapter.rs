@@ -351,8 +351,12 @@ impl CdpBackend {
             handle.abort();
         }
         for slot in self.headless.iter().chain([&self.headed]) {
-            if let Some(client) = slot.lock().await.take() {
-                let _ = client.shutdown().await;
+            if let Ok(mut guard) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), slot.lock()).await
+            {
+                if let Some(client) = guard.take() {
+                    let _ = client.shutdown().await;
+                }
             }
         }
     }
@@ -374,31 +378,45 @@ impl CdpBackend {
             .map_err(|_| failed("browser pool closed"))?;
         // With the permit held, at least one slot is free.
         let mut free = None;
+        let mut free_index = None;
         let mut found_running = false;
-        for slot in &self.headless {
+        for (idx, slot) in self.headless.iter().enumerate() {
             if let Ok(guard) = slot.try_lock() {
                 if guard.is_some() {
                     free = Some(guard);
+                    free_index = Some(idx);
                     found_running = true;
                     break;
                 }
                 if free.is_none() {
                     free = Some(guard);
+                    free_index = Some(idx);
                 }
             }
         }
-        // If no slot is already warm and slot 0 is mid-warmup, the first
-        // arriving request claims slot 0 instead of launching a second Chrome
-        // in slot 1; any concurrent request takes another free slot. If slot 0
-        // was locked by warmup during the loop and `pool_size == 1`, await it.
-        let guard = if !found_running
-            && !self.headless.is_empty()
-            && self
+        // If no slot is already warm and slot 0 is mid-warmup (or just
+        // finished warming right after its `try_lock` missed), claim slot 0
+        // instead of launching a duplicate Chrome in slot 1.
+        let guard = if !found_running && !self.headless.is_empty() && free_index != Some(0) {
+            if self
                 .warming
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            drop(free);
-            self.headless[0].lock().await
+            {
+                drop(free);
+                self.headless[0].lock().await
+            } else if let Ok(slot0) = self.headless[0].try_lock() {
+                if slot0.is_some() || free.is_none() {
+                    drop(free);
+                    slot0
+                } else {
+                    drop(slot0);
+                    free.expect("free is Some above")
+                }
+            } else if let Some(guard) = free {
+                guard
+            } else {
+                self.headless[0].lock().await
+            }
         } else if let Some(guard) = free {
             guard
         } else if !self.headless.is_empty() {

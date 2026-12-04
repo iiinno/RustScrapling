@@ -53,8 +53,8 @@ pub use state::{
 pub use transport::{BrowserError, CdpEvent};
 
 pub(crate) use network::{
-    redact_network_url, sanitized_api_body, sanitized_request_body, NetworkCapture,
-    MAX_NETWORK_BODY_BYTES,
+    classify_request_type, is_empty_response, redact_network_url, sanitized_api_body,
+    sanitized_request_body, InFlightResource, NetworkCapture, MAX_NETWORK_BODY_BYTES,
 };
 
 use chromiumoxide_cdp::cdp::browser_protocol::{dom, target};
@@ -334,7 +334,7 @@ async fn wait_after_load(
             )
             .await;
     } else if !wait.is_requested() {
-        let initial_text = main_text(page).await.unwrap_or(u64::MAX);
+        let initial_text = main_text(page).await;
         let is_interstitial = if after_solve {
             false
         } else {
@@ -343,7 +343,7 @@ async fn wait_after_load(
                 Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
             )
         };
-        if initial_text < THIN_PAGE_TEXT && !is_interstitial {
+        if initial_text.is_none_or(|len| len < THIN_PAGE_TEXT) && !is_interstitial {
             // Wait for the content itself rather than for the network: Obscura
             // reports idle before an app's data request lands, and a page's
             // navigation text alone made the whole body look rendered (note.com).
@@ -366,8 +366,8 @@ async fn wait_after_load(
                     }
                     continue;
                 }
-                let text = main_text(page).await.unwrap_or(u64::MAX);
-                if text >= THIN_PAGE_TEXT {
+                let text = main_text(page).await;
+                if text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
                     break;
                 }
                 if let Some(stillness) = stillness.as_mut() {
@@ -399,94 +399,112 @@ async fn wait_after_load(
 }
 
 /// Tracks how long a page has been still: no data-bearing request
-/// (`Document`/`XHR`/`Fetch`/`EventSource`) in flight, no navigation, and no
-/// change in the main text. Static subresources (`Image`/`Stylesheet`/`Font`/
-/// `Ping`/`Script`) and empty telemetry responses (`204`/`205`/`304` or
-/// zero-length bodies such as `/g/collect` and `/cdn-cgi/rum`) do not reset
-/// stillness once they finish.
+/// (`Document`/`XHR`/`Fetch`/`EventSource`), `Script`, or `Stylesheet` in
+/// flight, no navigation, and no change in the main text. Static subresources
+/// (`Image`/`Font`/`Ping`, completed `Stylesheet`s, and quick completed
+/// `Script`s) and empty telemetry responses (`204`/`205`/`304` or zero-length
+/// bodies such as `/g/collect` and `/cdn-cgi/rum`) do not reset the quiet
+/// clock. Any in-flight `Script` or `Stylesheet` pauses stillness while
+/// downloading, and a long-running non-empty `Script` resets the quiet clock
+/// once it completes so any XHR or DOM render it starts is observed.
 struct Stillness<'a> {
     events: tokio::sync::MutexGuard<'a, tokio::sync::broadcast::Receiver<CdpEvent>>,
     session_id: &'a str,
-    /// In-flight data requests keyed by `requestId`; the value records whether
-    /// `Network.responseReceived` already marked the response as empty.
-    in_flight: HashMap<String, bool>,
-    text: u64,
-    since: tokio::time::Instant,
-}
-
-fn is_content_request_type(kind: Option<&str>) -> bool {
-    matches!(
-        kind,
-        None | Some("Document" | "XHR" | "Fetch" | "EventSource")
-    )
-}
-
-fn is_empty_response(params: &Value) -> bool {
-    let status = params.pointer("/response/status").and_then(Value::as_u64);
-    if matches!(status, Some(204 | 205 | 304)) {
-        return true;
-    }
-    params
-        .pointer("/response/headers")
-        .and_then(Value::as_object)
-        .and_then(|headers| {
-            headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, v)| v.as_str())
-        })
-        .is_some_and(|len| len.trim() == "0")
+    in_flight: HashMap<String, InFlightResource>,
+    text: Option<u64>,
+    quiet: Duration,
+    last_tick: tokio::time::Instant,
 }
 
 impl<'a> Stillness<'a> {
-    async fn new(page: &'a BrowserPage, initial_text: u64) -> Self {
+    async fn new(page: &'a BrowserPage, initial_text: Option<u64>) -> Self {
         let mut events = page.events.lock().await;
         // Events of the navigation and the solve are already accounted for.
         while events.try_recv().is_ok() {}
+        let mut in_flight = if page.network_enabled {
+            page.wait_network_caught_up(Duration::from_millis(50)).await;
+            page.snapshot_in_flight().await
+        } else {
+            HashMap::new()
+        };
+        for resource in in_flight.values_mut() {
+            if let InFlightResource::Script { blocking, .. } = resource {
+                *blocking = true;
+            }
+        }
         Self {
             events,
             session_id: &page.session_id,
-            in_flight: HashMap::new(),
+            in_flight,
             text: initial_text,
-            since: tokio::time::Instant::now(),
+            quiet: Duration::ZERO,
+            last_tick: tokio::time::Instant::now(),
         }
     }
 
     fn mark_active(&mut self) {
-        self.since = tokio::time::Instant::now();
+        self.quiet = Duration::ZERO;
+        self.last_tick = tokio::time::Instant::now();
     }
 
     /// How long the page has been still, given the main text just measured.
-    fn still_for(&mut self, text: u64) -> Duration {
-        let mut moved = self.text != text;
-        self.text = text;
+    /// `None` means `main_text` could not be read (e.g. execution context torn
+    /// down during navigation) and is treated as active rather than rendered.
+    fn still_for(&mut self, text: Option<u64>) -> Duration {
+        let mut moved = match text {
+            Some(len) => {
+                let changed = self.text != Some(len);
+                self.text = Some(len);
+                changed
+            }
+            None => true,
+        };
+        let was_in_flight = !self.in_flight.is_empty();
         loop {
             match self.events.try_recv() {
                 Ok(event) if event.session_id.as_deref() == Some(self.session_id) => {
                     let id = event.params.get("requestId").and_then(Value::as_str);
                     let kind = event.params.get("type").and_then(Value::as_str);
                     match (event.method.as_str(), id) {
-                        ("Network.requestWillBeSent", Some(id))
-                            if is_content_request_type(kind) =>
-                        {
-                            self.in_flight.insert(id.to_owned(), false);
+                        ("Network.requestWillBeSent", Some(id)) => {
+                            if let Some(resource) = classify_request_type(kind) {
+                                self.in_flight.insert(id.to_owned(), resource);
+                            }
                         }
                         ("Network.responseReceived", Some(id)) => {
                             let empty = is_empty_response(&event.params);
                             if let Some(slot) = self.in_flight.get_mut(id) {
-                                *slot = empty;
-                            } else if is_content_request_type(kind) && !empty {
+                                match slot {
+                                    InFlightResource::Data { empty: flag }
+                                    | InFlightResource::Script { empty: flag, .. } => *flag = empty,
+                                    InFlightResource::Stylesheet => {}
+                                }
+                            } else if matches!(
+                                classify_request_type(kind),
+                                Some(InFlightResource::Data { .. })
+                            ) && !empty
+                            {
                                 moved = true;
                             }
                         }
                         ("Network.loadingFinished", Some(id)) => {
-                            if let Some(empty) = self.in_flight.remove(id) {
+                            if let Some(resource) = self.in_flight.remove(id) {
                                 let encoded = event
                                     .params
                                     .get("encodedDataLength")
                                     .and_then(Value::as_f64);
-                                if !empty && encoded != Some(0.0) {
-                                    moved = true;
+                                match resource {
+                                    InFlightResource::Data { empty } => {
+                                        if !empty && encoded != Some(0.0) {
+                                            moved = true;
+                                        }
+                                    }
+                                    InFlightResource::Script { empty, blocking } => {
+                                        if blocking && !empty && encoded != Some(0.0) {
+                                            moved = true;
+                                        }
+                                    }
+                                    InFlightResource::Stylesheet => {}
                                 }
                             }
                         }
@@ -506,13 +524,23 @@ impl<'a> Stillness<'a> {
             }
         }
         let now = tokio::time::Instant::now();
-        if moved {
-            self.since = now;
+        let dt = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        for resource in self.in_flight.values_mut() {
+            if let InFlightResource::Script { blocking, .. } = resource {
+                *blocking = true;
+            }
         }
-        if !self.in_flight.is_empty() {
+        if moved {
+            self.quiet = Duration::ZERO;
+        }
+        if text.is_none() || !self.in_flight.is_empty() {
             return Duration::ZERO;
         }
-        now - self.since
+        if !moved && !was_in_flight {
+            self.quiet += dt;
+        }
+        self.quiet
     }
 }
 
@@ -1664,7 +1692,11 @@ impl BrowserPage {
     }
 
     pub(crate) fn is_main_navigating(&self) -> bool {
-        self.monitor.lock().navigating
+        self.monitor.lock().navigation.is_navigating()
+    }
+
+    pub(crate) async fn snapshot_in_flight(&self) -> HashMap<String, InFlightResource> {
+        self.network.lock().await.in_flight.clone()
     }
 
     pub(crate) fn main_loader_id(&self) -> Option<String> {
