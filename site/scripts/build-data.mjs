@@ -1,7 +1,7 @@
 // Builds src/data/bench.json from the committed benchmark rows.
 // Every number the site shows is computed here from bench/results/public,
 // so nothing on the page is typed in by hand.
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -119,5 +119,7 @@ const out = {
   trials,
   tiers: { cold: tierOf("rustscrapling_cold"), warm: tierOf("rustscrapling_warm") },
 };
-writeFileSync(join(here, "..", "src", "data", "bench.json"), JSON.stringify(out));
+const dataDir = join(here, "..", "src", "data");
+mkdirSync(dataDir, { recursive: true });
+writeFileSync(join(dataDir, "bench.json"), JSON.stringify(out));
 console.log(`bench.json: ${trials.length} trials, ${urls.length} URLs, ${tools.length} tools`);
