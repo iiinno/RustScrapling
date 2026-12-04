@@ -268,6 +268,55 @@ impl Connection {
             .await
     }
 
+    /// Dispatch a CDP command without waiting for its response, returning
+    /// its request id and response channel. Callers that abandon waiting
+    /// before a response arrives should call [`Self::cancel_pending`].
+    pub async fn dispatch(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        write_timeout: Duration,
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, BrowserError>>), BrowserError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().await.insert(id, sender);
+        if trace_enabled() {
+            trace(format_args!("send id={id} method={method}"));
+        }
+        self.history.lock().await.push(method.to_owned());
+        let payload = serde_json::to_string(&OutgoingCommand {
+            id,
+            method,
+            params: &params,
+            session_id,
+        })
+        .map_err(|e| BrowserError::Protocol(e.to_string()))?;
+        let data = Message::Text(payload.into());
+        let deadline = tokio::time::Instant::now() + write_timeout;
+        match tokio::time::timeout_at(deadline, async move {
+            self.writer.lock().await.send(data).await
+        })
+        .await
+        {
+            Ok(Ok(())) => Ok((id, receiver)),
+            Ok(Err(error)) => {
+                self.pending.lock().await.remove(&id);
+                Err(BrowserError::Io(error.to_string()))
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(BrowserError::Timeout(method.into()))
+            }
+        }
+    }
+
+    /// Remove an abandoned pending CDP command so it does not linger in the
+    /// pending map when a caller exits early (e.g. early content-ready nav).
+    pub async fn cancel_pending(&self, id: u64) {
+        self.pending.lock().await.remove(&id);
+    }
+
     /// Use an explicit response timeout for optional body capture. Unlike
     /// canceling `send()` from outside, this removes the pending CDP sender
     /// before returning and avoids accumulating abandoned requests.
