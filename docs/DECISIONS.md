@@ -838,3 +838,17 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 初回が `Embedded`（Turnstile `api.js` のみ）で challenge-platform iframe が未出現のページは 5 秒待たずに即座に通常ページとして扱う（D-041・D-054・D-055 と整合）。
   - `BrowserGetOptions` に `capture_network_bodies: bool`（既定 `true`）を追加した。
 - 戻し方: `perf/cloudflare-cold-6s` のコミットを revert する（または `daemon.rs` の先回り起動・`cloudflare.rs`/`lib.rs` の待ち定数と `Stillness` フィルタを D-058 の状態へ戻す）。
+
+## D-060 LimitBreak を本体に同梱し、既定は無効のまま設定で切り替える（#106、#47、#48、2026-12-04、`feat/limitbreak-merge`）
+
+- 問題: LimitBreak（profiles、playbooks、providers、sessions）は別リポジトリ `iiinno/RustScrapling-LimitBreak` に置いていた。しかし fetch、auto、daemon には配線されておらず、`RUSTSCRAPLING_PLUGIN_DIR` に入れても取得は変わらなかった（#47）。proxy の選択は Python のプラグインを毎回起動するので、1 回あたり約 35 ms かかった（#48）。そのリポジトリも公開されているので、分けても公開範囲は変わらない。一方で、試験と配備の経路は二重になっていた。
+- 決定:
+  - 中身を `extensions/limitbreak/`（元の `28619e5`）へ移し、本体に同梱する。`plugins.rs` 冒頭の「本体はサイト別の連携を同梱しない」は、「同梱するが既定では読み込まない」に改める。
+  - 既定は無効にする。`--limitbreak` か `RUSTSCRAPLING_LIMITBREAK=1` で有効にし、`--profile speed|reliability|low-load|research` でプロファイルを選ぶ。fetch、auto、daemon、MCP、crawl、research で同じように効く。無効のとき `Fetcher` は `limitbreak: None` で、playbook、proxy、hook の処理は一切しない。
+  - playbook は読み込み時にドメインの索引（`PlaybookIndex`）を作り、取得のたびの照合を軽くする。
+  - proxy の重み付き選択と結果の報告は Rust で書き、Python を呼ばない。状態は `private_file`（`0600`、シンボリックリンクを拒否）で `$XDG_STATE_HOME/limitbreak/` に書き、`/tmp` には置かない。
+  - challenge hook は、チャレンジを検出したときだけ `spawn_blocking` で呼ぶ。利用者が有効にした hook の失敗は型付きのエラー（`plugin`）として返し、成功を装わない。同梱の hook は既定で無効にしてある。
+  - `speed` の `obey_robots = false` は、利用者が `--profile speed` を明示したときだけ効かせる。
+  - 出力の JSON に、LimitBreak が有効かどうかと選んだプロファイルを記録する。
+- 試験: `fetch/tests/limitbreak_runtime.rs` と `cli/tests/limitbreak_cli.rs` で、無効のとき挙動が変わらないこと、playbook の照合、proxy の選択と報告、hook がチャレンジのときだけ動き失敗が型付きのエラーになることを確かめる。
+- 互換影響: 無効のときは挙動を変えない。`FetchErrorKind` に `plugin` を加える。別リポジトリは、取り込みのマージ後にアーカイブするかを利用者が決める。

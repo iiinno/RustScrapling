@@ -1,0 +1,11 @@
+{
+  "contract_version": 1,
+  "id": "weighted-proxy-rotator",
+  "kind": "provider",
+  "version": "0.3.0",
+  "entry": "python3 providers/proxy_rotator.py",
+  "domain_patterns": ["*"],
+  "capabilities": ["proxy_select", "proxy_report"],
+  "enabled": true,
+  "timeout_ms": 5000
+}

@@ -1,0 +1,7 @@
+{
+  "contract_version": 1,
+  "id": "tech-forum",
+  "domain_pattern": "forum.example.org",
+  "preferred_tier": "http",
+  "extract_selectors": {"thread": "article.post"}
+}

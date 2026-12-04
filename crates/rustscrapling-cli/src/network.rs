@@ -95,6 +95,8 @@ pub struct RequestOptions {
     /// Wait for a CSS selector to become visible in browser tiers.
     #[arg(long, value_name = "CSS")]
     pub wait_selector: Option<String>,
+    #[command(flatten)]
+    pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
 
 /// Validate `--init-script` before a browser is started, so a bad path is an
@@ -213,6 +215,7 @@ async fn request_via_daemon(
     url: &str,
     options: &RequestOptions,
     tier: DaemonTier,
+    limitbreak: Option<&rustscrapling_fetch::LimitBreakRuntime>,
 ) -> Result<Option<DaemonFetchResult>, String> {
     if !daemon_compatible(options) {
         return Ok(None);
@@ -224,15 +227,16 @@ async fn request_via_daemon(
     else {
         return Ok(None);
     };
+    let status = client.status().await.map_err(|e| daemon::typed_error(&e))?;
     // A daemon started without RUSTSCRAPLING_PUBLIC_ONLY would fetch what
     // this process must refuse; the request is fetched here instead (D-042).
-    if crate::policy::public_only()
-        && !client
-            .status()
-            .await
-            .map_err(|e| daemon::typed_error(&e))?
-            .public_only
-    {
+    if crate::policy::public_only() && !status.public_only {
+        return Ok(None);
+    }
+    // Never silently mix a LimitBreak-enabled daemon with a disabled CLI call,
+    // or serve a different LimitBreak profile than the caller requested (D-060).
+    let expected_lb = crate::limitbreak::daemon_info(limitbreak);
+    if status.limitbreak != expected_lb {
         return Ok(None);
     }
     let mut request = DaemonFetchRequest::get(url);
@@ -246,6 +250,7 @@ async fn request_via_daemon(
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
     refuse_browser_only_options(options)?;
+    let lb = options.limitbreak.resolve()?;
     if options.timeout == 0 {
         return Err(error(
             "invalid_request",
@@ -259,7 +264,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
     let response = runtime.block_on(async {
         if method == "GET" {
-            if let Some(result) = request_via_daemon(target, options, DaemonTier::Http).await? {
+            if let Some(result) =
+                request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
+            {
                 return Ok(rustscrapling_http::HttpResponse {
                     status: result.status,
                     final_url: result.final_url,
@@ -282,6 +289,23 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         if let Some(data) = &options.data {
             request = request.body(data.as_bytes().to_vec());
         }
+        if let Some(lb_runtime) = &lb {
+            let fetcher = Fetcher::new(client, FetchPolicy::default())
+                .with_limitbreak(std::sync::Arc::clone(lb_runtime));
+            let resp = fetcher
+                .fetch(request, FetchTier::Http)
+                .await
+                .map_err(fetch_error)?;
+            return Ok(rustscrapling_http::HttpResponse {
+                status: resp.status,
+                final_url: resp.final_url,
+                headers: resp.headers,
+                body: resp.body,
+                http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
+                attempts: 1,
+                http3_attempted: false,
+            });
+        }
         client.request(request).await.map_err(|err| {
             let hint = match err.kind {
                 rustscrapling_http::ErrorKind::Proxy => {
@@ -300,13 +324,16 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
     let decoded = ContentInput::from(&response)
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
-    let document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    document["limitbreak"] =
+        crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
 }
 
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
+    let lb = options.limitbreak.resolve()?;
     if options.timeout == 0 {
         return Err(error(
             "invalid_request",
@@ -333,10 +360,12 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             FetchTier::Browser => DaemonTier::Browser,
             FetchTier::Headed => DaemonTier::Headed,
         };
-        let via_daemon =
-            tokio::time::timeout_at(deadline, request_via_daemon(target, options, ipc_tier))
-                .await
-                .map_err(|_| over_budget(options))??;
+        let via_daemon = tokio::time::timeout_at(
+            deadline,
+            request_via_daemon(target, options, ipc_tier, lb.as_deref()),
+        )
+        .await
+        .map_err(|_| over_budget(options))??;
         if let Some(result) = via_daemon {
             return Ok(rustscrapling_fetch::FetchResponse {
                 status: result.status,
@@ -356,12 +385,20 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
         let mut fetcher = Fetcher::new(client, FetchPolicy::default());
+        if let Some(lb_runtime) = &lb {
+            fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
+        }
         // Obscura is the default browser and Chrome the fallback; an explicit
         // engine flag pins the run to that engine alone.
+        let effective_wait_selector = options.wait_selector.clone().or_else(|| {
+            lb.as_deref()
+                .and_then(|runtime| runtime.match_playbook_url(target))
+                .and_then(|pb| pb.spec.wait_selector.clone())
+        });
         let wait_policy = rustscrapling_browser::PageWait {
             network_idle: options.network_idle,
             wait_ms: options.wait,
-            wait_selector: options.wait_selector.clone(),
+            wait_selector: effective_wait_selector,
         };
         let lane = BrowserLane::open_with_wait(
             options.chrome_path.clone(),
@@ -400,6 +437,8 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
+    document["limitbreak"] =
+        crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
 }
 
@@ -410,6 +449,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
     if target.starts_with("http://") || target.starts_with("https://") {
         return run_request("GET", target, options);
     }
+    let lb = options.limitbreak.resolve()?;
     let html = if target == "-" {
         use std::io::Read;
         let mut source = String::new();
@@ -437,6 +477,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "status": null,
         "tier": "local",
         "protocol": null,
+        "limitbreak": crate::limitbreak::status_json(lb.as_deref()),
         "metadata": parsed.metadata,
         "extraction": parsed.stats,
         "headings": parsed.headings,

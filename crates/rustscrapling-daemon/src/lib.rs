@@ -11,7 +11,7 @@ mod service;
 pub use persistence::learned_routes;
 pub use protocol::{
     DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    NetworkRecord, Status,
+    LimitBreakInfo, NetworkRecord, Status,
 };
 pub use service::{
     reclaim_stale_state, sweep_stale_profiles, DaemonClient, DaemonConfig, DaemonServer,

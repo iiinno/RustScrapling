@@ -14,7 +14,10 @@ use rustscrapling_browser::{
     LoadState, NetworkRecord, ObscuraOptions, PageSettings, ProxyConfig,
 };
 use rustscrapling_extract::compat::{convert_content, ContentFormat};
-use rustscrapling_fetch::{ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason};
+use rustscrapling_fetch::{
+    challenge_detected, ladder_page_improves, ladder_page_reason, FallbackNote, FallbackReason,
+    FetchTier, LimitBreakError, LimitBreakReceipt, LimitBreakRuntime,
+};
 use rustscrapling_http::{
     decode_body, CookieJar, HttpClient, HttpOptions, HttpRequest, HttpResponse,
 };
@@ -70,6 +73,20 @@ impl From<rustscrapling_browser::BrowserError> for BackendError {
             rustscrapling_browser::BrowserError::Io(_) => "browser_io",
             rustscrapling_browser::BrowserError::Protocol(_) => "browser_protocol",
             rustscrapling_browser::BrowserError::Blocked(_) => "blocked",
+        };
+        Self::new(kind, error.to_string())
+    }
+}
+
+impl From<LimitBreakError> for BackendError {
+    fn from(error: LimitBreakError) -> Self {
+        let kind = match error {
+            LimitBreakError::InvalidSwitch(_)
+            | LimitBreakError::InvalidProfile(_)
+            | LimitBreakError::Config(_)
+            | LimitBreakError::Playbook(_) => "invalid_arguments",
+            LimitBreakError::Proxy(_) => "proxy",
+            LimitBreakError::ChallengeHook(_) => "plugin",
         };
         Self::new(kind, error.to_string())
     }
@@ -356,10 +373,22 @@ pub struct RuntimeBackend {
     /// in `_browsers/_types.py`), so it is a launch setting of the server the
     /// CLI owns, exactly like `dns_over_https`.
     init_script: Option<InitScript>,
+    /// Opt-in LimitBreak runtime (D-060). `None` by default for zero overhead.
+    limitbreak: Option<Arc<LimitBreakRuntime>>,
 }
 impl RuntimeBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach an opt-in LimitBreak runtime (D-060).
+    pub fn with_limitbreak(mut self, runtime: Option<Arc<LimitBreakRuntime>>) -> Self {
+        self.limitbreak = runtime;
+        self
+    }
+
+    pub fn limitbreak(&self) -> Option<&Arc<LimitBreakRuntime>> {
+        self.limitbreak.as_ref()
     }
 
     /// Upstream `dns_over_https`, for every launch's DNS (D-034).
@@ -978,6 +1007,23 @@ impl RuntimeBackend {
                 BackendError::new("invalid_arguments", "retry_delay must be nonnegative")
             })?,
         };
+        // LimitBreak playbook headers and native Rust weighted proxy selection (D-060).
+        let mut lb_selected_proxy: Option<String> = None;
+        if let Some(lb) = &self.limitbreak {
+            if let Some(pb) = lb.match_playbook_url(&req.url) {
+                for (name, value) in &pb.spec.headers {
+                    if !req.headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                        req.headers.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+            if proxy.is_none() && !self.policy.block_private && !lb.proxies().is_empty() {
+                if let Some(selection) = lb.select_proxy()? {
+                    lb_selected_proxy = Some(selection.selected.clone());
+                    proxy = Some(selection.selected);
+                }
+            }
+        }
         let mut options = HttpOptions {
             impersonate: impersonate_profile(&impersonate)?,
             stealthy_headers: stealthy,
@@ -1003,23 +1049,76 @@ impl RuntimeBackend {
         };
         self.guard_options(&mut options);
         let client = HttpClient::new(options)?;
-        let response = if self.policy.block_private {
+        let started = std::time::Instant::now();
+        let req_for_hook = self
+            .limitbreak
+            .as_ref()
+            .and_then(|lb| lb.challenge_hook().map(|_| req.clone()));
+        let result = if self.policy.block_private {
             // One call can walk many redirect hops and retry each one; bound
             // the whole call, not just a single hop (D-024).
             let budget = self.limits.max_duration;
             match tokio::time::timeout(budget, client.request(req)).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(BackendError::new(
-                        "timeout",
-                        format!("request exceeded the server-side limit of {budget:?}"),
-                    ))
-                }
+                Ok(result) => result.map_err(BackendError::from),
+                Err(_) => Err(BackendError::new(
+                    "timeout",
+                    format!("request exceeded the server-side limit of {budget:?}"),
+                )),
             }
         } else {
-            client.request(req).await?
+            client.request(req).await.map_err(BackendError::from)
         };
-        render_http(response, args)
+        let mut response = match result {
+            Ok(resp) => {
+                if let (Some(lb), Some(used_proxy)) = (&self.limitbreak, &lb_selected_proxy) {
+                    let ok = (200..400).contains(&resp.status)
+                        && !challenge_detected(&resp.headers, &resp.body);
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    lb.report_proxy(used_proxy, ok, elapsed_ms)?;
+                }
+                resp
+            }
+            Err(err) => {
+                if let (Some(lb), Some(used_proxy)) = (&self.limitbreak, &lb_selected_proxy) {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    lb.report_proxy(used_proxy, false, elapsed_ms)?;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(lb) = &self.limitbreak {
+            if challenge_detected(&response.headers, &response.body)
+                && lb.challenge_hook().is_some()
+            {
+                if let Some(res) = lb.invoke_challenge_hook(
+                    &response.final_url,
+                    Some(response.status),
+                    FetchTier::Http,
+                )? {
+                    if !res.headers.is_empty() {
+                        let mut replay = req_for_hook
+                            .unwrap_or_else(|| HttpRequest::get(response.final_url.clone()));
+                        for (name, value) in res.headers {
+                            replay
+                                .headers
+                                .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                            replay.headers.insert(name, value);
+                        }
+                        response = client.request(replay).await?;
+                    } else if let Some(html) = res.html {
+                        response.status = 200;
+                        response.body = html.into_bytes();
+                    }
+                    if challenge_detected(&response.headers, &response.body) {
+                        return Err(BackendError::new(
+                            "blocked",
+                            "challenge remained unresolved after challenge_hook",
+                        ));
+                    }
+                }
+            }
+        }
+        render_http(response, args, self.limitbreak.as_deref())
     }
 
     /// Ceiling for one hop's timeout while the destination policy is on. The
@@ -1290,23 +1389,55 @@ impl RuntimeBackend {
         )
         .await
     }
+    fn apply_limitbreak_browser_args<'a>(
+        &self,
+        args: &'a Map<String, Value>,
+        url: &str,
+    ) -> std::borrow::Cow<'a, Map<String, Value>> {
+        let Some(lb) = &self.limitbreak else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        if args
+            .get("wait_selector")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return std::borrow::Cow::Borrowed(args);
+        }
+        let Some(wait_selector) = lb
+            .match_playbook_url(url)
+            .and_then(|pb| pb.spec.wait_selector.as_deref())
+        else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        let mut cloned = args.clone();
+        cloned.insert("wait_selector".into(), json!(wait_selector));
+        std::borrow::Cow::Owned(cloned)
+    }
+
     async fn browser_once(&self, args: &Map<String, Value>) -> Outcome {
         browser_options(args, true)?;
         self.check_browser_launch(args)?;
-        self.check_destination(required(args, "url")?).await?;
-        let plan = self.browser_plan(args)?;
-        let (capture, note) = self.capture_with_ladder(args, &plan).await?;
+        let url = required(args, "url")?;
+        self.check_destination(url).await?;
+        let effective = self.apply_limitbreak_browser_args(args, url);
+        let plan = self.browser_plan(&effective)?;
+        let (capture, note) = self.capture_with_ladder(&effective, &plan).await?;
         render_browser_with_note(
             &capture.body,
             &capture.final_url,
             capture.status,
-            args,
+            &effective,
             note.as_ref(),
+            self.limitbreak.as_deref(),
         )
     }
     async fn browser_fetch(&self, args: &Map<String, Value>) -> Outcome {
         browser_options(args, false)?;
-        self.check_destination(required(args, "url")?).await?;
+        let url = required(args, "url")?;
+        self.check_destination(url).await?;
+        let effective = self.apply_limitbreak_browser_args(args, url);
+        let args = effective.as_ref();
         let session = self.session(required(args, "session_id")?).await?;
         let mut session = session.lock().await;
         if !matches!(&session.engine, Engine::Browser { .. }) {
@@ -1334,7 +1465,7 @@ impl RuntimeBackend {
         // once on the fallback, and the session continues on that engine.
         let (fetched, switched) = self.escalate_session(&mut session, args, fetched).await?;
         let note = switched.or(pending);
-        let (body, final_url, status, captured) = (
+        let (mut body, final_url, mut status, captured) = (
             fetched.body,
             fetched.final_url,
             fetched.status,
@@ -1349,6 +1480,34 @@ impl RuntimeBackend {
             };
             *last_url = Some(final_url.clone());
             network.append(captured)?;
+        }
+        // LimitBreak challenge_hook runs ONLY when a challenge is detected.
+        if check_challenge(&body, status).is_err() {
+            if let Some(lb) = &self.limitbreak {
+                if lb.challenge_hook().is_some() {
+                    if let Some(res) =
+                        lb.invoke_challenge_hook(&final_url, status, FetchTier::Browser)?
+                    {
+                        if let Some(html) = res.html {
+                            body = html;
+                            status = Some(200);
+                        } else if !res.headers.is_empty() {
+                            let mut options = HttpOptions::default();
+                            self.guard_options(&mut options);
+                            let client = HttpClient::new(options)?;
+                            let mut replay = HttpRequest::get(final_url.clone());
+                            for (name, value) in res.headers {
+                                replay.headers.insert(name, value);
+                            }
+                            let resp = client.request(replay).await?;
+                            let (decoded, _) =
+                                decode_body(&resp.headers, &resp.body, &resp.final_url);
+                            body = decoded;
+                            status = Some(resp.status);
+                        }
+                    }
+                }
+            }
         }
         // A challenge page is never a success, whether the primary or the
         // fallback produced it (the ladder only adopts a cleared page).
@@ -1368,9 +1527,17 @@ impl RuntimeBackend {
             let mut result =
                 json!({"status":status.unwrap_or(0),"url":final_url,"content":[snapshot]});
             record_note(&mut result, note.as_ref());
+            record_limitbreak(&mut result, &final_url, &body, self.limitbreak.as_deref())?;
             return Ok(structured(result));
         }
-        render_browser_with_note(&body, &final_url, status, args, note.as_ref())
+        render_browser_with_note(
+            &body,
+            &final_url,
+            status,
+            args,
+            note.as_ref(),
+            self.limitbreak.as_deref(),
+        )
     }
     /// Fetch the call's URL on one engine: launch it, open a configured page,
     /// navigate, and close both. No rendering, so a caller can compare engines.
@@ -2506,12 +2673,31 @@ fn browser_session_settings(args: &Map<String, Value>) -> Result<Value, BackendE
     Ok(Value::Object(settings))
 }
 
-fn render_http(response: HttpResponse, args: &Map<String, Value>) -> Outcome {
+fn record_limitbreak(
+    result: &mut Value,
+    url: &str,
+    html: &str,
+    limitbreak: Option<&LimitBreakRuntime>,
+) -> Result<(), BackendError> {
+    let receipt = match limitbreak {
+        Some(lb) => lb.extract_for_url(url, html)?,
+        None => LimitBreakReceipt::disabled(),
+    };
+    result["limitbreak"] = serde_json::to_value(receipt)
+        .map_err(|e| BackendError::new("internal", format!("serializing limitbreak: {e}")))?;
+    Ok(())
+}
+
+fn render_http(
+    response: HttpResponse,
+    args: &Map<String, Value>,
+    limitbreak: Option<&LimitBreakRuntime>,
+) -> Outcome {
     let (body, _charset) = decode_body(&response.headers, &response.body, &response.final_url);
     let content = render_args(&body, args)?;
-    Ok(structured(
-        json!({"status":response.status,"url":response.final_url,"content":content}),
-    ))
+    let mut result = json!({"status":response.status,"url":response.final_url,"content":content});
+    record_limitbreak(&mut result, &response.final_url, &body, limitbreak)?;
+    Ok(structured(result))
 }
 /// Launch failed on both engines: name both, so a log is not silent.
 fn both_launch_errors(
@@ -2598,10 +2784,12 @@ fn render_browser_with_note(
     status: Option<u16>,
     args: &Map<String, Value>,
     note: Option<&FallbackNote>,
+    limitbreak: Option<&LimitBreakRuntime>,
 ) -> Outcome {
     let content = render_args(html, args)?;
     let mut result = json!({"status":status.unwrap_or(0),"url":url,"content":content});
     record_note(&mut result, note);
+    record_limitbreak(&mut result, url, html, limitbreak)?;
     Ok(structured(result))
 }
 /// Upstream `_translate_response`: every chunk of `Convertor._extract_content`

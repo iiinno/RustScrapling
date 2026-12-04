@@ -78,6 +78,7 @@ async fn a_learned_route_and_its_retry_share_one_deadline() {
         learning_ttl: Duration::from_secs(60),
         request_timeout: Duration::from_secs(1),
         public_only: false,
+        ..DaemonConfig::default()
     };
     let server = DaemonServer::start(
         config.clone(),

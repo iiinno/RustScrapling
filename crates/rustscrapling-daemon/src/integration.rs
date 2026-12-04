@@ -39,6 +39,7 @@ impl FetchBackend for FetcherBackend {
                     }
                     FetchErrorKind::DecodeFailed => "Inspect the declared charset",
                     FetchErrorKind::Proxy => "Check proxy configuration",
+                    FetchErrorKind::Plugin => "Check the configured LimitBreak plugin or hook",
                     _ => "Inspect request parameters and retry",
                 }
                 .into(),

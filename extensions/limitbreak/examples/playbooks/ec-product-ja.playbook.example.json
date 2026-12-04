@@ -1,0 +1,9 @@
+{
+  "contract_version": 1,
+  "id": "ec-product-ja",
+  "domain_pattern": "*.shop.example.jp",
+  "preferred_tier": "auto",
+  "wait_selector": "main",
+  "headers": {"Accept-Language": "ja-JP,ja;q=0.9"},
+  "extract_selectors": {"name": "main h1", "price": ".price"}
+}

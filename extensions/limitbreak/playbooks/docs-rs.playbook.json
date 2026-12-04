@@ -1,0 +1,8 @@
+{
+  "contract_version": 1,
+  "id": "docs-rs",
+  "domain_pattern": "docs.rs",
+  "preferred_tier": "http",
+  "headers": {"Accept-Language": "en-US,en;q=0.9"},
+  "extract_selectors": {"title": "h1.fqn", "content": "#main-content"}
+}

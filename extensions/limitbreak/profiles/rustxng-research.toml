@@ -1,0 +1,6 @@
+# RustXNG + RustScrapling research pipeline profile
+concurrency = 6
+max_urls = 8
+tier = "auto"
+format = "md"
+timeout = 15

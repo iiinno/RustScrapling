@@ -71,6 +71,7 @@ async fn after_learning(
         learning_ttl: Duration::from_secs(60),
         request_timeout: Duration::from_secs(3),
         public_only: false,
+        ..DaemonConfig::default()
     };
     let mut error = DaemonError::new(kind, "synthetic failure");
     error.status = status;

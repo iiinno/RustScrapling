@@ -54,6 +54,7 @@ async fn a_browser_route_is_probed_from_http_after_a_restart() {
         learning_ttl: Duration::from_secs(60),
         request_timeout: Duration::from_secs(5),
         public_only: false,
+        ..DaemonConfig::default()
     };
     // Distinct paths: the response cache must not answer for the backend.
     let page = |n: u32| FetchRequest::get(format!("https://spa.example/page{n}"));

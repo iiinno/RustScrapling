@@ -1,8 +1,9 @@
-//! Core executable plugin registry and declarative playbook loader (§5.1–§5.2).
+//! Core executable plugin registry and declarative playbook loader (§5.1–§5.2, D-060).
 //!
-//! Core RustScrapling ships zero site-specific or third-party integrations.
-//! External plugin bundles (e.g. `RustScrapling-LimitBreak`) declare typed JSON
-//! manifests (`contract_version: 1`) and communicate via JSON-over-stdin/stdout.
+//! Built-in LimitBreak extensions live under `extensions/limitbreak/` and stay
+//! disabled by default (D-060); enabling `--limitbreak` /
+//! `RUSTSCRAPLING_LIMITBREAK=1` activates them alongside any external plugin
+//! manifests (`contract_version: 1`) communicating via JSON-over-stdin/stdout.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -223,6 +224,13 @@ impl PluginRegistry {
 
     pub fn find_plugin(&self, id: &str) -> Option<&PluginManifest> {
         self.plugins.iter().find(|p| p.id == id && p.enabled)
+    }
+
+    pub fn plugins_with_capability(&self, capability: &str) -> Vec<&PluginManifest> {
+        self.plugins
+            .iter()
+            .filter(|p| p.enabled && p.capabilities.iter().any(|c| c == capability))
+            .collect()
     }
 
     pub fn match_playbook(&self, domain: &str) -> Option<&PlaybookSpec> {
