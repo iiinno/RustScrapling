@@ -567,7 +567,10 @@ mod tests {
             .is_none());
 
         // Refusing proxy A rests only (example.com, proxy-a) and leaves proxy B intact.
-        store.refuse_for_egress("https://example.com/next", Some("http://proxy-a.example:8080"));
+        store.refuse_for_egress(
+            "https://example.com/next",
+            Some("http://proxy-a.example:8080"),
+        );
         assert_eq!(store.len(), 1);
         assert!(store
             .prepare_for_egress(&req, Some("http://proxy-a.example:8080"))
