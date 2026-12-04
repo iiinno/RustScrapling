@@ -26,26 +26,20 @@ pub type BrowserFuture<'a> =
 
 pub mod handoff;
 pub mod learning;
-pub mod limitbreak;
 pub mod plugins;
 mod private_file;
 pub mod response;
 pub mod vault;
-
+pub mod waf;
 pub use clearance::Clearance;
+pub use waf::{classify_waf, WafVendor};
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
-pub use limitbreak::{
-    ChallengeResolution, CompiledPlaybook, LimitBreakConfig, LimitBreakError, LimitBreakProfile,
-    LimitBreakReceipt, LimitBreakRuntime, LimitBreakStatus, PlaybookIndex, ProfileSpec,
-    ProxySelection, ProxyStats, WeightedProxyRotator,
-};
 pub use plugins::{
     PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
     PLUGIN_CONTRACT_VERSION,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
-
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
     ResponseError, ResponseInit, Selected, SimilarOptions,
@@ -144,7 +138,6 @@ pub enum FetchErrorKind {
     Empty,
     NeedsRendering,
     DecodeFailed,
-    Plugin,
 }
 impl FetchErrorKind {
     pub fn as_str(self) -> &'static str {
@@ -160,7 +153,6 @@ impl FetchErrorKind {
             Self::Empty => "empty",
             Self::NeedsRendering => "needs_rendering",
             Self::DecodeFailed => "decode_failed",
-            Self::Plugin => "plugin",
         }
     }
 }
@@ -170,6 +162,8 @@ pub struct FetchError {
     pub message: String,
     pub hint: String,
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf_vendor: Option<WafVendor>,
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -204,10 +198,10 @@ impl From<HttpError> for FetchError {
             }
             .into(),
             status: err.status,
+            waf_vendor: None,
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     pub learning_ttl: Duration,
@@ -228,7 +222,6 @@ struct Learned {
     tiers: BTreeMap<FetchTier, TierStats>,
     expires: Instant,
 }
-
 impl Learned {
     fn best_tier(&self) -> Option<FetchTier> {
         self.tiers
@@ -252,11 +245,6 @@ pub struct Fetcher {
     learned: Arc<Mutex<HashMap<String, Learned>>>,
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
     clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
-    /// Opt-in LimitBreak runtime (D-060). `None` by default for zero overhead.
-    limitbreak: Option<Arc<LimitBreakRuntime>>,
-    /// Per-proxy pooled HTTP clients built lazily only when LimitBreak proxy
-    /// rotation is active.
-    proxy_clients: Option<Arc<std::sync::Mutex<HashMap<String, HttpClient>>>>,
     speculative_permits: Arc<tokio::sync::Semaphore>,
 }
 impl Fetcher {
@@ -269,27 +257,12 @@ impl Fetcher {
             learned: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
             clearances: Arc::default(),
-            limitbreak: None,
-            proxy_clients: None,
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
         self.browser = Some(backend);
         self
-    }
-    /// Attach an opt-in LimitBreak runtime (D-060). When not called, the
-    /// fetcher does zero playbook, proxy-rotator, or challenge-hook work.
-    pub fn with_limitbreak(mut self, runtime: Arc<LimitBreakRuntime>) -> Self {
-        let needs_proxy_pool = !runtime.proxies().is_empty();
-        self.limitbreak = Some(runtime);
-        if needs_proxy_pool {
-            self.proxy_clients = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
-        }
-        self
-    }
-    pub fn limitbreak(&self) -> Option<&Arc<LimitBreakRuntime>> {
-        self.limitbreak.as_ref()
     }
     /// Attach a SQLite database for persistent tier learning (§4.3).
     /// Fails when the database cannot be opened or read.
@@ -315,8 +288,7 @@ impl Fetcher {
         self.learning_db = Some(Arc::new(std::sync::Mutex::new(store)));
         Ok(self)
     }
-    /// Persist one domain's statistics. Learning is advisory: a write error
-    /// must not fail the fetch it describes, so it is dropped here.
+    /// Persist one domain's statistics (advisory; write errors are dropped).
     fn persist(&self, domain: &str, tier: FetchTier, stats: &TierStats) {
         if let Some(store) = &self.learning_db {
             if let Ok(store) = store.lock() {
@@ -450,21 +422,17 @@ impl Fetcher {
     }
     pub async fn fetch(
         &self,
-        mut request: HttpRequest,
+        request: HttpRequest,
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        let host = domain(&request.url)?;
-        let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
+        let _ = domain(&request.url)?;
         if tier != FetchTier::Auto {
             return self.attempt(&request, tier, &mut false).await;
         }
-        let start = match playbook_tier {
-            Some(preferred) if preferred != FetchTier::Auto => preferred,
-            _ => self
-                .learned_tier(&request.url)
-                .await
-                .unwrap_or(FetchTier::Http),
-        };
+        let start = self
+            .learned_tier(&request.url)
+            .await
+            .unwrap_or(FetchTier::Http);
         self.fetch_auto(request, start).await
     }
 
@@ -473,187 +441,14 @@ impl Fetcher {
     /// `start` is where the ladder begins, not the only tier it may use.
     pub async fn fetch_from(
         &self,
-        mut request: HttpRequest,
+        request: HttpRequest,
         start: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        let host = domain(&request.url)?;
+        let _ = domain(&request.url)?;
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
         }
-        let _ = self.apply_limitbreak_playbook(&host, &mut request);
         self.fetch_auto(request, start).await
-    }
-
-    /// Apply matched LimitBreak playbook headers and return its `preferred_tier`
-    /// when LimitBreak is enabled. Does zero work when LimitBreak is disabled.
-    fn apply_limitbreak_playbook(
-        &self,
-        host: &str,
-        request: &mut HttpRequest,
-    ) -> Option<FetchTier> {
-        let lb = self.limitbreak.as_ref()?;
-        let playbook = lb.match_playbook_host(host)?;
-        for (name, value) in &playbook.spec.headers {
-            if !request
-                .headers
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-            {
-                request.headers.insert(name.clone(), value.clone());
-            }
-        }
-        playbook.preferred_tier
-    }
-
-    fn http_client_for_proxy(&self, proxy: &str) -> Result<HttpClient, FetchError> {
-        if let Some(cache) = &self.proxy_clients {
-            if let Ok(map) = cache.lock() {
-                if let Some(client) = map.get(proxy) {
-                    return Ok(client.clone());
-                }
-            }
-        }
-        let client = self.http.with_proxy(proxy).map_err(FetchError::from)?;
-        if let Some(cache) = &self.proxy_clients {
-            if let Ok(mut map) = cache.lock() {
-                map.entry(proxy.to_owned())
-                    .or_insert_with(|| client.clone());
-            }
-        }
-        Ok(client)
-    }
-
-    async fn http_request(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
-        let Some(lb) = &self.limitbreak else {
-            return self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from);
-        };
-        let opts = self.http.options();
-        if lb.proxies().is_empty()
-            || opts.direct
-            || opts.block_internal_destinations
-            || opts.proxy.is_some()
-        {
-            return self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from);
-        }
-        let Some(selection) = lb.select_proxy().map_err(FetchError::from)? else {
-            return self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from);
-        };
-        let max_attempts = lb.profile_spec().max_blocked_retries.unwrap_or(1).max(1) as usize;
-        let candidates = &selection.ranked[..selection.ranked.len().min(max_attempts)];
-        let mut last_error: Option<FetchError> = None;
-        for (idx, proxy) in candidates.iter().enumerate() {
-            let is_last = idx + 1 == candidates.len();
-            let client = self.http_client_for_proxy(proxy)?;
-            let started = Instant::now();
-            match client.request(req.clone()).await {
-                Ok(resp) => {
-                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let ok = (200..400).contains(&resp.status)
-                        && !blocked_page(resp.status, &resp.body)
-                        && !challenge_detected(&resp.headers, &resp.body);
-                    lb.report_proxy(proxy, ok, elapsed_ms)
-                        .map_err(FetchError::from)?;
-                    if ok || is_last {
-                        return Ok(FetchResponse::from(resp));
-                    }
-                }
-                Err(err) => {
-                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    lb.report_proxy(proxy, false, elapsed_ms)
-                        .map_err(FetchError::from)?;
-                    let fetch_err = FetchError::from(err);
-                    let retryable = matches!(
-                        fetch_err.kind,
-                        FetchErrorKind::Proxy
-                            | FetchErrorKind::Timeout
-                            | FetchErrorKind::Transport
-                            | FetchErrorKind::Dns
-                            | FetchErrorKind::Blocked
-                    );
-                    if !retryable || is_last {
-                        return Err(fetch_err);
-                    }
-                    last_error = Some(fetch_err);
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| FetchError {
-            kind: FetchErrorKind::Proxy,
-            message: "all LimitBreak proxy candidates failed".into(),
-            hint: "Check configured LimitBreak proxies".into(),
-            status: None,
-        }))
-    }
-
-    async fn try_challenge_hook(
-        &self,
-        req: &HttpRequest,
-        tier: FetchTier,
-        response: &FetchResponse,
-    ) -> Result<Option<FetchResponse>, FetchError> {
-        let Some(lb) = &self.limitbreak else {
-            return Ok(None);
-        };
-        if lb.challenge_hook().is_none() {
-            return Ok(None);
-        }
-        // The hook is an external process: run it off the async workers so a
-        // slow solver does not stall other fetches on this runtime.
-        let runtime = Arc::clone(lb);
-        let url = req.url.clone();
-        let status = response.status;
-        let resolution = tokio::task::spawn_blocking(move || {
-            runtime.invoke_challenge_hook(&url, Some(status), tier)
-        })
-        .await
-        .map_err(|err| FetchError {
-            kind: FetchErrorKind::Plugin,
-            message: format!("challenge hook task failed: {err}"),
-            hint: "Check the LimitBreak challenge_hook plugin".into(),
-            status: None,
-        })?
-        .map_err(FetchError::from)?;
-        let Some(resolution) = resolution else {
-            return Ok(None);
-        };
-        if !resolution.headers.is_empty() {
-            let mut replayed = req.clone();
-            for (name, value) in resolution.headers {
-                replayed
-                    .headers
-                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
-                replayed.headers.insert(name, value);
-            }
-            let next = self.http_request(&replayed).await?;
-            return Ok(Some(next));
-        }
-        if let Some(html) = resolution.html {
-            return Ok(Some(FetchResponse {
-                status: 200,
-                final_url: response.final_url.clone(),
-                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-                body: html.into_bytes(),
-                tier,
-                protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
-                clearance: None,
-            }));
-        }
-        Ok(None)
     }
 
     async fn fetch_auto(
@@ -801,7 +596,7 @@ impl Fetcher {
                     if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
                         return Ok(response);
                     }
-                    if !escalatable(error.kind, self.options.detect_blocks) {
+                    if !escalatable(&error, self.options.detect_blocks) {
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
                     }
                     let ms = started.elapsed().as_millis() as u64;
@@ -809,7 +604,7 @@ impl Fetcher {
                     note_failure(&mut first_error, &mut later_errors, choice, error);
                 }
                 Err(err) => {
-                    if !escalatable(err.kind, self.options.detect_blocks) {
+                    if !escalatable(&err, self.options.detect_blocks) {
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
                     }
                     let ms = started.elapsed().as_millis() as u64;
@@ -833,6 +628,7 @@ impl Fetcher {
             message: "no acquisition backend available".into(),
             hint: NO_BROWSER_HINT.into(),
             status: None,
+            waf_vendor: None,
         }))
     }
     /// The page over HTTP with a kept Cloudflare clearance, when one applies
@@ -897,7 +693,12 @@ impl Fetcher {
         cloudflare: &mut bool,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
-            FetchTier::Http => self.http_request(req).await,
+            FetchTier::Http => self
+                .http
+                .request(req.clone())
+                .await
+                .map(FetchResponse::from)
+                .map_err(FetchError::from),
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
                     return Err(FetchError {
@@ -905,6 +706,7 @@ impl Fetcher {
                         message: "browser tier only supports GET requests".into(),
                         hint: "use HTTP for POST or PUT".into(),
                         status: None,
+                        waf_vendor: None,
                     });
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
@@ -912,6 +714,7 @@ impl Fetcher {
                     message: "browser backend not configured".into(),
                     hint: NO_BROWSER_HINT.into(),
                     status: None,
+                    waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
                 let mut result = if *cloudflare {
@@ -927,7 +730,6 @@ impl Fetcher {
         // The clearance stays with the fetcher, whatever the page (D-049).
         let mut response = response;
         let clearance = response.clearance.take();
-        let detected_challenge = challenge_detected(&response.headers, &response.body);
         if cloudflare_challenge(&response.headers, &response.body) {
             *cloudflare = true;
         } else if let Some(clearance) = clearance {
@@ -937,12 +739,6 @@ impl Fetcher {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .store(clearance, &req.url, rendered);
-            }
-        }
-        // LimitBreak challenge_hook runs ONLY when a challenge is detected (#47, #106).
-        if detected_challenge {
-            if let Some(solved) = self.try_challenge_hook(req, tier, &response).await? {
-                response = solved;
             }
         }
         // A HEAD response has no body by definition; every other 2xx candidate
@@ -987,9 +783,14 @@ fn note_failure(
     }
 }
 
-fn escalatable(kind: FetchErrorKind, detect_blocks: bool) -> bool {
-    match kind {
-        FetchErrorKind::Blocked => detect_blocks,
+fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
+    match error.kind {
+        FetchErrorKind::Blocked => {
+            detect_blocks
+                && error
+                    .waf_vendor
+                    .is_none_or(WafVendor::browser_bypassable)
+        }
         FetchErrorKind::Timeout
         | FetchErrorKind::Dns
         | FetchErrorKind::Proxy
@@ -1361,6 +1162,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         message: "invalid URL".into(),
         hint: "provide an absolute HTTP(S) URL".into(),
         status: None,
+        waf_vendor: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(FetchError {
@@ -1368,6 +1170,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             message: "unsupported URL scheme".into(),
             hint: "only HTTP and HTTPS are supported".into(),
             status: None,
+            waf_vendor: None,
         });
     }
     parsed
@@ -1378,6 +1181,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             message: "missing hostname".into(),
             hint: "provide a URL hostname".into(),
             status: None,
+            waf_vendor: None,
         })
 }
 
@@ -1496,18 +1300,6 @@ fn visible_text_len(body: &[u8]) -> Option<usize> {
     Some(count)
 }
 
-/// Whether the response headers or body indicate an anti-bot challenge
-/// (Cloudflare challenge, Turnstile, CAPTCHA/bot interstitial). Ordinary 200
-/// pages and plain non-challenge 403/404 refusals return `false`.
-pub fn challenge_detected(headers: &[(String, String)], body: &[u8]) -> bool {
-    if cloudflare_challenge(headers, body) || is_challenge(body) {
-        return true;
-    }
-    let prefix = &body[..body.len().min(65_536)];
-    let source = String::from_utf8_lossy(prefix);
-    content::is_interstitial(&source)
-}
-
 fn is_challenge(body: &[u8]) -> bool {
     let prefix = &body[..body.len().min(16384)];
     let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
@@ -1601,6 +1393,7 @@ mod tests {
             message: format!("{kind:?}").to_lowercase(),
             hint: String::new(),
             status: None,
+            waf_vendor: None,
         }
     }
     #[test]
@@ -1976,6 +1769,7 @@ mod tests {
                     message: format!("{url} timed out"),
                     hint: String::new(),
                     status: None,
+                    waf_vendor: None,
                 })
             })
         }
