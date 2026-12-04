@@ -1,0 +1,527 @@
+---
+import Base from "../layouts/Base.astro";
+import Ladder from "../components/Ladder.tsx";
+import Swarm from "../components/Swarm.tsx";
+import Install from "../components/Install.tsx";
+import bench from "../data/bench.json";
+
+const base = import.meta.env.BASE_URL;
+const repo = "https://github.com/iiinno/RustScrapling";
+const cold = bench.tools.find((t) => t.id === "rustscrapling_cold")!;
+const stealthy = bench.tools.find((t) => t.id === "scrapling_stealthy")!;
+const pct = (k: number, n: number) => ((100 * k) / n).toFixed(1);
+const tiers = bench.tiers.cold;
+
+const rungs = [
+  {
+    name: "HTTP",
+    engine: "pooled HTTP/2 client, browser-like TLS",
+    body: `Every fetch starts here. A page that answers with real content over plain HTTP never sees a browser: on the documentation pages that meant a median of ${cold.byCategory.A.p50} s and ${cold.byCategory.A.rss} MB.`,
+    figure: `${tiers.http} of ${tiers.ok}`,
+    figureLabel: "successful cold fetches in the benchmark ended on this rung.",
+  },
+  {
+    name: "Browser",
+    engine: "Obscura, a headless browser written in Rust",
+    body: "When the body is thin or the page renders with JavaScript, the request moves down one rung. Obscura is the default engine here because it is much lighter than Chrome.",
+    figure: `${tiers.browser} of ${tiers.ok}`,
+    figureLabel: "needed the browser tier (Obscura, or Chrome for Cloudflare pages).",
+  },
+  {
+    name: "Chrome",
+    engine: "Chrome for Testing, only for Cloudflare (D-041)",
+    body: "Chrome is started only when a page shows a Cloudflare challenge. The clearance it earns is replayed over plain HTTP for the next requests to that host, so the next fetch climbs back up to rung one (D-049).",
+    figure: `${cold.byCategory.C.ok}/${cold.byCategory.C.n}`,
+    figureLabel: "trials on the Cloudflare and bot-check pages succeeded.",
+  },
+  {
+    name: "Headed",
+    engine: "a visible Chrome window, last try (D-044)",
+    body: "If headless Chrome is refused, a headed window is the final attempt, and again only for Cloudflare. Anything that still fails comes back as a typed error, never as a challenge page dressed up as content.",
+  },
+];
+
+const routes = [
+  {
+    id: "linux",
+    label: "Linux",
+    status: "Works once v0.1.0 is published. Until then, build from source.",
+    command: "curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh",
+    note: "Checks the archive against the release's SHA256SUMS, puts the binary in ~/.local/bin and installs Obscura. No sudo. The binary needs glibc 2.39 or newer and libxml2.so.2.",
+  },
+  {
+    id: "windows",
+    label: "Windows",
+    status: "Works once v0.1.0 is published. Until then, build from source.",
+    command: "irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex",
+    note: "Run in PowerShell. Puts rustscrapling.exe in %LOCALAPPDATA%\\rustscrapling\\bin and installs Obscura. No administrator rights.",
+  },
+  {
+    id: "source",
+    label: "From source",
+    command:
+      "git clone https://github.com/iiinno/RustScrapling\ncd RustScrapling\ncargo build --release --locked -p rustscrapling-cli\n./target/release/rustscrapling install obscura",
+    note: "Needs a recent Rust from rustup, plus libxml2 headers, clang, cmake and NASM. The README lists the exact packages for Ubuntu 24.04 and Debian 12; CI runs those steps verbatim.",
+  },
+];
+
+const rules = [
+  ["Same API as Scrapling v0.5", "Commands, options and the MCP catalog follow the pinned upstream. Where an option is not implemented, the tool says so with a typed error."],
+  ["Built for agents first", "When a design question is close, the answer is whatever an AI agent or a research pipeline finds easier to call and to parse."],
+  ["Success rate, speed, lightness", "Every change is judged on those three. A faster path that loses pages, or a sturdier one that costs a gigabyte, has to earn it."],
+  ["No fake success", "The result is the page's real content or a typed failure: blocked, thin, timeout. A challenge page, an empty body or garbled text is never returned as a success."],
+];
+---
+
+<Base
+  title="RustScrapling"
+  description="Scrapling v0.5 rebuilt in Rust for research agents: HTTP first, a browser only when the page needs one, Chrome only for Cloudflare."
+  current="home"
+>
+  <section class="hero wrap" aria-labelledby="hero-title">
+    <h1 id="hero-title" class="hero-word">
+      <span>Rust</span><span>Scrapling</span>
+    </h1>
+    <div class="hero-side">
+      <p class="hero-lede">
+        Scrapling v0.5, rebuilt in Rust for research agents. One binary that tries plain HTTP first, opens a browser
+        only when the page needs one, and starts Chrome only for Cloudflare.
+      </p>
+      <div class="hero-actions">
+        <a class="button solid" href="#install">Install the CLI</a>
+        <a class="button" href={`${base}report/`}>Read the benchmark report</a>
+      </div>
+    </div>
+    <a class="hero-figure" href={`${base}report/`}>
+      <strong>{cold.all.ok}<span>/{cold.all.n}</span></strong>
+      <span class="hero-caption">
+        trials succeeded across {bench.urlCount} URLs, against {stealthy.all.ok}/{stealthy.all.n} for upstream's
+        StealthyFetcher. One machine, one network, {bench.startedAt.slice(0, 10)}.
+      </span>
+    </a>
+  </section>
+
+  <section class="ladder-section wrap" aria-labelledby="ladder-title">
+    <p class="rung"><b>01</b> the ladder</p>
+    <h2 id="ladder-title" class="section-title">It goes only as deep<br />as the page makes it.</h2>
+    <Ladder client:visible rungs={rungs} />
+  </section>
+
+  <section class="bench wrap" aria-labelledby="bench-title">
+    <p class="rung"><b>02</b> benchmark</p>
+    <div class="bench-head">
+      <h2 id="bench-title" class="section-title">{bench.totalTrials.toLocaleString("en")} trials, every one drawn.</h2>
+      <p>
+        {bench.urlCount} URLs, {bench.tools.length} tools, {bench.iterations} tries each, a {bench.trialTimeout} second limit,
+        tool order rotated on every trial. A trial counts only when the page's expected text is in what the tool returned.
+        Hover a point for its URL and result.
+      </p>
+    </div>
+    <Swarm
+      client:visible
+      tools={bench.tools}
+      urls={bench.urls}
+      verdicts={bench.verdicts}
+      categories={bench.categories}
+      trials={bench.trials as [number, number, number, number, number][]}
+    />
+    <div class="bench-table scroll-x">
+      <table>
+        <caption class="visually-hidden">Success rate, median and p90 time on successful fetches, and median peak memory, per tool</caption>
+        <thead>
+          <tr>
+            <th scope="col">Tool</th>
+            <th scope="col" class="num">Success</th>
+            <th scope="col" class="num">Median time</th>
+            <th scope="col" class="num">p90</th>
+            <th scope="col" class="num">Median memory</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            bench.tools.map((t) => (
+              <tr data-ours={t.id.startsWith("rustscrapling") || undefined}>
+                <th scope="row">
+                  {t.name} <span class="variant">{t.variant}</span>
+                </th>
+                <td class="num">{pct(t.all.ok, t.all.n)}%</td>
+                <td class="num">{t.all.p50?.toFixed(2)} s</td>
+                <td class="num">{t.all.p90?.toFixed(2)} s</td>
+                <td class="num">{t.all.rss} MB</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+    <p class="bench-foot">
+      Intervals, per-category tables, the per-URL matrix and the limits of this measurement are in the
+      <a href={`${base}report/`}>technical report</a>.
+    </p>
+  </section>
+
+  <section class="compat wrap" aria-labelledby="compat-title">
+    <p class="rung"><b>03</b> compatibility</p>
+    <h2 id="compat-title" class="section-title compat-title">Change one word.</h2>
+    <div class="compat-pair">
+      <figure>
+        <figcaption>Scrapling v0.5</figcaption>
+        <pre><code>scrapling extract get https://example.com page.md</code></pre>
+      </figure>
+      <figure class="ours">
+        <figcaption>RustScrapling</figcaption>
+        <pre><code><mark>rust</mark>scrapling extract get https://example.com page.md</code></pre>
+      </figure>
+    </div>
+    <div class="compat-facts">
+      <p>
+        <strong>16</strong>
+        MCP tools, the same <code>tools/list</code> catalog as upstream, over stdio or streamable HTTP.
+      </p>
+      <p>
+        <strong>7</strong>
+        upstream options are deliberately unsupported, each with its reason in
+        <a href={`${repo}/blob/main/docs/compat/EVIDENCE.md`}>EVIDENCE.md</a>. Asking for one returns a typed error.
+      </p>
+      <div class="compat-error">
+        <p class="mono compat-label">A failure looks like this, on stderr:</p>
+        <pre><code>{`{"schema_version":1,"error":{"kind":"stage_timeout",
+ "message":"The acquisition did not finish within --timeout 30s",
+ "hint":"Increase --timeout or retry later"}}`}</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="install" class="install-section wrap" aria-labelledby="install-title">
+    <p class="rung"><b>04</b> install</p>
+    <div class="install-grid">
+      <h2 id="install-title" class="section-title">One binary.<br />Then one browser.</h2>
+      <div>
+        <Install client:visible routes={routes} />
+      </div>
+    </div>
+  </section>
+
+  <section class="rules wrap" aria-labelledby="rules-title">
+    <p class="rung"><b>05</b> principles</p>
+    <h2 id="rules-title" class="section-title">Four rules it is built on.</h2>
+    <ol class="rules-list">
+      {
+        rules.map(([title, body], i) => (
+          <li>
+            <span class="rules-num" aria-hidden="true">
+              {i + 1}
+            </span>
+            <h3>{title}</h3>
+            <p>{body}</p>
+          </li>
+        ))
+      }
+    </ol>
+    <div class="closing">
+      <a class="button solid" href={`${base}report/`}>Read the technical report</a>
+      <a class="button" href={repo}>Read the source on GitHub</a>
+    </div>
+  </section>
+</Base>
+
+<style>
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0.62fr);
+    grid-template-areas:
+      "word word"
+      "side figure";
+    gap: 40px clamp(24px, 5vw, 80px);
+    padding-top: clamp(24px, 5vh, 64px);
+    padding-bottom: clamp(48px, 10vh, 120px);
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .hero-word {
+    grid-area: word;
+    font-size: clamp(4.2rem, 19.5vw, 19rem);
+    line-height: 0.8;
+    text-transform: uppercase;
+    margin-left: -0.04em;
+  }
+
+  .hero-word span {
+    display: block;
+  }
+
+  .hero-word span:first-child {
+    color: var(--oxide);
+  }
+
+  .hero-word span:last-child {
+    padding-left: clamp(0px, 9vw, 160px);
+  }
+
+  .hero-side {
+    grid-area: side;
+    align-self: end;
+  }
+
+  .hero-lede {
+    font-size: clamp(1.2rem, 1rem + 0.9vw, 1.6rem);
+    line-height: 1.4;
+    max-width: 34ch;
+  }
+
+  .hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 28px;
+  }
+
+  .hero-figure {
+    grid-area: figure;
+    align-self: end;
+    display: block;
+    text-decoration: none;
+    border-top: 3px solid var(--oxide);
+    padding-top: 14px;
+  }
+
+  .hero-figure strong {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(4rem, 9vw, 8rem);
+    line-height: 1;
+    padding-bottom: 6px;
+  }
+
+  .hero-figure strong span {
+    color: var(--ink-2);
+    font-weight: 700;
+  }
+
+  .hero-caption {
+    display: block;
+    margin-top: 10px;
+    color: var(--ink-2);
+    font-size: 0.95rem;
+    max-width: 36ch;
+  }
+
+  .hero-figure:hover .hero-caption {
+    color: var(--ink);
+    text-decoration: underline;
+    text-decoration-color: var(--oxide);
+  }
+
+  section.wrap {
+    padding-top: clamp(64px, 12vh, 140px);
+  }
+
+  .section-title {
+    font-size: clamp(2.8rem, 7.5vw, 7rem);
+    margin-bottom: clamp(28px, 5vh, 56px);
+  }
+
+  .ladder-section .section-title {
+    max-width: 14ch;
+  }
+
+  /* Benchmark: text left, a wide figure under it. */
+  .bench-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    gap: 24px 64px;
+    align-items: end;
+    margin-bottom: 32px;
+  }
+
+  .bench-head .section-title {
+    margin-bottom: 0;
+  }
+
+  .bench-table {
+    margin-top: 48px;
+  }
+
+  .bench-table tr[data-ours] th {
+    color: var(--oxide);
+  }
+
+  .bench-table .variant {
+    color: var(--ink-2);
+    font-weight: 400;
+    font-size: 0.85rem;
+  }
+
+  .bench-foot {
+    margin-top: 16px;
+    color: var(--ink-2);
+  }
+
+  /* Compatibility: one huge line, then a diff of one word. */
+  .compat-title {
+    font-size: clamp(3.5rem, 13vw, 12rem);
+    text-transform: uppercase;
+  }
+
+  .compat-pair {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0;
+    border-top: 3px solid var(--ink);
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .compat-pair figure {
+    margin: 0;
+    padding: 20px 20px 24px 0;
+    min-width: 0;
+  }
+
+  .compat-pair figure.ours {
+    padding-left: 20px;
+    border-left: 1px solid var(--rule);
+  }
+
+  .compat-pair figcaption {
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    color: var(--ink-2);
+    margin-bottom: 8px;
+  }
+
+  .compat-pair pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: clamp(0.95rem, 0.8rem + 0.6vw, 1.25rem);
+  }
+
+  .compat-pair mark {
+    background: var(--oxide);
+    color: var(--oxide-ink);
+    padding: 0 2px;
+  }
+
+  .compat-facts {
+    display: grid;
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 0.8fr) minmax(0, 1.4fr);
+    gap: 40px;
+    margin-top: 40px;
+  }
+
+  .compat-facts p strong {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(4rem, 8vw, 7rem);
+    line-height: 0.85;
+    color: var(--oxide);
+    margin-bottom: 8px;
+  }
+
+  .compat-label {
+    color: var(--ink-2);
+    font-size: 0.85rem;
+  }
+
+  .compat-error pre {
+    margin: 0;
+    padding: 16px;
+    background: var(--paper-2);
+    border-left: 3px solid var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.82rem;
+  }
+
+  /* Install: title held left, tabs right. */
+  .install-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.2fr);
+    gap: 48px;
+    align-items: start;
+  }
+
+  .install-grid .section-title {
+    position: sticky;
+    top: 96px;
+  }
+
+  /* Principles: staggered, numbers set as large as the tier names. */
+  .rules-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 56px clamp(32px, 6vw, 96px);
+  }
+
+  .rules-list li {
+    position: relative;
+    padding-top: 20px;
+    border-top: 1px solid var(--rule);
+  }
+
+  .rules-list li:nth-child(even) {
+    transform: translateY(clamp(0px, 8vw, 96px));
+  }
+
+  .rules-num {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(5rem, 11vw, 10rem);
+    line-height: 0.8;
+    color: transparent;
+    -webkit-text-stroke: 2px var(--oxide);
+    margin-bottom: 12px;
+  }
+
+  .rules-list h3 {
+    font-size: clamp(1.8rem, 3.2vw, 2.6rem);
+    margin-bottom: 12px;
+  }
+
+  .closing {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: clamp(80px, 14vw, 180px);
+    padding-top: 32px;
+    border-top: 3px solid var(--ink);
+  }
+
+  @media (max-width: 900px) {
+    .hero {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "word" "side" "figure";
+    }
+    .bench-head,
+    .install-grid,
+    .compat-facts {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .install-grid .section-title {
+      position: static;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .compat-pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .compat-pair figure.ours {
+      padding-left: 0;
+      border-left: 0;
+      border-top: 1px solid var(--rule);
+    }
+    .rules-list {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .rules-list li:nth-child(even) {
+      transform: none;
+    }
+  }
+</style>

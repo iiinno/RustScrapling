@@ -1,0 +1,526 @@
+---
+import Base from "../layouts/Base.astro";
+import bench from "../data/bench.json";
+
+const repo = "https://github.com/iiinno/RustScrapling";
+const blob = `${repo}/blob/main`;
+const pct = (x: number) => `${(100 * x).toFixed(1)}%`;
+const rate = (k: number, n: number) => (n ? k / n : 0);
+const cold = bench.tools.find((t) => t.id === "rustscrapling_cold")!;
+const warm = bench.tools.find((t) => t.id === "rustscrapling_warm")!;
+const stealthy = bench.tools.find((t) => t.id === "scrapling_stealthy")!;
+const cats = Object.entries(bench.categories) as [string, string][];
+const urlsByCat = (c: string) => bench.urls.map((u, i) => ({ ...u, i })).filter((u) => u.category === c);
+const host = (u: string) => new URL(u).host.replace(/^www\./, "");
+const lost = bench.urls
+  .map((u, i) => ({ ...u, cell: bench.matrix[i][0] }))
+  .filter((u) => u.cell[0] < u.cell[1]);
+const sections = [
+  ["summary", "Summary"],
+  ["setup", "Setup"],
+  ["method", "Method"],
+  ["results", "Results by category"],
+  ["matrix", "Every URL, every tool"],
+  ["losses", "Where RustScrapling failed"],
+  ["limits", "Limits of this measurement"],
+  ["data", "Data and reproduction"],
+];
+---
+
+<Base
+  title="Benchmark report | RustScrapling"
+  description="A fair benchmark of RustScrapling, Scrapling v0.5 and five other fetch tools: 1,560 trials over 39 URLs, with method, intervals and limits."
+  current="report"
+>
+  <header class="report-head wrap">
+    <p class="rung"><b>report</b> fair benchmark, {bench.startedAt.slice(0, 10)}</p>
+    <h1>
+      {bench.totalTrials.toLocaleString("en")} trials.<br /><span>{bench.tools.length} tools.</span><br />One rule for all.
+    </h1>
+  </header>
+
+  <div class="report wrap">
+    <nav class="toc" aria-label="Report sections">
+      <ol>
+        {
+          sections.map(([id, label], i) => (
+            <li>
+              <a href={`#${id}`}>
+                <span class="mono">{String(i + 1).padStart(2, "0")}</span> {label}
+              </a>
+            </li>
+          ))
+        }
+      </ol>
+    </nav>
+
+    <article class="body">
+      <section id="summary">
+        <h2>Summary</h2>
+        <p>
+          On {bench.urlCount} public URLs, each fetched {bench.iterations} times by {bench.tools.length} tools,
+          RustScrapling succeeded on {cold.all.ok} of {cold.all.n} trials started cold and {warm.all.ok} of {warm.all.n} through
+          its daemon. Upstream Scrapling's StealthyFetcher succeeded on {stealthy.all.ok} of {stealthy.all.n}. The 95% intervals
+          ({pct(cold.all.ci[0])} to {pct(cold.all.ci[1])} against {pct(stealthy.all.ci[0])} to {pct(stealthy.all.ci[1])}) do not
+          overlap.
+        </p>
+        <p>
+          The median successful fetch took {cold.all.p50} s cold against {stealthy.all.p50} s for StealthyFetcher, and the median
+          peak memory of a cold run was {cold.all.rss} MB against {stealthy.all.rss} MB. These are one machine, one network and
+          one day; the limits are set out below.
+        </p>
+      </section>
+
+      <section id="setup">
+        <h2>Setup</h2>
+        <dl class="facts">
+          <div><dt>Machine</dt><dd>{bench.machine.cpu}</dd></div>
+          <div><dt>OS</dt><dd class="mono">{bench.machine.os}</dd></div>
+          <div><dt>Network</dt><dd>{bench.machine.network}, no proxy</dd></div>
+          <div><dt>Started</dt><dd class="mono">{bench.startedAt}</dd></div>
+          <div><dt>RustScrapling</dt><dd class="mono">{bench.versions.rustscrapling}, main be2a874</dd></div>
+          <div><dt>Chrome</dt><dd class="mono">{bench.versions.chrome}</dd></div>
+          <div><dt>Scrapling</dt><dd class="mono">{bench.versions.scrapling} (patchright {bench.versions.patchright})</dd></div>
+          <div>
+            <dt>Others</dt>
+            <dd class="mono">
+              playwright {bench.versions.playwright}, camoufox {bench.versions.camoufox}, crawl4ai {bench.versions.crawl4ai},
+              curl_cffi {bench.versions.curl_cffi}
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section id="method">
+        <h2>Method</h2>
+        <p>
+          Every tool runs in its own child process through a small adapter that returns the status, the final URL and the
+          text the tool produced. Trials run one at a time with a {bench.trialTimeout} second limit; a trial over the limit is
+          killed with its process group and recorded as <code>timeout</code>. The order of tools is rotated on every URL and
+          every trial, so no tool always meets a site first or last.
+        </p>
+        <p>
+          A trial is a success only when the status is allowed for that URL <em>and</em> the URL's expected text appears in
+          what the tool returned. Every other outcome gets one of seven verdicts: captcha, consent, block, throttle, empty, error,
+          timeout. Failures of the route itself (DNS and similar) are kept in a separate column and left out of the denominator;
+          this run had {bench.routeFailures}.
+        </p>
+        <p>
+          Success rates carry a Wilson 95% interval. Where two intervals overlap, this report does not call one tool better.
+          Time is reported for successes only, so a tool cannot look fast by failing fast.
+        </p>
+        <aside class="note">
+          <p>
+            <strong>Correction in URL set v2.</strong> For two URLs (B03, B07) the expected text was a page-header title. Tools
+            that return the main content, as RustScrapling does, were marked as failures although they had fetched the page.
+            The expected text was moved to a phrase in the body and those two URLs were measured again for every tool with the
+            same binaries.
+          </p>
+        </aside>
+      </section>
+
+      <section id="results">
+        <h2>Results by category</h2>
+        <p>Bars show the 95% interval of the success rate; the mark is the point estimate.</p>
+        {
+          cats.map(([c, label]) => (
+            <figure class="cat">
+              <figcaption>
+                <span class="cat-letter">{c}</span>
+                <span>
+                  {label}, {urlsByCat(c).length} URLs
+                </span>
+              </figcaption>
+              <div class="scroll-x">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Tool</th>
+                      <th scope="col" class="ci-col">Success, 95% interval</th>
+                      <th scope="col" class="num">ok</th>
+                      <th scope="col" class="num">median</th>
+                      <th scope="col" class="num">p90</th>
+                      <th scope="col" class="num">memory</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {bench.tools.map((t) => {
+                      const s = t.byCategory[c as keyof typeof t.byCategory];
+                      const r = rate(s.ok, s.n);
+                      return (
+                        <tr data-ours={t.id.startsWith("rustscrapling") || undefined}>
+                          <th scope="row">
+                            {t.name} <span class="variant">{t.variant}</span>
+                          </th>
+                          <td class="ci-col">
+                            <span class="ci" aria-label={`${pct(r)}, interval ${pct(s.ci[0])} to ${pct(s.ci[1])}`}>
+                              <span class="ci-range" style={`left:${s.ci[0] * 100}%;width:${(s.ci[1] - s.ci[0]) * 100}%`} />
+                              <span class="ci-point" style={`left:${r * 100}%`} />
+                            </span>
+                          </td>
+                          <td class="num">
+                            {s.ok}/{s.n}
+                          </td>
+                          <td class="num">{s.p50 == null ? "n/a" : `${s.p50.toFixed(2)} s`}</td>
+                          <td class="num">{s.p90 == null ? "n/a" : `${s.p90.toFixed(2)} s`}</td>
+                          <td class="num">{s.rss} MB</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </figure>
+          ))
+        }
+      </section>
+
+      <section id="matrix">
+        <h2>Every URL, every tool</h2>
+        <p>
+          Each cell is the number of successful tries out of {bench.iterations}. Darker means more successes; a cell with a
+          rule through it had none.
+        </p>
+        <div class="scroll-x">
+          <table class="matrix">
+            <thead>
+              <tr>
+                <th scope="col">URL</th>
+                {
+                  bench.tools.map((t) => (
+                    <th scope="col" class="m-tool">
+                      <span>
+                        {t.name}
+                        {t.variant ? ` ${t.variant.split(",")[0]}` : ""}
+                      </span>
+                    </th>
+                  ))
+                }
+              </tr>
+            </thead>
+            <tbody>
+              {
+                bench.urls.map((u, i) => (
+                  <tr>
+                    <th scope="row">
+                      <span class="mono m-id">{u.id}</span> <a href={u.url}>{host(u.url)}</a>
+                    </th>
+                    {bench.matrix[i].map(([k, n]) => (
+                      <td class="m-cell" data-zero={k === 0 || undefined} data-full={(n > 0 && k === n) || undefined} style={`--v:${n ? k / n : 0}`}>
+                        {k}
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="losses">
+        <h2>Where RustScrapling failed</h2>
+        <p>
+          Started cold, RustScrapling missed on {lost.length} URL{lost.length === 1 ? "" : "s"}:
+        </p>
+        <ul class="losses">
+          {
+            lost.map((u) => (
+              <li>
+                <span class="mono">{u.id}</span> <a href={u.url}>{u.url}</a>, {u.cell[0]} of {u.cell[1]}
+              </li>
+            ))
+          }
+        </ul>
+        <p>
+          <code>quotes.toscrape.com/js-delayed</code> renders its content about ten seconds after the page loads. No tool in
+          this run waited for it. The work on it is tracked in
+          <a href={`${repo}/issues/98`}>issue #98</a>.
+        </p>
+      </section>
+
+      <section id="limits">
+        <h2>Limits of this measurement</h2>
+        <ul class="limits">
+          <li>One machine, one residential line, one day. Sites change their bot checks; a rerun next month can differ.</li>
+          <li>
+            {bench.urlCount} URLs is a small set. It was chosen to cover documentation, script-rendered pages, bot checks and
+            Japanese sites, not to sample the web.
+          </li>
+          <li>
+            The expected text of some URLs was not confirmed by hand. The report generator can exclude them
+            (<code>--exclude-unverified</code>); the repository's REPORT file shows both views.
+          </li>
+          <li>
+            Memory is the peak resident size of the process tree. RustScrapling's warm figure includes the daemon and any browser
+            it keeps open, which is why it is higher than the cold figure (<a href={`${repo}/issues/109`}>issue #109</a>).
+          </li>
+          <li>Extraction quality is not scored: a success means the expected text was present, not that the output was clean.</li>
+        </ul>
+      </section>
+
+      <section id="data">
+        <h2>Data and reproduction</h2>
+        <p>
+          Every number on this site is computed at build time from the committed rows; nothing is typed in by hand.
+        </p>
+        <ul class="data">
+          <li><a href={`${blob}/bench/results/public/REPORT-20261204.md`}>REPORT-20261204.md</a>, the generated tables</li>
+          <li><a href={`${blob}/bench/results/public/fair-20261204-merged-v2.jsonl`}>fair-20261204-merged-v2.jsonl</a>, one line per trial</li>
+          <li><a href={`${blob}/bench/results/public/fair-20261204-075517-9d24c69.meta.json`}>meta.json</a>, versions and conditions</li>
+          <li><a href={`${blob}/bench/fair/README.md`}>bench/fair</a>, the harness and how to run it</li>
+        </ul>
+        <pre class="repro"><code>python3 bench/fair/report.py bench/results/public/fair-20261204-merged-v2.jsonl</code></pre>
+      </section>
+    </article>
+  </div>
+</Base>
+
+<style>
+  .report-head {
+    padding-top: clamp(32px, 6vh, 72px);
+    padding-bottom: clamp(40px, 8vh, 96px);
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .report-head h1 {
+    font-size: clamp(3.4rem, 11vw, 10.5rem);
+    line-height: 0.84;
+    text-transform: uppercase;
+  }
+
+  .report-head h1 span {
+    color: var(--oxide);
+    padding-left: clamp(0px, 8vw, 140px);
+  }
+
+  .report {
+    display: grid;
+    grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+    gap: clamp(24px, 5vw, 80px);
+    padding-top: 48px;
+  }
+
+  .toc ol {
+    position: sticky;
+    top: 88px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 3px solid var(--ink);
+  }
+
+  .toc a {
+    display: flex;
+    gap: 10px;
+    align-items: baseline;
+    min-height: 44px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--rule);
+    text-decoration: none;
+    font-size: 0.92rem;
+  }
+
+  .toc a span {
+    color: var(--oxide);
+    font-size: 0.8rem;
+  }
+
+  .toc a:hover {
+    box-shadow: inset 3px 0 0 var(--oxide);
+    padding-left: 10px;
+  }
+
+  .body {
+    min-width: 0;
+  }
+
+  .body section {
+    padding-bottom: 64px;
+  }
+
+  .body h2 {
+    font-size: clamp(2.2rem, 4.5vw, 3.8rem);
+    margin-bottom: 20px;
+    padding-top: 8px;
+  }
+
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 32px;
+    margin: 0;
+  }
+
+  .facts div {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--rule);
+    min-width: 0;
+  }
+
+  .facts dt {
+    font-size: 0.8rem;
+    color: var(--ink-2);
+  }
+
+  .facts dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .note {
+    border-left: 3px solid var(--oxide);
+    padding: 4px 0 4px 18px;
+    margin-top: 24px;
+  }
+
+  .cat {
+    margin: 0 0 48px;
+  }
+
+  .cat figcaption {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    margin-bottom: 8px;
+    font-weight: 500;
+  }
+
+  .cat-letter {
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: 3.4rem;
+    line-height: 1;
+    color: var(--oxide);
+  }
+
+  tr[data-ours] th {
+    color: var(--oxide);
+  }
+
+  .variant {
+    color: var(--ink-2);
+    font-weight: 400;
+    font-size: 0.82rem;
+  }
+
+  .ci-col {
+    width: 34%;
+    min-width: 160px;
+  }
+
+  .ci {
+    position: relative;
+    display: block;
+    height: 14px;
+    background: var(--paper-2);
+  }
+
+  .ci-range {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    background: var(--ink-2);
+    opacity: 0.45;
+  }
+
+  .ci-point {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 4px;
+    margin-left: -2px;
+    background: var(--ink);
+  }
+
+  tr[data-ours] .ci-point {
+    background: var(--oxide);
+  }
+
+  .matrix {
+    font-size: 0.85rem;
+  }
+
+  .matrix th[scope="row"] {
+    white-space: nowrap;
+    font-weight: 400;
+  }
+
+  .m-id {
+    color: var(--ink-2);
+  }
+
+  .m-tool {
+    height: 150px;
+    vertical-align: bottom;
+    padding: 0 0 8px;
+    width: 44px;
+  }
+
+  .m-tool span {
+    display: inline-block;
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    white-space: nowrap;
+  }
+
+  .m-cell {
+    text-align: center;
+    font-family: var(--font-mono);
+    width: 44px;
+    padding: 6px 0;
+    border: 1px solid var(--paper);
+    /* Partial cells stay light so their ink figures keep AA contrast;
+       only a full 5 of 5 turns solid. */
+    background: color-mix(in srgb, var(--ink) calc(var(--v) * 30%), transparent);
+    color: var(--ink);
+  }
+
+  .m-cell[data-full] {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .m-cell[data-zero] {
+    background: linear-gradient(
+      to top right,
+      transparent calc(50% - 1px),
+      var(--oxide) calc(50% - 1px),
+      var(--oxide) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    );
+  }
+
+  .losses,
+  .limits,
+  .data {
+    padding-left: 1.2em;
+  }
+
+  .losses li,
+  .limits li,
+  .data li {
+    margin-bottom: 10px;
+    max-width: var(--measure);
+    overflow-wrap: anywhere;
+  }
+
+  .repro {
+    padding: 16px;
+    background: var(--ink);
+    color: var(--paper);
+    overflow-x: auto;
+  }
+
+  @media (max-width: 900px) {
+    .report {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .toc ol {
+      position: static;
+    }
+    .facts {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

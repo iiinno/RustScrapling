@@ -1,0 +1,205 @@
+---
+import "@fontsource/big-shoulders-display/700";
+import "@fontsource/big-shoulders-display/900";
+import "@fontsource/ibm-plex-sans/400";
+import "@fontsource/ibm-plex-sans/500";
+import "@fontsource/ibm-plex-sans/700";
+import "@fontsource/ibm-plex-mono/400";
+import "@fontsource/ibm-plex-mono/500";
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description: string;
+  current: "home" | "report";
+}
+const { title, description, current } = Astro.props;
+const base = import.meta.env.BASE_URL;
+const repo = "https://github.com/iiinno/RustScrapling";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href={`${base}favicon.svg`} />
+    <script is:inline>
+      // Apply a saved theme before first paint. Storage can be unavailable
+      // (private windows, blocked site data); the page then follows the OS.
+      try {
+        const saved = localStorage.getItem("rs-theme");
+        if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+      } catch (_) {}
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="masthead wrap">
+      <a class="mark" href={base} aria-label="RustScrapling home">RustScrapling</a>
+      <nav aria-label="Site">
+        <ul>
+          <li><a href={base} aria-current={current === "home" ? "page" : undefined}>Overview</a></li>
+          <li>
+            <a href={`${base}report/`} aria-current={current === "report" ? "page" : undefined}>Technical report</a>
+          </li>
+          <li><a href={repo}>GitHub</a></li>
+        </ul>
+      </nav>
+      <button class="theme" type="button" aria-label="Switch colour theme" data-theme-toggle>
+        <span aria-hidden="true" class="theme-glyph"></span>
+        <span class="theme-text">Theme</span>
+      </button>
+    </header>
+
+    <main id="main">
+      <slot />
+    </main>
+
+    <footer class="colophon wrap">
+      <p>
+        RustScrapling is BSD-3-Clause. It reimplements
+        <a href="https://github.com/D4Vinci/Scrapling">Scrapling</a> by Karim Shoair (BSD-3-Clause), pinned to v0.5. Obscura
+        and Chrome for Testing are separate projects under their own licenses.
+      </p>
+      <p class="mono">
+        <a href={repo}>github.com/iiinno/RustScrapling</a>
+      </p>
+    </footer>
+
+    <script>
+      const button = document.querySelector<HTMLButtonElement>("[data-theme-toggle]");
+      const root = document.documentElement;
+      const current = () =>
+        root.dataset.theme ?? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      const label = () => {
+        if (!button) return;
+        const next = current() === "dark" ? "light" : "dark";
+        button.setAttribute("aria-label", `Switch to ${next} theme`);
+        button.querySelector(".theme-text")!.textContent = next === "dark" ? "Dark" : "Light";
+      };
+      label();
+      button?.addEventListener("click", () => {
+        const next = current() === "dark" ? "light" : "dark";
+        root.dataset.theme = next;
+        try {
+          localStorage.setItem("rs-theme", next);
+        } catch (_) {}
+        label();
+      });
+    </script>
+  </body>
+</html>
+
+<style>
+  .masthead {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    min-height: 64px;
+    background: var(--paper);
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .mark {
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: 1.5rem;
+    text-decoration: none;
+    letter-spacing: 0.01em;
+    margin-right: auto;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  nav ul {
+    display: flex;
+    gap: 4px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 12px;
+    text-decoration: none;
+    font-weight: 500;
+    font-size: 0.95rem;
+  }
+
+  nav a[aria-current="page"] {
+    box-shadow: inset 0 -3px 0 var(--oxide);
+  }
+
+  nav a:hover {
+    box-shadow: inset 0 -3px 0 var(--ink);
+  }
+
+  .theme {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 12px;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: transparent;
+    color: var(--ink);
+    font: 500 0.85rem var(--font-mono);
+  }
+
+  .theme:hover {
+    border-color: var(--ink);
+  }
+
+  .theme-glyph {
+    width: 14px;
+    height: 14px;
+    border: 2px solid currentColor;
+    border-radius: 50%;
+    background: linear-gradient(90deg, currentColor 50%, transparent 50%);
+  }
+
+  .colophon {
+    margin-top: 120px;
+    padding-top: 32px;
+    padding-bottom: 48px;
+    border-top: 3px solid var(--ink);
+    color: var(--ink-2);
+    font-size: 0.9rem;
+  }
+
+  @media (max-width: 640px) {
+    .masthead {
+      flex-wrap: wrap;
+      gap: 0;
+      padding-top: 6px;
+      padding-bottom: 6px;
+    }
+    .mark {
+      font-size: 1.25rem;
+    }
+    nav {
+      order: 3;
+      width: 100%;
+      margin-left: -12px;
+    }
+    nav a {
+      padding: 0 12px;
+      font-size: 0.9rem;
+    }
+    .theme-text {
+      display: none;
+    }
+  }
+</style>
