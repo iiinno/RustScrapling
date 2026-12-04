@@ -29,8 +29,6 @@ enum Action {
         /// Ignore proxy environment variables in the daemon fetcher.
         #[arg(long)]
         direct: bool,
-        #[command(flatten)]
-        limitbreak: crate::limitbreak::LimitBreakArgs,
     },
     /// Stop a running daemon using its authenticated local IPC.
     Stop,
@@ -41,8 +39,6 @@ enum Action {
     Serve {
         #[arg(long)]
         direct: bool,
-        #[command(flatten)]
-        limitbreak: crate::limitbreak::LimitBreakArgs,
     },
 }
 
@@ -76,7 +72,6 @@ pub(crate) fn typed_error(err: &DaemonError) -> String {
         "empty" | "needs_rendering" => "Use a browser tier or inspect the source content",
         "decode_failed" => "Inspect the declared charset",
         "source_http" | "http_status" => "Inspect the HTTP status and response body",
-        "plugin" => "Check the configured LimitBreak plugin or hook",
         "state" | "permission" => "Check the private state file and directory",
         _ => "Check daemon configuration or use daemon status",
     };
@@ -93,7 +88,7 @@ pub fn run(args: DaemonArgs) -> Result<(), String> {
         .enable_all().build()
         .map_err(|_| json!({"schema_version":1,"error":{"kind":"runtime","message":"Tokio runtime initialization failed"}}).to_string())?;
     match args.action {
-        Action::Start { direct, limitbreak } => runtime.block_on(start(cfg, direct, limitbreak)),
+        Action::Start { direct } => runtime.block_on(start(cfg, direct)),
         Action::Status => runtime.block_on(async {
             let client = DaemonClient::discover(&cfg.state_file)
                 .await
@@ -115,7 +110,7 @@ pub fn run(args: DaemonArgs) -> Result<(), String> {
             println!("{}", json!({"schema_version":1,"daemon":{"stopping":true}}));
             Ok(())
         }),
-        Action::Serve { direct, limitbreak } => runtime.block_on(serve(cfg, direct, limitbreak)),
+        Action::Serve { direct } => runtime.block_on(serve(cfg, direct)),
     }
 }
 
@@ -131,14 +126,7 @@ fn not_running() -> String {
     json!({"schema_version":1,"error":{"kind":"not_running","message":"No active local daemon","hint":"Run rustscrapling daemon start"}}).to_string()
 }
 
-async fn start(
-    cfg: DaemonConfig,
-    direct: bool,
-    limitbreak: crate::limitbreak::LimitBreakArgs,
-) -> Result<(), String> {
-    // Validate LimitBreak flags/env before spawning the background daemon so a
-    // bad --profile fails immediately with a typed error.
-    let resolved_lb = limitbreak.resolve()?;
+async fn start(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     // A live daemon is `already_running`; a state file left by a daemon that
     // provably died (crash, OOM kill, reboot) is removed; anything uncertain
     // stays `stale_state` and is never replaced.
@@ -160,12 +148,6 @@ async fn start(
         .arg("serve");
     if direct {
         command.arg("--direct");
-    }
-    if let Some(lb) = &resolved_lb {
-        command.arg("--limitbreak");
-        if let Some(explicit) = lb.explicit_profile() {
-            command.arg("--profile").arg(explicit.as_str());
-        }
     }
     command
         .stdin(Stdio::null())
@@ -248,18 +230,7 @@ fn should_prewarm_with_env(env_value: Option<&str>, has_learned_cloudflare_host:
     }
 }
 
-async fn serve(
-    mut cfg: DaemonConfig,
-    direct: bool,
-    limitbreak: crate::limitbreak::LimitBreakArgs,
-) -> Result<(), String> {
-    let lb = limitbreak.resolve()?;
-    if let Some(runtime) = &lb {
-        cfg.limitbreak = crate::limitbreak::daemon_info(Some(runtime));
-        if let Some(delay_ms) = runtime.profile_spec().delay_ms {
-            cfg.site_interval = Duration::from_millis(delay_ms);
-        }
-    }
+async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let mut options = HttpOptions {
         direct,
         ..HttpOptions::default()
@@ -267,9 +238,6 @@ async fn serve(
     crate::policy::guard_http(&mut options);
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
-    if let Some(runtime) = &lb {
-        fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(runtime));
-    }
     // The daemon serves overlapping requests: three browsers per engine run
     // them in parallel instead of in a queue (#41).
     crate::browser_adapter::set_default_pool_size(DAEMON_BROWSER_POOL);
@@ -280,7 +248,7 @@ async fn serve(
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
     // stay alive for the next (the same core the MCP server runs).
     let tools: std::sync::Arc<dyn rustscrapling_daemon::ToolHost> =
-        std::sync::Arc::new(McpToolHost(crate::policy::mcp_server_with_limitbreak(lb)));
+        std::sync::Arc::new(McpToolHost(crate::policy::mcp_server()));
     let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;
@@ -289,6 +257,9 @@ async fn serve(
     // least one host that used Chrome for Cloudflare (D-041, D-059) or when
     // explicitly enabled via `RUSTSCRAPLING_BROWSER_PREWARM`.
     if let Some(browser) = &browser_lane {
+        let stats_lane = std::sync::Arc::clone(browser);
+        daemon.set_browser_idle_stats(std::sync::Arc::new(move || stats_lane.idle_stats()));
+        browser.start_idle_reaper();
         if should_prewarm_cloudflare(daemon.has_cloudflare_chrome_hosts()) {
             browser.warm_up_cloudflare();
         }
