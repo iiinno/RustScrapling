@@ -177,7 +177,7 @@
       "level": "unsupported",
       "rust": "なし (ScrapyのResponse型を受ける専用アダプタ)",
       "tests": [],
-      "notes": "Plan 1.2（`docs/PLAN_GA_CONTRACT.md` §1.2）が `integrations/scrapy.py` のScrapy接続を明示的に対象外とする。同じ判断の `scrapling_response` と一貫させる。RustにScrapy統合クレートは無く、成功を装わない。判断記録は D-035。"
+      "notes": "Plan 1.2（`docs/archive/PLAN_GA_CONTRACT.md` §1.2）が `integrations/scrapy.py` のScrapy接続を明示的に対象外とする。同じ判断の `scrapling_response` と一貫させる。RustにScrapy統合クレートは無く、成功を装わない。判断記録は D-035。"
     },
     {
       "kind": "module_function",

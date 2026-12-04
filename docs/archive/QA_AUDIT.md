@@ -3,7 +3,7 @@
 ## 基準と検証の区別
 
 - 引き継ぎ時点の保存コミット: `e75ca8c`（Muse のローカル作業一式を保全）。
-- `docs/BASELINE.md`、`docs/RESULTS.md` の数値は Muse VM 上の記録であり、PC の Windows/WSL で独立再測定した値ではない。
+- `docs/archive/BASELINE.md`、`docs/RESULTS.md` の数値は Muse VM 上の記録であり、PC の Windows/WSL で独立再測定した値ではない。
 - Windows 11 の `cargo test --workspace --locked` は `libxml 0.3.23` がシステムの libxml2 を見つけられずビルド段階で停止した。テスト失敗の証拠ではない。
 - 別途構築した WSL Ubuntu 24.04 は rustup Rust 1.99.1、`libxml2-dev` 2.9.14。Muse VM の libxml2 2.14.6 と異なるため、同じ環境・同じ日のベンチ比較には利用できない。
 - WSL には古いRustも併存するため、scripts/verify.shはrustup側の実行ファイルをPATH先頭に置く。ただし、PATH統一後もこの環境でrustdocの依存解決エラーE0463が再現した。原因は未確定。通常のユニット・fixture・CLIテスト合格とdoctest合格は区別する。

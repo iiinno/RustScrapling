@@ -1,6 +1,6 @@
 # RustScrapling の現在地（2026-12-04）
 
-この文書は、リポジトリと配備の今の状態を 1 か所にまとめたものです。方針は `docs/PRINCIPLES.md`、決定の経緯は `docs/DECISIONS.md` にあります。`HANDOFF.md`（2026-11-03）と `docs/IMPLEMENTATION_STATUS.md`（2026-11-03）は当時の記録で、内容は古くなっています。
+この文書は、リポジトリと配備の今の状態を 1 か所にまとめたものです。方針は `docs/PRINCIPLES.md`、決定の経緯は `docs/DECISIONS.md` にあります。`docs/archive/HANDOFF.md`（2026-11-03）と `docs/archive/IMPLEMENTATION_STATUS.md`（2026-11-03）は当時の記録で、内容は古くなっています。
 
 ## リポジトリ
 

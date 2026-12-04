@@ -1,4 +1,4 @@
-# HANDOFF_PLAN.md — 次の担当モデル向け引き継ぎ計画（2026-11-03）
+# docs/archive/HANDOFF_PLAN.md — 次の担当モデル向け引き継ぎ計画（2026-11-03）
 
 **注：現行計画は `Plan.md` v4（最速実運用）。本書はGAゲート視点の旧引き継ぎ記録で、Plan.md と矛盾する場合は Plan.md に従う。**
 
@@ -67,7 +67,7 @@
 - 抽出：`crates/rustscrapling-extract/src/{compat.rs,markdownify.rs}`（本家Convertor移植、240/240一致）。
 - CLI：`crates/rustscrapling-cli/src/{main.rs,extract.rs,shell.rs,curl.rs,install.rs}`。
 - オラクル：`oracle/*.py`（本家venv：`python -I`で固定SHAの本家を実行）、期待値は`fixtures/oracle/`。
-- 証跡：`docs/RESULTS.md`、`docs/GA_GATES.md`、`docs/compat/EVIDENCE.md`、`docs/THREAT_MODEL.md`、`docs/DECISIONS.md`。
+- 証跡：`docs/RESULTS.md`、`docs/archive/GA_GATES.md`、`docs/compat/EVIDENCE.md`、`docs/THREAT_MODEL.md`、`docs/DECISIONS.md`。
 
 ## 6. 報告ルール
 

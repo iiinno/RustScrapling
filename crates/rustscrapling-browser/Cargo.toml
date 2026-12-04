@@ -3,6 +3,8 @@ name = "rustscrapling-browser"
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
+description = "Chrome DevTools Protocol browser tier (Obscura, Chrome) for RustScrapling"
+repository.workspace = true
 
 [dependencies]
 chromiumoxide_cdp = "0.9.1"

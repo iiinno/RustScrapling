@@ -4,7 +4,7 @@
 target
 _workspace
 oracle/scrapling-src
-stage0-trials
+docs/archive/stage0-trials
 bench/results
 **/*.warc
 **/*.warc.gz

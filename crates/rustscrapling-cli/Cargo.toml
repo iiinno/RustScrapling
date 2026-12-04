@@ -3,6 +3,8 @@ name = "rustscrapling-cli"
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
+description = "The rustscrapling command-line tool"
+repository.workspace = true
 
 [[bin]]
 name = "rustscrapling"
