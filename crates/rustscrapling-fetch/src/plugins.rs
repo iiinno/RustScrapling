@@ -3,19 +3,27 @@
 //! Core RustScrapling ships zero site-specific or third-party integrations.
 //! External plugin bundles (e.g. `RustScrapling-LimitBreak`) declare typed JSON
 //! manifests (`contract_version: 1`) and communicate via JSON-over-stdin/stdout.
+//!
+//! Plugins default to one-shot invocation (`protocol: "oneshot"`), or opt into
+//! a persistent newline-delimited JSON worker (`protocol: "ndjson"`) so a
+//! Python provider pays interpreter startup once instead of per call (#48).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PLUGIN_CONTRACT_VERSION: u32 = 1;
 
 /// A plugin that prints more than this on stdout or stderr is stopped.
 const MAX_PLUGIN_OUTPUT: u64 = 16 * 1024 * 1024;
+/// Bounded stderr tail retained for persistent workers so a noisy worker never
+/// blocks on a full pipe and crashes still report diagnostic context.
+const MAX_WORKER_STDERR_TAIL: usize = 4096;
 /// Plugin directories nest at most this deep below the plugin root.
 const MAX_SCAN_DEPTH: usize = 8;
 
@@ -26,6 +34,18 @@ pub enum PluginKind {
     Session,
     Playbook,
     Transform,
+}
+
+/// Wire framing between the host and an executable plugin (#48).
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginProtocol {
+    /// Spawn a fresh process per request, write one JSON document, read one JSON document.
+    #[default]
+    Oneshot,
+    /// Keep a long-lived worker process alive per plugin id, exchanging one
+    /// compact JSON object per line (`\n`-delimited) on stdin and stdout.
+    Ndjson,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +67,9 @@ pub struct PluginManifest {
     /// Wall-clock limit for one invocation; the plugin is killed when it is exceeded.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Execution protocol: `oneshot` (default) or persistent `ndjson` worker (#48).
+    #[serde(default)]
+    pub protocol: PluginProtocol,
     /// The plugin root the manifest was found under (set at load time, not
     /// serialized); `entry` runs with it as working directory.
     #[serde(skip)]
@@ -109,10 +132,236 @@ fn default_contract() -> u32 {
     PLUGIN_CONTRACT_VERSION
 }
 
+#[derive(Default)]
+struct WorkerPool {
+    workers: Mutex<HashMap<String, Arc<Mutex<Option<PersistentWorker>>>>>,
+}
+
+impl std::fmt::Debug for WorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.workers.lock().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("WorkerPool")
+            .field("active_slots", &count)
+            .finish()
+    }
+}
+
+impl WorkerPool {
+    fn slot(&self, plugin_id: &str) -> Arc<Mutex<Option<PersistentWorker>>> {
+        let mut map = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(plugin_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    }
+
+    fn shutdown_all(&self) {
+        let slots: Vec<Arc<Mutex<Option<PersistentWorker>>>> = {
+            let mut map = self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.drain().map(|(_, slot)| slot).collect()
+        };
+        for slot in slots {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.take();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+enum WorkerLine {
+    Line(String),
+    Eof,
+    Error(String),
+}
+
+struct PersistentWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<WorkerLine>,
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl PersistentWorker {
+    fn spawn(plugin: &PluginManifest) -> Result<Self, String> {
+        let mut cmd = build_plugin_command(plugin)?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawning plugin '{}' ({}): {e}", plugin.id, plugin.entry))?;
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("plugin '{}' stdout pipe unavailable", plugin.id))?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                let mut limited = (&mut reader).take(MAX_PLUGIN_OUTPUT + 1);
+                match limited.read_until(b'\n', &mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(WorkerLine::Eof);
+                        break;
+                    }
+                    Ok(_) => {
+                        if buf.len() as u64 > MAX_PLUGIN_OUTPUT {
+                            let _ = tx.send(WorkerLine::Error(format!(
+                                "output exceeded {MAX_PLUGIN_OUTPUT} bytes"
+                            )));
+                            break;
+                        }
+                        if buf.ends_with(b"\n") {
+                            buf.pop();
+                            if buf.ends_with(b"\r") {
+                                buf.pop();
+                            }
+                        }
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx.send(WorkerLine::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WorkerLine::Error(format!("reading output: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(mut stderr) = stderr {
+            let sink = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut tail = sink
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    tail.extend(&buf[..n]);
+                    let excess = tail.len().saturating_sub(MAX_WORKER_STDERR_TAIL);
+                    tail.drain(..excess);
+                }
+            });
+        }
+
+        Ok(Self {
+            child,
+            stdin,
+            lines: rx,
+            stderr_tail,
+        })
+    }
+
+    fn stderr_snippet(&self) -> String {
+        let tail = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes: Vec<u8> = tail.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    }
+
+    fn call(
+        &mut self,
+        plugin_id: &str,
+        request_line: &[u8],
+        timeout: Duration,
+    ) -> Result<PluginResponse, WorkerCallError> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(WorkerCallError::Broken("worker stdin closed".into()));
+        };
+        if let Err(e) = stdin.write_all(request_line).and_then(|()| stdin.flush()) {
+            return Err(WorkerCallError::Broken(format!(
+                "writing request to persistent worker: {e}"
+            )));
+        }
+        match self.lines.recv_timeout(timeout) {
+            Ok(WorkerLine::Line(line)) => {
+                serde_json::from_str::<PluginResponse>(&line).map_err(|e| {
+                    WorkerCallError::Protocol(format!(
+                        "invalid JSON response from plugin '{plugin_id}': {e}"
+                    ))
+                })
+            }
+            Ok(WorkerLine::Eof) => {
+                let stderr = self.stderr_snippet();
+                let detail = if stderr.is_empty() {
+                    "persistent worker exited before answering".to_owned()
+                } else {
+                    format!("persistent worker exited before answering: {stderr}")
+                };
+                Err(WorkerCallError::Broken(detail))
+            }
+            Ok(WorkerLine::Error(msg)) => Err(WorkerCallError::Fatal(msg)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(WorkerCallError::Fatal(format!(
+                "timed out after {} ms",
+                timeout.as_millis()
+            ))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let stderr = self.stderr_snippet();
+                let detail = if stderr.is_empty() {
+                    "persistent worker closed stdout".to_owned()
+                } else {
+                    format!("persistent worker closed stdout: {stderr}")
+                };
+                Err(WorkerCallError::Broken(detail))
+            }
+        }
+    }
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        // Close stdin first so well-behaved workers see EOF, then ensure termination.
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum WorkerCallError {
+    /// Transport/EOF error on an already-live worker (eligible for one clean respawn).
+    Broken(String),
+    /// Invalid JSON returned by the worker.
+    Protocol(String),
+    /// Timeout or output-limit violation: kill and report immediately without retrying.
+    Fatal(String),
+}
+
+impl WorkerCallError {
+    fn into_message(self, plugin_id: &str) -> String {
+        match self {
+            Self::Broken(msg) | Self::Fatal(msg) => format!("plugin '{plugin_id}': {msg}"),
+            Self::Protocol(msg) => msg,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PluginRegistry {
     pub plugins: Vec<PluginManifest>,
     pub playbooks: Vec<PlaybookSpec>,
+    workers: Arc<WorkerPool>,
 }
 
 impl PluginRegistry {
@@ -232,9 +481,17 @@ impl PluginRegistry {
             .find(|pb| domain_matches(&pb.domain_pattern, &low))
     }
 
+    /// Terminate and reap all currently running persistent plugin workers.
+    pub fn shutdown_workers(&self) {
+        self.workers.shutdown_all();
+    }
+
     /// Execute an enabled plugin using the versioned JSON-over-stdin/stdout
     /// protocol. The plugin is killed when it runs past `timeout_ms` or prints
     /// more than 16 MiB.
+    ///
+    /// Plugins with `protocol: "ndjson"` reuse a persistent worker process
+    /// across calls so interpreter startup is paid once (#48).
     pub fn invoke_plugin(
         &self,
         plugin_id: &str,
@@ -244,43 +501,167 @@ impl PluginRegistry {
             .find_plugin(plugin_id)
             .ok_or_else(|| format!("enabled plugin '{plugin_id}' not found"))?;
 
-        let parts: Vec<&str> = plugin.entry.split_whitespace().collect();
-        if parts.is_empty() {
-            return Err(format!("plugin '{plugin_id}' has empty entry command"));
+        match plugin.protocol {
+            PluginProtocol::Oneshot => invoke_oneshot(plugin, request),
+            PluginProtocol::Ndjson => self.invoke_ndjson(plugin, request),
         }
-        let mut cmd = Command::new(parts[0]);
-        if parts.len() > 1 {
-            cmd.args(&parts[1..]);
-        }
-        if let Some(dir) = &plugin.base_dir {
-            cmd.current_dir(dir);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let req_json = serde_json::to_string(request)
-            .map_err(|e| format!("serializing plugin request: {e}"))?;
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawning plugin '{plugin_id}' ({}): {e}", plugin.entry))?;
-        let output = run_bounded(
-            &mut child,
-            req_json.into_bytes(),
-            Duration::from_millis(plugin.timeout_ms),
-        )
-        .map_err(|e| format!("plugin '{plugin_id}': {e}"))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "plugin '{plugin_id}' exited with {}: {err}",
-                output.status
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        serde_json::from_str::<PluginResponse>(&stdout)
-            .map_err(|e| format!("invalid JSON response from plugin '{plugin_id}': {e}"))
     }
+
+    /// Execute a batch of requests against an enabled plugin (#48).
+    ///
+    /// - `protocol: "ndjson"` plugins stream all requests through their
+    ///   persistent worker without spawning extra processes.
+    /// - `protocol: "oneshot"` plugins advertising the `"batch"` capability
+    ///   receive a single `action: "batch"` invocation with
+    ///   `payload: { "requests": [...] }`.
+    /// - Legacy `oneshot` plugins fall back to sequential calls.
+    pub fn invoke_plugin_batch(
+        &self,
+        plugin_id: &str,
+        requests: &[PluginRequest],
+    ) -> Result<Vec<PluginResponse>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plugin = self
+            .find_plugin(plugin_id)
+            .ok_or_else(|| format!("enabled plugin '{plugin_id}' not found"))?;
+
+        match plugin.protocol {
+            PluginProtocol::Ndjson => {
+                let mut responses = Vec::with_capacity(requests.len());
+                for request in requests {
+                    responses.push(self.invoke_ndjson(plugin, request)?);
+                }
+                Ok(responses)
+            }
+            PluginProtocol::Oneshot if plugin.capabilities.iter().any(|cap| cap == "batch") => {
+                let batch_req =
+                    PluginRequest::new("batch", serde_json::json!({ "requests": requests }));
+                let resp = invoke_oneshot(plugin, &batch_req)?;
+                if !resp.ok {
+                    return Err(format!(
+                        "plugin '{plugin_id}' batch failed: {}",
+                        resp.error.unwrap_or_else(|| "unknown error".into())
+                    ));
+                }
+                let raw_list = if resp.data.is_array() {
+                    resp.data
+                } else if let Some(list) = resp.data.get("responses") {
+                    list.clone()
+                } else {
+                    return Err(format!(
+                        "plugin '{plugin_id}' batch response must be an array or {{\"responses\": [...]}}"
+                    ));
+                };
+                let parsed: Vec<PluginResponse> =
+                    serde_json::from_value(raw_list).map_err(|e| {
+                        format!("invalid batch response from plugin '{plugin_id}': {e}")
+                    })?;
+                if parsed.len() != requests.len() {
+                    return Err(format!(
+                        "plugin '{plugin_id}' batch returned {} responses for {} requests",
+                        parsed.len(),
+                        requests.len()
+                    ));
+                }
+                Ok(parsed)
+            }
+            PluginProtocol::Oneshot => {
+                let mut responses = Vec::with_capacity(requests.len());
+                for request in requests {
+                    responses.push(invoke_oneshot(plugin, request)?);
+                }
+                Ok(responses)
+            }
+        }
+    }
+
+    fn invoke_ndjson(
+        &self,
+        plugin: &PluginManifest,
+        request: &PluginRequest,
+    ) -> Result<PluginResponse, String> {
+        let mut req_line = serde_json::to_string(request)
+            .map_err(|e| format!("serializing plugin request: {e}"))?;
+        req_line.push('\n');
+        let timeout = Duration::from_millis(plugin.timeout_ms);
+        let slot = self.workers.slot(&plugin.id);
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        for attempt in 0..2 {
+            let reused = guard.is_some();
+            if guard.is_none() {
+                *guard = Some(PersistentWorker::spawn(plugin)?);
+            }
+            let worker = guard.as_mut().expect("worker initialized above");
+            match worker.call(&plugin.id, req_line.as_bytes(), timeout) {
+                Ok(resp) => return Ok(resp),
+                Err(WorkerCallError::Broken(reason)) if reused && attempt == 0 => {
+                    // An idle worker exited or broke its pipe between calls;
+                    // drop/reap it and retry once on a fresh process.
+                    let _ = reason;
+                    guard.take();
+                    continue;
+                }
+                Err(err) => {
+                    // Evict any broken, timed-out, or desynchronized worker so
+                    // the next call starts cleanly.
+                    guard.take();
+                    return Err(err.into_message(&plugin.id));
+                }
+            }
+        }
+        Err(format!("plugin '{}': worker retry exhausted", plugin.id))
+    }
+}
+
+fn build_plugin_command(plugin: &PluginManifest) -> Result<Command, String> {
+    let parts: Vec<&str> = plugin.entry.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err(format!("plugin '{}' has empty entry command", plugin.id));
+    }
+    let mut cmd = Command::new(parts[0]);
+    if parts.len() > 1 {
+        cmd.args(&parts[1..]);
+    }
+    if let Some(dir) = &plugin.base_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+fn invoke_oneshot(
+    plugin: &PluginManifest,
+    request: &PluginRequest,
+) -> Result<PluginResponse, String> {
+    let mut cmd = build_plugin_command(plugin)?;
+    let req_json =
+        serde_json::to_string(request).map_err(|e| format!("serializing plugin request: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawning plugin '{}' ({}): {e}", plugin.id, plugin.entry))?;
+    let output = run_bounded(
+        &mut child,
+        req_json.into_bytes(),
+        Duration::from_millis(plugin.timeout_ms),
+    )
+    .map_err(|e| format!("plugin '{}': {e}", plugin.id))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "plugin '{}' exited with {}: {err}",
+            plugin.id, output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<PluginResponse>(&stdout)
+        .map_err(|e| format!("invalid JSON response from plugin '{}': {e}", plugin.id))
 }
 
 struct BoundedOutput {
@@ -406,6 +787,7 @@ mod tests {
 
         let reg = PluginRegistry::load_from_dir(&dir).unwrap();
         assert_eq!(reg.plugins.len(), 1);
+        assert_eq!(reg.plugins[0].protocol, PluginProtocol::Oneshot);
         assert!(reg.match_playbook("sub.docs.rs").is_some());
         assert!(reg.match_playbook("example.com").is_none());
         let resp = reg
@@ -473,6 +855,162 @@ mod tests {
         std::fs::write(dir.join("bad.plugin.json"), "{not json").unwrap();
         let error = PluginRegistry::load_from_dir(&dir).unwrap_err();
         assert!(error.contains("bad.plugin.json"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ndjson_worker_reuses_a_single_python_process_across_calls() {
+        let dir = scratch("ndjson-reuse");
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/worker.py"),
+            concat!(
+                "import os, sys, json\n",
+                "count = 0\n",
+                "for line in sys.stdin:\n",
+                "    line = line.strip()\n",
+                "    if not line:\n",
+                "        continue\n",
+                "    req = json.loads(line)\n",
+                "    count += 1\n",
+                "    print(json.dumps({'contract_version': 1, 'ok': True, 'data': {'pid': os.getpid(), 'count': count, 'action': req['action']}}), flush=True)\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("providers/worker.plugin.json"),
+            r#"{"contract_version":1,"id":"ndjson-worker","kind":"provider","version":"0.1.0","entry":"python3 -u providers/worker.py","protocol":"ndjson","timeout_ms":5000}"#,
+        )
+        .unwrap();
+
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        assert_eq!(reg.plugins[0].protocol, PluginProtocol::Ndjson);
+
+        let first = reg
+            .invoke_plugin(
+                "ndjson-worker",
+                &PluginRequest::new("proxy_select", serde_json::json!({})),
+            )
+            .unwrap();
+        let first_pid = first.data["pid"].as_u64().unwrap();
+        assert_eq!(first.data["count"], 1);
+
+        let batch: Vec<PluginRequest> = (0..10)
+            .map(|i| PluginRequest::new("proxy_report", serde_json::json!({ "i": i })))
+            .collect();
+        let responses = reg.invoke_plugin_batch("ndjson-worker", &batch).unwrap();
+        assert_eq!(responses.len(), 10);
+        for (idx, resp) in responses.iter().enumerate() {
+            assert!(resp.ok);
+            assert_eq!(resp.data["pid"].as_u64(), Some(first_pid));
+            assert_eq!(resp.data["count"].as_u64(), Some((idx + 2) as u64));
+        }
+
+        // Shutdown stops the worker; the next call spawns a fresh process.
+        reg.shutdown_workers();
+        let restarted = reg
+            .invoke_plugin(
+                "ndjson-worker",
+                &PluginRequest::new("proxy_select", serde_json::json!({})),
+            )
+            .unwrap();
+        assert_eq!(restarted.data["count"], 1);
+        reg.shutdown_workers();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ndjson_worker_recovers_after_exit_and_enforces_timeout() {
+        let dir = scratch("ndjson-recover");
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/flaky.py"),
+            concat!(
+                "import os, sys, json, time\n",
+                "for line in sys.stdin:\n",
+                "    req = json.loads(line)\n",
+                "    if req['action'] == 'sleep':\n",
+                "        time.sleep(5)\n",
+                "    print(json.dumps({'contract_version': 1, 'ok': True, 'data': {'pid': os.getpid()}}), flush=True)\n",
+                "    if req['action'] == 'exit_after':\n",
+                "        sys.exit(0)\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("providers/flaky.plugin.json"),
+            r#"{"contract_version":1,"id":"flaky","kind":"provider","version":"0.1.0","entry":"python3 -u providers/flaky.py","protocol":"ndjson","timeout_ms":250}"#,
+        )
+        .unwrap();
+
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let r1 = reg
+            .invoke_plugin(
+                "flaky",
+                &PluginRequest::new("exit_after", serde_json::json!({})),
+            )
+            .unwrap();
+        let pid1 = r1.data["pid"].as_u64().unwrap();
+        // Give the child a moment to exit after flushing its response.
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Next call transparently respawns after detecting EOF/EPIPE on the exited worker.
+        let r2 = reg
+            .invoke_plugin("flaky", &PluginRequest::new("ping", serde_json::json!({})))
+            .unwrap();
+        let pid2 = r2.data["pid"].as_u64().unwrap();
+        assert_ne!(pid1, pid2);
+
+        // Timeout kills and evicts the hung worker; a subsequent call succeeds on a new worker.
+        let err = reg
+            .invoke_plugin("flaky", &PluginRequest::new("sleep", serde_json::json!({})))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+
+        let r3 = reg
+            .invoke_plugin("flaky", &PluginRequest::new("ping", serde_json::json!({})))
+            .unwrap();
+        assert!(r3.ok);
+        reg.shutdown_workers();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_invocation_uses_single_spawn_for_batch_capable_oneshot_plugin() {
+        let dir = scratch("batch-oneshot");
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/batch.py"),
+            concat!(
+                "import os, sys, json\n",
+                "req = json.load(sys.stdin)\n",
+                "pid = os.getpid()\n",
+                "if req['action'] == 'batch':\n",
+                "    resps = [{'contract_version': 1, 'ok': True, 'data': {'pid': pid, 'action': r['action']}} for r in req['payload']['requests']]\n",
+                "    print(json.dumps({'contract_version': 1, 'ok': True, 'data': {'responses': resps}}))\n",
+                "else:\n",
+                "    print(json.dumps({'contract_version': 1, 'ok': True, 'data': {'pid': pid, 'action': req['action']}}))\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("providers/batch.plugin.json"),
+            r#"{"contract_version":1,"id":"batch-oneshot","kind":"provider","version":"0.1.0","entry":"python3 providers/batch.py","capabilities":["batch"],"timeout_ms":5000}"#,
+        )
+        .unwrap();
+
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let requests = vec![
+            PluginRequest::new("proxy_select", serde_json::json!({})),
+            PluginRequest::new("proxy_report", serde_json::json!({})),
+            PluginRequest::new("proxy_select", serde_json::json!({})),
+        ];
+        let responses = reg.invoke_plugin_batch("batch-oneshot", &requests).unwrap();
+        assert_eq!(responses.len(), 3);
+        let pid = responses[0].data["pid"].as_u64().unwrap();
+        assert!(responses
+            .iter()
+            .all(|r| r.ok && r.data["pid"].as_u64() == Some(pid)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
