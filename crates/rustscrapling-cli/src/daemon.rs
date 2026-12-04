@@ -289,6 +289,9 @@ async fn serve(
     // least one host that used Chrome for Cloudflare (D-041, D-059) or when
     // explicitly enabled via `RUSTSCRAPLING_BROWSER_PREWARM`.
     if let Some(browser) = &browser_lane {
+        let stats_lane = std::sync::Arc::clone(browser);
+        daemon.set_browser_idle_stats(std::sync::Arc::new(move || stats_lane.idle_stats()));
+        browser.start_idle_reaper();
         if should_prewarm_cloudflare(daemon.has_cloudflare_chrome_hosts()) {
             browser.warm_up_cloudflare();
         }

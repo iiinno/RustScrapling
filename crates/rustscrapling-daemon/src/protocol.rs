@@ -83,6 +83,12 @@ pub struct Status {
     /// daemon's answer, which is read as disabled.
     #[serde(default)]
     pub limitbreak: LimitBreakInfo,
+    /// Number of idle browsers closed to reclaim memory (#109).
+    #[serde(default)]
+    pub browsers_closed_idle: u64,
+    /// Number of requests that had to relaunch a browser after an idle close (#109).
+    #[serde(default)]
+    pub browser_idle_relaunches: u64,
 }
 
 /// Sanitized metadata for one completed upstream daemon fetch.
