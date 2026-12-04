@@ -355,7 +355,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        let mut fetcher = Fetcher::new(client, FetchPolicy::default());
+        let mut fetcher = Fetcher::new(client, FetchPolicy::default()).with_default_plugins();
         // Obscura is the default browser and Chrome the fallback; an explicit
         // engine flag pins the run to that engine alone.
         let wait_policy = rustscrapling_browser::PageWait {

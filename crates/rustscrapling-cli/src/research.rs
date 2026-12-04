@@ -376,7 +376,7 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             ResearchTier::Http => FetchTier::Http,
             ResearchTier::Auto => FetchTier::Auto,
         };
-        let mut fetcher = Fetcher::new(http, FetchOptions::default());
+        let mut fetcher = Fetcher::new(http, FetchOptions::default()).with_default_plugins();
         // `auto` escalates to a browser exactly like `rustscrapling auto`:
         // Obscura first, Chrome as fallback, whichever is installed.
         let lane = match args.tier {
