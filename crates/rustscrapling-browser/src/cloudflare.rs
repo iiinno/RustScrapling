@@ -595,9 +595,19 @@ async fn wait_for_challenge_clear(page: &BrowserPage) -> Result<(), BrowserError
     Ok(())
 }
 
-/// Upstream `_challenge_cleared` for a non-embedded challenge.
+/// Upstream `_challenge_cleared` for a non-embedded challenge. The page an
+/// interstitial lands on may load Turnstile in its head (scrapingcourse.com);
+/// as in [`detect_in_window`], that counts as a challenge only while the
+/// challenge-platform frame is there. Reading it as a challenge made every
+/// solve wait out the whole clear window.
 async fn challenge_cleared(page: &BrowserPage) -> Result<bool, BrowserError> {
-    Ok(detect_cloudflare(&page.source_with_shadow(false).await?).is_none())
+    Ok(
+        match detect_cloudflare(&page.source_with_shadow(false).await?) {
+            None => true,
+            Some(CloudflareChallenge::Embedded) => !challenge_frame_present(page).await?,
+            Some(_) => false,
+        },
+    )
 }
 
 /// Upstream jitters each click by 0-2 px so repeated solves are not identical.

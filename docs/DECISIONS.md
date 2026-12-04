@@ -775,3 +775,10 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定: 本文待ちを飛ばすのは、待機画面型の challenge（`NonInteractive`・`Managed`・`Interactive`）を見たときだけにする。`Embedded` のページは通常のページとして本文を待つ。
 - 試験: `browser/tests/page_wait_chrome_e2e.rs` の `a_page_that_only_loads_turnstile_is_still_waited_for`。修正前は落ちた。実サイトでは、修正後の `auto` が Obscura だけで markdown 2,495 字を 5〜7 秒で取れた（修正前は 115 字、約 2 秒）。
 - 互換影響: Turnstile を読み込む薄いページは、最大 8 秒の本文待ちが入る。
+
+## D-055 challenge を越えた先のページが head で Turnstile を読み込むだけなら、解除済みと見なす（2026-12-04、`fix/turnstile-landing-counts-as-cleared`）
+
+- 問題: widget を押した後の解除判定（`challenge_cleared`）は、`detect_cloudflare` が何かを返す間は解除されていないと見なしていた。scrapingcourse.com の着地ページは `<head>` で Turnstile の `api.js` を読み込むので `Embedded` と判定され、毎回 10 秒の解除待ちを上限まで使った。冷えた状態の取得は約 22 秒かかり、本家（18.5 秒）より遅く、比較では 30 秒の制限に当たることがあった。
+- 決定: 解除判定でも、challenge の検出（`detect_in_window`）と同じ規則を使う。`Embedded` は challenge-platform の iframe があるときだけ challenge と見なす。
+- 試験: `browser/tests/cloudflare_solver_mock.rs` の `a_landing_page_that_loads_turnstile_ends_the_clear_wait`。修正前は 10.3 秒かかって落ちた。mock は解除後に widget の iframe を frame tree から外すようにした。実サイトの冷えた状態の取得は 3 回で 13.7・14.1・23.8 秒になった（修正前は 3 回とも約 22 秒）。
+- 残り: 解除後のページは本文が短いので、D-048 の本文待ちで 8 秒待つ。描画の要るページを取りこぼさないため、この待ちは残す。
