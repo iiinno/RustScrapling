@@ -2548,6 +2548,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "webpki-root-certs",
  "wreq",
  "wreq-util",
 ]

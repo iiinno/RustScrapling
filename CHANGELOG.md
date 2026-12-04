@@ -28,6 +28,9 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
   pull request and push to `main`.
 - `install --dir` with a relative path records absolute paths, and archives
   that unpack to more than 2 GiB are refused.
+- Fixed: the Windows build failed every HTTPS request, because it had no root
+  certificates to verify against. It now trusts the Windows certificate store
+  and Mozilla's roots.
 
 ### Acquisition since 2026-11-03 (decisions D-041 to D-059 in `docs/DECISIONS.md`)
 - Obscura is the default browser; Chrome is started only for pages that show

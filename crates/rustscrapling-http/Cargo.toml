@@ -24,6 +24,10 @@ http = "1"
 encoding_rs = "0.8"
 chardetng = "0.1"
 
+# BoringSSL finds no default root certificates on Windows (see `src/trust.rs`).
+[target.'cfg(windows)'.dependencies]
+webpki-root-certs = "1"
+
 [dev-dependencies]
 rcgen = "0.13"
 tempfile = "3"
