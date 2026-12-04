@@ -204,12 +204,14 @@ impl From<HttpError> for FetchError {
 pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
+    pub max_speculative_hedges: usize,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
         Self {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
+            max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
         }
     }
 }
@@ -240,14 +242,13 @@ pub struct Fetcher {
     browser: Option<Arc<dyn BrowserBackend>>,
     options: FetchOptions,
     learned: Arc<Mutex<HashMap<String, Learned>>>,
-    /// One SQLite connection for the fetcher's lifetime; reopening it for
-    /// every outcome cost a file open and schema check per request.
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
-    /// Cloudflare clearances replayed over HTTP (D-049).
     clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
+    speculative_permits: Arc<tokio::sync::Semaphore>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
+        let max_hedges = options.max_speculative_hedges;
         Self {
             http,
             browser: None,
@@ -255,6 +256,7 @@ impl Fetcher {
             learned: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
             clearances: Arc::default(),
+            speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
@@ -262,9 +264,7 @@ impl Fetcher {
         self
     }
     /// Attach a SQLite database for persistent tier learning (§4.3).
-    ///
-    /// Fails when the database cannot be opened or read, instead of running
-    /// without the persistence the caller asked for.
+    /// Fails when the database cannot be opened or read.
     pub fn with_learning_db(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
         let path: PathBuf = path.into();
         let store = LearningStore::open(&path)?;
@@ -454,7 +454,16 @@ impl Fetcher {
     async fn fetch_auto(
         &self,
         request: HttpRequest,
+        initial: FetchTier,
+    ) -> Result<FetchResponse, FetchError> {
+        self.fetch_auto_with_hedge(request, initial, false).await
+    }
+
+    pub(crate) async fn fetch_auto_with_hedge(
+        &self,
+        request: HttpRequest,
         mut initial: FetchTier,
+        force_hedge: bool,
     ) -> Result<FetchResponse, FetchError> {
         // Only a Cloudflare host is ever learned on the headed tier (D-044);
         // without this a ladder that starts there would skip it.
@@ -472,21 +481,33 @@ impl Fetcher {
             }
             None => {}
         }
-        let candidates = match initial {
+        let mut candidates = match initial {
             FetchTier::Http => &[FetchTier::Http, FetchTier::Browser, FetchTier::Headed][..],
             FetchTier::Browser => &[FetchTier::Browser, FetchTier::Headed][..],
             FetchTier::Headed => &[FetchTier::Headed][..],
             FetchTier::Auto => unreachable!(),
         };
         let mut first_error = None;
-        // Failures of the tiers after the first error, reported with it: a
-        // browser that cannot start must not hide behind the HTTP refusal.
         let mut later_errors: Vec<String> = Vec::new();
-        // The most complete thin page seen so far. A page with less visible
-        // text than [`MIN_USEFUL_TEXT`] is escalated rather than returned (a
-        // JavaScript shell keeps its navigation text), but it still beats an
-        // error when no later tier does better.
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
+        if initial == FetchTier::Http {
+            if let Some(outcome) = self
+                .try_hedged_http_browser(
+                    &request,
+                    &mut cloudflare,
+                    &mut first_error,
+                    &mut later_errors,
+                    &mut best_thin,
+                    force_hedge,
+                )
+                .await
+            {
+                match outcome {
+                    hedge::HedgeResult::Finished(result) => return *result,
+                    hedge::HedgeResult::Continue(next) => candidates = next,
+                }
+            }
+        }
         // `cloudflare` is set when a tier (or the clearance replay) answered
         // with a Cloudflare challenge: the browser tier then goes straight to
         // the engine that can clear it (D-041).
@@ -548,6 +569,12 @@ impl Fetcher {
                                         .await;
                                     return Ok(earlier);
                                 }
+                            }
+                        }
+                        if choice != FetchTier::Http {
+                            if let Some((_, _, FetchTier::Http, thin_ms)) = best_thin.take() {
+                                self.record_outcome(&request.url, FetchTier::Http, false, thin_ms)
+                                    .await;
                             }
                         }
                         if (200..300).contains(&response.status) {
@@ -727,6 +754,9 @@ impl Fetcher {
         Ok(response)
     }
 }
+
+mod hedge;
+pub use hedge::DEFAULT_MAX_SPECULATIVE_HEDGES;
 
 /// Keep the first failure as the typed answer and describe the later ones.
 fn note_failure(
