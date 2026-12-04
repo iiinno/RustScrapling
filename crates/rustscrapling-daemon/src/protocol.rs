@@ -27,6 +27,12 @@ pub struct FetchRequest {
     /// tier alone (D-049). Never read from a client.
     #[serde(skip)]
     pub learned_route: bool,
+    /// Set by the daemon when reprobing a host whose learned route is
+    /// [`FetchTier::Browser`]: start HTTP and the primary browser (Obscura)
+    /// immediately in parallel so HTTP latency is not added onto pages that
+    /// still need rendering (#93). Never read from a client.
+    #[serde(skip)]
+    pub hedge_browser: bool,
 }
 
 fn default_method() -> String {
@@ -45,6 +51,7 @@ impl FetchRequest {
             body: None,
             tier: FetchTier::Auto,
             learned_route: false,
+            hedge_browser: false,
         }
     }
 }

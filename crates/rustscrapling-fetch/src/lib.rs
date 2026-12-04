@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
 pub type BrowserFuture<'a> =
@@ -54,6 +54,25 @@ pub trait BrowserBackend: Send + Sync {
     /// challenge (D-041); a single engine fetches it as any other page.
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         self.fetch(url, headed)
+    }
+
+    /// Fetch using only the primary (lightweight) browser engine, never
+    /// escalating to the Cloudflare fallback engine (Chrome, D-041). Used for
+    /// speculative HTTP + browser hedging (#93).
+    fn fetch_primary<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        self.fetch(url, headed)
+    }
+
+    /// Whether this backend has a distinct Cloudflare fallback engine (Chrome)
+    /// behind its primary engine (Obscura).
+    fn has_cloudflare_fallback(&self) -> bool {
+        false
+    }
+
+    /// Whether `url`'s host is already known to require the Cloudflare engine,
+    /// so a speculative primary-browser hedge would only hit the challenge.
+    fn is_known_cloudflare(&self, _url: &str) -> bool {
+        false
     }
 }
 
@@ -200,17 +219,75 @@ impl From<HttpError> for FetchError {
     }
 }
 
+/// Default delay before an unknown host speculatively starts the primary
+/// browser alongside an in-flight HTTP request (#93).
+pub const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(500);
+/// Default cap on simultaneous speculative HTTP + primary-browser races (#93).
+pub const DEFAULT_MAX_CONCURRENT_HEDGES: usize = 2;
+const MAX_CONFIGURED_HEDGES: usize = 8;
+const MAX_HEDGE_DELAY_MS: u64 = 10_000;
+
+/// How `auto` may overlap HTTP with the primary browser (Obscura) (#93).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+pub enum HedgeMode {
+    /// Never start the browser speculatively; escalate only after HTTP ends.
+    Disabled,
+    /// Start the primary browser after [`FetchOptions::hedge_delay`] if HTTP
+    /// has not yet returned a usable page.
+    #[default]
+    Delayed,
+    /// Start HTTP and the primary browser immediately in parallel (for hosts
+    /// whose history says HTTP is usually thin or refused, such as a daemon
+    /// D-050 reprobe).
+    Immediate,
+}
+
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
+    /// Delay before a cold/unknown host speculatively launches the primary
+    /// browser alongside an in-flight HTTP request (#93). `None` disables
+    /// delayed hedging while keeping [`HedgeMode::Immediate`] available when
+    /// [`Self::max_concurrent_hedges`] is positive.
+    pub hedge_delay: Option<Duration>,
+    /// Maximum concurrent speculative HTTP + primary-browser races. `0`
+    /// disables all speculative hedging.
+    pub max_concurrent_hedges: usize,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
         Self {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
+            hedge_delay: Some(DEFAULT_HEDGE_DELAY),
+            max_concurrent_hedges: DEFAULT_MAX_CONCURRENT_HEDGES,
         }
+    }
+}
+
+impl FetchOptions {
+    /// Default options with `RUSTSCRAPLING_HEDGE_DELAY_MS` and
+    /// `RUSTSCRAPLING_MAX_HEDGES` applied when present.
+    pub fn from_env() -> Self {
+        let mut options = Self::default();
+        if let Ok(raw) = std::env::var("RUSTSCRAPLING_HEDGE_DELAY_MS") {
+            let trimmed = raw.trim();
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "none" | "false"
+            ) {
+                options.hedge_delay = None;
+            } else if let Ok(ms) = trimmed.parse::<u64>() {
+                options.hedge_delay = Some(Duration::from_millis(ms.min(MAX_HEDGE_DELAY_MS)));
+            }
+        }
+        if let Ok(raw) = std::env::var("RUSTSCRAPLING_MAX_HEDGES") {
+            if let Ok(limit) = raw.trim().parse::<usize>() {
+                options.max_concurrent_hedges = limit.min(MAX_CONFIGURED_HEDGES);
+            }
+        }
+        options
     }
 }
 #[derive(Clone)]
@@ -245,9 +322,12 @@ pub struct Fetcher {
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
     /// Cloudflare clearances replayed over HTTP (D-049).
     clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
+    /// Bounds concurrent speculative HTTP + primary-browser races (#93).
+    hedge_permits: Arc<Semaphore>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
+        let hedge_permits = Arc::new(Semaphore::new(options.max_concurrent_hedges));
         Self {
             http,
             browser: None,
@@ -255,6 +335,7 @@ impl Fetcher {
             learned: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
             clearances: Arc::default(),
+            hedge_permits,
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
@@ -429,11 +510,12 @@ impl Fetcher {
         if tier != FetchTier::Auto {
             return self.attempt(&request, tier, &mut false).await;
         }
-        let start = self
-            .learned_tier(&request.url)
-            .await
-            .unwrap_or(FetchTier::Http);
-        self.fetch_auto(request, start).await
+        let learned = self.learned_tier(&request.url).await;
+        let (start, hedge) = match learned {
+            Some(tier) => (tier, HedgeMode::Disabled),
+            None => (FetchTier::Http, HedgeMode::Delayed),
+        };
+        self.fetch_auto(request, start, hedge).await
     }
 
     /// The automatic ladder from `start` rather than from the tier this
@@ -444,17 +526,31 @@ impl Fetcher {
         request: HttpRequest,
         start: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
+        self.fetch_from_with_hedge(request, start, HedgeMode::Disabled)
+            .await
+    }
+
+    /// [`Self::fetch_from`] with an explicit HTTP + primary-browser hedging
+    /// policy (#93). Used by the daemon to overlap HTTP and Obscura during a
+    /// D-050 reprobe of a learned browser host.
+    pub async fn fetch_from_with_hedge(
+        &self,
+        request: HttpRequest,
+        start: FetchTier,
+        hedge: HedgeMode,
+    ) -> Result<FetchResponse, FetchError> {
         let _ = domain(&request.url)?;
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
         }
-        self.fetch_auto(request, start).await
+        self.fetch_auto(request, start, hedge).await
     }
 
     async fn fetch_auto(
         &self,
         request: HttpRequest,
         mut initial: FetchTier,
+        hedge: HedgeMode,
     ) -> Result<FetchResponse, FetchError> {
         // Only a Cloudflare host is ever learned on the headed tier (D-044);
         // without this a ladder that starts there would skip it.
@@ -472,12 +568,6 @@ impl Fetcher {
             }
             None => {}
         }
-        let candidates = match initial {
-            FetchTier::Http => &[FetchTier::Http, FetchTier::Browser, FetchTier::Headed][..],
-            FetchTier::Browser => &[FetchTier::Browser, FetchTier::Headed][..],
-            FetchTier::Headed => &[FetchTier::Headed][..],
-            FetchTier::Auto => unreachable!(),
-        };
         let mut first_error = None;
         // Failures of the tiers after the first error, reported with it: a
         // browser that cannot start must not hide behind the HTTP refusal.
@@ -487,6 +577,48 @@ impl Fetcher {
         // JavaScript shell keeps its navigation text), but it still beats an
         // error when no later tier does better.
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
+
+        // Speculatively overlap HTTP and the primary (Obscura) browser when
+        // eligible (#93). Chrome is never launched during a hedge (D-041).
+        let hedge_delay = match hedge {
+            HedgeMode::Disabled => None,
+            HedgeMode::Immediate => Some(Duration::ZERO),
+            HedgeMode::Delayed => self.options.hedge_delay,
+        };
+        let candidates: &[FetchTier] = if initial == FetchTier::Http
+            && hedge_delay.is_some()
+            && self.options.detect_blocks
+            && self.options.max_concurrent_hedges > 0
+            && request.method == "GET"
+            && request.body.is_none()
+            && !cloudflare
+            && self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| !browser.is_known_cloudflare(&request.url))
+        {
+            match self
+                .hedge_http_and_primary(
+                    &request,
+                    hedge_delay.expect("checked is_some"),
+                    &mut cloudflare,
+                    &mut first_error,
+                    &mut later_errors,
+                    &mut best_thin,
+                )
+                .await
+            {
+                HedgeOutcome::Done(result) => return result,
+                HedgeOutcome::Continue(remaining) => remaining,
+            }
+        } else {
+            match initial {
+                FetchTier::Http => &[FetchTier::Http, FetchTier::Browser, FetchTier::Headed][..],
+                FetchTier::Browser => &[FetchTier::Browser, FetchTier::Headed][..],
+                FetchTier::Headed => &[FetchTier::Headed][..],
+                FetchTier::Auto => unreachable!(),
+            }
+        };
         // `cloudflare` is set when a tier (or the clearance replay) answered
         // with a Cloudflare challenge: the browser tier then goes straight to
         // the engine that can clear it (D-041).
@@ -654,6 +786,367 @@ impl Fetcher {
         Some(outcome)
     }
 
+    /// Speculatively overlap HTTP and the primary (Obscura) browser (#93).
+    ///
+    /// Never launches the Cloudflare fallback engine (Chrome, D-041) and never
+    /// returns a thin page or challenge screen early just because one leg
+    /// finished first. Concurrency is bounded by [`Self::hedge_permits`]; when
+    /// all permits are busy, the request falls back to serial HTTP -> Browser.
+    async fn hedge_http_and_primary(
+        &self,
+        request: &HttpRequest,
+        delay: Duration,
+        cloudflare: &mut bool,
+        first_error: &mut Option<FetchError>,
+        later_errors: &mut Vec<String>,
+        best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
+    ) -> HedgeOutcome {
+        let Some(browser) = self.browser.as_ref() else {
+            return HedgeOutcome::Continue(&[FetchTier::Http][..]);
+        };
+        let http_started = Instant::now();
+        let http_fut = self.attempt_raw(request, FetchTier::Http, false, false);
+        tokio::pin!(http_fut);
+
+        // Delayed hedge: let fast HTTP requests finish before touching Obscura.
+        if !delay.is_zero() {
+            let early_http = tokio::select! {
+                biased;
+                res = &mut http_fut => Some(res),
+                _ = tokio::time::sleep(delay) => None,
+            };
+            if let Some((res, saw_cf)) = early_http {
+                let leg = classify_leg(
+                    res,
+                    saw_cf,
+                    &request.method,
+                    self.options.detect_blocks,
+                    http_started.elapsed().as_millis() as u64,
+                );
+                return self
+                    .finish_http_only(
+                        request,
+                        leg,
+                        cloudflare,
+                        first_error,
+                        later_errors,
+                        best_thin,
+                    )
+                    .await;
+            }
+        }
+
+        // Enforce the global speculative hedge concurrency limit without
+        // queueing: if permits are exhausted, finish HTTP serially.
+        let Ok(_permit) = self.hedge_permits.try_acquire() else {
+            let (res, saw_cf) = http_fut.await;
+            let leg = classify_leg(
+                res,
+                saw_cf,
+                &request.method,
+                self.options.detect_blocks,
+                http_started.elapsed().as_millis() as u64,
+            );
+            return self
+                .finish_http_only(
+                    request,
+                    leg,
+                    cloudflare,
+                    first_error,
+                    later_errors,
+                    best_thin,
+                )
+                .await;
+        };
+
+        let browser_started = Instant::now();
+        let browser_fut = self.attempt_raw(request, FetchTier::Browser, false, true);
+        tokio::pin!(browser_fut);
+
+        enum FirstDone {
+            Http(Result<FetchResponse, FetchError>, bool),
+            Browser(Result<FetchResponse, FetchError>, bool),
+        }
+        let first = tokio::select! {
+            (res, cf) = &mut http_fut => FirstDone::Http(res, cf),
+            (res, cf) = &mut browser_fut => FirstDone::Browser(res, cf),
+        };
+
+        match first {
+            FirstDone::Http(res, saw_cf) => {
+                let http_leg = classify_leg(
+                    res,
+                    saw_cf,
+                    &request.method,
+                    self.options.detect_blocks,
+                    http_started.elapsed().as_millis() as u64,
+                );
+                match http_leg {
+                    Leg::Usable {
+                        response,
+                        ms,
+                        record_success,
+                    } => {
+                        if record_success {
+                            self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                                .await;
+                        }
+                        return HedgeOutcome::Done(Ok(response));
+                    }
+                    Leg::DefinitiveStatus { response } => {
+                        return HedgeOutcome::Done(Ok(response));
+                    }
+                    Leg::Terminal { error } => {
+                        return HedgeOutcome::Done(Err(error));
+                    }
+                    Leg::Failed {
+                        error,
+                        ms,
+                        cloudflare: cf,
+                    } => {
+                        self.record_outcome(&request.url, FetchTier::Http, false, ms)
+                            .await;
+                        note_failure(first_error, later_errors, FetchTier::Http, error);
+                        if cf {
+                            *cloudflare = true;
+                            // HTTP already saw a Cloudflare challenge and a
+                            // dedicated Cloudflare engine (Chrome) exists:
+                            // cancel Obscura immediately and go straight to it.
+                            if browser.has_cloudflare_fallback() {
+                                return HedgeOutcome::Continue(
+                                    &[FetchTier::Browser, FetchTier::Headed][..],
+                                );
+                            }
+                        }
+                    }
+                    Leg::Thin {
+                        visible,
+                        response,
+                        ms,
+                    } => {
+                        if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
+                            *best_thin = Some((visible, response, FetchTier::Http, ms));
+                        }
+                    }
+                }
+                let (b_res, b_cf) = browser_fut.await;
+                let browser_leg = classify_leg(
+                    b_res,
+                    b_cf,
+                    &request.method,
+                    self.options.detect_blocks,
+                    browser_started.elapsed().as_millis() as u64,
+                );
+                self.finish_browser_leg(
+                    request,
+                    browser_leg,
+                    browser.has_cloudflare_fallback(),
+                    cloudflare,
+                    first_error,
+                    later_errors,
+                    best_thin,
+                )
+                .await
+            }
+            FirstDone::Browser(b_res, b_cf) => {
+                let browser_leg = classify_leg(
+                    b_res,
+                    b_cf,
+                    &request.method,
+                    self.options.detect_blocks,
+                    browser_started.elapsed().as_millis() as u64,
+                );
+                // Only a genuinely usable, non-thin browser response may short-
+                // circuit the still-running HTTP request; thin pages, errors
+                // and challenges must wait for HTTP so we never return a fake
+                // success or miss a clean HTTP response.
+                if let Leg::Usable {
+                    response,
+                    ms,
+                    record_success,
+                } = browser_leg
+                {
+                    if record_success {
+                        self.record_outcome(&request.url, FetchTier::Browser, true, ms)
+                            .await;
+                    }
+                    return HedgeOutcome::Done(Ok(response));
+                }
+
+                let (h_res, h_cf) = http_fut.await;
+                let http_leg = classify_leg(
+                    h_res,
+                    h_cf,
+                    &request.method,
+                    self.options.detect_blocks,
+                    http_started.elapsed().as_millis() as u64,
+                );
+                match http_leg {
+                    Leg::Usable {
+                        response,
+                        ms,
+                        record_success,
+                    } => {
+                        if record_success {
+                            self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                                .await;
+                        }
+                        return HedgeOutcome::Done(Ok(response));
+                    }
+                    Leg::DefinitiveStatus { response } => {
+                        return HedgeOutcome::Done(Ok(response));
+                    }
+                    Leg::Terminal { error } => {
+                        return HedgeOutcome::Done(Err(error));
+                    }
+                    Leg::Failed {
+                        error,
+                        ms,
+                        cloudflare: cf,
+                    } => {
+                        self.record_outcome(&request.url, FetchTier::Http, false, ms)
+                            .await;
+                        note_failure(first_error, later_errors, FetchTier::Http, error);
+                        *cloudflare |= cf;
+                    }
+                    Leg::Thin {
+                        visible,
+                        response,
+                        ms,
+                    } => {
+                        if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
+                            *best_thin = Some((visible, response, FetchTier::Http, ms));
+                        }
+                    }
+                }
+                self.finish_browser_leg(
+                    request,
+                    browser_leg,
+                    browser.has_cloudflare_fallback(),
+                    cloudflare,
+                    first_error,
+                    later_errors,
+                    best_thin,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn finish_http_only(
+        &self,
+        request: &HttpRequest,
+        leg: Leg,
+        cloudflare: &mut bool,
+        first_error: &mut Option<FetchError>,
+        later_errors: &mut Vec<String>,
+        best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
+    ) -> HedgeOutcome {
+        match leg {
+            Leg::Usable {
+                response,
+                ms,
+                record_success,
+            } => {
+                if record_success {
+                    self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                        .await;
+                }
+                HedgeOutcome::Done(Ok(response))
+            }
+            Leg::DefinitiveStatus { response } => HedgeOutcome::Done(Ok(response)),
+            Leg::Terminal { error } => HedgeOutcome::Done(Err(error)),
+            Leg::Thin {
+                visible,
+                response,
+                ms,
+            } => {
+                if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
+                    *best_thin = Some((visible, response, FetchTier::Http, ms));
+                }
+                HedgeOutcome::Continue(&[FetchTier::Browser, FetchTier::Headed][..])
+            }
+            Leg::Failed {
+                error,
+                ms,
+                cloudflare: cf,
+            } => {
+                self.record_outcome(&request.url, FetchTier::Http, false, ms)
+                    .await;
+                note_failure(first_error, later_errors, FetchTier::Http, error);
+                *cloudflare |= cf;
+                HedgeOutcome::Continue(&[FetchTier::Browser, FetchTier::Headed][..])
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_browser_leg(
+        &self,
+        request: &HttpRequest,
+        leg: Leg,
+        has_cf_fallback: bool,
+        cloudflare: &mut bool,
+        first_error: &mut Option<FetchError>,
+        later_errors: &mut Vec<String>,
+        best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
+    ) -> HedgeOutcome {
+        match leg {
+            Leg::Usable {
+                response,
+                ms,
+                record_success,
+            } => {
+                if record_success {
+                    self.record_outcome(&request.url, FetchTier::Browser, true, ms)
+                        .await;
+                }
+                HedgeOutcome::Done(Ok(response))
+            }
+            Leg::Thin {
+                visible,
+                response,
+                ms,
+            } => {
+                if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
+                    if seen > visible {
+                        self.record_outcome(&request.url, tier, true, earlier_ms)
+                            .await;
+                        return HedgeOutcome::Done(Ok(earlier));
+                    }
+                }
+                if *cloudflare && has_cf_fallback {
+                    *best_thin = Some((visible, response, FetchTier::Browser, ms));
+                    return HedgeOutcome::Continue(&[FetchTier::Browser, FetchTier::Headed][..]);
+                }
+                self.record_outcome(&request.url, FetchTier::Browser, true, ms)
+                    .await;
+                HedgeOutcome::Done(Ok(response))
+            }
+            Leg::DefinitiveStatus { response } => {
+                HedgeOutcome::Done(Ok(best_thin.take().map_or(response, |(_, thin, ..)| thin)))
+            }
+            Leg::Terminal { error } => {
+                HedgeOutcome::Done(best_thin.take().map(|(_, thin, ..)| thin).ok_or(error))
+            }
+            Leg::Failed {
+                error,
+                ms,
+                cloudflare: cf,
+            } => {
+                self.record_outcome(&request.url, FetchTier::Browser, false, ms)
+                    .await;
+                note_failure(first_error, later_errors, FetchTier::Browser, error);
+                *cloudflare |= cf;
+                if *cloudflare && has_cf_fallback {
+                    HedgeOutcome::Continue(&[FetchTier::Browser, FetchTier::Headed][..])
+                } else {
+                    HedgeOutcome::Continue(&[FetchTier::Headed][..])
+                }
+            }
+        }
+    }
+
     /// One tier's attempt. `cloudflare` carries what earlier tiers saw: when
     /// set, the browser is asked through [`BrowserBackend::fetch_cloudflare`];
     /// when this tier's own answer is a Cloudflare challenge, it is set for the
@@ -664,7 +1157,21 @@ impl Fetcher {
         tier: FetchTier,
         cloudflare: &mut bool,
     ) -> Result<FetchResponse, FetchError> {
-        let response: FetchResponse = match tier {
+        let (result, saw_cf) = self.attempt_raw(req, tier, *cloudflare, false).await;
+        if saw_cf {
+            *cloudflare = true;
+        }
+        result
+    }
+
+    async fn attempt_raw(
+        &self,
+        req: &HttpRequest,
+        tier: FetchTier,
+        use_cloudflare: bool,
+        primary_only: bool,
+    ) -> (Result<FetchResponse, FetchError>, bool) {
+        let fetched: Result<FetchResponse, FetchError> = match tier {
             FetchTier::Http => self
                 .http
                 .request(req.clone())
@@ -673,42 +1180,58 @@ impl Fetcher {
                 .map_err(FetchError::from),
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
-                    return Err(FetchError {
-                        kind: FetchErrorKind::InvalidRequest,
-                        message: "browser tier only supports GET requests".into(),
-                        hint: "use HTTP for POST or PUT".into(),
-                        status: None,
-                    });
+                    return (
+                        Err(FetchError {
+                            kind: FetchErrorKind::InvalidRequest,
+                            message: "browser tier only supports GET requests".into(),
+                            hint: "use HTTP for POST or PUT".into(),
+                            status: None,
+                        }),
+                        false,
+                    );
                 }
-                let browser = self.browser.as_ref().ok_or_else(|| FetchError {
-                    kind: FetchErrorKind::BrowserUnavailable,
-                    message: "browser backend not configured".into(),
-                    hint: "install and configure browser support".into(),
-                    status: None,
-                })?;
-                let headed = tier == FetchTier::Headed;
-                let mut result = if *cloudflare {
-                    browser.fetch_cloudflare(&req.url, headed).await?
-                } else {
-                    browser.fetch(&req.url, headed).await?
+                let Some(browser) = self.browser.as_ref() else {
+                    return (
+                        Err(FetchError {
+                            kind: FetchErrorKind::BrowserUnavailable,
+                            message: "browser backend not configured".into(),
+                            hint: "install and configure browser support".into(),
+                            status: None,
+                        }),
+                        false,
+                    );
                 };
-                result.tier = tier;
-                Ok(result)
+                let headed = tier == FetchTier::Headed;
+                let res = if primary_only {
+                    browser.fetch_primary(&req.url, headed).await
+                } else if use_cloudflare {
+                    browser.fetch_cloudflare(&req.url, headed).await
+                } else {
+                    browser.fetch(&req.url, headed).await
+                };
+                res.map(|mut result| {
+                    result.tier = tier;
+                    result
+                })
             }
             FetchTier::Auto => unreachable!(),
-        }?;
+        };
+        let mut response = match fetched {
+            Ok(response) => response,
+            Err(error) => return (Err(error), false),
+        };
         // The clearance stays with the fetcher, whatever the page (D-049).
-        let mut response = response;
         let clearance = response.clearance.take();
-        if cloudflare_challenge(&response.headers, &response.body) {
-            *cloudflare = true;
-        } else if let Some(clearance) = clearance {
-            if (200..300).contains(&response.status) {
-                let rendered = content_text_len(&response.body).unwrap_or_default();
-                self.clearances
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .store(clearance, &req.url, rendered);
+        let saw_cf = cloudflare_challenge(&response.headers, &response.body);
+        if !saw_cf {
+            if let Some(clearance) = clearance {
+                if (200..300).contains(&response.status) {
+                    let rendered = content_text_len(&response.body).unwrap_or_default();
+                    self.clearances
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .store(clearance, &req.url, rendered);
+                }
             }
         }
         // A HEAD response has no body by definition; every other 2xx candidate
@@ -721,10 +1244,114 @@ impl Fetcher {
                 response.tier,
                 &response.final_url,
             ) {
-                return Err(error);
+                return (Err(error), saw_cf);
             }
         }
-        Ok(response)
+        (Ok(response), saw_cf)
+    }
+}
+
+enum HedgeOutcome {
+    Done(Result<FetchResponse, FetchError>),
+    Continue(&'static [FetchTier]),
+}
+
+enum Leg {
+    Usable {
+        response: FetchResponse,
+        ms: u64,
+        record_success: bool,
+    },
+    Thin {
+        visible: usize,
+        response: FetchResponse,
+        ms: u64,
+    },
+    DefinitiveStatus {
+        response: FetchResponse,
+    },
+    Failed {
+        error: FetchError,
+        ms: u64,
+        cloudflare: bool,
+    },
+    Terminal {
+        error: FetchError,
+    },
+}
+
+fn classify_leg(
+    outcome: Result<FetchResponse, FetchError>,
+    saw_cf: bool,
+    method: &str,
+    detect_blocks: bool,
+    ms: u64,
+) -> Leg {
+    match outcome {
+        Ok(response) => {
+            if method == "HEAD" {
+                let record_success = (200..300).contains(&response.status);
+                return Leg::Usable {
+                    response,
+                    ms,
+                    record_success,
+                };
+            }
+            if let Some(error) = content_defect(
+                response.status,
+                &response.headers,
+                &response.body,
+                response.tier,
+                &response.final_url,
+            ) {
+                if !(200..300).contains(&response.status) && error.kind != FetchErrorKind::Blocked {
+                    return Leg::DefinitiveStatus { response };
+                }
+                if error.kind == FetchErrorKind::Blocked && !detect_blocks {
+                    return Leg::Usable {
+                        response,
+                        ms,
+                        record_success: false,
+                    };
+                }
+                if !escalatable(error.kind, detect_blocks) {
+                    return Leg::Terminal { error };
+                }
+                return Leg::Failed {
+                    error,
+                    ms,
+                    cloudflare: saw_cf,
+                };
+            }
+            let two_xx = (200..300).contains(&response.status);
+            let content = content_text_len(&response.body);
+            let thin = two_xx
+                && detect_blocks
+                && content.is_some_and(|visible| visible < MIN_USEFUL_TEXT);
+            if thin && content::has_executable_script(&String::from_utf8_lossy(&response.body)) {
+                return Leg::Thin {
+                    visible: content.unwrap_or_default(),
+                    response,
+                    ms,
+                };
+            }
+            Leg::Usable {
+                response,
+                ms,
+                record_success: two_xx,
+            }
+        }
+        Err(error) => {
+            if !escalatable(error.kind, detect_blocks) {
+                Leg::Terminal { error }
+            } else {
+                Leg::Failed {
+                    error,
+                    ms,
+                    cloudflare: saw_cf,
+                }
+            }
+        }
     }
 }
 
@@ -1027,6 +1654,20 @@ impl BrowserBackend for BrowserLadder {
             self.remember_cloudflare(url);
             self.fetch_on_secondary(url, headed).await
         })
+    }
+
+    fn fetch_primary<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        // Strictly primary (Obscura) only; never launches Chrome during a
+        // speculative hedge (D-041).
+        self.primary.fetch(url, headed)
+    }
+
+    fn has_cloudflare_fallback(&self) -> bool {
+        true
+    }
+
+    fn is_known_cloudflare(&self, url: &str) -> bool {
+        self.known_cloudflare(url)
     }
 
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {

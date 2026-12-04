@@ -255,7 +255,10 @@ impl Shared {
                         .probed
                         .is_none_or(|at| at.elapsed() >= REPROBE_INTERVAL);
                 // A due route runs the ladder from HTTP once; the requests
-                // after it keep the route until the next probe.
+                // after it keep the route until the next probe. When the
+                // learned route is Browser, start HTTP and the primary browser
+                // in parallel (#93) so pages that still need rendering pay no
+                // serial HTTP wait.
                 request.tier = if due {
                     record.probed = Some(Instant::now());
                     FetchTier::Http
@@ -263,6 +266,7 @@ impl Shared {
                     record.tier
                 };
                 request.learned_route = true;
+                request.hedge_browser = due && record.tier == FetchTier::Browser;
             }
         }
         let cached = if request.method == "GET" {
@@ -322,6 +326,7 @@ impl Shared {
         {
             request.tier = FetchTier::Auto;
             request.learned_route = false;
+            request.hedge_browser = false;
             tokio::time::sleep(self.config.site_interval).await;
             self.upstream.fetch_add(1, Ordering::Relaxed);
             result = timeout_at(deadline, self.backend.fetch(request.clone()))

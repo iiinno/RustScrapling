@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// tier whatever tier it starts from.
 #[derive(Default)]
 struct BrowserPage {
-    seen: Mutex<Vec<(FetchTier, bool)>>,
+    seen: Mutex<Vec<(FetchTier, bool, bool)>>,
 }
 
 impl FetchBackend for BrowserPage {
@@ -21,7 +21,7 @@ impl FetchBackend for BrowserPage {
             self.seen
                 .lock()
                 .unwrap()
-                .push((request.tier, request.learned_route));
+                .push((request.tier, request.learned_route, request.hedge_browser));
             Ok(FetchResult {
                 status: 200,
                 final_url: request.url,
@@ -67,7 +67,7 @@ async fn a_browser_route_is_probed_from_http_after_a_restart() {
     client.fetch(page(2)).await.unwrap();
     assert_eq!(
         *first.seen.lock().unwrap(),
-        [(FetchTier::Auto, false), (FetchTier::Browser, true)],
+        [(FetchTier::Auto, false, false), (FetchTier::Browser, true, false)],
         "a fresh route is used until its next probe"
     );
     client.stop().await.unwrap();
@@ -82,8 +82,8 @@ async fn a_browser_route_is_probed_from_http_after_a_restart() {
     client.fetch(page(4)).await.unwrap();
     assert_eq!(
         *second.seen.lock().unwrap(),
-        [(FetchTier::Http, true), (FetchTier::Browser, true)],
-        "a restored route is probed from HTTP once, then kept"
+        [(FetchTier::Http, true, true), (FetchTier::Browser, true, false)],
+        "a restored browser route hedges HTTP+Obscura on reprobe, then keeps the route"
     );
     client.stop().await.unwrap();
     server.wait().await.unwrap();

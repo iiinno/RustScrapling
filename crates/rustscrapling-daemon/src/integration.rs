@@ -1,6 +1,6 @@
 //! Adapter to the shared acquisition policy; enabled after HTTP integration.
 use crate::{DaemonError, FetchBackend, FetchFuture, FetchRequest, FetchResult, FetchTier};
-use rustscrapling_fetch::{FetchErrorKind, FetchTier as PolicyTier, Fetcher};
+use rustscrapling_fetch::{FetchErrorKind, FetchTier as PolicyTier, Fetcher, HedgeMode};
 use rustscrapling_http::HttpRequest;
 
 pub struct FetcherBackend(pub Fetcher);
@@ -18,7 +18,12 @@ impl FetchBackend for FetcherBackend {
                 FetchTier::Headed => PolicyTier::Headed,
             };
             let response = if request.learned_route {
-                self.0.fetch_from(http, policy_tier).await
+                let hedge = if request.hedge_browser {
+                    HedgeMode::Immediate
+                } else {
+                    HedgeMode::Disabled
+                };
+                self.0.fetch_from_with_hedge(http, policy_tier, hedge).await
             } else {
                 self.0.fetch(http, policy_tier).await
             }

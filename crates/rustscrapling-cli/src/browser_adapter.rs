@@ -666,6 +666,9 @@ impl BrowserBackend for CdpBackend {
         Box::pin(async move {
             let browser = self.lease(headed).await?;
             let client = browser.as_ref().expect("initialized browser");
+            // Clear any stale egress-guard refusals from a previously cancelled
+            // speculative navigation so they are never attributed to this page.
+            let _ = client.take_blocked_destinations();
             let options = self.get_options(headed);
             let fetched = match self.source {
                 // Obscura cannot clear a Cloudflare challenge; its page goes

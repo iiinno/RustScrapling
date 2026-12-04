@@ -191,7 +191,7 @@ const WAIT_SELECTOR_TIMEOUT_MS: f64 = 30_000.0;
 const THIN_PAGE_TEXT: u64 = 120;
 /// How long a thin page is given to render, and how often it is checked.
 const CONTENT_WAIT_MS: u64 = 8_000;
-const CONTENT_POLL: Duration = Duration::from_millis(300);
+const CONTENT_POLL: Duration = Duration::from_millis(150);
 /// Poll cadence and quiet threshold after a solved Cloudflare challenge.
 /// `SOLVED_PAGE_QUIET` stays above 1 s so delayed fetches started shortly
 /// after load are still observed, while ending quickly on static short pages.
@@ -306,6 +306,10 @@ pub struct BrowserClient {
     /// Origins this client's pages committed (upstream `context._origins`).
     recorded: Arc<Mutex<Vec<String>>>,
     origin_tracker: tokio::task::JoinHandle<()>,
+    /// Set when a default-page navigation was cancelled mid-flight (such as an
+    /// HTTP+browser hedge where HTTP won) so the next navigation stops it
+    /// synchronously under `default_page` before navigating (#93).
+    needs_stop: std::sync::atomic::AtomicBool,
 }
 
 /// Apply the caller's post-load waits on the navigated page. Without any, a
@@ -335,44 +339,47 @@ async fn wait_after_load(
             .await;
     } else if !wait.is_requested() {
         let initial_text = main_text(page).await;
-        let is_interstitial = if after_solve {
-            false
-        } else {
-            matches!(
-                cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?),
-                Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
-            )
-        };
-        if initial_text.is_none_or(|len| len < THIN_PAGE_TEXT) && !is_interstitial {
-            // Wait for the content itself rather than for the network: Obscura
-            // reports idle before an app's data request lands, and a page's
-            // navigation text alone made the whole body look rendered (note.com).
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
-            let mut stillness = if after_solve {
-                Some(Stillness::new(page, initial_text).await)
+        if initial_text.is_none_or(|len| len < THIN_PAGE_TEXT) {
+            let is_interstitial = if after_solve {
+                false
             } else {
-                None
+                matches!(
+                    cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?),
+                    Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
+                )
             };
-            let poll = if after_solve {
-                SOLVED_CONTENT_POLL
-            } else {
-                CONTENT_POLL
-            };
-            while tokio::time::Instant::now() < deadline {
-                sleep(poll).await;
-                if after_solve && page.is_main_navigating() {
-                    if let Some(stillness) = stillness.as_mut() {
-                        stillness.mark_active();
+            if !is_interstitial {
+                // Wait for the content itself rather than for the network: Obscura
+                // reports idle before an app's data request lands, and a page's
+                // navigation text alone made the whole body look rendered (note.com).
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
+                let mut stillness = if after_solve {
+                    Some(Stillness::new(page, initial_text).await)
+                } else {
+                    None
+                };
+                let poll = if after_solve {
+                    SOLVED_CONTENT_POLL
+                } else {
+                    CONTENT_POLL
+                };
+                while tokio::time::Instant::now() < deadline {
+                    sleep(poll).await;
+                    if after_solve && page.is_main_navigating() {
+                        if let Some(stillness) = stillness.as_mut() {
+                            stillness.mark_active();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let text = main_text(page).await;
-                if text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
-                    break;
-                }
-                if let Some(stillness) = stillness.as_mut() {
-                    if stillness.still_for(text) >= SOLVED_PAGE_QUIET {
+                    let text = main_text(page).await;
+                    if text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
                         break;
+                    }
+                    if let Some(stillness) = stillness.as_mut() {
+                        if stillness.still_for(text) >= SOLVED_PAGE_QUIET {
+                            break;
+                        }
                     }
                 }
             }
@@ -687,6 +694,7 @@ impl BrowserClient {
             proxy_auth: options.proxy_auth,
             recorded: tracker.origins,
             origin_tracker: tracker.task,
+            needs_stop: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -704,10 +712,13 @@ impl BrowserClient {
         }
         validate_proxy(options.proxy.as_deref())?;
         let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
-        let profile = private_temp_dir().await?;
+        let mut profile_guard = ProfileCleanupGuard(Some(private_temp_dir().await?));
+        let profile = profile_guard.path().to_path_buf();
         let storage = profile.join("storage");
         if let Err(error) = tokio::fs::create_dir(&storage).await {
-            discard_profile(&profile).await;
+            if let Some(p) = profile_guard.take() {
+                discard_profile(&p).await;
+            }
             return Err(BrowserError::Io(error.to_string()));
         }
         let ready = profile.join("ready.json");
@@ -750,7 +761,9 @@ impl BrowserClient {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
-                discard_profile(&profile).await;
+                if let Some(p) = profile_guard.take() {
+                    discard_profile(&p).await;
+                }
                 return Err(BrowserError::Io(error.to_string()));
             }
         };
@@ -758,7 +771,9 @@ impl BrowserClient {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let _ = child.kill().await;
-                discard_profile(&profile).await;
+                if let Some(p) = profile_guard.take() {
+                    discard_profile(&p).await;
+                }
                 return Err(error);
             }
         };
@@ -766,7 +781,9 @@ impl BrowserClient {
             Ok(connection) => connection,
             Err(error) => {
                 let _ = child.kill().await;
-                discard_profile(&profile).await;
+                if let Some(p) = profile_guard.take() {
+                    discard_profile(&p).await;
+                }
                 return Err(error);
             }
         };
@@ -776,7 +793,7 @@ impl BrowserClient {
             endpoint,
             default_page: Mutex::new(None),
             owned_child: Some(child),
-            owned_profile: Some(profile),
+            owned_profile: profile_guard.take(),
             net_guard,
             init_script: options.init_script,
             // Obscura has no `Fetch.authRequired` hook, so its options carry
@@ -784,6 +801,7 @@ impl BrowserClient {
             proxy_auth: None,
             recorded: tracker.origins,
             origin_tracker: tracker.task,
+            needs_stop: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -813,6 +831,7 @@ impl BrowserClient {
             proxy_auth: None,
             recorded: tracker.origins,
             origin_tracker: tracker.task,
+            needs_stop: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1049,6 +1068,32 @@ impl BrowserClient {
         }
         tab.set_max_recorded_requests(options.max_recorded_requests)
             .await?;
+        if self
+            .needs_stop
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                tab.raw("Page.stopLoading", json!({})),
+            )
+            .await;
+        }
+        struct NavCancelGuard<'a> {
+            needs_stop: &'a std::sync::atomic::AtomicBool,
+            armed: bool,
+        }
+        impl Drop for NavCancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.needs_stop
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        let mut cancel_guard = NavCancelGuard {
+            needs_stop: &self.needs_stop,
+            armed: true,
+        };
         tab.navigate_with_options(
             url,
             options.navigation_timeout,
@@ -1072,6 +1117,7 @@ impl BrowserClient {
         }
         wait_after_load(tab, &options.wait, solved).await?;
         let body = tab.source().await?;
+        cancel_guard.armed = false;
         let final_url = match tab.monitored_url() {
             Some(monitored) => monitored,
             None => tab.current_url().await.unwrap_or_else(|_| url.to_owned()),
