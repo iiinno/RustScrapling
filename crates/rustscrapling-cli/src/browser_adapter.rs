@@ -47,8 +47,9 @@ struct Lane {
 
 /// Explicit choices win in the order `--cdp-url`, `--obscura-path`,
 /// `--chrome-path`, and are used alone: a caller who names an engine gets that
-/// engine. Without one, Obscura (`RUSTSCRAPLING_OBSCURA_PATH` or `PATH`) is
-/// preferred over a discovered Chrome/Chromium, which stays as the fallback
+/// engine. Without one, Obscura (`RUSTSCRAPLING_OBSCURA_PATH`, the installed
+/// one or `PATH`) is preferred over a discovered Chrome/Chromium, which stays
+/// as the fallback
 /// browser behind [`BrowserLadder`] so a refused or unstartable Obscura page
 /// still arrives.
 fn lane_sources(
@@ -60,7 +61,7 @@ fn lane_sources(
         chrome_path,
         obscura_path,
         endpoint,
-        obscura_executable(),
+        rustscrapling_browser::installed::obscura_executable(),
         chrome_executable(),
     )
 }
@@ -752,25 +753,6 @@ async fn browser_clearance(client: &BrowserClient, page_url: &str) -> Option<Cle
 
 /// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
 const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
-
-fn obscura_executable() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {
-        let executable = PathBuf::from(path);
-        if executable.is_file() {
-            return Some(executable);
-        }
-    }
-    let name = if cfg!(windows) {
-        "obscura.exe"
-    } else {
-        "obscura"
-    };
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-    })
-}
 
 fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_CHROME_PATH") {
