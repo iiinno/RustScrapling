@@ -1,0 +1,462 @@
+# 公平なベンチマークの URL 集合 (bench/fair)。issue #94 の仕様に従う。
+# - allowed_for_testing = false のサイトは入れない (bench/corpus.toml の規約制限サイトを除外)。
+# - expected_text: 本文に出るべき文字列 (大文字小文字は区別しない)。js_only = true は確認済みのものだけ。2026-12-04 に
+#   HTTP 段の本文に出ず、Chrome 段の本文にだけ出ることを RustScrapling で 1 回ずつ確認した。
+# - expected_text_unverified = true: 取得して確かめていない、または JS 必須か確かめられなかったもの。
+#   推測した文字列を確定扱いにしない。集計では分けて見ること。
+# - 新しく足した URL (source = "new_2026_12_04") は 2026-12-04 に 1 回だけ取得して存在を確かめた。
+# - URL を差し替えたら version を上げ、前の版の結果と混ぜない。
+version = 1
+checked_on = "2026-12-04"
+
+[[url]]
+id = "A01"
+category = "A"
+url = "https://docs.python.org/3/library/json.html"
+expected_text = "JSON encoder and decoder"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-01"
+
+[[url]]
+id = "A02"
+category = "A"
+url = "https://docs.python.org/3/tutorial/index.html"
+expected_text = "The Python Tutorial"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-02"
+
+[[url]]
+id = "A03"
+category = "A"
+url = "https://doc.rust-lang.org/book/ch01-00-getting-started.html"
+expected_text = "Getting Started"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-03"
+
+[[url]]
+id = "A04"
+category = "A"
+url = "https://doc.rust-lang.org/std/vec/struct.Vec.html"
+expected_text = "contiguous growable array"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-04"
+
+[[url]]
+id = "A05"
+category = "A"
+url = "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/article"
+expected_text = "article"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-05"
+
+[[url]]
+id = "A06"
+category = "A"
+url = "https://developer.mozilla.org/en-US/docs/Web/CSS/display"
+expected_text = "display"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-06"
+
+[[url]]
+id = "A07"
+category = "A"
+url = "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array"
+expected_text = "Array"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-07"
+
+[[url]]
+id = "A08"
+category = "A"
+url = "https://www.postgresql.org/docs/current/sql-select.html"
+expected_text = "SELECT"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-08"
+
+[[url]]
+id = "A09"
+category = "A"
+url = "https://www.sqlite.org/lang_select.html"
+expected_text = "SELECT"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:docs-09"
+
+[[url]]
+id = "A10"
+category = "A"
+url = "https://www.digital.go.jp/"
+expected_text = "デジタル庁"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:government-15"
+note = "日本語の官公庁サイト。静的取得で足りるので A に置く"
+
+[[url]]
+id = "A11"
+category = "A"
+url = "https://www.kantei.go.jp/"
+expected_text = "首相官邸"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:government-16"
+note = "日本語の官公庁サイト。静的取得で足りるので A に置く"
+
+[[url]]
+id = "A12"
+category = "A"
+url = "https://www.mhlw.go.jp/"
+expected_text = "厚生労働省"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:government-17"
+note = "日本語の官公庁サイト。静的取得で足りるので A に置く"
+
+[[url]]
+id = "B01"
+category = "B"
+url = "https://quotes.toscrape.com/js/"
+expected_text = "Albert Einstein"
+min_text_chars = 200
+allowed_status = [200]
+js_only = true
+expected_text_unverified = false
+source = "corpus:js-rendered-01"
+note = "2026-12-04 に HTTP 段では無く Chrome 段にだけ出ることを確認"
+
+[[url]]
+id = "B02"
+category = "B"
+url = "https://quotes.toscrape.com/js-delayed/"
+expected_text = "Albert Einstein"
+min_text_chars = 200
+allowed_status = [200]
+js_only = true
+expected_text_unverified = false
+source = "corpus:js-rendered-02"
+note = "遅延 10 秒前後。待たずに返すと空になる。HTTP 段には出ないことを確認"
+
+[[url]]
+id = "B03"
+category = "B"
+url = "https://quotes.toscrape.com/scroll"
+expected_text = "Quotes to Scrape"
+min_text_chars = 200
+allowed_status = [200]
+js_only = true
+expected_text_unverified = false
+source = "corpus:js-rendered-03"
+note = "HTTP 段には出ず Chrome 段にだけ出ることを確認"
+
+[[url]]
+id = "B04"
+category = "B"
+url = "https://www.scrapingcourse.com/javascript-rendering"
+expected_text = "Chaz Kangeroo Hoodie"
+min_text_chars = 100
+allowed_status = [200]
+js_only = true
+expected_text_unverified = false
+source = "corpus:js-rendered-06"
+note = "HTTP 段では 'Enable JavaScript' だけ。商品名は Chrome 段にだけ出ることを確認"
+
+[[url]]
+id = "B05"
+category = "B"
+url = "https://quotes.toscrape.com/js/page/2/"
+expected_text = "This life is what you make it"
+min_text_chars = 200
+allowed_status = [200]
+js_only = true
+expected_text_unverified = false
+source = "new_2026_12_04"
+note = "HTTP 段には出ず Chrome 段にだけ出ることを確認"
+
+[[url]]
+id = "B06"
+category = "B"
+url = "https://react.dev/"
+expected_text = "React"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = true
+source = "corpus:js-rendered-09"
+note = "2026-12-04 の確認では HTTP 段でも本文が返った（SSR）。JS 必須の判定には使えない。実サイトの描画の参考"
+
+[[url]]
+id = "B07"
+category = "B"
+url = "https://vuejs.org/"
+expected_text = "Vue.js"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = true
+source = "corpus:js-rendered-10"
+note = "2026-12-04 の確認では HTTP 段でも本文が返った（SSR）。JS 必須の判定には使えない。実サイトの描画の参考"
+
+[[url]]
+id = "B08"
+category = "B"
+url = "https://angular.dev/"
+expected_text = "Angular"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = true
+source = "corpus:js-rendered-11"
+note = "2026-12-04 の確認では HTTP 段でも本文が返った（SSR）。JS 必須の判定には使えない。実サイトの描画の参考"
+
+[[url]]
+id = "B09"
+category = "B"
+url = "https://svelte.dev/"
+expected_text = "Svelte"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = true
+source = "corpus:js-rendered-12"
+note = "2026-12-04 の確認では HTTP 段でも本文が返った（SSR）。JS 必須の判定には使えない。実サイトの描画の参考"
+
+[[url]]
+id = "B10"
+category = "B"
+url = "https://nextjs.org/"
+expected_text = "Next.js"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = true
+source = "corpus:js-rendered-13"
+note = "2026-12-04 の確認では HTTP 段でも本文が返った（SSR）。JS 必須の判定には使えない。実サイトの描画の参考"
+
+[[url]]
+id = "C01"
+category = "C"
+url = "https://www.scrapingcourse.com/cloudflare-challenge"
+expected_text = "You bypassed the Cloudflare challenge"
+min_text_chars = 30
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-01"
+note = "通過時に 'You bypassed the Cloudflare challenge' が出る。2026-12-04 に Chrome 段で通過を確認"
+
+[[url]]
+id = "C02"
+category = "C"
+url = "https://www.scrapingcourse.com/antibot-challenge"
+expected_text = "You bypassed the Antibot challenge"
+min_text_chars = 30
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-02"
+note = "2026-12-04 に Chrome 段で通過を確認"
+
+[[url]]
+id = "C03"
+category = "C"
+url = "https://www.scrapingcourse.com/login/csrf"
+expected_text = "Login"
+min_text_chars = 100
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-03"
+note = "CSRF 付きフォーム。bot 判定は無い（対照）"
+
+[[url]]
+id = "C04"
+category = "C"
+url = "https://nowsecure.nl/"
+expected_text = "nodriver"
+min_text_chars = 20
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-04"
+note = "本文が短い。'NOWSECURE by nodriver' の完全一致は 2026-12-04 に取れなかったので 'nodriver' にした"
+
+[[url]]
+id = "C05"
+category = "C"
+url = "https://bot.sannysoft.com/"
+expected_text = "WebDriver"
+min_text_chars = 500
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-05"
+note = "結果の行の色までは見ない。ページが開くかだけを見る"
+
+[[url]]
+id = "C06"
+category = "C"
+url = "https://www.browserscan.net/bot-detection"
+expected_text = "BrowserScan"
+min_text_chars = 500
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-07"
+note = "判定の中身は見ない。ページが開くかだけを見る"
+
+[[url]]
+id = "C07"
+category = "C"
+url = "https://bot-detector.rebrowser.net/"
+expected_text = "rebrowser"
+min_text_chars = 500
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-09"
+note = "判定の中身は見ない。ページが開くかだけを見る"
+
+[[url]]
+id = "C08"
+category = "C"
+url = "https://fingerprint.com/products/bot-detection/"
+expected_text = "Bot Detection"
+min_text_chars = 500
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:bot-challenge-10"
+note = "商用検知サービスの紹介ページ"
+
+[[url]]
+id = "D01"
+category = "D"
+url = "https://www.nhk.or.jp/"
+expected_text = "NHK"
+min_text_chars = 100
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:news-10"
+note = "2026-12-04 の HTTP 段では本文が 20 文字だけ。ブラウザ段が要る見込み。expected_text は title の語"
+
+[[url]]
+id = "D02"
+category = "D"
+url = "https://www.asahi.com/"
+expected_text = "朝日新聞"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "corpus:news-11"
+
+[[url]]
+id = "D03"
+category = "D"
+url = "https://www.itmedia.co.jp/"
+expected_text = "ITmedia"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "new_2026_12_04"
+
+[[url]]
+id = "D04"
+category = "D"
+url = "https://zenn.dev/"
+expected_text = "Zenn"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "new_2026_12_04"
+
+[[url]]
+id = "D05"
+category = "D"
+url = "https://qiita.com/"
+expected_text = "Qiita"
+min_text_chars = 200
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "new_2026_12_04"
+
+[[url]]
+id = "D06"
+category = "D"
+url = "https://note.com/"
+expected_text = "note"
+min_text_chars = 100
+allowed_status = [200]
+js_only = false
+expected_text_unverified = true
+source = "new_2026_12_04"
+note = "2026-12-04 の HTTP 段では本文が 13 文字だけ。ブラウザ段の本文は未確認で、expected_text は推測"
+
+[[url]]
+id = "D07"
+category = "D"
+url = "https://ja.wikipedia.org/wiki/メインページ"
+expected_text = "ウィキペディア"
+min_text_chars = 500
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "new_2026_12_04"
+
+[[url]]
+id = "D08"
+category = "D"
+url = "https://developer.mozilla.org/ja/docs/Web/HTML"
+expected_text = "ハイパーテキストマークアップ言語"
+min_text_chars = 500
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "new_2026_12_04"
+
+[[url]]
+id = "D09"
+category = "D"
+url = "https://www.jma.go.jp/"
+expected_text = "気象庁"
+min_text_chars = 100
+allowed_status = [200]
+js_only = false
+expected_text_unverified = false
+source = "new_2026_12_04"

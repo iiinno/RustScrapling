@@ -7,3 +7,6 @@ oracle/scrapling-src/
 
 # Phase 0 の結果は計測条件ごとに変わるため、生成物をコミットしない
 bench/results/phase0_*
+
+# bench/fair: 失敗した試行の本文の先頭だけを置く場所。コミットしない
+bench/results/failures/
