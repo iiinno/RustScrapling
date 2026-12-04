@@ -8381,7 +8381,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 451,
+          "line": 479,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         },
@@ -8446,7 +8446,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 710,
+          "line": 738,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -8948,7 +8948,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -9307,7 +9307,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -9366,7 +9366,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -9435,7 +9435,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -9567,7 +9567,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -9682,7 +9682,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -9840,7 +9840,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 57,
+          "line": 64,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }

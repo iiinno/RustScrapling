@@ -1,4 +1,7 @@
-//! CLI flags and helpers for opt-in LimitBreak mode (D-060, #106).
+//! CLI flags and helpers for the bundled extensions (D-060, D-061, #106).
+//!
+//! Playbooks, `--profile low-load|reliability|research` and proxy rotation are
+//! standard; `--limitbreak` adds only the `speed` profile and challenge hooks.
 
 use std::sync::Arc;
 
@@ -31,10 +34,10 @@ impl From<CliLimitBreakProfile> for LimitBreakProfile {
 
 #[derive(Clone, Debug, Default, Args)]
 pub struct LimitBreakArgs {
-    /// Enable bundled LimitBreak extensions (disabled by default; or set RUSTSCRAPLING_LIMITBREAK=1).
+    /// Enable LimitBreak: the robots.txt-ignoring `speed` profile and challenge-solver hooks (off by default; or set RUSTSCRAPLING_LIMITBREAK=1).
     #[arg(long)]
     pub limitbreak: bool,
-    /// Select a LimitBreak profile (speed, reliability, low-load, research); requires --limitbreak or RUSTSCRAPLING_LIMITBREAK=1.
+    /// Tuning profile: low-load, reliability or research; `speed` also needs --limitbreak.
     #[arg(long, value_enum, value_name = "PROFILE")]
     pub profile: Option<CliLimitBreakProfile>,
 }
@@ -52,21 +55,19 @@ fn typed_error(kind: &str, message: &str, hint: &str) -> String {
 }
 
 impl LimitBreakArgs {
-    /// Resolve CLI flags and environment variables into an optional runtime.
-    /// Returns `Ok(None)` without disk I/O or allocations when disabled.
+    /// Resolve CLI flags and environment variables into the extensions
+    /// runtime. Always `Some` unless a flag is invalid: the bundled playbooks
+    /// are standard (D-061).
     pub fn resolve(&self) -> Result<Option<Arc<LimitBreakRuntime>>, String> {
-        let Some(cfg) =
+        let cfg =
             LimitBreakConfig::from_flags_and_env(self.limitbreak, self.profile.map(Into::into))
                 .map_err(|e| {
                     typed_error(
                         "invalid_arguments",
                         &e.to_string(),
-                        "Pass --limitbreak (or set RUSTSCRAPLING_LIMITBREAK=1) with --profile speed|reliability|low-load|research",
+                        "Use --profile low-load|reliability|research, or add --limitbreak (RUSTSCRAPLING_LIMITBREAK=1) for --profile speed",
                     )
-                })?
-        else {
-            return Ok(None);
-        };
+                })?;
         let runtime = LimitBreakRuntime::load(cfg).map_err(|e| {
             let kind = match e {
                 rustscrapling_fetch::LimitBreakError::Proxy(_) => "proxy",
@@ -76,7 +77,7 @@ impl LimitBreakArgs {
             typed_error(
                 kind,
                 &e.to_string(),
-                "Check LimitBreak configuration, playbooks, and private state file permissions",
+                "Check the playbooks, profiles, proxy list and private state file permissions",
             )
         })?;
         Ok(Some(Arc::new(runtime)))
@@ -86,8 +87,8 @@ impl LimitBreakArgs {
 pub fn daemon_info(runtime: Option<&LimitBreakRuntime>) -> LimitBreakInfo {
     match runtime {
         Some(lb) => LimitBreakInfo {
-            enabled: true,
-            profile: Some(lb.profile().as_str().to_owned()),
+            enabled: lb.limitbreak_enabled(),
+            profile: lb.profile().map(|p| p.as_str().to_owned()),
         },
         None => LimitBreakInfo::default(),
     }
@@ -120,8 +121,8 @@ pub fn receipt_json(
 pub fn status_json(runtime: Option<&LimitBreakRuntime>) -> Value {
     match runtime {
         Some(lb) => json!({
-            "enabled": true,
-            "profile": lb.profile().as_str(),
+            "enabled": lb.limitbreak_enabled(),
+            "profile": lb.profile().map(|p| p.as_str()),
         }),
         None => json!({
             "enabled": false,

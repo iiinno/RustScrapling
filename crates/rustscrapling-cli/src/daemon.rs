@@ -162,7 +162,9 @@ async fn start(
         command.arg("--direct");
     }
     if let Some(lb) = &resolved_lb {
-        command.arg("--limitbreak");
+        if lb.limitbreak_enabled() {
+            command.arg("--limitbreak");
+        }
         if let Some(explicit) = lb.explicit_profile() {
             command.arg("--profile").arg(explicit.as_str());
         }

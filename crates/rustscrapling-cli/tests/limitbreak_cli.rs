@@ -138,6 +138,7 @@ fn run_cli(args: &[&str], state: &Path, extra_env: &[(&str, &str)]) -> Output {
         .env_remove("RUSTSCRAPLING_LIMITBREAK")
         .env_remove("RUSTSCRAPLING_LIMITBREAK_PROFILE")
         .env_remove("RUSTSCRAPLING_LIMITBREAK_DIR")
+        .env_remove("RUSTSCRAPLING_PROXIES")
         .env_remove("RUSTSCRAPLING_LIMITBREAK_PROXIES")
         .env_remove("LIMITBREAK_PROXIES")
         .env_remove("RUSTSCRAPLING_PLUGIN_DIR");
@@ -158,7 +159,7 @@ fn parse_ok(out: &Output) -> Value {
 }
 
 #[test]
-fn limitbreak_is_disabled_by_default_and_toggles_cleanly_via_flag_and_env() {
+fn playbooks_are_standard_and_limitbreak_toggles_cleanly_via_flag_and_env() {
     let dir = scratch("toggle");
     let state = dir.join("daemon.json");
     let lb_dir = dir.join("lb");
@@ -179,26 +180,44 @@ fn limitbreak_is_disabled_by_default_and_toggles_cleanly_via_flag_and_env() {
     let fixture = Fixture::start();
     let url = fixture.url("/article");
 
-    // Default (disabled): even with RUSTSCRAPLING_LIMITBREAK_DIR set, nothing activates.
-    let disabled = parse_ok(&run_cli(
+    // Default (LimitBreak off): playbooks are standard (D-061) and apply,
+    // but no profile changes the tuning.
+    let standard = parse_ok(&run_cli(
         &["auto", &url, "--direct", "--format", "json"],
         &state,
         &[("RUSTSCRAPLING_LIMITBREAK_DIR", &lb_dir_str)],
     ));
-    assert_eq!(disabled["limitbreak"]["enabled"], json!(false));
-    assert_eq!(disabled["limitbreak"]["profile"], Value::Null);
-    assert!(disabled["limitbreak"].get("playbook").is_none());
+    assert_eq!(standard["limitbreak"]["enabled"], json!(false));
+    assert_eq!(standard["limitbreak"]["profile"], Value::Null);
+    assert_eq!(standard["limitbreak"]["playbook"], json!("local-test"));
     assert!(
-        !fixture
+        fixture
             .last_request
             .lock()
             .unwrap()
             .to_ascii_lowercase()
-            .contains("x-lb-playbook"),
-        "playbook headers must not be sent when disabled"
+            .contains("x-lb-playbook: active"),
+        "standard playbook headers must be sent"
     );
 
-    // Passing --profile without --limitbreak is refused with a typed error.
+    // A standard profile needs no --limitbreak.
+    let low_load = parse_ok(&run_cli(
+        &[
+            "auto",
+            &url,
+            "--direct",
+            "--profile",
+            "low-load",
+            "--format",
+            "json",
+        ],
+        &state,
+        &[],
+    ));
+    assert_eq!(low_load["limitbreak"]["enabled"], json!(false));
+    assert_eq!(low_load["limitbreak"]["profile"], json!("low-load"));
+
+    // `speed` ignores robots.txt: without --limitbreak it is a typed error.
     let bad = run_cli(
         &["auto", &url, "--direct", "--profile", "speed"],
         &state,
@@ -392,12 +411,13 @@ fn mcp_stdio_applies_limitbreak_flag_and_records_status_in_json() {
         serde_json::from_str(&resp_line).expect("valid JSON-RPC response")
     };
 
-    // Disabled by default
+    // LimitBreak off by default; the playbook still applies (D-061).
     let off = run_mcp_call(&[]);
     let off_sc = &off["result"]["structuredContent"];
     assert_eq!(off_sc["status"], json!(200));
     assert_eq!(off_sc["limitbreak"]["enabled"], json!(false));
     assert_eq!(off_sc["limitbreak"]["profile"], Value::Null);
+    assert_eq!(off_sc["limitbreak"]["playbook"], json!("mcp-local"));
 
     // Enabled with --limitbreak --profile reliability
     let on = run_mcp_call(&["--limitbreak", "--profile", "reliability"]);

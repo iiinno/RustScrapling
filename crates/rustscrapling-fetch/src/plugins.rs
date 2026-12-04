@@ -1,9 +1,9 @@
 //! Core executable plugin registry and declarative playbook loader (§5.1–§5.2, D-060).
 //!
-//! Built-in LimitBreak extensions live under `extensions/limitbreak/` and stay
-//! disabled by default (D-060); enabling `--limitbreak` /
-//! `RUSTSCRAPLING_LIMITBREAK=1` activates them alongside any external plugin
-//! manifests (`contract_version: 1`) communicating via JSON-over-stdin/stdout.
+//! Bundled extensions live under `extensions/limitbreak/`. Playbooks are
+//! standard (D-061); executable plugin manifests (`contract_version: 1`,
+//! JSON over stdin/stdout) are loaded only with `--limitbreak` /
+//! `RUSTSCRAPLING_LIMITBREAK=1`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

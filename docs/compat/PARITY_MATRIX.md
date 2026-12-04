@@ -221,7 +221,7 @@
 | `Scheduler.complete` | `scrapling/spiders/scheduler.py:64` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/scheduler.rs:178` | 未検証 |
 | `Scheduler.__len__` | `scrapling/spiders/scheduler.py:74` | `rustscrapling-spider` | — | 未検証 |
 | `Scheduler.is_empty` | `scrapling/spiders/scheduler.py:78` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/lib.rs:1580`, `crates/rustscrapling-spider/src/scheduler.rs:187`, `crates/rustscrapling-spider/src/sessions.rs:213` (ほか) | 未検証 |
-| `Scheduler.snapshot` | `scrapling/spiders/scheduler.py:81` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/lib.rs:1540`, `crates/rustscrapling-spider/src/scheduler.rs:193`, `crates/rustscrapling-fetch/src/limitbreak.rs:710` | 未検証 |
+| `Scheduler.snapshot` | `scrapling/spiders/scheduler.py:81` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/lib.rs:1540`, `crates/rustscrapling-spider/src/scheduler.rs:193`, `crates/rustscrapling-fetch/src/limitbreak.rs:738` | 未検証 |
 | `Scheduler.restore` | `scrapling/spiders/scheduler.py:87` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/scheduler.rs:213` | 未検証 |
 | `SessionManager.__init__` | `scrapling/spiders/session.py:15` | `rustscrapling-spider` | — | 未検証 |
 | `SessionManager.add` | `scrapling/spiders/session.py:22` | `rustscrapling-spider` | `crates/rustscrapling-spider/src/sessions.rs:137`, `crates/rustscrapling-mcp/src/session_manager.rs:141` | 未検証 |

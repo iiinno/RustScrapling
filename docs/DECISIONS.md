@@ -852,3 +852,17 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 出力の JSON に、LimitBreak が有効かどうかと選んだプロファイルを記録する。
 - 試験: `fetch/tests/limitbreak_runtime.rs` と `cli/tests/limitbreak_cli.rs` で、無効のとき挙動が変わらないこと、playbook の照合、proxy の選択と報告、hook がチャレンジのときだけ動き失敗が型付きのエラーになることを確かめる。
 - 互換影響: 無効のときは挙動を変えない。`FetchErrorKind` に `plugin` を加える。別リポジトリは、取り込みのマージ後にアーカイブするかを利用者が決める。
+
+## D-061 LimitBreak にはサイトの意思を越える機能だけを残し、ほかは標準にする（2026-12-05、`feat/standard-extensions`）
+
+- 問題: D-060 では playbook、プロファイル、proxy の切り替え、challenge hook をまとめて `--limitbreak` の後ろに置いた。しかし、サイトの意思や制限を越えるのは、robots.txt を無視する `speed` と、外部の解決サービスを呼ぶ challenge hook の2つだけである。残りは取得の調整で、本家にも同じ種類の機能がある（`ProxyRotator` など）。これらを LimitBreak に入れたままだと、普通の利用者は存在を知らずに終わる。
+- 決定:
+  - 同梱の playbook と利用者の playbook は、常に読み込んで照合する。
+  - `--profile low-load|reliability|research` は `--limitbreak` なしで使える。プロファイルを選ばない実行では、調整の値を変えない。
+  - `RUSTSCRAPLING_PROXIES` に一覧があれば、proxy の重み付き切り替えを標準で使う。旧名の `RUSTSCRAPLING_LIMITBREAK_PROXIES` と `LIMITBREAK_PROXIES` も読む。
+  - `--limitbreak` が加えるのは、`--profile speed` と challenge hook だけにする。LimitBreak が無効のときは、実行できる plugin（challenge hook）を読み込まない。`--limitbreak` なしで `--profile speed` を指定すると、型付きのエラー（`invalid_arguments`）を返す。
+  - 出力の `limitbreak` の欄は形を変えない。`enabled` は LimitBreak 自体の状態を表す。`profile` と `playbook` は、LimitBreak が無効でも入る。
+  - daemon を起動するときは、`--profile` を `--limitbreak` と別に子へ渡す。
+- 試験: `fetch` の単体試験で、`speed` だけが LimitBreak を要すること、標準の実行が調整を変えずに同梱の playbook を使うことを確かめる。`limitbreak_runtime.rs` で、標準の実行が利用者の playbook を読み、challenge hook を読まないことを確かめる。`limitbreak_cli.rs` で、既定の `auto` と MCP に playbook が効くこと、`--profile low-load` が単独で通り、`--profile speed` が単独では拒否されることを確かめる。
+- 互換影響: 既定の実行でも、docs.rs と github.com では playbook の `preferred_tier` とヘッダが効き、出力に `limitbreak.playbook` と `extracted` が入る。`RUSTSCRAPLING_PLUGIN_DIR` や `RUSTSCRAPLING_LIMITBREAK_DIR` に置いた playbook も既定で効くようになる。D-060 の「無効のときは挙動を変えない」は、LimitBreak 自体（`speed` と challenge hook）についての約束に狭める。
+- 戻し方: `LimitBreakConfig::from_flags_and_env` を D-060 の形（無効なら `None` を返す）に戻す。
