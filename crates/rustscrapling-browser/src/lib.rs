@@ -60,7 +60,7 @@ pub(crate) use network::{
 use chromiumoxide_cdp::cdp::browser_protocol::{dom, target};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -147,6 +147,11 @@ impl ObscuraOptions {
 pub struct BrowserGetOptions {
     pub navigation_timeout: Duration,
     pub capture_network: bool,
+    /// Whether [`BrowserClient::get`] fetches textual XHR/Fetch response and
+    /// request bodies over CDP after navigation. Callers that only need the
+    /// final document status and headers can disable this to avoid extra CDP
+    /// round-trips on ad-heavy pages.
+    pub capture_network_bodies: bool,
     /// Applied once when the reusable default page is created (upstream
     /// session settings such as the headless UA fix and 1920x1080 viewport).
     pub settings: Option<PageSettings>,
@@ -187,16 +192,18 @@ const THIN_PAGE_TEXT: u64 = 120;
 /// How long a thin page is given to render, and how often it is checked.
 const CONTENT_WAIT_MS: u64 = 8_000;
 const CONTENT_POLL: Duration = Duration::from_millis(300);
-/// After a solved challenge, how long the page must stay still (no request in
-/// flight, no network event, no change in the main text) before the content
-/// wait gives up early.
-const SOLVED_PAGE_QUIET: Duration = Duration::from_secs(2);
+/// Poll cadence and quiet threshold after a solved Cloudflare challenge.
+/// `SOLVED_PAGE_QUIET` stays above 1 s so delayed fetches started shortly
+/// after load are still observed, while ending quickly on static short pages.
+const SOLVED_CONTENT_POLL: Duration = Duration::from_millis(100);
+const SOLVED_PAGE_QUIET: Duration = Duration::from_millis(1_200);
 
 impl Default for BrowserGetOptions {
     fn default() -> Self {
         Self {
             navigation_timeout: Duration::from_secs(15),
             capture_network: true,
+            capture_network_bodies: true,
             settings: None,
             referrer: None,
             max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
@@ -326,35 +333,47 @@ async fn wait_after_load(
                 false,
             )
             .await;
-    } else if !wait.is_requested()
-        && main_text(page).await.unwrap_or(u64::MAX) < THIN_PAGE_TEXT
-        // An interstitial is short too, but waiting on it only delays the
-        // engine that can clear it. An embedded Turnstile is not one: a page
-        // that merely loads Turnstile in its head (scrapingcourse.com) still
-        // renders its content after the load.
-        && !matches!(
-            cloudflare::detect_cloudflare(&page.source().await?),
-            Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
-        )
-    {
-        // Wait for the content itself rather than for the network: Obscura
-        // reports idle before an app's data request lands, and a page's
-        // navigation text alone made the whole body look rendered (note.com).
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
-        let mut stillness = if after_solve {
-            Some(Stillness::new(page).await)
+    } else if !wait.is_requested() {
+        let initial_text = main_text(page).await.unwrap_or(u64::MAX);
+        let is_interstitial = if after_solve {
+            false
         } else {
-            None
+            matches!(
+                cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?),
+                Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
+            )
         };
-        while tokio::time::Instant::now() < deadline {
-            sleep(CONTENT_POLL).await;
-            let text = main_text(page).await.unwrap_or(u64::MAX);
-            if text >= THIN_PAGE_TEXT {
-                break;
-            }
-            if let Some(stillness) = stillness.as_mut() {
-                if stillness.still_for(text) >= SOLVED_PAGE_QUIET {
+        if initial_text < THIN_PAGE_TEXT && !is_interstitial {
+            // Wait for the content itself rather than for the network: Obscura
+            // reports idle before an app's data request lands, and a page's
+            // navigation text alone made the whole body look rendered (note.com).
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
+            let mut stillness = if after_solve {
+                Some(Stillness::new(page, initial_text).await)
+            } else {
+                None
+            };
+            let poll = if after_solve {
+                SOLVED_CONTENT_POLL
+            } else {
+                CONTENT_POLL
+            };
+            while tokio::time::Instant::now() < deadline {
+                sleep(poll).await;
+                if after_solve && page.is_main_navigating() {
+                    if let Some(stillness) = stillness.as_mut() {
+                        stillness.mark_active();
+                    }
+                    continue;
+                }
+                let text = main_text(page).await.unwrap_or(u64::MAX);
+                if text >= THIN_PAGE_TEXT {
                     break;
+                }
+                if let Some(stillness) = stillness.as_mut() {
+                    if stillness.still_for(text) >= SOLVED_PAGE_QUIET {
+                        break;
+                    }
                 }
             }
         }
@@ -379,49 +398,104 @@ async fn wait_after_load(
     Ok(())
 }
 
-/// Tracks how long a page has been still: no request in flight, no network
-/// event and no change in the main text. Requests that started before the
-/// tracking are not known; the solver already waited for the network to idle.
+/// Tracks how long a page has been still: no data-bearing request
+/// (`Document`/`XHR`/`Fetch`/`EventSource`) in flight, no navigation, and no
+/// change in the main text. Static subresources (`Image`/`Stylesheet`/`Font`/
+/// `Ping`/`Script`) and empty telemetry responses (`204`/`205`/`304` or
+/// zero-length bodies such as `/g/collect` and `/cdn-cgi/rum`) do not reset
+/// stillness once they finish.
 struct Stillness<'a> {
     events: tokio::sync::MutexGuard<'a, tokio::sync::broadcast::Receiver<CdpEvent>>,
     session_id: &'a str,
-    in_flight: HashSet<String>,
-    text: Option<u64>,
+    /// In-flight data requests keyed by `requestId`; the value records whether
+    /// `Network.responseReceived` already marked the response as empty.
+    in_flight: HashMap<String, bool>,
+    text: u64,
     since: tokio::time::Instant,
 }
 
+fn is_content_request_type(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        None | Some("Document" | "XHR" | "Fetch" | "EventSource")
+    )
+}
+
+fn is_empty_response(params: &Value) -> bool {
+    let status = params.pointer("/response/status").and_then(Value::as_u64);
+    if matches!(status, Some(204 | 205 | 304)) {
+        return true;
+    }
+    params
+        .pointer("/response/headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .is_some_and(|len| len.trim() == "0")
+}
+
 impl<'a> Stillness<'a> {
-    async fn new(page: &'a BrowserPage) -> Self {
+    async fn new(page: &'a BrowserPage, initial_text: u64) -> Self {
         let mut events = page.events.lock().await;
         // Events of the navigation and the solve are already accounted for.
         while events.try_recv().is_ok() {}
         Self {
             events,
             session_id: &page.session_id,
-            in_flight: HashSet::new(),
-            text: None,
+            in_flight: HashMap::new(),
+            text: initial_text,
             since: tokio::time::Instant::now(),
         }
     }
 
+    fn mark_active(&mut self) {
+        self.since = tokio::time::Instant::now();
+    }
+
     /// How long the page has been still, given the main text just measured.
     fn still_for(&mut self, text: u64) -> Duration {
-        let mut moved = self.text != Some(text);
-        self.text = Some(text);
+        let mut moved = self.text != text;
+        self.text = text;
         loop {
             match self.events.try_recv() {
                 Ok(event) if event.session_id.as_deref() == Some(self.session_id) => {
                     let id = event.params.get("requestId").and_then(Value::as_str);
+                    let kind = event.params.get("type").and_then(Value::as_str);
                     match (event.method.as_str(), id) {
-                        ("Network.requestWillBeSent", Some(id)) => {
-                            self.in_flight.insert(id.to_owned());
-                            moved = true;
+                        ("Network.requestWillBeSent", Some(id))
+                            if is_content_request_type(kind) =>
+                        {
+                            self.in_flight.insert(id.to_owned(), false);
                         }
-                        ("Network.loadingFinished" | "Network.loadingFailed", Some(id)) => {
+                        ("Network.responseReceived", Some(id)) => {
+                            let empty = is_empty_response(&event.params);
+                            if let Some(slot) = self.in_flight.get_mut(id) {
+                                *slot = empty;
+                            } else if is_content_request_type(kind) && !empty {
+                                moved = true;
+                            }
+                        }
+                        ("Network.loadingFinished", Some(id)) => {
+                            if let Some(empty) = self.in_flight.remove(id) {
+                                let encoded = event
+                                    .params
+                                    .get("encodedDataLength")
+                                    .and_then(Value::as_f64);
+                                if !empty && encoded != Some(0.0) {
+                                    moved = true;
+                                }
+                            }
+                        }
+                        ("Network.loadingFailed", Some(id)) => {
                             self.in_flight.remove(id);
+                        }
+                        ("Page.frameStartedNavigating" | "Page.frameNavigated", _) => {
                             moved = true;
                         }
-                        ("Network.responseReceived", _) => moved = true,
                         _ => {}
                     }
                 }
@@ -432,8 +506,11 @@ impl<'a> Stillness<'a> {
             }
         }
         let now = tokio::time::Instant::now();
-        if moved || !self.in_flight.is_empty() {
+        if moved {
             self.since = now;
+        }
+        if !self.in_flight.is_empty() {
+            return Duration::ZERO;
         }
         now - self.since
     }
@@ -490,7 +567,8 @@ impl BrowserClient {
             }
         }
         let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
-        let profile = private_temp_dir().await?;
+        let mut profile_guard = ProfileCleanupGuard(Some(private_temp_dir().await?));
+        let profile = profile_guard.path().to_path_buf();
         let mut cmd = Command::new(&options.chrome_path);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
             .arg("--remote-debugging-port=0")
@@ -542,7 +620,9 @@ impl BrowserClient {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(error) => {
-                discard_profile(&profile).await;
+                if let Some(dir) = profile_guard.take() {
+                    discard_profile(&dir).await;
+                }
                 return Err(BrowserError::Io(error.to_string()));
             }
         };
@@ -551,7 +631,9 @@ impl BrowserClient {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let _ = child.kill().await;
-                discard_profile(&profile).await;
+                if let Some(dir) = profile_guard.take() {
+                    discard_profile(&dir).await;
+                }
                 return Err(stderr_tail.annotate(error).await);
             }
         };
@@ -559,7 +641,9 @@ impl BrowserClient {
             Ok(connection) => connection,
             Err(error) => {
                 let _ = child.kill().await;
-                discard_profile(&profile).await;
+                if let Some(dir) = profile_guard.take() {
+                    discard_profile(&dir).await;
+                }
                 return Err(error);
             }
         };
@@ -569,7 +653,7 @@ impl BrowserClient {
             endpoint,
             default_page: Mutex::new(None),
             owned_child: Some(child),
-            owned_profile: Some(profile),
+            owned_profile: profile_guard.take(),
             net_guard,
             init_script: options.init_script,
             proxy_auth: options.proxy_auth,
@@ -877,11 +961,45 @@ impl BrowserClient {
         let Some(tab) = page.as_ref() else {
             return Ok(None);
         };
+        if let Some(agent) = tab.applied_user_agent() {
+            return Ok(Some(agent));
+        }
         Ok(tab
             .evaluate("navigator.userAgent")
             .await?
             .as_str()
             .map(str::to_owned))
+    }
+
+    async fn ensure_default_page<'a>(
+        &self,
+        page: &'a mut tokio::sync::MutexGuard<'_, Option<BrowserPage>>,
+        capture_network: bool,
+        settings: Option<&PageSettings>,
+    ) -> Result<&'a BrowserPage, BrowserError> {
+        if page.is_none() {
+            let created = self.open_page(capture_network).await?;
+            if let Some(settings) = settings {
+                created.apply_settings(settings).await?;
+            }
+            **page = Some(created);
+        }
+        Ok(page.as_ref().expect("initialized above"))
+    }
+
+    /// Open and configure the reusable default tab ahead of the first
+    /// navigation, so a warm daemon avoids tab creation and UA/viewport setup
+    /// on the request critical path (D-059). Idempotent once initialized.
+    pub async fn prepare_default_page(
+        &self,
+        capture_network: bool,
+        settings: Option<&PageSettings>,
+    ) -> Result<(), BrowserError> {
+        let mut page = self.default_page.lock().await;
+        let _ = self
+            .ensure_default_page(&mut page, capture_network, settings)
+            .await?;
+        Ok(())
     }
 
     async fn get_on_default_page(
@@ -891,28 +1009,34 @@ impl BrowserClient {
         solve_timeout_ms: Option<f64>,
     ) -> Result<BrowserResponse, BrowserError> {
         let mut page = self.default_page.lock().await;
-        if page.is_none() {
-            let created = self.open_page(options.capture_network).await?;
-            if let Some(settings) = &options.settings {
-                created.apply_settings(settings).await?;
-            }
-            *page = Some(created);
-        }
-        let tab = page.as_ref().expect("initialized above");
+        let tab = self
+            .ensure_default_page(
+                &mut page,
+                options.capture_network,
+                options.settings.as_ref(),
+            )
+            .await?;
         if options.capture_network && !tab.network_enabled {
             tab.raw("Network.enable", json!({})).await?;
         }
         tab.set_max_recorded_requests(options.max_recorded_requests)
             .await?;
-        tab.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
-            .await?;
+        tab.navigate_with_options(
+            url,
+            options.navigation_timeout,
+            options.referrer.as_deref(),
+            solve_timeout_ms.is_none(),
+        )
+        .await?;
         let mut solved = false;
         if let Some(timeout_ms) = solve_timeout_ms {
             // Only an interstitial already in the document is solved: the
             // solver's own detection polls for a while, which an ordinary page
             // must not pay.
-            if let Some(challenge) = cloudflare::detect_cloudflare(&tab.source().await?) {
-                cloudflare::solve_cloudflare(tab, timeout_ms).await?;
+            if let Some(challenge) =
+                cloudflare::detect_cloudflare(&tab.source_with_shadow(false).await?)
+            {
+                cloudflare::solve_detected_cloudflare(tab, challenge, timeout_ms).await?;
                 cloudflare::settle_after_solve(tab, timeout_ms).await?;
                 // A page that only loads Turnstile was not an interstitial.
                 solved = challenge != CloudflareChallenge::Embedded;
@@ -920,12 +1044,16 @@ impl BrowserClient {
         }
         wait_after_load(tab, &options.wait, solved).await?;
         let body = tab.source().await?;
-        let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
+        let final_url = match tab.monitored_url() {
+            Some(monitored) => monitored,
+            None => tab.current_url().await.unwrap_or_else(|_| url.to_owned()),
+        };
         // The document response is read out of the ring's companion list: a
         // burst of sub-resource events must not evict the navigation's own
         // status and headers before the caller asks for them.
         let (network, documents) = if options.capture_network {
-            tab.take_network_and_documents().await
+            tab.take_network_and_documents_with_bodies(options.capture_network_bodies)
+                .await
         } else {
             (Vec::new(), Vec::new())
         };
@@ -1383,6 +1511,28 @@ fn window_size_switch() -> String {
     )
 }
 
+/// Removes a throwaway profile if a launch future is cancelled before
+/// `BrowserClient` takes ownership (e.g. a daemon stopping mid-warmup).
+struct ProfileCleanupGuard(Option<PathBuf>);
+
+impl ProfileCleanupGuard {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("profile guard active")
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for ProfileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(profile) = self.0.take() {
+            std::thread::spawn(move || remove_profile_blocking(&profile));
+        }
+    }
+}
+
 /// A launch that never produced a client has no owner, so it cannot rely on
 /// `Drop`; it deletes the profile with the same patience and then renames what
 /// is left, which is what stopped failed launches from accumulating.
@@ -1513,6 +1663,50 @@ impl BrowserPage {
         &self.target_id
     }
 
+    pub(crate) fn is_main_navigating(&self) -> bool {
+        self.monitor.lock().navigating
+    }
+
+    pub(crate) fn main_loader_id(&self) -> Option<String> {
+        self.monitor.lock().loader_id.clone()
+    }
+
+    pub(crate) fn monitored_url(&self) -> Option<String> {
+        self.monitor.lock().navigated_url.clone()
+    }
+
+    pub(crate) fn applied_user_agent(&self) -> Option<String> {
+        self.monitor.lock().applied_user_agent.clone()
+    }
+
+    pub(crate) fn monitor_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.monitor.changed.notified()
+    }
+
+    pub(crate) async fn wait_network_caught_up(&self, max_wait: Duration) {
+        use std::sync::atomic::Ordering;
+        let Some(feed) = &self.network_feed else {
+            return;
+        };
+        tokio::task::yield_now().await;
+        let deadline = tokio::time::Instant::now() + max_wait;
+        while !feed.caught_up.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    pub(crate) async fn latest_document_status(&self, url: &str) -> Option<u16> {
+        let matching_url = redact_network_url(url);
+        let state = self.network.lock().await;
+        state
+            .documents
+            .iter()
+            .rev()
+            .find(|entry| entry.url == matching_url)
+            .or_else(|| state.documents.back())
+            .and_then(|entry| entry.status)
+    }
+
     /// Interception counters for this page (D-027 measurement and the proxy
     /// auth regression test).
     pub fn interception_counts(&self) -> InterceptionCounts {
@@ -1634,6 +1828,17 @@ impl BrowserPage {
         navigation_timeout: Duration,
         referrer: Option<&str>,
     ) -> Result<(), BrowserError> {
+        self.navigate_with_options(url, navigation_timeout, referrer, true)
+            .await
+    }
+
+    async fn navigate_with_options(
+        &self,
+        url: &str,
+        navigation_timeout: Duration,
+        referrer: Option<&str>,
+        settle_after_load: bool,
+    ) -> Result<(), BrowserError> {
         let parsed =
             url::Url::parse(url).map_err(|e| BrowserError::InvalidArgument(e.to_string()))?;
         if !matches!(
@@ -1653,7 +1858,10 @@ impl BrowserPage {
         // does. Two attempts also stay inside the corpus' per-URL budget.
         let mut attempt = 0;
         loop {
-            match self.navigate_once(url, navigation_timeout, referrer).await {
+            match self
+                .navigate_once(url, navigation_timeout, referrer, settle_after_load)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(BrowserError::Timeout(command))
                     if command == "Page.loadEventFired" && attempt == 0 =>
@@ -1678,11 +1886,13 @@ impl BrowserPage {
         url: &str,
         navigation_timeout: Duration,
         referrer: Option<&str>,
+        settle_after_load: bool,
     ) -> Result<(), BrowserError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(navigation_timeout)
             .ok_or_else(|| BrowserError::InvalidArgument("navigation timeout too large".into()))?;
         {
+            self.monitor.lock().navigated_url = None;
             let mut capture = self.network.lock().await;
             capture.clear();
             capture.navigation_url = Some(redact_network_url(url));
@@ -1866,6 +2076,9 @@ impl BrowserPage {
         tokio::time::timeout_at(deadline, wait)
             .await
             .map_err(|_| BrowserError::Timeout("Page.loadEventFired".into()))??;
+        if !settle_after_load {
+            return Ok(());
+        }
         // Late XHR/fetch responses often render the body after the load event
         // (single-page apps). Upstream's Playwright overhead gives those a
         // moment before page.content(); waiting for a short quiet period makes
@@ -1928,12 +2141,14 @@ impl BrowserPage {
     }
 
     async fn outer_html_once(&self, include_shadow: bool) -> Result<String, BrowserError> {
+        // Only the root `#document` node id is needed for `DOM.getOuterHTML`;
+        // `depth: -1` serializes the entire DOM tree over CDP and discards it.
         let document = self
             .connection
             .send_typed(
                 dom::GetDocumentParams {
-                    depth: Some(-1),
-                    pierce: Some(true),
+                    depth: Some(0),
+                    pierce: Some(false),
                 },
                 Some(&self.session_id),
             )
@@ -2530,7 +2745,19 @@ impl BrowserPage {
     /// in a single lock so a late `Network.responseReceived` cannot land between
     /// the two reads.
     async fn take_network_and_documents(&self) -> (Vec<NetworkRecord>, Vec<NetworkRecord>) {
-        self.refresh_network().await;
+        self.take_network_and_documents_with_bodies(true).await
+    }
+
+    async fn take_network_and_documents_with_bodies(
+        &self,
+        fetch_bodies: bool,
+    ) -> (Vec<NetworkRecord>, Vec<NetworkRecord>) {
+        if fetch_bodies {
+            self.refresh_network().await;
+        } else {
+            self.wait_network_caught_up(Duration::from_millis(200))
+                .await;
+        }
         let mut state = self.network.lock().await;
         let records = state.records.drain(..).collect();
         let documents = state.documents.drain(..).collect();

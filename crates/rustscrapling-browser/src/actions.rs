@@ -221,8 +221,11 @@ struct DialogReply {
 
 #[derive(Default)]
 pub(crate) struct MonitorState {
-    loader_id: Option<String>,
-    lifecycle: HashSet<String>,
+    pub(crate) loader_id: Option<String>,
+    pub(crate) lifecycle: HashSet<String>,
+    /// True between main-frame `Page.frameStartedNavigating` and the
+    /// matching commit (`Page.frameNavigated`) or stop (`Page.frameStoppedLoading`).
+    pub(crate) navigating: bool,
     dialog_replies: VecDeque<DialogReply>,
     dialog_error: Option<(usize, String)>,
     mouse: (f64, f64),
@@ -238,6 +241,12 @@ pub(crate) struct MonitorState {
     next_frame_seq: u64,
     main_frame_seq: u64,
     main_url: Option<String>,
+    /// Live main-frame URL from `Page.frameNavigated` /
+    /// `Page.navigatedWithinDocument`, cleared before each `Page.navigate`.
+    pub(crate) navigated_url: Option<String>,
+    /// User-Agent applied via `Emulation.setUserAgentOverride`, so clearance
+    /// capture can read it without a `Runtime.evaluate` round-trip.
+    pub(crate) applied_user_agent: Option<String>,
     /// While set, paused requests of a disabled resource type are failed as
     /// blocked by the client; all others continue unchanged.
     pub(crate) block_paused_requests: bool,
@@ -262,7 +271,7 @@ pub(crate) struct MonitorState {
 
 pub(crate) struct PageMonitor {
     pub(crate) state: StdMutex<MonitorState>,
-    changed: Notify,
+    pub(crate) changed: Notify,
 }
 
 impl PageMonitor {
@@ -347,22 +356,58 @@ pub(crate) fn spawn_monitor(
                     if name != "init" {
                         state.lifecycle.insert(name.to_owned());
                     }
+                    if matches!(name, "DOMContentLoaded" | "load") {
+                        state.navigating = false;
+                    }
                     drop(state);
                     shared.changed.notify_waiters();
                 }
                 "Page.frameAttached" => {
                     let mut state = shared.lock();
                     state.next_frame_seq += 1;
+                    drop(state);
+                    shared.changed.notify_waiters();
+                }
+                "Page.frameDetached" | "Target.attachedToTarget" | "Target.detachedFromTarget" => {
+                    shared.changed.notify_waiters();
+                }
+                "Page.frameStartedNavigating" => {
+                    if event.params.get("frameId").and_then(Value::as_str)
+                        == Some(main_frame.as_str())
+                    {
+                        shared.lock().navigating = true;
+                        shared.changed.notify_waiters();
+                    }
+                }
+                "Page.frameStoppedLoading" => {
+                    if event.params.get("frameId").and_then(Value::as_str)
+                        == Some(main_frame.as_str())
+                    {
+                        shared.lock().navigating = false;
+                        shared.changed.notify_waiters();
+                    }
                 }
                 "Page.frameNavigated" => {
                     if event.params.pointer("/frame/parentId").is_none() {
                         let mut state = shared.lock();
                         state.world = None;
+                        state.navigating = false;
                         let url = event
                             .params
                             .pointer("/frame/url")
                             .and_then(Value::as_str)
-                            .map(str::to_owned);
+                            .map(|base| {
+                                let fragment = event
+                                    .params
+                                    .pointer("/frame/urlFragment")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if fragment.is_empty() {
+                                    base.to_owned()
+                                } else {
+                                    format!("{base}{fragment}")
+                                }
+                            });
                         if state
                             .main_url
                             .as_deref()
@@ -371,7 +416,8 @@ pub(crate) fn spawn_monitor(
                             state.main_frame_seq = state.next_frame_seq;
                             state.next_frame_seq += 1;
                         }
-                        state.main_url = url;
+                        state.main_url = url.clone();
+                        state.navigated_url = url;
                         let loader = event
                             .params
                             .pointer("/frame/loaderId")
@@ -383,6 +429,18 @@ pub(crate) fn spawn_monitor(
                         }
                         drop(state);
                         shared.changed.notify_waiters();
+                    }
+                }
+                "Page.navigatedWithinDocument" => {
+                    if event.params.get("frameId").and_then(Value::as_str)
+                        == Some(main_frame.as_str())
+                    {
+                        if let Some(url) = event.params.get("url").and_then(Value::as_str) {
+                            let mut state = shared.lock();
+                            state.navigated_url = Some(url.to_owned());
+                            drop(state);
+                            shared.changed.notify_waiters();
+                        }
                     }
                 }
                 "Page.javascriptDialogOpening" => {

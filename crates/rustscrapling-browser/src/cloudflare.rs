@@ -47,18 +47,21 @@ const DETECT_WINDOW: Duration = Duration::from_secs(5);
 const DETECT_POLLS: u32 = 51;
 const DETECT_READ_EVERY: u32 = 5;
 const DETECT_SLEEP: Duration = Duration::from_millis(100);
-/// `self._wait_for_networkidle(page, timeout=5000)` at the head of a retry.
+/// `self._wait_for_networkidle(page, timeout=5000)` on embedded Turnstile.
 const RETRY_NETWORK_IDLE_MS: f64 = 5_000.0;
-/// `for _ in range(10)` with `wait_for_timeout(1000)` on the wait-page path.
-const NON_INTERACTIVE_POLLS: u32 = 10;
-const NON_INTERACTIVE_SLEEP: Duration = Duration::from_secs(1);
-/// `for _ in range(20)` with `wait_for_timeout(500)` while the verify spinner
-/// resolves into the widget iframe and while its box becomes visible.
-const WIDGET_POLLS: u32 = 20;
-const WIDGET_SLEEP: Duration = Duration::from_millis(500);
-/// `while not self._challenge_cleared(...)` with `attempts >= 100`: 10 s.
-const CLEAR_POLLS: u32 = 100;
-const CLEAR_SLEEP: Duration = Duration::from_millis(100);
+/// Total budget for a non-interactive interstitial to replace itself, and the
+/// fallback poll cadence when no CDP navigation/lifecycle event arrives.
+const NON_INTERACTIVE_WINDOW: Duration = Duration::from_secs(10);
+const NON_INTERACTIVE_POLL: Duration = Duration::from_millis(100);
+/// Budget per stage while waiting for the widget iframe to mount and become
+/// visible, woken immediately on CDP frame/target events or every 50/25 ms.
+const WIDGET_STAGE_WINDOW: Duration = Duration::from_secs(10);
+const WIDGET_POLL: Duration = Duration::from_millis(50);
+const WIDGET_VISIBLE_POLL: Duration = Duration::from_millis(25);
+/// Budget for the challenge to clear after a press, woken on CDP events or
+/// every 100 ms.
+const CLEAR_WINDOW: Duration = Duration::from_secs(10);
+const CLEAR_POLL: Duration = Duration::from_millis(100);
 /// `page.wait_for_timeout(1000)` before a retry with no measurable widget.
 const MISSING_WIDGET_PAUSE: Duration = Duration::from_secs(1);
 /// Upstream waits up to 5 s for the embedded widget's iframe (50 x 100 ms).
@@ -149,16 +152,39 @@ fn script_src_contains(html: &str, needle: &str) -> bool {
 /// remains; a challenge that survives the retries is a typed error, so a
 /// challenge page can never be reported as a successful fetch.
 pub async fn solve_cloudflare(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+    solve_cloudflare_inner(page, None, timeout_ms).await
+}
+
+/// Solve a challenge that the caller already detected on the current document,
+/// avoiding a duplicate DOM read on the first pass.
+pub(crate) async fn solve_detected_cloudflare(
+    page: &BrowserPage,
+    initial: CloudflareChallenge,
+    timeout_ms: f64,
+) -> Result<(), BrowserError> {
+    solve_cloudflare_inner(page, Some(initial), timeout_ms).await
+}
+
+async fn solve_cloudflare_inner(
+    page: &BrowserPage,
+    mut initial: Option<CloudflareChallenge>,
+    timeout_ms: f64,
+) -> Result<(), BrowserError> {
     let mut attempts: u32 = 0;
     loop {
-        // Upstream `if _attempts: self._wait_for_networkidle(page, timeout=5000)`
-        // — a retry looks at a page the first pass already poked, so it settles
-        // the network first. The wait is best effort, as upstream's is.
         if attempts > 0 {
-            best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
+            let _ = wait_for_parsed(page, timeout_ms.min(RETRY_NETWORK_IDLE_MS)).await;
         }
-        let Some(challenge) = detect_in_window(page, attempts).await? else {
-            return Ok(());
+        let challenge = if let Some(found) = initial.take() {
+            if found == CloudflareChallenge::Embedded && !challenge_frame_present(page).await? {
+                return Ok(());
+            }
+            found
+        } else {
+            let Some(found) = detect_in_window(page, attempts).await? else {
+                return Ok(());
+            };
+            found
         };
         if attempts >= MAX_SOLVE_ATTEMPTS {
             // Upstream logs "Failed to solve ... after N attempts, returning
@@ -185,13 +211,8 @@ pub async fn solve_cloudflare(page: &BrowserPage, timeout_ms: f64) -> Result<(),
         match locate_widget(page, challenge).await? {
             Widget::Box { x, y } => {
                 press_widget(page, x, y, timeout_ms).await;
-                // `self._wait_for_networkidle(page)` — the page's own timeout,
-                // not the 5 s retry wait.
-                best_effort_network_idle(page, timeout_ms).await;
-                // Upstream polls the document for up to 10 s, then waits for
-                // page stability, then decides whether to solve again.
                 wait_for_challenge_clear(page).await?;
-                page_stability(page, timeout_ms).await?;
+                wait_for_parsed(page, timeout_ms).await?;
                 if challenge_cleared(page).await? {
                     return Ok(());
                 }
@@ -272,10 +293,10 @@ async fn probe_widget(
     // closed shadow root, so `document.querySelectorAll('iframe')` never sees
     // it: a DOM-only search waited out every poll and then clicked a fallback
     // box late, three times over, and the challenge never cleared.
-    if let Some(frame_id) = challenge_frame_id(page).await? {
+    if let Some((frame_id, owner_node)) = challenge_frame(page).await? {
         return Ok(Probe {
             frame: true,
-            corner: frame_owner_corner(page, &frame_id).await,
+            corner: frame_owner_corner(page, &frame_id, owner_node).await,
         });
     }
     if !fallback || challenge == CloudflareChallenge::Embedded {
@@ -313,15 +334,18 @@ fn is_challenge_frame_url(url: &str) -> bool {
     })
 }
 
-/// The id of the first frame in the page's frame tree whose URL is the
-/// Turnstile challenge platform, like upstream's `page.frame(url=...)`.
-async fn challenge_frame_id(page: &BrowserPage) -> Result<Option<String>, BrowserError> {
+/// The id (and, when already resolved, owner `backendNodeId`) of the first
+/// frame in the page's frame tree whose URL is the Turnstile challenge
+/// platform, like upstream's `page.frame(url=...)`.
+async fn challenge_frame(
+    page: &BrowserPage,
+) -> Result<Option<(String, Option<i64>)>, BrowserError> {
     let tree = page.raw("Page.getFrameTree", json!({})).await?;
     let mut pending = vec![&tree["frameTree"]];
     while let Some(node) = pending.pop() {
         let frame = &node["frame"];
         if frame["url"].as_str().is_some_and(is_challenge_frame_url) {
-            return Ok(frame["id"].as_str().map(str::to_owned));
+            return Ok(frame["id"].as_str().map(|id| (id.to_owned(), None)));
         }
         if let Some(children) = node["childFrames"].as_array() {
             pending.extend(children.iter());
@@ -341,12 +365,11 @@ async fn challenge_frame_id(page: &BrowserPage) -> Result<Option<String>, Browse
         let Some(id) = info["targetId"].as_str() else {
             continue;
         };
-        if page
+        if let Ok(owner) = page
             .raw("DOM.getFrameOwner", json!({ "frameId": id }))
             .await
-            .is_ok()
         {
-            return Ok(Some(id.to_owned()));
+            return Ok(Some((id.to_owned(), owner["backendNodeId"].as_i64())));
         }
     }
     Ok(None)
@@ -356,12 +379,19 @@ async fn challenge_frame_id(page: &BrowserPage) -> Result<Option<String>, Browse
 /// or `None` while it has no visible box (upstream `frame_element()
 /// .bounding_box()`). The owner is resolved by the browser, so a closed
 /// shadow root does not hide it.
-async fn frame_owner_corner(page: &BrowserPage, frame_id: &str) -> Option<(f64, f64)> {
-    let owner = page
-        .raw("DOM.getFrameOwner", json!({ "frameId": frame_id }))
-        .await
-        .ok()?;
-    let node = owner["backendNodeId"].as_i64()?;
+async fn frame_owner_corner(
+    page: &BrowserPage,
+    frame_id: &str,
+    known_owner: Option<i64>,
+) -> Option<(f64, f64)> {
+    let node = match known_owner {
+        Some(node) => node,
+        None => page
+            .raw("DOM.getFrameOwner", json!({ "frameId": frame_id }))
+            .await
+            .ok()?["backendNodeId"]
+            .as_i64()?,
+    };
     let model = page
         .raw("DOM.getBoxModel", json!({ "backendNodeId": node }))
         .await
@@ -399,7 +429,7 @@ async fn challenge_frame_present(page: &BrowserPage) -> Result<bool, BrowserErro
         .frame)
 }
 
-/// Upstream's two-stage wait for the widget: up to 10 s for the iframe to
+/// Two-stage event-driven wait for the widget: up to 10 s for the iframe to
 /// mount (or for the challenge to clear itself), then up to 10 s for the box to
 /// become visible, then the `.main-content` fallback before retrying.
 async fn locate_widget(
@@ -407,7 +437,11 @@ async fn locate_widget(
     challenge: CloudflareChallenge,
 ) -> Result<Widget, BrowserError> {
     let mut mounted = false;
-    for _ in 0..WIDGET_POLLS {
+    let mount_deadline = Instant::now() + WIDGET_STAGE_WINDOW;
+    loop {
+        let notified = page.monitor_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let probe = probe_widget(page, challenge, false).await?;
         if let Some((x, y)) = probe.corner {
             return Ok(Widget::Box { x, y });
@@ -419,10 +453,18 @@ async fn locate_widget(
             mounted = true;
             break;
         }
-        sleep(WIDGET_SLEEP).await;
+        let remaining = mount_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = tokio::time::timeout(remaining.min(WIDGET_POLL), notified).await;
     }
     if mounted && challenge != CloudflareChallenge::Embedded {
-        for _ in 0..WIDGET_POLLS {
+        let visible_deadline = Instant::now() + WIDGET_STAGE_WINDOW;
+        loop {
+            let notified = page.monitor_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let probe = probe_widget(page, challenge, false).await?;
             if let Some((x, y)) = probe.corner {
                 return Ok(Widget::Box { x, y });
@@ -430,7 +472,11 @@ async fn locate_widget(
             if challenge_cleared(page).await? {
                 return Ok(Widget::Settled);
             }
-            sleep(WIDGET_SLEEP).await;
+            let remaining = visible_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining.min(WIDGET_VISIBLE_POLL), notified).await;
         }
         // `iframe.frame_element().is_visible()` never became true: upstream
         // recurses without the box-selector fallback.
@@ -467,21 +513,31 @@ async fn press_widget(page: &BrowserPage, x: f64, y: f64, timeout_ms: f64) {
         .await;
 }
 
-/// The wait-page path: poll for the interstitial to become something else,
-/// polling once a second and waiting for the load event in between, then decide
-/// from the document whether the challenge is gone.
+/// The wait-page path: wake on main-frame navigation/lifecycle events until
+/// the non-interactive interstitial replaces itself, wait for the landing
+/// document to finish parsing (`DOMContentLoaded`), then confirm clearance.
 async fn wait_for_non_interactive(
     page: &BrowserPage,
     timeout_ms: f64,
 ) -> Result<bool, BrowserError> {
-    for _ in 0..NON_INTERACTIVE_POLLS {
-        let html = page.source_with_shadow(false).await?;
-        if detect_cloudflare(&html) != Some(CloudflareChallenge::NonInteractive) {
+    let deadline = Instant::now() + NON_INTERACTIVE_WINDOW;
+    loop {
+        let notified = page.monitor_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !page.is_main_navigating() {
+            let html = page.source_with_shadow(false).await?;
+            if detect_cloudflare(&html) != Some(CloudflareChallenge::NonInteractive) {
+                break;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        sleep(NON_INTERACTIVE_SLEEP).await;
-        wait_for_loaded(page, timeout_ms).await?;
+        let _ = tokio::time::timeout(remaining.min(NON_INTERACTIVE_POLL), notified).await;
     }
+    wait_for_parsed(page, timeout_ms).await?;
     challenge_cleared(page).await
 }
 
@@ -499,43 +555,53 @@ async fn solve_embedded(page: &BrowserPage, timeout_ms: f64) -> Result<(), Brows
             corner = Some(found);
             break;
         }
-        sleep(CLEAR_SLEEP).await;
+        sleep(CLEAR_POLL).await;
     }
     let Some((x, y)) = corner else {
         return Ok(());
     };
-    page_stability(page, timeout_ms).await?;
+    wait_for_parsed(page, timeout_ms).await?;
     // Upstream clicks the checkbox with a 10 s timeout.
     press_widget(page, x, y, timeout_ms.min(10_000.0)).await;
     best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
-    page_stability(page, timeout_ms).await
+    wait_for_parsed(page, timeout_ms).await
 }
 
-/// Upstream `_wait_for_page_stability(page, load_dom=True, network_idle=False)`.
-async fn page_stability(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
-    wait_for_loaded(page, timeout_ms).await?;
-    wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
-}
-
-/// Upstream's `wait_for_load_state("load")`, for at most [`LOAD_GRACE_MS`];
-/// past that, a parsed document is enough. The page a cleared challenge lands
-/// on can hold its load event much longer than the fetch is allowed to take:
-/// Stack Overflow's question pages stayed `interactive` for over 25 s after
-/// the solve, and the 30 s fetch timed out with the page already readable
-/// (D-058). The content wait after the solve (D-056) still waits for a page
-/// whose text has not rendered yet.
-async fn wait_for_loaded(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
-    match wait_for_load(page, LoadState::Load, timeout_ms.min(LOAD_GRACE_MS)).await {
-        Err(BrowserError::Timeout(_)) => {
-            wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
+/// Wait for any in-flight main-frame navigation to commit and for the
+/// resulting document to finish parsing (`DOMContentLoaded` or
+/// `document.readyState` in `interactive`/`complete`). Avoids waiting for
+/// `load`, which ad-heavy landing pages (Stack Overflow) can hold for 25+ s
+/// while the document is already readable (D-058, D-059).
+async fn wait_for_parsed(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+    let budget = Duration::try_from_secs_f64((timeout_ms / 1000.0).max(0.0))
+        .unwrap_or(Duration::from_secs(30));
+    let deadline = Instant::now() + budget;
+    loop {
+        while page.is_main_navigating() {
+            let notified = page.monitor_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !page.is_main_navigating() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(BrowserError::Timeout(
+                    "Cloudflare solver navigation wait timed out".into(),
+                ));
+            }
+            let _ = tokio::time::timeout(remaining.min(CLEAR_POLL), notified).await;
         }
-        loaded => loaded,
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            * 1000.0;
+        wait_for_load(page, LoadState::DomContentLoaded, remaining_ms.max(1.0)).await?;
+        if !page.is_main_navigating() {
+            return Ok(());
+        }
     }
 }
-
-/// How long the solver waits for a load event before it settles for a parsed
-/// document.
-const LOAD_GRACE_MS: f64 = 3_000.0;
 
 /// A load-state wait that, unlike the network-idle one, is not swallowed:
 /// upstream lets `wait_for_load_state` raise.
@@ -555,42 +621,76 @@ async fn wait_for_load(
         })
 }
 
-/// Upstream's fetch, after `_cloudflare_solver`: "make sure the page is fully
-/// loaded after the captcha" with `wait_for_load_state("load")` and
-/// `("domcontentloaded")`. A cleared interstitial reloads the document, and
-/// reading it at once returned the empty page between the two; the network
-/// idle wait (5 s at most, best effort) lets that navigation land (D-041).
+/// Event-driven settle after [`solve_cloudflare`]: wait past any post-solve
+/// navigation or redirect stub (3xx / transient 403/503, D-043) until the
+/// landing document is parsed and cleared, without paying fixed `networkIdle`,
+/// `load`, or duplicate-HTML polling waits (D-059).
 pub(crate) async fn settle_after_solve(
     page: &BrowserPage,
     timeout_ms: f64,
 ) -> Result<(), BrowserError> {
-    best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
-    wait_for_loaded(page, timeout_ms).await?;
-    wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await?;
-    // A cleared interstitial can still be on its way to the page: Stack
-    // Overflow answers the retried request with a redirect to the canonical
-    // URL, and the load waits above returned on the document in between (476
-    // bytes, and the interstitial's 403 as the status). The page is read once
-    // two reads, `SETTLE_POLL` apart, agree on the URL and the document size.
-    let deadline = Instant::now() + SETTLE_WINDOW;
-    let mut previous = None;
+    let budget = Duration::try_from_secs_f64((timeout_ms / 1000.0).max(0.0))
+        .unwrap_or(SETTLE_WINDOW)
+        .min(SETTLE_WINDOW);
+    let started = Instant::now();
+    let deadline = started + budget;
+    let mut verified_loader = page.main_loader_id();
+    let mut cleared_checked = true;
     loop {
-        // The load event was given its grace above; here only a parsed
-        // document is needed before the two reads are compared.
-        let _ = wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await;
-        let current = (page.current_url().await?, page.source().await?.len());
-        if previous.as_ref() == Some(&current) || Instant::now() >= deadline {
-            return Ok(());
+        let notified = page.monitor_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            * 1000.0;
+        wait_for_parsed(page, remaining_ms.max(1.0)).await?;
+        let current_loader = page.main_loader_id();
+        if current_loader != verified_loader {
+            verified_loader = current_loader;
+            cleared_checked = false;
         }
-        previous = Some(current);
-        sleep(SETTLE_POLL).await;
+        if !cleared_checked {
+            if !challenge_cleared(page).await? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(());
+                }
+                let _ = tokio::time::timeout(remaining.min(SETTLE_POLL), notified).await;
+                continue;
+            }
+            cleared_checked = true;
+        }
+        if page.network_enabled {
+            page.wait_network_caught_up(Duration::from_millis(50)).await;
+            let current_url = match page.monitored_url() {
+                Some(url) => Ok(url),
+                None => page.current_url().await,
+            };
+            if let Ok(url) = current_url {
+                let status = page.latest_document_status(&url).await;
+                let transient_redirect = matches!(status, Some(300..=399))
+                    || (matches!(status, Some(403 | 503)) && started.elapsed() < REDIRECT_GRACE);
+                if transient_redirect {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(());
+                    }
+                    let _ = tokio::time::timeout(remaining.min(SETTLE_POLL), notified).await;
+                    continue;
+                }
+            }
+        }
+        return Ok(());
     }
 }
 
-/// How long the page may keep changing after a solve before it is read as it
-/// is, and the pause between the two reads that must agree.
+/// How long post-solve settle may wait for a late redirect to commit, and the
+/// grace window during which a transient 403/503 is treated as a redirect stub
+/// rather than a final refusal.
 const SETTLE_WINDOW: Duration = Duration::from_secs(10);
-const SETTLE_POLL: Duration = Duration::from_millis(300);
+const SETTLE_POLL: Duration = Duration::from_millis(100);
+const REDIRECT_GRACE: Duration = Duration::from_millis(1500);
 
 /// Upstream `_wait_for_networkidle`, which logs and continues when the wait
 /// fails: a page that never goes idle is not a failed solve.
@@ -606,15 +706,24 @@ async fn best_effort_network_idle(page: &BrowserPage, timeout_ms: f64) {
         .await;
 }
 
-/// Ten seconds of 100 ms polls, matching upstream's clearance wait.
+/// Event-driven clearance wait (up to 10 s): wakes immediately when the main
+/// frame navigates or a child challenge iframe detaches, polling every 100 ms
+/// as a fallback for in-place DOM updates.
 async fn wait_for_challenge_clear(page: &BrowserPage) -> Result<(), BrowserError> {
-    for _ in 0..CLEAR_POLLS {
-        if challenge_cleared(page).await? {
+    let deadline = Instant::now() + CLEAR_WINDOW;
+    loop {
+        let notified = page.monitor_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !page.is_main_navigating() && challenge_cleared(page).await? {
             return Ok(());
         }
-        sleep(CLEAR_SLEEP).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let _ = tokio::time::timeout(remaining.min(CLEAR_POLL), notified).await;
     }
-    Ok(())
 }
 
 /// Upstream `_challenge_cleared` for a non-embedded challenge. The page an

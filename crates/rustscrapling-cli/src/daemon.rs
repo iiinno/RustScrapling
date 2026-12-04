@@ -206,7 +206,8 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     // The daemon serves overlapping requests: three browsers per engine run
     // them in parallel instead of in a queue (#41).
     crate::browser_adapter::set_default_pool_size(DAEMON_BROWSER_POOL);
-    if let Some(browser) = BrowserLane::open(None, None, None, None, None) {
+    let browser_lane = BrowserLane::open(None, None, None, None, None);
+    if let Some(browser) = &browser_lane {
         fetcher = fetcher.with_browser(browser.backend());
     }
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
@@ -216,10 +217,19 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;
-    daemon
+    // Pre-warm Chrome and its default tab in the background once the IPC
+    // listener is live so cold Cloudflare fetches skip browser startup (D-059).
+    if let Some(browser) = &browser_lane {
+        browser.warm_up_cloudflare();
+    }
+    let outcome = daemon
         .wait_or_terminate()
         .await
-        .map_err(|e| typed_error(&e))
+        .map_err(|e| typed_error(&e));
+    if let Some(browser) = &browser_lane {
+        browser.shutdown().await;
+    }
+    outcome
 }
 
 /// Daemon-side adapter from IPC tool calls to the MCP executor.

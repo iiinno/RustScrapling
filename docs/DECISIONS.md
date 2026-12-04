@@ -805,3 +805,24 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定: solver の load 待ち（`page_stability`、`settle_after_solve`、待機画面型の challenge の待ち）は、`load` を最大 3 秒（`LOAD_GRACE_MS`）待つ。来なければ `DOMContentLoaded` で進む。`settle_after_solve` の URL と文書サイズを比べるループは、`DOMContentLoaded` だけを待つ。本文の描画が遅いページは、D-056 の本文待ちが受け持つ。
 - 試験: `browser/tests/cloudflare_solver_mock.rs` の `a_landing_page_without_a_load_event_is_read_once_parsed`。修正前は 30 秒かかって落ちた。実サイトでは、作業用 daemon で scrapingcourse.com の cloudflare-challenge と stackoverflow.com を 3 回ずつ取り、6 回とも通った（9.4〜19.5 秒）。
 - 互換影響: D-057 の前の版より 1〜2 秒遅い（同じ条件で 8.3〜16.7 秒）。前の版は古い lifecycle で待ちを素通りしていた。解いた後の network idle 待ち（最大 5 秒）が、今は実際に待つようになったことが大きい。
+
+## D-059 Cloudflare の冷えた取得から固定待ちを外し、CDP イベント駆動・静けさ判定の絞り込み・Chrome 先回り起動で中央値 6 秒以下にする（#92、2026-12-04、`perf/cloudflare-cold-6s`）
+
+- 問題: D-058 の時点で、冷えた状態の Cloudflare 取得は `scrapingcourse.com/cloudflare-challenge` で 12.39〜17.98 秒（中央値 13.04 秒、5 回計測）、`stackoverflow.com` で 11.75〜24.28 秒（中央値 14.44 秒、5 回計測）かかっていた。CDP トレースで内訳を測ると、解除後に `networkIdle`（最大 5 秒、`stackoverflow.com` では常に上限）、`load` 猶予（最大 3 秒）、300 ms 間隔の全 DOM 比較ループ、2 秒の静けさ待ち（しかも `Image`/`Script` や 204 のテレメトリ要求 `google-analytics.com/g/collect`・`/cdn-cgi/rum` で繰り返しリセット）、不要な `Network.getResponseBody` 連続取得、`DOM.getDocument(depth=-1, pierce=true)` の全木走査、30 件超の広告 iframe への直列 UA 上書き、冷えた Chrome 起動が積み重なっていた。
+- 決定:
+  - `PageMonitor` にメインフレームの遷移状態（`Page.frameStartedNavigating`〜`Page.frameNavigated`/`Page.frameStoppedLoading`/`DOMContentLoaded`）、フレーム・ターゲット着脱の通知、最新の遷移先 URL、適用済み UA を持たせ、`locate_widget`・`wait_for_non_interactive`・`wait_for_challenge_clear`・`settle_after_solve` を CDP イベント起床（フォールバック周期付き）へ置き換える。
+  - `press_widget` 後・再試行時・`settle_after_solve` の固定 `networkIdle` / `load` 猶予と全 HTML 長比較ループを廃止し、`wait_for_parsed`（遷移確定 + `DOMContentLoaded` / `readyState` 完了）と `NetworkCapture` の文書ステータス（3xx および 1.5 秒以内の過渡 403/503 リダイレクト片）の完了確認に統合する。`solve_detected_cloudflare` で初回の重複 DOM 読みも省く。
+  - 解決後ページの静けさ判定（`Stillness`）は、初期本文長を引き継いだうえでデータ要求（`Document`/`XHR`/`Fetch`/`EventSource`）だけを追跡し、`Image`/`Stylesheet`/`Font`/`Ping`/`Script` と空応答（204/205/304・`Content-Length: 0`・0 バイト完了）では静けさ時計を戻さない。実行中のデータ要求がある間は終了せず、`SOLVED_PAGE_QUIET` は 1.2 秒（100 ms 間隔）とする。
+  - `outer_html_once` の `DOM.getDocument` を `depth: 0, pierce: false` に変更し（`DOM.getOuterHTML(includeShadowDOM)` が open shadow DOM の展開を担う）、CLI 取得では `capture_network_bodies: false` で使わない応答本文取得を省く。`override_child_frames` の子ターゲット再開は並列化し、既定 URL / UA 読み取りは監視値があれば `Page.getFrameTree` / `Runtime.evaluate` を省く。
+  - `daemon serve` は IPC 待受後にヘッドレス Chrome のスロット 0 と既定タブ（UA・viewport 設定込み）をバックグラウンドで先回り起動し（`warm_up_cloudflare` / `prepare_default_page`）、先着要求がスロット 0 を引き継ぐ。起動途中で中断された場合は一時プロファイルを掃除する（`ProfileCleanupGuard`）。
+- 試験:
+  - `browser/tests/cloudflare_solver_mock.rs` に 4 本を追加（`a_challenge_that_clears_via_navigation_waits_for_the_landing_document_to_parse`、`a_non_interactive_interstitial_exits_on_navigation_without_load_or_network_idle`、`a_post_solve_redirect_stub_is_waited_out_before_reading_the_page`、`a_non_data_subresource_does_not_reset_solved_page_stillness`、8/8 通過）。
+  - 実 Chrome（`--include-ignored`）で `browser/src/lib.rs` の `solved_page_wait_tests`（2/2 通過）、`local_chrome`（shadow DOM 含む、1/1 通過）、`oopif_user_agent_chrome_e2e`（1/1 通過）、`page_wait_chrome_e2e`（4/4 通過）、`cli/src/browser_adapter.rs` の `a_prewarmed_chrome_is_reused_without_launching_a_second_process`（1/1 通過）を確認。
+  - 実サイト（作業用 daemon を毎回停止・状態削除してリリース版で交互 5 回 A/B 計測）:
+    - `scrapingcourse.com/cloudflare-challenge`: 変更前 5/5 成功・中央値 13.04 秒（12.39〜17.98 秒） -> 変更後 5/5 成功・中央値 5.89 秒（5.34〜7.69 秒、全回 133 字、偽の成功なし）。
+    - `stackoverflow.com/questions/11227809/...`: 変更前 5/5 成功・中央値 14.44 秒（11.75〜24.28 秒） -> 変更後 5/5 成功・中央値 5.89 秒（5.63〜10.90 秒、全回約 45,028 字）。
+- 互換影響:
+  - daemon は起動直後からヘッドレス Chrome を 1 プロセス先回り保持する（`daemon` 終了時に明示 `shutdown`）。
+  - 解決後ページの静けさ窓を 2 秒から 1.2 秒へ縮めたため、`DOMContentLoaded` から 1.2 秒以上遅れて最初のデータ要求を始める極端に遅い SPA は本文待ちを早めに終える場合がある（1 秒遅延の `/slow` 試験は通過）。
+  - `BrowserGetOptions` に `capture_network_bodies: bool`（既定 `true`）を追加した。
+- 戻し方: `perf/cloudflare-cold-6s` のコミットを revert する（または `daemon.rs` の `warm_up_cloudflare` と `cloudflare.rs`/`lib.rs` の待ち定数・`Stillness` フィルタを D-058 の状態へ戻す）。

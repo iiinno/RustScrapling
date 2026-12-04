@@ -179,6 +179,15 @@ impl BrowserLane {
         Arc::clone(&self.backend)
     }
 
+    /// Pre-launch the headless Cloudflare Chrome instance and its default tab
+    /// in the background so the first cold Cloudflare fetch skips process
+    /// startup and tab setup (D-059).
+    pub fn warm_up_cloudflare(&self) {
+        for backend in &self.launched {
+            backend.warm_up_chrome();
+        }
+    }
+
     /// Close every browser this lane launched, inside the runtime that owns it.
     pub async fn shutdown(&self) {
         for backend in &self.launched {
@@ -203,6 +212,10 @@ pub struct CdpBackend {
     headless: Vec<Mutex<Option<BrowserClient>>>,
     /// Bounds the requests holding a headless browser to the pool size.
     headless_permits: tokio::sync::Semaphore,
+    /// Set while background pre-warming holds `headless[0]`, so an arriving
+    /// request awaits that slot instead of spawning a duplicate Chrome.
+    warming: std::sync::atomic::AtomicBool,
+    warmup_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// Memory (bytes) above which a browser is replaced (#43).
     recycle_bytes: std::sync::atomic::AtomicU64,
     headed: Mutex<Option<BrowserClient>>,
@@ -272,15 +285,71 @@ impl CdpBackend {
             wait,
             headless: (0..size).map(|_| Mutex::new(None)).collect(),
             headless_permits: tokio::sync::Semaphore::new(size),
+            warming: std::sync::atomic::AtomicBool::new(false),
+            warmup_task: std::sync::Mutex::new(None),
             recycle_bytes: std::sync::atomic::AtomicU64::new(recycle_threshold()),
             headed: Mutex::new(None),
         })
+    }
+
+    /// Launch slot 0 and configure its default tab asynchronously when this
+    /// backend is Chrome. Failures are ignored so a later request retries and
+    /// surfaces the typed `BrowserUnavailable` error.
+    fn warm_up_chrome(self: &Arc<Self>) {
+        if !matches!(self.source, BrowserSource::Chrome(_)) || self.headless.is_empty() {
+            return;
+        }
+        if self
+            .warming
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        struct ResetWarming(Arc<CdpBackend>);
+        impl Drop for ResetWarming {
+            fn drop(&mut self) {
+                self.0
+                    .warming
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let backend = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let _reset = ResetWarming(Arc::clone(&backend));
+            let guard = backend.headless[0].lock().await;
+            if let Ok(guard) = backend.ensure_browser(guard, false).await {
+                if let Some(client) = guard.as_ref() {
+                    let options = backend.get_options(false);
+                    let _ = client
+                        .prepare_default_page(options.capture_network, options.settings.as_ref())
+                        .await;
+                }
+            }
+        });
+        *self
+            .warmup_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
     }
 
     /// Close every browser this backend launched, inside the runtime that owns
     /// it. Relying on `Drop` at process exit left throwaway profiles behind,
     /// because the drop runs after the runtime and its child handles are gone.
     pub async fn shutdown(&self) {
+        if let Some(handle) = self
+            .warmup_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
         for slot in self.headless.iter().chain([&self.headed]) {
             if let Some(client) = slot.lock().await.take() {
                 let _ = client.shutdown().await;
@@ -305,10 +374,12 @@ impl CdpBackend {
             .map_err(|_| failed("browser pool closed"))?;
         // With the permit held, at least one slot is free.
         let mut free = None;
+        let mut found_running = false;
         for slot in &self.headless {
             if let Ok(guard) = slot.try_lock() {
                 if guard.is_some() {
                     free = Some(guard);
+                    found_running = true;
                     break;
                 }
                 if free.is_none() {
@@ -316,7 +387,25 @@ impl CdpBackend {
                 }
             }
         }
-        let guard = free.ok_or_else(|| failed("no free browser despite a pool permit"))?;
+        // If no slot is already warm and slot 0 is mid-warmup, the first
+        // arriving request claims slot 0 instead of launching a second Chrome
+        // in slot 1; any concurrent request takes another free slot. If slot 0
+        // was locked by warmup during the loop and `pool_size == 1`, await it.
+        let guard = if !found_running
+            && !self.headless.is_empty()
+            && self
+                .warming
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            drop(free);
+            self.headless[0].lock().await
+        } else if let Some(guard) = free {
+            guard
+        } else if !self.headless.is_empty() {
+            self.headless[0].lock().await
+        } else {
+            return Err(failed("no free browser despite a pool permit"));
+        };
         Ok(BrowserLease {
             browser: self.ensure_browser(guard, false).await?,
             _permit: Some(permit),
@@ -542,6 +631,7 @@ impl CdpBackend {
         BrowserGetOptions {
             navigation_timeout: std::time::Duration::from_secs(30),
             capture_network: true,
+            capture_network_bodies: false,
             settings,
             referrer: Some("https://www.google.com/".into()),
             max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
@@ -889,6 +979,40 @@ mod tests {
         assert!(
             !std::path::Path::new(&format!("/proc/{first}")).exists(),
             "the replaced browser exited"
+        );
+        backend.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_prewarmed_chrome_is_reused_without_launching_a_second_process() {
+        let chrome = PathBuf::from(
+            std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
+                .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary"),
+        );
+        let (base, _) = slow_site(std::time::Duration::ZERO).await;
+        let backend = CdpBackend::with_pool(
+            BrowserSource::Chrome(chrome),
+            None,
+            None,
+            PageWait::default(),
+            2,
+        );
+        backend.warm_up_chrome();
+        // A fetch arriving while warmup is still launching slot 0 must wait
+        // for slot 0 instead of spawning a duplicate Chrome in slot 1.
+        let page = backend
+            .fetch(&format!("{base}/page1"), false)
+            .await
+            .unwrap();
+        assert_eq!(page.status, 200);
+        assert!(
+            backend.headless[0].lock().await.is_some(),
+            "slot 0 should hold the pre-warmed Chrome"
+        );
+        assert!(
+            backend.headless[1].lock().await.is_none(),
+            "a second Chrome must not have launched while slot 0 was warming"
         );
         backend.shutdown().await;
     }

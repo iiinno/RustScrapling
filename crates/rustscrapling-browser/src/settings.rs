@@ -679,6 +679,7 @@ impl BrowserPage {
             }
             self.raw("Emulation.setUserAgentOverride", params.clone())
                 .await?;
+            self.monitor.lock().applied_user_agent = Some(agent);
             self.override_child_frames(params).await;
         }
         if !settings.cookies.is_empty() {
@@ -717,22 +718,32 @@ impl BrowserPage {
                             continue;
                         };
                         let child = child.to_owned();
-                        if event.params["targetInfo"]["type"] == "iframe" {
+                        let is_iframe = event.params["targetInfo"]["type"] == "iframe";
+                        if is_iframe {
                             frames.insert(child.clone());
-                            let _ = connection
-                                .send(
-                                    "Emulation.setUserAgentOverride",
-                                    params.clone(),
-                                    Some(&child),
-                                )
-                                .await;
-                            let _ = connection
-                                .send("Target.setAutoAttach", auto_attach(), Some(&child))
-                                .await;
                         }
-                        let _ = connection
-                            .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&child))
-                            .await;
+                        let connection = connection.clone();
+                        let params = params.clone();
+                        // Resume each child concurrently so a burst of third-party
+                        // ad iframes does not serialize behind the first target.
+                        tokio::spawn(async move {
+                            if is_iframe {
+                                let ua = connection.send(
+                                    "Emulation.setUserAgentOverride",
+                                    params,
+                                    Some(&child),
+                                );
+                                let attach = connection.send(
+                                    "Target.setAutoAttach",
+                                    auto_attach(),
+                                    Some(&child),
+                                );
+                                let _ = tokio::join!(ua, attach);
+                            }
+                            let _ = connection
+                                .send("Runtime.runIfWaitingForDebugger", json!({}), Some(&child))
+                                .await;
+                        });
                     }
                     "Target.detachedFromTarget" if frames.contains(parent) => {
                         if let Some(child) = event.params["sessionId"].as_str() {
