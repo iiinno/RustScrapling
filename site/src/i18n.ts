@@ -24,7 +24,7 @@ export const CATEGORY: Record<Lang, Record<string, string>> = {
 };
 
 const en = {
-  nav: { home: "Overview", report: "Technical report", github: "GitHub", lang: "Language", skip: "Skip to content" },
+  nav: { home: "Overview", report: "Technical report", design: "Design", github: "GitHub", lang: "Language", skip: "Skip to content" },
   theme: { toDark: "Switch to dark theme", toLight: "Switch to light theme", dark: "Dark", light: "Light" },
   footer:
     "RustScrapling is BSD-3-Clause. It reimplements Scrapling by Karim Shoair (BSD-3-Clause), pinned to v0.5. Obscura and Chrome for Testing are separate projects under their own licenses.",
@@ -188,7 +188,7 @@ type Dict = typeof en;
 
 const ja: Dict = {
   ...en,
-  nav: { home: "概要", report: "技術レポート", github: "GitHub", lang: "言語", skip: "本文へ移動" },
+  nav: { home: "概要", report: "技術レポート", design: "設計", github: "GitHub", lang: "言語", skip: "本文へ移動" },
   theme: { toDark: "ダークテーマに切り替える", toLight: "ライトテーマに切り替える", dark: "Dark", light: "Light" },
   footer:
     "RustScrapling は BSD-3-Clause です。Karim Shoair による Scrapling(BSD-3-Clause)の v0.5 を Rust で作り直したものです。Obscura と Chrome for Testing は、それぞれのライセンスに従う別のプロジェクトです。",
@@ -353,7 +353,7 @@ const ja: Dict = {
 
 const zh: Dict = {
   ...en,
-  nav: { home: "概览", report: "技术报告", github: "GitHub", lang: "语言", skip: "跳到正文" },
+  nav: { home: "概览", report: "技术报告", design: "设计", github: "GitHub", lang: "语言", skip: "跳到正文" },
   theme: { toDark: "切换到深色主题", toLight: "切换到浅色主题", dark: "Dark", light: "Light" },
   footer:
     "RustScrapling 采用 BSD-3-Clause 许可。它用 Rust 重新实现了 Karim Shoair 的 Scrapling(BSD-3-Clause),对应版本 v0.5。Obscura 与 Chrome for Testing 是遵循各自许可的独立项目。",
@@ -515,5 +515,6 @@ export const DICT: Record<Lang, Dict> = { en, ja, zh };
 export type { Dict };
 
 // Path of the same page in another language. English lives at the root.
-export const pathFor = (base: string, lang: Lang, page: "home" | "report") =>
-  `${base}${lang === "en" ? "" : `${lang}/`}${page === "report" ? "report/" : ""}`;
+export type Page = "home" | "report" | "design";
+export const pathFor = (base: string, lang: Lang, page: Page) =>
+  `${base}${lang === "en" ? "" : `${lang}/`}${page === "home" ? "" : `${page}/`}`;

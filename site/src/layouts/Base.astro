@@ -8,15 +8,16 @@ import "@fontsource/ibm-plex-mono/400";
 import "@fontsource/ibm-plex-mono/500";
 import "../styles/global.css";
 import Logo from "../components/Logo.astro";
-import { DICT, HTML_LANG, LANGS, LANG_NAME, pathFor, type Lang } from "../i18n";
+import { DICT, HTML_LANG, LANGS, LANG_NAME, pathFor, type Lang, type Page } from "../i18n";
 
 interface Props {
   title: string;
   description: string;
-  current: "home" | "report";
+  current: Page;
   lang: Lang;
+  image?: string;
 }
-const { title, description, current, lang } = Astro.props;
+const { title, description, current, lang, image = "og.png" } = Astro.props;
 const base = import.meta.env.BASE_URL;
 const repo = "https://github.com/iiinno/RustScrapling";
 const t = DICT[lang];
@@ -40,7 +41,7 @@ const site = Astro.site ? Astro.site.origin : "";
     <meta property="og:type" content="website" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
-    <meta property="og:image" content={`${site}${base}og.png`} />
+    <meta property="og:image" content={`${site}${base}${image}`} />
     <meta name="twitter:card" content="summary_large_image" />
     {LANGS.map((l) => <link rel="alternate" hreflang={HTML_LANG[l]} href={`${site}${pathFor(base, l, current)}`} />)}
     <link rel="alternate" hreflang="x-default" href={`${site}${pathFor(base, "en", current)}`} />
@@ -64,6 +65,9 @@ const site = Astro.site ? Astro.site.origin : "";
           <li><a href={pathFor(base, lang, "home")} aria-current={current === "home" ? "page" : undefined}>{t.nav.home}</a></li>
           <li>
             <a href={pathFor(base, lang, "report")} aria-current={current === "report" ? "page" : undefined}>{t.nav.report}</a>
+          </li>
+          <li>
+            <a href={pathFor(base, lang, "design")} aria-current={current === "design" ? "page" : undefined}>{t.nav.design}</a>
           </li>
           <li><a href={repo}>{t.nav.github}</a></li>
         </ul>

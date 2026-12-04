@@ -1,0 +1,513 @@
+---
+import Base from "../layouts/Base.astro";
+import Logo from "../components/Logo.astro";
+import { DESIGN } from "../design";
+import type { Lang } from "../i18n";
+
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = DESIGN[lang];
+const base = import.meta.env.BASE_URL;
+const repo = "https://github.com/iiinno/RustScrapling";
+const decisions = `${repo}/blob/main/docs/DECISIONS.md`;
+const principles = `${repo}/blob/main/docs/PRINCIPLES.md`;
+const media = [
+  { file: `media/perf-${lang}.png`, alt: t.mediaAlt[0] },
+  { file: `media/overview-${lang}.png`, alt: t.mediaAlt[1] },
+];
+---
+
+<Base title={t.title} description={t.description} current="design" lang={lang} image={`media/overview-${lang}.png`}>
+  <header class="d-head wrap">
+    <p class="rung"><b>design</b> docs/PRINCIPLES.md · docs/DECISIONS.md</p>
+    <h1 class="reveal">{t.h1}</h1>
+    <div class="d-intro">
+      <p class="d-lede">{t.lede}</p>
+      <figure class="goal">
+        <figcaption class="mono">{t.goalLabel}</figcaption>
+        <blockquote>{t.goal}</blockquote>
+      </figure>
+    </div>
+  </header>
+
+  <section class="wrap" aria-labelledby="principles-title">
+    <p class="rung"><b>01</b> principles</p>
+    <h2 id="principles-title" class="section-title reveal">{t.principlesTitle}</h2>
+    <ol class="principles">
+      {
+        t.principles.map(([title, body], i) => (
+          <li>
+            <span class="p-num" aria-hidden="true">
+              {i + 1}
+            </span>
+            <div>
+              <h3>{title}</h3>
+              <p>{body}</p>
+            </div>
+          </li>
+        ))
+      }
+    </ol>
+    <p class="source mono"><a href={principles}>docs/PRINCIPLES.md</a></p>
+  </section>
+
+  <section class="wrap" aria-labelledby="arch-title">
+    <p class="rung"><b>02</b> architecture</p>
+    <div class="split">
+      <h2 id="arch-title" class="section-title reveal">{t.archTitle}</h2>
+      <p>{t.archNote}</p>
+    </div>
+    <div class="arch">
+      {
+        t.arch.map((layer, i) => (
+          <div class="arch-row" style={`--d:${i}`}>
+            <h3 class="arch-layer">{layer.layer}</h3>
+            <ul>
+              {layer.items.map(([name, body]) => (
+                <li>
+                  <code>rustscrapling-{name}</code>
+                  <span>{body}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      }
+    </div>
+  </section>
+
+  <section class="wrap" aria-labelledby="decisions-title">
+    <p class="rung"><b>03</b> decisions</p>
+    <div class="split">
+      <h2 id="decisions-title" class="section-title reveal">{t.decisionsTitle}</h2>
+      <p>{t.decisionsNote}</p>
+    </div>
+    <ol class="decisions">
+      {
+        t.decisions.map((d) => (
+          <li class="decision">
+            <p class="d-id" aria-hidden="true">
+              {d.id}
+            </p>
+            <div class="d-body">
+              <h3>
+                <span class="visually-hidden">{d.id}: </span>
+                {d.title}
+              </h3>
+              <dl>
+                <div>
+                  <dt>{t.labels.why}</dt>
+                  <dd>{d.why}</dd>
+                </div>
+                <div>
+                  <dt>{t.labels.what}</dt>
+                  <dd>{d.what}</dd>
+                </div>
+                {d.effect && (
+                  <div class="effect">
+                    <dt>{t.labels.effect}</dt>
+                    <dd>{d.effect}</dd>
+                  </div>
+                )}
+              </dl>
+              <a class="record mono" href={decisions}>
+                {t.labels.record}: {d.id}
+              </a>
+            </div>
+          </li>
+        ))
+      }
+    </ol>
+  </section>
+
+  <section class="wrap" aria-labelledby="open-title">
+    <p class="rung"><b>04</b> open</p>
+    <div class="split">
+      <h2 id="open-title" class="section-title reveal">{t.openTitle}</h2>
+      <p>{t.openNote}</p>
+    </div>
+    <ul class="open">
+      {t.open.map((o) => <li>{o}</li>)}
+    </ul>
+  </section>
+
+  <section class="wrap" aria-labelledby="media-title">
+    <p class="rung"><b>05</b> media</p>
+    <div class="split">
+      <h2 id="media-title" class="section-title reveal">{t.mediaTitle}</h2>
+      <p>{t.mediaNote}</p>
+    </div>
+    <div class="media">
+      {
+        media.map((m) => (
+          <figure>
+            <img src={`${base}${m.file}`} alt={m.alt} width="1600" height="900" loading="lazy" />
+            <figcaption>
+              <a class="button" href={`${base}${m.file}`} download>
+                {t.download}
+              </a>
+              <span class="mono">{m.file.replace("media/", "")}</span>
+            </figcaption>
+          </figure>
+        ))
+      }
+    </div>
+    <div class="sign">
+      <Logo symbolOnly class="sign-mark" />
+    </div>
+  </section>
+</Base>
+
+<style>
+  .d-head {
+    padding-top: clamp(32px, 6vh, 72px);
+    padding-bottom: clamp(40px, 8vh, 96px);
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .d-head h1 {
+    font-size: clamp(3.4rem, 11vw, 10.5rem);
+    line-height: 0.84;
+    text-transform: uppercase;
+    max-width: 12ch;
+    margin-bottom: 48px;
+  }
+
+  :global(:lang(ja)) .d-head h1,
+  :global(:lang(zh-Hans)) .d-head h1 {
+    font-size: clamp(2.8rem, 7vw, 6.4rem);
+    text-transform: none;
+  }
+
+  .d-intro {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: 32px 64px;
+    align-items: end;
+  }
+
+  .d-lede {
+    font-size: clamp(1.1rem, 1rem + 0.5vw, 1.35rem);
+    line-height: 1.55;
+  }
+
+  .goal {
+    margin: 0;
+    border-top: 6px solid var(--brand);
+    padding-top: 14px;
+  }
+
+  .goal figcaption {
+    color: var(--ink-2);
+    font-size: 0.85rem;
+  }
+
+  .goal blockquote {
+    margin: 8px 0 0;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(1.8rem, 1.2rem + 2vw, 3rem);
+    line-height: 1.05;
+  }
+
+  :global(:lang(ja)) .goal blockquote,
+  :global(:lang(zh-Hans)) .goal blockquote {
+    font-weight: 700;
+    line-height: 1.35;
+    font-size: clamp(1.4rem, 1rem + 1.4vw, 2.2rem);
+  }
+
+  section.wrap {
+    padding-top: clamp(64px, 12vh, 140px);
+  }
+
+  .section-title {
+    font-size: clamp(2.8rem, 7.5vw, 7rem);
+    margin-bottom: clamp(28px, 5vh, 56px);
+  }
+
+  :global(:lang(ja)) .section-title,
+  :global(:lang(zh-Hans)) .section-title {
+    font-size: clamp(2.1rem, 4.6vw, 4.4rem);
+  }
+
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    gap: 24px 64px;
+    align-items: end;
+    margin-bottom: 32px;
+  }
+
+  .split .section-title {
+    margin-bottom: 0;
+  }
+
+  /* Principles: one per row, the numeral hollow like the home page rules. */
+  .principles {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 3px solid var(--ink);
+  }
+
+  .principles li {
+    display: grid;
+    grid-template-columns: clamp(64px, 10vw, 140px) minmax(0, 1fr);
+    gap: 24px;
+    padding: 22px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .p-num {
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(3.5rem, 8vw, 7rem);
+    line-height: 0.8;
+    color: transparent;
+    -webkit-text-stroke: 2px var(--oxide);
+  }
+
+  .principles h3 {
+    font-size: clamp(1.6rem, 2.8vw, 2.4rem);
+    margin-bottom: 10px;
+  }
+
+  .source {
+    margin-top: 14px;
+    font-size: 0.85rem;
+  }
+
+  /* Architecture: layers stacked like the rungs, each crate a cell. */
+  .arch {
+    border-top: 3px solid var(--ink);
+  }
+
+  .arch-row {
+    display: grid;
+    grid-template-columns: minmax(120px, 0.6fr) minmax(0, 3fr);
+    gap: 24px;
+    padding: 18px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .arch-layer {
+    font-size: clamp(1.4rem, 2.4vw, 2.2rem);
+    text-transform: uppercase;
+    color: var(--oxide);
+  }
+
+  .arch-row ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+
+  .arch-row li {
+    border: 2px solid var(--ink);
+    padding: 12px 14px;
+    display: grid;
+    gap: 4px;
+    background: var(--paper);
+  }
+
+  .arch-row code {
+    font-weight: 500;
+    font-size: 0.85rem;
+  }
+
+  .arch-row li span {
+    font-size: 0.92rem;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+
+  /* Decisions: the record id set large on the left, the record on the right. */
+  .decisions {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    counter-reset: d;
+  }
+
+  .decision {
+    display: grid;
+    grid-template-columns: minmax(140px, 0.5fr) minmax(0, 2fr);
+    gap: 24px 48px;
+    padding: 28px 0 32px;
+    border-top: 3px solid var(--ink);
+  }
+
+  .d-id {
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(2.8rem, 6vw, 5.5rem);
+    line-height: 0.85;
+    color: var(--oxide);
+    margin: 0;
+    position: sticky;
+    top: 96px;
+    align-self: start;
+  }
+
+  .d-body h3 {
+    font-size: clamp(1.7rem, 3vw, 2.6rem);
+    margin-bottom: 16px;
+  }
+
+  .d-body dl {
+    margin: 0;
+    display: grid;
+    gap: 12px;
+  }
+
+  .d-body dl div {
+    display: grid;
+    grid-template-columns: 8em minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .d-body dt {
+    font: 500 0.8rem var(--font-mono);
+    color: var(--ink-2);
+    padding-top: 0.3em;
+    text-transform: uppercase;
+  }
+
+  :global(:lang(ja)) .d-body dt,
+  :global(:lang(zh-Hans)) .d-body dt {
+    text-transform: none;
+    font-family: var(--font-text);
+  }
+
+  .d-body dd {
+    margin: 0;
+    max-width: 62ch;
+  }
+
+  .effect dd {
+    font-weight: 500;
+    border-left: 4px solid var(--brand);
+    padding-left: 12px;
+  }
+
+  .record {
+    display: inline-block;
+    margin-top: 16px;
+    font-size: 0.85rem;
+  }
+
+  /* Open questions: hollow squares, because they are not filled in yet. */
+  .open {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 3px solid var(--ink);
+  }
+
+  .open li {
+    position: relative;
+    padding: 16px 0 16px 36px;
+    border-bottom: 1px dashed var(--rule);
+    max-width: 80ch;
+  }
+
+  .open li::before {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1.45em;
+    width: 14px;
+    height: 14px;
+    border: 2px solid var(--oxide);
+  }
+
+  .media {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 32px;
+  }
+
+  .media figure {
+    margin: 0;
+  }
+
+  .media img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 2px solid var(--ink);
+  }
+
+  .media figcaption {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+
+  .media figcaption span {
+    font-size: 0.8rem;
+    color: var(--ink-2);
+  }
+
+  .sign {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 64px;
+  }
+
+  .sign :global(.sign-mark) {
+    width: clamp(96px, 14vw, 180px);
+    height: auto;
+    color: var(--ink);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    @supports (animation-timeline: view()) {
+      .arch-row li {
+        animation: slot linear both;
+        animation-timeline: view();
+        animation-range: entry 0% cover 25%;
+      }
+      @keyframes slot {
+        from {
+          transform: translateX(-24px);
+          opacity: 0;
+        }
+        to {
+          transform: none;
+          opacity: 1;
+        }
+      }
+    }
+  }
+
+  @media (max-width: 900px) {
+    .d-intro,
+    .split,
+    .decision,
+    .media {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .d-id {
+      position: static;
+    }
+    .arch-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 640px) {
+    .d-body dl div {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2px;
+    }
+  }
+</style>
