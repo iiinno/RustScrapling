@@ -308,22 +308,34 @@ pub struct BrowserClient {
     origin_tracker: tokio::task::JoinHandle<()>,
 }
 
-/// Apply the caller's post-load waits on the navigated page. Without any, a
-/// page whose main region is still empty is polled until its content appears
-/// (bounded), so a single-page app is read after it rendered (#38).
-///
-/// `after_solve` marks a page Chrome reached by solving a Cloudflare
-/// challenge. Such a page is often short by nature ("you passed"), and Chrome
-/// reports every request, so the wait also ends once the page has been still
-/// for [`SOLVED_PAGE_QUIET`]. Obscura reports idle before an app's data
-/// request lands (D-048), so its pages keep the full wait.
+mod content_wait;
+use content_wait::{page_activity_snapshot, ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS};
+
+/// Pure decision function for whether to keep waiting past the base 8 s window (#98).
+/// Always keeps the full base `CONTENT_WAIT_MS` window for Obscura (D-048), then extends
+/// up to `MAX_ACTIVE_CONTENT_WAIT_MS` only while timers, requests, or DOM activity remain.
+pub(crate) fn should_extend_wait(
+    elapsed: Duration,
+    pending_timers: u64,
+    in_flight: bool,
+    quiet: Duration,
+) -> bool {
+    if elapsed >= Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS) {
+        return false;
+    }
+    if elapsed < Duration::from_millis(CONTENT_WAIT_MS) {
+        return true;
+    }
+    pending_timers > 0 || in_flight || quiet < ACTIVE_EXTENSION_GRACE
+}
+
+/// Apply the caller's post-load waits on the navigated page.
 async fn wait_after_load(
     page: &BrowserPage,
     wait: &PageWait,
     after_solve: bool,
 ) -> Result<(), BrowserError> {
     if wait.network_idle {
-        // Best effort, as upstream: a page that never goes idle is still read.
         let _ = page
             .run_actions(
                 &[BrowserAction::WaitLoad {
@@ -334,7 +346,7 @@ async fn wait_after_load(
             )
             .await;
     } else if !wait.is_requested() {
-        let initial_text = main_text(page).await;
+        let initial = page_activity_snapshot(page).await;
         let is_interstitial = if after_solve {
             false
         } else {
@@ -343,37 +355,47 @@ async fn wait_after_load(
                 Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
             )
         };
-        if initial_text.is_none_or(|len| len < THIN_PAGE_TEXT) && !is_interstitial {
-            // Wait for the content itself rather than for the network: Obscura
-            // reports idle before an app's data request lands, and a page's
-            // navigation text alone made the whole body look rendered (note.com).
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
-            let mut stillness = if after_solve {
-                Some(Stillness::new(page, initial_text).await)
-            } else {
-                None
-            };
+        if initial.text.is_none_or(|len| len < THIN_PAGE_TEXT) && !is_interstitial {
+            let started = tokio::time::Instant::now();
+            let mut stillness = Stillness::new(page, initial.text).await;
+            let mut last_nodes = initial.nodes;
             let poll = if after_solve {
                 SOLVED_CONTENT_POLL
             } else {
                 CONTENT_POLL
             };
-            while tokio::time::Instant::now() < deadline {
-                sleep(poll).await;
-                if after_solve && page.is_main_navigating() {
-                    if let Some(stillness) = stillness.as_mut() {
-                        stillness.mark_active();
-                    }
-                    continue;
-                }
-                let text = main_text(page).await;
-                if text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
+            loop {
+                let elapsed = started.elapsed();
+                if elapsed >= Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS) {
                     break;
                 }
-                if let Some(stillness) = stillness.as_mut() {
-                    if stillness.still_for(text) >= SOLVED_PAGE_QUIET {
-                        break;
-                    }
+                sleep(poll).await;
+                if page.is_main_navigating() {
+                    stillness.mark_active();
+                    continue;
+                }
+                let snap = page_activity_snapshot(page).await;
+                if snap.text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
+                    break;
+                }
+                if snap.nodes != last_nodes {
+                    last_nodes = snap.nodes;
+                    stillness.mark_active();
+                }
+                if snap.pending_timers > 0 {
+                    stillness.mark_active();
+                }
+                let quiet = stillness.still_for(snap.text);
+                if after_solve && snap.pending_timers == 0 && quiet >= SOLVED_PAGE_QUIET {
+                    break;
+                }
+                if !should_extend_wait(
+                    started.elapsed(),
+                    snap.pending_timers,
+                    stillness.is_in_flight(),
+                    quiet,
+                ) {
+                    break;
                 }
             }
         }
@@ -400,13 +422,7 @@ async fn wait_after_load(
 
 /// Tracks how long a page has been still: no data-bearing request
 /// (`Document`/`XHR`/`Fetch`/`EventSource`), `Script`, or `Stylesheet` in
-/// flight, no navigation, and no change in the main text. Static subresources
-/// (`Image`/`Font`/`Ping`, completed `Stylesheet`s, and quick completed
-/// `Script`s) and empty telemetry responses (`204`/`205`/`304` or zero-length
-/// bodies such as `/g/collect` and `/cdn-cgi/rum`) do not reset the quiet
-/// clock. Any in-flight `Script` or `Stylesheet` pauses stillness while
-/// downloading, and a long-running non-empty `Script` resets the quiet clock
-/// once it completes so any XHR or DOM render it starts is observed.
+/// flight, no navigation, and no change in the main text.
 struct Stillness<'a> {
     events: tokio::sync::MutexGuard<'a, tokio::sync::broadcast::Receiver<CdpEvent>>,
     session_id: &'a str,
@@ -419,7 +435,6 @@ struct Stillness<'a> {
 impl<'a> Stillness<'a> {
     async fn new(page: &'a BrowserPage, initial_text: Option<u64>) -> Self {
         let mut events = page.events.lock().await;
-        // Events of the navigation and the solve are already accounted for.
         while events.try_recv().is_ok() {}
         let mut in_flight = if page.network_enabled {
             page.wait_network_caught_up(Duration::from_millis(50)).await;
@@ -442,14 +457,15 @@ impl<'a> Stillness<'a> {
         }
     }
 
+    fn is_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     fn mark_active(&mut self) {
         self.quiet = Duration::ZERO;
         self.last_tick = tokio::time::Instant::now();
     }
 
-    /// How long the page has been still, given the main text just measured.
-    /// `None` means `main_text` could not be read (e.g. execution context torn
-    /// down during navigation) and is treated as active rather than rendered.
     fn still_for(&mut self, text: Option<u64>) -> Duration {
         let mut moved = match text {
             Some(len) => {
@@ -518,7 +534,6 @@ impl<'a> Stillness<'a> {
                     }
                 }
                 Ok(_) => {}
-                // Missed events may have started a request: not still.
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => moved = true,
                 Err(_) => break,
             }
@@ -542,22 +557,6 @@ impl<'a> Stillness<'a> {
         }
         self.quiet
     }
-}
-
-/// Rendered text length of the page's main region (`<main>` or
-/// `role=main`), or of the body when it has none. Navigation and footers sit
-/// outside `<main>`, so an app still loading its content reads as thin.
-async fn main_text(page: &BrowserPage) -> Option<u64> {
-    page.evaluate(
-        "(() => { const m = document.querySelector('main, [role=main]'); \
-         const t = (m || document.body || {}).innerText || ''; \
-         return t.replace(/\\s+/g, '').length; })()",
-    )
-    .await
-    .ok()?
-    // Obscura answers numbers as floats (`1505.0`), Chrome as integers.
-    .as_f64()
-    .map(|length| length as u64)
 }
 
 impl BrowserClient {
@@ -902,6 +901,7 @@ impl BrowserClient {
             network,
             network_feed,
             network_enabled: capture_network,
+            activity_probe_installed: std::sync::atomic::AtomicBool::new(false),
             monitor,
             _monitor_guard: monitor_guard,
             child_overrides: std::sync::Mutex::new(None),
@@ -998,7 +998,6 @@ impl BrowserClient {
             .as_str()
             .map(str::to_owned))
     }
-
     async fn ensure_default_page<'a>(
         &self,
         page: &'a mut tokio::sync::MutexGuard<'_, Option<BrowserPage>>,
@@ -1014,7 +1013,6 @@ impl BrowserClient {
         }
         Ok(page.as_ref().expect("initialized above"))
     }
-
     /// Open and configure the reusable default tab ahead of the first
     /// navigation, so a warm daemon avoids tab creation and UA/viewport setup
     /// on the request critical path (D-059). Idempotent once initialized.
@@ -1049,6 +1047,7 @@ impl BrowserClient {
         }
         tab.set_max_recorded_requests(options.max_recorded_requests)
             .await?;
+        content_wait::ensure_activity_probe(tab, self.owned_child.is_some(), &options.wait).await;
         tab.navigate_with_options(
             url,
             options.navigation_timeout,
@@ -1619,6 +1618,7 @@ pub struct BrowserPage {
     network: Arc<Mutex<NetworkCapture>>,
     network_feed: Option<NetworkFeed>,
     network_enabled: bool,
+    activity_probe_installed: std::sync::atomic::AtomicBool,
 }
 
 /// The task that records this page's network events as they arrive.
