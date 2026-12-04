@@ -20,6 +20,7 @@ on:
       - scripts/install.sh
       - scripts/install.ps1
       - scripts/release_smoke.sh
+      - scripts/third_party_licenses.py
       - crates/rustscrapling-cli/src/install.rs
       - crates/rustscrapling-cli/src/install/**
 

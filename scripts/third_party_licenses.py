@@ -119,6 +119,7 @@ def main() -> int:
         lines.append(f"## {expression}")
         lines.append("")
         lines.extend(entry + "\n" for entry in sections[expression])
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text("\n".join(lines), encoding="utf-8")
     if missing:
         print("crates without a license file (standard text applies):", file=sys.stderr)
