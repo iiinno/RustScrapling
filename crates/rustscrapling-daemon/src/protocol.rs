@@ -60,6 +60,12 @@ pub struct FetchResult {
     pub protocol: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitBreakInfo {
+    pub enabled: bool,
+    pub profile: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
@@ -73,6 +79,10 @@ pub struct Status {
     /// older daemon's answer, which is read as `false`.
     #[serde(default)]
     pub public_only: bool,
+    /// LimitBreak mode and selected profile (D-060). Absent from an older
+    /// daemon's answer, which is read as disabled.
+    #[serde(default)]
+    pub limitbreak: LimitBreakInfo,
     /// Number of idle browsers closed to reclaim memory (#109).
     #[serde(default)]
     pub browsers_closed_idle: u64,

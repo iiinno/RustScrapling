@@ -3,7 +3,7 @@ use crate::persistence::{
 };
 use crate::protocol::{
     DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    NetworkRecord, Status,
+    LimitBreakInfo, NetworkRecord, Status,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -61,6 +61,8 @@ pub struct DaemonConfig {
     /// [`Status`], so a client under the same policy never hands its request
     /// to a daemon without it.
     pub public_only: bool,
+    /// LimitBreak mode and selected profile reported in [`Status`] (D-060).
+    pub limitbreak: LimitBreakInfo,
 }
 
 impl Default for DaemonConfig {
@@ -79,6 +81,7 @@ impl Default for DaemonConfig {
             // total budget, and stops waiting when that runs out.
             request_timeout: Duration::from_secs(30),
             public_only: false,
+            limitbreak: LimitBreakInfo::default(),
         }
     }
 }
@@ -499,6 +502,7 @@ impl Shared {
             cache_entries: self.cache.lock().await.len(),
             learned_sites: self.active_learned_sites().await,
             public_only: self.config.public_only,
+            limitbreak: self.config.limitbreak.clone(),
             browsers_closed_idle,
             browser_idle_relaunches,
         }
@@ -746,7 +750,8 @@ impl DaemonServer {
     pub fn state_file(&self) -> &Path {
         &self.state_file
     }
-    /// True when persisted learning has a non-expired Cloudflare Chrome host (D-059).
+    /// Whether the restored daemon learning state contains at least one
+    /// non-expired host that needed Chrome for Cloudflare (D-041, D-059).
     pub fn has_cloudflare_chrome_hosts(&self) -> bool {
         self.has_cloudflare_chrome_hosts
     }
