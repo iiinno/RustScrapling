@@ -617,3 +617,65 @@ async fn only_a_cloudflare_challenge_opens_a_headed_window() {
         [false, true]
     );
 }
+
+struct ThinScriptedBrowser {
+    calls: Arc<AtomicUsize>,
+}
+
+impl BrowserBackend for ThinScriptedBrowser {
+    fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchResponse {
+                status: 200,
+                final_url: url.into(),
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<html><body><header><h1>Quotes to Scrape</h1></header>                        <main><p>Loading quotes...</p></main>                        <script>setTimeout(render, 10000);</script></body></html>"
+                    .to_vec(),
+                tier: FetchTier::Browser,
+                protocol: Some("CDP".into()),
+                clearance: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_scripted_browser_page_that_stays_thin_returns_typed_thin_error() {
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(
+        ThinScriptedBrowser {
+            calls: Arc::clone(&calls),
+        },
+    ));
+    let error = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect_err(
+            "a scripted page that stays thin after browser render must not be a fake success",
+        );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(error.kind, FetchErrorKind::ThinContent);
+    assert_eq!(error.kind.as_str(), "thin");
+    assert_eq!(
+        fetcher.learned_tier(&fixture.url).await,
+        None,
+        "a thin browser failure must not poison the learned tier"
+    );
+}
+
+#[test]
+fn a_short_static_browser_page_without_scripts_remains_success() {
+    let defect = rustscrapling_fetch::content_defect(
+        200,
+        &[("content-type".into(), "text/html; charset=utf-8".into())],
+        b"<html><body><h1>You bypassed the challenge</h1></body></html>",
+        FetchTier::Browser,
+        "https://example.test/cleared",
+    );
+    assert!(
+        defect.is_none(),
+        "static short browser page should remain valid: {defect:?}"
+    );
+}

@@ -78,6 +78,16 @@ async fn serve(app_hits: Arc<AtomicUsize>) -> String {
                          </script></body></html>"
                             .to_owned(),
                     ),
+                    "/delayed10s" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "text/html",
+                            format!(
+                                "<html><body><header><h1>Quotes to Scrape</h1></header>                                 <main id=root>Loading quotes...</main><script>                                 setTimeout(()=>{{document.getElementById('root').textContent={:?};}},10000);                                 </script></body></html>",
+                                "Delayed quote rendered after ten seconds. ".repeat(10)
+                            ),
+                        )
+                    }
                     _ => ("text/plain", String::new()),
                 };
                 let response = format!(
@@ -191,6 +201,28 @@ async fn a_page_that_only_loads_turnstile_is_still_waited_for() {
         "{}",
         response.body
     );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    browser.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an explicitly configured Chrome for Testing binary"]
+async fn a_ten_second_delayed_js_page_is_waited_for_via_timer_activity() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let base = serve(Arc::clone(&hits)).await;
+    let browser = chrome().await;
+    let response = browser
+        .get(&format!("{base}/delayed10s"), BrowserGetOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        response
+            .body
+            .contains("Delayed quote rendered after ten seconds."),
+        "{}",
+        response.body
+    );
+    assert_eq!(response.status, Some(200));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     browser.shutdown().await.unwrap();
 }

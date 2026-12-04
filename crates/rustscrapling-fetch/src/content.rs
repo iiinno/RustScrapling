@@ -180,7 +180,7 @@ impl<'a> ContentInput<'a> {
         if !html && source.trim().is_empty() {
             return Some(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
         }
-        None
+        self.thin_scripted_browser_defect(html, &source)
     }
 
     fn empty_or_renderable(&self, source: &str) -> FetchError {
@@ -490,6 +490,74 @@ fn skip_tag(bytes: &[u8]) -> usize {
         index += 1;
     }
     bytes.len()
+}
+
+/// Minimum extracted main text for a scripted browser-rendered page (#98).
+const MIN_BROWSER_SCRIPTED_TEXT: usize = 120;
+
+impl<'a> ContentInput<'a> {
+    /// A scripted page that was already rendered by a browser but still
+    /// shows an unrendered loading shell under [`MIN_BROWSER_SCRIPTED_TEXT`]
+    /// characters is a typed `thin` failure rather than a fake success (#98).
+    fn thin_scripted_browser_defect(&self, html: bool, source: &str) -> Option<FetchError> {
+        if !(html
+            && self.browser_dom()
+            && has_executable_script(source)
+            && is_unrendered_loading_shell(source))
+        {
+            return None;
+        }
+        let main_chars = extract(
+            source,
+            ExtractOptions {
+                page_url: Some(self.url),
+                query: None,
+                content_language: self.header("content-language"),
+            },
+        )
+        .map(|page| page.stats.page_chars)
+        .unwrap_or_else(|_| content_text_len(source));
+        if main_chars < MIN_BROWSER_SCRIPTED_TEXT {
+            Some(self.failure(
+                FetchErrorKind::ThinContent,
+                "Browser rendered page remained too thin after waiting for scripts",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether a thin browser-rendered HTML document still carries an unrendered
+/// loading placeholder, spinner, or busy indicator (#98).
+fn is_unrendered_loading_shell(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let has_loading_attr = lower.contains("aria-busy=\"true\"")
+        || lower.contains("aria-busy='true'")
+        || lower.contains("role=\"progressbar\"")
+        || lower.contains("role='progressbar'")
+        || lower.contains("class=\"spinner\"")
+        || lower.contains("class=\"loading\"")
+        || lower.contains("class=\"skeleton\"");
+    if has_loading_attr {
+        return true;
+    }
+    let body = match lower.find("<body") {
+        Some(idx) => &lower[idx..],
+        None => &lower,
+    };
+    [
+        "loading...",
+        "loading\u{2026}",
+        "loading quotes",
+        "loading the application",
+        "now loading",
+        "please wait",
+        "読み込み中",
+        "読込中",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker))
 }
 
 #[cfg(test)]

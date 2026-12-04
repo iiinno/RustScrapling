@@ -34,7 +34,9 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::Dns => "Check DNS and hostname",
                     FetchErrorKind::Blocked => "Respect source access restrictions",
                     FetchErrorKind::BrowserUnavailable => "Configure a compatible browser",
-                    FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
+                    FetchErrorKind::Empty
+                    | FetchErrorKind::NeedsRendering
+                    | FetchErrorKind::ThinContent => {
                         "Use a browser tier or inspect the source content"
                     }
                     FetchErrorKind::DecodeFailed => "Inspect the declared charset",
