@@ -9,6 +9,12 @@
   - Mono: IBM Plex Mono, only for commands and measured values, never headings.
   - Motif: the ladder rail. A thick oxide rule on the left edge with rungs,
     because the product's core idea is the HTTP to browser to Chrome ladder.
+  - Languages: Latin stays in Big Shoulders; Japanese and Chinese fall back
+    to IBM Plex Sans JP and Noto Sans SC, set smaller and looser because CJK
+    glyphs fill the whole em box.
+  - Motion: the rail carries a notch that tracks scroll position, and section
+    titles are cut in like a stencil as they enter. Both are scroll-linked,
+    so they never move on their own, and both switch off with reduced motion.
   - Radius 2px on controls, 0 on panels: machined edges, not pills.
   - No shadows: elevation is shown by rules and contrast, like a printed report.
 */
@@ -23,8 +29,8 @@
   --oxide: #a33a12;
   --oxide-ink: #ece7dc;
   --hollow: #a33a12;
-  --font-display: "Big Shoulders Display", "Arial Narrow", sans-serif;
-  --font-text: "IBM Plex Sans", system-ui, sans-serif;
+  --font-display: "Big Shoulders Display", "IBM Plex Sans JP", "Noto Sans SC", "Arial Narrow", sans-serif;
+  --font-text: "IBM Plex Sans", "IBM Plex Sans JP", "Noto Sans SC", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
   --rail: clamp(10px, 1.6vw, 18px);
   --gutter: clamp(16px, 4vw, 56px);
@@ -90,6 +96,54 @@ body::before {
   pointer-events: none;
 }
 
+/* The notch: a paper-coloured rung that rides the rail as the page scrolls. */
+@supports (animation-timeline: scroll()) {
+  @media (prefers-reduced-motion: no-preference) {
+    body::after {
+      content: "";
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: var(--rail);
+      height: 10px;
+      background: var(--paper);
+      z-index: 2;
+      pointer-events: none;
+      animation: notch linear both;
+      animation-timeline: scroll(root);
+    }
+    @keyframes notch {
+      from {
+        transform: translateY(64px);
+      }
+      to {
+        transform: translateY(calc(100vh - 10px));
+      }
+    }
+  }
+}
+
+/* Stencil cut: section titles are revealed top to bottom as they enter. */
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .reveal {
+      animation: stencil linear both;
+      animation-timeline: view();
+      animation-range: entry 5% cover 28%;
+    }
+    @keyframes stencil {
+      from {
+        clip-path: inset(0 0 100% 0);
+        transform: translateY(0.25em);
+      }
+      to {
+        clip-path: inset(0 0 -0.2em 0);
+        transform: none;
+      }
+    }
+  }
+}
+
 a {
   color: inherit;
   text-decoration-thickness: 1px;
@@ -136,6 +190,28 @@ h3 {
   line-height: 0.9;
   margin: 0;
   text-wrap: balance;
+}
+
+:lang(ja) h1,
+:lang(ja) h2,
+:lang(ja) h3,
+:lang(zh-Hans) h1,
+:lang(zh-Hans) h2,
+:lang(zh-Hans) h3 {
+  font-weight: 700;
+  line-height: 1.18;
+  letter-spacing: -0.01em;
+}
+
+:lang(ja) {
+  word-break: auto-phrase;
+  line-break: strict;
+}
+
+:lang(ja) p,
+:lang(zh-Hans) p {
+  line-height: 1.85;
+  max-width: 40em;
 }
 
 p {

@@ -93,6 +93,7 @@ const trials = usable.map((r) => [
   VERDICTS.indexOf(r.verdict),
   round(r.elapsed_s, 3),
   Math.round(r.peak_rss_mb),
+  r.tier === "http" ? 0 : r.tier === "browser" ? 1 : -1,
 ]);
 
 const tierOf = (tool) => {

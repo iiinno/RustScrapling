@@ -7,19 +7,23 @@ import "@fontsource/ibm-plex-sans/700";
 import "@fontsource/ibm-plex-mono/400";
 import "@fontsource/ibm-plex-mono/500";
 import "../styles/global.css";
+import { DICT, HTML_LANG, LANGS, LANG_NAME, pathFor, type Lang } from "../i18n";
 
 interface Props {
   title: string;
   description: string;
   current: "home" | "report";
+  lang: Lang;
 }
-const { title, description, current } = Astro.props;
+const { title, description, current, lang } = Astro.props;
 const base = import.meta.env.BASE_URL;
 const repo = "https://github.com/iiinno/RustScrapling";
+const t = DICT[lang];
+const site = Astro.site ? Astro.site.origin : "";
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang={HTML_LANG[lang]}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -27,6 +31,8 @@ const repo = "https://github.com/iiinno/RustScrapling";
     <meta name="description" content={description} />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href={`${base}favicon.svg`} />
+    {LANGS.map((l) => <link rel="alternate" hreflang={HTML_LANG[l]} href={`${site}${pathFor(base, l, current)}`} />)}
+    <link rel="alternate" hreflang="x-default" href={`${site}${pathFor(base, "en", current)}`} />
     <script is:inline>
       // Apply a saved theme before first paint. Storage can be unavailable
       // (private windows, blocked site data); the page then follows the OS.
@@ -37,19 +43,42 @@ const repo = "https://github.com/iiinno/RustScrapling";
     </script>
   </head>
   <body>
-    <a class="skip" href="#main">Skip to content</a>
+    <a class="skip" href="#main">{t.nav.skip}</a>
     <header class="masthead wrap">
-      <a class="mark" href={base} aria-label="RustScrapling home">RustScrapling</a>
+      <a class="mark" href={pathFor(base, lang, "home")}>RustScrapling</a>
       <nav aria-label="Site">
         <ul>
-          <li><a href={base} aria-current={current === "home" ? "page" : undefined}>Overview</a></li>
+          <li><a href={pathFor(base, lang, "home")} aria-current={current === "home" ? "page" : undefined}>{t.nav.home}</a></li>
           <li>
-            <a href={`${base}report/`} aria-current={current === "report" ? "page" : undefined}>Technical report</a>
+            <a href={pathFor(base, lang, "report")} aria-current={current === "report" ? "page" : undefined}>{t.nav.report}</a>
           </li>
-          <li><a href={repo}>GitHub</a></li>
+          <li><a href={repo}>{t.nav.github}</a></li>
         </ul>
       </nav>
-      <button class="theme" type="button" aria-label="Switch colour theme" data-theme-toggle>
+      <ul class="langs" aria-label={t.nav.lang}>
+        {
+          LANGS.map((l) => (
+            <li>
+              <a
+                href={pathFor(base, l, current)}
+                hreflang={HTML_LANG[l]}
+                lang={HTML_LANG[l]}
+                aria-current={l === lang ? "true" : undefined}
+              >
+                {LANG_NAME[l]}
+              </a>
+            </li>
+          ))
+        }
+      </ul>
+      <button
+        class="theme"
+        type="button"
+        data-theme-toggle
+        data-to-dark={t.theme.toDark}
+        data-to-light={t.theme.toLight}
+        aria-label={t.theme.toDark}
+      >
         <span aria-hidden="true" class="theme-glyph"></span>
         <span class="theme-text">Theme</span>
       </button>
@@ -60,11 +89,8 @@ const repo = "https://github.com/iiinno/RustScrapling";
     </main>
 
     <footer class="colophon wrap">
-      <p>
-        RustScrapling is BSD-3-Clause. It reimplements
-        <a href="https://github.com/D4Vinci/Scrapling">Scrapling</a> by Karim Shoair (BSD-3-Clause), pinned to v0.5. Obscura
-        and Chrome for Testing are separate projects under their own licenses.
-      </p>
+      <p>{t.footer}</p>
+      <p class="mono"><a href="https://github.com/D4Vinci/Scrapling">github.com/D4Vinci/Scrapling</a></p>
       <p class="mono">
         <a href={repo}>github.com/iiinno/RustScrapling</a>
       </p>
@@ -78,7 +104,7 @@ const repo = "https://github.com/iiinno/RustScrapling";
       const label = () => {
         if (!button) return;
         const next = current() === "dark" ? "light" : "dark";
-        button.setAttribute("aria-label", `Switch to ${next} theme`);
+        button.setAttribute("aria-label", (next === "dark" ? button.dataset.toDark : button.dataset.toLight) ?? "");
         button.querySelector(".theme-text")!.textContent = next === "dark" ? "Dark" : "Light";
       };
       label();
@@ -145,6 +171,39 @@ const repo = "https://github.com/iiinno/RustScrapling";
     box-shadow: inset 0 -3px 0 var(--ink);
   }
 
+  .langs {
+    display: flex;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+  }
+
+  .langs a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 42px;
+    padding: 0 10px;
+    font: 500 0.8rem var(--font-mono);
+    text-decoration: none;
+    color: var(--ink-2);
+  }
+
+  .langs li + li a {
+    border-left: 1px solid var(--rule);
+  }
+
+  .langs a:hover {
+    color: var(--ink);
+    box-shadow: inset 0 -3px 0 var(--ink);
+  }
+
+  .langs a[aria-current="true"] {
+    color: var(--oxide-ink);
+    background: var(--oxide);
+  }
+
   .theme {
     display: inline-flex;
     align-items: center;
@@ -200,6 +259,12 @@ const repo = "https://github.com/iiinno/RustScrapling";
     }
     .theme-text {
       display: none;
+    }
+    .langs {
+      margin-right: 8px;
+    }
+    .langs a {
+      padding: 0 8px;
     }
   }
 </style>

@@ -13,7 +13,14 @@ type Copy = "idle" | "copied" | "failed";
 
 // Tabs follow the ARIA tabs pattern: arrow keys move between routes, and the
 // copy button reports success or failure, so it is never a silent control.
-export default function Install({ routes }: { routes: Route[] }) {
+export interface InstallLabels {
+  tablist: string;
+  copy: string;
+  copied: string;
+  failed: string;
+}
+
+export default function Install({ routes, labels }: { routes: Route[]; labels: InstallLabels }) {
   const [active, setActive] = useState(0);
   const [copy, setCopy] = useState<Copy>("idle");
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -45,7 +52,7 @@ export default function Install({ routes }: { routes: Route[] }) {
 
   return (
     <div className="install">
-      <div className="install-tabs" role="tablist" aria-label="Install route">
+      <div className="install-tabs" role="tablist" aria-label={labels.tablist}>
         {routes.map((r, i) => (
           <button
             key={r.id}
@@ -72,11 +79,11 @@ export default function Install({ routes }: { routes: Route[] }) {
         </pre>
         <div className="install-actions">
           <button type="button" className="button" onClick={onCopy}>
-            Copy command
+            {labels.copy}
           </button>
           <span className="install-feedback" role="status">
-            {copy === "copied" && "Copied to the clipboard."}
-            {copy === "failed" && "The browser blocked the clipboard. Select the command and copy it by hand."}
+            {copy === "copied" && labels.copied}
+            {copy === "failed" && labels.failed}
           </span>
         </div>
         <p className="install-note">{route.note}</p>

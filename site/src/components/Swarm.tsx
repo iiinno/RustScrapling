@@ -1,7 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./Swarm.css";
 
-type Trial = [tool: number, url: number, verdict: number, seconds: number, rss: number];
+type Trial = [tool: number, url: number, verdict: number, seconds: number, rss: number, tier?: number];
+
+export interface SwarmLabels {
+  pages: string;
+  measure: string;
+  all: string;
+  time: string;
+  memory: string;
+  ok: string;
+  fail: string;
+  timeAxis: string;
+  memAxis: string;
+  empty: string;
+  aria: string;
+}
 
 interface Props {
   tools: { id: string; name: string; variant: string; all: { ok: number; n: number } }[];
@@ -9,12 +23,13 @@ interface Props {
   verdicts: string[];
   categories: Record<string, string>;
   trials: Trial[];
+  labels: SwarmLabels;
 }
 
 type Metric = "time" | "memory";
-const AXES: Record<Metric, { min: number; max: number; ticks: number[]; unit: string; label: string }> = {
-  time: { min: 0.05, max: 32, ticks: [0.1, 0.3, 1, 3, 10, 30], unit: "s", label: "Seconds per fetch (log scale)" },
-  memory: { min: 20, max: 2500, ticks: [30, 100, 300, 1000, 2000], unit: "MB", label: "Peak memory, MB (log scale)" },
+const AXES: Record<Metric, { min: number; max: number; ticks: number[]; unit: string }> = {
+  time: { min: 0.05, max: 32, ticks: [0.1, 0.3, 1, 3, 10, 30], unit: "s" },
+  memory: { min: 20, max: 2500, ticks: [30, 100, 300, 1000, 2000], unit: "MB" },
 };
 
 // Deterministic jitter so the swarm does not reshuffle between renders.
@@ -25,7 +40,7 @@ const jitter = (i: number) => {
 
 // Purpose: show every trial instead of a single average, so a fast failure
 // cannot hide behind a median and the spread of each tool is visible.
-export default function Swarm({ tools, urls, verdicts, categories, trials }: Props) {
+export default function Swarm({ tools, urls, verdicts, categories, trials, labels }: Props) {
   const [category, setCategory] = useState<string>("all");
   const [metric, setMetric] = useState<Metric>("time");
   const [hover, setHover] = useState<{ t: Trial; x: number; y: number } | null>(null);
@@ -64,7 +79,7 @@ export default function Swarm({ tools, urls, verdicts, categories, trials }: Pro
     <div className="swarm">
       <div className="swarm-controls">
         <fieldset>
-          <legend>Pages</legend>
+          <legend>{labels.pages}</legend>
           {["all", ...Object.keys(categories)].map((c) => (
             <button
               key={c}
@@ -72,28 +87,28 @@ export default function Swarm({ tools, urls, verdicts, categories, trials }: Pro
               aria-pressed={category === c}
               onClick={() => setCategory(c)}
             >
-              {c === "all" ? "All 39 URLs" : `${c}. ${categories[c]}`}
+              {c === "all" ? labels.all : `${c}. ${categories[c]}`}
             </button>
           ))}
         </fieldset>
         <fieldset>
-          <legend>Measure</legend>
+          <legend>{labels.measure}</legend>
           {(["time", "memory"] as Metric[]).map((m) => (
             <button key={m} type="button" aria-pressed={metric === m} onClick={() => setMetric(m)}>
-              {m === "time" ? "Time" : "Memory"}
+              {m === "time" ? labels.time : labels.memory}
             </button>
           ))}
         </fieldset>
       </div>
 
       <p className="swarm-legend">
-        <span className="dot ok" aria-hidden="true" /> success
-        <span className="dot fail" aria-hidden="true" /> failure (block, empty, timeout and so on)
-        <span className="swarm-axis-label">{axis.label}</span>
+        <span className="dot ok" aria-hidden="true" /> {labels.ok}
+        <span className="dot fail" aria-hidden="true" /> {labels.fail}
+        <span className="swarm-axis-label">{metric === "time" ? labels.timeAxis : labels.memAxis}</span>
       </p>
 
       {shown.length === 0 ? (
-        <p className="swarm-empty">No trials match this filter.</p>
+        <p className="swarm-empty">{labels.empty}</p>
       ) : (
         <div className="swarm-grid" ref={grid}>
           {tools.map((tool, i) => {
@@ -113,7 +128,7 @@ export default function Swarm({ tools, urls, verdicts, categories, trials }: Pro
                     width={width}
                     height={rowH}
                     role="img"
-                    aria-label={`${tool.name} ${tool.variant}: ${counts[i].ok} of ${counts[i].n} trials succeeded`}
+                    aria-label={labels.aria.replace("{name}", `${tool.name} ${tool.variant}`).replace("{ok}", String(counts[i].ok)).replace("{n}", String(counts[i].n))}
                     onMouseLeave={() => setHover(null)}
                   >
                     <line x1={pad} x2={width - pad} y1={rowH / 2} y2={rowH / 2} className="swarm-base" />

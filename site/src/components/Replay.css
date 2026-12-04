@@ -1,0 +1,108 @@
+.replay {
+  margin: 0;
+  border-top: 3px solid var(--ink);
+  border-bottom: 1px solid var(--rule);
+  padding: 12px 0 10px;
+}
+
+.replay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.replay-title {
+  font-size: 0.8rem;
+  color: var(--ink-2);
+  text-transform: lowercase;
+}
+
+.replay-toggle {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.8rem;
+}
+
+.replay-toggle:hover {
+  border-color: var(--ink);
+}
+
+.replay-body {
+  position: relative;
+  height: clamp(200px, 26vw, 300px);
+}
+
+.replay-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.replay-lanes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.replay-lanes li {
+  position: absolute;
+  left: 0;
+  right: 0;
+  transform: translateY(-100%);
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+}
+
+.replay-lanes li[data-lane="0"] { top: calc(20% - 6px); }
+.replay-lanes li[data-lane="1"] { top: calc(52% - 6px); }
+.replay-lanes li[data-lane="2"] { top: calc(84% - 6px); }
+
+.replay-lane-name {
+  font: 700 clamp(0.95rem, 0.8rem + 0.5vw, 1.3rem) var(--font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding-left: 2%;
+}
+
+.replay-count {
+  font: 900 clamp(2rem, 1.4rem + 2.6vw, 4rem) / 0.8 var(--font-display);
+  font-variant-numeric: tabular-nums;
+  min-width: 2.2ch;
+  text-align: right;
+  transform: translateY(calc(50% + 6px));
+}
+
+.replay-lanes li[data-lane="1"] .replay-count,
+.replay-lanes li[data-lane="2"] .replay-count,
+.replay-lanes li[data-lane="2"] .replay-lane-name {
+  color: var(--oxide);
+}
+
+.replay-ticker {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 6px 0 0;
+  max-width: none;
+  font-size: 0.8rem;
+  color: var(--ink-2);
+  min-height: 1.6em;
+}
+
+.replay-ticker b {
+  color: var(--oxide);
+  font-weight: 500;
+}
+
+.replay-lanes li[data-lane="2"] .replay-lane-name {
+  padding-left: 48%;
+}
