@@ -1,9 +1,11 @@
 name: Release
 
-# A version tag (v0.1.0, ...) builds the locked Linux binary, runs the release
-# smoke test, and attaches the archive, SBOM, third-party licenses and
-# SHA256SUMS to a *draft* GitHub release. The owner reviews and publishes the
-# draft by hand; nothing is published automatically.
+# A version tag (v0.1.0, ...) builds the locked Linux and Windows binaries,
+# runs the release smoke tests, installs the packaged archives with
+# scripts/install.sh and scripts/install.ps1, and attaches the archives, SBOM
+# and SHA256SUMS to a *draft* GitHub release. The owner reviews and publishes
+# the draft by hand; nothing is published automatically. A pull request that
+# touches the release tooling runs everything except the draft.
 on:
   push:
     tags: ["v*"]
@@ -12,35 +14,65 @@ on:
       tag:
         description: "Existing tag to (re)build, for example v0.1.0"
         required: true
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/install.ps1
+      - scripts/release_smoke.sh
+      - crates/rustscrapling-cli/src/install.rs
+      - crates/rustscrapling-cli/src/install/**
 
 permissions:
   contents: read
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
 jobs:
-  release:
-    name: Build and draft the release
+  prepare:
+    name: Check the tag
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: write
-    env:
-      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ env.REF }}
           persist-credentials: false
       - name: Check that the tag matches the crate version
+        id: tag
+        env:
+          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/rustscrapling-cli/Cargo.toml | head -1)
-          if [ "v$version" != "$TAG" ]; then
-            echo "tag $TAG does not match rustscrapling-cli version $version" >&2
+          # A pull request has no tag: rehearse with the crate version.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            REQUESTED="v$version"
+          fi
+          if [ "v$version" != "$REQUESTED" ]; then
+            echo "tag $REQUESTED does not match rustscrapling-cli version $version" >&2
             exit 1
           fi
+          echo "tag=$REQUESTED" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Build the Linux archive
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
       - name: Install native dependencies
         run: |
           sudo apt-get update
@@ -59,20 +91,216 @@ jobs:
       - name: Package
         run: |
           name="rustscrapling-${TAG}-x86_64-unknown-linux-gnu"
-          stage="target/dist/$name"
-          mkdir -p "$stage"
+          stage="target/dist-stage/$name"
+          mkdir -p "$stage" target/dist
           cp target/release-smoke/rustscrapling "$stage/"
           cp LICENSE NOTICE README.md CHANGELOG.md "$stage/"
           cp -r licenses "$stage/licenses"
           cp target/release-smoke/THIRD_PARTY_LICENSES.md target/release-smoke/SBOM.cdx.json \
             target/release-smoke/manifest.json "$stage/"
-          tar -C target/dist --owner=0 --group=0 --numeric-owner --sort=name \
+          tar -C target/dist-stage --owner=0 --group=0 --numeric-owner --sort=name \
             --mtime="@$(git log -1 --format=%ct)" -czf "target/dist/$name.tar.gz" "$name"
           cp target/release-smoke/SBOM.cdx.json target/dist/
-          (cd target/dist && sha256sum "$name.tar.gz" SBOM.cdx.json > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: target/dist/
+          if-no-files-found: error
+
+  windows:
+    name: Build the Windows archive
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VCPKGRS_TRIPLET: x64-windows-static-md
+      VCPKG_ROOT: C:\vcpkg
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - name: Install libxml2 (static), NASM and CMake
+        run: |
+          vcpkg install libxml2:x64-windows-static-md
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build locked release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Smoke test
+        run: |
+          .\target\release\rustscrapling.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with $LASTEXITCODE" }
+          .\target\release\rustscrapling.exe install --dry-run --dir target\release-smoke\browsers
+          if ($LASTEXITCODE -ne 0) { throw "install --dry-run failed with $LASTEXITCODE" }
+      - name: Third-party licenses
+        shell: bash
+        run: |
+          python scripts/third_party_licenses.py --target x86_64-pc-windows-msvc \
+            --out target/release-smoke/THIRD_PARTY_LICENSES.md
+      - name: Package
+        shell: bash
+        run: |
+          name="rustscrapling-${TAG}-x86_64-pc-windows-msvc"
+          stage="target/dist-stage/$name"
+          mkdir -p "$stage" target/dist
+          cp target/release/rustscrapling.exe LICENSE NOTICE README.md CHANGELOG.md "$stage/"
+          cp -r licenses "$stage/licenses"
+          cp target/release-smoke/THIRD_PARTY_LICENSES.md "$stage/"
+          (cd target/dist-stage && python -m zipfile -c "../dist/$name.zip" "$name")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: target/dist/
+          if-no-files-found: error
+
+  checksums:
+    name: Checksum all assets
+    needs: [prepare, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum "rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "rustscrapling-${TAG}-x86_64-pc-windows-msvc.zip" SBOM.cdx.json > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  install-linux:
+    name: Install with install.sh
+    needs: [prepare, checksums]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+      - name: Install the runtime library
+        run: sudo apt-get update && sudo apt-get install -y libxml2
+      - name: Install from a local copy of the release, then render a page
+        run: |
+          releases="$RUNNER_TEMP/releases"
+          mkdir -p "$releases/latest/download" "$releases/download/$TAG" "$RUNNER_TEMP/site"
+          cp dist/* "$releases/latest/download/"
+          cp dist/* "$releases/download/$TAG/"
+          python3 -m http.server 8760 --bind 127.0.0.1 --directory "$releases" &
+          python3 -m http.server 8761 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
+          printf '<html><body><main><h1>Install E2E</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered-by-js"</script></main></body></html>' > "$RUNNER_TEMP/site/index.html"
+          sleep 2
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          RUSTSCRAPLING_RELEASE_BASE_URL=http://127.0.0.1:8760 sh scripts/install.sh
+          # No --obscura-path: the installed Obscura has to be found by itself.
+          out="$(env -u RUSTSCRAPLING_OBSCURA_PATH timeout 120 "$HOME/.local/bin/rustscrapling" fetch http://127.0.0.1:8761/ --format json)"
+          echo "$out"
+          echo "$out" | grep -q 'rendered-by-js'
+          # A tampered archive installs nothing.
+          printf 'x' >> "$releases/latest/download/rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          cp "$releases/latest/download/"*.tar.gz "$releases/download/$TAG/"
+          if RUSTSCRAPLING_RELEASE_BASE_URL=http://127.0.0.1:8760 RUSTSCRAPLING_INSTALL_DIR="$RUNNER_TEMP/tampered" sh scripts/install.sh; then
+            echo "a tampered archive was installed" >&2
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/tampered/rustscrapling"
+
+  install-windows:
+    name: Install with install.ps1
+    needs: [prepare, checksums]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+      - name: Install from a local copy of the release, then render a page
+        # Windows PowerShell 5.1, which a fresh Windows has.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releases = Join-Path $env:RUNNER_TEMP "releases"
+          $site = Join-Path $env:RUNNER_TEMP "site"
+          New-Item -ItemType Directory -Force -Path "$releases\latest\download", "$releases\download\$env:TAG", $site | Out-Null
+          Copy-Item dist\* "$releases\latest\download\"
+          Copy-Item dist\* "$releases\download\$env:TAG\"
+          '<html><body><main><h1>Install E2E</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered-by-js"</script></main></body></html>' | Set-Content -Path "$site\index.html" -Encoding ascii
+          $servers = @(
+            Start-Process python -PassThru -ArgumentList "-m", "http.server", "8760", "--bind", "127.0.0.1", "--directory", "`"$releases`""
+            Start-Process python -PassThru -ArgumentList "-m", "http.server", "8761", "--bind", "127.0.0.1", "--directory", "`"$site`""
+          )
+          try {
+            Start-Sleep -Seconds 3
+            $env:RUSTSCRAPLING_RELEASE_BASE_URL = "http://127.0.0.1:8760"
+            Get-Content -Raw scripts\install.ps1 | Invoke-Expression
+            $exe = Join-Path $env:LOCALAPPDATA "rustscrapling\bin\rustscrapling.exe"
+            # No --obscura-path: the installed Obscura has to be found by itself.
+            $out = (& $exe fetch http://127.0.0.1:8761/ --format json) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "fetch failed with $LASTEXITCODE" }
+            Write-Host $out
+            if ($out -notmatch "rendered-by-js") { throw "the page was not rendered by Obscura" }
+            # A tampered archive installs nothing.
+            Get-ChildItem "$releases\latest\download\*.zip", "$releases\download\$env:TAG\*.zip" | ForEach-Object { Add-Content -Path $_.FullName -Value "x" }
+            $env:RUSTSCRAPLING_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "tampered"
+            $refused = $false
+            try { Get-Content -Raw scripts\install.ps1 | Invoke-Expression } catch { $refused = "$_" -match "SHA-256 mismatch" }
+            if (-not $refused) { throw "a tampered archive was not refused" }
+            if (Test-Path "$env:RUSTSCRAPLING_INSTALL_DIR\rustscrapling.exe") { throw "a tampered archive was installed" }
+          } finally {
+            $servers | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+  draft:
+    name: Create the draft release
+    needs: [prepare, checksums, install-linux, install-windows]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
       - name: Release notes from CHANGELOG
         run: |
-          python3 - "$TAG" > target/dist/NOTES.md <<'PY'
+          python3 - "$TAG" > NOTES.md <<'PY'
           import re, sys
           tag = sys.argv[1].lstrip("v")
           text = open("CHANGELOG.md", encoding="utf-8").read()
@@ -82,8 +310,10 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          name="rustscrapling-${TAG}-x86_64-unknown-linux-gnu"
           gh release create "$TAG" --draft --verify-tag --title "RustScrapling $TAG" \
-            --notes-file target/dist/NOTES.md \
-            "target/dist/$name.tar.gz" target/dist/SBOM.cdx.json target/dist/SHA256SUMS
+            --notes-file NOTES.md \
+            "dist/rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "dist/rustscrapling-${TAG}-x86_64-pc-windows-msvc.zip" \
+            dist/SBOM.cdx.json dist/SHA256SUMS
