@@ -6,7 +6,7 @@
 #   推測した文字列を確定扱いにしない。集計では分けて見ること。
 # - 新しく足した URL (source = "new_2026_12_04") は 2026-12-04 に 1 回だけ取得して存在を確かめた。
 # - URL を差し替えたら version を上げ、前の版の結果と混ぜない。
-version = 1
+version = 2
 checked_on = "2026-12-04"
 
 [[url]]
@@ -172,13 +172,13 @@ note = "遅延 10 秒前後。待たずに返すと空になる。HTTP 段には
 id = "B03"
 category = "B"
 url = "https://quotes.toscrape.com/scroll"
-expected_text = "Quotes to Scrape"
+expected_text = "Albert Einstein"
 min_text_chars = 200
 allowed_status = [200]
 js_only = true
 expected_text_unverified = false
 source = "corpus:js-rendered-03"
-note = "HTTP 段には出ず Chrome 段にだけ出ることを確認"
+note = "HTTP 段には出ず Chrome 段にだけ出ることを確認。v2 で期待文字列をヘッダーの題名から本文の著者名に変えた（本文だけを返すツールが不当に落ちていたため）"
 
 [[url]]
 id = "B04"
@@ -220,7 +220,7 @@ note = "2026-12-04 の確認では HTTP 段でも本文が返った（SSR）。J
 id = "B07"
 category = "B"
 url = "https://vuejs.org/"
-expected_text = "Vue.js"
+expected_text = "Progressive"
 min_text_chars = 200
 allowed_status = [200]
 js_only = false

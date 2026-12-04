@@ -24,6 +24,83 @@ The original Python Scrapling is used only as a test oracle; production code is 
 
 ## Install
 
+Install a release binary (recommended) or build from source. Either way,
+`rustscrapling install obscura` then installs the default browser.
+
+### Release binary, Linux x86_64 (recommended)
+
+**No release is published yet: this works once v0.1.0 is published.** Until
+then, build from source (below).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh
+```
+
+[scripts/install.sh](scripts/install.sh) downloads the archive of the latest
+GitHub release, checks it against the release's `SHA256SUMS`, checks that the
+binary runs on your machine, puts it in `~/.local/bin` and runs
+`rustscrapling install obscura`. It does not use `sudo`. Set
+`RUSTSCRAPLING_VERSION=v0.1.0` for a particular release and
+`RUSTSCRAPLING_INSTALL_DIR` for another directory.
+
+The Linux binary is built on Ubuntu 24.04. It needs glibc 2.39 or newer and
+`libxml2.so.2` (`sudo apt-get install libxml2` if it is missing). It does not
+run on Debian 12 (older glibc) or on a distribution that ships only
+`libxml2.so.16` (for example Arch Linux without `libxml2-legacy`); build from
+source there. There are no release binaries for macOS or Linux on ARM.
+
+### Release binary, Windows x86_64
+
+**No release is published yet: this works once v0.1.0 is published.** In
+PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex
+```
+
+[scripts/install.ps1](scripts/install.ps1) does the same checks, puts
+`rustscrapling.exe` in `%LOCALAPPDATA%\rustscrapling\bin` and runs
+`rustscrapling install obscura`. It needs no administrator rights and does not
+change `PATH`; it prints the command that does. The binary needs the Microsoft
+Visual C++ 2015-2022 x64 runtime, which most Windows installations already
+have.
+
+To build on Windows yourself, install the `x64-windows-static-md` triplet of
+`libxml2` with vcpkg, NASM and CMake, and set `VCPKG_ROOT` and
+`VCPKGRS_TRIPLET=x64-windows-static-md`, as
+[.github/workflows/windows-build.yml](.github/workflows/windows-build.yml)
+does. Linux is the main tested platform; on Windows, CI builds the CLI,
+installs Obscura and renders a localhost page.
+
+### Browsers
+
+```sh
+rustscrapling install obscura   # Obscura 0.2.7, the default browser
+rustscrapling install           # Chrome for Testing, used for Cloudflare challenges
+```
+
+Both download a pinned release, check its size and SHA-256 and unpack it into a
+per-user directory (`RUSTSCRAPLING_BROWSERS_PATH`; by default
+`~/.local/share/rustscrapling/browsers` on Linux,
+`~/Library/Application Support/rustscrapling/browsers` on macOS and
+`%LOCALAPPDATA%\rustscrapling\browsers` on Windows). Obscura is a separate
+project under its own license.
+
+The browser is chosen in this order:
+
+1. `--cdp-url`, `--obscura-path` or `--chrome-path`: only the named browser is
+   used.
+2. Otherwise Obscura, taken from the first of `RUSTSCRAPLING_OBSCURA_PATH`,
+   the installation made by `rustscrapling install obscura`, and `PATH`.
+3. Chrome, taken from the first of `RUSTSCRAPLING_CHROME_PATH`, the
+   installation made by `rustscrapling install`, and the usual system
+   locations. It handles Cloudflare challenges and takes over when Obscura
+   cannot answer; without Obscura it is the only browser.
+
+When no browser is found, the browser commands fail with a typed error that
+names `rustscrapling install obscura`. A running daemon looks for browsers when
+it starts, so restart it after installing one.
+
 ### Installation (Ubuntu 24.04 / Debian 12, from source)
 
 These steps assume nothing is installed yet: no Rust, no browser, no Python
@@ -51,8 +128,7 @@ rustscrapling --version
 
 The build is designed to be reproducible: the same commit built in two
 different directories must produce the same SHA-256 (checked in CI, see
-[docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)). No release binaries
-are published yet, so building from source is the only supported route.
+[docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)).
 
 ### Verify the installation
 
@@ -76,21 +152,18 @@ kill "$SERVER"
 
 ### Optional browser tier (Obscura)
 
-The browser commands need a Chromium-compatible CDP browser; this block downloads
-the Obscura v0.2.7 release the test suite uses (Obscura is a separate project; check its own license before redistributing it) and renders a localhost page with
-JavaScript.
+The browser commands need a browser. This block installs the pinned Obscura
+release and renders a localhost page with JavaScript, without naming the
+browser on the command line.
 
 ```sh
-mkdir -p "$HOME/.local/opt/obscura"
-curl -fsSL -o /tmp/obscura.tar.gz https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.7/obscura-x86_64-linux-stealth.tar.gz
-tar -xzf /tmp/obscura.tar.gz -C "$HOME/.local/opt/obscura"
-OBSCURA="$(find "$HOME/.local/opt/obscura" -type f -name obscura -perm -u+x | head -n1)"
+rustscrapling install obscura
 mkdir -p /tmp/install-site
 printf '<html><body><main><h1>Obscura check</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered by JavaScript"</script></main></body></html>' > /tmp/install-site/index.html
 python3 -m http.server 8766 --bind 127.0.0.1 --directory /tmp/install-site &
 SERVER=$!
 sleep 1
-rustscrapling fetch http://127.0.0.1:8766/ --format md --obscura-path "$OBSCURA" | grep -q 'rendered by JavaScript'
+rustscrapling fetch http://127.0.0.1:8766/ --format md | grep -q 'rendered by JavaScript'
 kill "$SERVER"
 ```
 
@@ -116,7 +189,7 @@ Run `rustscrapling --help`, or `rustscrapling <command> --help`, for every optio
 | Crawl and research | `crawl` (bounded TOML spec, NDJSON/JSON/CSV/XML, optional WARC), `research` (search through RustXNG/SearXNG, fetch concurrently, cited Markdown/JSONL), `replay` (deterministic replay from a WARC) |
 | Daemon and sessions | `daemon start/stop/status`, `session` (open/close/list/save-state/load-state/fetch/request/tool), `network`, `learning` |
 | Integration | `mcp` (stdio or `--http`), `shell` (interactive console), `skills` (print the bundled agent `SKILL.md`), `plugin`, `vault` (AEAD-encrypted local credentials) |
-| Setup | `install` (Chrome for Testing, size and SHA-256 verified; never installs OS packages) |
+| Setup | `install` (Chrome for Testing) and `install obscura`, both size and SHA-256 verified; never installs OS packages |
 
 Examples:
 
@@ -125,13 +198,13 @@ rustscrapling select page.html --css '.product' --id product --auto-save --url h
 rustscrapling relocate changed.html --id product --compat --url https://example.com
 rustscrapling fetch https://example.com --obscura-path /path/to/obscura
 rustscrapling fetch https://example.com --chrome-path /path/to/chrome
-rustscrapling install --dry-run
+rustscrapling install obscura --dry-run
 rustscrapling daemon start
 rustscrapling session open --session-id s1
 rustscrapling mcp
 ```
 
-Without `--obscura-path`, `--chrome-path` or `--cdp-url`, the CLI looks for Obscura in `RUSTSCRAPLING_OBSCURA_PATH` and `PATH`, then for Chrome in `RUSTSCRAPLING_CHROME_PATH` and the usual install locations. Obscura has no headed mode, no `localStorage` save/restore and ignores `Emulation.setTimezoneOverride`; these operations return typed errors instead of reporting success. Browser sessions are separate from your normal Chrome profile.
+The order in which browsers are looked for is under [Browsers](#browsers). Obscura has no headed mode, no `localStorage` save/restore and ignores `Emulation.setTimezoneOverride`; these operations return typed errors instead of reporting success. Browser sessions are separate from your normal Chrome profile.
 
 A crawl spec looks like this (save it as `crawl.toml`, then run `rustscrapling crawl crawl.toml --out pages.jsonl`):
 
@@ -151,17 +224,24 @@ crawldir = ".rustscrapling-crawl"
 
 ## Measured results
 
-From [docs/STATUS.md](docs/STATUS.md): a fixed set of 50 URLs (including Japanese sites and sites with bot protection), fetched through the author's research stack. A fetch counts as a success with a 2xx status, at least 120 visible characters and no bot-check wording.
+A fair benchmark ([bench/fair](bench/fair/README.md), issue #94) ran 39 URLs × 8 tools × 5 trials on 2026-12-04: one machine (Ryzen 7 7735HS, EndeavourOS), one residential line, no proxy, one trial at a time, a 30 s limit per trial, and tool order rotated per trial. A trial counts as a success only with an allowed status and the URL's expected text in the returned content. RustScrapling is the main be2a874 binary; `cold` starts a new process per URL, `warm` goes through a running daemon. Upstream Scrapling is v0.5.
 
-| Target | Success | Time on success (median / p90) |
-|---|---|---|
-| RustScrapling (2026-12-04, run9, main 6e885f7) | 45/50 | 0.65 s / 4.7 s |
-| RustScrapling (2026-12-04, run12, main 75b79ec) | 45/50 | 0.62 s / 5.9 s |
-| Upstream Scrapling v0.5 StealthyFetcher (2026-12-03, run1) | 44/50 | 8.8 s / 12.6 s |
+| Tool | A docs | B JS | C Cloudflare | D general | All | Success time p50 / p90 (s) | Peak RSS p50 (MB) |
+|---|---:|---:|---:|---:|---:|---|---:|
+| rustscrapling_cold | 60/60 | 45/50 | 40/40 | 45/45 | 190/195 (97.4%) | 0.30 / 6.73 | 38 |
+| rustscrapling_warm | 60/60 | 45/50 | 40/40 | 45/45 | 190/195 (97.4%) | 0.22 / 3.22 | 227 |
+| scrapling_fetcher | 59/60 | 25/50 | 30/40 | 40/45 | 154/195 (79.0%) | 0.49 / 1.11 | 59 |
+| scrapling_stealthy | 60/60 | 40/50 | 35/40 | 35/45 | 170/195 (87.2%) | 8.07 / 12.87 | 1512 |
+| curl_cffi | 60/60 | 25/50 | 30/40 | 40/45 | 155/195 (79.5%) | 0.38 / 0.94 | 43 |
+| playwright | 55/60 | 45/50 | 30/40 | 40/45 | 170/195 (87.2%) | 2.80 / 7.26 | 813 |
+| camoufox | 60/60 | 43/50 | 30/40 | 45/45 | 178/195 (91.3%) | 7.14 / 12.42 | 1453 |
+| crawl4ai | 45/60 | 42/50 | 30/40 | 35/45 | 152/195 (77.9%) | 2.78 / 4.84 | 922 |
 
-About 7 in 10 successful fetches stay on the HTTP tier (34 of 45 in run12). Both tools fail on nowsecure.nl and g2.com; RustScrapling is unreliable on amazon.co.jp and slow on reddit.com (issue #85).
+Categories: A documentation sites, B pages rendered by JavaScript, C Cloudflare and other bot checks, D general and Japanese sites. Every tool fails `quotes.toscrape.com/js-delayed` (B02), which renders after about 10 seconds (issue #98). The warm daemon keeps a browser it once started, which is why its RSS is higher (issue #109).
 
-These numbers come from one machine, one network and a small URL set, and the two tools were not run on the same day. They are not a controlled comparison. A fair benchmark (`bench/fair`, issue #94) is in preparation; this section will be replaced with its results.
+The full tables with 95% intervals, the failure breakdown and the measurement conditions are in [bench/results/public/REPORT-20261204.md](bench/results/public/REPORT-20261204.md) and the `.meta.json` files beside it. URL set v2 replaced the expected text of two URLs (B03, B07), which was a page-header title absent from main-content output, and those two URLs were measured again for every tool with the same binary.
+
+The numbers come from one machine and one network on one day. Differences whose intervals overlap are not claimed as faster or higher.
 
 ## Development
 
@@ -178,7 +258,7 @@ cargo build -p rustscrapling-cli --locked
 python3 tests/e2e_local.py target/debug/rustscrapling
 ```
 
-Chrome for Testing is recommended for reproducible browser tests; `--cdp-url` attaches to a browser you manage yourself. The Windows build needs a `libxml2` that the `libxml` crate can find, plus `cmake` and NASM; Linux is the tested platform. Reference fixtures and the upstream-compatible SQLite files live in `fixtures/`.
+Chrome for Testing is recommended for reproducible browser tests; `--cdp-url` attaches to a browser you manage yourself. Reference fixtures and the upstream-compatible SQLite files live in `fixtures/`.
 
 ## License and attribution
 

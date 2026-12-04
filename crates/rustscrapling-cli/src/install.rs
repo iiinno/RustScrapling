@@ -1,5 +1,6 @@
-//! `rustscrapling install` (Plan C-05): install Chrome for Testing with
-//! version and SHA-256 verification.
+//! `rustscrapling install` (Plan C-05): install Chrome for Testing (the
+//! default) or Obscura (`install obscura`, see [`obscura`]) with version and
+//! SHA-256 verification.
 //!
 //! Upstream `scrapling install` runs `playwright install chromium` and
 //! `playwright install-deps chromium` (the latter uses the system package
@@ -11,12 +12,14 @@
 //! shared libraries are reported with a hint instead. Every failure removes
 //! the partial download and staging directory.
 
+mod obscura;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::Args;
-use rustscrapling_browser::installed::{browsers_dir, read_record, InstallRecord};
+use clap::{Args, ValueEnum};
+use rustscrapling_browser::installed::{browsers_dir, read_record, InstallRecord, CHROME_RECORD};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,6 +30,8 @@ const KNOWN_GOOD: &str =
 const LAST_KNOWN_GOOD: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on what an archive may unpack to.
+const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const STORAGE: &str = "https://storage.googleapis.com/chrome-for-testing-public";
 const LISTING: &str = "https://googlechromelabs.github.io/chrome-for-testing";
 
@@ -43,17 +48,31 @@ fn mirrored(url: &str) -> String {
     }
 }
 
+// No doc comments on the variants: clap would switch `--help` to its long
+// layout, which `scripts/check_docs_cli_schema.py` does not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Product {
+    Chrome,
+    Obscura,
+}
+
 #[derive(Args)]
 pub struct InstallArgs {
+    /// Browser to install: obscura (the default browser) or chrome (Chrome
+    /// for Testing, used for Cloudflare challenges).
+    #[arg(value_enum, default_value = "chrome")]
+    product: Product,
     /// Chrome for Testing version: exact (e.g. 156.0.8078.80), "pinned"
     /// (the default, verified by this release) or "stable" (latest).
+    /// Obscura accepts only "pinned" or the pinned version number.
     #[arg(long, default_value = "pinned")]
     version: String,
     /// Expected SHA-256 of the archive (required for versions that are not
     /// pinned, unless --allow-unpinned).
     #[arg(long)]
     sha256: Option<String>,
-    /// Accept an unpinned archive verified only by HTTPS (recorded as such).
+    /// Accept an unpinned archive verified only by HTTPS (recorded as such;
+    /// Chrome only).
     #[arg(long)]
     allow_unpinned: bool,
     /// Installation root (default: RUSTSCRAPLING_BROWSERS_PATH or the
@@ -66,7 +85,8 @@ pub struct InstallArgs {
     /// Print what would be done (URL, checksum, paths, side effects) and exit.
     #[arg(long)]
     dry_run: bool,
-    /// Override the platform (linux64, mac-arm64, mac-x64, win64, win32).
+    /// Override the platform: linux64, mac-arm64, mac-x64 or win64; win32
+    /// (Chrome only) or linux-arm64 (Obscura only).
     #[arg(long)]
     platform: Option<String>,
 }
@@ -179,9 +199,10 @@ async fn fetch(url: &str, timeout: Duration, max_body: usize) -> Result<Vec<u8>,
     Ok(response.body)
 }
 
-async fn resolve(args: &InstallArgs, platform: &str) -> Result<Resolved, Failure> {
-    let user_digest = args.sha256.as_ref().map(|d| d.to_ascii_lowercase());
-    if let Some(digest) = &user_digest {
+/// `--sha256`, lowercased and checked for shape.
+fn user_digest(args: &InstallArgs) -> Result<Option<String>, Failure> {
+    let digest = args.sha256.as_ref().map(|d| d.to_ascii_lowercase());
+    if let Some(digest) = &digest {
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(fail(
                 "invalid_arguments",
@@ -190,6 +211,11 @@ async fn resolve(args: &InstallArgs, platform: &str) -> Result<Resolved, Failure
             ));
         }
     }
+    Ok(digest)
+}
+
+async fn resolve(args: &InstallArgs, platform: &str) -> Result<Resolved, Failure> {
+    let user_digest = user_digest(args)?;
     let requested = match args.version.as_str() {
         "pinned" => None,
         other => Some(other),
@@ -290,8 +316,61 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn extract(archive: &[u8], destination: &Path) -> Result<u64, Failure> {
-    let io = |e: std::io::Error| fail("io", e.to_string(), "Check disk space and permissions");
+/// SHA-256 and size of a downloaded archive against what was expected;
+/// returns the digest.
+fn verify(archive: &[u8], sha256: Option<&str>, size: Option<u64>) -> Result<String, Failure> {
+    let digest = hex(&Sha256::digest(archive));
+    if let Some(expected) = sha256 {
+        if digest != expected {
+            return Err(fail(
+                "checksum",
+                format!("SHA-256 mismatch: expected {expected}, got {digest}"),
+                "The download was altered or the pin is wrong; nothing was installed",
+            ));
+        }
+    }
+    if let Some(size) = size {
+        if archive.len() as u64 != size {
+            return Err(fail(
+                "checksum",
+                format!("size mismatch: expected {size}, got {}", archive.len()),
+                "The download was altered; nothing was installed",
+            ));
+        }
+    }
+    Ok(digest)
+}
+
+fn io_failure(error: std::io::Error) -> Failure {
+    fail(
+        "io",
+        error.to_string(),
+        "Check disk space and permissions of the install directory",
+    )
+}
+
+/// Copy one archive member, spending from the shared unpacked-size budget.
+fn copy_within(
+    source: &mut impl Read,
+    output: &mut std::fs::File,
+    budget: &mut u64,
+) -> Result<(), Failure> {
+    let written =
+        std::io::copy(&mut source.take(budget.saturating_add(1)), output).map_err(io_failure)?;
+    *budget = budget.checked_sub(written).ok_or_else(|| {
+        fail(
+            "archive",
+            "archive unpacks to more than the size limit",
+            "Refusing to extract an oversized archive",
+        )
+    })?;
+    Ok(())
+}
+
+/// Unpack a zip archive into `destination`, writing at most `limit` bytes.
+fn extract(archive: &[u8], destination: &Path, limit: u64) -> Result<u64, Failure> {
+    let io = io_failure;
+    let mut budget = limit;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(|e| {
         fail(
             "archive",
@@ -348,7 +427,7 @@ fn extract(archive: &[u8], destination: &Path) -> Result<u64, Failure> {
             continue;
         }
         let mut output = std::fs::File::create(&target).map_err(io)?;
-        std::io::copy(&mut entry, &mut output).map_err(io)?;
+        copy_within(&mut entry, &mut output, &mut budget)?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -404,7 +483,46 @@ fn side_effects(directory: &Path, root: &Path) -> Value {
     })
 }
 
+/// `--dir`, else the per-user browsers directory, as an absolute path: the
+/// installation record is read from other working directories.
+fn install_root(args: &InstallArgs) -> Result<PathBuf, Failure> {
+    let root = args.dir.clone().or_else(browsers_dir).ok_or_else(|| {
+        fail(
+            "invalid_arguments",
+            "cannot determine the per-user data directory",
+            "Pass --dir or set RUSTSCRAPLING_BROWSERS_PATH",
+        )
+    })?;
+    std::path::absolute(&root).map_err(io_failure)
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| fail("runtime", e.to_string(), "Retry"))
+}
+
+/// Make `record` the active installation under `root`, atomically.
+fn write_record(root: &Path, file: &str, record: &InstallRecord) -> Result<(), Failure> {
+    let temporary = root.join(format!(".{file}.tmp"));
+    std::fs::write(
+        &temporary,
+        serde_json::to_vec_pretty(record).unwrap_or_default(),
+    )
+    .and_then(|()| std::fs::rename(&temporary, root.join(file)))
+    .map_err(io_failure)
+}
+
 pub fn run(args: InstallArgs) -> Result<(), String> {
+    match args.product {
+        Product::Chrome => run_chrome(args),
+        Product::Obscura => obscura::run(args).map_err(String::from),
+    }
+}
+
+fn run_chrome(args: InstallArgs) -> Result<(), String> {
     let platform = match &args.platform {
         Some(platform) => platform.clone(),
         None => host_platform()
@@ -429,18 +547,8 @@ pub fn run(args: InstallArgs) -> Result<(), String> {
         )
         .into());
     }
-    let root = args.dir.clone().or_else(browsers_dir).ok_or_else(|| {
-        fail(
-            "invalid_arguments",
-            "cannot determine the per-user data directory",
-            "Pass --dir or set RUSTSCRAPLING_BROWSERS_PATH",
-        )
-    })?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|e| fail("runtime", e.to_string(), "Retry"))?;
+    let root = install_root(&args)?;
+    let runtime = runtime()?;
     let resolved = runtime.block_on(resolve(&args, &platform))?;
     let directory = root.join(format!("chrome-{}-{platform}", resolved.version));
     let executable = directory.join(executable_relative(&platform));
@@ -475,13 +583,7 @@ pub fn run(args: InstallArgs) -> Result<(), String> {
         );
         return Ok(());
     }
-    let io = |e: std::io::Error| {
-        fail(
-            "io",
-            e.to_string(),
-            "Check disk space and permissions of the install directory",
-        )
-    };
+    let io = io_failure;
     std::fs::create_dir_all(&root).map_err(io)?;
     let staging = root.join(format!(".rustscrapling-install-{}", std::process::id()));
     let result = (|| -> Result<(String, u64, Vec<String>, String), Failure> {
@@ -491,28 +593,10 @@ pub fn run(args: InstallArgs) -> Result<(), String> {
             Duration::from_secs(900),
             MAX_ARCHIVE_BYTES,
         ))?;
-        let digest = hex(&Sha256::digest(&archive));
-        if let Some(expected) = &resolved.sha256 {
-            if &digest != expected {
-                return Err(fail(
-                    "checksum",
-                    format!("SHA-256 mismatch: expected {expected}, got {digest}"),
-                    "The download was altered or the pin is wrong; nothing was installed",
-                ));
-            }
-        }
-        if let Some(size) = resolved.size {
-            if archive.len() as u64 != size {
-                return Err(fail(
-                    "checksum",
-                    format!("size mismatch: expected {size}, got {}", archive.len()),
-                    "The download was altered; nothing was installed",
-                ));
-            }
-        }
+        let digest = verify(&archive, resolved.sha256.as_deref(), resolved.size)?;
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).map_err(io)?;
-        let files = extract(&archive, &staging)?;
+        let files = extract(&archive, &staging, MAX_EXTRACTED_BYTES)?;
         drop(archive);
         let staged_executable = staging.join(executable_relative(&platform));
         if !staged_executable.is_file() {
@@ -560,14 +644,7 @@ pub fn run(args: InstallArgs) -> Result<(), String> {
         directory: directory.clone(),
         executable: executable.clone(),
     };
-    let record_file = root.join("current.json");
-    let temporary = root.join(".current.json.tmp");
-    std::fs::write(
-        &temporary,
-        serde_json::to_vec_pretty(&record).unwrap_or_default(),
-    )
-    .and_then(|()| std::fs::rename(&temporary, &record_file))
-    .map_err(io)?;
+    write_record(&root, CHROME_RECORD, &record)?;
     println!(
         "{}",
         json!({"schema_version":1,"status":"installed","version":resolved.version,"platform":platform,
@@ -623,7 +700,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ok = archive(&[("chrome-linux64/chrome", b"#!/bin/sh\necho x\n")]);
-        assert_eq!(extract(&ok, &dir).ok(), Some(1));
+        assert_eq!(extract(&ok, &dir, MAX_EXTRACTED_BYTES).ok(), Some(1));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -634,9 +711,21 @@ mod tests {
             assert_eq!(mode & 0o777, 0o755);
         }
         let bad = archive(&[("../escape", b"x")]);
-        let error = extract(&bad, &dir).err().unwrap();
+        let error = extract(&bad, &dir, MAX_EXTRACTED_BYTES).err().unwrap();
         assert_eq!(error.kind, "archive");
         assert!(!dir.parent().unwrap().join("escape").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extraction_stops_at_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!("rs-install-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let two = archive(&[("a", b"1234"), ("b", b"5678")]);
+        assert_eq!(extract(&two, &dir, 8).ok(), Some(2));
+        let error = extract(&two, &dir, 7).err().unwrap();
+        assert_eq!(error.kind, "archive");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

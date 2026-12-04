@@ -24,9 +24,52 @@ RustScrapling は、リサーチ用のエージェント向けに作った、Rus
 
 ## 導入
 
-Ubuntu 24.04 と Debian 12 でのソースからのビルド手順は、英語版 [README.md](../README.md) の「Install」にあります。CI がその手順をそのまま実行して確かめています。配布用のバイナリはまだ公開していないので、ソースからビルドする方法だけが対応範囲です。
+リリースのバイナリを入れる方法(推奨)と、ソースからビルドする方法があります。どちらの場合も、`rustscrapling install obscura` で既定のブラウザを入れます。
 
-ブラウザ段を使うときは Obscura を別に入れます。Obscura は別のプロジェクトなので、再配布するときはそのライセンスを確認してください。
+### リリースのバイナリ: Linux x86_64(推奨)
+
+**まだリリースを公開していません。次の手順は v0.1.0 の公開後に使えます。** それまではソースからビルドしてください。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh
+```
+
+[scripts/install.sh](../scripts/install.sh) は、最新の GitHub Release からアーカイブを落とし、`SHA256SUMS` と照合し、そのマシンでバイナリが動くことを確かめてから `~/.local/bin` に置き、`rustscrapling install obscura` を実行します。`sudo` は使いません。版は `RUSTSCRAPLING_VERSION=v0.1.0`、置き場所は `RUSTSCRAPLING_INSTALL_DIR` で変えられます。
+
+Linux 版は Ubuntu 24.04 でビルドします。glibc 2.39 以上と `libxml2.so.2` が必要です(ないときは `sudo apt-get install libxml2`)。Debian 12(glibc が古い)と、`libxml2.so.16` しか配っていないディストリビューション(例: `libxml2-legacy` を入れていない Arch Linux)では動かないので、ソースからビルドしてください。macOS と ARM の Linux 向けのバイナリはありません。
+
+### リリースのバイナリ: Windows x86_64
+
+**まだリリースを公開していません。次の手順は v0.1.0 の公開後に使えます。** PowerShell で実行します。
+
+```powershell
+irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex
+```
+
+[scripts/install.ps1](../scripts/install.ps1) は同じ確認をしたうえで、`rustscrapling.exe` を `%LOCALAPPDATA%\rustscrapling\bin` に置き、`rustscrapling install obscura` を実行します。管理者権限は要りません。`PATH` は書き換えず、追加するためのコマンドを表示します。実行には Microsoft Visual C++ 2015-2022 の x64 ランタイムが必要です(多くの Windows には入っています)。
+
+Windows で自分でビルドするときは、vcpkg で `libxml2:x64-windows-static-md` を入れ、NASM と CMake を用意し、`VCPKG_ROOT` と `VCPKGRS_TRIPLET=x64-windows-static-md` を設定します。手順は [.github/workflows/windows-build.yml](../.github/workflows/windows-build.yml) と同じです。主に試験しているのは Linux です。Windows では CI が CLI をビルドし、Obscura を入れて localhost のページを描画します。
+
+### ソースからビルドする
+
+Ubuntu 24.04 と Debian 12 での手順は、英語版 [README.md](../README.md) の「Install」にあります。CI がその手順をそのまま実行して確かめます。
+
+### ブラウザ
+
+```sh
+rustscrapling install obscura   # Obscura 0.2.7(既定のブラウザ)
+rustscrapling install           # Chrome for Testing(Cloudflare の challenge 用)
+```
+
+どちらも固定した版を落とし、サイズと SHA-256 を確かめて、利用者ごとのディレクトリに展開します。場所は `RUSTSCRAPLING_BROWSERS_PATH` で指定でき、指定がなければ Linux は `~/.local/share/rustscrapling/browsers`、macOS は `~/Library/Application Support/rustscrapling/browsers`、Windows は `%LOCALAPPDATA%\rustscrapling\browsers` です。Obscura は別のプロジェクトなので、再配布するときはそのライセンスを確認してください。
+
+使うブラウザは次の順で決まります。
+
+1. `--cdp-url`、`--obscura-path`、`--chrome-path` のどれかを指定すると、そのブラウザだけを使います。
+2. 指定がなければ Obscura を使います。`RUSTSCRAPLING_OBSCURA_PATH`、`rustscrapling install obscura` で入れたもの、`PATH` の順に探します。
+3. Chrome は `RUSTSCRAPLING_CHROME_PATH`、`rustscrapling install` で入れたもの、OS の標準の場所の順に探します。Cloudflare の challenge を担当し、Obscura が答えられないときも引き継ぎます。Obscura がないときは Chrome だけを使います。
+
+ブラウザが見つからないときは、`rustscrapling install obscura` を案内する型付きのエラーになります。daemon は起動時にブラウザを探すので、入れたあとは再起動してください。
 
 ## クイックスタート
 
@@ -57,18 +100,18 @@ rustscrapling extract get https://example.com page.md
 | クロールと調査 | `crawl`（TOML の仕様。出力は NDJSON、JSON、CSV、XML、WARC も可）、`research`（RustXNG/SearXNG で検索し、並列に取得して、引用付きの Markdown/JSONL を出す）、`replay`（保存した WARC から再現） |
 | daemon とセッション | `daemon start/stop/status`、`session`、`network`、`learning` |
 | 連携 | `mcp`、`shell`（対話コンソール）、`skills`（同梱のエージェント用 `SKILL.md` を出力）、`plugin`、`vault`（暗号化した資格情報の保管） |
-| 準備 | `install`（Chrome for Testing を、サイズと SHA-256 を確認して導入。OS のパッケージは入れない） |
+| 準備 | `install`（Chrome for Testing）と `install obscura`。どちらもサイズと SHA-256 を確認して導入する。OS のパッケージは入れない |
 
 ```bash
 rustscrapling select page.html --css '.product' --id product --auto-save --url https://example.com
 rustscrapling relocate changed.html --id product --compat --url https://example.com
 rustscrapling fetch https://example.com --obscura-path /path/to/obscura
-rustscrapling install --dry-run
+rustscrapling install obscura --dry-run
 rustscrapling daemon start
 rustscrapling mcp
 ```
 
-`--obscura-path`、`--chrome-path`、`--cdp-url` のどれも指定しないときは、まず `RUSTSCRAPLING_OBSCURA_PATH` と `PATH` から Obscura を探し、次に `RUSTSCRAPLING_CHROME_PATH` と標準の場所から Chrome を探します。Obscura には画面ありのモードがなく、`localStorage` の保存と復元もできません。これらの操作は成功を装わず、型付きのエラーを返します。
+ブラウザを探す順は「導入」の「ブラウザ」にあります。Obscura には画面ありのモードがなく、`localStorage` の保存と復元もできません。これらの操作は成功を装わず、型付きのエラーを返します。
 
 Python Scrapling との対応は次のとおりです。
 
@@ -83,17 +126,24 @@ Python Scrapling との対応は次のとおりです。
 
 ## 実測
 
-[docs/STATUS.md](STATUS.md) の、固定した 50 URL（日本語のサイトと、ボット対策のあるサイトを含む）の比較です。成功の判定は、2xx、見える文字が 120 字以上、ボット確認の文言なし、です。
+2026-12-04 に、公平なベンチマーク（[bench/fair](../bench/fair/README.md)、issue #94）で 39 URL × 8 ツール × 5 回を測りました。条件は、1 台のマシン（Ryzen 7 7735HS、EndeavourOS）、住宅用の 1 回線、プロキシなし、1 試行ずつ、1 試行 30 秒まで、試行ごとにツールの順番を回す、です。成功は、許容した状態コードで、返した本文に URL ごとの期待文字列があるときだけです。RustScrapling は main be2a874 のバイナリで、`cold` は URL ごとにプロセスを起動し、`warm` は常駐した daemon を通します。本家 Scrapling は v0.5 です。
 
-| 対象 | 成功 | 成功時の所要時間（中央値 / 90 パーセンタイル） |
-|---|---|---|
-| RustScrapling（2026-12-04、run9、main 6e885f7） | 45/50 | 0.65 秒 / 4.7 秒 |
-| RustScrapling（2026-12-04、run12、main 75b79ec） | 45/50 | 0.62 秒 / 5.9 秒 |
-| 本家 Scrapling v0.5 StealthyFetcher（2026-12-03、run1） | 44/50 | 8.8 秒 / 12.6 秒 |
+| Tool | A docs | B JS | C Cloudflare | D general | All | Success time p50 / p90 (s) | Peak RSS p50 (MB) |
+|---|---:|---:|---:|---:|---:|---|---:|
+| rustscrapling_cold | 60/60 | 45/50 | 40/40 | 45/45 | 190/195 (97.4%) | 0.30 / 6.73 | 38 |
+| rustscrapling_warm | 60/60 | 45/50 | 40/40 | 45/45 | 190/195 (97.4%) | 0.22 / 3.22 | 227 |
+| scrapling_fetcher | 59/60 | 25/50 | 30/40 | 40/45 | 154/195 (79.0%) | 0.49 / 1.11 | 59 |
+| scrapling_stealthy | 60/60 | 40/50 | 35/40 | 35/45 | 170/195 (87.2%) | 8.07 / 12.87 | 1512 |
+| curl_cffi | 60/60 | 25/50 | 30/40 | 40/45 | 155/195 (79.5%) | 0.38 / 0.94 | 43 |
+| playwright | 55/60 | 45/50 | 30/40 | 40/45 | 170/195 (87.2%) | 2.80 / 7.26 | 813 |
+| camoufox | 60/60 | 43/50 | 30/40 | 45/45 | 178/195 (91.3%) | 7.14 / 12.42 | 1453 |
+| crawl4ai | 45/60 | 42/50 | 30/40 | 35/45 | 152/195 (77.9%) | 2.78 / 4.84 | 922 |
 
-成功した取得のうち約 7 割は HTTP 段のままです（run12 では 45 件中 34 件）。nowsecure.nl と g2.com は両方が落とします。amazon.co.jp は RustScrapling の結果が揺れ、reddit.com は遅いです（issue #85）。
+分類は、A が文書サイト、B が JavaScript で描画するページ、C が Cloudflare などのボット確認、D が一般と日本語のサイトです。約 10 秒後に描画する `quotes.toscrape.com/js-delayed`（B02）は、どのツールも落とします（issue #98）。warm の daemon は一度起動したブラウザを残すので、RSS が大きくなります（issue #109）。
 
-この数値は 1 台のマシンと 1 つの回線で、小さな URL 集合を測ったものです。2 つのツールを同じ日には測っていないので、統制した比較ではありません。公平なベンチマーク（`bench/fair`、issue #94）は準備中で、結果が出たらこの節を差し替えます。以前この文書にあった速度やメモリの倍率は、再現できる測定結果が公開物にないため削除しました。
+95% 区間つきの全表、失敗の内訳、計測条件は [bench/results/public/REPORT-20261204.md](../bench/results/public/REPORT-20261204.md) と、同じ場所の `.meta.json` にあります。URL 集合の v2 では、2 つの URL（B03、B07）の期待文字列を直しました。ページのヘッダーの題名で、本文だけを返すツールの出力には含まれないためです。この 2 つは同じバイナリで全ツールを測り直しました。
+
+数値は 1 台のマシン、1 つの回線、1 日の計測です。区間が重なる差を「速い」「高い」とは言いません。
 
 ## ライセンスと帰属
 

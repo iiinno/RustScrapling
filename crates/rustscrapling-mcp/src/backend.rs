@@ -286,7 +286,11 @@ fn resolve_browser_plan(
         }),
         (None, None) => Err(BackendError::new(
             "browser_unavailable",
-            "Chrome executable not found; set SCRAPLING_EXECUTABLE_PATH",
+            if chrome_only {
+                "Chrome executable not found; set SCRAPLING_EXECUTABLE_PATH or run `rustscrapling install`"
+            } else {
+                "Chrome executable not found and Obscura is not installed; run `rustscrapling install obscura`, or set SCRAPLING_EXECUTABLE_PATH"
+            },
         )),
     }
 }
@@ -1159,7 +1163,7 @@ impl RuntimeBackend {
         resolve_browser_plan(
             pinned,
             credentials || !opt_bool(args, "headless", true)? || self.dns_over_https,
-            obscura_executable(),
+            rustscrapling_browser::installed::obscura_executable(),
             default_chrome(),
         )
     }
@@ -2864,26 +2868,6 @@ fn browser_options(args: &Map<String, Value>, once: bool) -> Result<(), BackendE
     } else {
         validate::validate_fetch(args, ConfigModel::Stealth)
     }
-}
-/// `RUSTSCRAPLING_OBSCURA_PATH`, else `obscura` on PATH: the same default the
-/// CLI uses as its primary engine.
-fn obscura_executable() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH") {
-        let executable = PathBuf::from(path);
-        if executable.is_file() {
-            return Some(executable);
-        }
-    }
-    let name = if cfg!(windows) {
-        "obscura.exe"
-    } else {
-        "obscura"
-    };
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-    })
 }
 fn default_chrome() -> Option<PathBuf> {
     for var in [

@@ -32,3 +32,6 @@ serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Obscura ships `.tar.gz` for Linux and macOS.
+flate2 = "1"
+tar = { version = "0.4", default-features = false }

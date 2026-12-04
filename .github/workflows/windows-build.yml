@@ -1,18 +1,25 @@
 name: Windows build
 
 # Windows 版 rustscrapling.exe を作る。research-stack を Windows で動かすときの配布物。
-# G-13 の Windows 側の証跡として、統合ブランチと受け入れブランチへの push でも
-# ビルドと最低限の起動確認（--version / --help / ローカル HTML の抽出）を行う。
+# main への push と pull request で、unix 専用のコードが Windows のビルドを壊して
+# いないことを確かめる。ビルドのあと、起動確認（--version / --help / ローカル HTML
+# の抽出）、導入処理の単体試験、Obscura の導入と localhost の描画まで行う。
 on:
   push:
     branches:
+      - main
       - ci/windows-build
       - integration/20261128
       - agent/g13
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -53,6 +60,42 @@ jobs:
           if ($text -notmatch "Windows check") { throw "select output did not contain the heading text" }
           Write-Host $markdown
           Write-Host $text
+      - name: HTTPS verification with the built binary
+        # Windows has no OpenSSL certificate paths; this fails without
+        # crates/rustscrapling-http/src/trust.rs.
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "target\release\rustscrapling.exe"
+          $out = (& $exe get https://example.com --format json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "HTTPS get failed with $LASTEXITCODE" }
+          if ($out -notmatch "Example Domain") { throw "unexpected page: $out" }
+          & $exe get https://self-signed.badssl.com/ 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "a self-signed certificate was accepted" }
+          exit 0
+      - name: Unit tests of browser installation and discovery
+        run: cargo +stable test --release --locked -p rustscrapling-cli -p rustscrapling-browser -p rustscrapling-http --lib --bins -- install default_roots
+      - name: Install Obscura and render a localhost page with it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $PWD "target\release\rustscrapling.exe"
+          $env:RUSTSCRAPLING_BROWSERS_PATH = Join-Path $env:RUNNER_TEMP "browsers"
+          & $exe install obscura
+          if ($LASTEXITCODE -ne 0) { throw "install obscura failed with $LASTEXITCODE" }
+          $site = Join-Path $env:RUNNER_TEMP "site"
+          New-Item -ItemType Directory -Force -Path $site | Out-Null
+          '<html><body><main><h1>Obscura check</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered-by-js"</script></main></body></html>' | Set-Content -Path (Join-Path $site "index.html") -Encoding ascii
+          $server = Start-Process python -PassThru -ArgumentList "-m", "http.server", "8762", "--bind", "127.0.0.1", "--directory", "`"$site`""
+          try {
+            Start-Sleep -Seconds 3
+            # No --obscura-path: the installed Obscura has to be found by itself.
+            $out = (& $exe fetch http://127.0.0.1:8762/ --format json) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "fetch failed with $LASTEXITCODE" }
+            Write-Host $out
+            if ($out -notmatch "rendered-by-js") { throw "the page was not rendered by Obscura" }
+          } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: rustscrapling-x86_64-pc-windows-msvc

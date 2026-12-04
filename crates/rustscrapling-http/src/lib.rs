@@ -22,6 +22,7 @@ mod doh;
 mod guard;
 mod metrics;
 mod quic;
+mod trust;
 
 pub mod fetcher;
 pub mod proxy_rotation;
@@ -620,11 +621,12 @@ impl HttpClient {
             if let Some(bundle) = options.ca_bundle.as_ref().or(env_ca_bundle.as_ref()) {
                 let pem = std::fs::read(bundle)
                     .map_err(|_| HttpError::new(ErrorKind::Tls, "could not read CA bundle"))?;
-                let store = wreq::tls::trust::CertStore::builder()
-                    .set_default_paths()
+                let store = trust::platform_roots()
                     .add_stack_pem_certs(&pem)
                     .build()
                     .map_err(|_| HttpError::new(ErrorKind::Tls, "invalid CA bundle"))?;
+                builder = builder.tls_cert_store(store);
+            } else if let Some(store) = trust::default_store()? {
                 builder = builder.tls_cert_store(store);
             }
             if !options.verify_tls {
