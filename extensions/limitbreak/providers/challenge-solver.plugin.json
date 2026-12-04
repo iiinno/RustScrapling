@@ -1,0 +1,11 @@
+{
+  "contract_version": 1,
+  "id": "challenge-solver-hook",
+  "kind": "provider",
+  "version": "0.2.0",
+  "entry": "python3 providers/challenge_hook.py",
+  "domain_patterns": ["*"],
+  "capabilities": ["challenge_hook"],
+  "enabled": false,
+  "timeout_ms": 30000
+}

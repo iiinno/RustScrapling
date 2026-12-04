@@ -1,0 +1,4 @@
+concurrency = 2
+delay_ms = 1000
+obey_robots = true
+auto_throttle = true

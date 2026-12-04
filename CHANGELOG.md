@@ -32,7 +32,8 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
   certificates to verify against. It now trusts the Windows certificate store
   and Mozilla's roots.
 
-### Acquisition since 2026-11-03 (decisions D-041 to D-059 in `docs/DECISIONS.md`)
+### Acquisition since 2026-11-03 (decisions D-041 to D-060 in `docs/DECISIONS.md`)
+- LimitBreak (`extensions/limitbreak/`, migrated from `RustScrapling-LimitBreak` `28619e5`) is now bundled as an opt-in mode, disabled by default with zero overhead when off (#106, #47, #48, D-060). Enable with `--limitbreak` or `RUSTSCRAPLING_LIMITBREAK=1` and select `--profile speed|reliability|low-load|research` across `fetch`, `auto`, `daemon`, `mcp`, `crawl`, and `research`; output JSON records the active state and profile. Playbook matching uses a pre-built index (`PlaybookIndex`), weighted proxy selection and reporting run natively in Rust with `private_file` (`0600`, `O_NOFOLLOW`, under `$XDG_STATE_HOME/limitbreak/` rather than `/tmp`), and `challenge_hook` runs only when a challenge is detected (returning typed errors on failure). `speed`'s `obey_robots = false` applies only when explicitly selected.
 - Obscura is the default browser; Chrome is started only for pages that show
   a Cloudflare challenge, and the headed tier likewise (#56, #71, D-041,
   D-044).

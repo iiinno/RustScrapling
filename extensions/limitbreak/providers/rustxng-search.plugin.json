@@ -1,0 +1,11 @@
+{
+  "contract_version": 1,
+  "id": "rustxng-search",
+  "kind": "provider",
+  "version": "0.2.0",
+  "entry": "python3 providers/rustxng_search.py",
+  "domain_patterns": ["*"],
+  "capabilities": ["search"],
+  "enabled": true,
+  "timeout_ms": 15000
+}

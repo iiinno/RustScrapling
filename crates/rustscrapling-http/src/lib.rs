@@ -668,6 +668,22 @@ impl HttpClient {
         })
     }
 
+    /// Options this client was constructed with.
+    pub fn options(&self) -> &HttpOptions {
+        &self.options
+    }
+
+    /// Build a sibling client sharing this client's options (TLS, timeout,
+    /// destination policy, cookie jar) routed through an explicit `proxy`.
+    /// Refuses when `block_internal_destinations` or `direct` forbids proxies.
+    pub fn with_proxy(&self, proxy: impl Into<String>) -> Result<Self, HttpError> {
+        let mut options = self.options.clone();
+        options.proxy = Some(proxy.into());
+        options.proxy_rotator = None;
+        options.proxies.clear();
+        Self::new(options)
+    }
+
     /// The resolver the destination check uses.
     fn resolver(&self) -> &dyn DestinationResolver {
         self.resolver.as_ref()

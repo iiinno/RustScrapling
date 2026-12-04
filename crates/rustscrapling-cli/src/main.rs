@@ -8,6 +8,7 @@ mod curl;
 mod daemon;
 mod extract;
 mod install;
+mod limitbreak;
 mod logging;
 mod network;
 mod open_browser;
@@ -94,9 +95,12 @@ struct McpArgs {
     /// --host (repeatable).
     #[arg(long = "allow-internal-host")]
     allow_internal_host: Vec<String>,
+    #[command(flatten)]
+    limitbreak: limitbreak::LimitBreakArgs,
 }
 
 fn run_mcp(args: McpArgs) -> Result<(), String> {
+    let lb = args.limitbreak.resolve()?;
     let typed = |kind: &str, message: String, hint: &str| {
         json!({"schema_version":1,"error":{"kind":kind,"message":message,"hint":hint}}).to_string()
     };
@@ -129,7 +133,7 @@ fn run_mcp(args: McpArgs) -> Result<(), String> {
         allowed_internal_hosts: args.allow_internal_host.clone(),
     });
     let server = rustscrapling_mcp::RustScraplingMcp::with_backend(std::sync::Arc::new(
-        rustscrapling_mcp::RuntimeBackend::with_policy(policy),
+        rustscrapling_mcp::RuntimeBackend::with_policy(policy).with_limitbreak(lb),
     ));
     if !args.http {
         if token.is_some() {

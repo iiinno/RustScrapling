@@ -1,0 +1,7 @@
+{
+  "contract_version": 1,
+  "id": "github-repo",
+  "domain_pattern": "github.com",
+  "preferred_tier": "http",
+  "extract_selectors": {"readme": "article.markdown-body"}
+}

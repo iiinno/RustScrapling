@@ -79,6 +79,8 @@ pub struct ResearchArgs {
     /// Request timeout in seconds.
     #[arg(long, default_value_t = 15)]
     pub timeout: u64,
+    #[command(flatten)]
+    pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +313,7 @@ async fn fetch_one(
 }
 
 pub fn run(args: ResearchArgs) -> Result<(), String> {
+    let lb = args.limitbreak.resolve()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -377,6 +380,9 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             ResearchTier::Auto => FetchTier::Auto,
         };
         let mut fetcher = Fetcher::new(http, FetchOptions::default());
+        if let Some(runtime) = &lb {
+            fetcher = fetcher.with_limitbreak(Arc::clone(runtime));
+        }
         // `auto` escalates to a browser exactly like `rustscrapling auto`:
         // Obscura first, Chrome as fallback, whichever is installed.
         let lane = match args.tier {

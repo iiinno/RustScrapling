@@ -1,0 +1,5 @@
+concurrency = 4
+delay_ms = 250
+obey_robots = true
+auto_throttle = true
+max_blocked_retries = 3

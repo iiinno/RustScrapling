@@ -37,6 +37,8 @@ pub struct CrawlArgs {
     /// Optional WARC/1.1 archive path (.warc or .warc.gz) for deterministic replay (§4.1).
     #[arg(long)]
     pub warc: Option<PathBuf>,
+    #[command(flatten)]
+    pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
 
 struct HttpBackend {
@@ -89,7 +91,23 @@ impl Fetcher for HttpBackend {
 }
 
 pub fn run(args: CrawlArgs) -> Result<(), String> {
-    let spec = CrawlSpec::from_file(&args.spec)?;
+    let lb = args.limitbreak.resolve()?;
+    let mut spec = CrawlSpec::from_file(&args.spec)?;
+    if let Some(runtime) = &lb {
+        let profile = runtime.profile_spec();
+        if let Some(concurrency) = profile.concurrency {
+            spec.concurrency = concurrency.max(1);
+        }
+        if let Some(delay_ms) = profile.delay_ms {
+            spec.delay_ms = delay_ms;
+        }
+        if let Some(auto_throttle) = profile.auto_throttle {
+            spec.auto_throttle = auto_throttle;
+        }
+        if let Some(obey_robots) = runtime.effective_obey_robots() {
+            spec.obey_robots = obey_robots;
+        }
+    }
     let markdown_output = args.markdown || spec.template == CrawlTemplate::Content;
     let mut writer: Box<dyn Write> = if let Some(path) = args.out {
         Box::new(BufWriter::new(
@@ -160,7 +178,11 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
     writer
         .flush()
         .map_err(|e| format!("flushing crawl output: {e}"))?;
-    let mut report = json!({"schema_version": 1, "summary": summary});
+    let mut report = json!({
+        "schema_version": 1,
+        "summary": summary,
+        "limitbreak": crate::limitbreak::status_json(lb.as_deref()),
+    });
     if let Some(trace) = trace_client.trace_summary() {
         report["http_trace"] = trace;
     }

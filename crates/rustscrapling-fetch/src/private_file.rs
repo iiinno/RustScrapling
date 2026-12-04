@@ -6,9 +6,19 @@
 //! truncated file.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// `O_NOFOLLOW` without a libc dependency (Linux, Android, macOS, BSDs).
+#[cfg(unix)]
+fn o_nofollow() -> i32 {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        0o400000
+    } else {
+        0x0100
+    }
+}
 
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -16,16 +26,71 @@ fn private_options() -> OpenOptions {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        options.custom_flags(o_nofollow());
     }
     options
 }
 
+fn refuse_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlink private file {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("inspecting {}: {err}", path.display())),
+    }
+}
+
 fn ensure_parent(path: &Path) -> Result<(), String> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent)
-            .map_err(|e| format!("creating directory {}: {e}", parent.display())),
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let existed = parent.exists();
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating directory {}: {e}", parent.display()))?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// Read `path` without following symlinks, returning `Ok(None)` when absent.
+pub(crate) fn read_no_follow(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    refuse_symlink(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(o_nofollow());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("opening {}: {err}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("inspecting {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(Some(buf))
 }
 
 /// A sibling path unique to this process and call, so concurrent writers never
@@ -41,8 +106,9 @@ fn temporary_sibling(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Replace `path` with `contents`, owner-only, atomically.
+/// Replace `path` with `contents`, owner-only, atomically, refusing symlinks.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
+    refuse_symlink(path)?;
     ensure_parent(path)?;
     let temporary = temporary_sibling(path);
     let result = (|| {
@@ -54,6 +120,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
         file.write_all(contents)
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("writing {}: {e}", temporary.display()))?;
+        refuse_symlink(path)?;
         std::fs::rename(&temporary, path).map_err(|e| format!("replacing {}: {e}", path.display()))
     })();
     if result.is_err() {
@@ -64,6 +131,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
 
 /// Open `path` for appending, creating it owner-only.
 pub(crate) fn open_append(path: &Path) -> Result<File, String> {
+    refuse_symlink(path)?;
     ensure_parent(path)?;
     private_options()
         .create(true)
@@ -75,10 +143,12 @@ pub(crate) fn open_append(path: &Path) -> Result<File, String> {
 /// Hold an exclusive advisory lock on `<path>.lock` until the guard drops, so
 /// two processes cannot interleave a read-modify-write of `path`.
 pub(crate) fn lock_exclusive(path: &Path) -> Result<File, String> {
+    refuse_symlink(path)?;
     ensure_parent(path)?;
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
     let lock_path = path.with_file_name(name);
+    refuse_symlink(&lock_path)?;
     let file = private_options()
         .read(true)
         .write(true)

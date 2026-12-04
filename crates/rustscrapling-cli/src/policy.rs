@@ -53,7 +53,16 @@ pub fn mcp_backend() -> rustscrapling_mcp::RuntimeBackend {
 
 /// The process's MCP server, for callers that used `RustScraplingMcp::default()`.
 pub fn mcp_server() -> rustscrapling_mcp::RustScraplingMcp {
-    rustscrapling_mcp::RustScraplingMcp::with_backend(std::sync::Arc::new(mcp_backend()))
+    mcp_server_with_limitbreak(None)
+}
+
+/// The process's MCP server with an optional opt-in LimitBreak runtime (D-060).
+pub fn mcp_server_with_limitbreak(
+    limitbreak: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
+) -> rustscrapling_mcp::RustScraplingMcp {
+    rustscrapling_mcp::RustScraplingMcp::with_backend(std::sync::Arc::new(
+        mcp_backend().with_limitbreak(limitbreak),
+    ))
 }
 
 #[cfg(test)]
