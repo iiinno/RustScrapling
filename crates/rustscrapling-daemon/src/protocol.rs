@@ -21,12 +21,12 @@ pub struct FetchRequest {
     pub body: Option<Vec<u8>>,
     #[serde(default = "default_tier")]
     pub tier: FetchTier,
-    /// Set by the daemon when it chose `tier` for an `auto` request (its
-    /// learned route, or HTTP when that route is due a probe, #42): the
-    /// acquisition policy runs its own ladder from that tier rather than that
-    /// tier alone (D-049). Never read from a client.
+    /// Daemon-selected route for `auto` (D-049, #42). Never read from a client.
     #[serde(skip)]
     pub learned_route: bool,
+    /// Speculatively hedge HTTP + Browser on re-probe (#93). Never read from a client.
+    #[serde(skip)]
+    pub hedge_browser: bool,
 }
 
 fn default_method() -> String {
@@ -45,6 +45,7 @@ impl FetchRequest {
             body: None,
             tier: FetchTier::Auto,
             learned_route: false,
+            hedge_browser: false,
         }
     }
 }

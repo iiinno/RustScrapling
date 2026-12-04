@@ -18,7 +18,9 @@ impl FetchBackend for FetcherBackend {
                 FetchTier::Headed => PolicyTier::Headed,
             };
             let response = if request.learned_route {
-                self.0.fetch_from(http, policy_tier).await
+                self.0
+                    .fetch_from_hedged(http, policy_tier, request.hedge_browser)
+                    .await
             } else {
                 self.0.fetch(http, policy_tier).await
             }

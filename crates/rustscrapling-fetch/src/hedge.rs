@@ -1,0 +1,481 @@
+//! Speculative HTTP + Browser hedged requests (#93).
+//!
+//! When host history (or a daemon re-probe hint) indicates that HTTP is likely
+//! to return a thin JavaScript shell or fail, the ladder launches HTTP and the
+//! browser concurrently under a bounded concurrency permit cap, returning the
+//! first usable result and cancelling the other in-flight request.
+
+use crate::{
+    content, content_defect, content_text_len, domain, escalatable, note_failure, FetchError,
+    FetchErrorKind, FetchResponse, FetchTier, Fetcher, TierStats, MIN_USEFUL_TEXT,
+};
+use rustscrapling_http::HttpRequest;
+use std::time::Instant;
+
+/// Default cap on concurrent speculative HTTP + Browser hedged requests (#93).
+pub const DEFAULT_MAX_SPECULATIVE_HEDGES: usize = 2;
+
+pub(crate) enum TierOutcome {
+    Done {
+        response: FetchResponse,
+        is_2xx: bool,
+        ms: u64,
+    },
+    ThinHttp {
+        visible: usize,
+        response: FetchResponse,
+        ms: u64,
+    },
+    ThinBrowser {
+        visible: usize,
+        response: FetchResponse,
+        ms: u64,
+    },
+    DefinitiveNon2xx(FetchResponse),
+    Fatal(FetchError),
+    Escalatable {
+        error: FetchError,
+        ms: u64,
+    },
+}
+
+pub(crate) enum HedgeResult {
+    Finished(Box<Result<FetchResponse, FetchError>>),
+    Continue(&'static [FetchTier]),
+}
+
+impl Fetcher {
+    /// Whether host history indicates HTTP is likely to return thin or
+    /// insufficient content and should be hedged with the browser tier (#93).
+    pub async fn should_hedge_browser(&self, url: &str) -> bool {
+        let Ok(domain) = domain(url) else {
+            return false;
+        };
+        let mut map = self.learned.lock().await;
+        let entry = match map.get(&domain) {
+            Some(entry) if entry.expires > Instant::now() => entry,
+            Some(_) => {
+                map.remove(&domain);
+                return false;
+            }
+            None => return false,
+        };
+        let http = entry.tiers.get(&FetchTier::Http);
+        let browser_ok = entry
+            .tiers
+            .get(&FetchTier::Browser)
+            .is_some_and(|s| s.successes > 0)
+            || entry
+                .tiers
+                .get(&FetchTier::Headed)
+                .is_some_and(|s| s.successes > 0);
+        let http_failed = http.is_some_and(|s| s.failures > 0);
+        let http_rate = http.map_or(0.0, TierStats::success_rate);
+        (browser_ok && http_rate < 0.8) || (http_failed && http_rate < 0.5)
+    }
+
+    /// Like [`Fetcher::fetch_from`], additionally allowing a caller with its
+    /// own host history (such as the daemon re-probing a browser-learned host)
+    /// to request speculative HTTP + Browser hedging when starting at HTTP (#93).
+    pub async fn fetch_from_hedged(
+        &self,
+        request: HttpRequest,
+        start: FetchTier,
+        hedge_browser: bool,
+    ) -> Result<FetchResponse, FetchError> {
+        let host = domain(&request.url)?;
+        if start == FetchTier::Auto {
+            return self.fetch(request, FetchTier::Auto).await;
+        }
+        let mut request = request;
+        let _ = self.apply_limitbreak_playbook(&host, &mut request);
+        self.fetch_auto_with_hedge(request, start, hedge_browser)
+            .await
+    }
+
+    pub(crate) fn classify_attempt(
+        &self,
+        request: &HttpRequest,
+        choice: FetchTier,
+        ms: u64,
+        result: Result<FetchResponse, FetchError>,
+    ) -> TierOutcome {
+        match result {
+            Ok(response) => {
+                if request.method == "HEAD" {
+                    let is_2xx = (200..300).contains(&response.status);
+                    return TierOutcome::Done {
+                        response,
+                        is_2xx,
+                        ms,
+                    };
+                }
+                let Some(error) = content_defect(
+                    response.status,
+                    &response.headers,
+                    &response.body,
+                    response.tier,
+                    &response.final_url,
+                ) else {
+                    let is_2xx = (200..300).contains(&response.status);
+                    let content = content_text_len(&response.body);
+                    let thin = is_2xx
+                        && self.options.detect_blocks
+                        && content.is_some_and(|visible| visible < MIN_USEFUL_TEXT);
+                    if thin
+                        && choice == FetchTier::Http
+                        && self.browser.is_some()
+                        && content::has_executable_script(&String::from_utf8_lossy(&response.body))
+                    {
+                        let visible = content.unwrap_or_default();
+                        return TierOutcome::ThinHttp {
+                            visible,
+                            response,
+                            ms,
+                        };
+                    }
+                    if thin {
+                        let visible = content.unwrap_or_default();
+                        return TierOutcome::ThinBrowser {
+                            visible,
+                            response,
+                            ms,
+                        };
+                    }
+                    return TierOutcome::Done {
+                        response,
+                        is_2xx,
+                        ms,
+                    };
+                };
+                if !(200..300).contains(&response.status) && error.kind != FetchErrorKind::Blocked {
+                    return TierOutcome::DefinitiveNon2xx(response);
+                }
+                if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
+                    return TierOutcome::Done {
+                        response,
+                        is_2xx: false,
+                        ms,
+                    };
+                }
+                if !escalatable(error.kind, self.options.detect_blocks) {
+                    return TierOutcome::Fatal(error);
+                }
+                TierOutcome::Escalatable { error, ms }
+            }
+            Err(err) => {
+                if !escalatable(err.kind, self.options.detect_blocks) {
+                    return TierOutcome::Fatal(err);
+                }
+                TierOutcome::Escalatable { error: err, ms }
+            }
+        }
+    }
+
+    pub(crate) async fn try_hedged_http_browser(
+        &self,
+        request: &HttpRequest,
+        cloudflare: &mut bool,
+        first_error: &mut Option<FetchError>,
+        later_errors: &mut Vec<String>,
+        best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
+        force_hedge: bool,
+    ) -> Option<HedgeResult> {
+        let eligible = self.browser.is_some()
+            && request.method == "GET"
+            && request.body.is_none()
+            && self.options.detect_blocks
+            && self.options.max_speculative_hedges > 0
+            && (force_hedge || self.should_hedge_browser(&request.url).await);
+        if !eligible {
+            return None;
+        }
+        let Ok(permit) = self.speculative_permits.clone().try_acquire_owned() else {
+            return None;
+        };
+
+        let http_started = Instant::now();
+        let browser_started = Instant::now();
+        let mut http_fut = Box::pin(async {
+            let mut cf = false;
+            let res = self.attempt(request, FetchTier::Http, &mut cf).await;
+            (res, cf, http_started.elapsed().as_millis() as u64)
+        });
+        let initial_browser_cf = *cloudflare;
+        let mut browser_fut = Box::pin(async {
+            let mut cf = initial_browser_cf;
+            let res = self.attempt(request, FetchTier::Browser, &mut cf).await;
+            (res, cf, browser_started.elapsed().as_millis() as u64)
+        });
+
+        enum FirstDone {
+            Http(Result<FetchResponse, FetchError>, bool, u64),
+            Browser(Result<FetchResponse, FetchError>, bool, u64),
+        }
+
+        let first = tokio::select! {
+            (res, cf, ms) = &mut http_fut => FirstDone::Http(res, cf, ms),
+            (res, cf, ms) = &mut browser_fut => FirstDone::Browser(res, cf, ms),
+        };
+
+        match first {
+            FirstDone::Http(http_res, http_cf, http_ms) => {
+                if http_cf {
+                    *cloudflare = true;
+                }
+                let http_outcome =
+                    self.classify_attempt(request, FetchTier::Http, http_ms, http_res);
+                if http_cf && !initial_browser_cf {
+                    drop(browser_fut);
+                    drop(permit);
+                    match http_outcome {
+                        TierOutcome::Done {
+                            response,
+                            is_2xx,
+                            ms,
+                        } => {
+                            if is_2xx {
+                                self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                                    .await;
+                            }
+                            return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                        }
+                        TierOutcome::DefinitiveNon2xx(response) => {
+                            return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                        }
+                        TierOutcome::Fatal(err) => {
+                            return Some(HedgeResult::Finished(Box::new(Err(err))))
+                        }
+                        TierOutcome::ThinHttp {
+                            visible,
+                            response,
+                            ms,
+                        }
+                        | TierOutcome::ThinBrowser {
+                            visible,
+                            response,
+                            ms,
+                        } => {
+                            *best_thin = Some((visible, response, FetchTier::Http, ms));
+                        }
+                        TierOutcome::Escalatable { error, ms } => {
+                            self.record_outcome(&request.url, FetchTier::Http, false, ms)
+                                .await;
+                            note_failure(first_error, later_errors, FetchTier::Http, error);
+                        }
+                    }
+                    return Some(HedgeResult::Continue(
+                        &[FetchTier::Browser, FetchTier::Headed][..],
+                    ));
+                }
+
+                match http_outcome {
+                    TierOutcome::Done {
+                        response,
+                        is_2xx,
+                        ms,
+                    } => {
+                        drop(browser_fut);
+                        drop(permit);
+                        if is_2xx {
+                            self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                                .await;
+                        }
+                        return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                    }
+                    TierOutcome::DefinitiveNon2xx(response) => {
+                        drop(browser_fut);
+                        drop(permit);
+                        return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                    }
+                    TierOutcome::Fatal(err) => {
+                        drop(browser_fut);
+                        drop(permit);
+                        return Some(HedgeResult::Finished(Box::new(Err(err))));
+                    }
+                    TierOutcome::ThinBrowser { response, ms, .. } => {
+                        drop(browser_fut);
+                        drop(permit);
+                        self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                            .await;
+                        return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                    }
+                    TierOutcome::ThinHttp {
+                        visible,
+                        response,
+                        ms,
+                    } => {
+                        *best_thin = Some((visible, response, FetchTier::Http, ms));
+                    }
+                    TierOutcome::Escalatable { error, ms } => {
+                        self.record_outcome(&request.url, FetchTier::Http, false, ms)
+                            .await;
+                        note_failure(first_error, later_errors, FetchTier::Http, error);
+                    }
+                }
+
+                let (browser_res, browser_cf, browser_ms) = browser_fut.await;
+                drop(permit);
+                if browser_cf {
+                    *cloudflare = true;
+                }
+                let browser_outcome =
+                    self.classify_attempt(request, FetchTier::Browser, browser_ms, browser_res);
+                Some(
+                    self.finish_browser_outcome(
+                        request,
+                        browser_outcome,
+                        first_error,
+                        later_errors,
+                        best_thin,
+                    )
+                    .await,
+                )
+            }
+            FirstDone::Browser(browser_res, browser_cf, browser_ms) => {
+                if browser_cf {
+                    *cloudflare = true;
+                }
+                let browser_outcome =
+                    self.classify_attempt(request, FetchTier::Browser, browser_ms, browser_res);
+                if let TierOutcome::Done {
+                    response,
+                    is_2xx: true,
+                    ms,
+                } = browser_outcome
+                {
+                    drop(http_fut);
+                    drop(permit);
+                    self.record_outcome(&request.url, FetchTier::Browser, true, ms)
+                        .await;
+                    return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                }
+
+                let (http_res, http_cf, http_ms) = http_fut.await;
+                drop(permit);
+                if http_cf {
+                    *cloudflare = true;
+                }
+                let http_outcome =
+                    self.classify_attempt(request, FetchTier::Http, http_ms, http_res);
+                match http_outcome {
+                    TierOutcome::Done {
+                        response,
+                        is_2xx,
+                        ms,
+                    } => {
+                        if is_2xx {
+                            self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                                .await;
+                        }
+                        return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                    }
+                    TierOutcome::DefinitiveNon2xx(response) => {
+                        return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                    }
+                    TierOutcome::Fatal(err) => {
+                        return Some(HedgeResult::Finished(Box::new(Err(err))))
+                    }
+                    TierOutcome::ThinBrowser { response, ms, .. } => {
+                        self.record_outcome(&request.url, FetchTier::Http, true, ms)
+                            .await;
+                        return Some(HedgeResult::Finished(Box::new(Ok(response))));
+                    }
+                    TierOutcome::ThinHttp {
+                        visible,
+                        response,
+                        ms,
+                    } => {
+                        *best_thin = Some((visible, response, FetchTier::Http, ms));
+                    }
+                    TierOutcome::Escalatable { error, ms } => {
+                        self.record_outcome(&request.url, FetchTier::Http, false, ms)
+                            .await;
+                        note_failure(first_error, later_errors, FetchTier::Http, error);
+                    }
+                }
+                if http_cf && !initial_browser_cf {
+                    return Some(HedgeResult::Continue(
+                        &[FetchTier::Browser, FetchTier::Headed][..],
+                    ));
+                }
+                Some(
+                    self.finish_browser_outcome(
+                        request,
+                        browser_outcome,
+                        first_error,
+                        later_errors,
+                        best_thin,
+                    )
+                    .await,
+                )
+            }
+        }
+    }
+
+    async fn finish_browser_outcome(
+        &self,
+        request: &HttpRequest,
+        outcome: TierOutcome,
+        first_error: &mut Option<FetchError>,
+        later_errors: &mut Vec<String>,
+        best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
+    ) -> HedgeResult {
+        match outcome {
+            TierOutcome::Done {
+                response,
+                is_2xx,
+                ms,
+            } => {
+                if let Some((_, _, FetchTier::Http, thin_ms)) = best_thin.take() {
+                    self.record_outcome(&request.url, FetchTier::Http, false, thin_ms)
+                        .await;
+                }
+                if is_2xx {
+                    self.record_outcome(&request.url, FetchTier::Browser, true, ms)
+                        .await;
+                }
+                HedgeResult::Finished(Box::new(Ok(response)))
+            }
+            TierOutcome::DefinitiveNon2xx(response) => {
+                HedgeResult::Finished(Box::new(Ok(best_thin
+                    .take()
+                    .map_or(response, |(_, thin, ..)| thin))))
+            }
+            TierOutcome::ThinBrowser {
+                visible,
+                response,
+                ms,
+            }
+            | TierOutcome::ThinHttp {
+                visible,
+                response,
+                ms,
+            } => {
+                if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
+                    if seen > visible {
+                        self.record_outcome(&request.url, tier, true, earlier_ms)
+                            .await;
+                        return HedgeResult::Finished(Box::new(Ok(earlier)));
+                    }
+                    if tier == FetchTier::Http {
+                        self.record_outcome(&request.url, FetchTier::Http, false, earlier_ms)
+                            .await;
+                    }
+                }
+                self.record_outcome(&request.url, FetchTier::Browser, true, ms)
+                    .await;
+                HedgeResult::Finished(Box::new(Ok(response)))
+            }
+            TierOutcome::Fatal(err) => HedgeResult::Finished(Box::new(
+                best_thin.take().map(|(_, thin, ..)| thin).ok_or(err),
+            )),
+            TierOutcome::Escalatable { error, ms } => {
+                self.record_outcome(&request.url, FetchTier::Browser, false, ms)
+                    .await;
+                note_failure(first_error, later_errors, FetchTier::Browser, error);
+                HedgeResult::Continue(&[FetchTier::Headed][..])
+            }
+        }
+    }
+}

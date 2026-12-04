@@ -257,8 +257,7 @@ impl Shared {
                     && record
                         .probed
                         .is_none_or(|at| at.elapsed() >= REPROBE_INTERVAL);
-                // A due route runs the ladder from HTTP once; the requests
-                // after it keep the route until the next probe.
+                // Re-probe due routes from HTTP with speculative browser hedge (#42, #93).
                 request.tier = if due {
                     record.probed = Some(Instant::now());
                     FetchTier::Http
@@ -266,6 +265,7 @@ impl Shared {
                     record.tier
                 };
                 request.learned_route = true;
+                request.hedge_browser = due;
             }
         }
         let cached = if request.method == "GET" {
@@ -317,14 +317,14 @@ impl Shared {
         let mut result = timeout_at(deadline, self.backend.fetch(request.clone()))
             .await
             .map_err(|_| DaemonError::new("timeout", "upstream fetch exceeded deadline"))?;
-        // A learned browser route might have gone stale; let the policy retry
-        // from HTTP only for an error the other tier can plausibly fix.
+        // Retry a stale learned route through `auto` on retryable errors.
         if result.as_ref().err().is_some_and(retryable_backend_error)
             && request.tier != original_tier
             && original_tier == FetchTier::Auto
         {
             request.tier = FetchTier::Auto;
             request.learned_route = false;
+            request.hedge_browser = false;
             tokio::time::sleep(self.config.site_interval).await;
             self.upstream.fetch_add(1, Ordering::Relaxed);
             result = timeout_at(deadline, self.backend.fetch(request.clone()))
