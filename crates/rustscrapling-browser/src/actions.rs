@@ -219,10 +219,27 @@ struct DialogReply {
     prompt_text: Option<String>,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NavigationState {
+    #[default]
+    Idle,
+    /// A cross-document main-frame navigation started while `from_loader` was
+    /// active. Late lifecycle events still tagged with `from_loader` belong to
+    /// the outgoing document and cannot clear this state.
+    CrossDocument { from_loader: Option<String> },
+}
+
+impl NavigationState {
+    pub(crate) fn is_navigating(&self) -> bool {
+        matches!(self, Self::CrossDocument { .. })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MonitorState {
-    loader_id: Option<String>,
-    lifecycle: HashSet<String>,
+    pub(crate) loader_id: Option<String>,
+    pub(crate) lifecycle: HashSet<String>,
+    pub(crate) navigation: NavigationState,
     dialog_replies: VecDeque<DialogReply>,
     dialog_error: Option<(usize, String)>,
     mouse: (f64, f64),
@@ -238,6 +255,12 @@ pub(crate) struct MonitorState {
     next_frame_seq: u64,
     main_frame_seq: u64,
     main_url: Option<String>,
+    /// Live main-frame URL from `Page.frameNavigated` /
+    /// `Page.navigatedWithinDocument`, cleared before each `Page.navigate`.
+    pub(crate) navigated_url: Option<String>,
+    /// User-Agent applied via `Emulation.setUserAgentOverride`, so clearance
+    /// capture can read it without a `Runtime.evaluate` round-trip.
+    pub(crate) applied_user_agent: Option<String>,
     /// While set, paused requests of a disabled resource type are failed as
     /// blocked by the client; all others continue unchanged.
     pub(crate) block_paused_requests: bool,
@@ -262,7 +285,7 @@ pub(crate) struct MonitorState {
 
 pub(crate) struct PageMonitor {
     pub(crate) state: StdMutex<MonitorState>,
-    changed: Notify,
+    pub(crate) changed: Notify,
 }
 
 impl PageMonitor {
@@ -347,22 +370,75 @@ pub(crate) fn spawn_monitor(
                     if name != "init" {
                         state.lifecycle.insert(name.to_owned());
                     }
+                    if matches!(name, "DOMContentLoaded" | "load") {
+                        let stale_outgoing = matches!(
+                            &state.navigation,
+                            NavigationState::CrossDocument {
+                                from_loader: Some(prev),
+                            } if state.loader_id.as_deref() == Some(prev.as_str())
+                        );
+                        if !stale_outgoing {
+                            state.navigation = NavigationState::Idle;
+                        }
+                    }
                     drop(state);
                     shared.changed.notify_waiters();
                 }
                 "Page.frameAttached" => {
                     let mut state = shared.lock();
                     state.next_frame_seq += 1;
+                    drop(state);
+                    shared.changed.notify_waiters();
+                }
+                "Page.frameDetached" | "Target.attachedToTarget" | "Target.detachedFromTarget" => {
+                    shared.changed.notify_waiters();
+                }
+                "Page.frameStartedNavigating" => {
+                    if event.params.get("frameId").and_then(Value::as_str)
+                        == Some(main_frame.as_str())
+                    {
+                        let same_document = matches!(
+                            event.params.get("navigationType").and_then(Value::as_str),
+                            Some("sameDocument" | "historySameDocument")
+                        );
+                        if !same_document {
+                            let mut state = shared.lock();
+                            let from_loader = state.loader_id.clone();
+                            state.navigation = NavigationState::CrossDocument { from_loader };
+                            drop(state);
+                            shared.changed.notify_waiters();
+                        }
+                    }
+                }
+                "Page.frameStoppedLoading" => {
+                    if event.params.get("frameId").and_then(Value::as_str)
+                        == Some(main_frame.as_str())
+                    {
+                        shared.lock().navigation = NavigationState::Idle;
+                        shared.changed.notify_waiters();
+                    }
                 }
                 "Page.frameNavigated" => {
                     if event.params.pointer("/frame/parentId").is_none() {
                         let mut state = shared.lock();
                         state.world = None;
+                        state.navigation = NavigationState::Idle;
                         let url = event
                             .params
                             .pointer("/frame/url")
                             .and_then(Value::as_str)
-                            .map(str::to_owned);
+                            .map(|base| {
+                                let fragment = event
+                                    .params
+                                    .pointer("/frame/urlFragment")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if fragment.is_empty() {
+                                    base.to_owned()
+                                } else {
+                                    format!("{base}{fragment}")
+                                }
+                            });
                         if state
                             .main_url
                             .as_deref()
@@ -371,7 +447,8 @@ pub(crate) fn spawn_monitor(
                             state.main_frame_seq = state.next_frame_seq;
                             state.next_frame_seq += 1;
                         }
-                        state.main_url = url;
+                        state.main_url = url.clone();
+                        state.navigated_url = url;
                         let loader = event
                             .params
                             .pointer("/frame/loaderId")
@@ -380,6 +457,19 @@ pub(crate) fn spawn_monitor(
                         if loader.is_some() && state.loader_id != loader {
                             state.loader_id = loader;
                             state.lifecycle.clear();
+                        }
+                        drop(state);
+                        shared.changed.notify_waiters();
+                    }
+                }
+                "Page.navigatedWithinDocument" => {
+                    if event.params.get("frameId").and_then(Value::as_str)
+                        == Some(main_frame.as_str())
+                    {
+                        let mut state = shared.lock();
+                        state.navigation = NavigationState::Idle;
+                        if let Some(url) = event.params.get("url").and_then(Value::as_str) {
+                            state.navigated_url = Some(url.to_owned());
                         }
                         drop(state);
                         shared.changed.notify_waiters();

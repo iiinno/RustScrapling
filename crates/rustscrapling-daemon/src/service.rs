@@ -99,6 +99,7 @@ struct Cached {
 
 struct Learned {
     tier: FetchTier,
+    cloudflare_chrome: bool,
     expires: Instant,
     /// When an `auto` request for the host last ran the ladder from its
     /// cheapest tier; `None` not since this daemon started (#42).
@@ -156,12 +157,13 @@ impl Shared {
                 restored
                     .learning
                     .into_iter()
-                    .filter_map(|(host, tier, remaining)| {
-                        now.checked_add(remaining).map(|expires| {
+                    .filter_map(|entry| {
+                        now.checked_add(entry.remaining).map(|expires| {
                             (
-                                host,
+                                entry.host,
                                 Learned {
-                                    tier,
+                                    tier: entry.tier,
+                                    cloudflare_chrome: entry.cloudflare_chrome,
                                     expires,
                                     probed: None,
                                 },
@@ -358,22 +360,35 @@ impl Shared {
         }
         if learnable(&result) {
             let mut learning = self.learning.lock().await;
+            let prev = learning.get(&host);
             // The route's own successes do not postpone its next probe.
-            let probed = learning
-                .get(&host)
+            let probed = prev
                 .and_then(|record| record.probed)
                 .or_else(|| Some(Instant::now()));
+            // Keep the Cloudflare-Chrome flag across HTTP clearance replays
+            // (D-049): clearances live only in memory, so after a restart this
+            // host still needs Chrome. A non-fallback browser success (Obscura)
+            // clears it.
+            let cloudflare_chrome = used_chrome_cloudflare(&result)
+                || (result.tier == FetchTier::Http
+                    && prev.is_some_and(|record| record.cloudflare_chrome));
             learning.insert(
                 host.clone(),
                 Learned {
                     tier: result.tier,
+                    cloudflare_chrome,
                     expires: Instant::now() + self.config.learning_ttl,
                     probed,
                 },
             );
             drop(learning);
             self.persistence
-                .save_learning(host, result.tier, self.config.learning_ttl)
+                .save_learning(
+                    host,
+                    result.tier,
+                    cloudflare_chrome,
+                    self.config.learning_ttl,
+                )
                 .await;
             if request.method == "GET" && cacheable(&result) {
                 self.store_cache(key, result.clone(), persistable).await;
@@ -496,6 +511,25 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
+}
+
+fn used_chrome_cloudflare(result: &FetchResult) -> bool {
+    if result.tier == FetchTier::Headed {
+        return true;
+    }
+    let Some(protocol) = result.protocol.as_deref() else {
+        return false;
+    };
+    let mut chrome_fallback = false;
+    let mut blocked_reason = false;
+    for part in protocol.split("; ") {
+        if let Some(value) = part.strip_prefix("fallback=") {
+            chrome_fallback = value == "chrome";
+        } else if let Some(value) = part.strip_prefix("reason=") {
+            blocked_reason = value == "blocked";
+        }
+    }
+    chrome_fallback && blocked_reason
 }
 
 fn learnable(result: &FetchResult) -> bool {
@@ -635,6 +669,7 @@ struct WireRequest {
 pub struct DaemonServer {
     state_file: PathBuf,
     address: String,
+    has_cloudflare_chrome_hosts: bool,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -680,6 +715,10 @@ impl DaemonServer {
                     return Err(error);
                 }
             };
+        let has_cloudflare_chrome_hosts = restored
+            .learning
+            .iter()
+            .any(|entry| entry.cloudflare_chrome);
         let mut shared = Shared::new(backend, config, persistence, restored);
         shared.tools = tools;
         let shared = Arc::new(shared);
@@ -694,6 +733,7 @@ impl DaemonServer {
         Ok(Self {
             state_file: path,
             address,
+            has_cloudflare_chrome_hosts,
             stop,
             task,
         })
@@ -704,6 +744,11 @@ impl DaemonServer {
     }
     pub fn state_file(&self) -> &Path {
         &self.state_file
+    }
+    /// Whether the restored daemon learning state contains at least one
+    /// non-expired host that needed Chrome for Cloudflare (D-041, D-059).
+    pub fn has_cloudflare_chrome_hosts(&self) -> bool {
+        self.has_cloudflare_chrome_hosts
     }
 
     pub fn request_shutdown(&self) {
@@ -1235,5 +1280,164 @@ mod stale_state_tests {
         assert_eq!(refused.kind, "stale_state");
         assert!(path.exists());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cloudflare_prewarm_state_tests {
+    use super::*;
+
+    struct ScriptedBackend(Mutex<VecDeque<FetchResult>>);
+
+    impl FetchBackend for ScriptedBackend {
+        fn fetch<'a>(&'a self, _request: FetchRequest) -> FetchFuture<'a> {
+            Box::pin(async move {
+                Ok(self
+                    .0
+                    .lock()
+                    .await
+                    .pop_front()
+                    .expect("scripted fetch response"))
+            })
+        }
+    }
+
+    fn ok_page(url: &str, tier: FetchTier, protocol: Option<&str>) -> FetchResult {
+        FetchResult {
+            status: 200,
+            final_url: url.into(),
+            headers: vec![("content-type".into(), "text/html".into())],
+            body: format!(
+                "<html><body><main>{}</main></body></html>",
+                "Readable body text for daemon learning test. ".repeat(10)
+            )
+            .into_bytes(),
+            tier,
+            protocol: protocol.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudflare_chrome_hosts_gate_startup_prewarm_and_survive_http_replay() {
+        let dir =
+            std::env::temp_dir().join(format!("rustscrapling-cf-prewarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        restrict_directory(&dir).unwrap();
+        let state_file = dir.join("daemon.json");
+
+        // 1) Fresh state has no learned Cloudflare-Chrome hosts.
+        let cfg = DaemonConfig {
+            state_file: state_file.clone(),
+            site_interval: Duration::ZERO,
+            ..DaemonConfig::default()
+        };
+        let backend = Arc::new(ScriptedBackend(Mutex::new(VecDeque::from([
+            ok_page("https://plain.example/", FetchTier::Http, Some("HTTP/2")),
+            ok_page("https://spa.example/", FetchTier::Browser, Some("CDP")),
+        ]))));
+        let daemon = DaemonServer::start(cfg.clone(), backend).await.unwrap();
+        assert!(!daemon.has_cloudflare_chrome_hosts());
+        let client = DaemonClient::discover(&state_file).await.unwrap().unwrap();
+        client
+            .fetch(FetchRequest::get("https://plain.example/"))
+            .await
+            .unwrap();
+        client
+            .fetch(FetchRequest::get("https://spa.example/"))
+            .await
+            .unwrap();
+        client.stop().await.unwrap();
+        daemon.wait().await.unwrap();
+
+        // 2) Restart with only HTTP + Obscura hosts: still no Chrome pre-warm.
+        let backend = Arc::new(ScriptedBackend(Mutex::new(VecDeque::from([
+            ok_page(
+                "https://cf.example/",
+                FetchTier::Browser,
+                Some("CDP; fallback=chrome; reason=blocked"),
+            ),
+            // D-049 clearance replay over HTTP keeps the Cloudflare-Chrome flag.
+            ok_page("https://cf.example/p2", FetchTier::Http, Some("HTTP/2")),
+        ]))));
+        let daemon = DaemonServer::start(cfg.clone(), backend).await.unwrap();
+        assert!(
+            !daemon.has_cloudflare_chrome_hosts(),
+            "HTTP and Obscura hosts must not trigger Chrome pre-warm"
+        );
+        let client = DaemonClient::discover(&state_file).await.unwrap().unwrap();
+        client
+            .fetch(FetchRequest::get("https://cf.example/"))
+            .await
+            .unwrap();
+        client
+            .fetch(FetchRequest::get("https://cf.example/p2"))
+            .await
+            .unwrap();
+        client.stop().await.unwrap();
+        daemon.wait().await.unwrap();
+
+        // 3) Restart after learning a Cloudflare-Chrome host: pre-warm enabled.
+        let backend = Arc::new(ScriptedBackend(Mutex::new(VecDeque::new())));
+        let daemon = DaemonServer::start(cfg, backend).await.unwrap();
+        assert!(
+            daemon.has_cloudflare_chrome_hosts(),
+            "persisted Cloudflare-Chrome host must enable Chrome pre-warm after restart"
+        );
+        daemon.request_shutdown();
+        daemon.wait().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_learning_db_without_cloudflare_column_migrates_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("rustscrapling-cf-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        restrict_directory(&dir).unwrap();
+        let state_file = dir.join("daemon.json");
+        let db_path = dir.join("daemon.json.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE daemon_learning (
+                     host TEXT PRIMARY KEY NOT NULL,
+                     tier TEXT NOT NULL,
+                     expires_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            let future_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 60_000;
+            conn.execute(
+                "INSERT INTO daemon_learning(host, tier, expires_ms) VALUES ('legacy.example', 'browser', ?1)",
+                rusqlite::params![future_ms],
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cfg = DaemonConfig {
+            state_file: state_file.clone(),
+            site_interval: Duration::ZERO,
+            ..DaemonConfig::default()
+        };
+        let backend = Arc::new(ScriptedBackend(Mutex::new(VecDeque::new())));
+        let daemon = DaemonServer::start(cfg, backend).await.unwrap();
+        assert!(
+            !daemon.has_cloudflare_chrome_hosts(),
+            "legacy browser row defaults cloudflare=0"
+        );
+        daemon.request_shutdown();
+        daemon.wait().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

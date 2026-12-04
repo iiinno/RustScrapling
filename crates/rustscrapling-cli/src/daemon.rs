@@ -194,6 +194,40 @@ async fn start(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
 }
 
 const DAEMON_BROWSER_POOL: usize = 3;
+const BROWSER_PREWARM_ENV: &str = "RUSTSCRAPLING_BROWSER_PREWARM";
+
+/// Decide whether the daemon should pre-warm Chrome at startup (D-041, D-059).
+/// By default, Chrome is only pre-warmed when the persisted host learning
+/// state already contains at least one host that used Chrome for Cloudflare,
+/// so deployments that never hit Cloudflare keep zero idle Chrome processes.
+/// `RUSTSCRAPLING_BROWSER_PREWARM` overrides this (`1`/`true`/`yes`/`on` forces
+/// pre-warm, `0`/`false`/`no`/`off` disables it).
+fn should_prewarm_cloudflare(has_learned_cloudflare_host: bool) -> bool {
+    let raw = std::env::var(BROWSER_PREWARM_ENV).ok();
+    should_prewarm_with_env(raw.as_deref(), has_learned_cloudflare_host)
+}
+
+fn should_prewarm_with_env(env_value: Option<&str>, has_learned_cloudflare_host: bool) -> bool {
+    match env_value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value)
+            if matches!(
+                value.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ) =>
+        {
+            false
+        }
+        Some(value)
+            if matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) =>
+        {
+            true
+        }
+        _ => has_learned_cloudflare_host,
+    }
+}
 
 async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let mut options = HttpOptions {
@@ -206,7 +240,8 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     // The daemon serves overlapping requests: three browsers per engine run
     // them in parallel instead of in a queue (#41).
     crate::browser_adapter::set_default_pool_size(DAEMON_BROWSER_POOL);
-    if let Some(browser) = BrowserLane::open(None, None, None, None, None) {
+    let browser_lane = BrowserLane::open(None, None, None, None, None);
+    if let Some(browser) = &browser_lane {
         fetcher = fetcher.with_browser(browser.backend());
     }
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
@@ -216,10 +251,23 @@ async fn serve(cfg: DaemonConfig, direct: bool) -> Result<(), String> {
     let daemon = DaemonServer::start_with_fetcher_and_tools(cfg, fetcher, tools)
         .await
         .map_err(|e| typed_error(&e))?;
-    daemon
+    // Pre-warm Chrome and its default tab in the background once the IPC
+    // listener is live, only when the persisted learning state records at
+    // least one host that used Chrome for Cloudflare (D-041, D-059) or when
+    // explicitly enabled via `RUSTSCRAPLING_BROWSER_PREWARM`.
+    if let Some(browser) = &browser_lane {
+        if should_prewarm_cloudflare(daemon.has_cloudflare_chrome_hosts()) {
+            browser.warm_up_cloudflare();
+        }
+    }
+    let outcome = daemon
         .wait_or_terminate()
         .await
-        .map_err(|e| typed_error(&e))
+        .map_err(|e| typed_error(&e));
+    if let Some(browser) = &browser_lane {
+        browser.shutdown().await;
+    }
+    outcome
 }
 
 /// Daemon-side adapter from IPC tool calls to the MCP executor.
@@ -240,5 +288,24 @@ impl rustscrapling_daemon::ToolHost for McpToolHost {
             serde_json::to_value(result)
                 .map_err(|error| DaemonError::new("internal", error.to_string()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_prewarm_with_env;
+
+    #[test]
+    fn prewarm_follows_learned_cloudflare_hosts_unless_overridden() {
+        assert!(!should_prewarm_with_env(None, false));
+        assert!(should_prewarm_with_env(None, true));
+        assert!(!should_prewarm_with_env(Some(""), false));
+        assert!(should_prewarm_with_env(Some(""), true));
+        assert!(!should_prewarm_with_env(Some("0"), true));
+        assert!(!should_prewarm_with_env(Some("false"), true));
+        assert!(!should_prewarm_with_env(Some("off"), true));
+        assert!(should_prewarm_with_env(Some("1"), false));
+        assert!(should_prewarm_with_env(Some("true"), false));
+        assert!(should_prewarm_with_env(Some("on"), false));
     }
 }

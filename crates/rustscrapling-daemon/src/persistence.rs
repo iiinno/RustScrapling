@@ -13,9 +13,16 @@ const MAX_JSON: usize = 6 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Persistence(Arc<Mutex<Connection>>);
 
+pub(crate) struct RestoredLearning {
+    pub host: String,
+    pub tier: FetchTier,
+    pub cloudflare_chrome: bool,
+    pub remaining: Duration,
+}
+
 pub(crate) struct Restored {
     pub cache: Vec<(String, FetchResult, Duration)>,
-    pub learning: Vec<(String, FetchTier, Duration)>,
+    pub learning: Vec<RestoredLearning>,
 }
 
 impl Persistence {
@@ -69,10 +76,12 @@ impl Persistence {
              CREATE TABLE IF NOT EXISTS daemon_learning (
                  host TEXT PRIMARY KEY NOT NULL,
                  tier TEXT NOT NULL,
-                 expires_ms INTEGER NOT NULL
+                 expires_ms INTEGER NOT NULL,
+                 cloudflare INTEGER NOT NULL DEFAULT 0
              );",
         )
         .map_err(|_| storage_error())?;
+        ensure_cloudflare_column(&conn)?;
         let now = now_ms();
         let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         let mut restored = Restored {
@@ -124,7 +133,7 @@ impl Persistence {
         {
             let mut stmt = conn
                 .prepare(
-                    "SELECT host, tier, expires_ms FROM daemon_learning
+                    "SELECT host, tier, expires_ms, cloudflare FROM daemon_learning
                      WHERE expires_ms > ?1 AND expires_ms <= ?2 AND length(host) <= 253",
                 )
                 .map_err(|_| storage_error())?;
@@ -134,10 +143,11 @@ impl Persistence {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 })
                 .map_err(|_| storage_error())?;
-            for (host, tier, expires) in rows.flatten() {
+            for (host, tier, expires, cloudflare) in rows.flatten() {
                 if let Some(tier) = tier_from_str(&tier) {
                     // Do not trust arbitrary host strings from a modified database.
                     if !host.is_empty()
@@ -145,11 +155,12 @@ impl Persistence {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
                     {
-                        restored.learning.push((
+                        restored.learning.push(RestoredLearning {
                             host,
                             tier,
-                            Duration::from_millis((expires - now) as u64),
-                        ));
+                            cloudflare_chrome: cloudflare != 0 || tier == FetchTier::Headed,
+                            remaining: Duration::from_millis((expires - now) as u64),
+                        });
                     }
                 }
             }
@@ -157,14 +168,22 @@ impl Persistence {
         Ok((Self(Arc::new(Mutex::new(conn))), restored))
     }
 
-    pub async fn save_learning(&self, host: String, tier: FetchTier, ttl: Duration) {
+    pub async fn save_learning(
+        &self,
+        host: String,
+        tier: FetchTier,
+        cloudflare_chrome: bool,
+        ttl: Duration,
+    ) {
         let store = self.clone();
         let expires = now_ms().saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX));
+        let cf_flag = i64::from(cloudflare_chrome);
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(conn) = store.0.lock() {
                 let _ = conn.execute(
-                    "INSERT OR REPLACE INTO daemon_learning(host,tier,expires_ms) VALUES (?1,?2,?3)",
-                    params![host, tier_as_str(tier), expires],
+                    "INSERT OR REPLACE INTO daemon_learning(host,tier,expires_ms,cloudflare)
+                     VALUES (?1,?2,?3,?4)",
+                    params![host, tier_as_str(tier), expires, cf_flag],
                 );
                 let _ = conn.execute(
                     "DELETE FROM daemon_learning WHERE expires_ms <= ?1",
@@ -331,6 +350,25 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis();
     i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+fn ensure_cloudflare_column(conn: &Connection) -> Result<(), DaemonError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(daemon_learning)")
+        .map_err(|_| storage_error())?;
+    let has_column = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|_| storage_error())?
+        .flatten()
+        .any(|name| name == "cloudflare");
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE daemon_learning ADD COLUMN cloudflare INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|_| storage_error())?;
+    }
+    Ok(())
 }
 
 fn storage_error() -> DaemonError {

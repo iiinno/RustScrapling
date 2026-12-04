@@ -151,10 +151,7 @@ async fn a_data_received_burst_does_not_evict_the_document_response() {
             BrowserGetOptions {
                 navigation_timeout: Duration::from_secs(5),
                 capture_network: true,
-                settings: None,
-                referrer: None,
-                max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
-                wait: Default::default(),
+                ..BrowserGetOptions::default()
             },
         )
         .await
@@ -316,10 +313,7 @@ async fn a_top_level_response_with_an_unexpected_type_keeps_its_status() {
             BrowserGetOptions {
                 navigation_timeout: Duration::from_secs(5),
                 capture_network: true,
-                settings: None,
-                referrer: None,
-                max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
-                wait: Default::default(),
+                ..BrowserGetOptions::default()
             },
         )
         .await
