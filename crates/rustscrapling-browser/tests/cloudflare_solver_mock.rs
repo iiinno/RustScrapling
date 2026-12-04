@@ -31,6 +31,9 @@ struct Scripted {
     clears_after: usize,
     /// The document served once the challenge cleared.
     cleared: &'static str,
+    /// `document.readyState` once the challenge cleared; `interactive` is a
+    /// landing page that never fires its load event.
+    cleared_ready: &'static str,
     presses: AtomicUsize,
     log: Mutex<Vec<String>>,
 }
@@ -40,6 +43,7 @@ impl Scripted {
         Self {
             clears_after,
             cleared: CLEARED,
+            cleared_ready: "complete",
             presses: AtomicUsize::new(0),
             log: Mutex::new(Vec::new()),
         }
@@ -132,7 +136,9 @@ async fn serve(stream: tokio::net::TcpStream, state: Arc<Scripted>) {
             "DOM.getOuterHTML" => json!({"outerHTML": state.document()}),
             "Runtime.evaluate" => json!({"result": {"type": "string", "value": "complete"}}),
             "Runtime.callFunctionOn" => {
-                let value = if ready_state {
+                let value = if ready_state && state.is_cleared() {
+                    json!(state.cleared_ready)
+                } else if ready_state {
                     json!("complete")
                 } else {
                     Value::Null
@@ -175,10 +181,19 @@ async fn scripted_page_landing_on(
     clears_after: usize,
     cleared: &'static str,
 ) -> (BrowserClient, Arc<Scripted>) {
+    scripted_page_with(clears_after, cleared, "complete").await
+}
+
+async fn scripted_page_with(
+    clears_after: usize,
+    cleared: &'static str,
+    cleared_ready: &'static str,
+) -> (BrowserClient, Arc<Scripted>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
     let mut scripted = Scripted::new(clears_after);
     scripted.cleared = cleared;
+    scripted.cleared_ready = cleared_ready;
     let state = Arc::new(scripted);
     let served = Arc::clone(&state);
     tokio::spawn(async move {
@@ -253,6 +268,25 @@ async fn a_landing_page_that_loads_turnstile_ends_the_clear_wait() {
     assert!(
         started.elapsed() < std::time::Duration::from_secs(6),
         "the solve waited out the clear window: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A landing page that never fires its load event (Stack Overflow stayed
+/// `interactive` for over 25 s) is read once it is parsed. Waiting for `load`
+/// with the fetch's own 30 s budget turned a cleared challenge into a timeout.
+#[tokio::test]
+async fn a_landing_page_without_a_load_event_is_read_once_parsed() {
+    let (client, state) = scripted_page_with(1, CLEARED, "interactive").await;
+    let page = client.open_page(false).await.expect("page");
+    let started = std::time::Instant::now();
+    solve_cloudflare(&page, 30_000.0)
+        .await
+        .expect("a parsed landing page is solved");
+    assert_eq!(state.count("Input.dispatchMouseEvent(mousePressed)"), 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the solve waited for a load event that never came: {:?}",
         started.elapsed()
     );
 }

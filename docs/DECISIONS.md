@@ -795,6 +795,13 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 
 ## D-057 ページの監視は、子ターゲットの離脱では止めない（2026-12-04、`fix/monitor-survives-child-detach`）
 
-- 問題: ページの監視タスク（`spawn_monitor`）は、自分のセッションに届いた `Target.detachedFromTarget` で終わっていた。このイベントは子（別プロセスの iframe や worker）が離れたときに届く。サイトをまたぐ移動ではたいてい届く。ページ自身の離脱は親のセッションに届くので、この行は子の離脱で監視を止めるだけだった。監視が止まると、そのタブは lifecycle を受け取らない。public-only ガードが止めた要求にも応答しない。配備中の daemon では、Chrome の既定タブで medium.com を開いた後に scrapingcourse.com の challenge を解くと、widget を押した後の `networkIdle` 待ちが 30 秒の制限まで終わらなかった。比較の実行で cloudflare-challenge だけが落ちていた原因はこれである。
+- 問題: ページの監視タスク（`spawn_monitor`）は、自分のセッションに届いた `Target.detachedFromTarget` で終わっていた。このイベントは子（別プロセスの iframe や worker）が離れたときに届く。サイトをまたぐ移動ではたいてい届く。ページ自身の離脱は親のセッションに届くので、この行は子の離脱で監視を止めるだけだった。監視が止まると、そのタブは lifecycle を受け取らない。プロキシ認証のために止めた要求（`Fetch.requestPaused`）にも応答しない。配備中の daemon では、Chrome の既定タブで medium.com を開いた後に scrapingcourse.com の challenge を解くと、widget を押した後の `networkIdle` 待ちが 30 秒の制限まで終わらなかった。比較の実行で cloudflare-challenge だけが落ちていた原因はこれである。
 - 決定: 監視を終えるのは、`Inspector.detached` と、params の `sessionId` がこのページのセッションである `Target.detachedFromTarget` だけにする。子の離脱は無視する。
 - 試験: `browser/tests/page_monitor_child_detach.rs`。`a_child_target_detaching_does_not_stop_the_page_monitor` は、修正前は 5 秒の待ちで落ちた。`the_page_detaching_stops_the_page_monitor` は、ページ自身の離脱の判定を外すと落ちた。実サイトでは、修正前は medium.com、javascript-rendering、cloudflare-challenge の順の取得で 3 件目が 30 秒で落ちた。修正後は 13.2 秒で着地ページの本文を取れた。
+
+## D-058 challenge を解いた後の load 待ちは 3 秒までにし、その後は構文解析の完了で進む（D-057 の続き、2026-12-04、`fix/solver-load-grace`）
+
+- 問題: D-057 でページの監視が止まらなくなると、Cloudflare の solver の load 待ちが本当に `load` を待つようになった。それまでは、challenge の iframe が外れた時点で監視が止まり、残った古い `load` で待ちがすぐ終わっていた。stackoverflow.com の質問ページは、解いた後 25 秒を過ぎても `load` が来ない（`readyState` は `interactive` のまま）。そのため 30 秒の取得が時間切れになった。比較の実行（run11）で見つかり、作業用 daemon では 5 回中 2 回落ちた。
+- 決定: solver の load 待ち（`page_stability`、`settle_after_solve`、待機画面型の challenge の待ち）は、`load` を最大 3 秒（`LOAD_GRACE_MS`）待つ。来なければ `DOMContentLoaded` で進む。`settle_after_solve` の URL と文書サイズを比べるループは、`DOMContentLoaded` だけを待つ。本文の描画が遅いページは、D-056 の本文待ちが受け持つ。
+- 試験: `browser/tests/cloudflare_solver_mock.rs` の `a_landing_page_without_a_load_event_is_read_once_parsed`。修正前は 30 秒かかって落ちた。実サイトでは、作業用 daemon で scrapingcourse.com の cloudflare-challenge と stackoverflow.com を 3 回ずつ取り、6 回とも通った（9.4〜19.5 秒）。
+- 互換影響: D-057 の前の版より 1〜2 秒遅い（同じ条件で 8.3〜16.7 秒）。前の版は古い lifecycle で待ちを素通りしていた。解いた後の network idle 待ち（最大 5 秒）が、今は実際に待つようになったことが大きい。
