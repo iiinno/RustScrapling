@@ -1,9 +1,6 @@
 //! Extract readable article content, metadata and relevant paragraphs from HTML.
-//!
-//! The DOM and HTML sanitization are shared by the Markdown and plain-text
-//! outputs. Inputs from the network remain *untrusted source material*: HTML
-//! filtering can remove invisible instructions and active content, but cannot
-//! determine whether visible article prose is an instruction to an LLM.
+//! The DOM and HTML sanitization are shared by Markdown and plain-text outputs.
+//! Inputs remain *untrusted source material*: filtering removes active/hidden HTML.
 
 pub mod compat;
 mod markdownify;
@@ -11,6 +8,7 @@ mod metadata;
 pub mod provenance;
 mod rank;
 mod sanitize;
+pub mod structured;
 pub mod warc;
 
 pub use metadata::Metadata;
@@ -19,6 +17,7 @@ pub use provenance::{
     ProvenanceDocument, ProvenanceMeta,
 };
 pub use rank::{rank_paragraphs, RankedParagraph};
+pub use structured::{extract_structured, StructuredData};
 pub use warc::{
     append_warc_response, read_warc_responses, replay_warc_provenance, warc_date_from_unix_ms,
     WarcRecord, WarcWriter,
@@ -39,17 +38,18 @@ pub struct ExtractOptions<'a> {
     pub content_language: Option<&'a str>,
 }
 
+/// Extracted article content, metadata, and optional Tier 0 structured data.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ExtractedPage {
     pub metadata: Metadata,
-    /// Article HTML after active elements, hidden content and unsafe URLs are removed.
     pub html: String,
     pub markdown: String,
     pub text: String,
     pub headings: Vec<String>,
-    /// In document order without a query, decreasing relevance with one.
     pub paragraphs: Vec<RankedParagraph>,
     pub stats: ExtractionStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured: Option<StructuredData>,
 }
 
 /// Extract from raw HTML using the default HTML5 parser.
@@ -92,13 +92,56 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
         headings,
         paragraphs,
         stats,
+        structured: None,
     })
 }
 
-/// Convert the main article content to Markdown, with the same exclusions as
-/// [`extract`]. Unlike converting a whole page, this omits page chrome.
+/// Convert the main article content to Markdown, omitting page chrome.
 pub fn markdown(html: &str) -> Result<String, String> {
     Ok(extract(html, ExtractOptions::default())?.markdown)
+}
+
+/// Opt-in extraction that also collects Tier 0 structured payloads
+/// (`__NEXT_DATA__`, `__NUXT__`, JSON-LD) into [`ExtractedPage::structured`]
+/// (#67). When the DOM body is thin or empty, falls back exclusively to a
+/// JSON-LD `Article`-family `articleBody` (never `Organization`/`WebSite`
+/// descriptions or raw framework JSON).
+pub fn extract_with_structured(
+    html: &str,
+    options: ExtractOptions<'_>,
+) -> Result<ExtractedPage, String> {
+    let dom = parse_html(html, &Html5Options::default())?;
+    extract_dom_with_structured(&dom, options)
+}
+
+/// Opt-in [`extract_dom`] variant that populates [`ExtractedPage::structured`]
+/// and applies the strict JSON-LD `Article.articleBody` fallback when needed.
+pub fn extract_dom_with_structured(
+    dom: &Dom,
+    options: ExtractOptions<'_>,
+) -> Result<ExtractedPage, String> {
+    let mut page = extract_dom(dom, options)?;
+    let data = structured::extract_structured(dom);
+    if structured::non_whitespace_chars(&page.text) < structured::ARTICLE_BODY_MIN_CHARS {
+        if let Some(body) = data.article_body.as_ref() {
+            if structured::non_whitespace_chars(body) >= structured::ARTICLE_BODY_MIN_CHARS {
+                let raw_paragraphs: Vec<String> = body
+                    .split("\n\n")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                page.text = body.clone();
+                page.markdown = body.clone();
+                page.paragraphs =
+                    rank::rank_paragraphs(&raw_paragraphs, options.query.unwrap_or_default());
+            }
+        }
+    }
+    if data.has_data() {
+        page.structured = Some(data);
+    }
+    Ok(page)
 }
 
 /// Coverage statistics comparing the selected extraction root against the
