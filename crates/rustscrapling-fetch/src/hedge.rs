@@ -83,12 +83,10 @@ impl Fetcher {
         start: FetchTier,
         hedge_browser: bool,
     ) -> Result<FetchResponse, FetchError> {
-        let host = domain(&request.url)?;
+        let _ = domain(&request.url)?;
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
         }
-        let mut request = request;
-        let _ = self.apply_limitbreak_playbook(&host, &mut request);
         self.fetch_auto_with_hedge(request, start, hedge_browser)
             .await
     }
@@ -158,13 +156,13 @@ impl Fetcher {
                         ms,
                     };
                 }
-                if !escalatable(error.kind, self.options.detect_blocks) {
+                if !escalatable(&error, self.options.detect_blocks) {
                     return TierOutcome::Fatal(error);
                 }
                 TierOutcome::Escalatable { error, ms }
             }
             Err(err) => {
-                if !escalatable(err.kind, self.options.detect_blocks) {
+                if !escalatable(&err, self.options.detect_blocks) {
                     return TierOutcome::Fatal(err);
                 }
                 TierOutcome::Escalatable { error: err, ms }
