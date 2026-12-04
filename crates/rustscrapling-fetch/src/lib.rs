@@ -137,6 +137,7 @@ pub enum FetchErrorKind {
     Transport,
     Empty,
     NeedsRendering,
+    ThinContent,
     DecodeFailed,
 }
 impl FetchErrorKind {
@@ -152,6 +153,7 @@ impl FetchErrorKind {
             Self::BrowserUnavailable => "unavailable",
             Self::Empty => "empty",
             Self::NeedsRendering => "needs_rendering",
+            Self::ThinContent => "thin",
             Self::DecodeFailed => "decode_failed",
         }
     }
@@ -199,7 +201,6 @@ impl From<HttpError> for FetchError {
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     pub learning_ttl: Duration,
@@ -218,7 +219,6 @@ struct Learned {
     tiers: BTreeMap<FetchTier, TierStats>,
     expires: Instant,
 }
-
 impl Learned {
     fn best_tier(&self) -> Option<FetchTier> {
         self.tiers
@@ -577,6 +577,16 @@ impl Fetcher {
                     note_failure(&mut first_error, &mut later_errors, choice, error);
                 }
                 Err(err) => {
+                    if err.kind == FetchErrorKind::ThinContent {
+                        self.record_outcome(
+                            &request.url,
+                            choice,
+                            false,
+                            started.elapsed().as_millis() as u64,
+                        )
+                        .await;
+                        return Err(err);
+                    }
                     if !escalatable(err.kind, self.options.detect_blocks) {
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
                     }
