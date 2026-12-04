@@ -713,15 +713,8 @@ impl LearningStore {
             .map_err(|e| format!("querying arm_summaries_for_domain: {e}"))?;
 
         for row in rows {
-            let (
-                tier_s,
-                arm_s,
-                elapsed_ms,
-                content_chars,
-                block_s,
-                success,
-                recorded_at_unix_ms,
-            ) = row.map_err(|e| format!("reading arm summary row: {e}"))?;
+            let (tier_s, arm_s, elapsed_ms, content_chars, block_s, success, recorded_at_unix_ms) =
+                row.map_err(|e| format!("reading arm summary row: {e}"))?;
             let Some(arm) = BanditArm::from_label(&arm_s) else {
                 continue;
             };
@@ -959,7 +952,8 @@ impl Fetcher {
             Err(err) => {
                 let arm = BanditArm::from_tier_and_protocol(tier, None, cloudflare);
                 let block_kind = BlockKind::from_fetch_error(err, cloudflare);
-                self.record_request_outcome(url, tier, arm, false, elapsed_ms, 0, block_kind).await;
+                self.record_request_outcome(url, tier, arm, false, elapsed_ms, 0, block_kind)
+                    .await;
             }
         }
         result
@@ -1228,9 +1222,13 @@ mod tests {
             })
             .unwrap();
 
-        assert!(!store.domain_has_cloudflare_history("plain.example").unwrap());
+        assert!(!store
+            .domain_has_cloudflare_history("plain.example")
+            .unwrap());
         assert_eq!(
-            store.eligible_arms_for_domain("plain.example", false).unwrap(),
+            store
+                .eligible_arms_for_domain("plain.example", false)
+                .unwrap(),
             vec![BanditArm::Http, BanditArm::Obscura]
         );
         let plain_summaries = store
