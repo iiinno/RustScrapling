@@ -1412,6 +1412,7 @@ mod tests {
             message: "Source returned a challenge".into(),
             hint: "retry".into(),
             status: Some(403),
+            waf_vendor: None,
         };
         let preserved_err = fetcher
             .observe_fetch_result(

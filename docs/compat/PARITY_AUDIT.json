@@ -2651,7 +2651,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-fetch",
-          "line": 105,
+          "line": 106,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -5541,7 +5541,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 451,
+          "line": 453,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -5621,7 +5621,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 451,
+          "line": 453,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -6171,7 +6171,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 451,
+          "line": 453,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -6269,7 +6269,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 105,
+          "line": 106,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -8381,7 +8381,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 448,
+          "line": 451,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         },
@@ -8446,7 +8446,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 707,
+          "line": 710,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs"
         }
@@ -8800,7 +8800,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 451,
+          "line": 453,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -10130,7 +10130,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 451,
+          "line": 453,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
