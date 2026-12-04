@@ -17,8 +17,8 @@
 ### 最初に読むファイル
 
 1. `Plan.md` — v3の成功条件、各機能D/A/E/H/B/F/S/P/MCP/CとM0〜M9工程。
-2. `docs/IMPLEMENTATION_STATUS.md` と `docs/RESULTS.md` — 既存進捗・過去実測。**新HEADで再検証**。
-3. `docs/DECISIONS.md`、`docs/COMPAT.md`、`docs/UPSTREAM_PORTS.md`、`docs/QA_AUDIT.md`。
+2. `docs/archive/IMPLEMENTATION_STATUS.md` と `docs/RESULTS.md` — 既存進捗・過去実測。**新HEADで再検証**。
+3. `docs/DECISIONS.md`、`docs/COMPAT.md`、`docs/UPSTREAM_PORTS.md`、`docs/archive/QA_AUDIT.md`。
 4. `docs/compat/README.md`、`docs/compat/PARITY_MATRIX.md`、`docs/compat/PARITY_AUDIT.json`、`docs/compat/QA_RUN_2026-11-03.md` — Python固定SHAの機能棚卸しとRust側の未検証状態。
 5. `crates/`、`.github/workflows/ci.yml`、`oracle/`、`fixtures/`、`tests/e2e_local.py`。
 
@@ -43,7 +43,7 @@
 
 - `crates/rustscrapling-mcp/README.md`
 - `docs/COMPAT.md`
-- `docs/IMPLEMENTATION_STATUS.md`
+- `docs/archive/IMPLEMENTATION_STATUS.md`
 - `docs/RESULTS.md`
 - `docs/UPSTREAM_PORTS.md`
 
@@ -120,7 +120,7 @@ Cargo系は**安全なLinux runnerのみ**で実行。実行していないも�
 
 ## 6. 新エージェントへの最初の指示（コピー可）
 
-> あなたはRustScraplingの後継開発エージェントです。プライベートGitHubリポジトリ `iiinno/RustScrapling` を作業の正本とし、必ず `Plan.md` v3、`AGENTS.md`、`HANDOFF.md`、`docs/compat/` を確認して、Python Scrapling v0.5固定SHAとの**完全な機能互換を実機・差分テストで証明する**ことを目標に開発を継続してください。最初に既存main・GitHub CI・未統合2ブランチを監査し、衝突や未コミット変更を保護したうえで、M0の実schema監査とS-03 rich Requestをレビュー・統合、全体回帰を行ってください。次にBrowser、MCP、Spiderの残機能をPlanの受け入れID順に実装してください。Windows/WSLでのCargo禁止、VPS既存サービス停止・global kill禁止、専用worktree/安全なLinux runnerによる検証、秘密情報保護を厳守。テスト・実装・統合・GAの状態を区別し、未達を隠さず、コミットSHAと結果を提示すること。完成まで実際にコードを編集・検証してください。
+> あなたはRustScraplingの後継開発エージェントです。プライベートGitHubリポジトリ `iiinno/RustScrapling` を作業の正本とし、必ず `Plan.md` v3、`AGENTS.md`、`docs/archive/HANDOFF.md`、`docs/compat/` を確認して、Python Scrapling v0.5固定SHAとの**完全な機能互換を実機・差分テストで証明する**ことを目標に開発を継続してください。最初に既存main・GitHub CI・未統合2ブランチを監査し、衝突や未コミット変更を保護したうえで、M0の実schema監査とS-03 rich Requestをレビュー・統合、全体回帰を行ってください。次にBrowser、MCP、Spiderの残機能をPlanの受け入れID順に実装してください。Windows/WSLでのCargo禁止、VPS既存サービス停止・global kill禁止、専用worktree/安全なLinux runnerによる検証、秘密情報保護を厳守。テスト・実装・統合・GAの状態を区別し、未達を隠さず、コミットSHAと結果を提示すること。完成まで実際にコードを編集・検証してください。
 
 ---
 

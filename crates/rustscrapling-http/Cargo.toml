@@ -3,6 +3,8 @@ name = "rustscrapling-http"
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
+description = "HTTP client with browser TLS impersonation for RustScrapling"
+repository.workspace = true
 
 [dependencies]
 wreq = { version = "=0.16.3", default-features = false, features = ["tokio-rt", "gzip", "brotli", "zstd", "deflate", "socks", "system-proxy", "stream", "cookies"] }

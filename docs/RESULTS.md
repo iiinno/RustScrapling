@@ -380,7 +380,7 @@ Chromeのbrowser経路はRust 110→123（本計測は本家123と同数）へ�
 
 計測条件: Muse VM（Ubuntu 24.04.5、4コア、メモリ7.7GiB）、release ビルド（`[profile.release] lto = true`、CARGO_BUILD_JOBS=2）。付録Aの合成ページ（416,497バイト、2000商品）。best-of-5、各計測の前に1回のウォームアップ。計測コード: `crates/rustscrapling-select/examples/bench_appendix.rs`。
 
-| 処理 | RustScrapling | 本家（同一VM・同一日、BASELINE.md） | 段階目標 | 判定 |
+| 処理 | RustScrapling | 本家（同一VM・同一日、docs/archive/BASELINE.md） | 段階目標 | 判定 |
 |---|---|---|---|---|
 | 解析（互換モード libxml2） | 13.5 ms | 8.5 ms | 15 ms以下 | 達成 |
 | 解析（既定モード html5ever） | 16.5〜17.0 ms | 8.5 ms | 15 ms以下 | 未達（下記） |
@@ -471,7 +471,7 @@ G-05「同一150URL・同一並列数8・同一取得条件の完了時間が本
 - 本家の`download_delay`は「リクエストごとに1秒sleep」なので、150リクエスト/8並列で最低約18.75sを必ず払う。Rustの`delay_ms`はホスト別の開始間隔なので、115ホストを巡回するこの150URLではほとんど待たない。そのためpacingを入れると本家だけが約18.75sを上乗せし、差は10.3s（pacingなし）から3.5s（gate計測）に縮む。politenessの条件を揃えた上でRustが遅いのは、待ち方の差し引き後も残る1リクエスト約0.5sの分。
 - robots.txtを遵守させるとRustは+57.7s（34.5→92.2s）、本家は+35.2s（31.0→66.2s）。本家は開始時にホスト分のrobots.txtを並列に先読みするが、Rustは取得ループの中でホストごとに逐次`robots_allowed`をawaitするため、115ホスト分の往復が直列に乗る（`crates/rustscrapling-spider/src/lib.rs`のバッチ組み立て。spiderは別担当のため本ブランチでは変更していない）。
 - 到達不能ホストを含む時間帯の計測（run `46186833303`、commit `7866345`、`bench/results/g05_real_7866345_unreachable_host.json`）ではRust 92.712s・本家111.592sでRustが速い。ただしこれは`https://www.gnu.org/`と`https://www.gnu.org/software/bash/manual/bash.html`が接続タイムアウト（30秒×3試行）し、双方とも約90秒の床に張り付いた状態で、本家はさらに1リクエスト1秒のsleepを上乗せしただけ。**速度差の証拠には使わない**（同じSHAでも時間帯で結果が変わることを示す記録として残す）。
-- 上記のとおり、遅さの原因は`crates/rustscrapling-http`の実ネットワーク経路（1リクエストあたりのDNS解決・接続確立・TLS/HTTP2ネゴシエーションのどこか）にあり、CLI・daemonの側ではない。httpクレートは別担当が変更中なので、本ブランチでは製品コードを変更せず、原因の候補と次に取る計測を`docs/GA_GATES.md`と担当レポートに記した。
+- 上記のとおり、遅さの原因は`crates/rustscrapling-http`の実ネットワーク経路（1リクエストあたりのDNS解決・接続確立・TLS/HTTP2ネゴシエーションのどこか）にあり、CLI・daemonの側ではない。httpクレートは別担当が変更中なので、本ブランチでは製品コードを変更せず、原因の候補と次に取る計測を`docs/archive/GA_GATES.md`と担当レポートに記した。
 
 ### 限界
 

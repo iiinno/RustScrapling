@@ -64,7 +64,7 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 
 ## D-008 段階0の試行物の置き場所（2026-11-02）
 
-- 試行プロジェクト（trial-libxml、trial-xpath-sxd、trial-xmloxide、trial-net）は再現可能性のためリポジトリ内の `stage0-trials/` に保存する。各プロジェクトは独立した `[workspace]` を持ち、本体のワークスペースには含めない。
+- 試行プロジェクト（trial-libxml、trial-xpath-sxd、trial-xmloxide、trial-net）は再現可能性のためリポジトリ内の `docs/archive/stage0-trials/` に保存する。各プロジェクトは独立した `[workspace]` を持ち、本体のワークスペースには含めない。
 - ビルド時の環境は `scripts/env.sh` を source すること。
 
 ## D-005 追記（2026-11-02、段階1の結果）

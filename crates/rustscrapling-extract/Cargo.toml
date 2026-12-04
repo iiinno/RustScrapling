@@ -3,6 +3,8 @@ name = "rustscrapling-extract"
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
+description = "Article and text extraction for RustScrapling"
+repository.workspace = true
 
 [dependencies]
 rustscrapling-dom = { path = "../rustscrapling-dom" }

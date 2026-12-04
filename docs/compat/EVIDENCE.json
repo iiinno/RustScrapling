@@ -353,7 +353,7 @@
         "crates/rustscrapling-cli/tests/shell_command.rs::fetch_select_extract_and_history_loop",
         "crates/rustscrapling-cli/tests/shell_command.rs::errors_are_typed_and_scripts_from_stdin_work"
       ],
-      "notes": "上流は IPython で Python を評価するが、Plan 1.2（`docs/PLAN_GA_CONTRACT.md`:55）が IPython 実装・依存自体を対象外とし、`scrapling shell` の探索機能は Rust の対話コンソールで満たすと定める。`-c/--code` と `-L/--loglevel`（debug/info/warning/error/critical/fatal、大小文字無視、未知は終了コード2、既定debug）を持ち、get/post/put/delete/fetch/load、page/response、pages/use、headers、css/xpath/find-text/re/similar/selector-gen、text/md/html、uncurl/curl2fetcher、view を提供する。対応表は `docs/COMPAT.md`:40。差分は D-035 で承認。"
+      "notes": "上流は IPython で Python を評価するが、Plan 1.2（`docs/archive/PLAN_GA_CONTRACT.md`:55）が IPython 実装・依存自体を対象外とし、`scrapling shell` の探索機能は Rust の対話コンソールで満たすと定める。`-c/--code` と `-L/--loglevel`（debug/info/warning/error/critical/fatal、大小文字無視、未知は終了コード2、既定debug）を持ち、get/post/put/delete/fetch/load、page/response、pages/use、headers、css/xpath/find-text/re/similar/selector-gen、text/md/html、uncurl/curl2fetcher、view を提供する。対応表は `docs/COMPAT.md`:40。差分は D-035 で承認。"
     },
     {
       "kind": "cli",

@@ -3,6 +3,8 @@ name = "rustscrapling-adaptive"
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
+description = "Adaptive element relocation for RustScrapling"
+repository.workspace = true
 
 [dependencies]
 rustscrapling-dom = { path = "../rustscrapling-dom" }

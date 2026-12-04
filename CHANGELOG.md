@@ -2,7 +2,7 @@
 
 All notable changes to RustScrapling. The project has not made a release:
 everything below is **Unreleased** on the integration branch, and GA is not
-claimed (see `docs/GA_GATES.md`). Upstream reference: Scrapling v0.5
+claimed (see `docs/archive/GA_GATES.md`). Upstream reference: Scrapling v0.5
 (`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`).
 
 ## Unreleased

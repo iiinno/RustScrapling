@@ -19,7 +19,7 @@
 
 ## 0. この文書の使い方
 
-- **本書は「何をもって成功とするか」の契約**。`docs/IMPLEMENTATION_STATUS.md` は進捗台帳、`docs/RESULTS.md` は検証証跡、`docs/COMPAT.md` は挙動の差、`docs/DECISIONS.md` は意思決定の履歴とする。矛盾した場合は、まず実装・テストを調べ、黙って本書を書き換えずに差分を記録する。
+- **本書は「何をもって成功とするか」の契約**。`docs/archive/IMPLEMENTATION_STATUS.md` は進捗台帳、`docs/RESULTS.md` は検証証跡、`docs/COMPAT.md` は挙動の差、`docs/DECISIONS.md` は意思決定の履歴とする。矛盾した場合は、まず実装・テストを調べ、黙って本書を書き換えずに差分を記録する。
 - 計画時点の事実と将来の要件を混ぜない。`[x]` は**指定の統合コミットで検証済み**のときだけ用いる。部分実装・未実施・環境障害は`[ ]`を維持する。
 - ステージ間の並行開発は可。ただし各機能の成功条件を満たす前に「完成」と扱わず、統合・リリースのゲートを飛ばさない。
 - Python版の**公開された利用機能**をRust API、CLIまたはMCPのいずれかで等価に表現できること。Pythonクラスの文法・内部実装の逐語移植は不要。基準の凍結日は固定であり、今後のScrapling最新版への追従はこのGAの範囲外。
@@ -446,7 +446,7 @@ Spider再開は **(a) no lost work、(b) bounded duplicate、(c) item delivery s
 
 - `feat/extract-schema-graph`の`bcc36fa`/`b899edb`は抽出単体9/9 PASS、strict Clippy PASS（VPS隔離環境）。全workspaceは1.5GiB制限でOOM、**未検証**。
 - 統合時点`4d1ed34`はVPSでworkspace113件PASS、0FAIL、実機Chromeの一部を別実行/除外、strict Clippy PASS。これは**将来のHEAD全体の保証ではない**。
-- `docs/IMPLEMENTATION_STATUS.md`等の未コミット差分は他作業に属する可能性があるため保護。過去の`rustscrapling-*` worktreeの差分がすでにcherry-pick済みかも必ず確認。
+- `docs/archive/IMPLEMENTATION_STATUS.md`等の未コミット差分は他作業に属する可能性があるため保護。過去の`rustscrapling-*` worktreeの差分がすでにcherry-pick済みかも必ず確認。
 - ダミー値を返すsession/unsupported API/未テスト機能は、契約外の成功として扱わず優先度を付けて直す。
 
 **M2：本番Browserの安定化**
@@ -531,7 +531,7 @@ XPath1.0とPython`re`互換の境界、DOMの差、Adaptiveをoracleでゼロ差
 - HTTP/MCP/Browser/Spiderの接続変更は、対象のmock/localhost＋実プロセス/Chrome E2Eも必須。
 - 統合後の`cargo test --workspace --locked --lib --tests`と必要な`ignored`実機テストは**区別して**記録。
 - `git diff --check`、`git status`、秘密情報チェック、第三者コードライセンス確認。
-- 結果を`docs/RESULTS.md`、進捗を`docs/IMPLEMENTATION_STATUS.md`、契約と差分を`PARITY_MATRIX.md`/`docs/COMPAT.md`に記載。
+- 結果を`docs/RESULTS.md`、進捗を`docs/archive/IMPLEMENTATION_STATUS.md`、契約と差分を`PARITY_MATRIX.md`/`docs/COMPAT.md`に記載。
 - 既存の未コミット・未所有ファイルを変更したときは作業を中断し、勝手に上書きせずに統合担当へ報告。
 
 ### 11.3 統合の前提
@@ -606,7 +606,7 @@ XPath1.0とPython`re`互換の境界、DOMの差、Adaptiveをoracleでゼロ差
 
 **直近の独立作業**：`feat/extract-schema-graph`の`bcc36fa`（JSON-LD著者参照）・`b899edb`（認証情報入りprotocol-relative URL拒否）は単体9件とstrict Clippy PASS。統合HEADには**未取り込み**。VPS 1.5GiB制限の全workspaceビルドは2ジョブ・1ジョブとも依存コンパイル中にOOM終了。これはテスト失敗でも全体成功でもない。
 
-**旧Planから残す目標の根拠**：`docs/BASELINE.md`、`docs/RESULTS.md`、`oracle/bench_appendix_a.py`、`fixtures/stage1.json`/`stage2_*.json`、`docs/QA_AUDIT.md`、`docs/UPSTREAM_PORTS.md`、`docs/CRAWL_TEMPLATES.md`、`docs/DECISIONS.md`。数値は計測環境・SHAと一緒に読むこと。
+**旧Planから残す目標の根拠**：`docs/archive/BASELINE.md`、`docs/RESULTS.md`、`oracle/bench_appendix_a.py`、`fixtures/stage1.json`/`stage2_*.json`、`docs/archive/QA_AUDIT.md`、`docs/UPSTREAM_PORTS.md`、`docs/CRAWL_TEMPLATES.md`、`docs/DECISIONS.md`。数値は計測環境・SHAと一緒に読むこと。
 
 ## 14. 意思決定・仕様変更・完了宣言のルール
 
