@@ -9,9 +9,28 @@ claimed (see `docs/archive/GA_GATES.md`). Upstream reference: Scrapling v0.5
 
 Releases are cut by pushing a `v<version>` tag that matches the
 `rustscrapling-cli` crate version. `.github/workflows/release.yml` then builds
-the locked Linux binary, runs `scripts/release_smoke.sh`, and attaches the
-archive, the CycloneDX SBOM, the third-party license texts and `SHA256SUMS` to
-a draft GitHub release that the owner publishes by hand.
+the locked Linux and Windows binaries, runs `scripts/release_smoke.sh` on
+Linux, installs both archives with the install scripts, and attaches the
+archives (each with its third-party license texts), the CycloneDX SBOM and
+`SHA256SUMS` to a draft GitHub release that the owner publishes by hand.
+
+### Installation (release preparation, #95)
+- `rustscrapling install obscura` installs the pinned Obscura 0.2.7 (Linux
+  x86_64/ARM64, macOS, Windows x86_64) after checking its size and SHA-256.
+  It is found without `--obscura-path`: `RUSTSCRAPLING_OBSCURA_PATH`, then
+  this installation, then `PATH`. A missing browser is a typed error that
+  names the command.
+- `scripts/install.sh` (Linux x86_64) and `scripts/install.ps1` (Windows
+  x86_64) install a release binary without administrator rights, verified
+  against `SHA256SUMS`, and then Obscura. They work once a release is
+  published.
+- Releases include a Windows x86_64 zip; the Windows build now runs on every
+  pull request and push to `main`.
+- `install --dir` with a relative path records absolute paths, and archives
+  that unpack to more than 2 GiB are refused.
+- Fixed: the Windows build failed every HTTPS request, because it had no root
+  certificates to verify against. It now trusts the Windows certificate store
+  and Mozilla's roots.
 
 ### Acquisition since 2026-11-03 (decisions D-041 to D-059 in `docs/DECISIONS.md`)
 - Obscura is the default browser; Chrome is started only for pages that show

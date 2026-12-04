@@ -23,9 +23,52 @@ RustScrapling は、リサーチ用のエージェント向けに作った、Rus
 
 ## 導入
 
-Ubuntu 24.04 と Debian 12 でのソースからのビルド手順は、英語版 [README.md](../README.md) の「Install」にあります。CI がその手順をそのまま実行して確かめています。配布用のバイナリはまだ公開していないので、ソースからビルドする方法だけが対応範囲です。
+リリースのバイナリを入れる方法(推奨)と、ソースからビルドする方法があります。どちらの場合も、`rustscrapling install obscura` で既定のブラウザを入れます。
 
-ブラウザ段を使うときは Obscura を別に入れます。Obscura は別のプロジェクトなので、再配布するときはそのライセンスを確認してください。
+### リリースのバイナリ: Linux x86_64(推奨)
+
+**まだリリースを公開していません。次の手順は v0.1.0 の公開後に使えます。** それまではソースからビルドしてください。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh
+```
+
+[scripts/install.sh](../scripts/install.sh) は、最新の GitHub Release からアーカイブを落とし、`SHA256SUMS` と照合し、そのマシンでバイナリが動くことを確かめてから `~/.local/bin` に置き、`rustscrapling install obscura` を実行します。`sudo` は使いません。版は `RUSTSCRAPLING_VERSION=v0.1.0`、置き場所は `RUSTSCRAPLING_INSTALL_DIR` で変えられます。
+
+Linux 版は Ubuntu 24.04 でビルドします。glibc 2.39 以上と `libxml2.so.2` が必要です(ないときは `sudo apt-get install libxml2`)。Debian 12(glibc が古い)と、`libxml2.so.16` しか配っていないディストリビューション(例: `libxml2-legacy` を入れていない Arch Linux)では動かないので、ソースからビルドしてください。macOS と ARM の Linux 向けのバイナリはありません。
+
+### リリースのバイナリ: Windows x86_64
+
+**まだリリースを公開していません。次の手順は v0.1.0 の公開後に使えます。** PowerShell で実行します。
+
+```powershell
+irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex
+```
+
+[scripts/install.ps1](../scripts/install.ps1) は同じ確認をしたうえで、`rustscrapling.exe` を `%LOCALAPPDATA%\rustscrapling\bin` に置き、`rustscrapling install obscura` を実行します。管理者権限は要りません。`PATH` は書き換えず、追加するためのコマンドを表示します。実行には Microsoft Visual C++ 2015-2022 の x64 ランタイムが必要です(多くの Windows には入っています)。
+
+Windows で自分でビルドするときは、vcpkg で `libxml2:x64-windows-static-md` を入れ、NASM と CMake を用意し、`VCPKG_ROOT` と `VCPKGRS_TRIPLET=x64-windows-static-md` を設定します。手順は [.github/workflows/windows-build.yml](../.github/workflows/windows-build.yml) と同じです。主に試験しているのは Linux です。Windows では CI が CLI をビルドし、Obscura を入れて localhost のページを描画します。
+
+### ソースからビルドする
+
+Ubuntu 24.04 と Debian 12 での手順は、英語版 [README.md](../README.md) の「Install」にあります。CI がその手順をそのまま実行して確かめます。
+
+### ブラウザ
+
+```sh
+rustscrapling install obscura   # Obscura 0.2.7(既定のブラウザ)
+rustscrapling install           # Chrome for Testing(Cloudflare の challenge 用)
+```
+
+どちらも固定した版を落とし、サイズと SHA-256 を確かめて、利用者ごとのディレクトリに展開します。場所は `RUSTSCRAPLING_BROWSERS_PATH` で指定でき、指定がなければ Linux は `~/.local/share/rustscrapling/browsers`、macOS は `~/Library/Application Support/rustscrapling/browsers`、Windows は `%LOCALAPPDATA%\rustscrapling\browsers` です。Obscura は別のプロジェクトなので、再配布するときはそのライセンスを確認してください。
+
+使うブラウザは次の順で決まります。
+
+1. `--cdp-url`、`--obscura-path`、`--chrome-path` のどれかを指定すると、そのブラウザだけを使います。
+2. 指定がなければ Obscura を使います。`RUSTSCRAPLING_OBSCURA_PATH`、`rustscrapling install obscura` で入れたもの、`PATH` の順に探します。
+3. Chrome は `RUSTSCRAPLING_CHROME_PATH`、`rustscrapling install` で入れたもの、OS の標準の場所の順に探します。Cloudflare の challenge を担当し、Obscura が答えられないときも引き継ぎます。Obscura がないときは Chrome だけを使います。
+
+ブラウザが見つからないときは、`rustscrapling install obscura` を案内する型付きのエラーになります。daemon は起動時にブラウザを探すので、入れたあとは再起動してください。
 
 ## クイックスタート
 
@@ -56,18 +99,18 @@ rustscrapling extract get https://example.com page.md
 | クロールと調査 | `crawl`（TOML の仕様。出力は NDJSON、JSON、CSV、XML、WARC も可）、`research`（RustXNG/SearXNG で検索し、並列に取得して、引用付きの Markdown/JSONL を出す）、`replay`（保存した WARC から再現） |
 | daemon とセッション | `daemon start/stop/status`、`session`、`network`、`learning` |
 | 連携 | `mcp`、`shell`（対話コンソール）、`skills`（同梱のエージェント用 `SKILL.md` を出力）、`plugin`、`vault`（暗号化した資格情報の保管） |
-| 準備 | `install`（Chrome for Testing を、サイズと SHA-256 を確認して導入。OS のパッケージは入れない） |
+| 準備 | `install`（Chrome for Testing）と `install obscura`。どちらもサイズと SHA-256 を確認して導入する。OS のパッケージは入れない |
 
 ```bash
 rustscrapling select page.html --css '.product' --id product --auto-save --url https://example.com
 rustscrapling relocate changed.html --id product --compat --url https://example.com
 rustscrapling fetch https://example.com --obscura-path /path/to/obscura
-rustscrapling install --dry-run
+rustscrapling install obscura --dry-run
 rustscrapling daemon start
 rustscrapling mcp
 ```
 
-`--obscura-path`、`--chrome-path`、`--cdp-url` のどれも指定しないときは、まず `RUSTSCRAPLING_OBSCURA_PATH` と `PATH` から Obscura を探し、次に `RUSTSCRAPLING_CHROME_PATH` と標準の場所から Chrome を探します。Obscura には画面ありのモードがなく、`localStorage` の保存と復元もできません。これらの操作は成功を装わず、型付きのエラーを返します。
+ブラウザを探す順は「導入」の「ブラウザ」にあります。Obscura には画面ありのモードがなく、`localStorage` の保存と復元もできません。これらの操作は成功を装わず、型付きのエラーを返します。
 
 Python Scrapling との対応は次のとおりです。
 

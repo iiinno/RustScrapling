@@ -599,7 +599,7 @@ impl Fetcher {
         Err(first_error.unwrap_or(FetchError {
             kind: FetchErrorKind::BrowserUnavailable,
             message: "no acquisition backend available".into(),
-            hint: "configure a browser backend".into(),
+            hint: NO_BROWSER_HINT.into(),
             status: None,
         }))
     }
@@ -683,7 +683,7 @@ impl Fetcher {
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
                     kind: FetchErrorKind::BrowserUnavailable,
                     message: "browser backend not configured".into(),
-                    hint: "install and configure browser support".into(),
+                    hint: NO_BROWSER_HINT.into(),
                     status: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
@@ -810,6 +810,10 @@ pub struct FallbackNote {
 /// build it literally, so the note travels in the existing transport field
 /// rather than a new member nobody can see.
 pub const FALLBACK_PROTOCOL_KEY: &str = "fallback=";
+
+/// Shown when a browser tier is asked for and no browser was found.
+const NO_BROWSER_HINT: &str =
+    "run `rustscrapling install obscura`, or pass --obscura-path, --chrome-path or --cdp-url";
 
 impl FallbackNote {
     /// Read the note back out of a response's `protocol` value.
@@ -1409,6 +1413,29 @@ mod tests {
               <script>window._cf_chl_opt={};</script></body></html>"
         ));
     }
+    #[tokio::test]
+    async fn a_missing_browser_is_typed_and_names_the_installer() {
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let fetcher = Fetcher::new(client, FetchOptions::default());
+        let error = fetcher
+            .fetch(
+                HttpRequest::get("https://example.com/p"),
+                FetchTier::Browser,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, FetchErrorKind::BrowserUnavailable);
+        assert!(
+            error.hint.contains("rustscrapling install obscura"),
+            "{}",
+            error.hint
+        );
+    }
+
     #[tokio::test]
     async fn explicit_browser_and_learned_auto() {
         let client = HttpClient::new(HttpOptions {

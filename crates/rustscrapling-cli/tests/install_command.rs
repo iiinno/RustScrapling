@@ -206,3 +206,62 @@ fn tempdir(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+fn install_obscura(mirror: &str, dir: &Path, args: &[&str]) -> (i32, Value) {
+    let mut all = vec!["obscura"];
+    all.extend_from_slice(args);
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .arg("install")
+        .args(&all)
+        .arg("--dir")
+        .arg(dir)
+        .env("RUSTSCRAPLING_OBSCURA_MIRROR", mirror)
+        .output()
+        .unwrap();
+    let code = output.status.code().unwrap_or(-1);
+    let stream = if code == 0 {
+        &output.stdout
+    } else {
+        &output.stderr
+    };
+    let text = String::from_utf8_lossy(stream);
+    let last = text.lines().last().unwrap_or_default().to_owned();
+    (
+        code,
+        serde_json::from_str(&last).unwrap_or_else(|_| panic!("{text}")),
+    )
+}
+
+#[test]
+fn obscura_is_pinned_and_a_tampered_download_installs_nothing() {
+    let dir = tempdir("obscura");
+    let path = "/v0.2.7/obscura-x86_64-linux-stealth.tar.gz";
+    let (base, seen) = mirror(vec![(path.into(), b"not the pinned archive".to_vec())]);
+
+    let (code, plan) = install_obscura(&base, &dir, &["--dry-run"]);
+    assert_eq!(code, 0, "{plan}");
+    assert_eq!(plan["product"], "obscura");
+    assert_eq!(plan["checksum_source"], "pinned");
+    assert_eq!(plan["url"], format!("{base}{path}"));
+
+    for (args, kind) in [
+        (&["--version", "stable"][..], "unsupported"),
+        (&["--allow-unpinned"][..], "invalid_arguments"),
+        (&["--platform", "win32"][..], "invalid_arguments"),
+    ] {
+        let (code, error) = install_obscura(&base, &dir, args);
+        assert_eq!(code, 1);
+        assert_eq!(error["error"]["kind"], kind, "{args:?}: {error}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "refused before any download"
+    );
+
+    let (code, error) = install_obscura(&base, &dir, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(error["error"]["kind"], "checksum", "{error}");
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+    assert_eq!(*seen.lock().unwrap(), vec![path]);
+    std::fs::remove_dir_all(dir).ok();
+}

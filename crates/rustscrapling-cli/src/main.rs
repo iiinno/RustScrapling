@@ -185,7 +185,7 @@ enum Command {
     Mcp(McpArgs),
     /// Fetch a page and save HTML/Markdown/text to a file (upstream `scrapling extract`).
     Extract(extract::ExtractArgs),
-    /// Install Chrome for Testing with version and SHA-256 verification.
+    /// Install Chrome for Testing (default) or Obscura with SHA-256 verification.
     Install(install::InstallArgs),
     /// Interactive scraping console (upstream `scrapling shell`).
     Shell(shell::ShellArgs),

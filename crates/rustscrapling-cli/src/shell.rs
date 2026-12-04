@@ -368,7 +368,7 @@ impl Shell {
             fail(
                 "unsupported",
                 "no Obscura/Chrome executable or CDP endpoint is configured",
-                "Pass --chrome-path or --cdp-url, or set RUSTSCRAPLING_OBSCURA_PATH / RUSTSCRAPLING_CHROME_PATH",
+                "Run `rustscrapling install obscura`, pass --chrome-path or --cdp-url, or set RUSTSCRAPLING_OBSCURA_PATH / RUSTSCRAPLING_CHROME_PATH",
             )
         })?;
         let backend = browser.backend();

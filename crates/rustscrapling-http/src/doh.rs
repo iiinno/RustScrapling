@@ -77,11 +77,15 @@ impl DohResolver {
         // would let the proxy answer it, and the point of DoH is that only the
         // HTTPS endpoint sees the name. The endpoint's host is still
         // bootstrapped by the system resolver.
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .timeout(timeout)
             .connect_timeout(connect_timeout)
             .redirect(Policy::none())
-            .no_proxy()
+            .no_proxy();
+        if let Some(store) = crate::trust::default_store()? {
+            builder = builder.tls_cert_store(store);
+        }
+        let client = builder
             .build()
             .map_err(|error| HttpError::new(ErrorKind::Dns, format!("DoH client: {error}")))?;
         Ok(Self {
