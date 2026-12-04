@@ -480,7 +480,7 @@ async fn wait_for_non_interactive(
             break;
         }
         sleep(NON_INTERACTIVE_SLEEP).await;
-        wait_for_load(page, LoadState::Load, timeout_ms).await?;
+        wait_for_loaded(page, timeout_ms).await?;
     }
     challenge_cleared(page).await
 }
@@ -513,9 +513,29 @@ async fn solve_embedded(page: &BrowserPage, timeout_ms: f64) -> Result<(), Brows
 
 /// Upstream `_wait_for_page_stability(page, load_dom=True, network_idle=False)`.
 async fn page_stability(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
-    wait_for_load(page, LoadState::Load, timeout_ms).await?;
+    wait_for_loaded(page, timeout_ms).await?;
     wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
 }
+
+/// Upstream's `wait_for_load_state("load")`, for at most [`LOAD_GRACE_MS`];
+/// past that, a parsed document is enough. The page a cleared challenge lands
+/// on can hold its load event much longer than the fetch is allowed to take:
+/// Stack Overflow's question pages stayed `interactive` for over 25 s after
+/// the solve, and the 30 s fetch timed out with the page already readable
+/// (D-058). The content wait after the solve (D-056) still waits for a page
+/// whose text has not rendered yet.
+async fn wait_for_loaded(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+    match wait_for_load(page, LoadState::Load, timeout_ms.min(LOAD_GRACE_MS)).await {
+        Err(BrowserError::Timeout(_)) => {
+            wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await
+        }
+        loaded => loaded,
+    }
+}
+
+/// How long the solver waits for a load event before it settles for a parsed
+/// document.
+const LOAD_GRACE_MS: f64 = 3_000.0;
 
 /// A load-state wait that, unlike the network-idle one, is not swallowed:
 /// upstream lets `wait_for_load_state` raise.
@@ -545,7 +565,7 @@ pub(crate) async fn settle_after_solve(
     timeout_ms: f64,
 ) -> Result<(), BrowserError> {
     best_effort_network_idle(page, RETRY_NETWORK_IDLE_MS).await;
-    wait_for_load(page, LoadState::Load, timeout_ms).await?;
+    wait_for_loaded(page, timeout_ms).await?;
     wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await?;
     // A cleared interstitial can still be on its way to the page: Stack
     // Overflow answers the retried request with a redirect to the canonical
@@ -555,7 +575,9 @@ pub(crate) async fn settle_after_solve(
     let deadline = Instant::now() + SETTLE_WINDOW;
     let mut previous = None;
     loop {
-        let _ = wait_for_load(page, LoadState::Load, timeout_ms).await;
+        // The load event was given its grace above; here only a parsed
+        // document is needed before the two reads are compared.
+        let _ = wait_for_load(page, LoadState::DomContentLoaded, timeout_ms).await;
         let current = (page.current_url().await?, page.source().await?.len());
         if previous.as_ref() == Some(&current) || Instant::now() >= deadline {
             return Ok(());
