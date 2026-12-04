@@ -7,6 +7,7 @@ import "@fontsource/ibm-plex-sans/700";
 import "@fontsource/ibm-plex-mono/400";
 import "@fontsource/ibm-plex-mono/500";
 import "../styles/global.css";
+import Logo from "../components/Logo.astro";
 import { DICT, HTML_LANG, LANGS, LANG_NAME, pathFor, type Lang } from "../i18n";
 
 interface Props {
@@ -30,7 +31,17 @@ const site = Astro.site ? Astro.site.origin : "";
     <title>{title}</title>
     <meta name="description" content={description} />
     <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href={`${base}favicon.ico`} sizes="48x48" />
     <link rel="icon" type="image/svg+xml" href={`${base}favicon.svg`} />
+    <link rel="apple-touch-icon" href={`${base}apple-touch-icon.png`} />
+    <link rel="manifest" href={`${base}site.webmanifest`} />
+    <meta name="theme-color" content="#ece7dc" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#13110e" media="(prefers-color-scheme: dark)" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={`${site}${base}og.png`} />
+    <meta name="twitter:card" content="summary_large_image" />
     {LANGS.map((l) => <link rel="alternate" hreflang={HTML_LANG[l]} href={`${site}${pathFor(base, l, current)}`} />)}
     <link rel="alternate" hreflang="x-default" href={`${site}${pathFor(base, "en", current)}`} />
     <script is:inline>
@@ -45,7 +56,9 @@ const site = Astro.site ? Astro.site.origin : "";
   <body>
     <a class="skip" href="#main">{t.nav.skip}</a>
     <header class="masthead wrap">
-      <a class="mark" href={pathFor(base, lang, "home")}>RustScrapling</a>
+      <a class="mark" href={pathFor(base, lang, "home")} aria-label="RustScrapling">
+        <Logo class="mark-logo" />
+      </a>
       <nav aria-label="Site">
         <ul>
           <li><a href={pathFor(base, lang, "home")} aria-current={current === "home" ? "page" : undefined}>{t.nav.home}</a></li>
@@ -89,6 +102,7 @@ const site = Astro.site ? Astro.site.origin : "";
     </main>
 
     <footer class="colophon wrap">
+      <Logo symbolOnly class="colophon-mark" />
       <p>{t.footer}</p>
       <p class="mono"><a href="https://github.com/D4Vinci/Scrapling">github.com/D4Vinci/Scrapling</a></p>
       <p class="mono">
@@ -134,15 +148,25 @@ const site = Astro.site ? Astro.site.origin : "";
   }
 
   .mark {
-    font-family: var(--font-display);
-    font-weight: 900;
-    font-size: 1.5rem;
-    text-decoration: none;
-    letter-spacing: 0.01em;
     margin-right: auto;
     min-height: 44px;
     display: inline-flex;
     align-items: center;
+    color: var(--ink);
+  }
+
+  .mark :global(.mark-logo) {
+    height: 40px;
+    width: auto;
+    display: block;
+  }
+
+  .colophon :global(.colophon-mark) {
+    width: 72px;
+    height: 72px;
+    display: block;
+    margin-bottom: 16px;
+    color: var(--ink);
   }
 
   nav ul {
@@ -245,8 +269,8 @@ const site = Astro.site ? Astro.site.origin : "";
       padding-top: 6px;
       padding-bottom: 6px;
     }
-    .mark {
-      font-size: 1.25rem;
+    .mark :global(.mark-logo) {
+      height: 26px;
     }
     nav {
       order: 3;

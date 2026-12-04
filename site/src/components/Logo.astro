@@ -1,0 +1,27 @@
+---
+// The site lockup (option 1): the rusted Scrapling and the two-colour name.
+// Ink parts take currentColor and the oxide parts take --brand, so one inline
+// SVG follows both themes. Paths are outlined; no font is needed to draw it.
+import logo from "../data/logo.json";
+interface Props {
+  symbolOnly?: boolean;
+  class?: string;
+}
+const { symbolOnly = false, class: cls } = Astro.props;
+---
+
+{
+  symbolOnly ? (
+    <svg class={cls} viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+      <path fill="currentColor" d={logo.ink} />
+      <path fill="var(--brand)" d={logo.ox} />
+    </svg>
+  ) : (
+    <svg class={cls} viewBox={`0 0 ${logo.w} 256`} aria-hidden="true" focusable="false">
+      <path fill="currentColor" d={logo.ink} />
+      <path fill="var(--brand)" d={logo.ox} />
+      <path fill="var(--brand)" d={logo.rust} />
+      <path fill="currentColor" d={logo.scrapling} />
+    </svg>
+  )
+}

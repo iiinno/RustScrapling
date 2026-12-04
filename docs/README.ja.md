@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/brand/wordmark-dark.svg">
+    <img alt="rustscrapling" src="../assets/brand/wordmark.svg" width="520">
+  </picture>
+</p>
+
 # RustScrapling 日本語ガイド
 
 英語版の [README.md](../README.md) と同じ構成です。細かいオプションは `rustscrapling --help` を見てください。

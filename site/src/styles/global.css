@@ -15,6 +15,8 @@
   - Motion: the rail carries a notch that tracks scroll position, and section
     titles are cut in like a stencil as they enter. Both are scroll-linked,
     so they never move on their own, and both switch off with reduced motion.
+  - Brand: the logo's oxide (#c2501f) is one value in both themes; it holds
+    3:1 on the paper, on the ink body and on the dark page.
   - Radius 2px on controls, 0 on panels: machined edges, not pills.
   - No shadows: elevation is shown by rules and contrast, like a printed report.
 */
@@ -29,6 +31,7 @@
   --oxide: #a33a12;
   --oxide-ink: #ece7dc;
   --hollow: #a33a12;
+  --brand: #c2501f;
   --font-display: "Big Shoulders Display", "IBM Plex Sans JP", "Noto Sans SC", "Arial Narrow", sans-serif;
   --font-text: "IBM Plex Sans", "IBM Plex Sans JP", "Noto Sans SC", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, monospace;
