@@ -7,6 +7,45 @@ claimed (see `docs/archive/GA_GATES.md`). Upstream reference: Scrapling v0.5
 
 ## Unreleased
 
+Releases are cut by pushing a `v<version>` tag that matches the
+`rustscrapling-cli` crate version. `.github/workflows/release.yml` then builds
+the locked Linux binary, runs `scripts/release_smoke.sh`, and attaches the
+archive, the CycloneDX SBOM, the third-party license texts and `SHA256SUMS` to
+a draft GitHub release that the owner publishes by hand.
+
+### Acquisition since 2026-11-03 (decisions D-041 to D-059 in `docs/DECISIONS.md`)
+- Obscura is the default browser; Chrome is started only for pages that show
+  a Cloudflare challenge, and the headed tier likewise (#56, #71, D-041,
+  D-044).
+- A Cloudflare clearance that Chrome obtained is replayed over plain HTTP with
+  the same user agent, so later requests to the host stay on the HTTP tier
+  (#78, #82, D-049, D-052).
+- The daemon learns the working tier per host and re-probes from HTTP after a
+  restart and every 10 minutes (#79, D-050). It prestarts Chrome only when it
+  has already learned a Cloudflare host (#99, D-059).
+- Browser fetches run in a process pool that is recycled when its memory
+  grows (#76, D-047); Chrome stays in its owner's cgroup and exits with it
+  (#84, D-053).
+- Content waits: a thin page is read once its content appears (#77, D-048);
+  a page reached by solving a challenge is read once it is still (#88,
+  D-056), with event-driven solver waits instead of fixed sleeps (#99,
+  D-059). Cold Cloudflare fetches went from about 22 s to about 7 s
+  (upstream: 18.5 s on the same page).
+- `RUSTSCRAPLING_PUBLIC_ONLY` restricts fetches to public addresses (#58).
+- `metadata.language` reports the page language as BCP 47 (#55).
+- A fair benchmark harness against upstream and similar tools (`bench/fair`,
+  #97).
+
+### Fixed since 2026-11-03
+- Solved Cloudflare pages no longer confuse the status and body of a reused
+  tab (#64, D-043), and a challenge landing page that only loads Turnstile
+  counts as cleared (#86, #87, D-054, D-055).
+- The page monitor no longer stops when a child frame or worker detaches,
+  which had left warm Chrome tabs without lifecycle events (#89, D-057);
+  the solver reads a parsed landing page whose load event never fires
+  (#90, D-058).
+- The HTTP client no longer adds a referer of its own (#81, D-051).
+
 ### Added
 - CLI `install`: Chrome for Testing into a per-user directory with pinned
   SHA-256/size verification, staging extraction, `--dry-run`, mirrors and an
