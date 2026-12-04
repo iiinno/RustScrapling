@@ -3,7 +3,7 @@ use crate::persistence::{
 };
 use crate::protocol::{
     DaemonError, DaemonRequest, DaemonResponse, FetchRequest, FetchResult, FetchTier,
-    LimitBreakInfo, NetworkRecord, Status,
+    NetworkRecord, Status,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -61,8 +61,6 @@ pub struct DaemonConfig {
     /// [`Status`], so a client under the same policy never hands its request
     /// to a daemon without it.
     pub public_only: bool,
-    /// LimitBreak mode and selected profile reported in [`Status`] (D-060).
-    pub limitbreak: LimitBreakInfo,
 }
 
 impl Default for DaemonConfig {
@@ -81,7 +79,6 @@ impl Default for DaemonConfig {
             // total budget, and stops waiting when that runs out.
             request_timeout: Duration::from_secs(30),
             public_only: false,
-            limitbreak: LimitBreakInfo::default(),
         }
     }
 }
@@ -119,6 +116,7 @@ type Inflight = OnceCell<Result<FetchResult, DaemonError>>;
 struct Shared {
     backend: Arc<dyn FetchBackend>,
     tools: Option<Arc<dyn ToolHost>>,
+    browser_idle_stats: std::sync::Mutex<Option<IdleStatsFn>>,
     config: DaemonConfig,
     persistence: Persistence,
     inflight: Mutex<HashMap<String, Arc<Inflight>>>,
@@ -142,6 +140,7 @@ impl Shared {
         Self {
             backend,
             tools: None,
+            browser_idle_stats: std::sync::Mutex::new(None),
             config,
             persistence,
             inflight: Mutex::new(HashMap::new()),
@@ -490,6 +489,7 @@ impl Shared {
     }
 
     async fn status(&self, address: &str) -> Status {
+        let (browsers_closed_idle, browser_idle_relaunches) = self.read_browser_idle_stats();
         Status {
             pid: std::process::id(),
             address: address.into(),
@@ -497,15 +497,10 @@ impl Shared {
             upstream_requests: self.upstream.load(Ordering::Relaxed),
             coalesced_requests: self.coalesced.load(Ordering::Relaxed),
             cache_entries: self.cache.lock().await.len(),
-            learned_sites: self
-                .learning
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, r)| r.expires > Instant::now())
-                .count(),
+            learned_sites: self.active_learned_sites().await,
             public_only: self.config.public_only,
-            limitbreak: self.config.limitbreak.clone(),
+            browsers_closed_idle,
+            browser_idle_relaunches,
         }
     }
 }
@@ -674,6 +669,7 @@ pub struct DaemonServer {
     state_file: PathBuf,
     address: String,
     has_cloudflare_chrome_hosts: bool,
+    shared: Arc<Shared>,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -729,7 +725,7 @@ impl DaemonServer {
         let task = tokio::spawn(serve(
             listener,
             state,
-            shared,
+            Arc::clone(&shared),
             stop.clone(),
             stop_rx,
             path.clone(),
@@ -738,6 +734,7 @@ impl DaemonServer {
             state_file: path,
             address,
             has_cloudflare_chrome_hosts,
+            shared,
             stop,
             task,
         })
@@ -749,8 +746,7 @@ impl DaemonServer {
     pub fn state_file(&self) -> &Path {
         &self.state_file
     }
-    /// Whether the restored daemon learning state contains at least one
-    /// non-expired host that needed Chrome for Cloudflare (D-041, D-059).
+    /// True when persisted learning has a non-expired Cloudflare Chrome host (D-059).
     pub fn has_cloudflare_chrome_hosts(&self) -> bool {
         self.has_cloudflare_chrome_hosts
     }
@@ -1286,6 +1282,40 @@ mod stale_state_tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
+
+impl Shared {
+    async fn active_learned_sites(&self) -> usize {
+        self.learning
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, r)| r.expires > Instant::now())
+            .count()
+    }
+
+    fn read_browser_idle_stats(&self) -> (u64, u64) {
+        self.browser_idle_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or((0, 0))
+    }
+}
+
+impl DaemonServer {
+    /// Attach a callback returning `(browsers_closed_idle, browser_idle_relaunches)`
+    /// for `DaemonRequest::Status` (#109).
+    pub fn set_browser_idle_stats(&self, provider: IdleStatsFn) {
+        *self
+            .shared
+            .browser_idle_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+    }
+}
+
+type IdleStatsFn = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
 
 #[cfg(test)]
 mod cloudflare_prewarm_state_tests {
