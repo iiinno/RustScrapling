@@ -266,7 +266,24 @@ const site = Astro.site ? Astro.site.origin : "";
     font-size: 0.9rem;
   }
 
-  @media (max-width: 640px) {
+  .langs a,
+  nav a {
+    white-space: nowrap;
+  }
+
+  /* Between phone and desktop the full header no longer fits on one row:
+     the theme button drops its word first, then the nav moves to a row of
+     its own. */
+  @media (max-width: 1100px) {
+    .theme-text {
+      display: none;
+    }
+    nav a {
+      padding: 0 9px;
+    }
+  }
+
+  @media (max-width: 860px) {
     .masthead {
       flex-wrap: wrap;
       gap: 0;
@@ -293,6 +310,13 @@ const site = Astro.site ? Astro.site.origin : "";
     }
     .langs a {
       padding: 0 8px;
+    }
+  }
+
+  @media (max-width: 420px) {
+    nav a {
+      padding: 0 8px;
+      font-size: 0.86rem;
     }
   }
 </style>

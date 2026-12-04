@@ -2,7 +2,7 @@
 import Base from "../layouts/Base.astro";
 import Frontier from "../components/Frontier.astro";
 import bench from "../data/bench.json";
-import { CATEGORY, DICT, type Lang } from "../i18n";
+import { CATEGORY, DICT, latinLang, type Lang } from "../i18n";
 
 interface Props {
   lang: Lang;
@@ -27,15 +27,113 @@ const lost = bench.urls
   .filter((u) => u.cell[0] < u.cell[1]);
 const sections = Object.entries(t.sections);
 const ratio = (cold.all.rss ? stealthy.all.rss / cold.all.rss : 0).toFixed(0);
+
+// Head to head with upstream. Every figure below is derived from bench.json.
+const v = t.vs;
+const h2h = bench.headToHead;
+const [us, fetcher, stealth] = h2h.tools;
+const times = (a: number, b: number) => {
+  const r = a / b;
+  return r >= 10 ? Math.round(r).toString() : r.toFixed(1);
+};
+const fill = (s: string, m: Record<string, string | number>) => s.replace(/\{(\w+)\}/g, (_, k) => String(m[k]));
+const cf = { us: cold.byCategory.C, them: stealthy.byCategory.C };
+const fetcherTool = bench.tools.find((x) => x.id === "scrapling_fetcher")!;
+const never = h2h.perUrl.filter((c) => c[1][0] > c[0][0] || c[2][0] > c[0][0]).length;
+const tiles = [
+  { key: "faster", big: `${h2h.vsStealthy.faster}`, unit: `/${h2h.vsStealthy.both}`, text: v.tiles.faster, hero: true },
+  { key: "speed", big: times(stealth.p50, us.p50), unit: "×", text: v.tiles.speed },
+  { key: "memory", big: times(stealth.rssP50, us.rssP50), unit: "×", text: v.tiles.memory },
+  { key: "cpu", big: times(stealth.cpuP50, us.cpuP50), unit: "×", text: v.tiles.cpu },
+  { key: "cloudflare", big: times(cf.them.p50!, cf.us.p50!), unit: "×", text: fill(v.tiles.cloudflare, { ok: cf.us.ok, n: cf.us.n, theirs: cf.them.ok }) },
+  { key: "timeouts", big: `${us.timeouts}`, unit: "", text: fill(v.tiles.timeouts, { n: stealth.timeouts }) },
+  { key: "wall", big: times(stealth.wallSum, us.wallSum), unit: "×", text: v.tiles.wall },
+  { key: "never", big: `${never}`, unit: "", text: v.tiles.never },
+];
+const fmtS = (x: number) => (x < 0.1 ? `${x.toFixed(3)} s` : x < 1 ? `${x.toFixed(2)} s` : x < 100 ? `${x.toFixed(x < 10 ? 2 : 1)} s` : `${Math.round(x).toLocaleString("en")} s`);
+const fmtMB = (x: number) => `${x.toLocaleString("en")} MB`;
+type P = typeof us;
+const rowsSpec: [keyof typeof v.rows, (p: P) => string, "low" | "high"][] = [
+  ["success", (p) => `${p.ok}/${p.n}`, "high"],
+  ["timeouts", (p) => `${p.timeouts}`, "low"],
+  ["blocked", (p) => `${p.blocked}`, "low"],
+  ["empty", (p) => `${p.empty}`, "low"],
+  ["p50", (p) => fmtS(p.p50), "low"],
+  ["p90", (p) => fmtS(p.p90), "low"],
+  ["slowest", (p) => fmtS(p.slowest), "low"],
+  ["under1s", (p) => `${p.under1s}`, "high"],
+  ["cpu", (p) => fmtS(p.cpuP50), "low"],
+  ["cpuSum", (p) => fmtS(p.cpuSum), "low"],
+  ["wall", (p) => fmtS(p.wallSum), "low"],
+  ["rss", (p) => fmtMB(p.rssP50), "low"],
+  ["rssMax", (p) => fmtMB(p.rssMax), "low"],
+];
+const raw: Record<string, (p: P) => number> = {
+  success: (p) => p.ok, timeouts: (p) => p.timeouts, blocked: (p) => p.blocked, empty: (p) => p.empty,
+  p50: (p) => p.p50, p90: (p) => p.p90, slowest: (p) => p.slowest, under1s: (p) => p.under1s,
+  cpu: (p) => p.cpuP50, cpuSum: (p) => p.cpuSum, wall: (p) => p.wallSum, rss: (p) => p.rssP50, rssMax: (p) => p.rssMax,
+};
+const best = (key: string, dir: "low" | "high") => {
+  const vals = h2h.tools.map((p) => raw[key](p));
+  const b = dir === "low" ? Math.min(...vals) : Math.max(...vals);
+  return vals.map((x) => x === b);
+};
+// Per URL speed-up over StealthyFetcher, where both succeeded.
+const speedups = bench.urls
+  .map((u, i) => ({ ...u, us: h2h.perUrl[i][0], them: h2h.perUrl[i][2] }))
+  .filter((u) => u.us[0] && u.them[0])
+  .map((u) => ({ ...u, x: u.them[1]! / u.us[1]! }))
+  .sort((a, b) => b.x - a.x);
+const xMax = Math.max(...speedups.map((u) => u.x));
+const decades = Math.ceil(Math.log10(xMax) * 2) / 2;
+const xPos = (x: number) => (Math.log10(x) / decades) * 100;
+const ticks = [1, 2, 5, 10, 20, 50, 100].filter((x) => Math.log10(x) <= decades);
+const onlyOurs = h2h.vsStealthy.onlyOurs.map((id) => bench.urls.find((u) => u.id === id)!);
+const honest = fill(v.honest, {
+  miss: fetcher.n - fetcher.ok,
+  js: fetcherTool.byCategory.B.ok,
+  ourJs: cold.byCategory.B.ok,
+});
 ---
 
-<Base title={t.title} description={t.description} current="report" lang={lang}>
+<Base title={t.title} description={t.description} current="report" lang={lang} image={`media/h2h-${lang}.png`}>
   <header class="report-head wrap">
     <p class="rung"><b>report</b> {t.kicker}</p>
-    <h1>
+    <h1 lang={latinLang(t.h1.join(" "), lang)}>
       {t.h1[0]}<br /><span>{t.h1[1]}</span><br />{t.h1[2]}
     </h1>
   </header>
+
+  <section class="wall" aria-labelledby="wall-title">
+    <div class="wrap">
+      <p class="rung"><b>vs</b> {v.wallKicker}</p>
+      <h2 id="wall-title" class="wall-title" lang={latinLang(v.wallTitle, lang)}>{v.wallTitle}</h2>
+      <ul class="tiles">
+        {
+          tiles.map((x) => (
+            <li class:list={["tile", { "tile-hero": x.hero }]} data-key={x.key}>
+              <p class="tile-num">
+                <span class="tile-big" data-count={x.big}>{x.big}</span>
+                <span class="tile-unit">{x.unit}</span>
+              </p>
+              <p class="tile-text">{x.text}</p>
+              {x.hero && (
+                <div class="tile-strip" aria-hidden="true">
+                  {speedups.map((u) => (
+                    <i style={`--h:${Math.max(6, xPos(u.x))}%`} />
+                  ))}
+                </div>
+              )}
+            </li>
+          ))
+        }
+      </ul>
+      <p class="wall-foot mono">
+        RustScrapling cold vs Scrapling v0.5 · {bench.urlCount} URLs × {bench.iterations} · {bench.startedAt.slice(0, 10)} ·{" "}
+        <a href="#upstream">#upstream</a>
+      </p>
+    </div>
+  </section>
 
   <div class="report wrap">
     <nav class="toc" aria-label={t.toc}>
@@ -94,6 +192,79 @@ const ratio = (cold.all.rss ? stealthy.all.rss / cold.all.rss : 0).toFixed(0);
         <div class="summary-fig">
           <Frontier labels={T.home.frontier} />
         </div>
+      </section>
+
+      <section id="upstream">
+        <h2>{t.sections.upstream}</h2>
+        <p>{v.lead}</p>
+        <div class="scroll-x">
+          <table class="h2h">
+            <thead>
+              <tr>
+                {v.cols.map((h, i) => (i ? <th scope="col" class="num">{h}</th> : <td />))}
+              </tr>
+            </thead>
+            <tbody>
+              {
+                rowsSpec.map(([key, f, dir]) => {
+                  const win = best(key, dir);
+                  return (
+                    <tr>
+                      <th scope="row">{v.rows[key]}</th>
+                      {h2h.tools.map((p, i) => (
+                        <td class="num" data-best={win[i] || undefined} data-ours={i === 0 || undefined}>
+                          {f(p)}
+                        </td>
+                      ))}
+                    </tr>
+                  );
+                })
+              }
+            </tbody>
+          </table>
+        </div>
+        <p class="h2h-honest">{honest}</p>
+
+        <figure class="speedup">
+          <figcaption>
+            <strong>{v.chartTitle}</strong>
+            <span>{v.chartNote}</span>
+          </figcaption>
+          <div class="su-axis" aria-hidden="true">
+            <span />
+            <span class="su-axis-track">
+              {ticks.map((x) => <span class:list={[{ minor: String(x)[0] === "2" }]} style={`left:${xPos(x)}%`}>{x}×</span>)}
+            </span>
+            <span />
+          </div>
+          <ol class="su-rows">
+            {
+              speedups.map((u) => (
+                <li>
+                  <span class="su-label" title={u.url}>
+                    <span class="mono su-id">{u.id}</span> {host(u.url)}
+                  </span>
+                  <span class="su-track">
+                    {ticks.map((x) => <i class="su-tick" style={`left:${xPos(x)}%`} />)}
+                    <b class="su-bar" style={`width:${Math.max(0.6, xPos(u.x))}%`} />
+                  </span>
+                  <span class="su-val mono">{times(u.them[1]!, u.us[1]!)}×</span>
+                </li>
+              ))
+            }
+          </ol>
+          {onlyOurs.length > 0 && (
+            <p class="su-only">
+              {v.onlyOurs}{" "}
+              {onlyOurs.map((u, i) => (
+                <>
+                  {i ? ", " : ""}
+                  <span class="mono">{u.id}</span> {host(u.url)}
+                </>
+              ))}
+            </p>
+          )}
+        </figure>
       </section>
 
       <section id="setup">
@@ -277,6 +448,38 @@ const ratio = (cold.all.rss ? stealthy.all.rss / cold.all.rss : 0).toFixed(0);
   </div>
 </Base>
 
+<script>
+  // Count the wall's figures up once when they come into view. The final
+  // value is already in the HTML, so no script or reduced motion shows it.
+  const nums = document.querySelectorAll<HTMLElement>(".tile-big[data-count]");
+  if (nums.length && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const run = (el: HTMLElement) => {
+      const target = el.dataset.count!;
+      const end = parseFloat(target);
+      const places = (target.split(".")[1] || "").length;
+      const t0 = performance.now();
+      const tick = (now: number) => {
+        const k = Math.min(1, (now - t0) / 1100);
+        const e = 1 - Math.pow(1 - k, 3);
+        el.textContent = k < 1 ? (end * e).toFixed(places) : target;
+        if (k < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    };
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          io.unobserve(e.target);
+          run(e.target as HTMLElement);
+        }
+      },
+      { threshold: 0.6 },
+    );
+    nums.forEach((el) => io.observe(el));
+  }
+</script>
+
 <style>
   .summary-fig {
     margin: 32px 0 8px;
@@ -287,8 +490,9 @@ const ratio = (cold.all.rss ? stealthy.all.rss / cold.all.rss : 0).toFixed(0);
     color: var(--ink-2);
   }
 
-  :global(:lang(ja)) .report-head h1,
-  :global(:lang(zh-Hans)) .report-head h1 {
+  .report-head h1:lang(ja),
+  .report-head h1:lang(zh-Hans) {
+    line-height: 1.14;
     font-size: clamp(2.6rem, 7vw, 6.4rem);
     text-transform: none;
   }
@@ -526,6 +730,355 @@ const ratio = (cold.all.rss ? stealthy.all.rss / cold.all.rss : 0).toFixed(0);
     background: var(--ink);
     color: var(--paper);
     overflow-x: auto;
+  }
+
+  /* The proof wall: the one loud block in the report. An inverted band, so
+     it reads as a separate claim sheet, with every figure linked to the
+     section that derives it. */
+  .wall {
+    background: var(--ink);
+    color: var(--paper);
+    padding: clamp(40px, 7vh, 88px) 0 clamp(28px, 4vh, 48px);
+    --rule-in: color-mix(in srgb, var(--paper) 22%, transparent);
+  }
+
+  .wall .rung {
+    color: color-mix(in srgb, var(--paper) 70%, transparent);
+  }
+
+  .wall .rung b {
+    color: var(--brand);
+  }
+
+  .wall-title {
+    font-size: clamp(2.4rem, 6.4vw, 6rem);
+    line-height: 0.9;
+    text-transform: uppercase;
+    max-width: 14ch;
+    margin: 8px 0 clamp(28px, 5vh, 56px);
+  }
+
+  .wall-title:lang(zh-Hans) {
+    font-size: clamp(2rem, 5vw, 4.4rem);
+    line-height: 1.14;
+    text-transform: none;
+  }
+
+  .tiles {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 3px solid var(--paper);
+  }
+
+  .tile {
+    padding: 22px clamp(14px, 2vw, 26px) 26px;
+    border-left: 1px solid var(--rule-in);
+    border-bottom: 1px solid var(--rule-in);
+    min-width: 0;
+  }
+
+  /* Desktop: the hero takes two columns and two rows; tile 6 starts the
+     third row and the last tile closes it across two columns. */
+  .tile:nth-child(1),
+  .tile:nth-child(6) {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .tile:last-child {
+    grid-column: span 2;
+  }
+
+  .tile-hero {
+    grid-column: span 2;
+    grid-row: span 2;
+    padding-right: clamp(20px, 3vw, 40px);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tile-num {
+    margin: 0 0 10px;
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    font-family: var(--font-display);
+    font-weight: 900;
+    line-height: 0.82;
+    max-width: none;
+  }
+
+  .tile-big {
+    font-size: clamp(3.4rem, 7vw, 6.6rem);
+    color: var(--brand);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tile-hero .tile-big {
+    font-size: clamp(6rem, 17vw, 15rem);
+  }
+
+  .tile-unit {
+    font-size: clamp(1.6rem, 3vw, 2.8rem);
+    color: var(--paper);
+  }
+
+  .tile-hero .tile-unit {
+    font-size: clamp(3rem, 8vw, 7rem);
+  }
+
+  .tile-text {
+    margin: 0;
+    font-size: 0.92rem;
+    line-height: 1.5;
+    color: color-mix(in srgb, var(--paper) 80%, transparent);
+    max-width: 34ch;
+  }
+
+  .tile-text:lang(ja),
+  .tile-text:lang(zh-Hans) {
+    line-height: 1.7;
+  }
+
+  .tile-strip {
+    margin-top: auto;
+    padding-top: 28px;
+    height: 120px;
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    border-bottom: 2px solid var(--paper);
+  }
+
+  .tile-strip i {
+    flex: 1;
+    height: var(--h);
+    background: var(--brand);
+    transform-origin: bottom;
+  }
+
+  @supports (animation-timeline: view()) {
+    .tile-strip i {
+      animation: rise linear both;
+      animation-timeline: view();
+      animation-range: entry 10% cover 40%;
+    }
+    .su-bar {
+      animation: grow linear both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 35%;
+    }
+  }
+
+  @keyframes rise {
+    from {
+      transform: scaleY(0.04);
+    }
+  }
+
+  @keyframes grow {
+    from {
+      transform: scaleX(0.02);
+    }
+  }
+
+  .wall-foot {
+    margin: 18px 0 0;
+    font-size: 0.78rem;
+    color: color-mix(in srgb, var(--paper) 65%, transparent);
+    max-width: none;
+  }
+
+  .wall-foot a {
+    color: var(--paper);
+  }
+
+  /* Head to head table */
+  .h2h {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .h2h th[scope="row"] {
+    font-weight: 400;
+    white-space: nowrap;
+  }
+
+  .h2h td[data-ours] {
+    font-weight: 600;
+  }
+
+  .h2h td[data-best] {
+    box-shadow: inset 0 -3px 0 var(--oxide);
+    color: var(--oxide);
+  }
+
+  .h2h-honest {
+    margin-top: 18px;
+    padding-left: 16px;
+    border-left: 3px solid var(--ink-2);
+    color: var(--ink-2);
+    font-size: 0.92rem;
+  }
+
+  /* Per URL speed-up chart */
+  .speedup {
+    margin: 40px 0 0;
+  }
+
+  .speedup figcaption {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 18px;
+  }
+
+  .speedup figcaption strong {
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(1.6rem, 3vw, 2.4rem);
+    line-height: 1;
+  }
+
+  .speedup figcaption strong:lang(ja),
+  .speedup figcaption strong:lang(zh-Hans) {
+    font-family: var(--font-text);
+    font-weight: 700;
+    font-size: clamp(1.25rem, 2.2vw, 1.6rem);
+    line-height: 1.3;
+  }
+
+  .speedup figcaption span {
+    color: var(--ink-2);
+    font-size: 0.9rem;
+    max-width: var(--measure);
+  }
+
+  .su-axis,
+  .su-rows li {
+    display: grid;
+    grid-template-columns: minmax(0, 13rem) minmax(0, 1fr) 4.2rem;
+    gap: 12px;
+    align-items: center;
+  }
+
+  .su-axis {
+    height: 22px;
+    font: 0.72rem var(--font-mono);
+    color: var(--ink-2);
+  }
+
+  .su-axis-track {
+    position: relative;
+    height: 100%;
+  }
+
+  .su-axis-track span {
+    position: absolute;
+    bottom: 4px;
+    transform: translateX(-50%);
+    white-space: nowrap;
+  }
+
+  .su-axis-track span:last-child {
+    transform: translateX(-100%);
+  }
+
+  .su-rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 2px solid var(--ink);
+  }
+
+  .su-rows li {
+    min-height: 26px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .su-label {
+    font-size: 0.82rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .su-id {
+    color: var(--ink-2);
+  }
+
+  .su-track {
+    position: relative;
+    height: 12px;
+  }
+
+  .su-tick {
+    position: absolute;
+    top: -7px;
+    bottom: -7px;
+    width: 1px;
+    background: var(--rule);
+  }
+
+  .su-tick:first-child {
+    width: 2px;
+    background: var(--ink);
+  }
+
+  .su-bar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: var(--oxide);
+    transform-origin: left;
+  }
+
+  .su-val {
+    text-align: right;
+    font-size: 0.82rem;
+  }
+
+  .su-only {
+    margin-top: 14px;
+    font-size: 0.88rem;
+  }
+
+  @media (max-width: 900px) {
+    .tiles {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .tile-hero {
+      grid-row: auto;
+      padding-right: 0;
+    }
+    .tile:nth-child(6) {
+      border-left: 1px solid var(--rule-in);
+      padding-left: clamp(14px, 2vw, 26px);
+    }
+    .tile:nth-child(2),
+    .tile:nth-child(4),
+    .tile:nth-child(6),
+    .tile:nth-child(8) {
+      border-left: 0;
+      padding-left: 0;
+    }
+    .su-axis-track .minor {
+      display: none;
+    }
+    .su-axis,
+    .su-rows li {
+      grid-template-columns: minmax(0, 7.5rem) minmax(0, 1fr) 3.4rem;
+      gap: 8px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tile-strip i,
+    .su-bar {
+      animation: none;
+    }
   }
 
   @media (max-width: 900px) {

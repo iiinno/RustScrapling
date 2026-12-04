@@ -102,6 +102,58 @@ const tierOf = (tool) => {
   return { ok: ok.length, http: count("http"), browser: count("browser") };
 };
 
+// Head to head with upstream: RustScrapling cold against both Scrapling v0.5
+// fetchers, on the same trials. Ratios are computed on the page from these.
+const H2H = ["rustscrapling_cold", "scrapling_fetcher", "scrapling_stealthy"];
+const sum = (v) => v.reduce((a, b) => a + b, 0);
+const profile = (id) => {
+  const mine = usable.filter((r) => r.tool === id);
+  const ok = mine.filter((r) => r.verdict === "ok");
+  const cpu = mine.map((r) => r.cpu_s ?? 0);
+  return {
+    id,
+    n: mine.length,
+    ok: ok.length,
+    timeouts: mine.filter((r) => r.verdict === "timeout").length,
+    blocked: mine.filter((r) => ["captcha", "block", "consent", "throttle"].includes(r.verdict)).length,
+    empty: mine.filter((r) => r.verdict === "empty").length,
+    p50: round(median(ok.map((r) => r.elapsed_s))),
+    p90: round(p90(ok.map((r) => r.elapsed_s))),
+    slowest: round(Math.max(...ok.map((r) => r.elapsed_s)), 1),
+    under1s: ok.filter((r) => r.elapsed_s < 1).length,
+    cpuP50: round(median(cpu), 3),
+    cpuSum: round(sum(cpu), 1),
+    wallSum: round(sum(mine.map((r) => r.elapsed_s)), 1),
+    rssP50: Math.round(median(mine.map((r) => r.peak_rss_mb))),
+    rssMax: Math.round(Math.max(...mine.map((r) => r.peak_rss_mb))),
+  };
+};
+// Per URL: successes and the median successful time for each tool.
+const perUrl = urls.map((u) =>
+  H2H.map((id) => {
+    const cell = usable.filter((r) => r.url_id === u.id && r.tool === id);
+    const ok = cell.filter((r) => r.verdict === "ok");
+    return [ok.length, ok.length ? round(median(ok.map((r) => r.elapsed_s)), 3) : null];
+  }),
+);
+const duel = (j) => {
+  const both = perUrl.filter((c) => c[0][0] && c[j][0]);
+  return {
+    both: both.length,
+    faster: both.filter((c) => c[0][1] < c[j][1]).length,
+    more: perUrl.filter((c) => c[0][0] > c[j][0]).length,
+    fewer: perUrl.filter((c) => c[0][0] < c[j][0]).length,
+    onlyOurs: perUrl.map((c, i) => (c[0][0] && !c[j][0] ? urls[i].id : null)).filter(Boolean),
+    onlyTheirs: perUrl.map((c, i) => (!c[0][0] && c[j][0] ? urls[i].id : null)).filter(Boolean),
+  };
+};
+const headToHead = {
+  tools: H2H.map(profile),
+  perUrl,
+  vsFetcher: duel(1),
+  vsStealthy: duel(2),
+};
+
 const out = {
   generatedFrom: ["fair-20261204-merged-v2.jsonl", "fair-20261204-075517-9d24c69.meta.json"],
   totalTrials: rows.length,
@@ -119,6 +171,7 @@ const out = {
   matrix,
   trials,
   tiers: { cold: tierOf("rustscrapling_cold"), warm: tierOf("rustscrapling_warm") },
+  headToHead,
 };
 const dataDir = join(here, "..", "src", "data");
 mkdirSync(dataDir, { recursive: true });

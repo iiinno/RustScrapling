@@ -2,7 +2,7 @@
 import Base from "../layouts/Base.astro";
 import Logo from "../components/Logo.astro";
 import { DESIGN } from "../design";
-import type { Lang } from "../i18n";
+import { latinLang, type Lang } from "../i18n";
 
 interface Props {
   lang: Lang;
@@ -14,6 +14,7 @@ const repo = "https://github.com/iiinno/RustScrapling";
 const decisions = `${repo}/blob/main/docs/DECISIONS.md`;
 const principles = `${repo}/blob/main/docs/PRINCIPLES.md`;
 const media = [
+  { file: `media/h2h-${lang}.png`, alt: t.mediaAlt[2] },
   { file: `media/perf-${lang}.png`, alt: t.mediaAlt[0] },
   { file: `media/overview-${lang}.png`, alt: t.mediaAlt[1] },
 ];
@@ -22,7 +23,7 @@ const media = [
 <Base title={t.title} description={t.description} current="design" lang={lang} image={`media/overview-${lang}.png`}>
   <header class="d-head wrap">
     <p class="rung"><b>design</b> docs/PRINCIPLES.md · docs/DECISIONS.md</p>
-    <h1 class="reveal">{t.h1}</h1>
+    <h1 class="reveal" lang={latinLang(t.h1, lang)}>{t.h1}</h1>
     <div class="d-intro">
       <p class="d-lede">{t.lede}</p>
       <figure class="goal">
@@ -34,7 +35,7 @@ const media = [
 
   <section class="wrap" aria-labelledby="principles-title">
     <p class="rung"><b>01</b> principles</p>
-    <h2 id="principles-title" class="section-title reveal">{t.principlesTitle}</h2>
+    <h2 id="principles-title" class="section-title reveal" lang={latinLang(t.principlesTitle, lang)}>{t.principlesTitle}</h2>
     <ol class="principles">
       {
         t.principles.map(([title, body], i) => (
@@ -56,7 +57,7 @@ const media = [
   <section class="wrap" aria-labelledby="arch-title">
     <p class="rung"><b>02</b> architecture</p>
     <div class="split">
-      <h2 id="arch-title" class="section-title reveal">{t.archTitle}</h2>
+      <h2 id="arch-title" class="section-title reveal" lang={latinLang(t.archTitle, lang)}>{t.archTitle}</h2>
       <p>{t.archNote}</p>
     </div>
     <div class="arch">
@@ -81,7 +82,7 @@ const media = [
   <section class="wrap" aria-labelledby="decisions-title">
     <p class="rung"><b>03</b> decisions</p>
     <div class="split">
-      <h2 id="decisions-title" class="section-title reveal">{t.decisionsTitle}</h2>
+      <h2 id="decisions-title" class="section-title reveal" lang={latinLang(t.decisionsTitle, lang)}>{t.decisionsTitle}</h2>
       <p>{t.decisionsNote}</p>
     </div>
     <ol class="decisions">
@@ -125,7 +126,7 @@ const media = [
   <section class="wrap" aria-labelledby="open-title">
     <p class="rung"><b>04</b> open</p>
     <div class="split">
-      <h2 id="open-title" class="section-title reveal">{t.openTitle}</h2>
+      <h2 id="open-title" class="section-title reveal" lang={latinLang(t.openTitle, lang)}>{t.openTitle}</h2>
       <p>{t.openNote}</p>
     </div>
     <ul class="open">
@@ -136,7 +137,7 @@ const media = [
   <section class="wrap" aria-labelledby="media-title">
     <p class="rung"><b>05</b> media</p>
     <div class="split">
-      <h2 id="media-title" class="section-title reveal">{t.mediaTitle}</h2>
+      <h2 id="media-title" class="section-title reveal" lang={latinLang(t.mediaTitle, lang)}>{t.mediaTitle}</h2>
       <p>{t.mediaNote}</p>
     </div>
     <div class="media">
@@ -175,8 +176,9 @@ const media = [
     margin-bottom: 48px;
   }
 
-  :global(:lang(ja)) .d-head h1,
-  :global(:lang(zh-Hans)) .d-head h1 {
+  .d-head h1:lang(ja),
+  .d-head h1:lang(zh-Hans) {
+    line-height: 1.14;
     font-size: clamp(2.8rem, 7vw, 6.4rem);
     text-transform: none;
   }
@@ -212,8 +214,8 @@ const media = [
     line-height: 1.05;
   }
 
-  :global(:lang(ja)) .goal blockquote,
-  :global(:lang(zh-Hans)) .goal blockquote {
+  .goal blockquote:lang(ja),
+  .goal blockquote:lang(zh-Hans) {
     font-weight: 700;
     line-height: 1.35;
     font-size: clamp(1.4rem, 1rem + 1.4vw, 2.2rem);
@@ -228,8 +230,9 @@ const media = [
     margin-bottom: clamp(28px, 5vh, 56px);
   }
 
-  :global(:lang(ja)) .section-title,
-  :global(:lang(zh-Hans)) .section-title {
+  .section-title:lang(ja),
+  .section-title:lang(zh-Hans) {
+    line-height: 1.14;
     font-size: clamp(2.1rem, 4.6vw, 4.4rem);
   }
 
@@ -379,8 +382,8 @@ const media = [
     text-transform: uppercase;
   }
 
-  :global(:lang(ja)) .d-body dt,
-  :global(:lang(zh-Hans)) .d-body dt {
+  .d-body dt:lang(ja),
+  .d-body dt:lang(zh-Hans) {
     text-transform: none;
     font-family: var(--font-text);
   }
@@ -431,6 +434,11 @@ const media = [
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 32px;
+  }
+
+  /* The head-to-head card leads at full width; the other two pair up. */
+  .media figure:first-child {
+    grid-column: 1 / -1;
   }
 
   .media figure {

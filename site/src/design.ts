@@ -34,7 +34,7 @@ interface DesignCopy {
   mediaTitle: string;
   mediaNote: string;
   download: string;
-  mediaAlt: [perf: string, overview: string];
+  mediaAlt: [perf: string, overview: string, h2h: string];
 }
 
 const en: DesignCopy = {
@@ -185,6 +185,7 @@ const en: DesignCopy = {
   mediaAlt: [
     "Performance card. On 195 cold trials RustScrapling fetched 97.4% of pages at a median 0.30 s and 38 MB, against StealthyFetcher at 87.2%, 8.07 s and 1,512 MB: 27 times faster and 40 times lighter.",
     "Overview card. The RustScrapling mascot and the fetch ladder: HTTP took 140 of 190 successes, the Obscura browser 50, and Chrome passed all 40 Cloudflare trials.",
+    "Head-to-head card. Against upstream StealthyFetcher on the same trials: faster on 35 of 35 URLs both fetched, 27 times faster median fetch, 40 times less memory, 39 times less CPU, 8.5 times faster on Cloudflare pages, no timeouts, 5.3 times less total wall time.",
   ],
 };
 
@@ -192,7 +193,7 @@ const ja: DesignCopy = {
   ...en,
   title: "設計 | RustScrapling",
   description: "RustScrapling をなぜこう作ったか。原則、取得の段を形作った決定、まだ決めていない点。",
-  h1: "なぜ、こう作ったか。",
+  h1: en.h1,
   lede: "RustScrapling は設計の決定をすべて記録に残しています。どんな問題があり、何を選び、何を測ったかを書いています。このページはその要約です。原則、段の仕組みを形作った決定、まだ決めていない点をまとめました。",
   goalLabel: "目標",
   goal: "本家 Scrapling をはっきり上回り、ほかのどの取得ツールよりも上に立つこと。",
@@ -207,7 +208,7 @@ const ja: DesignCopy = {
     ],
     ["見せかけの成功はしない", "結果はページの本当の内容か、型の付いた失敗(ブロック、本文が薄い、時間切れ)のどちらかです。実装していないオプションは型の付いたエラーを返します。"],
   ],
-  archTitle: "11のクレート、1つのバイナリ。",
+  archTitle: en.archTitle,
   archNote: "層ごとに別のクレートなので、処理系は必要な部分だけを組み込めます。",
   arch: [
     {
@@ -242,7 +243,7 @@ const ja: DesignCopy = {
       ],
     },
   ],
-  decisionsTitle: "形を決めた9つの決定。",
+  decisionsTitle: en.decisionsTitle,
   decisionsNote: "決定の記録から選びました。それぞれ、試験と計測を含む全文の記録へつながっています。",
   labels: { why: "問題", what: "決定", effect: "効果", record: "記録の全文" },
   decisions: [
@@ -323,6 +324,7 @@ const ja: DesignCopy = {
   mediaAlt: [
     "性能の画像。195回のコールドの試行で、RustScrapling は取得率 97.4%、中央値 0.30 秒、38 MB でした。StealthyFetcher は 87.2%、8.07 秒、1,512 MB で、速さは27倍、軽さは40倍です。",
     "概要の画像。RustScrapling のマスコットと取得の段を示します。成功190件のうち HTTP が140件、Obscura のブラウザが50件を取り、Chrome は Cloudflare の40試行すべてを通りました。",
+    "比較の画像。同じ試行で上流の StealthyFetcher と比べ、両方が取得できた 35 の URL すべてで速く、取得時間の中央値は27倍速く、メモリは40分の1、CPU 時間は39分の1、Cloudflare のページでは8.5倍速く、時間切れは0回、全試行の実時間は5.3分の1でした。",
   ],
 };
 
@@ -461,6 +463,7 @@ const zh: DesignCopy = {
   mediaAlt: [
     "性能图。在 195 次冷启动试验中,RustScrapling 成功率 97.4%,中位数 0.30 秒,38 MB;StealthyFetcher 为 87.2%、8.07 秒、1,512 MB。快 27 倍,轻 40 倍。",
     "概览图。RustScrapling 吉祥物与抓取阶梯:190 次成功中 HTTP 占 140 次,Obscura 浏览器占 50 次,Chrome 通过了全部 40 次 Cloudflare 试验。",
+    "对比图。在相同试验中对比上游 StealthyFetcher:两者都成功的 35 个 URL 全部更快，中位耗时快 27 倍，内存少 40 倍,CPU 少 39 倍,Cloudflare 页面快 8.5 倍，零超时，总耗时少 5.3 倍。",
   ],
 };
 

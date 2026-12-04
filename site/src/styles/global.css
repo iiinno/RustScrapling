@@ -195,12 +195,12 @@ h3 {
   text-wrap: balance;
 }
 
-:lang(ja) h1,
-:lang(ja) h2,
-:lang(ja) h3,
-:lang(zh-Hans) h1,
-:lang(zh-Hans) h2,
-:lang(zh-Hans) h3 {
+h1:lang(ja),
+h2:lang(ja),
+h3:lang(ja),
+h1:lang(zh-Hans),
+h2:lang(zh-Hans),
+h3:lang(zh-Hans) {
   font-weight: 700;
   line-height: 1.18;
   letter-spacing: -0.01em;
@@ -211,8 +211,8 @@ h3 {
   line-break: strict;
 }
 
-:lang(ja) p,
-:lang(zh-Hans) p {
+p:lang(ja),
+p:lang(zh-Hans) {
   line-height: 1.85;
   max-width: 40em;
 }

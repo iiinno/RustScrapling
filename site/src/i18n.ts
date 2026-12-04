@@ -15,6 +15,10 @@ const stealthy = tool("scrapling_stealthy");
 const tiers = bench.tiers.cold;
 const date = bench.startedAt.slice(0, 10);
 const nf = (n: number) => n.toLocaleString("en");
+// A heading kept in English on a Japanese or Chinese page gets lang="en",
+// so it is set in the display face rather than the CJK heading rules.
+export const latinLang = (text: string, lang: Lang) =>
+  lang !== "en" && /^[\x20-\x7E×]+$/.test(text) ? "en" : undefined;
 export const lighter = Math.round(stealthy.all.rss / cold.all.rss);
 
 export const CATEGORY: Record<Lang, Record<string, string>> = {
@@ -157,6 +161,7 @@ const en = {
     toc: "Report sections",
     sections: {
       summary: "Summary",
+      upstream: "Against upstream Scrapling",
       setup: "Setup",
       method: "Method",
       results: "Results by category",
@@ -180,6 +185,41 @@ const en = {
       "Memory is the peak resident size of the process tree. RustScrapling's warm figure includes the daemon and any browser it keeps open, which is why it is higher than the cold figure (issue #109).",
       "Extraction quality is not scored: a success means the expected text was present, not that the output was clean.",
     ],
+    vs: {
+      wallKicker: "head to head · Scrapling v0.5",
+      wallTitle: "Same URLs. Same trials. Not close.",
+      tiles: {
+        faster: "URLs where RustScrapling beat StealthyFetcher's median time. Every URL both of them fetched.",
+        speed: "faster median fetch than StealthyFetcher",
+        memory: "less peak memory per run",
+        cpu: "less CPU time per fetch",
+        timeouts: "timeouts in 195 trials. StealthyFetcher hit the 30 s limit {n} times.",
+        cloudflare: "faster on Cloudflare and bot-check pages, with {ok}/{n} passed against {theirs}/{n}",
+        never: "URLs where either upstream fetcher fetched more often than RustScrapling",
+        wall: "less wall-clock time for the whole run of 195 trials",
+      },
+      lead: "Scrapling v0.5 gives you two fetchers and asks you to choose: Fetcher is plain HTTP and fast, StealthyFetcher drives a browser and gets further. RustScrapling makes that choice per page. This section puts it against both, trial for trial.",
+      cols: ["", "RustScrapling cold", "Scrapling Fetcher", "Scrapling StealthyFetcher"],
+      rows: {
+        success: "Successful trials",
+        timeouts: "Timeouts",
+        blocked: "Blocked or challenged",
+        empty: "Empty or thin result",
+        p50: "Median time, successes",
+        p90: "p90 time, successes",
+        slowest: "Slowest success",
+        under1s: "Successes under 1 s",
+        cpu: "Median CPU time per trial",
+        cpuSum: "Total CPU time, 195 trials",
+        wall: "Total wall time, 195 trials",
+        rss: "Median peak memory",
+        rssMax: "Worst peak memory",
+      },
+      chartTitle: "Speed-up over StealthyFetcher, URL by URL",
+      chartNote: "Each bar is StealthyFetcher's median successful time divided by RustScrapling's, on one URL (log scale). The line marks 1×: a bar left of it would mean upstream was faster. There is none.",
+      onlyOurs: "Fetched only by RustScrapling:",
+      honest: "Where upstream holds up: Fetcher never opens a browser, so its p90 time is lower and it has as many sub-second successes. It also misses {miss} of 195 trials, most of them pages rendered by JavaScript ({js}/50 against {ourJs}/50).",
+    },
     dataLead: "Every number on this site is computed at build time from the committed rows; nothing is typed in by hand.",
   },
 };
@@ -208,7 +248,7 @@ const ja: Dict = {
       summary: `RustScrapling のコールド起動 ${cold.all.n} 試行を再生するアニメーション。HTTP で成功 ${tiers.http}、ブラウザが必要 ${tiers.browser}、失敗 ${cold.all.n - cold.all.ok}。`,
     },
     ladder: {
-      title: "ページが求める深さまでしか、降りない。",
+      title: en.home.ladder.title,
       rungs: [
         {
           ...en.home.ladder.rungs[0],
@@ -239,7 +279,7 @@ const ja: Dict = {
       ],
     },
     race: {
-      title: "同じページを、実時間で。",
+      title: en.home.race.title,
       body: "各バーは実際の速さで伸び、ベンチマーク全体で成功した取得の所要時間の中央値で止まります。早回しはしていません。",
       start: "スタート",
       again: "もう一度",
@@ -247,7 +287,7 @@ const ja: Dict = {
     },
     bench: {
       ...en.home.bench,
-      title: `${nf(bench.totalTrials)} 回の試行を、ひとつ残らず。`,
+      title: en.home.bench.title,
       body: `${bench.urlCount} の URL、${bench.tools.length} つのツール、各 ${bench.iterations} 回、制限時間 ${bench.trialTimeout} 秒。ツールの順番は試行ごとに入れ替えました。成功と数えるのは、返ってきた内容にそのページで期待した文字列があるときだけです。点にカーソルを合わせると、URL と結果が出ます。`,
       cols: ["ツール", "成功率", "時間の中央値", "p90", "メモリの中央値"],
       foot: "信頼区間、分類ごとの表、URL ごとの結果と、この計測の限界は",
@@ -268,18 +308,18 @@ const ja: Dict = {
       aria: "{name}: {n} 試行中 {ok} 成功",
     },
     frontier: {
-      title: "左上ほど強い。",
+      title: en.home.frontier.title,
       caption: "成功率と、成功した取得の所要時間の中央値。円の面積はメモリのピークの中央値です。",
       x: "時間の中央値、秒(対数目盛)",
       y: "成功率",
     },
     weight: {
-      title: `${lighter} 分の1の重さ。`,
+      title: en.home.weight.title,
       body: `コールド起動1回のメモリのピーク(中央値)です。RustScrapling は ${cold.all.rss} MB、上流の StealthyFetcher は ${nf(stealthy.all.rss)} MB でした。`,
       unit: "1マスが 10 MB です。",
     },
     compat: {
-      title: "1語、変えるだけ。",
+      title: en.home.compat.title,
       mcp: "の MCP ツール。上流と同じ tools/list の一覧を、stdio と streamable HTTP で出します。",
       unsupported: "の上流オプションは、あえて実装していません。理由はそれぞれ",
       unsupportedTail: "にあります。指定すると型の付いたエラーを返します。",
@@ -287,7 +327,7 @@ const ja: Dict = {
     },
     install: {
       ...en.home.install,
-      title: "バイナリを1つ。ブラウザを1つ。",
+      title: en.home.install.title,
       tabs: { linux: "Linux", windows: "Windows", source: "ソースから" },
       status: "v0.1.0 の公開後に使えます。それまではソースからビルドしてください。",
       linux:
@@ -320,10 +360,11 @@ const ja: Dict = {
     title: "ベンチマークレポート | RustScrapling",
     description: `RustScrapling、Scrapling v0.5 と他の5つの取得ツールを同じ条件で比べたベンチマーク。${bench.urlCount} の URL で ${nf(bench.totalTrials)} 回の試行。方法、信頼区間、限界を含みます。`,
     kicker: `公平ベンチマーク、${date}`,
-    h1: [`${nf(bench.totalTrials)} 回の試行。`, `${bench.tools.length} つのツール。`, "ルールはひとつ。"],
+    h1: en.report.h1,
     toc: "レポートの節",
     sections: {
       summary: "要約",
+      upstream: "上流 Scrapling との比較",
       setup: "計測環境",
       method: "方法",
       results: "分類ごとの結果",
@@ -347,6 +388,41 @@ const ja: Dict = {
       "メモリはプロセスツリーの常駐サイズのピークです。RustScrapling の warm の値は、デーモンと開いたままのブラウザを含むので、cold より大きくなります(issue #109)。",
       "抽出の質は採点していません。成功とは期待した文字列が含まれていたという意味で、出力がきれいだという意味ではありません。",
     ],
+    vs: {
+      ...en.report.vs,
+      wallKicker: "head to head · Scrapling v0.5",
+      tiles: {
+        faster: "StealthyFetcher より中央値が速かった URL の数。両方が取得できたすべての URL です。",
+        speed: "StealthyFetcher に対する、取得時間の中央値の速さ",
+        memory: "1回の実行あたりのメモリのピークの小ささ",
+        cpu: "1回の取得あたりの CPU 時間の少なさ",
+        timeouts: "195 試行中の時間切れ。StealthyFetcher は30秒の制限に {n} 回かかりました。",
+        cloudflare: "Cloudflare とボット検査のページでの速さ。成功は {ok}/{n} 対 {theirs}/{n}",
+        never: "上流のどちらかのフェッチャーが RustScrapling より多く成功した URL の数",
+        wall: "195 試行をすべて終えるまでの実時間の短さ",
+      },
+      lead: "Scrapling v0.5 には2つのフェッチャーがあり、どちらを使うかは利用者が選びます。Fetcher は素の HTTP で速く、StealthyFetcher はブラウザを動かして、より多くのページを取れます。RustScrapling はこの選択をページごとに自動で行います。この節ではその両方と、試行ごとに比べました。",
+      cols: ["", "RustScrapling コールド", "Scrapling Fetcher", "Scrapling StealthyFetcher"],
+      rows: {
+        success: "成功した試行",
+        timeouts: "時間切れ",
+        blocked: "ブロックやチャレンジ",
+        empty: "空や薄い結果",
+        p50: "所要時間の中央値(成功のみ)",
+        p90: "所要時間の p90(成功のみ)",
+        slowest: "最も遅かった成功",
+        under1s: "1秒未満の成功",
+        cpu: "1試行あたりの CPU 時間の中央値",
+        cpuSum: "195 試行の CPU 時間の合計",
+        wall: "195 試行の実時間の合計",
+        rss: "メモリのピークの中央値",
+        rssMax: "メモリのピークの最大",
+      },
+      chartTitle: "StealthyFetcher に対する速さ、URL ごと",
+      chartNote: "各バーは 1つの URL での StealthyFetcher の成功時間の中央値を RustScrapling の値で割ったものです(対数目盛)。縦線が 1× で、その左にバーがあれば上流のほうが速かったことになります。そうした URL はありません。",
+      onlyOurs: "RustScrapling だけが取得できた URL は次のとおりです。",
+      honest: "上流が優れている点もあります。Fetcher はブラウザを開かないので、p90 は短く、1秒未満の成功の数も同程度です。ただし 195 試行のうち {miss} 回を取りこぼし、その多くは JavaScript で描画するページでした({js}/50。RustScrapling は {ourJs}/50)。",
+    },
     dataLead: "このサイトの数値はすべて、コミット済みの計測行から build のときに計算しています。手で書いた数値はありません。",
   },
 };
@@ -485,6 +561,7 @@ const zh: Dict = {
     toc: "报告章节",
     sections: {
       summary: "摘要",
+      upstream: "与上游 Scrapling 对比",
       setup: "测试环境",
       method: "方法",
       results: "分类结果",
@@ -507,6 +584,40 @@ const zh: Dict = {
       "内存是进程树的峰值常驻内存。RustScrapling 的 warm 数值包含守护进程及其保持打开的浏览器，因此高于 cold(issue #109)。",
       "不评估提取质量：成功只表示包含预期文本，并不表示输出干净。",
     ],
+    vs: {
+      ...en.report.vs,
+      tiles: {
+        faster: "中位耗时快于 StealthyFetcher 的 URL 数。两者都成功抓取的每一个 URL。",
+        speed: "中位抓取耗时快于 StealthyFetcher",
+        memory: "单次运行的峰值内存更低",
+        cpu: "每次抓取的 CPU 时间更少",
+        timeouts: "195 次试验中的超时。StealthyFetcher 触及 30 秒上限 {n} 次。",
+        cloudflare: "在 Cloudflare 与机器人检测页面上更快,成功 {ok}/{n} 对 {theirs}/{n}",
+        never: "上游任一抓取器成功次数多于 RustScrapling 的 URL 数",
+        wall: "完成全部 195 次试验的总耗时更短",
+      },
+      lead: "Scrapling v0.5 提供两个抓取器，由用户选择:Fetcher 是纯 HTTP,速度快;StealthyFetcher 驱动浏览器，能抓到更多页面。RustScrapling 按页面自动做这个选择。本节逐次试验与两者对比。",
+      cols: ["", "RustScrapling 冷启动", "Scrapling Fetcher", "Scrapling StealthyFetcher"],
+      rows: {
+        success: "成功试验",
+        timeouts: "超时",
+        blocked: "被拦截或遇到验证",
+        empty: "空或过薄的结果",
+        p50: "中位耗时(仅成功)",
+        p90: "p90 耗时(仅成功)",
+        slowest: "最慢的成功",
+        under1s: "1 秒内的成功",
+        cpu: "每次试验 CPU 时间中位数",
+        cpuSum: "195 次试验 CPU 时间合计",
+        wall: "195 次试验总耗时",
+        rss: "峰值内存中位数",
+        rssMax: "峰值内存最大值",
+      },
+      chartTitle: "相对 StealthyFetcher 的加速，逐个 URL",
+      chartNote: "每条柱是某个 URL 上 StealthyFetcher 成功耗时中位数除以 RustScrapling 的值(对数刻度)。竖线为 1×,若有柱在其左侧，表示上游更快。没有这样的 URL。",
+      onlyOurs: "只有 RustScrapling 抓取成功的 URL:",
+      honest: "上游也有占优之处:Fetcher 从不打开浏览器，因此 p90 更短，1 秒内的成功次数也相当。但它在 195 次试验中漏掉 {miss} 次，大多是 JavaScript 渲染的页面({js}/50,RustScrapling 为 {ourJs}/50)。",
+    },
     dataLead: "本站所有数字都在构建时从已提交的测量数据计算得出，没有手工填写的数字。",
   },
 };

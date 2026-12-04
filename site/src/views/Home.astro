@@ -8,7 +8,7 @@ import Race from "../components/Race.tsx";
 import Frontier from "../components/Frontier.astro";
 import Weight from "../components/Weight.astro";
 import bench from "../data/bench.json";
-import { CATEGORY, DICT, pathFor, type Lang } from "../i18n";
+import { CATEGORY, DICT, latinLang, pathFor, type Lang } from "../i18n";
 
 interface Props {
   lang: Lang;
@@ -91,24 +91,24 @@ const routes = [
 
   <section class="ladder-section wrap" aria-labelledby="ladder-title">
     <p class="rung"><b>01</b> the ladder</p>
-    <h2 id="ladder-title" class="section-title reveal">{t.ladder.title}</h2>
+    <h2 id="ladder-title" class="section-title reveal" lang={latinLang(t.ladder.title, lang)}>{t.ladder.title}</h2>
     <Ladder client:visible rungs={t.ladder.rungs} />
   </section>
 
   <section class="race-section wrap" aria-labelledby="race-title">
     <p class="rung"><b>02</b> race</p>
-    <h2 id="race-title" class="section-title reveal">{t.race.title}</h2>
+    <h2 id="race-title" class="section-title reveal" lang={latinLang(t.race.title, lang)}>{t.race.title}</h2>
     <Race client:visible runners={runners} labels={t.race} />
   </section>
 
   <section class="bench wrap" aria-labelledby="bench-title">
     <p class="rung"><b>03</b> benchmark</p>
     <div class="split-head">
-      <h2 id="frontier-title" class="section-title reveal">{t.frontier.title}</h2>
+      <h2 id="frontier-title" class="section-title reveal" lang={latinLang(t.frontier.title, lang)}>{t.frontier.title}</h2>
     </div>
     <Frontier labels={t.frontier} />
     <div class="split-head bench-head">
-      <h2 id="bench-title" class="section-title reveal">{t.bench.title}</h2>
+      <h2 id="bench-title" class="section-title reveal" lang={latinLang(t.bench.title, lang)}>{t.bench.title}</h2>
       <p>{t.bench.body}</p>
     </div>
     <Swarm
@@ -153,7 +153,7 @@ const routes = [
   <section class="weight-section wrap" aria-labelledby="weight-title">
     <p class="rung"><b>04</b> weight</p>
     <div class="split-head">
-      <h2 id="weight-title" class="section-title weight-title reveal">{t.weight.title}</h2>
+      <h2 id="weight-title" class="section-title weight-title reveal" lang={latinLang(t.weight.title, lang)}>{t.weight.title}</h2>
       <p>{t.weight.body}</p>
     </div>
     <Weight unit={t.weight.unit} />
@@ -161,7 +161,7 @@ const routes = [
 
   <section class="compat wrap" aria-labelledby="compat-title">
     <p class="rung"><b>05</b> compatibility</p>
-    <h2 id="compat-title" class="section-title compat-title reveal">{t.compat.title}</h2>
+    <h2 id="compat-title" class="section-title compat-title reveal" lang={latinLang(t.compat.title, lang)}>{t.compat.title}</h2>
     <div class="compat-pair">
       <figure>
         <figcaption>Scrapling v0.5</figcaption>
@@ -194,7 +194,7 @@ const routes = [
   <section id="install" class="install-section wrap" aria-labelledby="install-title">
     <p class="rung"><b>06</b> install</p>
     <div class="install-grid">
-      <h2 id="install-title" class="section-title reveal">{t.install.title}</h2>
+      <h2 id="install-title" class="section-title reveal" lang={latinLang(t.install.title, lang)}>{t.install.title}</h2>
       <div>
         <Install client:visible routes={routes} labels={t.install.ui} />
       </div>
@@ -203,7 +203,7 @@ const routes = [
 
   <section class="rules wrap" aria-labelledby="rules-title">
     <p class="rung"><b>07</b> principles</p>
-    <h2 id="rules-title" class="section-title reveal">{t.rules.title}</h2>
+    <h2 id="rules-title" class="section-title reveal" lang={latinLang(t.rules.title, lang)}>{t.rules.title}</h2>
     <ol class="rules-list">
       {
         t.rules.items.map(([title, body], i) => (
@@ -363,15 +363,17 @@ const routes = [
     font-size: clamp(4rem, 14vw, 13rem);
   }
 
-  :global(:lang(ja)) .section-title,
-  :global(:lang(zh-Hans)) .section-title {
+  .section-title:lang(ja),
+  .section-title:lang(zh-Hans) {
+    line-height: 1.14;
     font-size: clamp(2.1rem, 4.6vw, 4.4rem);
   }
 
-  :global(:lang(ja)) .weight-title,
-  :global(:lang(ja)) .compat-title,
-  :global(:lang(zh-Hans)) .weight-title,
-  :global(:lang(zh-Hans)) .compat-title {
+  .weight-title:lang(ja),
+  .compat-title:lang(ja),
+  .weight-title:lang(zh-Hans),
+  .compat-title:lang(zh-Hans) {
+    line-height: 1.14;
     font-size: clamp(3rem, 8vw, 7rem);
   }
 
