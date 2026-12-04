@@ -782,3 +782,13 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 決定: 解除判定でも、challenge の検出（`detect_in_window`）と同じ規則を使う。`Embedded` は challenge-platform の iframe があるときだけ challenge と見なす。
 - 試験: `browser/tests/cloudflare_solver_mock.rs` の `a_landing_page_that_loads_turnstile_ends_the_clear_wait`。修正前は 10.3 秒かかって落ちた。mock は解除後に widget の iframe を frame tree から外すようにした。実サイトの冷えた状態の取得は 3 回で 13.7・14.1・23.8 秒になった（修正前は 3 回とも約 22 秒）。
 - 残り: 解除後のページは本文が短いので、D-048 の本文待ちで 8 秒待つ。描画の要るページを取りこぼさないため、この待ちは残す。
+
+## D-056 challenge を解いた後のページは、静かになった時点で本文待ちを終える（D-048 の修正、2026-12-04、`perf/solved-page-quiet-exit`）
+
+- 問題: D-048 の本文待ちは `<main>` の本文が 120 字に届くまで最大 8 秒待つ。Cloudflare の challenge を越えた先のページは短いことが多く（scrapingcourse.com の着地ページは 121 字の markdown）、解いた後に毎回 8 秒待っていた。D-055 の後も、冷えた状態の取得は約 14 秒のうち 8 秒をこの待ちに使っていた。
+- 決定:
+  - Chrome が待機画面型の challenge を解いて着いたページでは、本文待ちの間にページの静けさも測る。実行中の要求がなく、Network のイベントも本文の変化も 2 秒続かなければ、待ちを終える。
+  - 要求が実行中の間は静かと見なさない。応答の遅い XHR を待ってから本文を読む。
+  - Obscura のページと、challenge を解いていないページは従来どおり最大 8 秒待つ。Obscura はアプリのデータ要求が届く前に idle と報告するからである（D-048）。`Embedded` だけのページも解いたことにしない。
+- 試験: `browser/src/lib.rs` の `solved_page_wait_tests`（実 Chrome、`--ignored`）。`a_still_page_after_a_solve_ends_the_content_wait_early` は、静かな短いページで 4 秒未満に終わり、解いていなければ 8 秒待つことを確かめる。`a_request_in_flight_after_a_solve_is_still_waited_for` は、ロードの 1 秒後に出て 2.5 秒かかる要求の結果を読むことを確かめる。静けさの判定を外すと前者が、実行中の要求の扱いを外すと後者が落ちた。実サイトの冷えた取得は 3 回で 7.6・8.8・9.5 秒になった（D-055 の後は約 14 秒、本家は 18.5 秒）。
+- 互換影響: challenge を解いた後で、ロードから 2 秒以上たってから要求を出すページは、その結果を待たずに読む。

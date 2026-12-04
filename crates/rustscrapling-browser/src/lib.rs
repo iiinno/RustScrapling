@@ -187,6 +187,10 @@ const THIN_PAGE_TEXT: u64 = 120;
 /// How long a thin page is given to render, and how often it is checked.
 const CONTENT_WAIT_MS: u64 = 8_000;
 const CONTENT_POLL: Duration = Duration::from_millis(300);
+/// After a solved challenge, how long the page must stay still (no request in
+/// flight, no network event, no change in the main text) before the content
+/// wait gives up early.
+const SOLVED_PAGE_QUIET: Duration = Duration::from_secs(2);
 
 impl Default for BrowserGetOptions {
     fn default() -> Self {
@@ -300,7 +304,17 @@ pub struct BrowserClient {
 /// Apply the caller's post-load waits on the navigated page. Without any, a
 /// page whose main region is still empty is polled until its content appears
 /// (bounded), so a single-page app is read after it rendered (#38).
-async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), BrowserError> {
+///
+/// `after_solve` marks a page Chrome reached by solving a Cloudflare
+/// challenge. Such a page is often short by nature ("you passed"), and Chrome
+/// reports every request, so the wait also ends once the page has been still
+/// for [`SOLVED_PAGE_QUIET`]. Obscura reports idle before an app's data
+/// request lands (D-048), so its pages keep the full wait.
+async fn wait_after_load(
+    page: &BrowserPage,
+    wait: &PageWait,
+    after_solve: bool,
+) -> Result<(), BrowserError> {
     if wait.network_idle {
         // Best effort, as upstream: a page that never goes idle is still read.
         let _ = page
@@ -327,10 +341,21 @@ async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), Brow
         // reports idle before an app's data request lands, and a page's
         // navigation text alone made the whole body look rendered (note.com).
         let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
+        let mut stillness = if after_solve {
+            Some(Stillness::new(page).await)
+        } else {
+            None
+        };
         while tokio::time::Instant::now() < deadline {
             sleep(CONTENT_POLL).await;
-            if main_text(page).await.unwrap_or(u64::MAX) >= THIN_PAGE_TEXT {
+            let text = main_text(page).await.unwrap_or(u64::MAX);
+            if text >= THIN_PAGE_TEXT {
                 break;
+            }
+            if let Some(stillness) = stillness.as_mut() {
+                if stillness.still_for(text) >= SOLVED_PAGE_QUIET {
+                    break;
+                }
             }
         }
     }
@@ -352,6 +377,66 @@ async fn wait_after_load(page: &BrowserPage, wait: &PageWait) -> Result<(), Brow
         sleep(Duration::from_millis(milliseconds)).await;
     }
     Ok(())
+}
+
+/// Tracks how long a page has been still: no request in flight, no network
+/// event and no change in the main text. Requests that started before the
+/// tracking are not known; the solver already waited for the network to idle.
+struct Stillness<'a> {
+    events: tokio::sync::MutexGuard<'a, tokio::sync::broadcast::Receiver<CdpEvent>>,
+    session_id: &'a str,
+    in_flight: HashSet<String>,
+    text: Option<u64>,
+    since: tokio::time::Instant,
+}
+
+impl<'a> Stillness<'a> {
+    async fn new(page: &'a BrowserPage) -> Self {
+        let mut events = page.events.lock().await;
+        // Events of the navigation and the solve are already accounted for.
+        while events.try_recv().is_ok() {}
+        Self {
+            events,
+            session_id: &page.session_id,
+            in_flight: HashSet::new(),
+            text: None,
+            since: tokio::time::Instant::now(),
+        }
+    }
+
+    /// How long the page has been still, given the main text just measured.
+    fn still_for(&mut self, text: u64) -> Duration {
+        let mut moved = self.text != Some(text);
+        self.text = Some(text);
+        loop {
+            match self.events.try_recv() {
+                Ok(event) if event.session_id.as_deref() == Some(self.session_id) => {
+                    let id = event.params.get("requestId").and_then(Value::as_str);
+                    match (event.method.as_str(), id) {
+                        ("Network.requestWillBeSent", Some(id)) => {
+                            self.in_flight.insert(id.to_owned());
+                            moved = true;
+                        }
+                        ("Network.loadingFinished" | "Network.loadingFailed", Some(id)) => {
+                            self.in_flight.remove(id);
+                            moved = true;
+                        }
+                        ("Network.responseReceived", _) => moved = true,
+                        _ => {}
+                    }
+                }
+                Ok(_) => {}
+                // Missed events may have started a request: not still.
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => moved = true,
+                Err(_) => break,
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if moved || !self.in_flight.is_empty() {
+            self.since = now;
+        }
+        now - self.since
+    }
 }
 
 /// Rendered text length of the page's main region (`<main>` or
@@ -821,16 +906,19 @@ impl BrowserClient {
             .await?;
         tab.navigate_with_referrer(url, options.navigation_timeout, options.referrer.as_deref())
             .await?;
+        let mut solved = false;
         if let Some(timeout_ms) = solve_timeout_ms {
             // Only an interstitial already in the document is solved: the
             // solver's own detection polls for a while, which an ordinary page
             // must not pay.
-            if cloudflare::detect_cloudflare(&tab.source().await?).is_some() {
+            if let Some(challenge) = cloudflare::detect_cloudflare(&tab.source().await?) {
                 cloudflare::solve_cloudflare(tab, timeout_ms).await?;
                 cloudflare::settle_after_solve(tab, timeout_ms).await?;
+                // A page that only loads Turnstile was not an interstitial.
+                solved = challenge != CloudflareChallenge::Embedded;
             }
         }
-        wait_after_load(tab, &options.wait).await?;
+        wait_after_load(tab, &options.wait, solved).await?;
         let body = tab.source().await?;
         let final_url = tab.current_url().await.unwrap_or_else(|_| url.to_owned());
         // The document response is read out of the ring's companion list: a
@@ -3608,5 +3696,112 @@ mod tests {
             detect_block(body_only, Some(200), &BTreeMap::new()),
             Some(BlockKind::CloudflareChallenge)
         );
+    }
+}
+
+#[cfg(test)]
+mod solved_page_wait_tests {
+    //! The content wait after a solved challenge (real Chrome, `--ignored`;
+    //! set RUSTSCRAPLING_CHROME_FOR_TESTING).
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// `/still` is short and never changes. `/slow` asks for `/data` one
+    /// second after the load, and `/data` answers after two and a half
+    /// seconds: longer than the stillness window, so only the request in
+    /// flight keeps the wait going.
+    async fn serve() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let (kind, body) = match path.as_str() {
+                        "/still" => (
+                            "text/html",
+                            "<html><body><main>You passed the check.</main></body></html>"
+                                .to_owned(),
+                        ),
+                        "/slow" => (
+                            "text/html",
+                            "<html><body><main id=root>Loading</main><script>\
+                             setTimeout(()=>fetch('/data').then(r=>r.text()).then(t=>{\
+                             document.getElementById('root').textContent=t;}),1000);\
+                             </script></body></html>"
+                                .to_owned(),
+                        ),
+                        "/data" => {
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            ("text/plain", "Rendered after the load: ".repeat(10))
+                        }
+                        _ => ("text/plain", String::new()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    async fn chrome_page(url: &str) -> (BrowserClient, BrowserPage) {
+        let chrome = PathBuf::from(
+            std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
+                .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary"),
+        );
+        let mut options = LaunchOptions::new(chrome);
+        options.extra_args.push("--no-proxy-server".into());
+        let client = BrowserClient::launch(options).await.unwrap();
+        let page = client.open_page(true).await.unwrap();
+        page.navigate(url, Duration::from_secs(10)).await.unwrap();
+        (client, page)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_still_page_after_a_solve_ends_the_content_wait_early() {
+        let base = serve().await;
+        let (client, page) = chrome_page(&format!("{base}/still")).await;
+        let started = tokio::time::Instant::now();
+        wait_after_load(&page, &PageWait::default(), true)
+            .await
+            .unwrap();
+        let after_solve = started.elapsed();
+        let started = tokio::time::Instant::now();
+        wait_after_load(&page, &PageWait::default(), false)
+            .await
+            .unwrap();
+        let without_solve = started.elapsed();
+        client.shutdown().await.unwrap();
+        assert!(
+            after_solve < Duration::from_secs(4),
+            "a still page waited {after_solve:?} after a solve"
+        );
+        assert!(
+            without_solve >= Duration::from_millis(CONTENT_WAIT_MS),
+            "without a solve the full wait applies, took {without_solve:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
+    async fn a_request_in_flight_after_a_solve_is_still_waited_for() {
+        let base = serve().await;
+        let (client, page) = chrome_page(&format!("{base}/slow")).await;
+        wait_after_load(&page, &PageWait::default(), true)
+            .await
+            .unwrap();
+        let body = page.source().await.unwrap();
+        client.shutdown().await.unwrap();
+        assert!(body.contains("Rendered after the load"), "{body}");
     }
 }
