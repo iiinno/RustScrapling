@@ -405,12 +405,15 @@ impl CdpBackend {
                 drop(free);
                 self.headless[0].lock().await
             } else if let Ok(slot0) = self.headless[0].try_lock() {
-                if slot0.is_some() || free.is_none() {
-                    drop(free);
-                    slot0
-                } else {
-                    drop(slot0);
-                    free.expect("free is Some above")
+                match free {
+                    Some(free) if slot0.is_none() => {
+                        drop(slot0);
+                        free
+                    }
+                    free => {
+                        drop(free);
+                        slot0
+                    }
                 }
             } else if let Some(guard) = free {
                 guard
