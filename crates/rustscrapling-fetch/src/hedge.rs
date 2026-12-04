@@ -158,13 +158,13 @@ impl Fetcher {
                         ms,
                     };
                 }
-                if !escalatable(error.kind, self.options.detect_blocks) {
+                if !escalatable(&error, self.options.detect_blocks) {
                     return TierOutcome::Fatal(error);
                 }
                 TierOutcome::Escalatable { error, ms }
             }
             Err(err) => {
-                if !escalatable(err.kind, self.options.detect_blocks) {
+                if !escalatable(&err, self.options.detect_blocks) {
                     return TierOutcome::Fatal(err);
                 }
                 TierOutcome::Escalatable { error: err, ms }

@@ -57,10 +57,10 @@ impl<'a> ContentInput<'a> {
             message: message.into(),
             hint: "Inspect the source response and its declared encoding".into(),
             status: Some(self.status),
+            waf_vendor: None,
         }
     }
 
-    /// The first value of a response header, matched case-insensitively.
     pub fn header(&self, name: &str) -> Option<&'a str> {
         self.headers
             .iter()
@@ -111,14 +111,9 @@ impl<'a> ContentInput<'a> {
         Ok((encoding, 0))
     }
 
-    /// Decode the body for acceptance.
-    ///
-    /// A browser has already applied HTTP encoding, so its DOM must be UTF-8.
-    /// A document must match its declared charset without replacement
-    /// characters. Anything else keeps whatever upstream does with the bytes:
-    /// the body stays a successful download even when it is not text
-    /// (`application/pdf`, an image) or when a text file declares no charset
-    /// and is not UTF-8.
+    /// Decode the body for acceptance. A browser DOM must be UTF-8; HTML must
+    /// match its declared charset strictly; other bodies keep upstream's
+    /// replacement-tolerant decode.
     pub fn decode_source(&self) -> Result<String, FetchError> {
         if self.browser_dom() {
             return std::str::from_utf8(self.body)
@@ -151,6 +146,9 @@ impl<'a> ContentInput<'a> {
 
     /// The typed reason this response is not a usable page, or `None`.
     pub fn defect(&self) -> Option<FetchError> {
+        if let Some(err) = self.waf_defect() {
+            return Some(err);
+        }
         if blocked_page(self.status, self.body) {
             return Some(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
@@ -191,7 +189,9 @@ impl<'a> ContentInput<'a> {
         };
         self.failure(kind, "Source has no usable content")
     }
-
+    /// Validate the response, decode its source, and extract structured
+    /// markdown for HTML documents (returning typed defects instead of empty
+    /// or refused content).
     pub fn extract(&self, query: Option<&str>) -> Result<DecodedContent, FetchError> {
         if let Some(error) = self.defect() {
             return Err(error);
@@ -216,6 +216,22 @@ impl<'a> ContentInput<'a> {
             None
         };
         Ok(DecodedContent { source, extracted })
+    }
+
+    fn waf_defect(&self) -> Option<FetchError> {
+        let vendor = crate::waf::classify_waf(self.status, self.headers, self.body)?;
+        let hint = if vendor.browser_bypassable() {
+            "Inspect the source response and its declared encoding"
+        } else {
+            "Non-Cloudflare WAF blocks are not bypassed automatically; respect source access restrictions"
+        };
+        Some(FetchError {
+            kind: FetchErrorKind::Blocked,
+            message: format!("Source refused the request (WAF: {vendor})"),
+            hint: hint.into(),
+            status: Some(self.status),
+            waf_vendor: Some(vendor),
+        })
     }
 }
 

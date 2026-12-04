@@ -376,6 +376,7 @@ impl BrowserBackend for FailingBrowser {
                         .into(),
                 hint: "check the browser".into(),
                 status: None,
+                waf_vendor: None,
             })
         })
     }
@@ -582,6 +583,7 @@ impl BrowserBackend for HeadedRecorder {
                 message: "still refused".into(),
                 hint: String::new(),
                 status: Some(403),
+                waf_vendor: None,
             })
         })
     }

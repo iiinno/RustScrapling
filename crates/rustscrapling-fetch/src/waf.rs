@@ -1,0 +1,298 @@
+//! Typed WAF vendor classification (#66).
+//!
+//! Identifies common WAF/bot-management vendors from HTTP status codes,
+//! response headers, cookies, and challenge body signatures. Only Cloudflare
+//! has a supported browser bypass path (D-041, D-044); unbypassable
+//! non-Cloudflare vendors return a typed `Blocked` error with vendor metadata
+//! rather than escalating to Chrome.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Recognized WAF / bot-management vendor that refused or challenged a request.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WafVendor {
+    Cloudflare,
+    DataDome,
+    Akamai,
+    PerimeterX,
+    AwsWaf,
+    Incapsula,
+}
+
+impl WafVendor {
+    /// Canonical snake_case identifier for diagnostics and structured errors.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::DataDome => "datadome",
+            Self::Akamai => "akamai",
+            Self::PerimeterX => "perimeterx",
+            Self::AwsWaf => "aws_waf",
+            Self::Incapsula => "incapsula",
+        }
+    }
+
+    /// Whether RustScrapling's browser ladder has a supported bypass path for
+    /// this vendor (D-041, D-044). Non-Cloudflare vendors must not be routed
+    /// to Chrome.
+    pub fn browser_bypassable(self) -> bool {
+        matches!(self, Self::Cloudflare)
+    }
+}
+
+impl fmt::Display for WafVendor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classify a response as a challenge or refusal from a specific WAF vendor.
+///
+/// Returns `None` for normal content responses (even when served behind a CDN
+/// such as Cloudflare or Akamai) and for generic refusals without recognizable
+/// vendor markers.
+pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> Option<WafVendor> {
+    let body_prefix = &body[..body.len().min(32 * 1024)];
+    let body_lower = String::from_utf8_lossy(body_prefix).to_ascii_lowercase();
+    let refused_status = matches!(status, 403 | 429 | 503);
+
+    // 1. Cloudflare
+    if crate::cloudflare_challenge(headers, body) {
+        return Some(WafVendor::Cloudflare);
+    }
+    if refused_status
+        && (has_header_containing(headers, "server", "cloudflare") || has_header(headers, "cf-ray"))
+        && (body_lower.contains("cloudflare")
+            || body_lower.contains("attention required")
+            || body_lower.contains("cf-error")
+            || body_lower.contains("ray id"))
+    {
+        return Some(WafVendor::Cloudflare);
+    }
+
+    // 2. DataDome
+    if has_header_eq(headers, "x-datadome", "protected")
+        || (refused_status
+            && (has_header(headers, "x-datadome")
+                || has_header(headers, "x-dd-b")
+                || has_header(headers, "x-dd-type")
+                || has_set_cookie_containing(headers, "datadome=")))
+        || body_lower.contains("geo.captcha-delivery.com")
+        || body_lower.contains("captcha-delivery.com")
+        || (body_lower.contains("datadome")
+            && (body_lower.contains("dd.js")
+                || body_lower.contains("interstitial")
+                || body_lower.contains("captcha")))
+    {
+        return Some(WafVendor::DataDome);
+    }
+
+    // 3. AWS WAF
+    if has_header_value_in(
+        headers,
+        "x-amzn-waf-action",
+        &["challenge", "captcha", "block"],
+    ) || (matches!(status, 202 | 403 | 405 | 429)
+        && (body_lower.contains("awswaf")
+            || body_lower.contains("aws-waf-captcha")
+            || body_lower.contains("token.awswaf.com")))
+    {
+        return Some(WafVendor::AwsWaf);
+    }
+
+    // 4. PerimeterX / HUMAN
+    if (refused_status
+        && (has_header_prefix(headers, "x-px-")
+            || has_set_cookie_containing(headers, "_pxhd=")
+            || has_set_cookie_containing(headers, "_pxvid=")
+            || has_set_cookie_containing(headers, "_px3=")))
+        || body_lower.contains("px-captcha")
+        || body_lower.contains("captcha.px-cdn.net")
+        || body_lower.contains("client.perimeterx.net")
+        || (body_lower.contains("perimeterx")
+            && (body_lower.contains("blocked")
+                || body_lower.contains("captcha")
+                || body_lower.contains("press & hold")))
+        || (body_lower.contains("press & hold to confirm you are")
+            && (body_lower.contains("_px") || body_lower.contains("px-")))
+    {
+        return Some(WafVendor::PerimeterX);
+    }
+
+    // 5. Incapsula / Imperva
+    if body_lower.contains("incapsula incident id")
+        || body_lower.contains("/_incapsula_resource")
+        || (refused_status
+            && (has_header(headers, "x-iinfo")
+                || has_header_containing(headers, "x-cdn", "imperva")
+                || has_header_containing(headers, "x-cdn", "incapsula")
+                || has_set_cookie_containing(headers, "incap_ses_")
+                || has_set_cookie_containing(headers, "visid_incap_")))
+    {
+        return Some(WafVendor::Incapsula);
+    }
+
+    // 6. Akamai Bot Manager / Kona Site Defender
+    if matches!(status, 403 | 429)
+        && (has_header_containing(headers, "server", "akamai")
+            || has_header_prefix(headers, "x-akamai-")
+            || has_set_cookie_containing(headers, "_abck=")
+            || has_set_cookie_containing(headers, "bm_sz=")
+            || has_set_cookie_containing(headers, "ak_bmsc=")
+            || (body_lower.contains("access denied")
+                && body_lower.contains("reference #")
+                && (body_lower.contains("edgesuite.net")
+                    || body_lower.contains("akamaitechnologies")
+                    || body_lower.contains("akamai"))))
+    {
+        return Some(WafVendor::Akamai);
+    }
+
+    None
+}
+
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.trim().is_empty())
+}
+
+fn has_header_eq(headers: &[(String, String)], name: &str, expected: &str) -> bool {
+    headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case(name) && value.trim().eq_ignore_ascii_case(expected)
+    })
+}
+
+fn has_header_value_in(headers: &[(String, String)], name: &str, expected: &[&str]) -> bool {
+    headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case(name)
+            && expected
+                .iter()
+                .any(|candidate| value.trim().eq_ignore_ascii_case(candidate))
+    })
+}
+
+fn has_header_containing(headers: &[(String, String)], name: &str, needle: &str) -> bool {
+    headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case(name) && value.to_ascii_lowercase().contains(needle)
+    })
+}
+
+fn has_header_prefix(headers: &[(String, String)], prefix: &str) -> bool {
+    headers
+        .iter()
+        .any(|(key, _)| key.to_ascii_lowercase().starts_with(prefix))
+}
+
+fn has_set_cookie_containing(headers: &[(String, String)], needle: &str) -> bool {
+    headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("set-cookie") && value.to_ascii_lowercase().contains(needle)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn normal_200_pages_behind_cdns_are_not_classified_as_waf_blocks() {
+        let html = b"<html><body><main>Normal article content served via CDN.</main></body></html>";
+        assert_eq!(
+            classify_waf(
+                200,
+                &hdrs(&[("server", "cloudflare"), ("cf-ray", "8abc1234-NRT")]),
+                html,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_waf(200, &hdrs(&[("server", "AkamaiGHost")]), html),
+            None
+        );
+        assert_eq!(
+            classify_waf(200, &hdrs(&[("x-iinfo", "12-34567890-0")]), html),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_cloudflare_challenge_and_marks_browser_bypassable() {
+        let vendor = classify_waf(
+            403,
+            &hdrs(&[("cf-mitigated", "challenge"), ("server", "cloudflare")]),
+            b"<html><title>Just a moment...</title>Cloudflare</html>",
+        );
+        assert_eq!(vendor, Some(WafVendor::Cloudflare));
+        assert!(WafVendor::Cloudflare.browser_bypassable());
+    }
+
+    #[test]
+    fn detects_datadome_akamai_perimeterx_aws_waf_and_incapsula_as_non_bypassable() {
+        type Case<'a> = (&'a str, u16, Vec<(String, String)>, &'a [u8], WafVendor);
+        let cases: &[Case<'_>] = &[
+            (
+                "datadome header",
+                403,
+                hdrs(&[("x-datadome", "protected")]),
+                b"<html>blocked</html>",
+                WafVendor::DataDome,
+            ),
+            (
+                "datadome body",
+                200,
+                hdrs(&[("content-type", "text/html")]),
+                b"<html><script src='https://geo.captcha-delivery.com/c.js'></script></html>",
+                WafVendor::DataDome,
+            ),
+            (
+                "akamai 403",
+                403,
+                hdrs(&[("server", "AkamaiGHost"), ("set-cookie", "_abck=abc; Path=/")]),
+                b"<html><title>Access Denied</title>Reference #18.abc</html>",
+                WafVendor::Akamai,
+            ),
+            (
+                "perimeterx captcha",
+                403,
+                hdrs(&[("content-type", "text/html")]),
+                b"<html><div id='px-captcha'></div><script src='https://captcha.px-cdn.net/a.js'></script></html>",
+                WafVendor::PerimeterX,
+            ),
+            (
+                "aws waf challenge",
+                202,
+                hdrs(&[("x-amzn-waf-action", "challenge")]),
+                b"<html><script src='https://token.awswaf.com/challenge.js'></script></html>",
+                WafVendor::AwsWaf,
+            ),
+            (
+                "incapsula interstitial",
+                200,
+                hdrs(&[("content-type", "text/html")]),
+                b"<html><body>Request unsuccessful. Incapsula incident ID: 12345</body></html>",
+                WafVendor::Incapsula,
+            ),
+        ];
+
+        for (label, status, headers, body, expected) in cases {
+            assert_eq!(
+                classify_waf(*status, headers, body),
+                Some(*expected),
+                "case {label}"
+            );
+            assert!(
+                !expected.browser_bypassable(),
+                "non-Cloudflare vendor {expected} must not be marked browser-bypassable"
+            );
+        }
+    }
+}

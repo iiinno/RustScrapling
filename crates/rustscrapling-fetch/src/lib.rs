@@ -31,6 +31,7 @@ pub mod plugins;
 mod private_file;
 pub mod response;
 pub mod vault;
+pub mod waf;
 
 pub use clearance::Clearance;
 pub use handoff::{HandoffCookie, SessionHandoff};
@@ -44,12 +45,12 @@ pub use plugins::{
     PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
     PLUGIN_CONTRACT_VERSION,
 };
-pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
-
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
+pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
+pub use waf::{classify_waf, WafVendor};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
@@ -170,6 +171,8 @@ pub struct FetchError {
     pub message: String,
     pub hint: String,
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf_vendor: Option<WafVendor>,
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -204,10 +207,10 @@ impl From<HttpError> for FetchError {
             }
             .into(),
             status: err.status,
+            waf_vendor: None,
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     pub learning_ttl: Duration,
@@ -228,7 +231,6 @@ struct Learned {
     tiers: BTreeMap<FetchTier, TierStats>,
     expires: Instant,
 }
-
 impl Learned {
     fn best_tier(&self) -> Option<FetchTier> {
         self.tiers
@@ -597,6 +599,7 @@ impl Fetcher {
             message: "all LimitBreak proxy candidates failed".into(),
             hint: "Check configured LimitBreak proxies".into(),
             status: None,
+            waf_vendor: None,
         }))
     }
 
@@ -626,6 +629,7 @@ impl Fetcher {
             message: format!("challenge hook task failed: {err}"),
             hint: "Check the LimitBreak challenge_hook plugin".into(),
             status: None,
+            waf_vendor: None,
         })?
         .map_err(FetchError::from)?;
         let Some(resolution) = resolution else {
@@ -801,7 +805,7 @@ impl Fetcher {
                     if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
                         return Ok(response);
                     }
-                    if !escalatable(error.kind, self.options.detect_blocks) {
+                    if !escalatable(&error, self.options.detect_blocks) {
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
                     }
                     let ms = started.elapsed().as_millis() as u64;
@@ -809,7 +813,7 @@ impl Fetcher {
                     note_failure(&mut first_error, &mut later_errors, choice, error);
                 }
                 Err(err) => {
-                    if !escalatable(err.kind, self.options.detect_blocks) {
+                    if !escalatable(&err, self.options.detect_blocks) {
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
                     }
                     let ms = started.elapsed().as_millis() as u64;
@@ -833,6 +837,7 @@ impl Fetcher {
             message: "no acquisition backend available".into(),
             hint: NO_BROWSER_HINT.into(),
             status: None,
+            waf_vendor: None,
         }))
     }
     /// The page over HTTP with a kept Cloudflare clearance, when one applies
@@ -905,6 +910,7 @@ impl Fetcher {
                         message: "browser tier only supports GET requests".into(),
                         hint: "use HTTP for POST or PUT".into(),
                         status: None,
+                        waf_vendor: None,
                     });
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
@@ -912,6 +918,7 @@ impl Fetcher {
                     message: "browser backend not configured".into(),
                     hint: NO_BROWSER_HINT.into(),
                     status: None,
+                    waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
                 let mut result = if *cloudflare {
@@ -987,9 +994,11 @@ fn note_failure(
     }
 }
 
-fn escalatable(kind: FetchErrorKind, detect_blocks: bool) -> bool {
-    match kind {
-        FetchErrorKind::Blocked => detect_blocks,
+fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
+    match error.kind {
+        FetchErrorKind::Blocked => {
+            detect_blocks && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
+        }
         FetchErrorKind::Timeout
         | FetchErrorKind::Dns
         | FetchErrorKind::Proxy
@@ -1361,6 +1370,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         message: "invalid URL".into(),
         hint: "provide an absolute HTTP(S) URL".into(),
         status: None,
+        waf_vendor: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(FetchError {
@@ -1368,6 +1378,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             message: "unsupported URL scheme".into(),
             hint: "only HTTP and HTTPS are supported".into(),
             status: None,
+            waf_vendor: None,
         });
     }
     parsed
@@ -1378,6 +1389,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             message: "missing hostname".into(),
             hint: "provide a URL hostname".into(),
             status: None,
+            waf_vendor: None,
         })
 }
 
@@ -1601,6 +1613,7 @@ mod tests {
             message: format!("{kind:?}").to_lowercase(),
             hint: String::new(),
             status: None,
+            waf_vendor: None,
         }
     }
     #[test]
@@ -1976,6 +1989,7 @@ mod tests {
                     message: format!("{url} timed out"),
                     hint: String::new(),
                     status: None,
+                    waf_vendor: None,
                 })
             })
         }

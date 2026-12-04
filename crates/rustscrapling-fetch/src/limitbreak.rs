@@ -184,18 +184,21 @@ impl From<LimitBreakError> for FetchError {
                 message,
                 hint: "Check --limitbreak, --profile, and LimitBreak extension files".into(),
                 status: None,
+                waf_vendor: None,
             },
             LimitBreakError::Proxy(message) => FetchError {
                 kind: FetchErrorKind::Proxy,
                 message,
                 hint: "Check LimitBreak proxy list and private proxy state file permissions".into(),
                 status: None,
+                waf_vendor: None,
             },
             LimitBreakError::ChallengeHook(message) => FetchError {
                 kind: FetchErrorKind::Plugin,
                 message,
                 hint: "Check the configured challenge_hook plugin and its credentials".into(),
                 status: None,
+                waf_vendor: None,
             },
         }
     }
