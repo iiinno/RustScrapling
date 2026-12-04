@@ -1923,12 +1923,13 @@ impl BrowserPage {
         let deadline = tokio::time::Instant::now()
             .checked_add(navigation_timeout)
             .ok_or_else(|| BrowserError::InvalidArgument("navigation timeout too large".into()))?;
-        {
-            self.monitor.lock().navigated_url = None;
+        let prior_url = {
+            let prior = self.monitor.lock().navigated_url.take();
             let mut capture = self.network.lock().await;
             capture.clear();
             capture.navigation_url = Some(redact_network_url(url));
-        }
+            prior
+        };
         let mut receiver = self.events.lock().await;
         while receiver.try_recv().is_ok() {} // discard prior-page events
         let mut params = json!({ "url": url });
@@ -1938,29 +1939,28 @@ impl BrowserPage {
             params["referrer"] = referrer.into();
             params["referrerPolicy"] = "unsafeUrl".into();
         }
-        let navigate = self.raw_within(
-            "Page.navigate",
-            params,
-            navigation_command_budget(navigation_timeout),
-        );
-        tokio::pin!(navigate);
-        // A slow navigation acknowledgment must not stop event consumption:
-        // an ad-heavy page can emit more events than the broadcast buffer
-        // holds while the command is pending, and the oldest one is the
-        // navigation's own Document response.
-        let result = tokio::time::timeout_at(deadline, async {
-            loop {
-                tokio::select! {
-                    response = &mut navigate => break response,
-                    event = receiver.recv() => match event {
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => return Err(BrowserError::Disconnected),
-                    },
-                }
-            }
-        })
-        .await
-        .map_err(|_| BrowserError::Timeout("Page.navigate".into()))??;
+        // A slow or synchronous Page.navigate (Obscura on heavy pages like
+        // Reddit, #85) must not stop event consumption: an ad-heavy page
+        // can emit more events than the broadcast buffer holds while the
+        // command is pending, and the oldest one is the navigation's own
+        // Document response. After a grace window, probe readiness via
+        // Runtime.evaluate (Runtime.enable stays off, D-007) so a page
+        // whose body is already rendered (D-048) returns early instead of
+        // waiting out a 22-30 s synchronous Page.navigate stall.
+        let result = match self
+            .await_navigate_or_ready(
+                url,
+                params,
+                navigation_timeout,
+                deadline,
+                prior_url.as_deref(),
+                &mut receiver,
+            )
+            .await?
+        {
+            nav_ready::PendingNavOutcome::Acknowledged(value) => value,
+            nav_ready::PendingNavOutcome::EarlyReady => return Ok(()),
+        };
         if let Some(error) = result.get("errorText").and_then(Value::as_str) {
             return Err(BrowserError::Protocol(error.into()));
         }
@@ -3454,6 +3454,8 @@ mod state_file_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+mod nav_ready;
 
 #[cfg(test)]
 mod tests {
