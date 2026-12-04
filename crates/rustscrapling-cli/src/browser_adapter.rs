@@ -117,6 +117,7 @@ fn lane_for(
 pub struct BrowserLane {
     backend: Arc<dyn BrowserBackend>,
     launched: Vec<Arc<CdpBackend>>,
+    reaper_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl BrowserLane {
@@ -172,7 +173,11 @@ impl BrowserLane {
             }
             None => primary,
         };
-        Some(Arc::new(Self { backend, launched }))
+        Some(Arc::new(Self {
+            backend,
+            launched,
+            reaper_task: std::sync::Mutex::new(None),
+        }))
     }
 
     /// The backend to hand to [`rustscrapling_fetch::Fetcher::with_browser`].
@@ -189,8 +194,66 @@ impl BrowserLane {
         }
     }
 
+    /// Cumulative `(browsers_closed_idle, browser_idle_relaunches)` across all
+    /// engines in this lane (#109).
+    pub fn idle_stats(&self) -> (u64, u64) {
+        self.launched
+            .iter()
+            .fold((0, 0), |(closed, relaunched), b| {
+                let (c, r) = b.idle_stats();
+                (closed.saturating_add(c), relaunched.saturating_add(r))
+            })
+    }
+
+    /// Close any idle browsers across all engines in this lane (#109).
+    pub async fn reap_idle(&self) -> usize {
+        let mut closed = 0;
+        for backend in &self.launched {
+            closed += backend.reap_idle().await;
+        }
+        closed
+    }
+
+    /// Start a background task that periodically closes idle browsers so a
+    /// long-lived daemon returns to HTTP-level RSS when browsers are unused (#109).
+    pub fn start_idle_reaper(self: &Arc<Self>) {
+        let min_timeout = self.launched.iter().filter_map(|b| b.idle_timeout()).min();
+        let Some(min_timeout) = min_timeout else {
+            return;
+        };
+        let period = (min_timeout / 2)
+            .max(std::time::Duration::from_secs(1))
+            .min(std::time::Duration::from_secs(10));
+        let lane = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = lane.reap_idle().await;
+            }
+        });
+        if let Some(prev) = self
+            .reaper_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(task.abort_handle())
+        {
+            prev.abort();
+        }
+    }
+
     /// Close every browser this lane launched, inside the runtime that owns it.
     pub async fn shutdown(&self) {
+        if let Some(handle) = self
+            .reaper_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
         for backend in &self.launched {
             backend.shutdown().await;
         }
@@ -210,7 +273,7 @@ pub struct CdpBackend {
     /// Headless browsers, each with its own process, guard and serialized
     /// default page; requests run in parallel across them (#41). They are
     /// launched only when that many requests overlap.
-    headless: Vec<Mutex<Option<BrowserClient>>>,
+    headless: Vec<Mutex<BrowserSlot>>,
     /// Bounds the requests holding a headless browser to the pool size.
     headless_permits: tokio::sync::Semaphore,
     /// Set while background pre-warming holds `headless[0]`, so an arriving
@@ -219,20 +282,46 @@ pub struct CdpBackend {
     warmup_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     /// Memory (bytes) above which a browser is replaced (#43).
     recycle_bytes: std::sync::atomic::AtomicU64,
-    headed: Mutex<Option<BrowserClient>>,
+    /// Idle duration (ms) after which an unused browser is closed (#109); 0 disables.
+    idle_timeout_ms: std::sync::atomic::AtomicU64,
+    idle_closed: std::sync::atomic::AtomicU64,
+    idle_relaunched: std::sync::atomic::AtomicU64,
+    headed: Mutex<BrowserSlot>,
+}
+
+struct BrowserSlot {
+    client: Option<BrowserClient>,
+    last_used: std::time::Instant,
+    evicted_idle: bool,
+}
+
+impl BrowserSlot {
+    fn empty() -> Self {
+        Self {
+            client: None,
+            last_used: std::time::Instant::now(),
+            evicted_idle: false,
+        }
+    }
 }
 
 /// A browser held for one request: its slot stays locked, and the pool permit
 /// taken, until the lease drops.
 struct BrowserLease<'a> {
-    browser: tokio::sync::MutexGuard<'a, Option<BrowserClient>>,
+    browser: tokio::sync::MutexGuard<'a, BrowserSlot>,
     _permit: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+impl Drop for BrowserLease<'_> {
+    fn drop(&mut self) {
+        self.browser.last_used = std::time::Instant::now();
+    }
 }
 
 impl std::ops::Deref for BrowserLease<'_> {
     type Target = Option<BrowserClient>;
     fn deref(&self) -> &Self::Target {
-        &self.browser
+        &self.browser.client
     }
 }
 
@@ -278,18 +367,24 @@ impl CdpBackend {
         wait: PageWait,
         size: usize,
     ) -> Arc<Self> {
+        let idle_ms = idle_timeout_ms_for(&source);
         Arc::new(Self {
             source,
             public_only: crate::policy::public_only(),
             proxy,
             init_script,
             wait,
-            headless: (0..size).map(|_| Mutex::new(None)).collect(),
+            headless: (0..size)
+                .map(|_| Mutex::new(BrowserSlot::empty()))
+                .collect(),
             headless_permits: tokio::sync::Semaphore::new(size),
             warming: std::sync::atomic::AtomicBool::new(false),
             warmup_task: std::sync::Mutex::new(None),
             recycle_bytes: std::sync::atomic::AtomicU64::new(recycle_threshold()),
-            headed: Mutex::new(None),
+            idle_timeout_ms: std::sync::atomic::AtomicU64::new(idle_ms),
+            idle_closed: std::sync::atomic::AtomicU64::new(0),
+            idle_relaunched: std::sync::atomic::AtomicU64::new(0),
+            headed: Mutex::new(BrowserSlot::empty()),
         })
     }
 
@@ -324,13 +419,14 @@ impl CdpBackend {
         let task = tokio::spawn(async move {
             let _reset = ResetWarming(Arc::clone(&backend));
             let guard = backend.headless[0].lock().await;
-            if let Ok(guard) = backend.ensure_browser(guard, false).await {
-                if let Some(client) = guard.as_ref() {
+            if let Ok(mut guard) = backend.ensure_browser(guard, false).await {
+                if let Some(client) = guard.client.as_ref() {
                     let options = backend.get_options(false);
                     let _ = client
                         .prepare_default_page(options.capture_network, options.settings.as_ref())
                         .await;
                 }
+                guard.last_used = std::time::Instant::now();
             }
         });
         *self
@@ -355,11 +451,54 @@ impl CdpBackend {
             if let Ok(mut guard) =
                 tokio::time::timeout(std::time::Duration::from_secs(2), slot.lock()).await
             {
-                if let Some(client) = guard.take() {
+                if let Some(client) = guard.client.take() {
                     let _ = client.shutdown().await;
                 }
             }
         }
+    }
+
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        let ms = self
+            .idle_timeout_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+    }
+
+    pub fn idle_stats(&self) -> (u64, u64) {
+        (
+            self.idle_closed.load(std::sync::atomic::Ordering::Relaxed),
+            self.idle_relaunched
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Close any browser slot that has been idle longer than `idle_timeout` (#109).
+    /// Uses `try_lock` so active requests are never blocked.
+    pub async fn reap_idle(&self) -> usize {
+        let Some(timeout) = self.idle_timeout() else {
+            return 0;
+        };
+        let mut to_shutdown = Vec::new();
+        for slot in self.headless.iter().chain([&self.headed]) {
+            if let Ok(mut guard) = slot.try_lock() {
+                if guard.client.is_some() && guard.last_used.elapsed() >= timeout {
+                    if let Some(client) = guard.client.take() {
+                        guard.evicted_idle = true;
+                        to_shutdown.push(client);
+                    }
+                }
+            }
+        }
+        let closed = to_shutdown.len();
+        for client in to_shutdown {
+            let _ = client.shutdown().await;
+        }
+        if closed > 0 {
+            self.idle_closed
+                .fetch_add(closed as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        closed
     }
 
     /// Take a browser for one request. A headed window is a single slot; a
@@ -383,7 +522,7 @@ impl CdpBackend {
         let mut found_running = false;
         for (idx, slot) in self.headless.iter().enumerate() {
             if let Ok(guard) = slot.try_lock() {
-                if guard.is_some() {
+                if guard.client.is_some() {
                     free = Some(guard);
                     free_index = Some(idx);
                     found_running = true;
@@ -407,7 +546,7 @@ impl CdpBackend {
                 self.headless[0].lock().await
             } else if let Ok(slot0) = self.headless[0].try_lock() {
                 match free {
-                    Some(free) if slot0.is_none() => {
+                    Some(free) if slot0.client.is_none() => {
                         drop(slot0);
                         free
                     }
@@ -436,14 +575,18 @@ impl CdpBackend {
 
     async fn ensure_browser<'a>(
         &self,
-        mut guard: tokio::sync::MutexGuard<'a, Option<BrowserClient>>,
+        mut guard: tokio::sync::MutexGuard<'a, BrowserSlot>,
         headed: bool,
-    ) -> Result<tokio::sync::MutexGuard<'a, Option<BrowserClient>>, FetchError> {
+    ) -> Result<tokio::sync::MutexGuard<'a, BrowserSlot>, FetchError> {
         // A browser that died (crash, OOM kill) stays dead: without this a
         // long-lived daemon failed every later browser request until restart.
         // The dead client is shut down first so its throwaway profile goes.
-        if guard.as_ref().is_some_and(BrowserClient::is_disconnected) {
-            if let Some(dead) = guard.take() {
+        if guard
+            .client
+            .as_ref()
+            .is_some_and(BrowserClient::is_disconnected)
+        {
+            if let Some(dead) = guard.client.take() {
                 let _ = dead.shutdown().await;
             }
         }
@@ -452,6 +595,7 @@ impl CdpBackend {
         // it is replaced before the next one instead of growing until the
         // OOM killer takes the daemon's whole pool.
         if guard
+            .client
             .as_ref()
             .and_then(BrowserClient::process_id)
             .and_then(process_tree_rss)
@@ -461,11 +605,11 @@ impl CdpBackend {
                     .load(std::sync::atomic::Ordering::Relaxed)
             })
         {
-            if let Some(grown) = guard.take() {
+            if let Some(grown) = guard.client.take() {
                 let _ = grown.shutdown().await;
             }
         }
-        if guard.is_none() {
+        if guard.client.is_none() {
             let client = match &self.source {
                 BrowserSource::Endpoint(_) if self.public_only => {
                     // The guard is installed at launch; a browser someone else
@@ -509,8 +653,14 @@ impl CdpBackend {
                 kind: FetchErrorKind::BrowserUnavailable,
                 ..failed(&format!("Could not initialize CDP browser: {e}"))
             })?;
-            *guard = Some(client);
+            if guard.evicted_idle {
+                guard.evicted_idle = false;
+                self.idle_relaunched
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            guard.client = Some(client);
         }
+        guard.last_used = std::time::Instant::now();
         Ok(guard)
     }
 }
@@ -528,6 +678,30 @@ fn recycle_threshold() -> u64 {
 }
 
 const DEFAULT_RECYCLE_MB: u64 = 768;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Per-engine idle timeout (ms) before closing an unused browser (#109).
+/// Supports `RUSTSCRAPLING_CHROME_IDLE_SECS` / `RUSTSCRAPLING_OBSCURA_IDLE_SECS`
+/// falling back to `RUSTSCRAPLING_BROWSER_IDLE_SECS` (0 disables idle reaping).
+fn idle_timeout_ms_for(source: &BrowserSource) -> u64 {
+    let specific_key = match source {
+        BrowserSource::Chrome(_) => Some("RUSTSCRAPLING_CHROME_IDLE_SECS"),
+        BrowserSource::Obscura(_) => Some("RUSTSCRAPLING_OBSCURA_IDLE_SECS"),
+        BrowserSource::Endpoint(_) => None,
+    };
+    let specific = specific_key.and_then(|k| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    let general = std::env::var("RUSTSCRAPLING_BROWSER_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    specific
+        .or(general)
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+        .saturating_mul(1000)
+}
 
 /// Memory of a process and all its descendants (Chrome's renderers, Obscura's
 /// workers), in bytes. Linux only; elsewhere nothing is recycled.
@@ -955,6 +1129,7 @@ mod tests {
             backend.headless[0]
                 .lock()
                 .await
+                .client
                 .as_ref()
                 .and_then(BrowserClient::process_id)
         };
@@ -1014,13 +1189,172 @@ mod tests {
             .unwrap();
         assert_eq!(page.status, 200);
         assert!(
-            backend.headless[0].lock().await.is_some(),
+            backend.headless[0].lock().await.client.is_some(),
             "slot 0 should hold the pre-warmed Chrome"
         );
         assert!(
-            backend.headless[1].lock().await.is_none(),
+            backend.headless[1].lock().await.client.is_none(),
             "a second Chrome must not have launched while slot 0 was warming"
         );
+        backend.shutdown().await;
+    }
+
+    fn sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    async fn mock_cdp_ws_server(connections: Arc<std::sync::atomic::AtomicUsize>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let connections = Arc::clone(&connections);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let key = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let accept = base64_encode(&sha1_digest(accept_input.as_bytes()));
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_ok() {
+                        connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // Hold connection open until peer closes.
+                        let mut drain = [0u8; 256];
+                        while matches!(stream.read(&mut drain).await, Ok(n) if n > 0) {}
+                    }
+                });
+            }
+        });
+        format!("ws://{addr}/devtools/browser/mock")
+    }
+
+    #[tokio::test]
+    async fn idle_browser_is_reaped_and_relaunched_on_next_request() {
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let endpoint = mock_cdp_ws_server(Arc::clone(&connections)).await;
+        let backend = CdpBackend::with_pool(
+            BrowserSource::Endpoint(endpoint),
+            None,
+            None,
+            PageWait::default(),
+            1,
+        );
+        backend
+            .idle_timeout_ms
+            .store(80, std::sync::atomic::Ordering::Relaxed);
+
+        // First lease connects and occupies slot 0.
+        {
+            let lease = backend.lease(false).await.expect("initial lease");
+            assert!(lease.is_some());
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(backend.headless[0].lock().await.client.is_some());
+        assert_eq!(backend.idle_stats(), (0, 0));
+
+        // Before idle timeout expires, reap_idle does nothing.
+        assert_eq!(backend.reap_idle().await, 0);
+
+        // After idle timeout expires, reap_idle closes the idle browser.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(backend.reap_idle().await, 1);
+        assert!(backend.headless[0].lock().await.client.is_none());
+        assert_eq!(backend.idle_stats(), (1, 0));
+
+        // Next request relaunches transparently and records the idle relaunch.
+        {
+            let lease = backend.lease(false).await.expect("relaunch lease");
+            assert!(lease.is_some());
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(backend.idle_stats(), (1, 1));
         backend.shutdown().await;
     }
 }

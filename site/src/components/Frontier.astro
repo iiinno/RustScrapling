@@ -1,0 +1,148 @@
+---
+// Success rate against median time, circle area = median peak memory.
+// Purpose: the three numbers the project optimises for, on one plane, so a
+// tool that is fast but fails, or sturdy but heavy, is visible at a glance.
+import bench from "../data/bench.json";
+interface Props {
+  labels: { x: string; y: string; caption: string };
+}
+const { labels } = Astro.props;
+const W = 1000;
+const H = 520;
+const m = { l: 70, r: 30, t: 30, b: 64 };
+const xMin = 0.15;
+const xMax = 14;
+const yMin = 0.74;
+const yMax = 1;
+const x = (v: number) => m.l + ((Math.log(v) - Math.log(xMin)) / (Math.log(xMax) - Math.log(xMin))) * (W - m.l - m.r);
+const y = (v: number) => m.t + ((yMax - v) / (yMax - yMin)) * (H - m.t - m.b);
+// Hand-placed label sides so neighbours do not collide.
+const side: Record<string, "l" | "r" | "b"> = {
+  rustscrapling_cold: "r",
+  rustscrapling_warm: "b",
+  scrapling_fetcher: "r",
+  curl_cffi: "l",
+  crawl4ai: "r",
+  playwright: "l",
+  camoufox: "l",
+  scrapling_stealthy: "b",
+};
+const pts = bench.tools.map((t) => ({
+  id: t.id,
+  label: `${t.name}${t.variant ? ` ${t.variant.split(",")[0]}` : ""}`,
+  cx: x(t.all.p50),
+  cy: y(t.all.ok / t.all.n),
+  r: Math.sqrt(t.all.rss) * 0.85,
+  ours: t.id.startsWith("rustscrapling"),
+  text: `${(100 * t.all.ok / t.all.n).toFixed(1)}%, ${t.all.p50.toFixed(2)} s, ${t.all.rss} MB`,
+}));
+const xt = [0.2, 0.5, 1, 2, 5, 10];
+const yt = [0.75, 0.8, 0.85, 0.9, 0.95, 1];
+---
+
+<figure class="frontier">
+  <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-labelledby="frontier-cap">
+    <g class="f-grid">
+      {yt.map((v) => <line x1={m.l} x2={W - m.r} y1={y(v)} y2={y(v)} />)}
+      {xt.map((v) => <line y1={m.t} y2={H - m.b} x1={x(v)} x2={x(v)} />)}
+    </g>
+    <g class="f-ticks">
+      {yt.map((v) => <text x={m.l - 10} y={y(v) + 4} text-anchor="end">{Math.round(v * 100)}%</text>)}
+      {xt.map((v) => <text x={x(v)} y={H - m.b + 22} text-anchor="middle">{v}s</text>)}
+      <text x={W - m.r} y={H - 10} text-anchor="end" class="f-axis">{labels.x}</text>
+      <text x={m.l} y={16} class="f-axis">{labels.y}</text>
+    </g>
+    <path class="f-best" d={`M${m.l + 4} ${m.t + 4} l26 0 M${m.l + 4} ${m.t + 4} l0 26`} />
+    {
+      pts.map((p, i) => {
+        const s = side[p.id] ?? "r";
+        const tx = s === "l" ? p.cx - p.r - 8 : s === "r" ? p.cx + p.r + 8 : p.cx;
+        const ty = s === "b" ? p.cy + p.r + 16 : p.cy + 4;
+        return (
+          <g class="f-pt" data-ours={p.ours || undefined} style={`--i:${i}`}>
+            <title>{`${p.label}: ${p.text}`}</title>
+            <circle cx={p.cx} cy={p.cy} r={p.r} />
+            <circle class="f-core" cx={p.cx} cy={p.cy} r="2.5" />
+            <text x={tx} y={ty} text-anchor={s === "l" ? "end" : s === "r" ? "start" : "middle"}>{p.label}</text>
+          </g>
+        );
+      })
+    }
+  </svg>
+  <figcaption id="frontier-cap">{labels.caption}</figcaption>
+</figure>
+
+<style>
+  .frontier {
+    margin: 0;
+    view-timeline: --frontier;
+  }
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+  }
+  .f-grid line {
+    stroke: var(--rule);
+    stroke-width: 1;
+  }
+  .f-ticks text {
+    font: 12px var(--font-mono);
+    fill: var(--ink-2);
+  }
+  .f-axis {
+    font-size: 12px;
+  }
+  .f-best {
+    stroke: var(--oxide);
+    stroke-width: 3;
+    fill: none;
+  }
+  .f-pt circle {
+    fill: color-mix(in srgb, var(--ink-2) 14%, transparent);
+    stroke: var(--ink-2);
+    stroke-width: 1.5;
+  }
+  .f-pt .f-core {
+    fill: var(--ink);
+    stroke: none;
+  }
+  .f-pt text {
+    font: 500 13px var(--font-text);
+    fill: var(--ink);
+  }
+  .f-pt[data-ours] circle {
+    fill: color-mix(in srgb, var(--oxide) 30%, transparent);
+    stroke: var(--oxide);
+    stroke-width: 2.5;
+  }
+  .f-pt[data-ours] text {
+    fill: var(--oxide);
+    font-weight: 700;
+  }
+  figcaption {
+    margin-top: 10px;
+    color: var(--ink-2);
+    font-size: 0.9rem;
+  }
+  @supports (animation-timeline: view()) {
+    @media (prefers-reduced-motion: no-preference) {
+      .f-pt circle:first-of-type {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: grow linear both;
+        animation-timeline: --frontier;
+        animation-range: entry 0% cover 30%;
+      }
+      @keyframes grow {
+        from {
+          transform: scale(0);
+        }
+        to {
+          transform: scale(1);
+        }
+      }
+    }
+  }
+</style>
