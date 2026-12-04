@@ -1,0 +1,126 @@
+.race {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+
+.race-clock {
+  margin-top: 12px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--font-display);
+  font-weight: 900;
+  line-height: 0.8;
+  font-variant-numeric: tabular-nums;
+}
+
+.race-time {
+  font-size: clamp(5rem, 16vw, 14rem);
+}
+
+.race-unit {
+  font-size: clamp(2rem, 5vw, 4rem);
+  color: var(--oxide);
+}
+
+.race-lanes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 3px solid var(--ink);
+}
+
+.race-lanes li {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.9fr) minmax(0, 3fr) 7ch;
+  align-items: center;
+  gap: 16px;
+  min-height: 46px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.race-name {
+  font-size: 0.9rem;
+  line-height: 1.2;
+}
+
+.race-name span {
+  color: var(--ink-2);
+  font-size: 0.8rem;
+}
+
+.race-track {
+  position: relative;
+  height: 14px;
+  background: repeating-linear-gradient(90deg, var(--rule) 0 1px, transparent 1px 22px);
+}
+
+.race-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--ink-2);
+}
+
+.race-lanes li[data-ours] .race-bar,
+.race-lanes li[data-ours] strong {
+  background-color: var(--oxide);
+}
+
+.race-lanes li[data-ours] strong {
+  background: none;
+  color: var(--oxide);
+}
+
+.race-lanes li[data-fin] .race-bar::after {
+  content: "";
+  position: absolute;
+  right: -2px;
+  top: -6px;
+  bottom: -6px;
+  width: 4px;
+  background: var(--ink);
+}
+
+.race-result {
+  text-align: right;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.race-go {
+  justify-self: start;
+}
+
+.race-go:disabled {
+  opacity: 0.55;
+}
+
+@media (max-width: 640px) {
+  .race-lanes li {
+    grid-template-columns: minmax(0, 1fr) 7ch;
+    grid-template-areas: "name result" "track track";
+    padding: 8px 0;
+    gap: 6px 12px;
+  }
+  .race-name { grid-area: name; }
+  .race-track { grid-area: track; }
+  .race-result { grid-area: result; }
+}
+
+.race-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 24px 64px;
+  align-items: end;
+}
+
+.race-body {
+  margin-bottom: 1.2em;
+}
+
+@media (max-width: 900px) {
+  .race-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

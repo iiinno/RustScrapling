@@ -1,0 +1,141 @@
+---
+// Memory drawn as material: one square per 10 MB of median peak memory.
+// Purpose: 38 MB against 1,512 MB is a ratio readers skim past; a row of four
+// squares next to a block of one hundred and fifty does not need reading.
+import bench from "../data/bench.json";
+interface Props {
+  unit: string;
+}
+const { unit } = Astro.props;
+const rows = [...bench.tools]
+  .sort((a, b) => a.all.rss - b.all.rss)
+  .map((t) => ({
+    id: t.id,
+    name: t.name,
+    variant: t.variant,
+    rss: t.all.rss,
+    n: Math.max(1, Math.round(t.all.rss / 10)),
+    ours: t.id.startsWith("rustscrapling"),
+  }));
+---
+
+<div class="weight" data-weight>
+  <p class="w-unit mono"><span class="w-sq" aria-hidden="true"></span> {unit}</p>
+  <ol>
+    {
+      rows.map((r) => (
+        <li data-ours={r.ours || undefined}>
+          <span class="w-name">
+            <strong>{r.name}</strong> <span>{r.variant}</span>
+          </span>
+          <span class="w-grid" aria-hidden="true">
+            {Array.from({ length: r.n }, (_, i) => (
+              <i style={`--i:${i}`} />
+            ))}
+          </span>
+          <span class="w-mb mono">{r.rss.toLocaleString("en")} MB</span>
+        </li>
+      ))
+    }
+  </ol>
+</div>
+
+<script>
+  // Squares fall in row by row when the figure first enters. Without
+  // JavaScript, or with reduced motion, they are simply there.
+  const el = document.querySelector<HTMLElement>("[data-weight]");
+  if (el && !matchMedia("(prefers-reduced-motion: reduce)").matches && "IntersectionObserver" in window) {
+    el.classList.add("armed");
+    const io = new IntersectionObserver(
+      ([e]) => {
+        if (e.isIntersecting) {
+          el.classList.add("in");
+          io.disconnect();
+        }
+      },
+      { threshold: 0.25 },
+    );
+    io.observe(el);
+  }
+</script>
+
+<style>
+  .w-unit {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.85rem;
+    color: var(--ink-2);
+  }
+  .w-sq {
+    width: 10px;
+    height: 10px;
+    background: var(--ink-2);
+  }
+  ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 3px solid var(--ink);
+  }
+  li {
+    display: grid;
+    grid-template-columns: minmax(150px, 0.8fr) minmax(0, 3fr) 9ch;
+    gap: 16px;
+    align-items: center;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  .w-name {
+    font-size: 0.9rem;
+    line-height: 1.2;
+  }
+  .w-name span {
+    color: var(--ink-2);
+    font-size: 0.8rem;
+  }
+  li[data-ours] strong {
+    color: var(--oxide);
+  }
+  .w-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+  .w-grid i {
+    width: 10px;
+    height: 10px;
+    background: var(--ink-2);
+  }
+  li[data-ours] .w-grid i {
+    background: var(--oxide);
+  }
+  .w-mb {
+    text-align: right;
+    font-size: 0.85rem;
+    white-space: nowrap;
+  }
+  .armed .w-grid i {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  .armed.in .w-grid i {
+    opacity: 1;
+    transform: none;
+    transition:
+      opacity 0.2s ease-out,
+      transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-delay: calc(var(--i) * 6ms);
+  }
+  @media (max-width: 640px) {
+    li {
+      grid-template-columns: minmax(0, 1fr) 9ch;
+      grid-template-areas: "name mb" "grid grid";
+      gap: 6px 12px;
+    }
+    .w-name { grid-area: name; }
+    .w-grid { grid-area: grid; }
+    .w-mb { grid-area: mb; }
+    .w-grid i { width: 8px; height: 8px; }
+  }
+</style>

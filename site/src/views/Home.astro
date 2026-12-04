@@ -1,0 +1,638 @@
+---
+import Base from "../layouts/Base.astro";
+import Ladder from "../components/Ladder.tsx";
+import Swarm from "../components/Swarm.tsx";
+import Install from "../components/Install.tsx";
+import Replay from "../components/Replay.tsx";
+import Race from "../components/Race.tsx";
+import Frontier from "../components/Frontier.astro";
+import Weight from "../components/Weight.astro";
+import bench from "../data/bench.json";
+import { CATEGORY, DICT, latinLang, pathFor, type Lang } from "../i18n";
+
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = DICT[lang].home;
+const base = import.meta.env.BASE_URL;
+const repo = "https://github.com/iiinno/RustScrapling";
+const report = pathFor(base, lang, "report");
+const cold = bench.tools.find((x) => x.id === "rustscrapling_cold")!;
+const pct = (k: number, n: number) => ((100 * k) / n).toFixed(1);
+const nonLatin = lang !== "en" ? "en" : undefined;
+type Trial = [number, number, number, number, number, number];
+const trials = bench.trials as Trial[];
+const replayTrials = trials.filter((r) => r[0] === 0).map((r) => [r[1], r[2], r[3], r[5]] as [number, number, number, number]);
+const runners = bench.tools.map((x) => ({ id: x.id, name: x.name, variant: x.variant, p50: x.all.p50, ok: x.all.ok, n: x.all.n }));
+const host = (u: string) => new URL(u).hostname.replace(/^www\./, "");
+
+const routes = [
+  {
+    id: "linux",
+    label: t.install.tabs.linux,
+    status: t.install.status,
+    command: "curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh",
+    note: t.install.linux,
+  },
+  {
+    id: "windows",
+    label: t.install.tabs.windows,
+    status: t.install.status,
+    command: "irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex",
+    note: t.install.windows,
+  },
+  {
+    id: "source",
+    label: t.install.tabs.source,
+    command:
+      "git clone https://github.com/iiinno/RustScrapling\ncd RustScrapling\ncargo build --release --locked -p rustscrapling-cli\n./target/release/rustscrapling install obscura",
+    note: t.install.source,
+  },
+];
+---
+
+<Base title={t.title} description={t.description} current="home" lang={lang} image={`media/perf-${lang}.png`}>
+  <section class="hero wrap" aria-labelledby="hero-title">
+    <h1 id="hero-title" class="hero-word" lang={nonLatin}>
+      <span class="oxidize">Rust</span><span>Scrapling</span>
+    </h1>
+    <div class="hero-side">
+      <p class="hero-lede">{t.lede}</p>
+      <div class="hero-actions">
+        <a class="button solid" href="#install">{t.ctaInstall}</a>
+        <a class="button" href={report}>{t.ctaReport}</a>
+      </div>
+    </div>
+    <a class="hero-figure" href={report}>
+      <strong lang={nonLatin}>{cold.all.ok}<span>/{cold.all.n}</span></strong>
+      <span class="hero-caption">{t.caption}</span>
+    </a>
+    <div class="hero-replay">
+      <Replay client:visible trials={replayTrials} urls={bench.urls} labels={t.replay} />
+    </div>
+  </section>
+
+  <div class="marquee" aria-hidden="true">
+    <div class="marquee-track">
+      {
+        [0, 1].map(() => (
+          <span class="marquee-set">
+            {bench.urls.map((u) => (
+              <span class="marquee-item">
+                <b>{u.id}</b> {host(u.url)}
+              </span>
+            ))}
+          </span>
+        ))
+      }
+    </div>
+  </div>
+
+  <section class="ladder-section wrap" aria-labelledby="ladder-title">
+    <p class="rung"><b>01</b> the ladder</p>
+    <h2 id="ladder-title" class="section-title reveal" lang={latinLang(t.ladder.title, lang)}>{t.ladder.title}</h2>
+    <Ladder client:visible rungs={t.ladder.rungs} />
+  </section>
+
+  <section class="race-section wrap" aria-labelledby="race-title">
+    <p class="rung"><b>02</b> race</p>
+    <h2 id="race-title" class="section-title reveal" lang={latinLang(t.race.title, lang)}>{t.race.title}</h2>
+    <Race client:visible runners={runners} labels={t.race} />
+  </section>
+
+  <section class="bench wrap" aria-labelledby="bench-title">
+    <p class="rung"><b>03</b> benchmark</p>
+    <div class="split-head">
+      <h2 id="frontier-title" class="section-title reveal" lang={latinLang(t.frontier.title, lang)}>{t.frontier.title}</h2>
+    </div>
+    <Frontier labels={t.frontier} />
+    <div class="split-head bench-head">
+      <h2 id="bench-title" class="section-title reveal" lang={latinLang(t.bench.title, lang)}>{t.bench.title}</h2>
+      <p>{t.bench.body}</p>
+    </div>
+    <Swarm
+      client:visible
+      tools={bench.tools}
+      urls={bench.urls}
+      verdicts={bench.verdicts}
+      categories={CATEGORY[lang]}
+      trials={trials}
+      labels={t.swarm}
+    />
+    <div class="bench-table scroll-x">
+      <table>
+        <caption class="visually-hidden">{t.bench.caption}</caption>
+        <thead>
+          <tr>
+            {t.bench.cols.map((c, i) => <th scope="col" class={i ? "num" : undefined}>{c}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {
+            bench.tools.map((x) => (
+              <tr data-ours={x.id.startsWith("rustscrapling") || undefined}>
+                <th scope="row">
+                  {x.name} <span class="variant">{x.variant}</span>
+                </th>
+                <td class="num">{pct(x.all.ok, x.all.n)}%</td>
+                <td class="num">{x.all.p50?.toFixed(2)} s</td>
+                <td class="num">{x.all.p90?.toFixed(2)} s</td>
+                <td class="num">{x.all.rss} MB</td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+    <p class="bench-foot">
+      {t.bench.foot} <a href={report}>{t.bench.footLink}</a>.
+    </p>
+  </section>
+
+  <section class="weight-section wrap" aria-labelledby="weight-title">
+    <p class="rung"><b>04</b> weight</p>
+    <div class="split-head">
+      <h2 id="weight-title" class="section-title weight-title reveal" lang={latinLang(t.weight.title, lang)}>{t.weight.title}</h2>
+      <p>{t.weight.body}</p>
+    </div>
+    <Weight unit={t.weight.unit} />
+  </section>
+
+  <section class="compat wrap" aria-labelledby="compat-title">
+    <p class="rung"><b>05</b> compatibility</p>
+    <h2 id="compat-title" class="section-title compat-title reveal" lang={latinLang(t.compat.title, lang)}>{t.compat.title}</h2>
+    <div class="compat-pair">
+      <figure>
+        <figcaption>Scrapling v0.5</figcaption>
+        <pre><code>scrapling extract get https://example.com page.md</code></pre>
+      </figure>
+      <figure class="ours">
+        <figcaption>RustScrapling</figcaption>
+        <pre><code><mark>rust</mark>scrapling extract get https://example.com page.md</code></pre>
+      </figure>
+    </div>
+    <div class="compat-facts">
+      <p>
+        <strong>16</strong>
+        {t.compat.mcp}
+      </p>
+      <p>
+        <strong>7</strong>
+        {t.compat.unsupported} <a href={`${repo}/blob/main/docs/compat/EVIDENCE.md`}>EVIDENCE.md</a>
+        {t.compat.unsupportedTail}
+      </p>
+      <div class="compat-error">
+        <p class="mono compat-label">{t.compat.error}</p>
+        <pre><code>{`{"schema_version":1,"error":{"kind":"stage_timeout",
+ "message":"The acquisition did not finish within --timeout 30s",
+ "hint":"Increase --timeout or retry later"}}`}</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="install" class="install-section wrap" aria-labelledby="install-title">
+    <p class="rung"><b>06</b> install</p>
+    <div class="install-grid">
+      <h2 id="install-title" class="section-title reveal" lang={latinLang(t.install.title, lang)}>{t.install.title}</h2>
+      <div>
+        <Install client:visible routes={routes} labels={t.install.ui} />
+      </div>
+    </div>
+  </section>
+
+  <section class="rules wrap" aria-labelledby="rules-title">
+    <p class="rung"><b>07</b> principles</p>
+    <h2 id="rules-title" class="section-title reveal" lang={latinLang(t.rules.title, lang)}>{t.rules.title}</h2>
+    <ol class="rules-list">
+      {
+        t.rules.items.map(([title, body], i) => (
+          <li>
+            <span class="rules-num" aria-hidden="true">
+              {i + 1}
+            </span>
+            <h3>{title}</h3>
+            <p>{body}</p>
+          </li>
+        ))
+      }
+    </ol>
+    <div class="closing">
+      <a class="button solid" href={report}>{t.rules.report}</a>
+      <a class="button" href={repo}>{t.rules.source}</a>
+    </div>
+  </section>
+</Base>
+
+<style>
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0.62fr);
+    grid-template-areas:
+      "word word"
+      "side figure"
+      "replay replay";
+    gap: 40px clamp(24px, 5vw, 80px);
+    padding-top: clamp(24px, 5vh, 64px);
+    padding-bottom: clamp(48px, 10vh, 120px);
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .hero-word {
+    grid-area: word;
+    font-size: clamp(4.2rem, 19.5vw, 19rem);
+    line-height: 0.8;
+    text-transform: uppercase;
+    margin-left: -0.04em;
+  }
+
+  .hero-word {
+    font-weight: 900;
+    line-height: 0.8;
+    letter-spacing: 0;
+  }
+
+  .hero-word span {
+    display: block;
+  }
+
+  /* Oxidize: the word RUST turns from bare steel to oxide on arrival, with a
+     corrosion grain clipped to the letters. It runs once, on load only. */
+  .oxidize {
+    color: var(--oxide);
+    background-image:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' seed='7'/%3E%3CfeColorMatrix values='0 0 0 0 .16 0 0 0 0 .04 0 0 0 0 0 4 0 0 0 -2.2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"),
+      linear-gradient(100deg, var(--oxide) 0 45%, var(--ink) 55% 100%);
+    background-size:
+      160px 160px,
+      240% 100%;
+    background-position:
+      0 0,
+      0 0;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .oxidize {
+      animation: oxidize 1.8s cubic-bezier(0.7, 0, 0.2, 1) 0.2s both;
+    }
+    @keyframes oxidize {
+      from {
+        background-position:
+          0 0,
+          100% 0;
+      }
+      to {
+        background-position:
+          0 0,
+          0 0;
+      }
+    }
+  }
+
+  .hero-replay {
+    grid-area: replay;
+    min-width: 0;
+    margin-top: 16px;
+  }
+
+  /* The test set as a moving band: every URL the benchmark fetched. */
+  .marquee {
+    overflow: hidden;
+    background: var(--ink);
+    color: var(--paper);
+    border-bottom: 3px solid var(--oxide);
+    padding-left: var(--rail);
+  }
+
+  .marquee-track {
+    display: flex;
+    width: max-content;
+  }
+
+  .marquee-set {
+    display: flex;
+  }
+
+  .marquee-item {
+    font: 500 0.85rem var(--font-mono);
+    padding: 14px 22px;
+    white-space: nowrap;
+    border-right: 1px solid color-mix(in srgb, var(--paper) 25%, transparent);
+  }
+
+  .marquee-item b {
+    color: var(--oxide);
+    font-weight: 500;
+    margin-right: 6px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .marquee-track {
+      animation: slide 90s linear infinite;
+    }
+    .marquee:hover .marquee-track {
+      animation-play-state: paused;
+    }
+    @keyframes slide {
+      to {
+        transform: translateX(-50%);
+      }
+    }
+  }
+
+  .split-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    gap: 24px 64px;
+    align-items: end;
+    margin-bottom: 32px;
+  }
+
+  .split-head .section-title {
+    margin-bottom: 0;
+  }
+
+  .bench-head {
+    margin-top: clamp(64px, 10vw, 120px);
+  }
+
+  .weight-title {
+    font-size: clamp(4rem, 14vw, 13rem);
+  }
+
+  .section-title:lang(ja),
+  .section-title:lang(zh-Hans) {
+    line-height: 1.14;
+    font-size: clamp(2.1rem, 4.6vw, 4.4rem);
+  }
+
+  .weight-title:lang(ja),
+  .compat-title:lang(ja),
+  .weight-title:lang(zh-Hans),
+  .compat-title:lang(zh-Hans) {
+    line-height: 1.14;
+    font-size: clamp(3rem, 8vw, 7rem);
+  }
+
+  .hero-word span:last-child {
+    padding-left: clamp(0px, 9vw, 160px);
+  }
+
+  .hero-side {
+    grid-area: side;
+    align-self: end;
+  }
+
+  .hero-lede {
+    font-size: clamp(1.2rem, 1rem + 0.9vw, 1.6rem);
+    line-height: 1.4;
+    max-width: 34ch;
+  }
+
+  .hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 28px;
+  }
+
+  .hero-figure {
+    grid-area: figure;
+    align-self: end;
+    display: block;
+    text-decoration: none;
+    border-top: 3px solid var(--oxide);
+    padding-top: 14px;
+  }
+
+  .hero-figure strong {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(4rem, 9vw, 8rem);
+    line-height: 1;
+    padding-bottom: 6px;
+  }
+
+  .hero-figure strong span {
+    color: var(--ink-2);
+    font-weight: 700;
+  }
+
+  .hero-caption {
+    display: block;
+    margin-top: 10px;
+    color: var(--ink-2);
+    font-size: 0.95rem;
+    max-width: 36ch;
+  }
+
+  .hero-figure:hover .hero-caption {
+    color: var(--ink);
+    text-decoration: underline;
+    text-decoration-color: var(--oxide);
+  }
+
+  section.wrap {
+    padding-top: clamp(64px, 12vh, 140px);
+  }
+
+  .section-title {
+    font-size: clamp(2.8rem, 7.5vw, 7rem);
+    margin-bottom: clamp(28px, 5vh, 56px);
+  }
+
+  .ladder-section .section-title {
+    max-width: 14ch;
+  }
+
+  /* Benchmark: text left, a wide figure under it. */
+  .bench-table {
+    margin-top: 48px;
+  }
+
+  .bench-table tr[data-ours] th {
+    color: var(--oxide);
+  }
+
+  .bench-table .variant {
+    color: var(--ink-2);
+    font-weight: 400;
+    font-size: 0.85rem;
+  }
+
+  .bench-foot {
+    margin-top: 16px;
+    color: var(--ink-2);
+  }
+
+  /* Compatibility: one huge line, then a diff of one word. */
+  .compat-title {
+    font-size: clamp(3.5rem, 13vw, 12rem);
+    text-transform: uppercase;
+  }
+
+  .compat-pair {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0;
+    border-top: 3px solid var(--ink);
+    border-bottom: 3px solid var(--ink);
+  }
+
+  .compat-pair figure {
+    margin: 0;
+    padding: 20px 20px 24px 0;
+    min-width: 0;
+  }
+
+  .compat-pair figure.ours {
+    padding-left: 20px;
+    border-left: 1px solid var(--rule);
+  }
+
+  .compat-pair figcaption {
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    color: var(--ink-2);
+    margin-bottom: 8px;
+  }
+
+  .compat-pair pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: clamp(0.95rem, 0.8rem + 0.6vw, 1.25rem);
+  }
+
+  .compat-pair mark {
+    background: var(--oxide);
+    color: var(--oxide-ink);
+    padding: 0 2px;
+  }
+
+  .compat-facts {
+    display: grid;
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 0.8fr) minmax(0, 1.4fr);
+    gap: 40px;
+    margin-top: 40px;
+  }
+
+  .compat-facts p strong {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(4rem, 8vw, 7rem);
+    line-height: 0.85;
+    color: var(--oxide);
+    margin-bottom: 8px;
+  }
+
+  .compat-label {
+    color: var(--ink-2);
+    font-size: 0.85rem;
+  }
+
+  .compat-error pre {
+    margin: 0;
+    padding: 16px;
+    background: var(--paper-2);
+    border-left: 3px solid var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.82rem;
+  }
+
+  /* Install: title held left, tabs right. */
+  .install-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.2fr);
+    gap: 48px;
+    align-items: start;
+  }
+
+  .install-grid .section-title {
+    position: sticky;
+    top: 96px;
+  }
+
+  /* Principles: staggered, numbers set as large as the tier names. */
+  .rules-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 56px clamp(32px, 6vw, 96px);
+  }
+
+  .rules-list li {
+    position: relative;
+    padding-top: 20px;
+    border-top: 1px solid var(--rule);
+  }
+
+  .rules-list li:nth-child(even) {
+    transform: translateY(clamp(0px, 8vw, 96px));
+  }
+
+  .rules-num {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(5rem, 11vw, 10rem);
+    line-height: 0.8;
+    color: transparent;
+    -webkit-text-stroke: 2px var(--oxide);
+    margin-bottom: 12px;
+  }
+
+  .rules-list h3 {
+    font-size: clamp(1.8rem, 3.2vw, 2.6rem);
+    margin-bottom: 12px;
+  }
+
+  .closing {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: clamp(80px, 14vw, 180px);
+    padding-top: 32px;
+    border-top: 3px solid var(--ink);
+  }
+
+  @media (max-width: 900px) {
+    .hero {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "word" "side" "figure" "replay";
+    }
+    .split-head,
+    .install-grid,
+    .compat-facts {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .install-grid .section-title {
+      position: static;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .compat-pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .compat-pair figure.ours {
+      padding-left: 0;
+      border-left: 0;
+      border-top: 1px solid var(--rule);
+    }
+    .rules-list {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .rules-list li:nth-child(even) {
+      transform: none;
+    }
+  }
+</style>

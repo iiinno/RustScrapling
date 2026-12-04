@@ -1,0 +1,187 @@
+.swarm {
+  --name-col: clamp(120px, 22vw, 230px);
+  position: relative;
+}
+
+.swarm-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px 32px;
+  margin-bottom: 20px;
+}
+
+.swarm-controls fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.swarm-controls legend {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  color: var(--ink-2);
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.swarm-controls button {
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink);
+  font: 500 0.9rem var(--font-text);
+}
+
+.swarm-controls button:hover {
+  border-color: var(--ink);
+}
+
+.swarm-controls button:active {
+  transform: translateY(1px);
+}
+
+.swarm-controls button[aria-pressed="true"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.swarm-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 0.85rem;
+  color: var(--ink-2);
+  max-width: none;
+}
+
+.swarm-axis-label {
+  margin-left: auto;
+  font-family: var(--font-mono);
+}
+
+.dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-left: 8px;
+}
+
+.dot.ok {
+  background: var(--ink);
+}
+
+.dot.fail {
+  border: 2px solid var(--hollow);
+}
+
+.swarm-grid {
+  position: relative;
+  border-top: 3px solid var(--ink);
+}
+
+.swarm-row {
+  display: grid;
+  grid-template-columns: var(--name-col) minmax(0, 1fr);
+  border-bottom: 1px solid var(--rule);
+}
+
+.swarm-row[data-ours] {
+  background: var(--paper-2);
+}
+
+.swarm-name {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 6px 10px 6px 0;
+  line-height: 1.2;
+  font-size: 0.9rem;
+}
+
+.swarm-row[data-ours] .swarm-name strong {
+  color: var(--oxide);
+}
+
+.swarm-name span {
+  color: var(--ink-2);
+  font-size: 0.8rem;
+}
+
+.swarm-count {
+  margin-top: 2px;
+}
+
+.swarm-plot {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.swarm-plot svg {
+  display: block;
+}
+
+.swarm-base {
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+
+.swarm circle.ok {
+  fill: var(--ink);
+  fill-opacity: 0.55;
+}
+
+.swarm circle.fail {
+  fill: none;
+  stroke: var(--hollow);
+  stroke-width: 1.6;
+}
+
+.swarm circle:hover {
+  fill-opacity: 1;
+  r: 5;
+}
+
+.swarm-ticks {
+  border-bottom: 0;
+}
+
+.swarm-ticks line {
+  stroke: var(--ink-2);
+}
+
+.swarm-ticks text {
+  fill: var(--ink-2);
+  font: 11px var(--font-mono);
+}
+
+.swarm-tip {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  background: var(--ink);
+  color: var(--paper);
+  padding: 6px 10px;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.swarm-empty {
+  padding: 40px 0;
+  color: var(--ink-2);
+}
+
+@media (max-width: 640px) {
+  .swarm-axis-label {
+    margin-left: 0;
+    width: 100%;
+  }
+}
