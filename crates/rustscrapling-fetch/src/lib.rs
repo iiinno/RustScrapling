@@ -1,11 +1,9 @@
 //! Shared acquisition policy: pooled HTTP, optional CDP browser fallback,
 //! and a 24-hour per-host success memory. This is a library for the daemon
 //! and CLI, not an HTTP server.
-
 pub mod clearance;
 mod content;
 pub use content::{content_defect, ContentInput, DecodedContent};
-
 use rustscrapling_http::{
     ErrorKind as HttpErrorKind, HttpClient, HttpError, HttpRequest, HttpResponse,
 };
@@ -26,6 +24,7 @@ pub type BrowserFuture<'a> =
 
 pub mod handoff;
 pub mod learning;
+pub mod plugin_hooks;
 pub mod plugins;
 mod private_file;
 pub mod response;
@@ -34,6 +33,7 @@ pub mod vault;
 pub use clearance::Clearance;
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
+pub use plugin_hooks::extract_with_playbook;
 pub use plugins::{
     PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
     PLUGIN_CONTRACT_VERSION,
@@ -120,7 +120,6 @@ impl From<HttpResponse> for FetchResponse {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FetchErrorKind {
@@ -157,6 +156,7 @@ impl FetchErrorKind {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+
 pub struct FetchError {
     pub kind: FetchErrorKind,
     pub message: String,
@@ -199,7 +199,6 @@ impl From<HttpError> for FetchError {
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
     pub learning_ttl: Duration,
@@ -218,7 +217,6 @@ struct Learned {
     tiers: BTreeMap<FetchTier, TierStats>,
     expires: Instant,
 }
-
 impl Learned {
     fn best_tier(&self) -> Option<FetchTier> {
         self.tiers
@@ -233,7 +231,6 @@ impl Learned {
             .map(|(tier, _)| *tier)
     }
 }
-
 #[derive(Clone)]
 pub struct Fetcher {
     http: HttpClient,
@@ -245,6 +242,8 @@ pub struct Fetcher {
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
     /// Cloudflare clearances replayed over HTTP (D-049).
     clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
+    /// Optional LimitBreak / external plugin registry (#47).
+    plugins: Option<Arc<PluginRegistry>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -255,6 +254,7 @@ impl Fetcher {
             learned: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
             clearances: Arc::default(),
+            plugins: None,
         }
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
@@ -422,18 +422,88 @@ impl Fetcher {
     }
     pub async fn fetch(
         &self,
-        request: HttpRequest,
+        mut request: HttpRequest,
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        let _ = domain(&request.url)?;
+        let host = domain(&request.url)?;
+        let playbook_tier = self
+            .plugins
+            .as_deref()
+            .and_then(|reg| plugin_hooks::apply_playbook(reg, &host, &mut request));
         if tier != FetchTier::Auto {
-            return self.attempt(&request, tier, &mut false).await;
+            return self.attempt_with_plugins(request, tier).await;
         }
         let start = self
             .learned_tier(&request.url)
             .await
+            .or(playbook_tier)
             .unwrap_or(FetchTier::Http);
         self.fetch_auto(request, start).await
+    }
+
+    /// Attach a [`PluginRegistry`] so playbooks, `proxy_select`/`proxy_report`,
+    /// and `challenge_hook` participate in fetches (#47).
+    pub fn with_plugins(mut self, registry: Arc<PluginRegistry>) -> Self {
+        self.plugins = Some(registry);
+        self
+    }
+
+    /// Discover plugins from `$RUSTSCRAPLING_PLUGIN_DIR` and
+    /// `~/.config/rustscrapling/plugins`, attaching the registry only when at
+    /// least one plugin or playbook is present (#47).
+    pub fn with_default_plugins(mut self) -> Self {
+        if let Ok(reg) = PluginRegistry::discover_default() {
+            if !reg.plugins.is_empty() || !reg.playbooks.is_empty() {
+                self.plugins = Some(Arc::new(reg));
+            }
+        }
+        self
+    }
+
+    /// The attached plugin registry, if any.
+    pub fn plugins(&self) -> Option<&Arc<PluginRegistry>> {
+        self.plugins.as_ref()
+    }
+
+    async fn attempt_with_plugins(
+        &self,
+        mut request: HttpRequest,
+        tier: FetchTier,
+    ) -> Result<FetchResponse, FetchError> {
+        let host = domain(&request.url)?;
+        let started = Instant::now();
+        let selected_proxy = match &self.plugins {
+            Some(reg) => plugin_hooks::select_proxy(reg, &host, &request.url).await,
+            None => None,
+        };
+        if let Some(proxy) = &selected_proxy {
+            plugin_hooks::merge_headers_if_absent(&mut request.headers, &proxy.headers);
+        }
+        let mut cloudflare = false;
+        let result = self
+            .attempt_with_proxy(
+                &request,
+                tier,
+                &mut cloudflare,
+                selected_proxy.as_ref().and_then(|p| p.proxy_url.as_deref()),
+            )
+            .await;
+        if let (Some(reg), Some(proxy)) = (&self.plugins, &selected_proxy) {
+            let (ok, status) = match &result {
+                Ok(resp) => (resp.success(), Some(resp.status)),
+                Err(err) => (false, err.status),
+            };
+            plugin_hooks::report_proxy(
+                reg,
+                proxy,
+                &host,
+                ok,
+                status,
+                started.elapsed().as_millis() as u64,
+            )
+            .await;
+        }
+        result
     }
 
     /// The automatic ladder from `start` rather than from the tier this
@@ -441,20 +511,61 @@ impl Fetcher {
     /// `start` is where the ladder begins, not the only tier it may use.
     pub async fn fetch_from(
         &self,
-        request: HttpRequest,
+        mut request: HttpRequest,
         start: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
-        let _ = domain(&request.url)?;
+        let host = domain(&request.url)?;
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
+        }
+        if let Some(reg) = self.plugins.as_deref() {
+            let _ = plugin_hooks::apply_playbook(reg, &host, &mut request);
         }
         self.fetch_auto(request, start).await
     }
 
     async fn fetch_auto(
         &self,
-        request: HttpRequest,
+        mut request: HttpRequest,
+        initial: FetchTier,
+    ) -> Result<FetchResponse, FetchError> {
+        let host = domain(&request.url).unwrap_or_default();
+        let selected_proxy = match &self.plugins {
+            Some(reg) => plugin_hooks::select_proxy(reg, &host, &request.url).await,
+            None => None,
+        };
+        if let Some(proxy) = &selected_proxy {
+            plugin_hooks::merge_headers_if_absent(&mut request.headers, &proxy.headers);
+        }
+        let proxy_url = selected_proxy.as_ref().and_then(|p| p.proxy_url.clone());
+        let overall_started = Instant::now();
+        let outcome = self
+            .fetch_auto_inner(request, initial, &host, proxy_url.as_deref())
+            .await;
+        if let (Some(reg), Some(proxy)) = (&self.plugins, &selected_proxy) {
+            let (ok, status) = match &outcome {
+                Ok(resp) => (resp.success(), Some(resp.status)),
+                Err(err) => (false, err.status),
+            };
+            plugin_hooks::report_proxy(
+                reg,
+                proxy,
+                &host,
+                ok,
+                status,
+                overall_started.elapsed().as_millis() as u64,
+            )
+            .await;
+        }
+        outcome
+    }
+
+    async fn fetch_auto_inner(
+        &self,
+        mut request: HttpRequest,
         mut initial: FetchTier,
+        host: &str,
+        proxy_url: Option<&str>,
     ) -> Result<FetchResponse, FetchError> {
         // Only a Cloudflare host is ever learned on the headed tier (D-044);
         // without this a ladder that starts there would skip it.
@@ -501,7 +612,34 @@ impl Fetcher {
                 break;
             }
             let started = Instant::now();
-            match self.attempt(&request, choice, &mut cloudflare).await {
+            let mut attempt_result = self
+                .attempt_with_proxy(&request, choice, &mut cloudflare, proxy_url)
+                .await;
+            // On an HTTP block/challenge, give an enabled `challenge_hook` provider
+            // one chance to supply clearance cookies or headers before escalating (#47).
+            if choice == FetchTier::Http {
+                let blocked_status = match &attempt_result {
+                    Err(err) if err.kind == FetchErrorKind::Blocked => Some(err.status),
+                    Ok(resp)
+                        if resp.blocked() || cloudflare_challenge(&resp.headers, &resp.body) =>
+                    {
+                        Some(Some(resp.status))
+                    }
+                    _ => None,
+                };
+                if let (Some(status), Some(reg)) = (blocked_status, &self.plugins) {
+                    if let Some(hook) =
+                        plugin_hooks::run_challenge_hook(reg, host, &request.url, status, choice)
+                            .await
+                    {
+                        plugin_hooks::apply_challenge_outcome(&mut request, &hook);
+                        attempt_result = self
+                            .attempt_with_proxy(&request, choice, &mut cloudflare, proxy_url)
+                            .await;
+                    }
+                }
+            }
+            match attempt_result {
                 Ok(response) => {
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
@@ -658,19 +796,23 @@ impl Fetcher {
     /// set, the browser is asked through [`BrowserBackend::fetch_cloudflare`];
     /// when this tier's own answer is a Cloudflare challenge, it is set for the
     /// tiers after it.
-    async fn attempt(
+    async fn attempt_with_proxy(
         &self,
         req: &HttpRequest,
         tier: FetchTier,
         cloudflare: &mut bool,
+        proxy_url: Option<&str>,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
-            FetchTier::Http => self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from),
+            FetchTier::Http => {
+                let proxied = proxy_url.and_then(plugin_hooks::http_client_for_proxy);
+                let client = proxied.as_ref().unwrap_or(&self.http);
+                client
+                    .request(req.clone())
+                    .await
+                    .map(FetchResponse::from)
+                    .map_err(FetchError::from)
+            }
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
                     return Err(FetchError {
