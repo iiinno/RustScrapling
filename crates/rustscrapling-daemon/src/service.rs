@@ -20,7 +20,11 @@ use tokio::sync::{watch, Mutex, OnceCell};
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use url::Url;
 
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Cap on a request a client sends to the daemon.
+const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
+/// Cap on a reply. A fetched body may be up to 32 MiB (the HTTP body limit)
+/// and travels base64-encoded, which takes 4/3 of it plus the headers.
+const MAX_REPLY_FRAME: usize = 48 * 1024 * 1024;
 const MAX_NETWORK_RECORDS: usize = 128;
 const MAX_NETWORK_RESULTS: usize = 100;
 
@@ -968,9 +972,12 @@ async fn handle(
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), DaemonError> {
-    let data = timeout(shared.config.request_timeout, read_frame(&mut socket))
-        .await
-        .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??;
+    let data = timeout(
+        shared.config.request_timeout,
+        read_frame(&mut socket, MAX_REQUEST_FRAME),
+    )
+    .await
+    .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??;
     let mut stop_after_reply = false;
     let response = match serde_json::from_slice::<WireRequest>(&data) {
         Ok(wire) if constant_time_eq(wire.token.as_bytes(), state.token.as_bytes()) => match wire
@@ -1005,9 +1012,9 @@ async fn handle(
         Ok(_) => DaemonResponse::Error(DaemonError::new("unauthorized", "invalid local token")),
         Err(_) => DaemonResponse::Error(DaemonError::new("parse", "invalid IPC request")),
     };
-    let result = match write_frame(&mut socket, &response).await {
+    let result = match write_frame(&mut socket, &response, MAX_REPLY_FRAME).await {
         Err(err) if err.kind == "size" => {
-            write_frame(&mut socket, &DaemonResponse::Error(err)).await
+            write_frame(&mut socket, &DaemonResponse::Error(err), MAX_REPLY_FRAME).await
         }
         result => result,
     };
@@ -1209,11 +1216,15 @@ impl DaemonClient {
                 token: self.state.token.clone(),
                 request,
             },
+            MAX_REQUEST_FRAME,
         )
         .await?;
-        let response = timeout(Duration::from_secs(70), read_frame(&mut socket))
-            .await
-            .map_err(|_| DaemonError::new("timeout", "daemon reply timeout"))??;
+        let response = timeout(
+            Duration::from_secs(70),
+            read_frame(&mut socket, MAX_REPLY_FRAME),
+        )
+        .await
+        .map_err(|_| DaemonError::new("timeout", "daemon reply timeout"))??;
         let response: DaemonResponse = serde_json::from_slice(&response).map_err(io_err)?;
         if let DaemonResponse::Error(err) = response {
             return Err(err);
@@ -1283,35 +1294,46 @@ impl DaemonClient {
     }
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, DaemonError> {
+async fn read_frame(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, DaemonError> {
     let mut data = Vec::new();
-    let mut buffer = [0u8; 4096];
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let n = stream.read(&mut buffer).await.map_err(io_err)?;
         if n == 0 {
             return Err(DaemonError::new("protocol", "unexpected end of IPC stream"));
         }
         if let Some(pos) = buffer[..n].iter().position(|&byte| byte == b'\n') {
-            if data.len() + pos > MAX_FRAME {
-                return Err(DaemonError::new("size", "IPC frame exceeds 16MiB"));
+            if data.len() + pos > max {
+                return Err(frame_too_large(max));
             }
             data.extend_from_slice(&buffer[..pos]);
             return Ok(data);
         }
-        if data.len() + n > MAX_FRAME {
-            return Err(DaemonError::new("size", "IPC frame exceeds 16MiB"));
+        if data.len() + n > max {
+            return Err(frame_too_large(max));
         }
         data.extend_from_slice(&buffer[..n]);
     }
 }
 
-async fn write_frame<T: Serialize>(stream: &mut TcpStream, object: &T) -> Result<(), DaemonError> {
+async fn write_frame<T: Serialize>(
+    stream: &mut TcpStream,
+    object: &T,
+    max: usize,
+) -> Result<(), DaemonError> {
     let data = serde_json::to_vec(object).map_err(io_err)?;
-    if data.len() > MAX_FRAME {
-        return Err(DaemonError::new("size", "IPC reply exceeds 16MiB"));
+    if data.len() > max {
+        return Err(frame_too_large(max));
     }
     stream.write_all(&data).await.map_err(io_err)?;
     stream.write_all(b"\n").await.map_err(io_err)
+}
+
+fn frame_too_large(max: usize) -> DaemonError {
+    DaemonError::new(
+        "size",
+        format!("IPC frame exceeds {}MiB", max / (1024 * 1024)),
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
