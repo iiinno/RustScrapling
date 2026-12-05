@@ -677,13 +677,16 @@ impl Fetcher {
         // Only a Cloudflare host is ever learned on the headed tier (D-044);
         // without this a ladder that starts there would skip it.
         let mut cloudflare = initial == FetchTier::Headed;
-        // A host whose challenge Chrome already cleared is read over HTTP with
-        // that clearance first (D-049). When that is not the page, the plain
-        // HTTP tier would only be challenged: the ladder starts at the browser.
+        // A host whose challenge a browser already cleared is read over HTTP
+        // with that clearance first (D-049, #130). When that is not the page,
+        // the plain HTTP tier would only be challenged: the ladder starts at
+        // the browser.
         match self.replay_clearance(&request).await {
             Some(Replay::Page(response)) => return Ok(*response),
-            Some(Replay::NeedsBrowser) => {
-                cloudflare = true;
+            Some(Replay::NeedsBrowser { cloudflare: is_cf }) => {
+                if is_cf {
+                    cloudflare = true;
+                }
                 if initial == FetchTier::Http {
                     initial = FetchTier::Browser;
                 }
@@ -840,19 +843,24 @@ impl Fetcher {
             waf_vendor: None,
         }))
     }
-    /// The page over HTTP with a kept Cloudflare clearance, when one applies
-    /// (`None` when none does). A challenge, a refusal or a transport error
-    /// drops the clearance. A page the browser rendered more of keeps it: the
-    /// clearance worked, the page needs the browser.
+    /// The page over HTTP with a kept multi-WAF clearance, when one applies
+    /// (`None` when none does). A challenge, a refusal (403/429/WAF block) or
+    /// a transport error immediately evicts the clearance. A page the browser
+    /// rendered more of keeps it: the clearance worked, the page needs the
+    /// browser.
     async fn replay_clearance(&self, request: &HttpRequest) -> Option<Replay> {
-        let (prepared, rendered_text) = self
+        let egress = self.http.options().proxy.as_deref();
+        let (prepared, rendered_text, vendor) = self
             .clearances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prepare(request)?;
+            .prepare_for_egress(request, egress)?;
         let (outcome, accepted) = match self.http.request(prepared).await {
             Ok(response) => {
                 let response = FetchResponse::from(response);
+                let waf_blocked =
+                    waf::classify_waf(response.status, &response.headers, &response.body);
+                let refused_status = matches!(response.status, 403 | 429);
                 let defect = content_defect(
                     response.status,
                     &response.headers,
@@ -862,31 +870,47 @@ impl Fetcher {
                 );
                 let two_xx = (200..300).contains(&response.status);
                 if cloudflare_challenge(&response.headers, &response.body) {
-                    (Replay::NeedsBrowser, false)
+                    (Replay::NeedsBrowser { cloudflare: true }, false)
+                } else if refused_status || waf_blocked.is_some() {
+                    let is_cf = waf_blocked == Some(WafVendor::Cloudflare)
+                        || vendor == WafVendor::Cloudflare;
+                    (Replay::NeedsBrowser { cloudflare: is_cf }, false)
                 } else if let Some(defect) = defect {
                     if !two_xx && defect.kind != FetchErrorKind::Blocked {
                         // A definitive answer (a 404) is the answer, as on
                         // the ladder.
                         (Replay::Page(Box::new(response)), true)
                     } else {
-                        (Replay::NeedsBrowser, two_xx)
+                        let is_cf = defect.waf_vendor == Some(WafVendor::Cloudflare)
+                            || vendor == WafVendor::Cloudflare;
+                        (Replay::NeedsBrowser { cloudflare: is_cf }, two_xx)
                     }
                 } else if thinner_than_rendered(&response.body, rendered_text) {
-                    (Replay::NeedsBrowser, true)
+                    (
+                        Replay::NeedsBrowser {
+                            cloudflare: vendor == WafVendor::Cloudflare,
+                        },
+                        true,
+                    )
                 } else {
                     (Replay::Page(Box::new(response)), true)
                 }
             }
-            Err(_) => (Replay::NeedsBrowser, false),
+            Err(_) => (
+                Replay::NeedsBrowser {
+                    cloudflare: vendor == WafVendor::Cloudflare,
+                },
+                false,
+            ),
         };
         let mut clearances = self
             .clearances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if accepted {
-            clearances.confirm(&request.url);
+            clearances.confirm_for_egress(&request.url, egress);
         } else {
-            clearances.refuse(&request.url);
+            clearances.refuse_for_egress(&request.url, egress);
         }
         Some(outcome)
     }
@@ -938,7 +962,9 @@ impl Fetcher {
         if cloudflare_challenge(&response.headers, &response.body) {
             *cloudflare = true;
         } else if let Some(clearance) = clearance {
-            if (200..300).contains(&response.status) {
+            if (200..300).contains(&response.status)
+                && waf::classify_waf(response.status, &response.headers, &response.body).is_none()
+            {
                 let rendered = content_text_len(&response.body).unwrap_or_default();
                 self.clearances
                     .lock()
@@ -1399,12 +1425,12 @@ fn domain(input: &str) -> Result<String, FetchError> {
 /// response is still returned rather than turning a usable page into an error.
 const MIN_USEFUL_TEXT: usize = 200;
 
-/// What a replay with a Cloudflare clearance gave (D-049).
+/// What a replay with a WAF clearance gave (D-049, #130).
 enum Replay {
     /// The page, to return as it is.
     Page(Box<FetchResponse>),
     /// Not the page; plain HTTP would not get it either.
-    NeedsBrowser,
+    NeedsBrowser { cloudflare: bool },
 }
 
 /// A replayed page that runs scripts and reads less than [`MIN_USEFUL_TEXT`],
