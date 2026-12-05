@@ -708,6 +708,7 @@ impl CdpBackend {
                     hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 },
                 e => FetchError {
@@ -1052,6 +1053,7 @@ fn waf_blocked_error(
         },
         status,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: Some(vendor),
     }
 }
@@ -1091,6 +1093,7 @@ async fn classify_cdp_error(
                 hint: "Site challenge remains unresolved; verify manually".into(),
                 status,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor,
             }
         }

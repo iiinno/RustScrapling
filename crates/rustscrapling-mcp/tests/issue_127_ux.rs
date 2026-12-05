@@ -40,7 +40,7 @@ async fn make_request_connection_refused_without_proxy_gives_host_hint_without_r
         .map(|t| t.text.as_str())
         .unwrap_or("{}");
     let val: Value = serde_json::from_str(text).expect("error JSON");
-    assert_eq!(val["error"]["kind"], "transport", "{val}");
+    assert_eq!(val["error"]["kind"], "connection_refused", "{val}");
     let hint = val["error"]["hint"]
         .as_str()
         .unwrap_or_default()

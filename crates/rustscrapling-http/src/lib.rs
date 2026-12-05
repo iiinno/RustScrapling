@@ -203,11 +203,12 @@ impl HttpError {
 
     /// Whether this error represents a direct TCP connection refusal.
     pub fn is_connection_refused(&self) -> bool {
-        self.kind == ErrorKind::Transport
-            && self
-                .message
-                .to_ascii_lowercase()
-                .contains("connection refused")
+        self.kind == ErrorKind::ConnectionRefused
+            || (self.kind == ErrorKind::Transport
+                && self
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("connection refused"))
     }
 
     /// Recovery guidance for machine-readable `error.hint` output.
@@ -221,7 +222,7 @@ impl HttpError {
                 "TLS handshake failed; check CA trust, TLS/ALPN compatibility, or try another impersonate profile or browser tier"
             }
             ErrorKind::ConnectionRefused => {
-                "Target refused the TCP connection; verify host, port, firewall, or proxy settings"
+                "Target refused the TCP connection; check that the target host, port, and firewall are reachable and accepting connections"
             }
             ErrorKind::ConnectionReset => {
                 "Server reset the connection after handshake (TCP RST or HTTP/2 reset); retry with another impersonate profile, HTTP/1.1, proxy, or browser tier"

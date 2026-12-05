@@ -381,6 +381,7 @@ impl<'a> ContentInput<'a> {
                 hint: "Provide an unencrypted PDF or download the raw bytes directly".into(),
                 status: Some(self.status),
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
             PdfError::ImageOnly { page_count } => FetchError {
@@ -391,6 +392,7 @@ impl<'a> ContentInput<'a> {
                 hint: "Run OCR on the PDF or inspect the source document".into(),
                 status: Some(self.status),
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
             PdfError::TooLarge { size, max_bytes } => FetchError {
@@ -401,6 +403,7 @@ impl<'a> ContentInput<'a> {
                 hint: "Increase the PDF size cap or download the raw file directly".into(),
                 status: Some(self.status),
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
             PdfError::Invalid(reason) => FetchError {
@@ -409,6 +412,7 @@ impl<'a> ContentInput<'a> {
                 hint: "Verify the PDF is valid or inspect the raw response bytes".into(),
                 status: Some(self.status),
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
         }

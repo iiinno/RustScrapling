@@ -877,6 +877,7 @@ impl Fetcher {
                     hint: "respect the source access restrictions".into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 });
             }
@@ -889,6 +890,7 @@ impl Fetcher {
                     hint: "Check for a client-side redirect loop".into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 });
             }
@@ -900,6 +902,7 @@ impl Fetcher {
                     hint: "Check for a circular meta refresh or JavaScript redirect".into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 });
             }
@@ -935,6 +938,7 @@ impl Fetcher {
             hint: "provide an absolute HTTP(S) URL".into(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         })?;
         let host = raw_host
@@ -955,6 +959,7 @@ impl Fetcher {
             hint: "respect the source access restrictions".into(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         };
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -979,6 +984,7 @@ impl Fetcher {
                         hint: "check request and network".into(),
                         status: None,
                         final_url: None,
+                        attempts: Vec::new(),
                         waf_vendor: None,
                     })?
                     .collect()
@@ -990,6 +996,7 @@ impl Fetcher {
                 hint: "check request and network".into(),
                 status: None,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             });
         }
@@ -2783,6 +2790,7 @@ mod tests {
             hint: String::new(),
             status: Some(403),
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: Some(WafVendor::Cloudflare),
         }));
         let chrome = Arc::new(Routes {
@@ -2817,6 +2825,7 @@ mod tests {
             hint: String::new(),
             status: Some(429),
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: Some(WafVendor::Google),
         }));
         let chrome = Arc::new(Routes {
