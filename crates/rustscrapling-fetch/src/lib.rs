@@ -237,6 +237,14 @@ impl FetchErrorKind {
         }
     }
 }
+/// One tier attempt recorded on a failed [`FetchError`] (#127).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TierAttempt {
+    pub tier: String,
+    pub ms: u64,
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchError {
     pub kind: FetchErrorKind,
@@ -245,6 +253,8 @@ pub struct FetchError {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TierAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf_vendor: Option<WafVendor>,
 }
@@ -291,6 +301,7 @@ impl From<HttpError> for FetchError {
             hint,
             status: err.status,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         }
     }
@@ -805,6 +816,7 @@ impl Fetcher {
             hint: "Check configured LimitBreak proxies".into(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         }))
     }
@@ -1018,6 +1030,7 @@ impl Fetcher {
             hint: "Check the LimitBreak challenge_hook plugin".into(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         })?
         .map_err(FetchError::from)?;
@@ -1092,6 +1105,8 @@ impl Fetcher {
         };
         let mut first_error = None;
         let mut later_errors: Vec<String> = Vec::new();
+        let mut attempts: Vec<TierAttempt> = Vec::new();
+        let mut last_url: Option<String> = Some(request.url.clone());
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         if initial == FetchTier::Http {
             if let Some(outcome) = self
@@ -1209,18 +1224,42 @@ impl Fetcher {
                     if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
                         return Ok(response);
                     }
+                    last_url = Some(response.final_url.clone());
+                    let ms = started.elapsed().as_millis() as u64;
+                    attempts.push(TierAttempt {
+                        tier: tier_name(choice).into(),
+                        ms,
+                        kind: error.kind.as_str().into(),
+                    });
                     if !escalatable(&error, self.options.detect_blocks) {
+                        let mut error = error;
+                        if error.final_url.is_none() {
+                            error.final_url = last_url;
+                        }
+                        error.attempts = attempts;
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
                     }
-                    let ms = started.elapsed().as_millis() as u64;
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, error);
                 }
                 Err(err) => {
-                    if !escalatable(&err, self.options.detect_blocks) {
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
+                    if let Some(url) = &err.final_url {
+                        last_url = Some(url.clone());
                     }
                     let ms = started.elapsed().as_millis() as u64;
+                    attempts.push(TierAttempt {
+                        tier: tier_name(choice).into(),
+                        ms,
+                        kind: err.kind.as_str().into(),
+                    });
+                    if !escalatable(&err, self.options.detect_blocks) {
+                        let mut err = err;
+                        if err.final_url.is_none() {
+                            err.final_url = last_url;
+                        }
+                        err.attempts = attempts;
+                        return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
+                    }
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, err);
                 }
@@ -1235,13 +1274,18 @@ impl Fetcher {
             if !later_errors.is_empty() {
                 error.message = format!("{}; then {}", error.message, later_errors.join("; "));
             }
+            if error.final_url.is_none() {
+                error.final_url = last_url.clone();
+            }
+            error.attempts = attempts.clone();
         }
         Err(first_error.unwrap_or(FetchError {
             kind: FetchErrorKind::BrowserUnavailable,
             message: "no acquisition backend available".into(),
             hint: NO_BROWSER_HINT.into(),
             status: None,
-            final_url: None,
+            final_url: last_url,
+            attempts,
             waf_vendor: None,
         }))
     }
@@ -1342,6 +1386,7 @@ impl Fetcher {
                         hint: "use HTTP for POST or PUT".into(),
                         status: None,
                         final_url: None,
+                        attempts: Vec::new(),
                         waf_vendor: None,
                     });
                 }
@@ -1351,6 +1396,7 @@ impl Fetcher {
                     hint: NO_BROWSER_HINT.into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
@@ -1428,6 +1474,15 @@ impl Fetcher {
 
 mod hedge;
 pub use hedge::DEFAULT_MAX_SPECULATIVE_HEDGES;
+
+fn tier_name(tier: FetchTier) -> &'static str {
+    match tier {
+        FetchTier::Auto => "auto",
+        FetchTier::Http => "http",
+        FetchTier::Browser => "browser",
+        FetchTier::Headed => "headed",
+    }
+}
 
 /// Keep the first failure as the typed answer and describe the later ones.
 fn note_failure(
@@ -1865,6 +1920,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         hint: "provide an absolute HTTP(S) URL".into(),
         status: None,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1874,6 +1930,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             hint: "only HTTP and HTTPS are supported".into(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         });
     }
@@ -1886,6 +1943,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             hint: "provide a URL hostname".into(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         })
 }
@@ -2153,6 +2211,7 @@ mod tests {
             hint: String::new(),
             status: None,
             final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         }
     }
@@ -2534,6 +2593,7 @@ mod tests {
                     hint: String::new(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 })
             })

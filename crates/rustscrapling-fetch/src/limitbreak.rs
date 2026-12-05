@@ -185,6 +185,7 @@ impl From<LimitBreakError> for FetchError {
                 hint: "Check --limitbreak, --profile, and LimitBreak extension files".into(),
                 status: None,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
             LimitBreakError::Proxy(message) => FetchError {
@@ -193,6 +194,7 @@ impl From<LimitBreakError> for FetchError {
                 hint: "Check LimitBreak proxy list and private proxy state file permissions".into(),
                 status: None,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
             LimitBreakError::ChallengeHook(message) => FetchError {
@@ -201,6 +203,7 @@ impl From<LimitBreakError> for FetchError {
                 hint: "Check the configured challenge_hook plugin and its credentials".into(),
                 status: None,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             },
         }

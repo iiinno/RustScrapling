@@ -861,6 +861,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
         status: None,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: None,
     }
 }
@@ -873,6 +874,7 @@ fn failed(message: &str) -> FetchError {
             .into(),
         status: None,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: None,
     }
 }
@@ -971,6 +973,7 @@ impl CdpBackend {
                     hint: "Enable network capture or inspect the page".into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 });
             }
@@ -993,6 +996,7 @@ impl CdpBackend {
                             .into(),
                     status: Some(status),
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: Some(still_waf),
                 });
             }

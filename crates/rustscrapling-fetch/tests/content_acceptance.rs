@@ -375,6 +375,7 @@ impl BrowserBackend for FailingBrowser {
                 hint: "check the browser".into(),
                 status: None,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             })
         })
@@ -589,6 +590,7 @@ impl BrowserBackend for HeadedRecorder {
                 hint: String::new(),
                 status: Some(403),
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             })
         })

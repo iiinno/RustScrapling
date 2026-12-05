@@ -94,6 +94,7 @@ impl<'a> ContentInput<'a> {
             hint: hint.into(),
             status: Some(self.status),
             final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
+            attempts: Vec::new(),
             waf_vendor: None,
         }
     }
@@ -427,6 +428,7 @@ impl<'a> ContentInput<'a> {
             hint: hint.into(),
             status: Some(self.status),
             final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
+            attempts: Vec::new(),
             waf_vendor: Some(vendor),
         })
     }
