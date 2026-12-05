@@ -807,3 +807,53 @@ fn a_short_static_browser_page_without_scripts_remains_success() {
         "static short browser page should remain valid: {defect:?}"
     );
 }
+
+#[test]
+fn pdf_defect_skips_html_charset_decoding_and_challenge_scan() {
+    // Regression for #218: a binary PDF whose raw stream happens to contain
+    // HTML challenge text must not be decoded as HTML or scanned by chardetng.
+    let mut pdf = b"%PDF-1.7\n%\xFF\xFE\xFD\n".to_vec();
+    pdf.extend_from_slice(b"<html>Checking your browser before accessing</html>");
+    let defect = rustscrapling_fetch::content_defect(
+        200,
+        &[("content-type".into(), "application/pdf".into())],
+        &pdf,
+        FetchTier::Http,
+        "https://example.test/doc.pdf",
+    );
+    assert!(
+        defect.is_none(),
+        "PDF should skip HTML defect scan: {defect:?}"
+    );
+    let headers = vec![("content-type".into(), "application/pdf".into())];
+    let input = rustscrapling_fetch::ContentInput::new(
+        200,
+        &headers,
+        &pdf,
+        FetchTier::Http,
+        "https://example.test/doc.pdf",
+    );
+    assert!(input.warnings().is_empty());
+}
+
+#[test]
+fn empty_placeholder_mount_with_inline_script_returns_typed_thin_error() {
+    // Regression for #220: delayed-JS pages without a literal "Loading..."
+    // label leave an empty placeholder container beside a sizable inline script.
+    let script_payload = "var items = [".to_owned() + &"\"item\",".repeat(60) + "];";
+    let html = format!(
+        "<html><body><header><h1>Catalog</h1><a href=\"/login\">Login</a></header>\
+         <script>setTimeout(function(){{{script_payload}}}, 10000);</script>\
+         <div id=\"itemsPlaceholder\"></div></body></html>"
+    );
+    let defect = rustscrapling_fetch::content_defect(
+        200,
+        &[("content-type".into(), "text/html; charset=utf-8".into())],
+        html.as_bytes(),
+        FetchTier::Browser,
+        "https://example.test/js-delayed",
+    )
+    .expect("unrendered empty placeholder must fail with thin");
+    assert_eq!(defect.kind, FetchErrorKind::ThinContent);
+    assert_eq!(defect.kind.as_str(), "thin");
+}

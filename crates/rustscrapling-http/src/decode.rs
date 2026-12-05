@@ -86,7 +86,8 @@ pub fn decode_body_cow<'a>(
                 return (Cow::Borrowed(utf8), encoding_rs::UTF_8.name());
             }
             let mut detector = chardetng::EncodingDetector::new();
-            detector.feed(body, true);
+            let sample = &body[..body.len().min(64 * 1024)];
+            detector.feed(sample, sample.len() == body.len());
             detector.guess(tld_hint_bytes(url), true)
         }
     };
@@ -130,7 +131,8 @@ pub fn decode_body_owned(
                 let bytes = err.into_bytes();
                 let encoding = explicit.unwrap_or_else(|| {
                     let mut detector = chardetng::EncodingDetector::new();
-                    detector.feed(&bytes, true);
+                    let sample = &bytes[..bytes.len().min(64 * 1024)];
+                    detector.feed(sample, sample.len() == bytes.len());
                     detector.guess(tld_hint_bytes(url), true)
                 });
                 let (text, _, _) = encoding.decode(&bytes);
