@@ -13,6 +13,26 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+## [0.1.2] - 2026-12-05
+
+### Added
+- **Static `libxml2 2.14.6` & 4-platform release binaries (#95, PR #228)**:
+  - Added `scripts/build_static_libxml2.sh` (pinned SHA-256) eliminating runtime `libxml2.so`, `libz.so`, `libicuuc.so`, and `libicudata.so` dependencies on Linux (`glibc 2.35+` via `ubuntu-22.04`) and macOS, verified by `ldd` / `otool -L` gates.
+  - Expanded `.github/workflows/release.yml` to build and test **Linux x86_64**, **Linux arm64**, **macOS arm64**, and **Windows x86_64** archives, plus updated `Dockerfile` to link `libxml2` statically.
+- **Installer & CLI UX overhaul (#95, PR #228)**:
+  - Updated `scripts/install.sh` and `scripts/install.ps1` with multi-arch detection (`Linux x86_64/arm64`, `macOS arm64`), `--no-browser` (`RUSTSCRAPLING_SKIP_BROWSER=1`), `--with-chrome` (`RUSTSCRAPLING_WITH_CHROME=1`), `--version`, `--dir`, `--help`, and shell-aware (`zsh`/`bash`/`fish`) `PATH` hints.
+  - Added `rustscrapling install all` (`Product::All`) to install both Obscura and Chrome for Testing in one command.
+  - Centralized `version`, `edition`, `license`, and `repository` in root `Cargo.toml` `[workspace.package]`.
+  - Refreshed `README.md`, `docs/README.ja.md`, `docs/STATUS.md`, `SBOM.cdx.json`, and `packaging/{npm,pypi}`.
+
+### Changed
+- **Standardized extensions & profiles (#121, PR #230, D-062)**: Playbooks, `--profile low-load|reliability|research`, and `RUSTSCRAPLING_PROXIES` weighted rotation are now standard features; `--limitbreak` gates only `--profile speed` (`obey_robots = false`) and `challenge_hook` plugins.
+- **Non-exhaustive public fetch types (#184, PR #227)**: Marked `FetchError` and `FetchResponse` `#[non_exhaustive]` and unified all 62 workspace call sites onto constructor/builder methods (`with_optional_protocol`, `with_kind`, `with_optional_final_url`, `with_optional_deadline`).
+- **Modularized `rustscrapling-fetch` (#187, PR #229)**: Split `crates/rustscrapling-fetch/src/lib.rs` (2,289 → 227 lines) into `fetcher_learning.rs`, `fetcher_http.rs`, `fetcher_auto.rs`, and `escalate.rs`.
+
+### Fixed
+- **Linux `aarch64` `c_char` portability (#95, PR #228)**: Cast `libxml_backend.rs` buffer pointer via `.cast::<std::ffi::c_char>()` for unsigned `c_char` targets, and skipped Chrome for Testing dry-run on Linux arm64 in `scripts/release_smoke.sh` (no upstream Linux arm64 CfT archive).
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed

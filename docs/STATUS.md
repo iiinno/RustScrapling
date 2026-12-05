@@ -4,7 +4,7 @@
 
 ## リポジトリ・リリース
 
-- 最新公開リリースは **[v0.1.1](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.1)**（2026-12-05、`8e28f94`、#202 PDF CMap OOM 修正・R2–R6 PDF 復号・round 1/2 dogfooding 修正まで同梱）です。
+- 最新公開リリースは **[v0.1.2](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.2)**（2026-12-05、静的リンク `libxml2 2.14.6`・4 プラットフォーム配布・`install.sh`/`install.ps1` 刷新・`install all`・extensions 標準化 D-062・`#[non_exhaustive]` 統一・`fetch` モジュール分割を同梱）です。
 - 開発は `main` だけで行います。変更は作業ごとのブランチとワークツリーで作り、PR を `main` へマージします。マージ済みのブランチは消します。
 - 公式サイト（概要 `/` と技術レポート `/report/`）は `site/` と `.github/workflows/pages.yml` にあります（#116）。
 - バージョン・edition・ライセンスはルート `Cargo.toml` の `[workspace.package]` で一元管理し、リリースワークフローでは `scripts/build_static_libxml2.sh` で `libxml2` 2.14.6 を静的リンクします。
