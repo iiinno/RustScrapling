@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# cargo をメモリと時間の上限付きで呼ぶ包み（#189）。
+#
+#   scripts/cargo-safe test -p rustscrapling-fetch --locked
+#
+# - systemd-run の scope で MemoryMax を掛ける。上限を超えたら cargo だけが止まり、
+#   PC は落ちない。systemd-run がない環境（CI、他の OS）では上限なしで実行する。
+# - env -i で環境を絞る。シェルの LD_PRELOAD などが試験の Chromium を落とすため。
+#   RUST_*、RUSTSCRAPLING_*、CARGO_* だけは引き継ぐ。
+# - CARGO_TARGET_DIR は worktree ごとに分ける（共有すると、別の worktree の
+#   試験バイナリが「最新」とみなされて流用される）。既定は
+#   ~/.cache/rs-target/<worktree の名前>。
+# - sccache があれば、全 worktree で 1 つのキャッシュ（~/.cache/sccache）を使う。
+#   mold があればリンカに使う。どちらもなければ素の cargo で動く。
+#
+# 環境変数で変えられるもの:
+#   CARGO_SAFE_MEM（既定 12G）、CARGO_SAFE_TIMEOUT（秒、既定 3600）、
+#   CARGO_SAFE_JOBS（既定 4）、CARGO_SAFE_NO_SCCACHE=1、CARGO_SAFE_NO_MOLD=1
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+name="$(basename "$root")"
+mem="${CARGO_SAFE_MEM:-12G}"
+limit="${CARGO_SAFE_TIMEOUT:-3600}"
+jobs="${CARGO_SAFE_JOBS:-${CARGO_BUILD_JOBS:-4}}"
+target="${CARGO_TARGET_DIR:-$HOME/.cache/rs-target/$name}"
+
+cargo_bin="$(command -v cargo || true)"
+if [ -z "$cargo_bin" ] && [ -x "$HOME/.cargo/bin/cargo" ]; then cargo_bin="$HOME/.cargo/bin/cargo"; fi
+[ -n "$cargo_bin" ] || { echo "cargo-safe: cargo が見つかりません" >&2; exit 127; }
+
+envs=(
+  "HOME=$HOME"
+  "PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+  "LANG=C.UTF-8"
+  "CARGO_TARGET_DIR=$target"
+  "CARGO_BUILD_JOBS=$jobs"
+  "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}"
+)
+[ -n "${TERM:-}" ] && envs+=("TERM=$TERM")
+while IFS='=' read -r key _; do
+  case "$key" in
+    RUST_*|RUSTSCRAPLING_*|CARGO_*)
+      case "$key" in CARGO_SAFE_*|CARGO_TARGET_DIR|CARGO_BUILD_JOBS|CARGO_TERM_COLOR) continue ;; esac
+      envs+=("$key=${!key}") ;;
+  esac
+done < <(env)
+# この PC では ~/.local/bin/obscura が PATH にあり、未指定だと「ブラウザなし」を
+# 前提にした試験が落ちる。明示されていなければ渡す。
+if [ -z "${RUSTSCRAPLING_OBSCURA_PATH:-}" ] && [ -x "$HOME/.local/bin/obscura" ]; then
+  envs+=("RUSTSCRAPLING_OBSCURA_PATH=$HOME/.local/bin/obscura")
+fi
+if [ -z "${CARGO_SAFE_NO_SCCACHE:-}" ] && command -v sccache >/dev/null 2>&1; then
+  envs+=("RUSTC_WRAPPER=$(command -v sccache)" "SCCACHE_DIR=${SCCACHE_DIR:-$HOME/.cache/sccache}" "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-30G}")
+fi
+if [ -z "${CARGO_SAFE_NO_MOLD:-}" ] && command -v mold >/dev/null 2>&1; then
+  envs+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold")
+fi
+
+mkdir -p "$target"
+cmd=(nice -n 10 timeout --kill-after=30 "$limit" env -i "${envs[@]}" "$cargo_bin" "$@")
+state="$(systemctl --user is-system-running 2>/dev/null || true)"
+if command -v systemd-run >/dev/null 2>&1 && { [ "$state" = running ] || [ "$state" = degraded ]; }; then
+  exec systemd-run --user --scope --quiet -p MemoryMax="$mem" -p MemorySwapMax=0 "${cmd[@]}"
+fi
+echo "cargo-safe: systemd-run が使えないので、メモリの上限なしで実行します" >&2
+exec "${cmd[@]}"
