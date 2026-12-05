@@ -18,7 +18,10 @@ use crate::{blocked_page, is_challenge, FetchError, FetchErrorKind, FetchRespons
 use encoding_rs::{Encoding, UTF_8};
 use regex::Regex;
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
-use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
+use rustscrapling_extract::{
+    detect_binary_info, extract, extract_pdf_page, is_pdf, BinaryInfo, ExtractOptions,
+    ExtractedPage, PdfError, PdfExtractOptions,
+};
 use rustscrapling_http::HttpResponse;
 use std::sync::OnceLock;
 
@@ -33,9 +36,14 @@ pub struct ContentInput<'a> {
     allow_empty: bool,
 }
 
+#[derive(Debug)]
 pub struct DecodedContent {
     pub source: String,
     pub extracted: Option<ExtractedPage>,
+    /// Populated when the response is a non-text binary (image, archive,
+    /// octet-stream) so callers emit empty text + metadata instead of garbled
+    /// binary output while preserving raw `--out` saving.
+    pub binary: Option<BinaryInfo>,
 }
 
 impl<'a> ContentInput<'a> {
@@ -203,7 +211,7 @@ impl<'a> ContentInput<'a> {
 
     /// The typed reason this response is not a usable page, or `None`.
     pub fn defect(&self) -> Option<FetchError> {
-        self.validate_html_or_body(None).err()
+        self.validate_html_or_body(None, None).err()
     }
 
     fn empty_or_renderable(&self, source: &str) -> FetchError {
@@ -214,7 +222,6 @@ impl<'a> ContentInput<'a> {
         };
         self.failure(kind, "Source has no usable content")
     }
-
     fn login_wall_error(&self, reason: crate::login_wall::LoginWallReason) -> FetchError {
         let message = match reason {
             crate::login_wall::LoginWallReason::LoginUrl => {
@@ -227,7 +234,11 @@ impl<'a> ContentInput<'a> {
         self.failure(FetchErrorKind::LoginRequired, message)
     }
 
-    fn validate_html_or_body(&self, query: Option<&str>) -> Result<DecodedContent, FetchError> {
+    fn validate_html_or_body(
+        &self,
+        query: Option<&str>,
+        pdf_options: Option<PdfExtractOptions>,
+    ) -> Result<DecodedContent, FetchError> {
         if let Some(err) = self.waf_defect() {
             return Err(err);
         }
@@ -239,6 +250,51 @@ impl<'a> ContentInput<'a> {
                 FetchErrorKind::HttpStatus,
                 "Source returned a non-success status",
             ));
+        }
+        if let Some(pdf_options) = pdf_options {
+            if !self.browser_dom() && is_pdf(Some(self.content_type()), self.body) {
+                let page = extract_pdf_page(
+                    self.body,
+                    pdf_options,
+                    ExtractOptions {
+                        page_url: Some(self.url),
+                        query,
+                        content_language: self.header("content-language"),
+                    },
+                )
+                .map_err(|err| self.pdf_failure(err))?;
+                return Ok(DecodedContent {
+                    source: page.text.clone(),
+                    extracted: Some(page),
+                    binary: None,
+                });
+            }
+            if !self.browser_dom() {
+                if let Some(binary) = detect_binary_info(Some(self.content_type()), self.body) {
+                    if self.body.is_empty() {
+                        return Err(self.failure(
+                            FetchErrorKind::Empty,
+                            "Source has no usable content",
+                        ));
+                    }
+                    return Ok(DecodedContent {
+                        source: String::new(),
+                        extracted: None,
+                        binary: Some(binary),
+                    });
+                }
+            }
+        } else if !self.browser_dom()
+            && detect_binary_info(Some(self.content_type()), self.body).is_some()
+        {
+            if self.body.is_empty() {
+                return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
+            }
+            return Ok(DecodedContent {
+                source: String::new(),
+                extracted: None,
+                binary: None,
+            });
         }
         let source = self.decode_source()?;
         if is_challenge(source.as_bytes()) {
@@ -255,6 +311,7 @@ impl<'a> ContentInput<'a> {
             return Ok(DecodedContent {
                 source,
                 extracted: None,
+                binary: None,
             });
         }
         if html {
@@ -287,6 +344,7 @@ impl<'a> ContentInput<'a> {
             return Ok(DecodedContent {
                 source,
                 extracted: Some(page),
+                binary: None,
             });
         }
         if source.trim().is_empty() {
@@ -295,14 +353,65 @@ impl<'a> ContentInput<'a> {
         Ok(DecodedContent {
             source,
             extracted: None,
+            binary: None,
         })
     }
 
     /// Validate the response, decode its source, and extract structured
-    /// markdown for HTML documents (returning typed defects instead of empty
-    /// or refused content).
+    /// markdown for HTML and PDF documents (returning typed defects instead of
+    /// empty, garbled, or refused content).
     pub fn extract(&self, query: Option<&str>) -> Result<DecodedContent, FetchError> {
-        self.validate_html_or_body(query)
+        self.extract_with_pdf_options(query, PdfExtractOptions::default())
+    }
+
+    /// Same as [`Self::extract`] with custom PDF size/page caps.
+    pub fn extract_with_pdf_options(
+        &self,
+        query: Option<&str>,
+        pdf_options: PdfExtractOptions,
+    ) -> Result<DecodedContent, FetchError> {
+        self.validate_html_or_body(query, Some(pdf_options))
+    }
+
+    fn pdf_failure(&self, err: PdfError) -> FetchError {
+        match err {
+            PdfError::Encrypted => FetchError {
+                kind: FetchErrorKind::PdfEncrypted,
+                message: "PDF is encrypted and cannot be extracted without decryption".into(),
+                hint: "Provide an unencrypted PDF or download the raw bytes directly".into(),
+                status: Some(self.status),
+                final_url: None,
+                waf_vendor: None,
+            },
+            PdfError::ImageOnly { page_count } => FetchError {
+                kind: FetchErrorKind::PdfImageOnly,
+                message: format!(
+                    "PDF contains no extractable text ({page_count} page(s); likely scanned or image-only)"
+                ),
+                hint: "Run OCR on the PDF or inspect the source document".into(),
+                status: Some(self.status),
+                final_url: None,
+                waf_vendor: None,
+            },
+            PdfError::TooLarge { size, max_bytes } => FetchError {
+                kind: FetchErrorKind::BodyTooLarge,
+                message: format!(
+                    "PDF size ({size} bytes) exceeds extraction limit ({max_bytes} bytes)"
+                ),
+                hint: "Increase the PDF size cap or download the raw file directly".into(),
+                status: Some(self.status),
+                final_url: None,
+                waf_vendor: None,
+            },
+            PdfError::Invalid(reason) => FetchError {
+                kind: FetchErrorKind::UnsupportedContent,
+                message: format!("PDF extraction failed: {reason}"),
+                hint: "Verify the PDF is valid or inspect the raw response bytes".into(),
+                status: Some(self.status),
+                final_url: None,
+                waf_vendor: None,
+            },
+        }
     }
 
     fn waf_defect(&self) -> Option<FetchError> {

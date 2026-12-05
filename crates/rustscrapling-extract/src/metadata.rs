@@ -22,6 +22,9 @@ pub struct Metadata {
     pub language: Option<String>,
     pub open_graph: BTreeMap<String, String>,
     pub json_ld: Vec<Value>,
+    /// Number of pages when extracted from a paged document such as PDF.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<usize>,
 }
 
 pub(crate) fn extract_metadata(

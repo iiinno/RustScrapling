@@ -14,7 +14,9 @@ use rustscrapling_daemon::{
     DaemonClient, FetchRequest as DaemonFetchRequest, FetchResult as DaemonFetchResult,
     FetchTier as DaemonTier,
 };
-use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
+use rustscrapling_extract::{
+    extract, extract_pdf_page, is_pdf, BinaryInfo, ExtractOptions, ExtractedPage, PdfExtractOptions,
+};
 use rustscrapling_fetch::{
     is_interstitial, ContentInput, DecodedContent, FetchError, FetchErrorKind,
     FetchOptions as FetchPolicy, FetchTier, Fetcher,
@@ -430,13 +432,26 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         ContentInput::from(&response).with_method(method),
         options.query.as_deref(),
     )?;
-    let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    let mut document = response_document(
+        &response,
+        &decoded.source,
+        decoded.extracted.as_ref(),
+        decoded.binary.as_ref(),
+    );
     if !frames.is_empty() {
         document["frames"] = json!(frames);
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
-    emit_output(document, options, decoded.extracted.as_ref())
+    emit_output(
+        document,
+        options,
+        decoded.extracted.as_ref(),
+        decoded
+            .binary
+            .as_ref()
+            .map(|info| (info, response.body.as_slice())),
+    )
 }
 
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
@@ -547,7 +562,12 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         attempts: response.attempts.len().max(1) as u32,
         http3_attempted: false,
     };
-    let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
+    let mut document = response_document(
+        &proxy,
+        &decoded.source,
+        decoded.extracted.as_ref(),
+        decoded.binary.as_ref(),
+    );
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     if !response.frames.is_empty() {
         document["frames"] = json!(response.frames);
@@ -557,7 +577,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env() {
         document["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
     }
-    emit_output(document, options, decoded.extracted.as_ref())
+    emit_output(
+        document,
+        options,
+        decoded.extracted.as_ref(),
+        decoded
+            .binary
+            .as_ref()
+            .map(|info| (info, proxy.body.as_slice())),
+    )
 }
 
 /// Accept a local file (or stdin) without a network round-trip, while
@@ -568,27 +596,77 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         return run_request("GET", target, options);
     }
     let lb = options.limitbreak.resolve()?;
-    let html = if target == "-" {
+    let parsed = if target == "-" {
         use std::io::Read;
-        let mut source = String::new();
+        let mut raw = Vec::new();
         std::io::stdin()
             .take(32 * 1024 * 1024)
-            .read_to_string(&mut source)
-            .map_err(|e| error("io", &e.to_string(), "Provide UTF-8 HTML on stdin"))?;
-        source
+            .read_to_end(&mut raw)
+            .map_err(|e| error("io", &e.to_string(), "Provide UTF-8 HTML or PDF on stdin"))?;
+        if is_pdf(None, &raw) {
+            extract_pdf_page(
+                &raw,
+                PdfExtractOptions::default(),
+                ExtractOptions {
+                    page_url: None,
+                    query: options.query.as_deref(),
+                    content_language: None,
+                },
+            )
+            .map_err(|e| {
+                error(
+                    "unsupported_content",
+                    &e.to_string(),
+                    "Inspect the input PDF",
+                )
+            })?
+        } else {
+            let html = String::from_utf8(raw)
+                .map_err(|e| error("io", &e.to_string(), "Provide UTF-8 HTML on stdin"))?;
+            extract(
+                &html,
+                ExtractOptions {
+                    page_url: None,
+                    query: options.query.as_deref(),
+                    content_language: None,
+                },
+            )
+            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+        }
     } else {
-        std::fs::read_to_string(target)
-            .map_err(|e| error("io", &e.to_string(), "Check the source file"))?
+        let raw = std::fs::read(target)
+            .map_err(|e| error("io", &e.to_string(), "Check the source file"))?;
+        if is_pdf(None, &raw) {
+            extract_pdf_page(
+                &raw,
+                PdfExtractOptions::default(),
+                ExtractOptions {
+                    page_url: None,
+                    query: options.query.as_deref(),
+                    content_language: None,
+                },
+            )
+            .map_err(|e| {
+                error(
+                    "unsupported_content",
+                    &e.to_string(),
+                    "Inspect the input PDF",
+                )
+            })?
+        } else {
+            let html = String::from_utf8(raw)
+                .map_err(|e| error("io", &e.to_string(), "Check the source file encoding"))?;
+            extract(
+                &html,
+                ExtractOptions {
+                    page_url: None,
+                    query: options.query.as_deref(),
+                    content_language: None,
+                },
+            )
+            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+        }
     };
-    let parsed = extract(
-        &html,
-        ExtractOptions {
-            page_url: None,
-            query: options.query.as_deref(),
-            content_language: None,
-        },
-    )
-    .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?;
     let document = json!({
         "schema_version": 1,
         "url": target,
@@ -603,24 +681,36 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "content": {"html":parsed.html,"text":parsed.text,"markdown":parsed.markdown},
         "truncated": false,
     });
-    emit_output(document, options, Some(&parsed))
+    emit_output(document, options, Some(&parsed), None)
 }
 
 fn response_document(
     response: &rustscrapling_http::HttpResponse,
     decoded: &str,
     extracted: Option<&ExtractedPage>,
+    binary: Option<&BinaryInfo>,
 ) -> Value {
-    let content = extracted
-        .map(|page| {
-            json!({
-                "text": page.text, "markdown": page.markdown, "html": page.html,
+    let content = if binary.is_some() {
+        json!({ "text": "", "markdown": "", "html": "" })
+    } else {
+        extracted
+            .map(|page| {
+                json!({
+                    "text": page.text, "markdown": page.markdown, "html": page.html,
+                })
             })
+            .unwrap_or_else(|| json!({ "text": decoded, "markdown": decoded, "html": decoded }))
+    };
+    let metadata = if let Some(info) = binary {
+        json!({
+            "content_type": info.content_type,
+            "bytes": info.bytes,
         })
-        .unwrap_or_else(|| json!({ "text": decoded, "markdown": decoded, "html": decoded }));
-    let metadata = extracted
-        .map(|page| json!(page.metadata))
-        .unwrap_or_else(|| json!({}));
+    } else {
+        extracted
+            .map(|page| json!(page.metadata))
+            .unwrap_or_else(|| json!({}))
+    };
     let extraction = extracted
         .map(|page| json!(page.stats))
         .unwrap_or_else(|| json!(null));
@@ -674,7 +764,24 @@ fn emit_output(
     mut document: Value,
     options: &RequestOptions,
     extracted: Option<&ExtractedPage>,
+    binary: Option<(&BinaryInfo, &[u8])>,
 ) -> Result<(), String> {
+    if let (Some(path), Some((info, raw_bytes))) = (&options.out, binary) {
+        std::fs::write(path, raw_bytes)
+            .map_err(|err| error("io", &err.to_string(), "Check --out permissions and path"))?;
+        println!(
+            "{}",
+            json!({
+                "schema_version": 1,
+                "saved_to": path.to_string_lossy(),
+                "content_type": info.content_type,
+                "bytes": info.bytes,
+                "chars": 0,
+                "headings": []
+            })
+        );
+        return Ok(());
+    }
     let full = format_document(&document, options.format)?;
     if let Some(path) = &options.out {
         std::fs::write(path, &full)
