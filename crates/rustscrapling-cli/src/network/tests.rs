@@ -140,3 +140,19 @@ fn fingerprint_cli_overrides_disable_daemon_and_take_precedence() {
     let tz_only = Wrapper::parse_from(["test", "--timezone", "UTC"]);
     assert!(!daemon_compatible(&tz_only.opts));
 }
+
+#[test]
+fn paragraphs_are_trimmed_to_the_same_budget_as_content() {
+    let paragraphs: Vec<Value> = (0..1000)
+        .map(|i| json!({"text": format!("line {i}"), "score": 0.0}))
+        .collect();
+    let mut doc = json!({"schema_version":1,"paragraphs":paragraphs,"content":{"text":"a","markdown":"a","html":"a"},"truncated":false});
+    let originals = vec!["a".into(), "a".into(), "a".into()];
+    shrink_contents(&mut doc, &originals, 200);
+    let kept = doc["paragraphs"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept.len() < 1000, "kept {}", kept.len());
+    assert_eq!(kept[0]["text"], "line 0");
+    let serialized: usize = kept.iter().map(|p| p.to_string().chars().count() + 1).sum();
+    assert!(serialized <= 200, "{serialized}");
+    assert_eq!(doc["truncated"], true);
+}

@@ -191,9 +191,18 @@ impl Exclusions {
             }
         }
 
-        let mut summary = RemovedChromeSummary::default();
+        // Candidates are collected first and committed together: a page whose
+        // "chrome" would be most of its text (a portal of link boxes, a feed of
+        // cards with buttons, a landing page that is one signup box) has no
+        // other body to keep, so nothing is removed there.
+        let mut candidates: Vec<(NodeId, String)> = Vec::new();
+        let mut candidate_chars = 0usize;
+        let mut covered_until: Option<usize> = None;
         for (idx, &id) in order.iter().enumerate() {
             if id == root || self.contains(id) || has_excluded_ancestor(dom, self, id, root) {
+                continue;
+            }
+            if covered_until.is_some_and(|end| idx <= end) {
                 continue;
             }
             let node = dom.node(id);
@@ -279,14 +288,22 @@ impl Exclusions {
             }
 
             if score >= 4 {
-                self.0[id as usize] = true;
-                summary.removed_blocks += 1;
-                summary
-                    .reasons
-                    .push(format!("{tag}: {} (score={score})", reasons.join(", ")));
+                candidate_chars += m.visible_chars;
+                covered_until = Some(m.subtree_end);
+                candidates.push((id, format!("{tag}: {} (score={score})", reasons.join(", "))));
             }
         }
 
+        let root_m = metrics[root as usize];
+        if root_m.long_prose_paragraphs == 0 && candidate_chars * 2 >= root_m.visible_chars {
+            return RemovedChromeSummary::default();
+        }
+        let mut summary = RemovedChromeSummary::default();
+        for (id, reason) in candidates {
+            self.0[id as usize] = true;
+            summary.removed_blocks += 1;
+            summary.reasons.push(reason);
+        }
         summary
     }
 }
