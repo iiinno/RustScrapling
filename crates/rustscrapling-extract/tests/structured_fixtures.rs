@@ -207,15 +207,16 @@ fn opt_in_preserves_rendered_dom_body_when_dom_already_has_content() {
 fn github_blob_embedded_raw_lines_extracted_with_safe_fence() {
     let html = r#"<!doctype html><html><head><title>main.rs</title></head><body>
     <main><h1>axum/examples/graceful-shutdown/src/main.rs</h1><span>76 lines</span></main>
+    <script type="application/json" data-target="react-app.embeddedData">{"payload":{"other":true}}</script>
     <script type="application/json" data-target="react-app.embeddedData">
-    {"payload":{"codeViewBlobLayoutRoute":{"StyledBlob":{"language":"Rust","rawLines":[
+    {"payload":{"codeViewBlobLayoutRoute.StyledBlob":{"language":"Rust","rawLines":[
       "//! ```not_rust",
       "//! cargo run",
       "//! ```",
       "async fn main() {",
       "    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await.unwrap();",
       "}"
-    ]}}}}
+    ]}}}
     </script></body></html>"#;
     let page = rustscrapling_extract::extract(
         html,

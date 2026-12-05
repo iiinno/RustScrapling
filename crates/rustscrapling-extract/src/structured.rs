@@ -227,17 +227,29 @@ pub(crate) fn extract_github_blob_code(
         let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
             continue;
         };
-        let payload = val.get("payload")?;
-        let blob = payload
-            .pointer("/codeViewBlobLayoutRoute/StyledBlob")
-            .or_else(|| payload.get("blob"))?;
-        let lines = blob.get("rawLines").and_then(Value::as_array)?;
+        let Some(payload) = val.get("payload") else {
+            continue;
+        };
+        let Some(blob) = payload
+            .get("codeViewBlobLayoutRoute.StyledBlob")
+            .or_else(|| payload.pointer("/codeViewBlobLayoutRoute/StyledBlob"))
+            .or_else(|| payload.get("blob"))
+        else {
+            continue;
+        };
+        let Some(lines) = blob.get("rawLines").and_then(Value::as_array) else {
+            continue;
+        };
         if lines.is_empty() {
             continue;
         }
         let mut out = String::new();
+        let mut all_strings = true;
         for (i, line) in lines.iter().enumerate() {
-            let s = line.as_str()?;
+            let Some(s) = line.as_str() else {
+                all_strings = false;
+                break;
+            };
             if out.len().saturating_add(s.len()).saturating_add(1) > MAX_STRUCTURED_BLOB_BYTES {
                 return None;
             }
@@ -246,7 +258,7 @@ pub(crate) fn extract_github_blob_code(
             }
             out.push_str(s);
         }
-        if non_whitespace_chars(&out) == 0 {
+        if !all_strings || non_whitespace_chars(&out) == 0 {
             continue;
         }
         let lang = blob
