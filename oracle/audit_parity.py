@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 
 from inventory_upstream import UPSTREAM_SHA
-from rust_api_index import index_rust_functions, same_name_candidates
+from rust_api_index import candidate_label, index_rust_functions, same_name_candidates
 
 
 CLASS_CRATE = {
@@ -378,7 +378,7 @@ def markdown(report: dict) -> str:
         lines.append(f"| `{row['id']}` | `{row['source']}:{row['line']}` | {row['static_options_count']} | {decorators} | 未検証 |")
     lines += ["", "## 4. 公開クラスのメソッド別追跡", "", "| 上流API | ソース | 対応クレート候補 | Rustの同名候補 | 実動テスト |", "| --- | --- | --- | --- | --- |"]
     for row in methods:
-        candidate = ", ".join(f"`{c['source']}:{c['line']}`" for c in row['same_name_candidates'][:3]) or "—"
+        candidate = ", ".join(f"`{candidate_label(c)}`" for c in row['same_name_candidates'][:3]) or "—"
         if len(row['same_name_candidates']) > 3:
             candidate += " (ほか)"
         lines.append(f"| `{row['id']}` | `{row['source']}:{row['line']}` | `{row['rust_crate_candidate'] or '未分類'}` | {candidate} | 未検証 |")
