@@ -1431,6 +1431,7 @@ mod cloudflare_prewarm_state_tests {
             .into_bytes(),
             tier,
             protocol: protocol.map(str::to_owned),
+            actions: Vec::new(),
         }
     }
 

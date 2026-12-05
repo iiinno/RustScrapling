@@ -141,6 +141,7 @@ impl BrowserBackend for Browser {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })
@@ -330,6 +331,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         protocol: None,
         attempts: Vec::new(),
         source: None,
+        actions: Vec::new(),
         clearance: None,
         frames: Vec::new(),
     };

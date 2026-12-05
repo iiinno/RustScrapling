@@ -712,6 +712,7 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         protocol: None,
         attempts: Vec::new(),
         source: None,
+        actions: Vec::new(),
         clearance: None,
         frames: Vec::new(),
     };

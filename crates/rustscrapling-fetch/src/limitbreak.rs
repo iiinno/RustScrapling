@@ -1097,6 +1097,9 @@ mod tests {
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::new(),
                 alternates: Vec::new(),
+                consent_selectors: Vec::new(),
+                expand_selectors: Vec::new(),
+                scroll: None,
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1107,6 +1110,9 @@ mod tests {
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::new(),
                 alternates: Vec::new(),
+                consent_selectors: Vec::new(),
+                expand_selectors: Vec::new(),
+                scroll: None,
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1117,6 +1123,9 @@ mod tests {
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::new(),
                 alternates: Vec::new(),
+                consent_selectors: Vec::new(),
+                expand_selectors: Vec::new(),
+                scroll: None,
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1127,6 +1136,9 @@ mod tests {
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::from([("title".into(), "h1".into())]),
                 alternates: Vec::new(),
+                consent_selectors: Vec::new(),
+                expand_selectors: Vec::new(),
+                scroll: None,
             },
         ])
         .unwrap();
@@ -1186,6 +1198,9 @@ mod tests {
             headers: BTreeMap::new(),
             extract_selectors: BTreeMap::from([("x".into(), "[[[invalid".into())]),
             alternates: Vec::new(),
+            consent_selectors: Vec::new(),
+            expand_selectors: Vec::new(),
+            scroll: None,
         };
         assert!(extract_playbook_selectors(&bad, html).is_err());
     }

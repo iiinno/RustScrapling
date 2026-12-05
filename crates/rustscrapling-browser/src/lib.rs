@@ -15,6 +15,7 @@ mod keys;
 mod net_guard;
 pub mod network;
 mod options;
+pub mod pre_extract;
 pub mod proxy;
 pub mod sandbox;
 mod settings;
@@ -39,6 +40,10 @@ pub use network::{
 pub use options::{
     parse_additional_args, AdditionalArgs, AdditionalArgsError, Geolocation,
     SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
+};
+pub use pre_extract::{
+    PerformedAction, PerformedActionKind, PreExtractOptions, DEFAULT_MAX_EXPAND_CLICKS,
+    DEFAULT_MAX_SCROLL_STEPS,
 };
 pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
 pub use sandbox::{
@@ -209,6 +214,9 @@ pub struct BrowserGetOptions {
     /// Opt-in WAF-safe resource and tracker filter for this navigation.
     /// Defaults to disabled to preserve upstream parity.
     pub resource_filter: SmartResourceFilter,
+    /// Bounded pre-extraction interaction pass (consent banner dismissal,
+    /// in-page prose expand buttons, and lazy-load scrolling; #133).
+    pub pre_extract: PreExtractOptions,
 }
 
 /// Upstream's post-load waits, applied on the page that was navigated.
@@ -255,6 +263,7 @@ impl Default for BrowserGetOptions {
             max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
             wait: PageWait::default(),
             resource_filter: SmartResourceFilter::default(),
+            pre_extract: PreExtractOptions::default(),
         }
     }
 }
@@ -275,6 +284,9 @@ pub struct BrowserResponse {
     pub headers: BTreeMap<String, String>,
     pub blocked: Option<BlockKind>,
     pub network: Vec<NetworkRecord>,
+    /// Pre-extraction interactions performed before DOM capture (#133).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PerformedAction>,
 }
 
 /// Last observed top-level document response from CDP network events, retained
@@ -1175,6 +1187,11 @@ impl BrowserClient {
             solved = waf::solve_waf_challenge(tab, vendor, strategy, timeout_ms).await?;
         }
         wait_after_load(tab, &options.wait, solved).await?;
+        let actions = if options.pre_extract.enabled {
+            pre_extract::run_pre_extract(tab, &options.pre_extract).await
+        } else {
+            Vec::new()
+        };
         let body = tab.source().await?;
         if solve_waf.is_some() {
             if let Some(still_waf) = waf::detect_waf_body(&body) {
@@ -1215,6 +1232,7 @@ impl BrowserClient {
             headers,
             blocked,
             network,
+            actions,
         })
     }
 

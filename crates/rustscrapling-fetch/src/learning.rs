@@ -1774,6 +1774,7 @@ mod tests {
             protocol: Some("HTTP/2".into()),
             attempts: Vec::new(),
             source: None,
+            actions: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         };

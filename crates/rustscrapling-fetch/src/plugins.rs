@@ -62,6 +62,16 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaybookScrollSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlaybookSpec {
     #[serde(alias = "schema_version")]
@@ -78,6 +88,15 @@ pub struct PlaybookSpec {
     pub extract_selectors: BTreeMap<String, String>,
     #[serde(default)]
     pub alternates: Vec<crate::playbook::AlternateRule>,
+    /// Custom CSS selectors for rejecting/dismissing consent banners (#133).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consent_selectors: Vec<String>,
+    /// Custom CSS selectors for safe in-page prose expand buttons (#133).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expand_selectors: Vec<String>,
+    /// Optional custom lazy-load scroll settings for this domain (#133).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<PlaybookScrollSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -484,5 +503,26 @@ mod tests {
         let error = PluginRegistry::load_from_dir(&dir).unwrap_err();
         assert!(error.contains("bad.plugin.json"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playbook_supports_optional_pre_extract_selectors() {
+        let pb: PlaybookSpec = serde_json::from_str(
+            r##"{
+                "contract_version": 1,
+                "id": "custom-news",
+                "domain_pattern": "*.news.example",
+                "consent_selectors": ["#custom-reject"],
+                "expand_selectors": ["button.show-full-story"],
+                "scroll": {"selector": ".article-feed", "max_steps": 3, "settle_ms": 100}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(pb.consent_selectors, vec!["#custom-reject"]);
+        assert_eq!(pb.expand_selectors, vec!["button.show-full-story"]);
+        let scroll = pb.scroll.expect("scroll config");
+        assert_eq!(scroll.selector.as_deref(), Some(".article-feed"));
+        assert_eq!(scroll.max_steps, Some(3));
+        assert_eq!(scroll.settle_ms, Some(100));
     }
 }

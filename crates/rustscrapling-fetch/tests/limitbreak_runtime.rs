@@ -44,6 +44,7 @@ impl BrowserBackend for MockBrowser {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })

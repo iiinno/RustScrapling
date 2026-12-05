@@ -163,6 +163,7 @@ impl BrowserBackend for CountingBrowser {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })
