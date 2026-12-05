@@ -313,3 +313,44 @@ fn a_layout_grid_named_after_its_sidebar_keeps_the_article() {
         "the sidebar leaked"
     );
 }
+
+/// A page whose only body is link boxes, feed cards or a signup box keeps that
+/// body: the unmarked-chrome filter must not empty it (regression of #142).
+#[test]
+fn chrome_filter_keeps_body_when_chrome_would_be_most_of_the_page() {
+    for (name, source, expected) in [
+        (
+            "portal",
+            include_str!("fixtures/chrome_guard_portal.html"),
+            &["年金生活者支援給付金のお知らせ", "毎月勤労統計調査"][..],
+        ),
+        (
+            "feed",
+            include_str!("fixtures/chrome_guard_feed.html"),
+            &[
+                "Ownership in Rust explained with diagrams",
+                "Running SQLite at scale on a single box",
+            ][..],
+        ),
+        (
+            "landing",
+            include_str!("fixtures/chrome_guard_landing.html"),
+            &["Where independent creators publish"][..],
+        ),
+    ] {
+        let output = extract(source, ExtractOptions::default()).unwrap();
+        for snippet in expected {
+            assert!(
+                output.text.contains(snippet) && output.markdown.contains(snippet),
+                "{name}: missing {snippet}\ntext:\n{}\nstats: {:?}",
+                output.text,
+                output.stats
+            );
+        }
+        assert_eq!(
+            output.stats.removed_chrome_blocks, 0,
+            "{name}: {:?}",
+            output.stats
+        );
+    }
+}
