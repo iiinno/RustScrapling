@@ -1171,10 +1171,11 @@ fn daemon_ipc_operations_and_restart_are_typed() {
     assert_eq!(json_ok(&posted)["status"], 200);
 
     // The browser tier through the daemon: without a per-request browser
-    // option the daemon owns the browser (`RUSTSCRAPLING_OBSCURA_PATH` in CI).
+    // option the daemon owns the browser (`RUSTSCRAPLING_OBSCURA_PATH` in CI,
+    // or a system Chrome/Obscura binary if installed on the host).
     let page = origin.url("/daemon-browser-tier");
     let fetched = run_cli(&["fetch", &page], &state);
-    if std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH").is_some() {
+    if std::env::var_os("RUSTSCRAPLING_OBSCURA_PATH").is_some() || fetched.status.success() {
         let fetched = json_ok(&fetched);
         assert_eq!(fetched["tier"], "browser", "{fetched}");
         assert_eq!(fetched["status"], 200, "{fetched}");
