@@ -273,17 +273,11 @@ async fn serve(
     // The daemon serves overlapping requests: three browsers per engine run
     // them in parallel instead of in a queue (#41).
     crate::browser_adapter::set_default_pool_size(DAEMON_BROWSER_POOL);
-    let browser_lane = BrowserLane::open_with_options(
-        None,
-        None,
-        None,
-        None,
-        None,
-        rustscrapling_browser::PageWait::default(),
-        rustscrapling_browser::chrome_no_sandbox_from_env(),
-        rustscrapling_browser::PreExtractOptions::default(),
-        lb.clone(),
-    );
+    let browser_lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
+        chrome_no_sandbox: rustscrapling_browser::chrome_no_sandbox_from_env(),
+        limitbreak: lb.clone(),
+        ..Default::default()
+    });
     if let Some(browser) = &browser_lane {
         fetcher = fetcher.with_browser(browser.backend());
     }
