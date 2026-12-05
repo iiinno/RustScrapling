@@ -72,14 +72,23 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn cli(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
-        .args(args)
+fn cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustscrapling"));
+    cmd.args(args)
         .env_remove("RUSTXNG_ENDPOINT")
         .env_remove("RUSTSCRAPLING_SEARCH_PROVIDER_URL")
         .env_remove("RUSTSCRAPLING_SEARCH_PROVIDER_CMD")
-        .output()
-        .unwrap()
+        .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL")
+        .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL")
+        .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn cli(args: &[&str]) -> std::process::Output {
+    cli_with_env(args, &[])
 }
 
 #[test]
@@ -165,4 +174,182 @@ fn research_with_nothing_citable_fails_and_says_why() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("research_skipped"), "{stderr}");
     assert!(stderr.contains("no page yielded citable text"), "{stderr}");
+}
+
+fn serve_search_and_article() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let article = b"<html><head><title>Local Article</title></head><body><article><p>Built-in keyless search retrieved this citable paragraph cleanly.</p></article></body></html>".to_vec();
+    let mojeek_html = format!(
+        r#"<html><body><ul class="results-standard"><li><a class="title" href="{base}/article">Local Article</a><p class="s">Keyless snippet.</p></li></ul></body></html>"#
+    )
+    .into_bytes();
+    let provider_json =
+        format!(r#"{{"results":[{{"url":"{base}/article","title":"From Provider"}}]}}"#)
+            .into_bytes();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) <= 2 {
+                    break;
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("/");
+            let (status, content_type, body): (&str, &str, &[u8]) = if path.starts_with("/ddg") {
+                (
+                    "403 Forbidden",
+                    "text/html",
+                    b"<html><body>Access Denied</body></html>",
+                )
+            } else if path.starts_with("/mojeek") {
+                ("200 OK", "text/html; charset=utf-8", &mojeek_html)
+            } else if path.starts_with("/bing-empty") {
+                (
+                    "200 OK",
+                    "text/html",
+                    b"<html><body><ol id=\"b_results\"></ol></body></html>",
+                )
+            } else if path.starts_with("/provider") {
+                ("200 OK", "application/json", &provider_json)
+            } else if path.starts_with("/article") {
+                ("200 OK", "text/html; charset=utf-8", &article)
+            } else {
+                ("404 Not Found", "text/html", b"missing")
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.read(&mut [0u8; 1]);
+        }
+    });
+    base
+}
+
+#[test]
+fn research_builtin_search_falls_back_and_records_summary_metadata() {
+    let base = serve_search_and_article();
+    let ddg = format!("{base}/ddg");
+    let mojeek = format!("{base}/mojeek");
+    let bing = format!("{base}/bing-empty");
+
+    let out = cli_with_env(
+        &[
+            "research",
+            "keyless search",
+            "--search-engine",
+            "auto",
+            "--tier",
+            "http",
+            "--direct",
+            "--format",
+            "jsonl",
+        ],
+        &[
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL", &ddg),
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL", &mojeek),
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL", &bing),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("Built-in keyless search retrieved this citable paragraph cleanly."),
+        "{stdout}"
+    );
+
+    let summary = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["event"] == "research_summary")
+        .expect("research_summary event on stderr");
+    assert_eq!(summary["search"]["engine"], "mojeek");
+    let attempts = summary["search"]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["engine"], "ddg");
+    assert_eq!(attempts[0]["outcome"], "blocked");
+    assert_eq!(attempts[1]["engine"], "mojeek");
+    assert_eq!(attempts[1]["outcome"], "ok");
+}
+
+#[test]
+fn research_builtin_search_all_fail_returns_error_with_reasons() {
+    let base = serve_search_and_article();
+    let ddg = format!("{base}/ddg");
+    let mojeek = format!("{base}/missing");
+    let bing = format!("{base}/bing-empty");
+
+    let out = cli_with_env(
+        &["research", "keyless search", "--tier", "http", "--direct"],
+        &[
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL", &ddg),
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL", &mojeek),
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL", &bing),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("all built-in search engines failed"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("ddg (blocked:"), "{stderr}");
+    assert!(
+        stderr.contains("mojeek (http_status: HTTP 404)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("bing (empty_results:"), "{stderr}");
+}
+
+#[test]
+fn research_provider_url_takes_priority_over_builtin_search() {
+    let base = serve_search_and_article();
+    let provider = format!("{base}/provider");
+    // Point all built-in engines to failing endpoints to prove they are not used.
+    let ddg = format!("{base}/ddg");
+    let mojeek = format!("{base}/missing");
+    let bing = format!("{base}/bing-empty");
+
+    let out = cli_with_env(
+        &[
+            "research",
+            "provider priority",
+            "--provider-url",
+            &provider,
+            "--tier",
+            "http",
+            "--direct",
+            "--format",
+            "jsonl",
+        ],
+        &[
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL", &ddg),
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL", &mojeek),
+            ("RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL", &bing),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("Built-in keyless search retrieved this citable paragraph cleanly."),
+        "{stdout}"
+    );
+    let summary = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["event"] == "research_summary")
+        .expect("research_summary event on stderr");
+    assert_eq!(summary["search"]["engine"], "provider_url");
+    assert_eq!(summary["search"]["attempts"].as_array().unwrap().len(), 1);
 }
