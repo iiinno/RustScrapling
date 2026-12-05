@@ -1375,62 +1375,61 @@ impl ToUnicodeCMap {
 
         while let Some(token) = tokens.next() {
             match token {
-                "beginbfchar" => loop {
-                    let Some(src) = tokens.next().filter(|&t| t != "endbfchar") else {
-                        break;
-                    };
-                    let Some(dst) = tokens.next() else {
-                        break;
-                    };
-                    if let (Some(src_bytes), Some(dst_bytes)) =
-                        (parse_cmap_hex(src), parse_cmap_hex(dst))
-                    {
-                        charge(dst_bytes.len() + ENTRY_OVERHEAD_BYTES)?;
-                        cmap.insert(&src_bytes, decode_utf16be(&dst_bytes));
-                    }
-                },
-                "beginbfrange" => loop {
-                    let Some(start_tok) = tokens.next().filter(|&t| t != "endbfrange") else {
-                        break;
-                    };
-                    let (Some(end_tok), Some(dst_tok)) = (tokens.next(), tokens.next()) else {
-                        break;
-                    };
-                    let range = parse_cmap_hex(start_tok).zip(parse_cmap_hex(end_tok));
-                    if dst_tok == "[" {
-                        // Array destination: `<start> <end> [<d1> <d2> ...]`
-                        let mut code = range.as_ref().map(|(s, _)| bytes_to_u32(s));
-                        for item in tokens.by_ref().take_while(|&t| t != "]") {
-                            let (Some(current), Some((start_b, end_b))) = (code, range.as_ref())
-                            else {
-                                continue;
-                            };
-                            if current > bytes_to_u32(end_b) {
-                                continue;
-                            }
-                            if let Some(db) = parse_cmap_hex(item) {
-                                charge(db.len() + ENTRY_OVERHEAD_BYTES)?;
-                                cmap.insert_code(start_b.len(), current, decode_utf16be(&db));
-                            }
-                            code = Some(current.saturating_add(1));
-                        }
-                    } else if let (Some((start_b, end_b)), Some(mut dst_b)) =
-                        (range, parse_cmap_hex(dst_tok))
-                    {
-                        // Scalar destination: increment last code unit for each step
-                        let start_code = bytes_to_u32(&start_b);
-                        let count = bytes_to_u32(&end_b).saturating_sub(start_code).min(65535);
-                        for offset in 0..=count {
-                            charge(dst_b.len() + ENTRY_OVERHEAD_BYTES)?;
-                            cmap.insert_code(
-                                start_b.len(),
-                                start_code + offset,
-                                decode_utf16be(&dst_b),
-                            );
-                            increment_be_bytes(&mut dst_b);
+                "beginbfchar" => {
+                    while let Some(src) = tokens.next().filter(|&t| t != "endbfchar") {
+                        let Some(dst) = tokens.next() else {
+                            break;
+                        };
+                        if let (Some(src_bytes), Some(dst_bytes)) =
+                            (parse_cmap_hex(src), parse_cmap_hex(dst))
+                        {
+                            charge(dst_bytes.len() + ENTRY_OVERHEAD_BYTES)?;
+                            cmap.insert(&src_bytes, decode_utf16be(&dst_bytes));
                         }
                     }
-                },
+                }
+                "beginbfrange" => {
+                    while let Some(start_tok) = tokens.next().filter(|&t| t != "endbfrange") {
+                        let (Some(end_tok), Some(dst_tok)) = (tokens.next(), tokens.next()) else {
+                            break;
+                        };
+                        let range = parse_cmap_hex(start_tok).zip(parse_cmap_hex(end_tok));
+                        if dst_tok == "[" {
+                            // Array destination: `<start> <end> [<d1> <d2> ...]`
+                            let mut code = range.as_ref().map(|(s, _)| bytes_to_u32(s));
+                            for item in tokens.by_ref().take_while(|&t| t != "]") {
+                                let (Some(current), Some((start_b, end_b))) =
+                                    (code, range.as_ref())
+                                else {
+                                    continue;
+                                };
+                                if current > bytes_to_u32(end_b) {
+                                    continue;
+                                }
+                                if let Some(db) = parse_cmap_hex(item) {
+                                    charge(db.len() + ENTRY_OVERHEAD_BYTES)?;
+                                    cmap.insert_code(start_b.len(), current, decode_utf16be(&db));
+                                }
+                                code = Some(current.saturating_add(1));
+                            }
+                        } else if let (Some((start_b, end_b)), Some(mut dst_b)) =
+                            (range, parse_cmap_hex(dst_tok))
+                        {
+                            // Scalar destination: increment last code unit for each step
+                            let start_code = bytes_to_u32(&start_b);
+                            let count = bytes_to_u32(&end_b).saturating_sub(start_code).min(65535);
+                            for offset in 0..=count {
+                                charge(dst_b.len() + ENTRY_OVERHEAD_BYTES)?;
+                                cmap.insert_code(
+                                    start_b.len(),
+                                    start_code + offset,
+                                    decode_utf16be(&dst_b),
+                                );
+                                increment_be_bytes(&mut dst_b);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }

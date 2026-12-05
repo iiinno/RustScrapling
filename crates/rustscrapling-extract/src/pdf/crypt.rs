@@ -241,9 +241,8 @@ fn aes_cbc_decrypt(key: &[u8], data: &[u8]) -> Vec<u8> {
 fn cbc_decrypt<C: BlockDecrypt>(cipher: &C, iv: &[u8], buf: &mut [u8]) {
     let mut prev = [0u8; 16];
     prev.copy_from_slice(&iv[..16]);
-    for block in buf.chunks_exact_mut(16) {
-        let mut stored = [0u8; 16];
-        stored.copy_from_slice(block);
+    for block in buf.as_chunks_mut::<16>().0 {
+        let stored = *block;
         cipher.decrypt_block(GenericArray::from_mut_slice(block));
         for (byte, p) in block.iter_mut().zip(prev) {
             *byte ^= p;
@@ -255,12 +254,12 @@ fn cbc_decrypt<C: BlockDecrypt>(cipher: &C, iv: &[u8], buf: &mut [u8]) {
 fn cbc_encrypt<C: BlockEncrypt>(cipher: &C, iv: &[u8], buf: &mut [u8]) {
     let mut prev = [0u8; 16];
     prev.copy_from_slice(&iv[..16]);
-    for block in buf.chunks_exact_mut(16) {
+    for block in buf.as_chunks_mut::<16>().0 {
         for (byte, p) in block.iter_mut().zip(prev) {
             *byte ^= p;
         }
         cipher.encrypt_block(GenericArray::from_mut_slice(block));
-        prev.copy_from_slice(block);
+        prev = *block;
     }
 }
 
