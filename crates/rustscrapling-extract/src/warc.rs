@@ -289,16 +289,20 @@ pub fn append_warc_response(path: &Path, record: &WarcRecord) -> Result<(), Stri
 /// Read all WARC/1.1 `response` records from `path` (transparently handles `.warc.gz`).
 pub fn read_warc_responses(path: &Path) -> Result<Vec<WarcRecord>, String> {
     let file = File::open(path).map_err(|e| format!("opening WARC {}: {e}", path.display()))?;
-    let mut buf = Vec::new();
-    if is_gzip_path(path) {
+    let buf = if is_gzip_path(path) {
+        let mut buf = Vec::new();
         let mut gz = MultiGzDecoder::new(BufReader::new(file));
         gz.read_to_end(&mut buf)
             .map_err(|e| format!("decompressing WARC {}: {e}", path.display()))?;
+        buf
     } else {
+        let capacity = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut buf = Vec::with_capacity(capacity);
         BufReader::new(file)
             .read_to_end(&mut buf)
             .map_err(|e| format!("reading WARC {}: {e}", path.display()))?;
-    }
+        buf
+    };
 
     let mut records = Vec::new();
     let mut pos = 0usize;
@@ -326,21 +330,24 @@ pub fn read_warc_responses(path: &Path) -> Result<Vec<WarcRecord>, String> {
 
         for line in hdr_str.lines().skip(1) {
             if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
+                let key = k.trim();
                 let val = v.trim();
-                match key.as_str() {
-                    "warc-type" => warc_type = val.to_string(),
-                    "warc-record-id" => record_id = val.to_string(),
-                    "warc-target-uri" => target_uri = val.to_string(),
-                    "warc-date" => warc_date = val.to_string(),
-                    "warc-block-digest" => block_digest = Some(val.to_string()),
-                    "warc-payload-digest" => payload_digest = Some(val.to_string()),
-                    "content-length" => {
-                        content_len = val
-                            .parse::<usize>()
-                            .map_err(|e| format!("invalid WARC Content-Length: {e}"))?;
-                    }
-                    _ => {}
+                if key.eq_ignore_ascii_case("warc-type") {
+                    warc_type = val.to_string();
+                } else if key.eq_ignore_ascii_case("warc-record-id") {
+                    record_id = val.to_string();
+                } else if key.eq_ignore_ascii_case("warc-target-uri") {
+                    target_uri = val.to_string();
+                } else if key.eq_ignore_ascii_case("warc-date") {
+                    warc_date = val.to_string();
+                } else if key.eq_ignore_ascii_case("warc-block-digest") {
+                    block_digest = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("warc-payload-digest") {
+                    payload_digest = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    content_len = val
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid WARC Content-Length: {e}"))?;
                 }
             }
         }
@@ -405,7 +412,8 @@ fn parse_http_payload(payload: &[u8]) -> (u16, Vec<(String, String)>, u64, Vec<u
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(200);
-    let mut headers = Vec::new();
+    let header_lines_est = payload[..split].iter().filter(|&&b| b == b'\n').count();
+    let mut headers = Vec::with_capacity(header_lines_est);
     let mut fetched_at = 0u64;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {

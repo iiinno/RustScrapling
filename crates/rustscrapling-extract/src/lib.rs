@@ -151,6 +151,20 @@ const LOW_RETENTION_MIN_REGION_CHARS: usize = 600;
 /// an `<article>`), fall back to the full `<main>` or `<body>` region.
 const LOW_RETENTION_THRESHOLD: f64 = 0.15;
 
+fn has_named_content_token(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            token.eq_ignore_ascii_case("article")
+                || token.eq_ignore_ascii_case("content")
+                || token.eq_ignore_ascii_case("entry")
+                || token.eq_ignore_ascii_case("story")
+                || token.eq_ignore_ascii_case("post")
+                || token.eq_ignore_ascii_case("main")
+                || token.eq_ignore_ascii_case("body")
+        })
+}
+
 fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSelection {
     // Compute text, hyperlink and paragraph statistics once. Rewalking every
     // candidate would grow quadratically on large category/listing pages.
@@ -202,19 +216,8 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
             continue;
         }
         let density = metrics.link_chars as f64 / len.max(1) as f64;
-        let identifiers = format!(
-            "{} {}",
-            dom.attr(id, "id").unwrap_or_default(),
-            dom.attr(id, "class").unwrap_or_default()
-        );
-        let named_content = identifiers
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|token| {
-                matches!(
-                    token.to_ascii_lowercase().as_str(),
-                    "article" | "content" | "entry" | "story" | "post" | "main" | "body"
-                )
-            });
+        let named_content = dom.attr(id, "id").is_some_and(has_named_content_token)
+            || dom.attr(id, "class").is_some_and(has_named_content_token);
         let structural_bonus = match node.tag.as_ref() {
             "article" => 440.0,
             "main" => 350.0,

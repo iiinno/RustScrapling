@@ -124,16 +124,13 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool) -> bool {
         return true;
     }
     if dom.attr(id, "role").is_some_and(|role| {
-        matches!(
-            role.to_ascii_lowercase().as_str(),
-            "navigation"
-                | "banner"
-                | "contentinfo"
-                | "complementary"
-                | "search"
-                | "dialog"
-                | "alertdialog"
-        )
+        role.eq_ignore_ascii_case("navigation")
+            || role.eq_ignore_ascii_case("banner")
+            || role.eq_ignore_ascii_case("contentinfo")
+            || role.eq_ignore_ascii_case("complementary")
+            || role.eq_ignore_ascii_case("search")
+            || role.eq_ignore_ascii_case("dialog")
+            || role.eq_ignore_ascii_case("alertdialog")
     }) {
         return true;
     }

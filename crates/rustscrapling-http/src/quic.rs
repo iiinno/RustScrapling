@@ -222,7 +222,7 @@ pub(super) async fn fetch(
         for (name, value) in response.headers() {
             response_headers.push((
                 name.as_str().to_owned(),
-                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                super::header_value_to_string(value),
             ));
         }
         response_headers.sort_unstable();
