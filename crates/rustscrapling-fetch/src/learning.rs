@@ -280,6 +280,28 @@ impl ArmSummary {
     }
 }
 
+/// Per-arm UCB1 evaluation produced by [`LearningStore::select_ucb1_arm`] (#68).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Ucb1ArmScore {
+    pub arm: BanditArm,
+    pub attempts: u64,
+    pub successes: u64,
+    pub mean_reward: f64,
+    pub exploration_bonus: f64,
+    pub ucb_score: f64,
+}
+
+/// Contextual bandit arm recommendation for `(domain, waf_kind)` (#68).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BanditRecommendation {
+    pub domain: String,
+    pub waf_kind: String,
+    pub chosen_arm: BanditArm,
+    pub exploring: bool,
+    pub total_attempts: u64,
+    pub scores: Vec<Ucb1ArmScore>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TierStats {
     pub attempts: u64,
@@ -600,6 +622,37 @@ impl LearningStore {
             )
             .map_err(|e| format!("migrating tier_learning.handoff_failures: {e}"))?;
         }
+
+        let mut tstmt = conn
+            .prepare("PRAGMA table_info(request_telemetry)")
+            .map_err(|e| format!("inspecting request_telemetry schema: {e}"))?;
+        let tcols: Vec<String> = tstmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("reading request_telemetry columns: {e}"))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("collecting request_telemetry columns: {e}"))?;
+        drop(tstmt);
+
+        if !tcols.iter().any(|c| c == "waf_kind") {
+            conn.execute(
+                "ALTER TABLE request_telemetry ADD COLUMN waf_kind TEXT NOT NULL DEFAULT 'none'",
+                [],
+            )
+            .map_err(|e| format!("migrating request_telemetry.waf_kind: {e}"))?;
+        }
+        if !tcols.iter().any(|c| c == "proxy_class") {
+            conn.execute(
+                "ALTER TABLE request_telemetry ADD COLUMN proxy_class TEXT NOT NULL DEFAULT 'direct'",
+                [],
+            )
+            .map_err(|e| format!("migrating request_telemetry.proxy_class: {e}"))?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_request_telemetry_context
+             ON request_telemetry (domain, waf_kind, arm)",
+            [],
+        )
+        .map_err(|e| format!("indexing request_telemetry context: {e}"))?;
         Ok(())
     }
 
@@ -887,6 +940,48 @@ impl LearningStore {
         Ok(())
     }
 
+    /// Record a per-request telemetry row tagged with its WAF context and proxy
+    /// routing class (`direct` vs `sticky_residential`) (#68, #69).
+    pub fn record_contextual_outcome(
+        &self,
+        outcome: &RequestOutcome,
+        waf_kind: &str,
+        proxy_class: &str,
+    ) -> Result<(), String> {
+        let waf_label = if waf_kind.trim().is_empty() {
+            "none"
+        } else {
+            waf_kind.trim()
+        };
+        let proxy_label = if proxy_class.trim().is_empty() {
+            "direct"
+        } else {
+            proxy_class.trim()
+        };
+        self.conn
+            .execute(
+                "INSERT INTO request_telemetry
+                 (domain, tier, arm, elapsed_ms, content_chars, block_kind, success, recorded_at_unix_ms, waf_kind, proxy_class)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    outcome.domain,
+                    tier_to_str(outcome.tier),
+                    outcome.arm.as_str(),
+                    outcome.elapsed_ms as i64,
+                    outcome.content_chars as i64,
+                    outcome.block_kind.as_str(),
+                    if outcome.success { 1i64 } else { 0i64 },
+                    outcome.recorded_at_unix_ms as i64,
+                    waf_label,
+                    proxy_label,
+                ],
+            )
+            .map_err(|e| format!("inserting contextual request_telemetry: {e}"))?;
+
+        self.rotate_telemetry()?;
+        Ok(())
+    }
+
     fn rotate_telemetry(&self) -> Result<(), String> {
         if self.max_telemetry_rows == 0 {
             return Ok(());
@@ -1163,6 +1258,194 @@ impl LearningStore {
             }))
     }
 
+    /// Select the next acquisition arm using contextual UCB1 over
+    /// `(domain, waf_kind)` while enforcing D-041 (`Chrome` is eligible only
+    /// for Cloudflare hosts) (#68).
+    ///
+    /// Untried eligible arms are explored in lightness order (`Http` ->
+    /// `Obscura` -> `Chrome`) before switching to
+    /// `mean_reward + exploration_c * sqrt(ln(total_attempts) / arm_attempts)`.
+    pub fn select_ucb1_arm(
+        &self,
+        domain: &str,
+        waf_kind: Option<&str>,
+        is_cloudflare_hint: bool,
+        exploration_c: f64,
+        config: &RewardConfig,
+    ) -> Result<BanditRecommendation, String> {
+        let waf_label = waf_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        let is_cloudflare = is_cloudflare_hint
+            || waf_label.eq_ignore_ascii_case("cloudflare")
+            || self.domain_has_cloudflare_history(domain)?;
+        let eligible = BanditArm::eligible_arms(is_cloudflare);
+
+        let mut by_arm: BTreeMap<BanditArm, (u64, u64, f64)> = BTreeMap::new();
+        let query = if waf_kind.is_some() {
+            "SELECT tier, arm, elapsed_ms, content_chars, block_kind, success, recorded_at_unix_ms
+             FROM request_telemetry
+             WHERE domain = ?1 AND waf_kind = ?2"
+        } else {
+            "SELECT tier, arm, elapsed_ms, content_chars, block_kind, success, recorded_at_unix_ms
+             FROM request_telemetry
+             WHERE domain = ?1"
+        };
+        let mut stmt = self
+            .conn
+            .prepare(query)
+            .map_err(|e| format!("preparing select_ucb1_arm: {e}"))?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.max(0) as u64,
+                row.get::<_, i64>(3)?.max(0) as u64,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)? != 0,
+                row.get::<_, i64>(6)?.max(0) as u64,
+            ))
+        };
+        let mut rows_vec = Vec::new();
+        if waf_kind.is_some() {
+            let rows = stmt
+                .query_map(params![domain, waf_label], map_row)
+                .map_err(|e| format!("querying select_ucb1_arm(context): {e}"))?;
+            for row in rows {
+                rows_vec.push(row.map_err(|e| format!("reading ucb1 row: {e}"))?);
+            }
+        } else {
+            let rows = stmt
+                .query_map(params![domain], map_row)
+                .map_err(|e| format!("querying select_ucb1_arm: {e}"))?;
+            for row in rows {
+                rows_vec.push(row.map_err(|e| format!("reading ucb1 row: {e}"))?);
+            }
+        }
+        for (tier_s, arm_s, elapsed_ms, content_chars, block_s, success, recorded_at_unix_ms) in
+            rows_vec
+        {
+            let Some(arm) = BanditArm::from_label(&arm_s) else {
+                continue;
+            };
+            if !arm.allowed_for_host(is_cloudflare) {
+                continue;
+            }
+            let outcome = RequestOutcome {
+                domain: domain.to_owned(),
+                tier: str_to_tier(&tier_s).unwrap_or(FetchTier::Http),
+                arm,
+                elapsed_ms,
+                content_chars,
+                block_kind: BlockKind::from_label(&block_s),
+                success,
+                recorded_at_unix_ms,
+            };
+            let reward = compute_reward(&outcome, config);
+            let entry = by_arm.entry(arm).or_insert((0, 0, 0.0));
+            entry.0 = entry.0.saturating_add(1);
+            if success {
+                entry.1 = entry.1.saturating_add(1);
+            }
+            entry.2 += reward;
+        }
+
+        let total_attempts: u64 = by_arm.values().map(|(n, _, _)| *n).sum();
+        let c = if exploration_c.is_finite() && exploration_c >= 0.0 {
+            exploration_c
+        } else {
+            0.5
+        };
+
+        let mut scores = Vec::with_capacity(eligible.len());
+        let mut first_untried: Option<BanditArm> = None;
+        for &arm in eligible {
+            let (attempts, successes, total_reward) =
+                by_arm.get(&arm).copied().unwrap_or((0, 0, 0.0));
+            if attempts == 0 {
+                if first_untried.is_none() {
+                    first_untried = Some(arm);
+                }
+                scores.push(Ucb1ArmScore {
+                    arm,
+                    attempts: 0,
+                    successes: 0,
+                    mean_reward: 0.0,
+                    exploration_bonus: 0.0,
+                    ucb_score: 0.0,
+                });
+            } else {
+                let mean = total_reward / attempts as f64;
+                let bonus = if total_attempts > 1 {
+                    c * ((total_attempts as f64).ln() / attempts as f64).sqrt()
+                } else {
+                    0.0
+                };
+                scores.push(Ucb1ArmScore {
+                    arm,
+                    attempts,
+                    successes,
+                    mean_reward: mean,
+                    exploration_bonus: bonus,
+                    ucb_score: mean + bonus,
+                });
+            }
+        }
+
+        let (chosen_arm, exploring) = if let Some(arm) = first_untried {
+            (arm, true)
+        } else {
+            let best = scores
+                .iter()
+                .max_by(|a, b| {
+                    a.ucb_score
+                        .partial_cmp(&b.ucb_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.arm.cmp(&a.arm))
+                })
+                .map(|s| s.arm)
+                .unwrap_or(BanditArm::Http);
+            (best, false)
+        };
+
+        Ok(BanditRecommendation {
+            domain: domain.to_owned(),
+            waf_kind: waf_label.to_owned(),
+            chosen_arm,
+            exploring,
+            total_attempts,
+            scores,
+        })
+    }
+
+    /// Aggregate per-arm reward summaries for every domain present in
+    /// `request_telemetry` (honoring D-041 per domain) (#68).
+    pub fn contextual_domain_summaries(
+        &self,
+        config: &RewardConfig,
+    ) -> Result<BTreeMap<String, Vec<ArmSummary>>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT domain FROM request_telemetry ORDER BY domain ASC")
+            .map_err(|e| format!("preparing contextual_domain_summaries: {e}"))?;
+        let domains: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("querying telemetry domains: {e}"))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("collecting telemetry domains: {e}"))?;
+        drop(stmt);
+
+        let mut out = BTreeMap::new();
+        for dom in domains {
+            let summaries = self.arm_summaries_for_domain(&dom, false, config)?;
+            if !summaries.is_empty() {
+                out.insert(dom, summaries);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn load_all(&self) -> Result<LearnedExport, String> {
         let mut stmt = self
             .conn
@@ -1381,3 +1664,87 @@ impl Fetcher {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ucb1_tests {
+    use super::*;
+
+    #[test]
+    fn ucb1_explores_untried_arms_then_exploits_and_respects_d041() {
+        let dir = std::env::temp_dir().join(format!("rs-ucb1-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("learning.sqlite");
+        let _ = std::fs::remove_file(&db);
+        let store = LearningStore::open(&db).unwrap();
+        let cfg = RewardConfig::default();
+
+        // Untried non-Cloudflare host starts with Http and never includes Chrome (D-041).
+        let r0 = store
+            .select_ucb1_arm("example.com", Some("none"), false, 0.5, &cfg)
+            .unwrap();
+        assert_eq!(r0.chosen_arm, BanditArm::Http);
+        assert!(r0.exploring);
+        assert!(!r0.scores.iter().any(|s| s.arm == BanditArm::Chrome));
+
+        // Record Http successes and Obscura slow success.
+        for i in 0..5 {
+            store
+                .record_contextual_outcome(
+                    &RequestOutcome {
+                        domain: "example.com".into(),
+                        tier: FetchTier::Http,
+                        arm: BanditArm::Http,
+                        elapsed_ms: 80,
+                        content_chars: 4000,
+                        block_kind: BlockKind::None,
+                        success: true,
+                        recorded_at_unix_ms: 1000 + i,
+                    },
+                    "none",
+                    "direct",
+                )
+                .unwrap();
+        }
+        // Obscura still untried -> explore Obscura next.
+        let r1 = store
+            .select_ucb1_arm("example.com", Some("none"), false, 0.5, &cfg)
+            .unwrap();
+        assert_eq!(r1.chosen_arm, BanditArm::Obscura);
+        assert!(r1.exploring);
+
+        for i in 0..5 {
+            store
+                .record_contextual_outcome(
+                    &RequestOutcome {
+                        domain: "example.com".into(),
+                        tier: FetchTier::Browser,
+                        arm: BanditArm::Obscura,
+                        elapsed_ms: 4200,
+                        content_chars: 4000,
+                        block_kind: BlockKind::None,
+                        success: true,
+                        recorded_at_unix_ms: 2000 + i,
+                    },
+                    "none",
+                    "direct",
+                )
+                .unwrap();
+        }
+        // Both tried equally -> exploit faster Http arm.
+        let r2 = store
+            .select_ucb1_arm("example.com", Some("none"), false, 0.5, &cfg)
+            .unwrap();
+        assert_eq!(r2.chosen_arm, BanditArm::Http);
+        assert!(!r2.exploring);
+
+        // Cloudflare context unlocks Chrome arm.
+        let cf = store
+            .select_ucb1_arm("protected.example", Some("cloudflare"), false, 0.5, &cfg)
+            .unwrap();
+        assert!(cf.scores.iter().any(|s| s.arm == BanditArm::Chrome));
+
+        let all = store.contextual_domain_summaries(&cfg).unwrap();
+        assert_eq!(all.get("example.com").map(Vec::len), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
