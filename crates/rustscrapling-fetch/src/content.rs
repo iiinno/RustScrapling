@@ -378,7 +378,7 @@ impl<'a> ContentInput<'a> {
             if (page.stats.extracted_chars == 0 || meaningful_char_count(&page.markdown) == 0)
                 && !self.allows_empty_body(html)
             {
-                return Err(self.empty_or_renderable(&source));
+                return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
             let warnings = self.warnings();
             return Ok(DecodedContent {
