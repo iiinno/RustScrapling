@@ -153,25 +153,14 @@ impl BrowserBackend for CountingBrowser {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let prose = "Rendered by browser fallback engine for dynamic page. ".repeat(10);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.into(),
-                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-                body: format!("<html><body><article><p>{prose}</p></article></body></html>")
-                    .into_bytes(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url,
+                vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                format!("<html><body><article><p>{prose}</p></article></body></html>").into_bytes(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP"))
         })
     }
 }

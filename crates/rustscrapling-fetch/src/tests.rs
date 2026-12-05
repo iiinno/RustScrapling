@@ -8,24 +8,13 @@ impl BrowserBackend for Mock {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.calls.lock().await.push(headed);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.into(),
-                headers: vec![],
-                body: b"actual content".to_vec(),
-                tier: FetchTier::Browser,
-                protocol: None,
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url,
+                vec![],
+                b"actual content".to_vec(),
+                FetchTier::Browser,
+            ))
         })
     }
 }
@@ -48,24 +37,10 @@ impl BrowserBackend for Scripted {
         Box::pin(async move {
             *self.calls.lock().await += 1;
             let (status, body) = self.outcome.clone()?;
-            Ok(FetchResponse {
-                status,
-                final_url: url.into(),
-                headers: vec![],
-                body,
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(
+                FetchResponse::new(status, url, vec![], body, FetchTier::Browser)
+                    .with_protocol("CDP"),
+            )
         })
     }
 }
@@ -82,38 +57,17 @@ fn shell() -> Vec<u8> {
     b"<html><body><div id=app></div><script src=/app.js></script></body></html>".to_vec()
 }
 fn failure(kind: FetchErrorKind) -> FetchError {
-    FetchError {
-        kind,
-        message: format!("{kind:?}").to_lowercase(),
-        hint: String::new(),
-        status: None,
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: None,
-        retry_after_s: None,
-        deadline: None,
-    }
+    FetchError::new(kind, format!("{kind:?}").to_lowercase(), String::new())
 }
 #[test]
 fn a_javascript_shell_is_not_usable_content() {
-    let response = FetchResponse {
-        status: 200,
-        final_url: "https://quotes.toscrape.com/js/".into(),
-        headers: vec![],
-        body: shell(),
-        tier: FetchTier::Http,
-        protocol: None,
-        attempts: Vec::new(),
-        source: None,
-        actions: Vec::new(),
-        clearance: None,
-        frames: Vec::new(),
-        warnings: Vec::new(),
-        degraded: None,
-        attempt_metadata: AttemptMetadata::default(),
-        tier_attempts: Vec::new(),
-        fingerprint: None,
-    };
+    let response = FetchResponse::new(
+        200,
+        "https://quotes.toscrape.com/js/",
+        vec![],
+        shell(),
+        FetchTier::Http,
+    );
     assert_eq!(
         content_defect(
             response.status,
@@ -129,24 +83,13 @@ fn a_javascript_shell_is_not_usable_content() {
 
 #[test]
 fn a_real_article_is_usable_content() {
-    let response = FetchResponse {
-        status: 200,
-        final_url: "https://example.com/article".into(),
-        headers: vec![],
-        body: article(),
-        tier: FetchTier::Http,
-        protocol: None,
-        attempts: Vec::new(),
-        source: None,
-        actions: Vec::new(),
-        clearance: None,
-        frames: Vec::new(),
-        warnings: Vec::new(),
-        degraded: None,
-        attempt_metadata: AttemptMetadata::default(),
-        tier_attempts: Vec::new(),
-        fingerprint: None,
-    };
+    let response = FetchResponse::new(
+        200,
+        "https://example.com/article",
+        vec![],
+        article(),
+        FetchTier::Http,
+    );
     assert!(response.success());
 }
 
@@ -501,24 +444,10 @@ impl BrowserBackend for Routes {
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             *self.cloudflare.lock().await += 1;
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.into(),
-                headers: vec![],
-                body: article(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(
+                FetchResponse::new(200, url, vec![], article(), FetchTier::Browser)
+                    .with_protocol("CDP"),
+            )
         })
     }
 }
@@ -684,17 +613,13 @@ fn session_owners_share_the_ladder_policy() {
 
 #[tokio::test]
 async fn cloudflare_blocked_primary_error_falls_back_via_fetch_cloudflare() {
-    let primary = Scripted::new(Err(FetchError {
-        kind: FetchErrorKind::Blocked,
-        message: "WAF block (cloudflare) detected on mid-response CDP drop".into(),
-        hint: String::new(),
-        status: Some(403),
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: Some(WafVendor::Cloudflare),
-        retry_after_s: None,
-        deadline: None,
-    }));
+    let primary = Scripted::new(Err(FetchError::new(
+        FetchErrorKind::Blocked,
+        "WAF block (cloudflare) detected on mid-response CDP drop",
+        String::new(),
+    )
+    .with_status(403)
+    .with_waf_vendor(WafVendor::Cloudflare)));
     let chrome = Arc::new(Routes {
         plain: Arc::new(Mutex::new(0)),
         cloudflare: Arc::new(Mutex::new(0)),
@@ -720,17 +645,13 @@ async fn cloudflare_blocked_primary_error_falls_back_via_fetch_cloudflare() {
 
 #[tokio::test]
 async fn non_bypassable_waf_error_does_not_fall_back_to_chrome() {
-    let primary = Scripted::new(Err(FetchError {
-        kind: FetchErrorKind::Blocked,
-        message: "WAF block (google) detected on mid-response CDP drop".into(),
-        hint: String::new(),
-        status: Some(429),
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: Some(WafVendor::Google),
-        retry_after_s: None,
-        deadline: None,
-    }));
+    let primary = Scripted::new(Err(FetchError::new(
+        FetchErrorKind::Blocked,
+        "WAF block (google) detected on mid-response CDP drop",
+        String::new(),
+    )
+    .with_status(429)
+    .with_waf_vendor(WafVendor::Google)));
     let chrome = Arc::new(Routes {
         plain: Arc::new(Mutex::new(0)),
         cloudflare: Arc::new(Mutex::new(0)),

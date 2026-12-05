@@ -35,24 +35,14 @@ impl BrowserBackend for MockBrowser {
         let html = self.html.clone();
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.to_owned(),
-                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-                body: html.into_bytes(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url.to_owned(),
+                vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                html.into_bytes(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP"))
         })
     }
 }

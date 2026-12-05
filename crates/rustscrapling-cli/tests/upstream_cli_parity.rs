@@ -703,24 +703,13 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         "Content-Type".to_owned(),
         "text/html; charset=utf-8".to_owned(),
     )];
-    let response = FetchResponse {
-        status: 200,
-        final_url: "http://example.com/page".to_owned(),
+    let response = FetchResponse::new(
+        200,
+        "http://example.com/page".to_owned(),
         headers,
-        body: upstream_page.to_vec(),
-        tier: FetchTier::Http,
-        protocol: None,
-        attempts: Vec::new(),
-        source: None,
-        actions: Vec::new(),
-        clearance: None,
-        frames: Vec::new(),
-        warnings: Vec::new(),
-        degraded: None,
-        attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-        tier_attempts: Vec::new(),
-        fingerprint: None,
-    };
+        upstream_page.to_vec(),
+        FetchTier::Http,
+    );
     // `Response.url`, `.status`, `.headers` and `.body`, then `.encoding`.
     assert_eq!(response.final_url, "http://example.com/page");
     assert_eq!(response.status, 200);
