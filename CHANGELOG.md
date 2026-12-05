@@ -1,11 +1,8 @@
 # Changelog
 
-All notable changes to RustScrapling. The project has not made a release:
-everything below is **Unreleased** on the integration branch, and GA is not
-claimed (see `docs/archive/GA_GATES.md`). Upstream reference: Scrapling v0.5
-(`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`).
-
-## Unreleased
+All notable changes to RustScrapling. Upstream reference: Scrapling v0.5
+(`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`). The former GA acceptance contract
+is archived in `docs/archive/GA_GATES.md`.
 
 Releases are cut by pushing a `v<version>` tag that matches the
 `rustscrapling-cli` crate version. `.github/workflows/release.yml` then builds
@@ -14,7 +11,13 @@ Linux, installs both archives with the install scripts, and attaches the
 archives (each with its third-party license texts), the CycloneDX SBOM and
 `SHA256SUMS` to a draft GitHub release that the owner publishes by hand.
 
-### Installation (release preparation, #95)
+## Unreleased
+
+- Release tag `v0.1.0` and draft GitHub release are pending final review (#95).
+
+## [0.1.0] - 2026-12-04
+
+### Installation and release packaging (#95, #104)
 - `rustscrapling install obscura` installs the pinned Obscura 0.2.7 (Linux
   x86_64/ARM64, macOS, Windows x86_64) after checking its size and SHA-256.
   It is found without `--obscura-path`: `RUSTSCRAPLING_OBSCURA_PATH`, then
@@ -30,31 +33,46 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
   that unpack to more than 2 GiB are refused.
 - Fixed: the Windows build failed every HTTPS request, because it had no root
   certificates to verify against. It now trusts the Windows certificate store
-  and Mozilla's roots.
+  and Mozilla's roots (`webpki-root-certs`, CDLA-Permissive-2.0).
 
-### Acquisition since 2026-11-03 (decisions D-041 to D-060 in `docs/DECISIONS.md`)
-- LimitBreak (`extensions/limitbreak/`, migrated from `RustScrapling-LimitBreak` `28619e5`) is now bundled as an opt-in mode, disabled by default with zero overhead when off (#106, #47, #48, D-060). Enable with `--limitbreak` or `RUSTSCRAPLING_LIMITBREAK=1` and select `--profile speed|reliability|low-load|research` across `fetch`, `auto`, `daemon`, `mcp`, `crawl`, and `research`; output JSON records the active state and profile. Playbook matching uses a pre-built index (`PlaybookIndex`), weighted proxy selection and reporting run natively in Rust with `private_file` (`0600`, `O_NOFOLLOW`, under `$XDG_STATE_HOME/limitbreak/` rather than `/tmp`), and `challenge_hook` runs only when a challenge is detected (returning typed errors on failure). `speed`'s `obey_robots = false` applies only when explicitly selected.
+### Acquisition, routing, and performance (decisions D-041 to D-060 in `docs/DECISIONS.md`)
+- LimitBreak (`extensions/limitbreak/`, migrated from `RustScrapling-LimitBreak` `28619e5`) is now bundled as an opt-in mode, disabled by default with zero overhead when off (#106, #112, #47, #48, D-060). Enable with `--limitbreak` or `RUSTSCRAPLING_LIMITBREAK=1` and select `--profile speed|reliability|low-load|research` across `fetch`, `auto`, `daemon`, `mcp`, `crawl`, and `research`; output JSON records the active state and profile. Playbook matching uses a pre-built index (`PlaybookIndex`), weighted proxy selection and reporting run natively in Rust with `private_file` (`0600`, `O_NOFOLLOW`, under `$XDG_STATE_HOME/limitbreak/` rather than `/tmp`), and `challenge_hook` runs only when a challenge is detected (returning typed errors on failure). `speed`'s `obey_robots = false` applies only when explicitly selected.
+- Speculative HTTP + Browser hedged requests (`#93`, `#103`) launch HTTP and
+  browser concurrently under a bounded concurrency cap on browser-learned or
+  re-probed hosts, returning the first usable result and cancelling the other.
 - Obscura is the default browser; Chrome is started only for pages that show
   a Cloudflare challenge, and the headed tier likewise (#56, #71, D-041,
   D-044).
+- Typed WAF vendor classification (`#66`, `#118`) identifies `Cloudflare`,
+  `DataDome`, `Akamai`, `PerimeterX`, `AwsWaf`, and `Incapsula` on
+  `FetchError.waf_vendor` and short-circuits unbypassable non-Cloudflare
+  blocks without launching Chrome.
 - A Cloudflare clearance that Chrome obtained is replayed over plain HTTP with
-  the same user agent, so later requests to the host stay on the HTTP tier
-  (#78, #82, D-049, D-052).
-- The daemon learns the working tier per host and re-probes from HTTP after a
-  restart and every 10 minutes (#79, D-050). It prestarts Chrome only when it
-  has already learned a Cloudflare host (#99, D-059).
+  the same user agent (#78, #82, D-049, D-052) and scoped by `(host, egress)`
+  with proxy credentials redacted (#69, #119), so changing egress never replays
+  a mismatched `cf_clearance` cookie.
+- The daemon learns the working tier per host, records per-request outcome
+  telemetry with D-041-constrained arm scoring in SQLite (#68, #120), and
+  re-probes from HTTP after a restart and every 10 minutes (#79, D-050). It
+  prestarts Chrome only when it has already learned a Cloudflare host (#99,
+  D-059) and reaps idle browser processes with configurable timeouts and
+  `browsers_closed_idle` / `browser_idle_relaunches` status counters (#109,
+  #117).
 - Browser fetches run in a process pool that is recycled when its memory
   grows (#76, D-047); Chrome stays in its owner's cgroup and exits with it
   (#84, D-053).
-- Content waits: a thin page is read once its content appears (#77, D-048);
-  a page reached by solving a challenge is read once it is still (#88,
-  D-056), with event-driven solver waits instead of fixed sleeps (#99,
-  D-059). Cold Cloudflare fetches went from about 22 s to about 7 s
-  (upstream: 18.5 s on the same page).
+- Content waits and navigation readiness: a thin page is read once its content
+  appears (#77, D-048); a page reached by solving a challenge is read once it
+  is still (#88, D-056), with event-driven solver waits instead of fixed sleeps
+  (#99, D-059); and slow synchronous `Page.navigate` calls probe live content
+  readiness before timing out (#85, #113). Cold Cloudflare fetches went from
+  about 22 s to about 7 s (upstream: 18.5 s on the same page).
 - `RUSTSCRAPLING_PUBLIC_ONLY` restricts fetches to public addresses (#58).
 - `metadata.language` reports the page language as BCP 47 (#55).
-- A fair benchmark harness against upstream and similar tools (`bench/fair`,
-  #97).
+- Published fair benchmark harness and results (`bench/fair`,
+  `bench/results/public`, #94, #97, #111: 39 URLs x 8 tools x 5 runs;
+  RustScrapling 97.4% cold/warm vs. camoufox 91.3% and upstream
+  StealthyFetcher 87.2%) and GitHub Pages site (`site/`, #116).
 
 ### Fixed since 2026-11-03
 - Solved Cloudflare pages no longer confuse the status and body of a reused
