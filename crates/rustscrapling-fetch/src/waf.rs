@@ -1,10 +1,11 @@
-//! Typed WAF vendor classification (#66).
+//! Typed WAF vendor classification and per-vendor Chrome escalation strategy (#66, #129).
 //!
 //! Identifies common WAF/bot-management vendors from HTTP status codes,
-//! response headers, cookies, and challenge body signatures. Only Cloudflare
-//! has a supported browser bypass path (D-041, D-044); unbypassable
-//! non-Cloudflare vendors return a typed `Blocked` error with vendor metadata
-//! rather than escalating to Chrome.
+//! response headers, cookies, and challenge body signatures. All 6 recognized
+//! vendors (Cloudflare, DataDome, Akamai, PerimeterX, AWS WAF, Incapsula) can
+//! escalate to Chrome via [`WafVendor::strategy`], with strict post-render
+//! verification ensuring unresolved WAF pages always return a typed `Blocked`
+//! error with `waf_vendor: Some(...)`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -21,7 +22,34 @@ pub enum WafVendor {
     Incapsula,
 }
 
+/// Per-vendor Chrome escalation and challenge-settle strategy (#129).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct WafStrategy {
+    /// Whether this WAF vendor is eligible to escalate to Chrome.
+    pub browser_bypassable: bool,
+    /// Whether a headed Chrome window may be tried as a final escalation tier.
+    pub allow_headed: bool,
+    /// Whether Chrome should run the interactive Cloudflare Turnstile solver.
+    pub run_cloudflare_solver: bool,
+    /// Maximum time (ms) to wait for a JS challenge / interstitial to settle or reload.
+    pub challenge_settle_timeout_ms: u64,
+    /// Bounded passive interaction / sensor completion wait (ms) per settle cycle.
+    pub passive_wait_ms: u64,
+    /// Maximum number of challenge reload/redirect settle cycles to observe.
+    pub max_settle_cycles: u32,
+}
+
 impl WafVendor {
+    /// Every recognized WAF vendor in canonical order.
+    pub const ALL: [WafVendor; 6] = [
+        Self::Cloudflare,
+        Self::DataDome,
+        Self::Akamai,
+        Self::PerimeterX,
+        Self::AwsWaf,
+        Self::Incapsula,
+    ];
+
     /// Canonical snake_case identifier for diagnostics and structured errors.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -34,11 +62,64 @@ impl WafVendor {
         }
     }
 
-    /// Whether RustScrapling's browser ladder has a supported bypass path for
-    /// this vendor (D-041, D-044). Non-Cloudflare vendors must not be routed
-    /// to Chrome.
-    pub fn browser_bypassable(self) -> bool {
-        matches!(self, Self::Cloudflare)
+    /// Per-vendor Chrome escalation and challenge-settle configuration (#129).
+    pub const fn strategy(self) -> WafStrategy {
+        match self {
+            Self::Cloudflare => WafStrategy {
+                browser_bypassable: true,
+                allow_headed: true,
+                run_cloudflare_solver: true,
+                challenge_settle_timeout_ms: 30_000,
+                passive_wait_ms: 1_500,
+                max_settle_cycles: 3,
+            },
+            Self::DataDome => WafStrategy {
+                browser_bypassable: true,
+                allow_headed: true,
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 15_000,
+                passive_wait_ms: 2_500,
+                max_settle_cycles: 2,
+            },
+            Self::Akamai => WafStrategy {
+                browser_bypassable: true,
+                allow_headed: true,
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 12_000,
+                passive_wait_ms: 2_000,
+                max_settle_cycles: 2,
+            },
+            Self::PerimeterX => WafStrategy {
+                browser_bypassable: true,
+                allow_headed: true,
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 15_000,
+                passive_wait_ms: 3_000,
+                max_settle_cycles: 2,
+            },
+            Self::AwsWaf => WafStrategy {
+                browser_bypassable: true,
+                allow_headed: true,
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 15_000,
+                passive_wait_ms: 1_500,
+                max_settle_cycles: 3,
+            },
+            Self::Incapsula => WafStrategy {
+                browser_bypassable: true,
+                allow_headed: true,
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 12_000,
+                passive_wait_ms: 1_500,
+                max_settle_cycles: 2,
+            },
+        }
+    }
+
+    /// Whether RustScrapling's browser ladder has a supported Chrome escalation
+    /// strategy for this vendor (#129).
+    pub const fn browser_bypassable(self) -> bool {
+        self.strategy().browser_bypassable
     }
 }
 
@@ -94,10 +175,9 @@ pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> O
         headers,
         "x-amzn-waf-action",
         &["challenge", "captcha", "block"],
-    ) || (matches!(status, 202 | 403 | 405 | 429)
-        && (body_lower.contains("awswaf")
-            || body_lower.contains("aws-waf-captcha")
-            || body_lower.contains("token.awswaf.com")))
+    ) || body_lower.contains("aws-waf-captcha")
+        || body_lower.contains("token.awswaf.com")
+        || (matches!(status, 202 | 403 | 405 | 429) && body_lower.contains("awswaf"))
     {
         return Some(WafVendor::AwsWaf);
     }
@@ -135,17 +215,17 @@ pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> O
     }
 
     // 6. Akamai Bot Manager / Kona Site Defender
-    if matches!(status, 403 | 429)
-        && (has_header_containing(headers, "server", "akamai")
-            || has_header_prefix(headers, "x-akamai-")
-            || has_set_cookie_containing(headers, "_abck=")
-            || has_set_cookie_containing(headers, "bm_sz=")
-            || has_set_cookie_containing(headers, "ak_bmsc=")
-            || (body_lower.contains("access denied")
-                && body_lower.contains("reference #")
-                && (body_lower.contains("edgesuite.net")
-                    || body_lower.contains("akamaitechnologies")
-                    || body_lower.contains("akamai"))))
+    if (body_lower.contains("access denied")
+        && body_lower.contains("reference #")
+        && (body_lower.contains("edgesuite.net")
+            || body_lower.contains("akamaitechnologies")
+            || body_lower.contains("akamai")))
+        || (matches!(status, 403 | 429)
+            && (has_header_containing(headers, "server", "akamai")
+                || has_header_prefix(headers, "x-akamai-")
+                || has_set_cookie_containing(headers, "_abck=")
+                || has_set_cookie_containing(headers, "bm_sz=")
+                || has_set_cookie_containing(headers, "ak_bmsc=")))
     {
         return Some(WafVendor::Akamai);
     }
@@ -236,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_datadome_akamai_perimeterx_aws_waf_and_incapsula_as_non_bypassable() {
+    fn detects_all_waf_vendors_as_browser_bypassable_with_per_vendor_strategies() {
         type Case<'a> = (&'a str, u16, Vec<(String, String)>, &'a [u8], WafVendor);
         let cases: &[Case<'_>] = &[
             (
@@ -258,6 +338,13 @@ mod tests {
                 403,
                 hdrs(&[("server", "AkamaiGHost"), ("set-cookie", "_abck=abc; Path=/")]),
                 b"<html><title>Access Denied</title>Reference #18.abc</html>",
+                WafVendor::Akamai,
+            ),
+            (
+                "akamai rendered 200 block",
+                200,
+                hdrs(&[("content-type", "text/html")]),
+                b"<html><title>Access Denied</title>Reference #18.abc.edgesuite.net</html>",
                 WafVendor::Akamai,
             ),
             (
@@ -290,9 +377,20 @@ mod tests {
                 "case {label}"
             );
             assert!(
-                !expected.browser_bypassable(),
-                "non-Cloudflare vendor {expected} must not be marked browser-bypassable"
+                expected.browser_bypassable(),
+                "WAF vendor {expected} must be eligible for Chrome escalation (#129)"
+            );
+            let strategy = expected.strategy();
+            assert!(strategy.browser_bypassable);
+            assert!(strategy.challenge_settle_timeout_ms > 0);
+            assert!(strategy.passive_wait_ms > 0);
+            assert!(strategy.max_settle_cycles > 0);
+            assert_eq!(
+                strategy.run_cloudflare_solver,
+                *expected == WafVendor::Cloudflare
             );
         }
+        assert_eq!(WafVendor::ALL.len(), 6);
+        assert!(WafVendor::ALL.iter().all(|v| v.browser_bypassable()));
     }
 }

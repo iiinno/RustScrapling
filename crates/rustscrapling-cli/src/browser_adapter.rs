@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use rustscrapling_browser::{
     BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions, PageWait,
+    WafChallengeVendor, WafSolveStrategy,
 };
-use rustscrapling_fetch::{clearance::CLEARANCE_COOKIE, Clearance};
+use rustscrapling_fetch::{classify_waf, clearance::CLEARANCE_COOKIE, Clearance, WafVendor};
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
     FetchTier,
@@ -838,80 +839,160 @@ impl CdpBackend {
     }
 }
 
-impl BrowserBackend for CdpBackend {
-    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
-        Box::pin(async move {
-            let browser = self.lease(headed).await?;
-            let client = browser.as_ref().expect("initialized browser");
-            let options = self.get_options(headed);
-            let fetched = match self.source {
-                // Obscura cannot clear a Cloudflare challenge; its page goes
-                // back as it is, and the ladder sends a challenge to Chrome.
-                BrowserSource::Obscura(_) => client.get(url, options).await,
-                // Chrome clears the challenge on the same navigation, as
-                // upstream `solve_cloudflare` does (D-041).
-                BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => {
+impl CdpBackend {
+    async fn fetch_with_waf(
+        &self,
+        url: &str,
+        headed: bool,
+        waf_vendor: Option<WafVendor>,
+    ) -> Result<FetchResponse, FetchError> {
+        let browser = self.lease(headed).await?;
+        let client = browser.as_ref().expect("initialized browser");
+        let options = self.get_options(headed);
+        let fetched = match self.source {
+            // Obscura cannot clear WAF challenges; its page goes back as it is,
+            // and the ladder routes WAF challenges to Chrome.
+            BrowserSource::Obscura(_) => client.get(url, options).await,
+            // Chrome runs the per-vendor WAF strategy on the same navigation
+            // (D-041, D-061).
+            BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => match waf_vendor {
+                Some(vendor) => {
+                    let (browser_vendor, strategy) = browser_waf_config(vendor);
+                    let timeout_ms = (strategy.challenge_settle_timeout_ms as f64)
+                        .min(CLOUDFLARE_SOLVE_TIMEOUT_MS);
+                    client
+                        .get_solving_waf(url, options, browser_vendor, strategy, timeout_ms)
+                        .await
+                }
+                None => {
                     client
                         .get_solving_cloudflare(url, options, CLOUDFLARE_SOLVE_TIMEOUT_MS)
                         .await
                 }
-            }
-            .map_err(|error| match error {
-                rustscrapling_browser::BrowserError::Blocked(message) => FetchError {
+            },
+        }
+        .map_err(|error| match error {
+            rustscrapling_browser::BrowserError::Blocked(message) => {
+                let resolved_vendor =
+                    waf_vendor.or_else(|| infer_waf_vendor_from_message(&message));
+                FetchError {
                     kind: FetchErrorKind::Blocked,
                     message,
                     hint: "Site challenge remains unresolved; verify manually".into(),
                     status: None,
-                    waf_vendor: None,
-                },
-                other => failed(&format!("CDP navigation failed: {other}")),
-            });
-            // The guard refused a destination this page reached for (a
-            // redirect hop, a subresource, a script's request): the fetch is
-            // refused as a whole, as the MCP server does (D-027).
-            let refused = client.take_blocked_destinations();
-            if !refused.is_empty() {
-                return Err(public_only_refusal(&format!(
-                    "refused internal destinations: {}",
-                    refused.join(", ")
-                )));
+                    waf_vendor: resolved_vendor,
+                }
             }
-            let response = fetched?;
-            let status = response.status.ok_or_else(|| FetchError {
-                kind: FetchErrorKind::Transport,
-                message: "CDP did not supply an HTTP status for this navigation".into(),
-                hint: "Enable network capture or inspect the page".into(),
-                status: None,
-                waf_vendor: None,
-            })?;
-            // Chrome launched here hands over the Cloudflare clearance it holds
-            // for the page, for the fetcher to replay over HTTP (D-049). An
-            // attached browser (`--cdp-url`) is the user's own: nothing is
-            // taken from it.
-            let clearance = if matches!(self.source, BrowserSource::Chrome(_))
-                && response.blocked.is_none()
-                && (200..300).contains(&status)
-            {
-                browser_clearance(client, &response.final_url).await
+            other => failed(&format!("CDP navigation failed: {other}")),
+        });
+        // The guard refused a destination this page reached for (a
+        // redirect hop, a subresource, a script's request): the fetch is
+        // refused as a whole, as the MCP server does (D-027).
+        let refused = client.take_blocked_destinations();
+        if !refused.is_empty() {
+            return Err(public_only_refusal(&format!(
+                "refused internal destinations: {}",
+                refused.join(", ")
+            )));
+        }
+        let response = fetched?;
+        let status = response.status.ok_or_else(|| FetchError {
+            kind: FetchErrorKind::Transport,
+            message: "CDP did not supply an HTTP status for this navigation".into(),
+            hint: "Enable network capture or inspect the page".into(),
+            status: None,
+            waf_vendor: None,
+        })?;
+        let headers: Vec<(String, String)> = response.headers.into_iter().collect();
+        let body = response.body.into_bytes();
+        // Strictly verify rendered content after Chrome finishes (#129): if
+        // the rendered page still matches a WAF block/challenge, never hand it
+        // back as a successful fetch.
+        if matches!(
+            self.source,
+            BrowserSource::Chrome(_) | BrowserSource::Endpoint(_)
+        ) {
+            if let Some(still_waf) = classify_waf(status, &headers, &body) {
+                return Err(FetchError {
+                    kind: FetchErrorKind::Blocked,
+                    message: format!(
+                        "Source refused the request after Chrome strategy (WAF: {still_waf})"
+                    ),
+                    hint:
+                        "WAF challenge remained unresolved after Chrome escalation; verify manually"
+                            .into(),
+                    status: Some(status),
+                    waf_vendor: Some(still_waf),
+                });
+            }
+        }
+        // Chrome launched here hands over the Cloudflare clearance it holds
+        // for the page, for the fetcher to replay over HTTP (D-049). An
+        // attached browser (`--cdp-url`) is the user's own: nothing is
+        // taken from it.
+        let clearance = if matches!(self.source, BrowserSource::Chrome(_))
+            && matches!(waf_vendor, None | Some(WafVendor::Cloudflare))
+            && response.blocked.is_none()
+            && (200..300).contains(&status)
+        {
+            browser_clearance(client, &response.final_url).await
+        } else {
+            None
+        };
+        Ok(FetchResponse {
+            clearance,
+            status,
+            final_url: response.final_url,
+            headers,
+            body,
+            tier: if headed {
+                FetchTier::Headed
             } else {
-                None
-            };
-            // A page that is still a challenge or a refusal is returned with
-            // its status; the fetch policy judges it (`content_defect`).
-            Ok(FetchResponse {
-                clearance,
-                status,
-                final_url: response.final_url,
-                headers: response.headers.into_iter().collect(),
-                body: response.body.into_bytes(),
-                tier: if headed {
-                    FetchTier::Headed
-                } else {
-                    FetchTier::Browser
-                },
-                protocol: Some("CDP".into()),
-            })
+                FetchTier::Browser
+            },
+            protocol: Some("CDP".into()),
         })
+    }
+}
+
+fn browser_waf_config(vendor: WafVendor) -> (WafChallengeVendor, WafSolveStrategy) {
+    let browser_vendor = match vendor {
+        WafVendor::Cloudflare => WafChallengeVendor::Cloudflare,
+        WafVendor::DataDome => WafChallengeVendor::DataDome,
+        WafVendor::Akamai => WafChallengeVendor::Akamai,
+        WafVendor::PerimeterX => WafChallengeVendor::PerimeterX,
+        WafVendor::AwsWaf => WafChallengeVendor::AwsWaf,
+        WafVendor::Incapsula => WafChallengeVendor::Incapsula,
+    };
+    let fetch_strategy = vendor.strategy();
+    let strategy = WafSolveStrategy {
+        run_cloudflare_solver: fetch_strategy.run_cloudflare_solver,
+        challenge_settle_timeout_ms: fetch_strategy.challenge_settle_timeout_ms,
+        passive_wait_ms: fetch_strategy.passive_wait_ms,
+        max_settle_cycles: fetch_strategy.max_settle_cycles,
+        poll_interval_ms: 100,
+    };
+    (browser_vendor, strategy)
+}
+
+fn infer_waf_vendor_from_message(message: &str) -> Option<WafVendor> {
+    let lower = message.to_ascii_lowercase();
+    WafVendor::ALL
+        .into_iter()
+        .find(|vendor| lower.contains(vendor.as_str()))
+}
+
+impl BrowserBackend for CdpBackend {
+    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_with_waf(url, headed, None).await })
+    }
+
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        self.fetch_waf(url, headed, WafVendor::Cloudflare)
+    }
+
+    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_with_waf(url, headed, Some(vendor)).await })
     }
 }
 
@@ -1356,5 +1437,33 @@ mod tests {
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(backend.idle_stats(), (1, 1));
         backend.shutdown().await;
+    }
+
+    #[test]
+    fn browser_waf_config_maps_all_six_vendors_to_per_vendor_strategies() {
+        for vendor in WafVendor::ALL {
+            let (browser_vendor, strategy) = browser_waf_config(vendor);
+            assert_eq!(browser_vendor.as_str(), vendor.as_str());
+            assert_eq!(
+                strategy.run_cloudflare_solver,
+                vendor == WafVendor::Cloudflare
+            );
+            assert_eq!(
+                strategy.challenge_settle_timeout_ms,
+                vendor.strategy().challenge_settle_timeout_ms
+            );
+            assert_eq!(strategy.passive_wait_ms, vendor.strategy().passive_wait_ms);
+            assert_eq!(
+                strategy.max_settle_cycles,
+                vendor.strategy().max_settle_cycles
+            );
+            assert_eq!(
+                infer_waf_vendor_from_message(&format!(
+                    "{} WAF challenge/block remained unresolved",
+                    vendor.as_str()
+                )),
+                Some(vendor)
+            );
+        }
     }
 }
