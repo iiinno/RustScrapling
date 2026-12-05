@@ -1,7 +1,7 @@
 name: Windows build
 
 # Windows 版 rustscrapling.exe を作る。research-stack を Windows で動かすときの配布物。
-# main への push と pull request で、unix 専用のコードが Windows のビルドを壊して
+# main への push と統合 PR で、unix 専用のコードが Windows のビルドを壊して
 # いないことを確かめる。ビルドのあと、起動確認（--version / --help / ローカル HTML
 # の抽出）、導入処理の単体試験、Obscura の導入と localhost の描画まで行う。
 on:
@@ -23,6 +23,13 @@ concurrency:
 
 jobs:
   build:
+    # PR では、統合 PR（integrate/*）と、full-ci か windows のラベルの付いた PR だけで走らせる。
+    # 普通の PR で 20〜40 分かかるのを避けるため（#183）。
+    if: >-
+      github.event_name != 'pull_request'
+      || startsWith(github.head_ref, 'integrate/')
+      || contains(github.event.pull_request.labels.*.name, 'full-ci')
+      || contains(github.event.pull_request.labels.*.name, 'windows')
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -39,6 +46,9 @@ jobs:
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build CLI
         run: cargo +stable build --release -p rustscrapling-cli --locked
       - name: Smoke test (version, help, local HTML extraction)
