@@ -6,9 +6,11 @@
 //! English and Japanese PDFs), and return typed errors for encrypted,
 //! image-only, oversized, or malformed PDFs.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read;
+use std::rc::Rc;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::Serialize;
@@ -23,6 +25,17 @@ pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_PAGES: usize = 2000;
 
 const MAX_RESOLVE_DEPTH: usize = 32;
+/// Upper bound on what a small PDF can multiply into memory: ToUnicode
+/// entries (a `bfrange` repeats one destination up to 65,536 times) and text
+/// copied out of nested form XObjects.
+const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
+/// Charged per stored CMap entry or font, on top of its string bytes, for the
+/// map slot and `String` header.
+const ENTRY_OVERHEAD_BYTES: usize = 32;
+/// Content-stream operators take at most 6 operands; anything beyond this is
+/// junk that would otherwise accumulate until the next operator.
+const MAX_OPERANDS: usize = 16;
+const MAX_ARRAY_ITEMS: usize = 65_536;
 
 /// Resource limits for [`extract_pdf`] and [`extract_pdf_page`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,7 +154,7 @@ pub fn extract_pdf(bytes: &[u8], options: PdfExtractOptions) -> Result<Extracted
         return Err(PdfError::Invalid("missing %PDF- header".into()));
     }
 
-    let mut doc = PdfDoc::parse(bytes, options)?;
+    let doc = PdfDoc::parse(bytes, options)?;
     if doc.is_encrypted() {
         return Err(PdfError::Encrypted);
     }
@@ -315,14 +328,51 @@ impl Obj {
 
 struct PageEntry {
     obj_num: u32,
-    inherited_resources: Option<Obj>,
+    /// The nearest `/Pages` ancestor holding `/Resources`, referenced rather
+    /// than copied so a large shared dictionary is not cloned per page.
+    resources_owner: Option<u32>,
+}
+
+type FontMap = HashMap<String, Rc<FontDecoder>>;
+
+#[derive(Default)]
+struct Resources {
+    fonts: FontMap,
+    forms: HashMap<String, u32>,
+}
+
+/// Fonts visible to a content stream: its own, then those of the page or
+/// form that invoked it.
+struct FontScope<'a> {
+    fonts: &'a FontMap,
+    parent: Option<&'a FontScope<'a>>,
+}
+
+impl<'a> FontScope<'a> {
+    fn get(&self, name: &str) -> Option<&'a FontDecoder> {
+        match self.fonts.get(name) {
+            Some(font) => Some(font),
+            None => self.parent?.get(name),
+        }
+    }
+}
+
+/// A `/Resources` dictionary is identified by its object number when it is a
+/// reference, else by the page or form object that holds it inline.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ResourcesKey {
+    Ref(u32),
+    InlineIn(u32),
 }
 
 struct PdfDoc {
     objects: BTreeMap<u32, Obj>,
     trailers: Vec<BTreeMap<String, Obj>>,
     max_decompressed_bytes: usize,
-    decompressed_used: usize,
+    decompressed_used: Cell<usize>,
+    expansion_used: Cell<usize>,
+    fonts: RefCell<HashMap<u32, Rc<FontDecoder>>>,
+    resources: RefCell<HashMap<ResourcesKey, Rc<Resources>>>,
 }
 
 impl PdfDoc {
@@ -331,7 +381,10 @@ impl PdfDoc {
             objects: BTreeMap::new(),
             trailers: Vec::new(),
             max_decompressed_bytes: options.max_decompressed_bytes,
-            decompressed_used: 0,
+            decompressed_used: Cell::new(0),
+            expansion_used: Cell::new(0),
+            fonts: RefCell::default(),
+            resources: RefCell::default(),
         };
 
         let mut pos = 0usize;
@@ -393,7 +446,7 @@ impl PdfDoc {
     }
 
     fn unpack_object_stream(&mut self, obj_num: u32) -> Result<(), PdfError> {
-        let Some(Obj::Stream { dict, data }) = self.objects.get(&obj_num).cloned() else {
+        let Some(Obj::Stream { dict, data }) = self.objects.get(&obj_num) else {
             return Ok(());
         };
         let n = dict.get("N").and_then(Obj::as_int).unwrap_or(0).max(0) as usize;
@@ -401,7 +454,7 @@ impl PdfDoc {
         if n == 0 || n > 10_000 {
             return Ok(());
         }
-        let decoded = self.decode_stream(&dict, &data)?;
+        let decoded = self.decode_stream(dict, data)?;
         if first > decoded.len() {
             return Ok(());
         }
@@ -421,13 +474,23 @@ impl PdfDoc {
                 pairs.push((num as u32, offset as usize));
             }
         }
+        // Each object is parsed only up to where the next one starts. Parsing
+        // from each listed offset to the end of the body would let N entries
+        // that all point at one large array parse (and store) it N times.
+        pairs.sort_by_key(|&(_, offset)| offset);
+        pairs.dedup_by_key(|&mut (_, offset)| offset);
         let body = &decoded[first..];
-        for (id, offset) in pairs {
-            if offset < body.len() {
-                let mut p = offset;
-                if let Some(obj) = parse_object(body, &mut p, 0) {
-                    self.objects.entry(id).or_insert(obj);
-                }
+        for (index, &(id, offset)) in pairs.iter().enumerate() {
+            let end = pairs
+                .get(index + 1)
+                .map_or(body.len(), |&(_, next)| next)
+                .min(body.len());
+            if offset >= end || self.objects.contains_key(&id) {
+                continue;
+            }
+            let mut p = 0usize;
+            if let Some(obj) = parse_object(&body[offset..end], &mut p, 0) {
+                self.objects.insert(id, obj);
             }
         }
         Ok(())
@@ -586,7 +649,7 @@ impl PdfDoc {
                 if dict.get("Type").and_then(Obj::as_name) == Some("Page") {
                     result.push(PageEntry {
                         obj_num,
-                        inherited_resources: None,
+                        resources_owner: None,
                     });
                 }
             }
@@ -597,7 +660,7 @@ impl PdfDoc {
     fn walk_pages_node(
         &self,
         obj_num: u32,
-        inherited_resources: Option<Obj>,
+        resources_owner: Option<u32>,
         visited: &mut BTreeSet<u32>,
         out: &mut Vec<PageEntry>,
         max_pages: usize,
@@ -612,12 +675,16 @@ impl PdfDoc {
         let Some(dict) = obj.as_dict() else {
             return;
         };
-        let node_resources = dict.get("Resources").cloned().or(inherited_resources);
+        let node_resources = if dict.contains_key("Resources") {
+            Some(obj_num)
+        } else {
+            resources_owner
+        };
         match dict.get("Type").and_then(Obj::as_name) {
             Some("Page") => {
                 out.push(PageEntry {
                     obj_num,
-                    inherited_resources: node_resources,
+                    resources_owner: node_resources,
                 });
             }
             Some("Pages") => {
@@ -630,7 +697,7 @@ impl PdfDoc {
                         if let Some(kid_num) = kid.as_ref() {
                             self.walk_pages_node(
                                 kid_num,
-                                node_resources.clone(),
+                                node_resources,
                                 visited,
                                 out,
                                 max_pages,
@@ -644,141 +711,225 @@ impl PdfDoc {
         }
     }
 
-    fn decode_stream(
-        &mut self,
-        dict: &BTreeMap<String, Obj>,
-        raw: &[u8],
-    ) -> Result<Vec<u8>, PdfError> {
-        let filters: Vec<String> = match dict.get("Filter").and_then(|f| self.resolve(f, 0)) {
-            Some(Obj::Name(name)) => vec![name.clone()],
+    fn decode_stream(&self, dict: &BTreeMap<String, Obj>, raw: &[u8]) -> Result<Vec<u8>, PdfError> {
+        let filters: Vec<&str> = match dict.get("Filter").and_then(|f| self.resolve(f, 0)) {
+            Some(Obj::Name(name)) => vec![name.as_str()],
             Some(Obj::Array(arr)) => arr
                 .iter()
                 .filter_map(|item| self.resolve(item, 0).and_then(Obj::as_name))
-                .map(str::to_owned)
                 .collect(),
             _ => Vec::new(),
         };
 
-        let mut data = raw.to_vec();
+        // Every byte a filter produces is charged, also when the filter then
+        // fails or a later one is unsupported, and an unfiltered stream is
+        // charged its stored length. Otherwise a form XObject whose stream
+        // inflates to just under the budget and then errors, or one listed
+        // many times in `/Contents`, could be decoded again for every use.
+        let mut data: Option<Vec<u8>> = None;
         for filter in filters {
-            match filter.as_str() {
+            let input = data.as_deref().unwrap_or(raw);
+            data = Some(match filter {
                 "FlateDecode" | "Fl" => {
-                    let remaining = self
-                        .max_decompressed_bytes
-                        .saturating_sub(self.decompressed_used);
-                    if remaining == 0 {
-                        return Err(PdfError::TooLarge {
-                            size: self.decompressed_used,
-                            max_bytes: self.max_decompressed_bytes,
-                        });
-                    }
-                    let decoded = decompress_flate(&data, remaining)?;
-                    self.decompressed_used = self.decompressed_used.saturating_add(decoded.len());
-                    data = decoded;
+                    let (result, produced) = decompress_flate(input, self.decoded_remaining()?);
+                    self.charge_decoded(produced)?;
+                    result?
                 }
                 "ASCIIHexDecode" | "AHx" => {
-                    data = decode_ascii_hex(&data);
+                    let decoded = decode_ascii_hex(input);
+                    self.charge_decoded(decoded.len())?;
+                    decoded
                 }
-                _ => {
-                    // Unsupported stream filter (e.g. DCTDecode/JPXDecode for images):
-                    // return empty bytes so image streams don't fail text extraction.
-                    return Ok(Vec::new());
-                }
+                // Unsupported stream filter (e.g. DCTDecode/JPXDecode for images):
+                // return empty bytes so image streams don't fail text extraction.
+                _ => return Ok(Vec::new()),
+            });
+        }
+        match data {
+            Some(decoded) => Ok(decoded),
+            None => {
+                self.charge_decoded(raw.len())?;
+                Ok(raw.to_vec())
             }
         }
-        Ok(data)
     }
 
-    fn extract_page_text(&mut self, entry: &PageEntry) -> Result<String, PdfError> {
-        let Some(page_dict) = self
-            .objects
-            .get(&entry.obj_num)
-            .and_then(Obj::as_dict)
-            .cloned()
-        else {
+    /// Records `bytes` of decoding work. The total is kept even when it passes
+    /// the cap, so every later decode fails at once instead of redoing work.
+    fn charge_decoded(&self, bytes: usize) -> Result<(), PdfError> {
+        let used = self.decompressed_used.get().saturating_add(bytes);
+        self.decompressed_used.set(used);
+        if used > self.max_decompressed_bytes {
+            return Err(PdfError::TooLarge {
+                size: used,
+                max_bytes: self.max_decompressed_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn decoded_remaining(&self) -> Result<usize, PdfError> {
+        let used = self.decompressed_used.get();
+        match self.max_decompressed_bytes.saturating_sub(used) {
+            0 => Err(PdfError::TooLarge {
+                size: used,
+                max_bytes: self.max_decompressed_bytes,
+            }),
+            remaining => Ok(remaining),
+        }
+    }
+
+    fn charge_expansion(&self, bytes: usize) -> Result<(), PdfError> {
+        let used = self.expansion_used.get().saturating_add(bytes);
+        if used > MAX_EXPANSION_BYTES {
+            return Err(PdfError::TooLarge {
+                size: used,
+                max_bytes: MAX_EXPANSION_BYTES,
+            });
+        }
+        self.expansion_used.set(used);
+        Ok(())
+    }
+
+    fn push_text(&self, out: &mut String, text: &str) -> Result<(), PdfError> {
+        self.charge_expansion(text.len())?;
+        out.push_str(text);
+        Ok(())
+    }
+
+    /// Decodes a shown string and appends it. A ToUnicode entry may map one
+    /// code to a long string, so the decoder stops once the output would pass
+    /// what is left of the budget instead of building it first.
+    fn push_decoded(
+        &self,
+        out: &mut String,
+        bytes: &[u8],
+        font: Option<&FontDecoder>,
+    ) -> Result<(), PdfError> {
+        let remaining = MAX_EXPANSION_BYTES.saturating_sub(self.expansion_used.get());
+        match decode_text_bytes(bytes, font, remaining) {
+            Some(text) => self.push_text(out, &text),
+            None => self.charge_expansion(remaining.saturating_add(1)),
+        }
+    }
+
+    fn extract_page_text(&self, entry: &PageEntry) -> Result<String, PdfError> {
+        let Some(page_dict) = self.objects.get(&entry.obj_num).and_then(Obj::as_dict) else {
             return Ok(String::new());
         };
+        let owner = if page_dict.contains_key("Resources") {
+            Some(entry.obj_num)
+        } else {
+            entry.resources_owner
+        };
+        let resources = self.resources_of(owner)?;
 
-        let resources_obj = page_dict
-            .get("Resources")
-            .cloned()
-            .or_else(|| entry.inherited_resources.clone());
-        let fonts = self.load_fonts(resources_obj.as_ref())?;
-        let xobjects = self.load_form_xobjects(resources_obj.as_ref());
-
-        // Collect content streams
-        let Some(contents) = page_dict.get("Contents").cloned() else {
+        let Some(contents) = page_dict.get("Contents") else {
             return Ok(String::new());
         };
-        let stream_objs: Vec<(BTreeMap<String, Obj>, Vec<u8>)> = match self.resolve(&contents, 0) {
-            Some(Obj::Stream { dict, data }) => vec![(dict.clone(), data.clone())],
-            Some(Obj::Array(arr)) => arr
-                .iter()
-                .filter_map(|item| match self.resolve(item, 0) {
-                    Some(Obj::Stream { dict, data }) => Some((dict.clone(), data.clone())),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
+        let entries: &[Obj] = match self.resolve(contents, 0) {
+            Some(Obj::Array(arr)) => arr,
+            Some(other) => std::slice::from_ref(other),
+            None => &[],
         };
 
         let mut combined = Vec::new();
-        for (dict, raw) in stream_objs {
-            let decoded = self.decode_stream(&dict, &raw)?;
+        for entry in entries {
+            // One `/Contents` array can be shared by every page; charging each
+            // entry (the separator below) keeps that from multiplying.
+            self.charge_decoded(1)?;
+            let Some(Obj::Stream { dict, data }) = self.resolve(entry, 0) else {
+                continue;
+            };
+            let decoded = self.decode_stream(dict, data)?;
             if !combined.is_empty() {
                 combined.push(b'\n');
             }
             combined.extend_from_slice(&decoded);
         }
 
-        self.interpret_content_stream(&combined, &fonts, &xobjects, 0)
+        let scope = FontScope {
+            fonts: &resources.fonts,
+            parent: None,
+        };
+        self.interpret_content_stream(&combined, &scope, &resources.forms, 0)
     }
 
-    fn load_fonts(
-        &mut self,
-        resources_obj: Option<&Obj>,
-    ) -> Result<HashMap<String, FontDecoder>, PdfError> {
-        let mut fonts = HashMap::new();
-        let Some(res_dict) = resources_obj
-            .and_then(|o| self.resolve(o, 0))
-            .and_then(Obj::as_dict)
-            .cloned()
-        else {
-            return Ok(fonts);
+    /// Fonts and form XObjects of the `/Resources` held by `owner` (a page,
+    /// `/Pages` node or form XObject), built once per distinct dictionary.
+    fn resources_of(&self, owner: Option<u32>) -> Result<Rc<Resources>, PdfError> {
+        let Some(owner) = owner else {
+            return Ok(Rc::default());
         };
-        let Some(font_dict) = res_dict
-            .get("Font")
+        let Some(res_obj) = self
+            .objects
+            .get(&owner)
+            .and_then(Obj::as_dict)
+            .and_then(|d| d.get("Resources"))
+        else {
+            return Ok(Rc::default());
+        };
+        let key = match res_obj {
+            Obj::Ref(num) => ResourcesKey::Ref(*num),
+            _ => ResourcesKey::InlineIn(owner),
+        };
+        if let Some(hit) = self.resources.borrow().get(&key) {
+            return Ok(Rc::clone(hit));
+        }
+        let built = Rc::new(Resources {
+            fonts: self.load_fonts(res_obj)?,
+            forms: self.load_form_xobjects(res_obj)?,
+        });
+        self.resources.borrow_mut().insert(key, Rc::clone(&built));
+        Ok(built)
+    }
+
+    fn load_fonts(&self, resources_obj: &Obj) -> Result<FontMap, PdfError> {
+        let mut fonts = HashMap::new();
+        let Some(font_dict) = self
+            .resolve(resources_obj, 0)
+            .and_then(Obj::as_dict)
+            .and_then(|res| res.get("Font"))
             .and_then(|o| self.resolve(o, 0))
             .and_then(Obj::as_dict)
-            .cloned()
         else {
             return Ok(fonts);
         };
 
         for (font_name, font_ref) in font_dict {
-            let Some(fdict) = self.resolve(&font_ref, 0).and_then(Obj::as_dict).cloned() else {
-                continue;
+            self.charge_expansion(font_name.len() + ENTRY_OVERHEAD_BYTES)?;
+            let cached = font_ref
+                .as_ref()
+                .and_then(|num| self.fonts.borrow().get(&num).cloned());
+            let decoder = match cached {
+                Some(decoder) => decoder,
+                None => {
+                    let Some(fdict) = self.resolve(font_ref, 0).and_then(Obj::as_dict) else {
+                        continue;
+                    };
+                    let decoder = Rc::new(self.build_font_decoder(fdict)?);
+                    if let Some(num) = font_ref.as_ref() {
+                        self.fonts.borrow_mut().insert(num, Rc::clone(&decoder));
+                    }
+                    decoder
+                }
             };
-            let decoder = self.build_font_decoder(&fdict)?;
-            fonts.insert(font_name, decoder);
+            fonts.insert(font_name.clone(), decoder);
         }
         Ok(fonts)
     }
 
-    fn build_font_decoder(
-        &mut self,
-        fdict: &BTreeMap<String, Obj>,
-    ) -> Result<FontDecoder, PdfError> {
+    fn build_font_decoder(&self, fdict: &BTreeMap<String, Obj>) -> Result<FontDecoder, PdfError> {
         let mut decoder = FontDecoder::default();
 
         // Check /ToUnicode CMap stream
-        if let Some(Obj::Stream { dict, data }) = fdict
-            .get("ToUnicode")
-            .and_then(|o| self.resolve(o, 0))
-            .cloned()
+        if let Some(Obj::Stream { dict, data }) =
+            fdict.get("ToUnicode").and_then(|o| self.resolve(o, 0))
         {
-            let cmap_bytes = self.decode_stream(&dict, &data)?;
-            decoder.cmap = Some(ToUnicodeCMap::parse(&cmap_bytes));
+            let cmap_bytes = self.decode_stream(dict, data)?;
+            decoder.cmap = Some(ToUnicodeCMap::parse(&cmap_bytes, &mut |bytes| {
+                self.charge_expansion(bytes)
+            })?);
         }
 
         // Check /Encoding
@@ -797,12 +948,20 @@ impl PdfDoc {
                         .and_then(|d| self.resolve(d, 0))
                         .and_then(Obj::as_array)
                     {
+                        // One shared array can back many font objects, each
+                        // walking it again; only single-byte codes are ever
+                        // looked up, so later codes are not stored.
+                        self.charge_expansion(diffs.len())?;
                         let mut code = 0u32;
                         for item in diffs {
                             match item {
-                                Obj::Int(n) if *n >= 0 => code = *n as u32,
+                                Obj::Int(n) if *n >= 0 => {
+                                    code = u32::try_from(*n).unwrap_or(u32::MAX)
+                                }
                                 Obj::Name(glyph) => {
-                                    if let Some(ch) = glyph_name_to_str(glyph) {
+                                    if let Some(ch) =
+                                        glyph_name_to_str(glyph).filter(|_| code <= 0xFF)
+                                    {
                                         decoder.differences.insert(code, ch.to_owned());
                                     }
                                     code = code.saturating_add(1);
@@ -819,22 +978,21 @@ impl PdfDoc {
         Ok(decoder)
     }
 
-    fn load_form_xobjects(&self, resources_obj: Option<&Obj>) -> HashMap<String, u32> {
+    /// Each `/Resources` dictionary builds its own map, and many of them can
+    /// name one large shared `/XObject` dictionary, so entries are charged.
+    fn load_form_xobjects(&self, resources_obj: &Obj) -> Result<HashMap<String, u32>, PdfError> {
         let mut out = HashMap::new();
-        let Some(res_dict) = resources_obj
+        let Some(xobj_dict) = self
+            .resolve(resources_obj, 0)
+            .and_then(Obj::as_dict)
+            .and_then(|res| res.get("XObject"))
             .and_then(|o| self.resolve(o, 0))
             .and_then(Obj::as_dict)
         else {
-            return out;
-        };
-        let Some(xobj_dict) = res_dict
-            .get("XObject")
-            .and_then(|o| self.resolve(o, 0))
-            .and_then(Obj::as_dict)
-        else {
-            return out;
+            return Ok(out);
         };
         for (name, val) in xobj_dict {
+            self.charge_expansion(name.len() + ENTRY_OVERHEAD_BYTES)?;
             if let Some(num) = val.as_ref() {
                 if let Some(d) = self.objects.get(&num).and_then(Obj::as_dict) {
                     if d.get("Subtype").and_then(Obj::as_name) == Some("Form") {
@@ -843,26 +1001,25 @@ impl PdfDoc {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn interpret_content_stream(
-        &mut self,
+        &self,
         stream: &[u8],
-        fonts: &HashMap<String, FontDecoder>,
-        xobjects: &HashMap<String, u32>,
+        fonts: &FontScope<'_>,
+        forms: &HashMap<String, u32>,
         depth: usize,
     ) -> Result<String, PdfError> {
         if depth > 8 {
             return Ok(String::new());
         }
-        let tokens = tokenize_content_stream(stream);
         let mut operands: Vec<ContentToken> = Vec::new();
         let mut current_font: Option<&FontDecoder> = None;
         let mut out = String::new();
         let mut last_tm_y: Option<f64> = None;
 
-        for tok in tokens {
+        for tok in content_tokens(stream) {
             match tok {
                 ContentToken::Op(op) => {
                     match op.as_str() {
@@ -908,22 +1065,13 @@ impl PdfDoc {
                         }
                         "Tj" => {
                             if let Some(ContentToken::Str(bytes)) = operands.last() {
-                                let decoded = decode_text_bytes(bytes, current_font);
-                                out.push_str(&decoded);
+                                self.push_decoded(&mut out, bytes, current_font)?;
                             }
                         }
-                        "'" => {
+                        "'" | "\"" => {
                             push_newline(&mut out);
                             if let Some(ContentToken::Str(bytes)) = operands.last() {
-                                let decoded = decode_text_bytes(bytes, current_font);
-                                out.push_str(&decoded);
-                            }
-                        }
-                        "\"" => {
-                            push_newline(&mut out);
-                            if let Some(ContentToken::Str(bytes)) = operands.last() {
-                                let decoded = decode_text_bytes(bytes, current_font);
-                                out.push_str(&decoded);
+                                self.push_decoded(&mut out, bytes, current_font)?;
                             }
                         }
                         "TJ" => {
@@ -931,8 +1079,7 @@ impl PdfDoc {
                                 for item in items {
                                     match item {
                                         ContentToken::Str(bytes) => {
-                                            let decoded = decode_text_bytes(bytes, current_font);
-                                            out.push_str(&decoded);
+                                            self.push_decoded(&mut out, bytes, current_font)?;
                                         }
                                         ContentToken::Num(kern) if *kern <= -180.0 => {
                                             push_space_if_needed(&mut out);
@@ -944,30 +1091,12 @@ impl PdfDoc {
                         }
                         "Do" => {
                             if let Some(ContentToken::Name(ref name)) = operands.last() {
-                                if let Some(&form_num) = xobjects.get(name) {
-                                    if let Some(Obj::Stream { dict, data }) =
-                                        self.objects.get(&form_num).cloned()
-                                    {
-                                        let form_res = dict.get("Resources").cloned();
-                                        let mut merged_fonts = fonts.clone();
-                                        if let Ok(local_fonts) = self.load_fonts(form_res.as_ref())
-                                        {
-                                            merged_fonts.extend(local_fonts);
-                                        }
-                                        let form_xobjs = self.load_form_xobjects(form_res.as_ref());
-                                        if let Ok(form_bytes) = self.decode_stream(&dict, &data) {
-                                            let sub = self.interpret_content_stream(
-                                                &form_bytes,
-                                                &merged_fonts,
-                                                &form_xobjs,
-                                                depth + 1,
-                                            )?;
-                                            if !sub.trim().is_empty() {
-                                                push_newline(&mut out);
-                                                out.push_str(sub.trim());
-                                                push_newline(&mut out);
-                                            }
-                                        }
+                                if let Some(&form_num) = forms.get(name) {
+                                    let sub = self.interpret_form(form_num, fonts, depth)?;
+                                    if !sub.trim().is_empty() {
+                                        push_newline(&mut out);
+                                        self.push_text(&mut out, sub.trim())?;
+                                        push_newline(&mut out);
                                     }
                                 }
                             }
@@ -976,11 +1105,40 @@ impl PdfDoc {
                     }
                     operands.clear();
                 }
-                other => operands.push(other),
+                other => {
+                    if operands.len() == MAX_OPERANDS {
+                        operands.remove(0);
+                    }
+                    operands.push(other);
+                }
             }
         }
 
         Ok(clean_page_text(&out))
+    }
+
+    fn interpret_form(
+        &self,
+        form_num: u32,
+        caller_fonts: &FontScope<'_>,
+        depth: usize,
+    ) -> Result<String, PdfError> {
+        let Some(Obj::Stream { dict, data }) = self.objects.get(&form_num) else {
+            return Ok(String::new());
+        };
+        // A form whose fonts or stream exceed a budget is skipped like an
+        // unreadable one; the budget stays spent, so repeated calls end quickly.
+        let Ok(resources) = self.resources_of(Some(form_num)) else {
+            return Ok(String::new());
+        };
+        let Ok(form_bytes) = self.decode_stream(dict, data) else {
+            return Ok(String::new());
+        };
+        let scope = FontScope {
+            fonts: &resources.fonts,
+            parent: Some(caller_fonts),
+        };
+        self.interpret_content_stream(&form_bytes, &scope, &resources.forms, depth + 1)
     }
 }
 
@@ -1029,74 +1187,79 @@ struct ToUnicodeCMap {
 }
 
 impl ToUnicodeCMap {
-    fn parse(bytes: &[u8]) -> Self {
+    /// `charge` is called with the cost of every entry before it is stored and
+    /// stops the parse with its error, so a `bfrange` that repeats a long
+    /// destination 65,536 times cannot outgrow the caller's budget.
+    fn parse(
+        bytes: &[u8],
+        charge: &mut dyn FnMut(usize) -> Result<(), PdfError>,
+    ) -> Result<Self, PdfError> {
         let mut cmap = Self::default();
         let text = String::from_utf8_lossy(bytes);
-        let tokens = tokenize_cmap(&text);
-        let mut i = 0usize;
+        let mut tokens = cmap_tokens(&text);
 
-        while i < tokens.len() {
-            match tokens[i].as_str() {
-                "beginbfchar" => {
-                    i += 1;
-                    while i + 1 < tokens.len() && tokens[i] != "endbfchar" {
-                        let src = &tokens[i];
-                        let dst = &tokens[i + 1];
-                        if let (Some(src_bytes), Some(dst_str)) = (
-                            parse_cmap_hex(src),
-                            parse_cmap_hex(dst).map(|b| decode_utf16be(&b)),
-                        ) {
-                            cmap.insert(&src_bytes, dst_str);
-                        }
-                        i += 2;
+        while let Some(token) = tokens.next() {
+            match token {
+                "beginbfchar" => loop {
+                    let Some(src) = tokens.next().filter(|&t| t != "endbfchar") else {
+                        break;
+                    };
+                    let Some(dst) = tokens.next() else {
+                        break;
+                    };
+                    if let (Some(src_bytes), Some(dst_bytes)) =
+                        (parse_cmap_hex(src), parse_cmap_hex(dst))
+                    {
+                        charge(dst_bytes.len() + ENTRY_OVERHEAD_BYTES)?;
+                        cmap.insert(&src_bytes, decode_utf16be(&dst_bytes));
                     }
-                }
-                "beginbfrange" => {
-                    i += 1;
-                    while i + 2 < tokens.len() && tokens[i] != "endbfrange" {
-                        let start_tok = &tokens[i];
-                        let end_tok = &tokens[i + 1];
-                        let dst_tok = &tokens[i + 2];
-                        if let (Some(start_b), Some(end_b)) =
-                            (parse_cmap_hex(start_tok), parse_cmap_hex(end_tok))
-                        {
-                            let start_code = bytes_to_u32(&start_b);
-                            let end_code = bytes_to_u32(&end_b);
-                            let width = start_b.len();
-                            if dst_tok == "[" {
-                                // Array destination: `<start> <end> [<d1> <d2> ...]`
-                                i += 3;
-                                let mut code = start_code;
-                                while i < tokens.len() && tokens[i] != "]" {
-                                    if code <= end_code {
-                                        if let Some(db) = parse_cmap_hex(&tokens[i]) {
-                                            cmap.insert_code(width, code, decode_utf16be(&db));
-                                        }
-                                        code = code.saturating_add(1);
-                                    }
-                                    i += 1;
-                                }
-                                if i < tokens.len() && tokens[i] == "]" {
-                                    i += 1;
-                                }
+                },
+                "beginbfrange" => loop {
+                    let Some(start_tok) = tokens.next().filter(|&t| t != "endbfrange") else {
+                        break;
+                    };
+                    let (Some(end_tok), Some(dst_tok)) = (tokens.next(), tokens.next()) else {
+                        break;
+                    };
+                    let range = parse_cmap_hex(start_tok).zip(parse_cmap_hex(end_tok));
+                    if dst_tok == "[" {
+                        // Array destination: `<start> <end> [<d1> <d2> ...]`
+                        let mut code = range.as_ref().map(|(s, _)| bytes_to_u32(s));
+                        for item in tokens.by_ref().take_while(|&t| t != "]") {
+                            let (Some(current), Some((start_b, end_b))) = (code, range.as_ref())
+                            else {
                                 continue;
-                            } else if let Some(mut dst_b) = parse_cmap_hex(dst_tok) {
-                                // Scalar destination: increment last code unit for each step
-                                let count = end_code.saturating_sub(start_code).min(65535);
-                                for offset in 0..=count {
-                                    let code = start_code + offset;
-                                    cmap.insert_code(width, code, decode_utf16be(&dst_b));
-                                    increment_be_bytes(&mut dst_b);
-                                }
+                            };
+                            if current > bytes_to_u32(end_b) {
+                                continue;
                             }
+                            if let Some(db) = parse_cmap_hex(item) {
+                                charge(db.len() + ENTRY_OVERHEAD_BYTES)?;
+                                cmap.insert_code(start_b.len(), current, decode_utf16be(&db));
+                            }
+                            code = Some(current.saturating_add(1));
                         }
-                        i += 3;
+                    } else if let (Some((start_b, end_b)), Some(mut dst_b)) =
+                        (range, parse_cmap_hex(dst_tok))
+                    {
+                        // Scalar destination: increment last code unit for each step
+                        let start_code = bytes_to_u32(&start_b);
+                        let count = bytes_to_u32(&end_b).saturating_sub(start_code).min(65535);
+                        for offset in 0..=count {
+                            charge(dst_b.len() + ENTRY_OVERHEAD_BYTES)?;
+                            cmap.insert_code(
+                                start_b.len(),
+                                start_code + offset,
+                                decode_utf16be(&dst_b),
+                            );
+                            increment_be_bytes(&mut dst_b);
+                        }
                     }
-                }
-                _ => i += 1,
+                },
+                _ => {}
             }
         }
-        cmap
+        Ok(cmap)
     }
 
     fn insert(&mut self, src: &[u8], dst: String) {
@@ -1126,10 +1289,14 @@ impl ToUnicodeCMap {
         }
     }
 
-    fn decode(&self, bytes: &[u8]) -> String {
+    /// `None` once the decoded text would exceed `max_len` bytes.
+    fn decode(&self, bytes: &[u8], max_len: usize) -> Option<String> {
         let mut out = String::new();
         let mut i = 0usize;
         while i < bytes.len() {
+            if out.len() > max_len {
+                return None;
+            }
             if self.has_2byte && i + 1 < bytes.len() {
                 let code = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
                 if let Some(s) = self.map_2byte.get(&code) {
@@ -1157,53 +1324,56 @@ impl ToUnicodeCMap {
                 i += 1;
             }
         }
-        out
+        (out.len() <= max_len).then_some(out)
     }
 }
 
-fn tokenize_cmap(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+/// Yields CMap tokens one at a time as slices of `input`: a stored `String`
+/// per token costs about ten times the CMap's own size.
+fn cmap_tokens(input: &str) -> impl Iterator<Item = &str> + '_ {
     let bytes = input.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-        } else if b == b'%' {
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
                 i += 1;
-            }
-        } else if b == b'<' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'>' {
+            } else if b == b'%' {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            } else if b == b'<' {
+                let start = i;
                 i += 1;
-            }
-            if i < bytes.len() {
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                return Some(&input[start..i]);
+            } else if b == b'[' || b == b']' {
                 i += 1;
+                return Some(&input[i - 1..i]);
+            } else {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'<' | b'>' | b'[' | b']' | b'%')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    // A stray `>` (the second one of `>>` closing `/CIDSystemInfo << ... >>`)
+                    // matches no branch; skip it or this loop never advances.
+                    i += 1;
+                    continue;
+                }
+                return Some(&input[start..i]);
             }
-            tokens.push(input[start..i].to_owned());
-        } else if b == b'[' || b == b']' {
-            tokens.push((b as char).to_string());
-            i += 1;
-        } else {
-            let start = i;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'<' | b'>' | b'[' | b']' | b'%')
-            {
-                i += 1;
-            }
-            if i == start {
-                // A stray `>` (the second one of `>>` closing `/CIDSystemInfo << ... >>`)
-                // matches no branch; skip it or this loop never advances.
-                i += 1;
-                continue;
-            }
-            tokens.push(input[start..i].to_owned());
         }
-    }
-    tokens
+        None
+    })
 }
 
 fn parse_cmap_hex(tok: &str) -> Option<Vec<u8>> {
@@ -1249,19 +1419,21 @@ fn increment_be_bytes(bytes: &mut [u8]) {
     }
 }
 
-fn decode_text_bytes(bytes: &[u8], font: Option<&FontDecoder>) -> String {
+/// `None` when a ToUnicode CMap would expand `bytes` past `max_len`; the
+/// other decodings yield at most three output bytes per input byte.
+fn decode_text_bytes(bytes: &[u8], font: Option<&FontDecoder>, max_len: usize) -> Option<String> {
     if bytes.starts_with(&[0xFE, 0xFF]) {
-        return decode_utf16be(&bytes[2..]);
+        return Some(decode_utf16be(&bytes[2..]));
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        return decode_utf16le(&bytes[2..]);
+        return Some(decode_utf16le(&bytes[2..]));
     }
     if let Some(decoder) = font {
         if let Some(ref cmap) = decoder.cmap {
-            return cmap.decode(bytes);
+            return cmap.decode(bytes, max_len);
         }
         if decoder.identity_2byte && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
-            return decode_utf16be(bytes);
+            return Some(decode_utf16be(bytes));
         }
         if !decoder.differences.is_empty() {
             let mut out = String::new();
@@ -1272,10 +1444,10 @@ fn decode_text_bytes(bytes: &[u8], font: Option<&FontDecoder>) -> String {
                     out.push(pdf_doc_encoding_char(b));
                 }
             }
-            return out;
+            return Some(out);
         }
     }
-    decode_pdf_doc_encoding(bytes)
+    Some(decode_pdf_doc_encoding(bytes))
 }
 
 /// Decode a PDF text string (used in `/Info` metadata like `/Title`, `/Author`):
@@ -1402,34 +1574,39 @@ fn glyph_name_to_str(name: &str) -> Option<&'static str> {
 // Stream decompression (bounded against zip bombs)
 // ---------------------------------------------------------------------------
 
-fn decompress_flate(data: &[u8], max_out: usize) -> Result<Vec<u8>, PdfError> {
+/// Inflates `data` (zlib, else raw deflate) into at most `max_out` bytes.
+/// Also returns how many bytes every attempt produced, so the caller can
+/// charge work that ended in an error.
+fn decompress_flate(data: &[u8], max_out: usize) -> (Result<Vec<u8>, PdfError>, usize) {
     let limit = (max_out as u64).saturating_add(1);
     let mut buf = Vec::new();
-    let zlib_res = ZlibDecoder::new(data).take(limit).read_to_end(&mut buf);
-    if zlib_res.is_ok() {
-        if buf.len() > max_out {
-            return Err(PdfError::TooLarge {
+    let zlib_ok = ZlibDecoder::new(data)
+        .take(limit)
+        .read_to_end(&mut buf)
+        .is_ok();
+    let mut produced = buf.len();
+    if !zlib_ok {
+        // Fallback to raw deflate if zlib header is absent
+        buf.clear();
+        let deflate_res = DeflateDecoder::new(data).take(limit).read_to_end(&mut buf);
+        produced = produced.saturating_add(buf.len());
+        if let Err(err) = deflate_res {
+            return (
+                Err(PdfError::Invalid(format!("FlateDecode failed: {err}"))),
+                produced,
+            );
+        }
+    }
+    if buf.len() > max_out {
+        return (
+            Err(PdfError::TooLarge {
                 size: buf.len(),
                 max_bytes: max_out,
-            });
-        }
-        return Ok(buf);
+            }),
+            produced,
+        );
     }
-    // Fallback to raw deflate if zlib header is absent
-    buf.clear();
-    let deflate_res = DeflateDecoder::new(data).take(limit).read_to_end(&mut buf);
-    match deflate_res {
-        Ok(_) => {
-            if buf.len() > max_out {
-                return Err(PdfError::TooLarge {
-                    size: buf.len(),
-                    max_bytes: max_out,
-                });
-            }
-            Ok(buf)
-        }
-        Err(err) => Err(PdfError::Invalid(format!("FlateDecode failed: {err}"))),
-    }
+    (Ok(buf), produced)
 }
 
 fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
@@ -1479,24 +1656,31 @@ impl ContentToken {
     }
 }
 
-fn tokenize_content_stream(bytes: &[u8]) -> Vec<ContentToken> {
-    let mut tokens = Vec::new();
+/// Yields tokens one at a time: collecting a whole stream first costs about
+/// 20 bytes of `ContentToken` per input byte.
+fn content_tokens(bytes: &[u8]) -> impl Iterator<Item = ContentToken> + '_ {
     let mut pos = 0usize;
-    while pos < bytes.len() {
+    std::iter::from_fn(move || loop {
         skip_ws_and_comments(bytes, &mut pos);
         if pos >= bytes.len() {
-            break;
+            return None;
         }
-        if let Some(tok) = parse_content_token(bytes, &mut pos, 0) {
-            tokens.push(tok);
-        } else {
-            pos += 1;
+        let mut items_left = MAX_ARRAY_ITEMS;
+        if let Some(tok) = parse_content_token(bytes, &mut pos, 0, &mut items_left) {
+            return Some(tok);
         }
-    }
-    tokens
+        pos += 1;
+    })
 }
 
-fn parse_content_token(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<ContentToken> {
+/// `items_left` is shared by all arrays nested in one token, so nesting cannot
+/// multiply the per-array cap.
+fn parse_content_token(
+    bytes: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    items_left: &mut usize,
+) -> Option<ContentToken> {
     if depth > 16 || *pos >= bytes.len() {
         return None;
     }
@@ -1527,8 +1711,11 @@ fn parse_content_token(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<Co
                     }
                     break;
                 }
-                if let Some(item) = parse_content_token(bytes, pos, depth + 1) {
-                    items.push(item);
+                if let Some(item) = parse_content_token(bytes, pos, depth + 1, items_left) {
+                    if *items_left > 0 {
+                        *items_left -= 1;
+                        items.push(item);
+                    }
                 } else {
                     *pos += 1;
                 }
