@@ -502,6 +502,17 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
         })
         .unwrap_or_default();
     let text = chunks.join(separator);
+    let status = document["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .filter(|&s| s != 0)
+        .unwrap_or(200);
+    let url = document["url"].as_str().unwrap_or("");
+    let tier = match &args.command {
+        ExtractCommand::Fetch(_) => rustscrapling_fetch::FetchTier::Browser,
+        _ => rustscrapling_fetch::FetchTier::Http,
+    };
+    crate::network::validate_extracted_content(status, &text, format, tier, url)?;
     let path = if output.is_absolute() {
         output
     } else {

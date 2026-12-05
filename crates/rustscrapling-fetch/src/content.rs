@@ -408,9 +408,16 @@ const INTERSTITIAL_PROMPTS: &[&str] = &[
     "pardon our interruption",
     "please enable js and disable any ad blocker",
     "request unsuccessful. incapsula incident id",
+    "enter the characters you see below",
+    "sorry, we just need to make sure you're not a robot",
+    "type the characters you see in this image",
+    "click the button below to continue shopping",
+    "下に表示されている文字を入力してください",
+    "ロボットではないことを確認する必要があります",
+    "ショッピングを続けるには、下のボタンをクリックしてください",
 ];
 
-pub(crate) fn is_interstitial(source: &str) -> bool {
+pub fn is_interstitial(source: &str) -> bool {
     let mut text = Vec::with_capacity(512);
     let mut too_long = false;
     walk_text(source, |byte| {
@@ -432,7 +439,10 @@ pub(crate) fn is_interstitial(source: &str) -> bool {
     if too_long {
         return false;
     }
-    let text = String::from_utf8_lossy(&text).replace('\u{2019}', "'");
+    let text = String::from_utf8_lossy(&text)
+        .replace('\u{2019}', "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
     INTERSTITIAL_PROMPTS
         .iter()
         .any(|prompt| text.contains(prompt))
@@ -627,6 +637,32 @@ mod tests {
     #[test]
     fn short_visible_paragraph_is_usable() {
         let body = response(b"<html><body><p>OK</p></body></html>".to_vec(), "text/html");
+        assert!(ContentInput::from(&body).defect().is_none());
+    }
+
+    #[test]
+    fn amazon_captcha_interstitials_are_blocked() {
+        for html in [
+            "<!doctype html><html><head><title>Amazon.com</title></head><body><h4>Enter the characters you see below</h4><p>Sorry, we just need to make sure you&#39;re not a robot.</p><form><label>Type the characters you see in this image:</label><input name='field-keywords'></form></body></html>",
+            "<!doctype html><html><head><title>Amazon.co.jp</title></head><body><h4>下に表示されている文字を入力してください</h4><p>申し訳ありませんが、ロボットではないことを確認する必要があります。</p></body></html>",
+            "<!doctype html><html><body><p>Click the button below to continue shopping</p></body></html>",
+        ] {
+            let body = response(html.as_bytes().to_vec(), "text/html; charset=utf-8");
+            assert_eq!(
+                ContentInput::from(&body).defect().map(|error| error.kind),
+                Some(FetchErrorKind::Blocked),
+                "expected blocked for: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_article_mentioning_captcha_phrase_is_not_blocked() {
+        let filler = "This article analyzes e-commerce anti-bot measures in detail. ".repeat(50);
+        let html = format!(
+            "<!doctype html><html><body><article><p>Sites often show \"Enter the characters you see below\" on bot checks.</p><p>{filler}</p></article></body></html>"
+        );
+        let body = response(html.into_bytes(), "text/html; charset=utf-8");
         assert!(ContentInput::from(&body).defect().is_none());
     }
 }

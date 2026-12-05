@@ -769,23 +769,27 @@ fn run() -> Result<(), String> {
                     .get(url.clone())
                     .await
                     .map_err(|e| format!("scrape failed: {e}"))?;
-                // The same charset resolution as `get`: header, <meta>, BOM, UTF-8.
+                // Validate bot checks, HTTP status, empty bodies, and charset
+                // through the same shared gate as `get`/`fetch`/`auto` before
+                // serializing output.
                 let input = rustscrapling_fetch::ContentInput::from(&resp);
-                let html = input
-                    .decode_source()
-                    .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
-                let extracted = rustscrapling_extract::extract(
-                    &html,
-                    rustscrapling_extract::ExtractOptions {
-                        page_url: Some(&resp.final_url),
-                        query: None,
-                        content_language: input.header("content-language"),
-                    },
-                )?;
+                let content_language = input.header("content-language").map(str::to_owned);
+                let decoded = network::validate_and_extract(input, None)?;
+                let extracted = match decoded.extracted {
+                    Some(page) => page,
+                    None => rustscrapling_extract::extract(
+                        &decoded.source,
+                        rustscrapling_extract::ExtractOptions {
+                            page_url: Some(&resp.final_url),
+                            query: None,
+                            content_language: content_language.as_deref(),
+                        },
+                    )?,
+                };
                 let md = if only_main_content {
                     extracted.markdown
                 } else {
-                    rustscrapling_extract::markdown(&html)?
+                    rustscrapling_extract::markdown(&decoded.source)?
                 };
                 let payload = json!({
                     "success": (200..300).contains(&resp.status),

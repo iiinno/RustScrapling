@@ -4,7 +4,7 @@
 
 pub mod clearance;
 mod content;
-pub use content::{content_defect, ContentInput, DecodedContent};
+pub use content::{content_defect, is_interstitial, ContentInput, DecodedContent};
 
 use rustscrapling_http::{
     ErrorKind as HttpErrorKind, HttpClient, HttpError, HttpRequest, HttpResponse,
