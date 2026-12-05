@@ -1,9 +1,11 @@
 //! HTTP-backed crawler adapter: JSON, NDJSON, CSV or XML, streamed page by page.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use rustscrapling_http::{HttpClient, HttpOptions};
@@ -11,6 +13,7 @@ use rustscrapling_spider::{
     crawl, CrawlItem, CrawlSpec, CrawlTemplate, FetchFuture, FetchPage, Fetcher,
 };
 use serde_json::json;
+use url::Url;
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum)]
 pub enum CrawlFormat {
@@ -37,13 +40,28 @@ pub struct CrawlArgs {
     /// Optional WARC/1.1 archive path (.warc or .warc.gz) for deterministic replay (§4.1).
     #[arg(long)]
     pub warc: Option<PathBuf>,
+    /// Suppress Crawl-delay/Request-rate notices and per-page progress updates on stderr.
+    #[arg(short, long)]
+    pub quiet: bool,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RobotsPacingNotice {
+    crawl_delay: Option<Duration>,
+    request_rate: Option<(String, Duration)>,
+    minimum_delay: Duration,
 }
 
 struct HttpBackend {
     client: HttpClient,
     warc: Option<Arc<rustscrapling_extract::WarcWriter>>,
+    obey_robots: bool,
+    quiet: bool,
+    spec_delay: Duration,
+    planned_pages: Option<usize>,
+    notified_origins: Mutex<HashSet<String>>,
 }
 
 impl Fetcher for HttpBackend {
@@ -79,6 +97,32 @@ impl Fetcher for HttpBackend {
             let body = rustscrapling_fetch::ContentInput::from(&response)
                 .decode_source()
                 .map_err(|error| format!("{}: {}", error.kind.as_str(), error.message))?;
+            if self.obey_robots && !self.quiet && (200..300).contains(&response.status) {
+                if let Ok(parsed) = Url::parse(url) {
+                    if parsed.path() == "/robots.txt" && parsed.query().is_none() {
+                        let origin = parsed.origin().ascii_serialization();
+                        let should_notify = self
+                            .notified_origins
+                            .lock()
+                            .map(|mut set| set.insert(origin.clone()))
+                            .unwrap_or(false);
+                        if should_notify {
+                            let pacing = parse_robots_pacing(&body);
+                            if !pacing.minimum_delay.is_zero() {
+                                let applied_delay = pacing.minimum_delay.max(self.spec_delay);
+                                let line = format_robots_delay_notice(
+                                    &origin,
+                                    &pacing,
+                                    applied_delay,
+                                    self.planned_pages,
+                                );
+                                eprintln!("{line}");
+                                let _ = io::stderr().flush();
+                            }
+                        }
+                    }
+                }
+            }
             Ok(FetchPage {
                 headers: Default::default(),
                 status: response.status,
@@ -132,7 +176,9 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         CrawlFormat::Xml => writer.write_all(
             b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<crawl schema_version=\"1\">\n",
         ),
-        CrawlFormat::Csv => writer.write_all(b"url,depth,status,error,links,content\r\n"),
+        CrawlFormat::Csv => writer
+            .write_all(b"url,depth,status,error,links,content\r\n")
+            .and_then(|()| writer.flush()),
         CrawlFormat::Ndjson => Ok(()),
     }
     .map_err(|e| format!("writing crawl header: {e}"))?;
@@ -141,34 +187,56 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         Some(path) => Some(Arc::new(rustscrapling_extract::WarcWriter::create(path)?)),
         None => None,
     };
-    let summary = runtime.block_on(crawl(
-        &spec,
-        Arc::new(HttpBackend { client, warc }),
-        |result| {
-            let mut body = result.body.clone();
-            if markdown_output && result.error.is_none() && result.status.is_some_and(|s| s < 400) {
-                if let Some(html) = body.as_deref() {
-                    body = rustscrapling_extract::extract(
-                        html,
-                        rustscrapling_extract::ExtractOptions {
-                            page_url: Some(&result.url),
-                            ..Default::default()
-                        },
-                    )
-                    .ok()
-                    .map(|page| page.markdown);
-                }
+    let planned_pages = planned_max_pages(&spec);
+    let backend = Arc::new(HttpBackend {
+        client,
+        warc,
+        obey_robots: spec.obey_robots,
+        quiet: args.quiet,
+        spec_delay: Duration::from_millis(spec.delay_ms),
+        planned_pages,
+        notified_origins: Mutex::new(HashSet::new()),
+    });
+    let crawl_started = Instant::now();
+    let mut fetched_pages = 0usize;
+    let summary = runtime.block_on(crawl(&spec, backend, |result| {
+        fetched_pages += 1;
+        let mut body = result.body.clone();
+        if markdown_output && result.error.is_none() && result.status.is_some_and(|s| s < 400) {
+            if let Some(html) = body.as_deref() {
+                body = rustscrapling_extract::extract(
+                    html,
+                    rustscrapling_extract::ExtractOptions {
+                        page_url: Some(&result.url),
+                        ..Default::default()
+                    },
+                )
+                .ok()
+                .map(|page| page.markdown);
             }
-            write_record(
-                &mut writer,
-                args.format,
-                &mut first,
-                result,
-                body.as_deref(),
-            )
-            .map_err(|e| format!("writing crawl output: {e}"))
-        },
-    ))?;
+        }
+        write_record(
+            &mut writer,
+            args.format,
+            &mut first,
+            result,
+            body.as_deref(),
+        )
+        .map_err(|e| format!("writing crawl output: {e}"))?;
+        if !args.quiet {
+            eprintln!(
+                "{}",
+                format_progress_line(
+                    fetched_pages,
+                    planned_pages,
+                    crawl_started.elapsed(),
+                    result
+                )
+            );
+            let _ = io::stderr().flush();
+        }
+        Ok(())
+    }))?;
     match args.format {
         CrawlFormat::Json => writer.write_all(b"\n]\n"),
         CrawlFormat::Xml => writer.write_all(b"</crawl>\n"),
@@ -207,7 +275,10 @@ fn write_record(
         "content": content,
     });
     match format {
-        CrawlFormat::Ndjson => writeln!(writer, "{value}"),
+        CrawlFormat::Ndjson => {
+            writeln!(writer, "{value}")?;
+            writer.flush()
+        }
         CrawlFormat::Json => {
             if !*first {
                 writer.write_all(b",\n")?;
@@ -215,16 +286,19 @@ fn write_record(
             *first = false;
             write!(writer, "{value}")
         }
-        CrawlFormat::Csv => writeln!(
-            writer,
-            "{},{},{},{},{},{}",
-            csv_cell(&item.url),
-            item.depth,
-            item.status.map(|s| s.to_string()).unwrap_or_default(),
-            csv_cell(item.error.as_deref().unwrap_or_default()),
-            csv_cell(&item.links.join(" ")),
-            csv_cell(content.unwrap_or_default())
-        ),
+        CrawlFormat::Csv => {
+            writeln!(
+                writer,
+                "{},{},{},{},{},{}",
+                csv_cell(&item.url),
+                item.depth,
+                item.status.map(|s| s.to_string()).unwrap_or_default(),
+                csv_cell(item.error.as_deref().unwrap_or_default()),
+                csv_cell(&item.links.join(" ")),
+                csv_cell(content.unwrap_or_default())
+            )?;
+            writer.flush()
+        }
         CrawlFormat::Xml => {
             writeln!(writer, "<item><url>{}</url><depth>{}</depth><status>{}</status><error>{}</error><content>{}</content>",
                 xml_text(&item.url),
@@ -238,6 +312,208 @@ fn write_record(
             writer.write_all(b"</item>\n")
         }
     }
+}
+
+fn planned_max_pages(spec: &CrawlSpec) -> Option<usize> {
+    if spec.max_pages == 0 {
+        return None;
+    }
+    if spec.max_depth == 0 {
+        Some(spec.start_urls.len().min(spec.max_pages))
+    } else {
+        Some(spec.max_pages)
+    }
+}
+
+fn robots_seconds(value: &str) -> Option<Duration> {
+    let seconds = value.trim().parse::<f64>().ok()?;
+    (seconds.is_finite() && (0.0..=86_400.0).contains(&seconds))
+        .then(|| Duration::from_secs_f64(seconds))
+}
+
+fn robots_request_rate(value: &str) -> Option<Duration> {
+    let (requests, seconds) = value.trim().split_once('/')?;
+    let requests = requests.trim().parse::<u32>().ok()?;
+    let period = robots_seconds(seconds)?;
+    if requests == 0 {
+        return None;
+    }
+    let nanos = period.as_nanos().div_ceil(u128::from(requests));
+    Some(Duration::from_nanos(nanos.min(u64::MAX as u128) as u64))
+}
+
+/// Extract `Crawl-delay` and `Request-rate` directives using the same user-agent
+/// precedence (`rustscrapling` over `*`) as `rustscrapling-spider`.
+fn parse_robots_pacing(source: &str) -> RobotsPacingNotice {
+    #[derive(Default)]
+    struct Group {
+        agents: Vec<String>,
+        pacing: RobotsPacingNotice,
+    }
+
+    let mut groups = Vec::<Group>::new();
+    let mut current = Group::default();
+    let mut agents = Vec::<String>::new();
+    let mut group_has_directives = false;
+
+    for raw in source.lines() {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if key == "user-agent" {
+            if group_has_directives {
+                current.agents = std::mem::take(&mut agents);
+                groups.push(std::mem::take(&mut current));
+                group_has_directives = false;
+            }
+            agents.push(value.to_ascii_lowercase());
+        } else if !agents.is_empty() {
+            match key.as_str() {
+                "crawl-delay" => {
+                    if let Some(delay) = robots_seconds(value) {
+                        current.pacing.crawl_delay = Some(
+                            current
+                                .pacing
+                                .crawl_delay
+                                .map_or(delay, |prev| prev.max(delay)),
+                        );
+                        current.pacing.minimum_delay = current.pacing.minimum_delay.max(delay);
+                    }
+                }
+                "request-rate" => {
+                    if let Some(delay) = robots_request_rate(value) {
+                        let replace = current
+                            .pacing
+                            .request_rate
+                            .as_ref()
+                            .is_none_or(|(_, prev)| delay >= *prev);
+                        if replace {
+                            current.pacing.request_rate = Some((value.to_owned(), delay));
+                        }
+                        current.pacing.minimum_delay = current.pacing.minimum_delay.max(delay);
+                    }
+                }
+                _ => {}
+            }
+            group_has_directives = true;
+        }
+    }
+    if !agents.is_empty() {
+        current.agents = agents;
+        groups.push(current);
+    }
+
+    let specific = groups
+        .iter()
+        .any(|group| group.agents.iter().any(|agent| agent == "rustscrapling"));
+    let mut selected = RobotsPacingNotice::default();
+    for group in groups {
+        let matches = group.agents.iter().any(|agent| {
+            if specific {
+                agent == "rustscrapling"
+            } else {
+                agent == "*"
+            }
+        });
+        if matches {
+            if let Some(delay) = group.pacing.crawl_delay {
+                selected.crawl_delay = Some(selected.crawl_delay.map_or(delay, |p| p.max(delay)));
+            }
+            if let Some((raw, delay)) = group.pacing.request_rate {
+                let replace = selected
+                    .request_rate
+                    .as_ref()
+                    .is_none_or(|(_, prev)| delay >= *prev);
+                if replace {
+                    selected.request_rate = Some((raw, delay));
+                }
+            }
+            selected.minimum_delay = selected.minimum_delay.max(group.pacing.minimum_delay);
+        }
+    }
+    selected
+}
+
+fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs >= 3600.0 {
+        let total = duration.as_secs();
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        format!("{h}h{m}m{s}s")
+    } else if secs >= 60.0 {
+        let total = duration.as_secs();
+        let m = total / 60;
+        let s = total % 60;
+        format!("{m}m{s}s")
+    } else if (secs - secs.round()).abs() < 0.005 {
+        format!("{}s", secs.round() as u64)
+    } else if secs >= 1.0 {
+        format!("{secs:.1}s")
+    } else {
+        let trimmed = format!("{secs:.3}");
+        let trimmed = trimmed.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}s")
+    }
+}
+
+fn format_robots_delay_notice(
+    origin: &str,
+    pacing: &RobotsPacingNotice,
+    applied_delay: Duration,
+    planned_pages: Option<usize>,
+) -> String {
+    let mut directives = Vec::new();
+    if let Some(delay) = pacing.crawl_delay {
+        directives.push(format!("Crawl-delay={}", format_duration(delay)));
+    }
+    if let Some((raw, _)) = &pacing.request_rate {
+        directives.push(format!("Request-rate={raw}"));
+    }
+    let directives_text = directives.join(", ");
+    let applied_text = format_duration(applied_delay);
+    match planned_pages {
+        Some(max_pages) => {
+            let waits = u32::try_from(max_pages.saturating_sub(1)).unwrap_or(u32::MAX);
+            let eta = applied_delay.saturating_mul(waits);
+            format!(
+                "[crawl] notice: robots.txt for {origin} specifies {directives_text} (applied delay={applied_text}, max_pages={max_pages}, eta~{})",
+                format_duration(eta)
+            )
+        }
+        None => format!(
+            "[crawl] notice: robots.txt for {origin} specifies {directives_text} (applied delay={applied_text})"
+        ),
+    }
+}
+
+fn format_progress_line(
+    fetched: usize,
+    planned_pages: Option<usize>,
+    elapsed: Duration,
+    item: &CrawlItem,
+) -> String {
+    let count = match planned_pages {
+        Some(total) => format!("{fetched}/{total}"),
+        None => fetched.to_string(),
+    };
+    let outcome = if let Some(status) = item.status {
+        format!("status={status}")
+    } else if let Some(err) = &item.error {
+        format!("error={err:?}")
+    } else {
+        "status=none".to_owned()
+    };
+    format!(
+        "[crawl] progress: {count} {outcome} depth={} elapsed={} url={}",
+        item.depth,
+        format_duration(elapsed),
+        item.url
+    )
 }
 
 /// Always quote cells so embedded commas, CRLF and quotes cannot change
@@ -309,5 +585,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct FlushCountingWriter {
+        buf: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for FlushCountingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_record_flushes_every_ndjson_and_csv_record() {
+        let item = CrawlItem {
+            url: "https://example.org/p1".into(),
+            depth: 0,
+            status: Some(200),
+            links: Vec::new(),
+            error: None,
+            body: None,
+            callback: None,
+            meta: Default::default(),
+        };
+        for format in [CrawlFormat::Ndjson, CrawlFormat::Csv] {
+            let mut writer = FlushCountingWriter {
+                buf: Vec::new(),
+                flushes: 0,
+            };
+            let mut first = true;
+            write_record(&mut writer, format, &mut first, &item, Some("body")).unwrap();
+            write_record(&mut writer, format, &mut first, &item, Some("body2")).unwrap();
+            assert_eq!(
+                writer.flushes, 2,
+                "expected flush per record for {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_robots_pacing_handles_crawl_delay_request_rate_and_precedence() {
+        let robots = "\
+User-agent: *
+Crawl-delay: 10
+Request-rate: 1/20
+
+User-agent: rustscrapling
+Crawl-delay: 0.25
+Request-rate: 2/1
+";
+        let pacing = parse_robots_pacing(robots);
+        assert_eq!(pacing.crawl_delay, Some(Duration::from_millis(250)));
+        assert_eq!(
+            pacing.request_rate,
+            Some(("2/1".to_owned(), Duration::from_millis(500)))
+        );
+        assert_eq!(pacing.minimum_delay, Duration::from_millis(500));
+
+        let notice = format_robots_delay_notice(
+            "http://127.0.0.1:8080",
+            &pacing,
+            pacing.minimum_delay,
+            Some(5),
+        );
+        assert!(notice.contains("Crawl-delay=0.25s"), "{notice}");
+        assert!(notice.contains("Request-rate=2/1"), "{notice}");
+        assert!(notice.contains("applied delay=0.5s"), "{notice}");
+        assert!(notice.contains("max_pages=5"), "{notice}");
+        assert!(notice.contains("eta~2s"), "{notice}");
     }
 }
