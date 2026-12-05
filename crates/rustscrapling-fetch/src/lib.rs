@@ -27,6 +27,7 @@ pub type BrowserFuture<'a> =
 pub mod handoff;
 pub mod learning;
 pub mod limitbreak;
+pub mod login_wall;
 pub mod plugins;
 mod private_file;
 pub mod response;
@@ -41,6 +42,7 @@ pub use limitbreak::{
     LimitBreakReceipt, LimitBreakRuntime, LimitBreakStatus, PlaybookIndex, ProfileSpec,
     ProxySelection, ProxyStats, WeightedProxyRotator,
 };
+pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
 pub use plugins::{
     PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
     PLUGIN_CONTRACT_VERSION,
@@ -50,7 +52,7 @@ pub use response::{
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
-pub use waf::{classify_waf, WafVendor};
+pub use waf::{classify_waf, classify_waf_with_url, WafVendor};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
@@ -144,6 +146,7 @@ pub enum FetchErrorKind {
     Transport,
     Empty,
     NeedsRendering,
+    LoginRequired,
     DecodeFailed,
     Plugin,
 }
@@ -160,6 +163,7 @@ impl FetchErrorKind {
             Self::BrowserUnavailable => "unavailable",
             Self::Empty => "empty",
             Self::NeedsRendering => "needs_rendering",
+            Self::LoginRequired => "login_required",
             Self::DecodeFailed => "decode_failed",
             Self::Plugin => "plugin",
         }
@@ -171,6 +175,8 @@ pub struct FetchError {
     pub message: String,
     pub hint: String,
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf_vendor: Option<WafVendor>,
 }
@@ -207,6 +213,7 @@ impl From<HttpError> for FetchError {
             }
             .into(),
             status: err.status,
+            final_url: None,
             waf_vendor: None,
         }
     }
@@ -599,6 +606,7 @@ impl Fetcher {
             message: "all LimitBreak proxy candidates failed".into(),
             hint: "Check configured LimitBreak proxies".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         }))
     }
@@ -629,6 +637,7 @@ impl Fetcher {
             message: format!("challenge hook task failed: {err}"),
             hint: "Check the LimitBreak challenge_hook plugin".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         })?
         .map_err(FetchError::from)?;
@@ -837,6 +846,7 @@ impl Fetcher {
             message: "no acquisition backend available".into(),
             hint: NO_BROWSER_HINT.into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         }))
     }
@@ -910,6 +920,7 @@ impl Fetcher {
                         message: "browser tier only supports GET requests".into(),
                         hint: "use HTTP for POST or PUT".into(),
                         status: None,
+                        final_url: None,
                         waf_vendor: None,
                     });
                 }
@@ -918,6 +929,7 @@ impl Fetcher {
                     message: "browser backend not configured".into(),
                     hint: NO_BROWSER_HINT.into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
@@ -1370,6 +1382,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         message: "invalid URL".into(),
         hint: "provide an absolute HTTP(S) URL".into(),
         status: None,
+        final_url: None,
         waf_vendor: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1378,6 +1391,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             message: "unsupported URL scheme".into(),
             hint: "only HTTP and HTTPS are supported".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         });
     }
@@ -1389,6 +1403,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             message: "missing hostname".into(),
             hint: "provide a URL hostname".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         })
 }
@@ -1613,6 +1628,7 @@ mod tests {
             message: format!("{kind:?}").to_lowercase(),
             hint: String::new(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         }
     }
@@ -1989,6 +2005,7 @@ mod tests {
                     message: format!("{url} timed out"),
                     hint: String::new(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 })
             })

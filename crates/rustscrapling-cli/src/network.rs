@@ -158,15 +158,24 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
 }
 
 fn error(kind: &str, description: &str, hint: &str) -> String {
-    failure(kind, description, hint, None)
+    failure(kind, description, hint, None, None)
 }
 
-fn failure(kind: &str, description: &str, hint: &str, status: Option<u16>) -> String {
+fn failure(
+    kind: &str,
+    description: &str,
+    hint: &str,
+    status: Option<u16>,
+    final_url: Option<&str>,
+) -> String {
     let mut document = json!({ "schema_version": 1, "error": {
         "kind": kind, "message": description, "hint": hint
     }});
     if let Some(status) = status {
         document["error"]["status"] = json!(status);
+    }
+    if let Some(final_url) = final_url {
+        document["error"]["final_url"] = json!(final_url);
     }
     document.to_string()
 }
@@ -180,11 +189,18 @@ fn over_budget(options: &RequestOptions) -> String {
         ),
         "Increase --timeout or retry later",
         None,
+        None,
     )
 }
 
 fn fetch_error(err: FetchError) -> String {
-    failure(err.kind.as_str(), &err.message, &err.hint, err.status)
+    failure(
+        err.kind.as_str(),
+        &err.message,
+        &err.hint,
+        err.status,
+        err.final_url.as_deref(),
+    )
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot

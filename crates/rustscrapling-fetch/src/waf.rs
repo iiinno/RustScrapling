@@ -19,6 +19,7 @@ pub enum WafVendor {
     PerimeterX,
     AwsWaf,
     Incapsula,
+    Google,
 }
 
 impl WafVendor {
@@ -31,6 +32,7 @@ impl WafVendor {
             Self::PerimeterX => "perimeterx",
             Self::AwsWaf => "aws_waf",
             Self::Incapsula => "incapsula",
+            Self::Google => "google",
         }
     }
 
@@ -150,6 +152,36 @@ pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> O
         return Some(WafVendor::Akamai);
     }
 
+    // 7. Google /sorry/ unusual-traffic block page (#123)
+    if body_lower.contains("our systems have detected unusual traffic")
+        || (body_lower.contains("/sorry/")
+            && (body_lower.contains("unusual traffic")
+                || body_lower.contains("g-recaptcha")
+                || body_lower.contains("google")))
+    {
+        return Some(WafVendor::Google);
+    }
+
+    None
+}
+
+/// Like [`classify_waf`], also considering the final URL (e.g. Google `/sorry/`
+/// redirects).
+pub fn classify_waf_with_url(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> Option<WafVendor> {
+    if let Some(vendor) = classify_waf(status, headers, body) {
+        return Some(vendor);
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        let path_lower = parsed.path().to_ascii_lowercase();
+        if path_lower.starts_with("/sorry/") || path_lower == "/sorry" {
+            return Some(WafVendor::Google);
+        }
+    }
     None
 }
 
