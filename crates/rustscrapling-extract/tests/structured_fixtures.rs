@@ -202,3 +202,49 @@ fn opt_in_preserves_rendered_dom_body_when_dom_already_has_content() {
     assert!(page.text.contains("full server-rendered DOM body"));
     assert!(!page.text.contains("JSON-LD copy of the article body"));
 }
+
+#[test]
+fn github_blob_embedded_raw_lines_extracted_with_safe_fence() {
+    let html = r#"<!doctype html><html><head><title>main.rs</title></head><body>
+    <main><h1>axum/examples/graceful-shutdown/src/main.rs</h1><span>76 lines</span></main>
+    <script type="application/json" data-target="react-app.embeddedData">
+    {"payload":{"codeViewBlobLayoutRoute":{"StyledBlob":{"language":"Rust","rawLines":[
+      "//! ```not_rust",
+      "//! cargo run",
+      "//! ```",
+      "async fn main() {",
+      "    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await.unwrap();",
+      "}"
+    ]}}}}
+    </script></body></html>"#;
+    let page = rustscrapling_extract::extract(
+        html,
+        ExtractOptions {
+            page_url: Some(
+                "https://github.com/tokio-rs/axum/blob/main/examples/graceful-shutdown/src/main.rs",
+            ),
+            query: None,
+            content_language: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        page.text.contains("with_graceful_shutdown"),
+        "{}",
+        page.text
+    );
+    assert!(page.markdown.starts_with("````rust\n"), "{}", page.markdown);
+    assert!(page.markdown.ends_with("\n````"), "{}", page.markdown);
+    assert!(page.stats.extracted_chars >= 100);
+}
+
+#[test]
+fn github_blob_preserves_dom_when_code_already_rendered() {
+    let html = r#"<!doctype html><html><body>
+    <main><pre>fn already_rendered_in_dom() { println!("hello world from dom"); }</pre></main>
+    <script type="application/json" data-target="react-app.embeddedData">
+    {"payload":{"blob":{"rawLines":["fn already_rendered_in_dom() { println!(\"hello world from dom\"); }"]}}}
+    </script></body></html>"#;
+    let page = rustscrapling_extract::extract(html, ExtractOptions::default()).unwrap();
+    assert!(page.text.contains("already_rendered_in_dom"));
+}

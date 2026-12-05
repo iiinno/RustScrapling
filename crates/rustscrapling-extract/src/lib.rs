@@ -79,8 +79,8 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
     stats.removed_chrome_blocks = removed_chrome.removed_blocks;
     stats.removed_chrome_reasons = removed_chrome.reasons;
     let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
-    let markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
-    let text = sanitize::plain_text(dom, &excluded, root);
+    let mut markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
+    let mut text = sanitize::plain_text(dom, &excluded, root);
     let headings = dom
         .descendants_or_self(root)
         .into_iter()
@@ -93,10 +93,34 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
         .map(|id| sanitize::visible_text(dom, &excluded, id))
         .filter(|s| !s.is_empty())
         .collect();
-    let paragraphs = rank::rank_paragraphs(
+    let mut paragraphs = rank::rank_paragraphs(
         &collect_paragraphs(dom, &excluded, root),
         options.query.unwrap_or_default(),
     );
+    // GitHub blob pages embed the source lines inside `react-app.embeddedData`
+    // (`rawLines`) rather than in static HTML, leaving only a thin header/meta
+    // shell without the file contents (#213).
+    if let Some((code, lang)) = structured::extract_github_blob_code(dom, options.page_url) {
+        let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
+        let already_rendered = first_line.is_some_and(|line| text.contains(line));
+        let dom_chars = structured::non_whitespace_chars(&text);
+        let code_chars = structured::non_whitespace_chars(&code);
+        if !already_rendered && code_chars > dom_chars {
+            markdown = structured::fenced_code_markdown(&code, &lang);
+            let blocks: Vec<String> = code
+                .split("\n\n")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            paragraphs = rank::rank_paragraphs(&blocks, options.query.unwrap_or_default());
+            text = code;
+            stats.extracted_chars = code_chars;
+            stats.page_chars = stats.page_chars.max(code_chars);
+            stats.retained_ratio = 1.0;
+            stats.discarded_ratio = 0.0;
+        }
+    }
     Ok(ExtractedPage {
         metadata,
         html,
