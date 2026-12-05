@@ -38,6 +38,7 @@ impl RecordingBrowser {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
+                    source: None,
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -58,6 +59,7 @@ impl RecordingBrowser {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
+                    source: None,
                     clearance: None,
                     frames: Vec::new(),
                 })

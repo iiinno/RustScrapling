@@ -233,9 +233,7 @@ pub fn rewrite_alternate_url(
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else {
-            return None;
-        };
+        let end = after.find('}')?;
         let token = &after[..end];
         match token {
             "url" => out.push_str(url_str),
@@ -366,13 +364,15 @@ fn registrable_suffix(host: &str) -> &str {
 /// Normalize an alternate endpoint payload into HTML bytes and headers so that
 /// downstream extraction (`ContentInput::extract`) produces the exact same
 /// title/headings/text/markdown shape as primary HTML pages.
+pub type FormattedAlternate = (Vec<u8>, Vec<(String, String)>);
+
 pub fn format_alternate_payload(
     format: AlternateFormat,
     body: &[u8],
     headers: &[(String, String)],
     alt_url: &str,
     alt_id: &str,
-) -> Result<(Vec<u8>, Vec<(String, String)>), String> {
+) -> Result<FormattedAlternate, String> {
     match format {
         AlternateFormat::Html | AlternateFormat::AmpHtml => {
             if body.is_empty() {

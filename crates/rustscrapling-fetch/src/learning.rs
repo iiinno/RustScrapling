@@ -344,7 +344,6 @@ impl TierStats {
     }
 }
 
-<<<<<<< ours
 /// Per-host homepage warmup preference derived from observed warmup outcomes
 /// (Issue #131).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -857,7 +856,7 @@ impl LearningStore {
     /// and success rate >= 0.5).
     pub fn best_alternate_for_domain(&self, domain: &str) -> Result<Option<String>, String> {
         let all = self.load_alternates()?;
-        Ok(all.get(domain).and_then(|alts| best_alternate_id(alts)))
+        Ok(all.get(domain).and_then(best_alternate_id))
     }
 
     /// Record a single per-request telemetry row and rotate oldest rows when

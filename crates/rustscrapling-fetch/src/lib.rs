@@ -838,6 +838,8 @@ impl Fetcher {
                     message: format!("HTTP {} blocked", resp.status),
                     hint: String::new(),
                     status: Some(resp.status),
+                    final_url: Some(resp.final_url.clone()),
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 });
                 if let Some(alt) = self
