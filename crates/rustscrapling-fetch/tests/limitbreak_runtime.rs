@@ -43,6 +43,7 @@ impl BrowserBackend for MockBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
+                source: None,
                 clearance: None,
                 frames: Vec::new(),
             })

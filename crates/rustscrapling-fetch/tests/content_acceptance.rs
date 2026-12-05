@@ -140,6 +140,7 @@ impl BrowserBackend for Browser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
+                source: None,
                 clearance: None,
                 frames: Vec::new(),
             })
@@ -328,6 +329,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         tier: FetchTier::Http,
         protocol: None,
         attempts: Vec::new(),
+        source: None,
         clearance: None,
         frames: Vec::new(),
     };
@@ -375,6 +377,7 @@ impl BrowserBackend for FailingBrowser {
                 hint: "check the browser".into(),
                 status: None,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             })
         })
@@ -589,6 +592,7 @@ impl BrowserBackend for HeadedRecorder {
                 hint: String::new(),
                 status: Some(403),
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor: None,
             })
         })

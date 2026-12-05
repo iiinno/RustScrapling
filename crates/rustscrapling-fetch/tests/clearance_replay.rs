@@ -157,6 +157,7 @@ impl BrowserBackend for Chrome {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
+                source: None,
                 clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
                 frames: Vec::new(),
             })
@@ -445,6 +446,7 @@ impl BrowserBackend for MultiWafBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
+                source: None,
                 clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
                 frames: Vec::new(),
             })

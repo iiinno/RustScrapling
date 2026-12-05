@@ -1,0 +1,19 @@
+{
+  "contract_version": 1,
+  "id": "reddit",
+  "domain_pattern": "*.reddit.com",
+  "alternates": [
+    {
+      "id": "reddit_json",
+      "rewrite": "{url}.json",
+      "format": "json",
+      "when": "blocked_or_timeout"
+    },
+    {
+      "id": "reddit_old",
+      "rewrite": "https://old.reddit.com{path}",
+      "format": "html",
+      "when": "blocked_or_timeout"
+    }
+  ]
+}

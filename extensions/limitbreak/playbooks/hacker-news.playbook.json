@@ -1,0 +1,13 @@
+{
+  "contract_version": 1,
+  "id": "hacker-news",
+  "domain_pattern": "news.ycombinator.com",
+  "alternates": [
+    {
+      "id": "hn_firebase",
+      "rewrite": "https://hacker-news.firebaseio.com/v0/item/{query:id}.json",
+      "format": "json",
+      "when": "blocked_or_timeout"
+    }
+  ]
+}

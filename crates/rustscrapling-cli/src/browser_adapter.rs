@@ -708,6 +708,7 @@ impl CdpBackend {
                     hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 },
                 e => FetchError {
@@ -861,6 +862,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
         status: None,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: None,
     }
 }
@@ -873,6 +875,7 @@ fn failed(message: &str) -> FetchError {
             .into(),
         status: None,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: None,
     }
 }
@@ -971,6 +974,7 @@ impl CdpBackend {
                     hint: "Enable network capture or inspect the page".into(),
                     status: None,
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: None,
                 });
             }
@@ -993,6 +997,7 @@ impl CdpBackend {
                             .into(),
                     status: Some(status),
                     final_url: None,
+                    attempts: Vec::new(),
                     waf_vendor: Some(still_waf),
                 });
             }
@@ -1027,6 +1032,7 @@ impl CdpBackend {
             },
             protocol: Some("CDP".into()),
             attempts: Vec::new(),
+            source: None,
         })
     }
 }
@@ -1048,6 +1054,7 @@ fn waf_blocked_error(
         },
         status,
         final_url: None,
+        attempts: Vec::new(),
         waf_vendor: Some(vendor),
     }
 }
@@ -1087,6 +1094,7 @@ async fn classify_cdp_error(
                 hint: "Site challenge remains unresolved; verify manually".into(),
                 status,
                 final_url: None,
+                attempts: Vec::new(),
                 waf_vendor,
             }
         }
@@ -1771,6 +1779,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
+                    source: None,
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -1793,6 +1802,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
+                    source: None,
                     clearance: None,
                     frames: Vec::new(),
                 })
