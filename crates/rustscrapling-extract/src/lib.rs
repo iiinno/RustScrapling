@@ -7,6 +7,7 @@
 
 pub mod binary;
 pub mod compat;
+pub mod dual_path;
 mod markdownify;
 mod metadata;
 pub mod pdf;
@@ -17,6 +18,9 @@ pub mod structured;
 pub mod warc;
 
 pub use binary::{detect_binary_info, is_non_text_binary, sniff_binary_media_type, BinaryInfo};
+pub use dual_path::{
+    extract_dual_path_text, extract_feed_items, CapturedJson, DualPathResult, FeedItem,
+};
 pub use metadata::Metadata;
 pub use pdf::{
     extract_pdf, extract_pdf_page, is_pdf, ExtractedPdf, PdfError, PdfExtractOptions, PdfMetadata,
@@ -27,7 +31,7 @@ pub use provenance::{
     ProvenanceDocument, ProvenanceMeta,
 };
 pub use rank::{rank_paragraphs, RankedParagraph};
-pub use structured::{extract_structured, StructuredData};
+pub use structured::{extract_structured, extract_structured_from_raw, StructuredData};
 pub use warc::{
     append_warc_response, read_warc_responses, replay_warc_provenance, warc_date_from_unix_ms,
     WarcRecord, WarcWriter,
@@ -151,16 +155,49 @@ fn is_zero(value: &usize) -> bool {
 }
 
 /// Opt-in extraction that also collects Tier 0 structured payloads
-/// (`__NEXT_DATA__`, `__NUXT__`, JSON-LD) into [`ExtractedPage::structured`]
-/// (#67). When the DOM body is thin or empty, falls back exclusively to a
-/// JSON-LD `Article`-family `articleBody` (never `Organization`/`WebSite`
-/// descriptions or raw framework JSON).
+/// (`__NEXT_DATA__`, `__NUXT__`, `__remixContext`, JSON-LD, RSS/Atom) into
+/// [`ExtractedPage::structured`] (#67). When the DOM body is thin or empty,
+/// falls back exclusively to a JSON-LD `Article`-family `articleBody` (never
+/// `Organization`/`WebSite` descriptions or raw framework JSON).
 pub fn extract_with_structured(
     html: &str,
     options: ExtractOptions<'_>,
 ) -> Result<ExtractedPage, String> {
     let dom = parse_html(html, &Html5Options::default())?;
-    extract_dom_with_structured(&dom, options)
+    let mut page = extract_dom_with_structured(&dom, options)?;
+    let feed_items = dual_path::extract_feed_items(html);
+    if !feed_items.is_empty() {
+        let structured = page.structured.get_or_insert_with(StructuredData::default);
+        structured.feed_items = feed_items;
+    }
+    Ok(page)
+}
+
+/// Opt-in Dual-Path extraction complementing thin rendered DOM text with prose
+/// from captured browser XHR/fetch JSON responses (#67).
+pub fn extract_with_dual_path(
+    html: &str,
+    options: ExtractOptions<'_>,
+    captured: &[CapturedJson],
+) -> Result<(ExtractedPage, Option<DualPathResult>), String> {
+    let mut page = extract_with_structured(html, options)?;
+    let complement = dual_path::extract_dual_path_text(&page.text, captured);
+    if let Some(ref found) = complement {
+        let raw_paragraphs: Vec<String> = found
+            .text
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let chars = structured::non_whitespace_chars(&found.text);
+        page.text = found.text.clone();
+        page.markdown = found.text.clone();
+        page.paragraphs = rank::rank_paragraphs(&raw_paragraphs, options.query.unwrap_or_default());
+        page.stats.extracted_chars = chars;
+        page.stats.page_chars = page.stats.page_chars.max(chars);
+    }
+    Ok((page, complement))
 }
 
 /// Opt-in [`extract_dom`] variant that populates [`ExtractedPage::structured`]
