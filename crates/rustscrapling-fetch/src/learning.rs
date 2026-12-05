@@ -9,7 +9,7 @@
 
 use crate::{
     content_text_len, domain, FallbackNote, FetchError, FetchErrorKind, FetchResponse, FetchTier,
-    Fetcher, Learned,
+    Fetcher, IpFamily, Learned,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -398,6 +398,9 @@ pub struct LearnedExport {
     /// Domain-only homepage warmup statistics (never contains URLs or page bodies).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warmup_domains: BTreeMap<String, WarmupStats>,
+    /// Domain-only preferred IP address family learned from dual-stack failover (Issue #135).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ip_families: BTreeMap<String, IpFamily>,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -496,6 +499,11 @@ impl LearningStore {
                 attempts INTEGER NOT NULL,
                 successes INTEGER NOT NULL,
                 failures INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ip_family_learning (
+                domain TEXT PRIMARY KEY,
+                preferred_family TEXT NOT NULL,
                 updated_at_unix_ms INTEGER NOT NULL
             );",
         )
@@ -648,6 +656,70 @@ impl LearningStore {
             out.insert(domain, stats);
         }
         Ok(out)
+    }
+
+    /// Persist the preferred IP family (`ipv4` or `ipv6`) for `domain` (Issue #135).
+    pub fn upsert_ip_family(
+        &self,
+        domain: &str,
+        family: IpFamily,
+        updated_at_unix_ms: u64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO ip_family_learning (domain, preferred_family, updated_at_unix_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(domain) DO UPDATE SET
+                   preferred_family=excluded.preferred_family,
+                   updated_at_unix_ms=excluded.updated_at_unix_ms",
+                params![domain, family.as_str(), updated_at_unix_ms as i64],
+            )
+            .map_err(|e| format!("upserting ip_family_learning: {e}"))?;
+        Ok(())
+    }
+
+    /// Return the learned preferred IP family for `domain`, if any (Issue #135).
+    pub fn get_ip_family(&self, domain: &str) -> Result<Option<IpFamily>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT preferred_family FROM ip_family_learning WHERE domain = ?1")
+            .map_err(|e| format!("preparing get_ip_family: {e}"))?;
+        let mut rows = stmt
+            .query(params![domain])
+            .map_err(|e| format!("querying ip_family_learning: {e}"))?;
+        if let Some(row) = rows
+            .next()
+            .map_err(|e| format!("reading ip_family_learning row: {e}"))?
+        {
+            let label: String = row
+                .get(0)
+                .map_err(|e| format!("decoding preferred_family: {e}"))?;
+            return Ok(IpFamily::from_label(&label));
+        }
+        Ok(None)
+    }
+
+    /// Load all learned per-domain preferred IP families (Issue #135).
+    pub fn load_all_ip_families(&self) -> Result<BTreeMap<String, IpFamily>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT domain, preferred_family FROM ip_family_learning")
+            .map_err(|e| format!("preparing load_all_ip_families: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let domain: String = row.get(0)?;
+                let label: String = row.get(1)?;
+                Ok((domain, label))
+            })
+            .map_err(|e| format!("querying ip_family_learning: {e}"))?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (domain, label) = row.map_err(|e| format!("reading ip_family row: {e}"))?;
+            if let Some(family) = IpFamily::from_label(&label) {
+                map.insert(domain, family);
+            }
+        }
+        Ok(map)
     }
 
     /// Record a single per-request telemetry row and rotate oldest rows when
@@ -987,10 +1059,12 @@ impl LearningStore {
             }
         }
         let warmup_domains = self.load_all_warmup()?;
+        let ip_families = self.load_all_ip_families()?;
         Ok(LearnedExport {
             schema_version: 1,
             domains,
             warmup_domains,
+            ip_families,
         })
     }
 
@@ -1005,6 +1079,10 @@ impl LearningStore {
         for (domain, stats) in &export.warmup_domains {
             self.upsert_warmup(domain, stats)?;
             count += 1;
+        }
+        let now_ms = now_unix_ms();
+        for (domain, &family) in &export.ip_families {
+            self.upsert_ip_family(domain, family, now_ms)?;
         }
         Ok(count)
     }

@@ -355,6 +355,8 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                         http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
                         attempts: 1,
                         http3_attempted: false,
+                        ip_family: None,
+                        ip_family_failed_over: false,
                     },
                     Vec::new(),
                 ));
@@ -387,6 +389,8 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                     http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
                     attempts: 1,
                     http3_attempted: false,
+                    ip_family: None,
+                    ip_family_failed_over: false,
                 },
                 resp.frames,
             ));
@@ -561,6 +565,8 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
         attempts: response.attempts.len().max(1) as u32,
         http3_attempted: false,
+        ip_family: None,
+        ip_family_failed_over: false,
     };
     let mut document = response_document(
         &proxy,
