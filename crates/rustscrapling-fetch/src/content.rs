@@ -29,6 +29,8 @@ pub struct ContentInput<'a> {
     body: &'a [u8],
     tier: FetchTier,
     url: &'a str,
+    method: Option<&'a str>,
+    allow_empty: bool,
 }
 
 pub struct DecodedContent {
@@ -50,7 +52,24 @@ impl<'a> ContentInput<'a> {
             body,
             tier,
             url,
+            method: None,
+            allow_empty: false,
         }
+    }
+
+    /// Attach the HTTP request method so body-less responses to methods such
+    /// as `DELETE`, `HEAD`, `OPTIONS`, or non-HTML mutation calls are not
+    /// misclassified as empty pages.
+    pub fn with_method(mut self, method: &'a str) -> Self {
+        self.method = Some(method);
+        self
+    }
+
+    /// Explicitly allow an empty body on a successful response (for example,
+    /// when a CSS selector legitimately matched an empty element).
+    pub fn allow_empty_body(mut self) -> Self {
+        self.allow_empty = true;
+        self
     }
 
     fn failure(&self, kind: FetchErrorKind, message: &str) -> FetchError {
@@ -154,6 +173,34 @@ impl<'a> ContentInput<'a> {
             || looks_html(source.as_bytes())
     }
 
+    fn is_bodyless_status(status: u16) -> bool {
+        matches!(status, 204 | 205 | 304)
+    }
+
+    fn allows_empty_body(&self, html: bool) -> bool {
+        if self.allow_empty || Self::is_bodyless_status(self.status) {
+            return true;
+        }
+        match self.method.map(str::trim) {
+            Some(m)
+                if m.eq_ignore_ascii_case("DELETE")
+                    || m.eq_ignore_ascii_case("HEAD")
+                    || m.eq_ignore_ascii_case("OPTIONS") =>
+            {
+                true
+            }
+            Some(m)
+                if !html
+                    && (m.eq_ignore_ascii_case("POST")
+                        || m.eq_ignore_ascii_case("PUT")
+                        || m.eq_ignore_ascii_case("PATCH")) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The typed reason this response is not a usable page, or `None`.
     pub fn defect(&self) -> Option<FetchError> {
         self.validate_html_or_body(None).err()
@@ -187,7 +234,7 @@ impl<'a> ContentInput<'a> {
         if blocked_page(self.status, self.body) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
-        if !(200..300).contains(&self.status) {
+        if !(200..300).contains(&self.status) && self.status != 304 {
             return Err(self.failure(
                 FetchErrorKind::HttpStatus,
                 "Source returned a non-success status",
@@ -204,9 +251,15 @@ impl<'a> ContentInput<'a> {
                 "Source returned a bot check instead of the page",
             ));
         }
+        if self.allows_empty_body(html) && source.trim().is_empty() {
+            return Ok(DecodedContent {
+                source,
+                extracted: None,
+            });
+        }
         if html {
             let visible_raw = content_text_len(&source);
-            if visible_raw == 0 {
+            if visible_raw == 0 && !self.allows_empty_body(html) {
                 if let Some(reason) = crate::login_wall::detect_login_wall(self.url, &source, 0) {
                     return Err(self.login_wall_error(reason));
                 }
@@ -226,7 +279,9 @@ impl<'a> ContentInput<'a> {
             {
                 return Err(self.login_wall_error(reason));
             }
-            if page.stats.extracted_chars == 0 || page.markdown.trim().is_empty() {
+            if (page.stats.extracted_chars == 0 || page.markdown.trim().is_empty())
+                && !self.allows_empty_body(html)
+            {
                 return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
             return Ok(DecodedContent {
@@ -442,9 +497,16 @@ const INTERSTITIAL_PROMPTS: &[&str] = &[
     "pardon our interruption",
     "please enable js and disable any ad blocker",
     "request unsuccessful. incapsula incident id",
+    "enter the characters you see below",
+    "sorry, we just need to make sure you're not a robot",
+    "type the characters you see in this image",
+    "click the button below to continue shopping",
+    "下に表示されている文字を入力してください",
+    "ロボットではないことを確認する必要があります",
+    "ショッピングを続けるには、下のボタンをクリックしてください",
 ];
 
-pub(crate) fn is_interstitial(source: &str) -> bool {
+pub fn is_interstitial(source: &str) -> bool {
     let mut text = Vec::with_capacity(512);
     let mut too_long = false;
     walk_text(source, |byte| {
@@ -466,7 +528,10 @@ pub(crate) fn is_interstitial(source: &str) -> bool {
     if too_long {
         return false;
     }
-    let text = String::from_utf8_lossy(&text).replace('\u{2019}', "'");
+    let text = String::from_utf8_lossy(&text)
+        .replace('\u{2019}', "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
     INTERSTITIAL_PROMPTS
         .iter()
         .any(|prompt| text.contains(prompt))
@@ -1093,5 +1158,92 @@ mod tests {
         let en_short = "This short English stub has fewer than two hundred characters.";
         assert_eq!(useful_text_threshold(en_short), MIN_USEFUL_TEXT_LATIN);
         assert!(effective_text_score(en_short) < useful_text_threshold(en_short));
+    }
+
+    #[test]
+    fn amazon_captcha_interstitials_are_blocked() {
+        for html in [
+            "<!doctype html><html><head><title>Amazon.com</title></head><body><h4>Enter the characters you see below</h4><p>Sorry, we just need to make sure you&#39;re not a robot.</p><form><label>Type the characters you see in this image:</label><input name='field-keywords'></form></body></html>",
+            "<!doctype html><html><head><title>Amazon.co.jp</title></head><body><h4>下に表示されている文字を入力してください</h4><p>申し訳ありませんが、ロボットではないことを確認する必要があります。</p></body></html>",
+            "<!doctype html><html><body><p>Click the button below to continue shopping</p></body></html>",
+        ] {
+            let body = response(html.as_bytes().to_vec(), "text/html; charset=utf-8");
+            assert_eq!(
+                ContentInput::from(&body).defect().map(|error| error.kind),
+                Some(FetchErrorKind::Blocked),
+                "expected blocked for: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_article_mentioning_captcha_phrase_is_not_blocked() {
+        let filler = "This article analyzes e-commerce anti-bot measures in detail. ".repeat(50);
+        let html = format!(
+            "<!doctype html><html><body><article><p>Sites often show \"Enter the characters you see below\" on bot checks.</p><p>{filler}</p></article></body></html>"
+        );
+        let body = response(html.into_bytes(), "text/html; charset=utf-8");
+        assert!(ContentInput::from(&body).defect().is_none());
+    }
+
+    #[test]
+    fn bodyless_success_statuses_are_not_rejected_as_empty() {
+        for status in [204u16, 205, 304] {
+            let mut resp = response(Vec::new(), "");
+            resp.status = status;
+            let input = ContentInput::from(&resp);
+            assert!(
+                input.defect().is_none(),
+                "status {status} should not be flagged as a defect"
+            );
+            let decoded = input.extract(None).expect("extract should succeed");
+            assert!(decoded.source.is_empty());
+            assert!(decoded.extracted.is_none());
+        }
+    }
+
+    #[test]
+    fn bodyless_methods_and_non_html_mutations_allow_empty_body() {
+        for method in ["DELETE", "HEAD", "OPTIONS"] {
+            let resp = response(Vec::new(), "text/html; charset=utf-8");
+            let input = ContentInput::from(&resp).with_method(method);
+            assert!(
+                input.defect().is_none(),
+                "{method} with empty body should not be rejected"
+            );
+            assert!(input.extract(None).is_ok());
+        }
+        for method in ["POST", "PUT", "PATCH"] {
+            let resp = response(Vec::new(), "application/json");
+            let input = ContentInput::from(&resp).with_method(method);
+            assert!(
+                input.defect().is_none(),
+                "{method} non-HTML empty body should not be rejected"
+            );
+            assert!(input.extract(None).is_ok());
+        }
+    }
+
+    #[test]
+    fn get_empty_and_delete_bot_check_still_fail() {
+        let empty_get = response(Vec::new(), "text/html; charset=utf-8");
+        assert_eq!(
+            ContentInput::from(&empty_get)
+                .with_method("GET")
+                .defect()
+                .map(|e| e.kind),
+            Some(FetchErrorKind::Empty)
+        );
+        let captcha_delete = response(
+            b"<html><body><h4>Enter the characters you see below</h4></body></html>".to_vec(),
+            "text/html; charset=utf-8",
+        );
+        assert_eq!(
+            ContentInput::from(&captcha_delete)
+                .with_method("DELETE")
+                .defect()
+                .map(|e| e.kind),
+            Some(FetchErrorKind::Blocked)
+        );
     }
 }

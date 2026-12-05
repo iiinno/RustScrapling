@@ -16,7 +16,8 @@ use rustscrapling_daemon::{
 };
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
 use rustscrapling_fetch::{
-    ContentInput, FetchError, FetchErrorKind, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+    is_interstitial, ContentInput, DecodedContent, FetchError, FetchErrorKind,
+    FetchOptions as FetchPolicy, FetchTier, Fetcher,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
@@ -196,14 +197,70 @@ fn over_budget(options: &RequestOptions) -> String {
     )
 }
 
-fn fetch_error(err: FetchError) -> String {
-    failure(
-        err.kind.as_str(),
-        &err.message,
-        &err.hint,
-        err.status,
-        err.final_url.as_deref(),
-    )
+pub(crate) fn fetch_error(err: FetchError) -> String {
+    let mut document = json!({ "schema_version": 1, "error": {
+        "kind": err.kind.as_str(),
+        "message": err.message,
+        "hint": err.hint,
+    }});
+    if let Some(status) = err.status {
+        document["error"]["status"] = json!(status);
+    }
+    if let Some(final_url) = err.final_url.as_deref() {
+        document["error"]["final_url"] = json!(final_url);
+    }
+    if let Some(vendor) = err.waf_vendor {
+        document["error"]["waf_vendor"] = json!(vendor.as_str());
+    }
+    document.to_string()
+}
+
+/// Single shared content-defect and extraction gate used by all acquisition
+/// commands (`get`, `fetch`, `auto`, `scrape`) BEFORE formatting output, so
+/// exit codes and error kinds never diverge by `--format`.
+pub(crate) fn validate_and_extract(
+    input: ContentInput<'_>,
+    query: Option<&str>,
+) -> Result<DecodedContent, String> {
+    input.extract(query).map_err(fetch_error)
+}
+
+/// Shared content-defect gate for `extract`, applied BEFORE writing the output
+/// file regardless of extension (`.html`, `.md`, `.txt`).
+pub(crate) fn validate_extracted_content(
+    method: &str,
+    status: u16,
+    text: &str,
+    format: &str,
+    tier: FetchTier,
+    url: &str,
+    has_css_selector: bool,
+) -> Result<(), String> {
+    let content_type = if format == "html" {
+        "text/html; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    let headers = vec![("Content-Type".to_owned(), content_type.to_owned())];
+    let mut input =
+        ContentInput::new(status, &headers, text.as_bytes(), tier, url).with_method(method);
+    if has_css_selector && text.trim().is_empty() {
+        input = input.allow_empty_body();
+    }
+    if let Some(err) = input.defect() {
+        return Err(fetch_error(err));
+    }
+    if format != "html" && is_interstitial(text) {
+        return Err(fetch_error(FetchError {
+            kind: FetchErrorKind::Blocked,
+            message: "Source returned a bot check instead of the page".into(),
+            hint: "Inspect the source response and its declared encoding".into(),
+            status: Some(status),
+            final_url: None,
+            waf_vendor: None,
+        }));
+    }
+    Ok(())
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot
@@ -369,9 +426,10 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         Ok((resp, frames))
     })?;
     let (response, frames) = response;
-    let decoded = ContentInput::from(&response)
-        .extract(options.query.as_deref())
-        .map_err(fetch_error)?;
+    let decoded = validate_and_extract(
+        ContentInput::from(&response).with_method(method),
+        options.query.as_deref(),
+    )?;
     let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
     if !frames.is_empty() {
         document["frames"] = json!(frames);
@@ -479,9 +537,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             .map_err(|_| over_budget(options))?
             .map_err(fetch_error)
     })?;
-    let decoded = ContentInput::from(&response)
-        .extract(options.query.as_deref())
-        .map_err(fetch_error)?;
+    let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())?;
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,

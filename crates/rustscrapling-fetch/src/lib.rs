@@ -5,8 +5,8 @@
 pub mod clearance;
 mod content;
 pub use content::{
-    content_defect, effective_text_score, is_cjk_char, useful_text_threshold, ContentInput,
-    DecodedContent,
+    content_defect, effective_text_score, is_cjk_char, is_interstitial, useful_text_threshold,
+    ContentInput, DecodedContent,
 };
 
 use rustscrapling_http::{
