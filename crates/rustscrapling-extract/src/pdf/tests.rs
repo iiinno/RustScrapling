@@ -492,3 +492,104 @@ fn nested_content_arrays_share_one_item_cap() {
     }
     assert!(count(&first) <= MAX_ARRAY_ITEMS, "{}", count(&first));
 }
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+const ID0: &[u8] = b"0123456789abcdef";
+
+/// One page showing "Hello encrypted" with the title "Encrypted title",
+/// encrypted as `/Encrypt` (object 9) describes, with `key_for(num)`
+/// keying object `num`.
+fn encrypted_pdf(
+    cipher: crypt::Cipher,
+    encrypt: String,
+    key_for: impl Fn(u32) -> Vec<u8>,
+) -> Vec<u8> {
+    let seal = |num: u32, data: &[u8]| crypt::tests::encrypt(cipher, &key_for(num), [5; 16], data);
+    let content = seal(4, b"BT /F1 12 Tf (Hello encrypted) Tj ET");
+    let title = seal(6, b"Encrypted title");
+    build_pdf(
+        &[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj("", &content)),
+            (5, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()),
+            (6, format!("<< /Title <{}> >>", hex(&title)).into_bytes()),
+            (9, encrypt.into_bytes()),
+        ],
+        &format!(
+            "/Root 1 0 R /Info 6 0 R /Encrypt 9 0 R /ID [<{0}> <{0}>]",
+            hex(ID0)
+        ),
+    )
+}
+
+fn revision4_pdf(cipher: crypt::Cipher, user: Option<Vec<u8>>) -> Vec<u8> {
+    let owner = [0x11u8; 32];
+    let handler = crypt::StandardHandler {
+        revision: 4,
+        key_bits: 128,
+        owner: &owner,
+        user: &[],
+        user_key: None,
+        permissions: -1324,
+        id0: ID0,
+        encrypt_metadata: true,
+    };
+    let file_key = crypt::tests::key_r4(&handler);
+    let user = user.unwrap_or_else(|| crypt::tests::user_entry_r4(&file_key, ID0));
+    let method = match cipher {
+        crypt::Cipher::Rc4 => "V2",
+        crypt::Cipher::Aes => "AESV2",
+    };
+    let encrypt = format!(
+        "<< /Filter /Standard /V 4 /R 4 /Length 128 /CF << /StdCF << /AuthEvent /DocOpen /CFM /{method} /Length 16 >> >> /StmF /StdCF /StrF /StdCF /O <{}> /U <{}> /P -1324 >>",
+        hex(&owner),
+        hex(&user)
+    );
+    encrypted_pdf(cipher, encrypt, |num| {
+        crypt::object_key(&file_key, 4, cipher, num, 0)
+    })
+}
+
+#[test]
+fn reads_rc4_and_aes128_pdfs_that_open_without_a_password() {
+    for cipher in [crypt::Cipher::Rc4, crypt::Cipher::Aes] {
+        let extracted = extract_pdf(&revision4_pdf(cipher, None), PdfExtractOptions::default())
+            .unwrap_or_else(|err| panic!("{cipher:?}: {err}"));
+        assert_eq!(extracted.text, "Hello encrypted", "{cipher:?}");
+        assert_eq!(extracted.metadata.title.as_deref(), Some("Encrypted title"));
+    }
+}
+
+#[test]
+fn reads_aes256_pdf_that_opens_without_a_password() {
+    let file_key = [0x42u8; 32];
+    let (user, user_key) = crypt::tests::user_entries_r6(&file_key);
+    let encrypt = format!(
+        "<< /Filter /Standard /V 5 /R 6 /Length 256 /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF /O <{0}> /OE <{1}> /U <{2}> /UE <{3}> /P -1324 /Perms <{1}> >>",
+        hex(&[0x22; 48]),
+        hex(&[0x33; 32]),
+        hex(&user),
+        hex(&user_key)
+    );
+    let pdf = encrypted_pdf(crypt::Cipher::Aes, encrypt, |_| file_key.to_vec());
+
+    let extracted = extract_pdf(&pdf, PdfExtractOptions::default()).unwrap();
+    assert_eq!(extracted.text, "Hello encrypted");
+    assert_eq!(extracted.metadata.title.as_deref(), Some("Encrypted title"));
+}
+
+#[test]
+fn pdf_that_needs_a_user_password_stays_encrypted() {
+    let pdf = revision4_pdf(crypt::Cipher::Aes, Some(vec![0x5A; 32]));
+    let err = extract_pdf(&pdf, PdfExtractOptions::default()).unwrap_err();
+    assert_eq!(err, PdfError::Encrypted);
+}

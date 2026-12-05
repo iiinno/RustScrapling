@@ -1,10 +1,12 @@
 //! Pure-Rust lightweight PDF text and metadata extractor.
 //!
-//! Uses only `flate2` (already in the workspace lockfile) to parse PDF objects,
-//! decompress `FlateDecode` streams under strict memory caps, resolve
+//! Parses PDF objects, decompresses `FlateDecode` streams under strict memory
+//! caps, decrypts documents that open with the empty user password, resolves
 //! `/ToUnicode` CMaps and UTF-16BE / PDFDocEncoding strings (covering both
-//! English and Japanese PDFs), and return typed errors for encrypted,
+//! English and Japanese PDFs), and returns typed errors for password-protected,
 //! image-only, oversized, or malformed PDFs.
+
+mod crypt;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -155,9 +157,6 @@ pub fn extract_pdf(bytes: &[u8], options: PdfExtractOptions) -> Result<Extracted
     }
 
     let doc = PdfDoc::parse(bytes, options)?;
-    if doc.is_encrypted() {
-        return Err(PdfError::Encrypted);
-    }
 
     let metadata_info = doc.extract_info_metadata();
     let page_entries = doc.collect_pages(options.max_pages);
@@ -268,7 +267,7 @@ fn build_markdown(title: Option<&str>, pages: &[&str]) -> String {
 #[derive(Clone, Debug)]
 enum Obj {
     Null,
-    Bool,
+    Bool(bool),
     Int(i64),
     Real,
     Name(String),
@@ -367,6 +366,8 @@ enum ResourcesKey {
 
 struct PdfDoc {
     objects: BTreeMap<u32, Obj>,
+    /// Generation numbers, which key the decryption of revision 2–4 files.
+    generations: HashMap<u32, u16>,
     trailers: Vec<BTreeMap<String, Obj>>,
     max_decompressed_bytes: usize,
     decompressed_used: Cell<usize>,
@@ -375,10 +376,91 @@ struct PdfDoc {
     resources: RefCell<HashMap<ResourcesKey, Rc<Resources>>>,
 }
 
+/// How the strings and streams of an encrypted document are decrypted.
+struct Decryption {
+    file_key: Vec<u8>,
+    revision: i64,
+    strings: Option<crypt::Cipher>,
+    streams: Option<crypt::Cipher>,
+    encrypt_metadata: bool,
+}
+
+impl Decryption {
+    fn decrypt_object(&self, obj: &mut Obj, num: u32, generation: u16) {
+        let key = |cipher: Option<crypt::Cipher>| {
+            cipher.map(|c| {
+                let key = crypt::object_key(&self.file_key, self.revision, c, num, generation);
+                (c, key)
+            })
+        };
+        let keys = ObjectKeys {
+            string: key(self.strings),
+            stream: key(self.streams),
+        };
+        self.decrypt_value(obj, &keys, 0);
+    }
+
+    fn decrypt_value(&self, obj: &mut Obj, keys: &ObjectKeys, depth: usize) {
+        if depth > MAX_RESOLVE_DEPTH {
+            return;
+        }
+        match obj {
+            Obj::Str(bytes) => {
+                if let Some((cipher, key)) = &keys.string {
+                    *bytes = crypt::decrypt(*cipher, key, bytes);
+                }
+            }
+            Obj::Array(items) => {
+                for item in items {
+                    self.decrypt_value(item, keys, depth + 1);
+                }
+            }
+            Obj::Dict(dict) => {
+                for value in dict.values_mut() {
+                    self.decrypt_value(value, keys, depth + 1);
+                }
+            }
+            Obj::Stream { dict, data } => {
+                let kind = dict.get("Type").and_then(Obj::as_name);
+                // Cross-reference streams are never encrypted, unencrypted
+                // metadata is allowed, and a stream naming its own `/Crypt`
+                // filter (in practice `/Identity`) is left as stored.
+                if kind == Some("XRef")
+                    || (kind == Some("Metadata") && !self.encrypt_metadata)
+                    || names_filter(dict, "Crypt")
+                {
+                    return;
+                }
+                for value in dict.values_mut() {
+                    self.decrypt_value(value, keys, depth + 1);
+                }
+                if let Some((cipher, key)) = &keys.stream {
+                    *data = crypt::decrypt(*cipher, key, data);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ObjectKeys {
+    string: Option<(crypt::Cipher, Vec<u8>)>,
+    stream: Option<(crypt::Cipher, Vec<u8>)>,
+}
+
+fn names_filter(dict: &BTreeMap<String, Obj>, name: &str) -> bool {
+    match dict.get("Filter") {
+        Some(Obj::Name(filter)) => filter == name,
+        Some(Obj::Array(filters)) => filters.iter().any(|f| f.as_name() == Some(name)),
+        _ => false,
+    }
+}
+
 impl PdfDoc {
     fn parse(bytes: &[u8], options: PdfExtractOptions) -> Result<Self, PdfError> {
         let mut doc = Self {
             objects: BTreeMap::new(),
+            generations: HashMap::new(),
             trailers: Vec::new(),
             max_decompressed_bytes: options.max_decompressed_bytes,
             decompressed_used: Cell::new(0),
@@ -406,10 +488,11 @@ impl PdfDoc {
             // Check for indirect object `<num> <gen> obj`
             if bytes[pos].is_ascii_digit() {
                 let saved = pos;
-                if let Some((obj_num, _gen_num)) = try_parse_obj_header(bytes, &mut pos) {
+                if let Some((obj_num, gen_num)) = try_parse_obj_header(bytes, &mut pos) {
                     skip_ws_and_comments(bytes, &mut pos);
                     if let Some(obj) = parse_object(bytes, &mut pos, 0) {
                         doc.objects.insert(obj_num, obj);
+                        doc.generations.insert(obj_num, gen_num);
                         // Advance past optional `endobj`
                         skip_ws_and_comments(bytes, &mut pos);
                         if bytes[pos..].starts_with(b"endobj") {
@@ -423,6 +506,10 @@ impl PdfDoc {
             // Advance to next line or token
             advance_token_or_line(bytes, &mut pos);
         }
+
+        // Objects inside object streams are not encrypted on their own, so
+        // decrypt before unpacking them.
+        doc.decrypt()?;
 
         // Unpack any Object Streams (`/Type /ObjStm`) so PDF 1.5+ compressed
         // objects (often containing `/Info`, `/Catalog`, `/Pages`, fonts) are visible.
@@ -496,35 +583,123 @@ impl PdfDoc {
         Ok(())
     }
 
-    fn is_encrypted(&self) -> bool {
-        // 1. Check classic trailers
-        for t in &self.trailers {
-            if let Some(enc) = t.get("Encrypt") {
-                if !matches!(enc, Obj::Null) {
-                    return true;
-                }
+    /// Decrypts every string and stream in place when the document opens with
+    /// the empty user password (a file encrypted only to restrict editing or
+    /// printing). Any other encryption is reported as [`PdfError::Encrypted`].
+    fn decrypt(&mut self) -> Result<(), PdfError> {
+        let Some((encrypt_obj, dict)) = self.encrypt_dict() else {
+            return Ok(());
+        };
+        let decryption = self.decryption(&dict).ok_or(PdfError::Encrypted)?;
+        let generations = std::mem::take(&mut self.generations);
+        for (&num, obj) in &mut self.objects {
+            if Some(num) == encrypt_obj {
+                continue;
+            }
+            let generation = generations.get(&num).copied().unwrap_or(0);
+            decryption.decrypt_object(obj, num, generation);
+        }
+        Ok(())
+    }
+
+    /// The `/Encrypt` dictionary and its object number, from the trailer (or
+    /// cross-reference stream), else any dictionary that looks like a
+    /// standard security handler.
+    fn encrypt_dict(&self) -> Option<(Option<u32>, BTreeMap<String, Obj>)> {
+        if let Some(entry) = self.trailer_entry("Encrypt") {
+            if !matches!(entry, Obj::Null) {
+                let dict = self
+                    .resolve(entry, 0)
+                    .and_then(Obj::as_dict)
+                    .cloned()
+                    .unwrap_or_default();
+                return Some((entry.as_ref(), dict));
             }
         }
-        // 2. Check XRef streams (`/Type /XRef` with `/Encrypt`) and Standard encryption dicts
-        for obj in self.objects.values() {
-            if let Some(dict) = obj.as_dict() {
-                if dict.get("Type").and_then(Obj::as_name) == Some("XRef") {
-                    if let Some(enc) = dict.get("Encrypt") {
-                        if !matches!(enc, Obj::Null) {
-                            return true;
-                        }
-                    }
-                }
-                if dict.get("Filter").and_then(Obj::as_name) == Some("Standard")
-                    && dict.contains_key("V")
-                    && dict.contains_key("R")
-                    && (dict.contains_key("O") || dict.contains_key("U"))
-                {
-                    return true;
-                }
-            }
+        self.objects.iter().find_map(|(&num, obj)| {
+            let dict = obj.as_dict()?;
+            (dict.get("Filter").and_then(Obj::as_name) == Some("Standard")
+                && dict.contains_key("V")
+                && dict.contains_key("R")
+                && (dict.contains_key("O") || dict.contains_key("U")))
+            .then(|| (Some(num), dict.clone()))
+        })
+    }
+
+    fn decryption(&self, dict: &BTreeMap<String, Obj>) -> Option<Decryption> {
+        if dict.get("Filter").and_then(Obj::as_name) != Some("Standard") {
+            return None;
         }
-        false
+        let entry = |key: &str| dict.get(key).and_then(|o| self.resolve(o, 0));
+        let version = entry("V").and_then(Obj::as_int).unwrap_or(0);
+        let revision = entry("R").and_then(Obj::as_int)?;
+        let id0 = self
+            .trailer_entry("ID")
+            .and_then(|o| self.resolve(o, 0))
+            .and_then(Obj::as_array)
+            .and_then(|ids| ids.first())
+            .and_then(|o| self.resolve(o, 0))
+            .and_then(Obj::as_bytes)
+            .unwrap_or_default();
+        let default_bits = if version >= 4 { 128 } else { 40 };
+        let handler = crypt::StandardHandler {
+            revision,
+            key_bits: entry("Length")
+                .and_then(Obj::as_int)
+                .unwrap_or(default_bits)
+                .clamp(40, 256) as usize,
+            owner: entry("O").and_then(Obj::as_bytes)?,
+            user: entry("U").and_then(Obj::as_bytes)?,
+            user_key: entry("UE").and_then(Obj::as_bytes),
+            permissions: entry("P").and_then(Obj::as_int).unwrap_or(0),
+            id0,
+            encrypt_metadata: !matches!(entry("EncryptMetadata"), Some(Obj::Bool(false))),
+        };
+        let file_key = crypt::file_key(&handler)?;
+        let (strings, streams) = match version {
+            1 | 2 => (Some(crypt::Cipher::Rc4), Some(crypt::Cipher::Rc4)),
+            4 | 5 => (
+                self.crypt_filter(dict, "StrF")?,
+                self.crypt_filter(dict, "StmF")?,
+            ),
+            _ => return None,
+        };
+        Some(Decryption {
+            file_key,
+            revision,
+            strings,
+            streams,
+            encrypt_metadata: handler.encrypt_metadata,
+        })
+    }
+
+    /// The cipher a `/StmF` or `/StrF` crypt filter names; `Some(None)` for
+    /// `/Identity`, `None` for a method this reader cannot decrypt.
+    fn crypt_filter(
+        &self,
+        dict: &BTreeMap<String, Obj>,
+        key: &str,
+    ) -> Option<Option<crypt::Cipher>> {
+        let name = dict.get(key).and_then(Obj::as_name).unwrap_or("Identity");
+        if name == "Identity" {
+            return Some(None);
+        }
+        let method = dict
+            .get("CF")
+            .and_then(|o| self.resolve(o, 0))
+            .and_then(Obj::as_dict)?
+            .get(name)
+            .and_then(|o| self.resolve(o, 0))
+            .and_then(Obj::as_dict)?
+            .get("CFM")
+            .and_then(Obj::as_name)
+            .unwrap_or("None");
+        match method {
+            "None" => Some(None),
+            "V2" => Some(Some(crypt::Cipher::Rc4)),
+            "AESV2" | "AESV3" => Some(Some(crypt::Cipher::Aes)),
+            _ => None,
+        }
     }
 
     fn resolve<'a>(&'a self, obj: &'a Obj, depth: usize) -> Option<&'a Obj> {
@@ -1954,7 +2129,8 @@ fn parse_object(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<Obj> {
                 *pos += 1;
             }
             match &bytes[start..*pos] {
-                b"true" | b"false" => Some(Obj::Bool),
+                b"true" => Some(Obj::Bool(true)),
+                b"false" => Some(Obj::Bool(false)),
                 b"null" => Some(Obj::Null),
                 _ => None,
             }
