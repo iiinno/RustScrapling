@@ -461,7 +461,7 @@ impl Fetcher {
         let trigger = warmup_trigger_reason(
             &initial_res,
             self.options.detect_blocks,
-            waf_vendor.is_some(),
+            *waf_vendor == Some(WafVendor::Cloudflare),
         );
         if let (Some(reason), Some(home_url)) = (trigger, home_url) {
             if pref != WarmupPreference::SkipWarmup {
