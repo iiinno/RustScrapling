@@ -468,7 +468,16 @@ impl Fetcher {
                 HedgeResult::Finished(Box::new(Ok(response)))
             }
             TierOutcome::Fatal(err) => HedgeResult::Finished(Box::new(
-                best_thin.take().map(|(_, thin, ..)| thin).ok_or(err),
+                best_thin
+                    .take()
+                    .map(|(_, mut thin, ..)| {
+                        thin.degraded = Some(crate::DegradedInfo {
+                            reason: crate::degraded_reason_for(&err),
+                            tier_tried: "browser".into(),
+                        });
+                        thin
+                    })
+                    .ok_or(err),
             )),
             TierOutcome::Escalatable { error, ms } => {
                 self.record_outcome(&request.url, FetchTier::Browser, false, ms)

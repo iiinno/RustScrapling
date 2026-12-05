@@ -73,6 +73,15 @@ pub enum FetchTier {
     Headed,
 }
 
+/// Recorded on a [`FetchResponse`] when an upper tier (such as the browser)
+/// timed out or failed and the fetcher carried over an earlier usable HTTP
+/// result (#124).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DegradedInfo {
+    pub reason: String,
+    pub tier_tried: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -86,6 +95,10 @@ pub struct FetchResponse {
     /// handed back.
     #[serde(skip)]
     pub clearance: Option<Clearance>,
+    /// Present when an upper tier failed or timed out and an earlier usable
+    /// lower-tier response was carried over (#124).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<DegradedInfo>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -124,6 +137,7 @@ impl From<HttpResponse> for FetchResponse {
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
             clearance: None,
+            degraded: None,
         }
     }
 }
@@ -152,7 +166,8 @@ impl FetchErrorKind {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::Timeout => "stage_timeout",
-            Self::Dns | Self::Proxy | Self::Browser | Self::Transport => "transport",
+            Self::Dns => "dns",
+            Self::Proxy | Self::Browser | Self::Transport => "transport",
             Self::Tls => "tls_rejected",
             Self::Blocked => "source_refused",
             Self::HttpStatus => "source_http",
@@ -216,6 +231,10 @@ pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
     pub max_speculative_hedges: usize,
+    /// Optional per-attempt budget for browser tiers so `auto` can stop an
+    /// unresponsive browser before the caller's overall deadline and carry
+    /// over a usable HTTP result with `degraded` metadata (#124).
+    pub browser_timeout: Option<Duration>,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -223,6 +242,7 @@ impl Default for FetchOptions {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
             max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
+            browser_timeout: None,
         }
     }
 }
@@ -655,6 +675,7 @@ impl Fetcher {
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 clearance: None,
+                degraded: None,
             }));
         }
         Ok(None)
@@ -699,6 +720,7 @@ impl Fetcher {
         let mut first_error = None;
         let mut later_errors: Vec<String> = Vec::new();
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
+        let mut degraded_reason: Option<(String, FetchTier)> = None;
         if initial == FetchTier::Http {
             if let Some(outcome) = self
                 .try_hedged_http_browser(
@@ -806,7 +828,22 @@ impl Fetcher {
                         return Ok(response);
                     }
                     if !escalatable(&error, self.options.detect_blocks) {
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
+                        return best_thin
+                            .map(|(_, mut thin, ..)| {
+                                if matches!(choice, FetchTier::Browser | FetchTier::Headed) {
+                                    thin.degraded = Some(DegradedInfo {
+                                        reason: degraded_reason_for(&error),
+                                        tier_tried: tier_label(choice).into(),
+                                    });
+                                }
+                                thin
+                            })
+                            .ok_or(error);
+                    }
+                    if best_thin.is_some()
+                        && matches!(choice, FetchTier::Browser | FetchTier::Headed)
+                    {
+                        degraded_reason = Some((degraded_reason_for(&error), choice));
                     }
                     let ms = started.elapsed().as_millis() as u64;
                     self.record_outcome(&request.url, choice, false, ms).await;
@@ -814,7 +851,22 @@ impl Fetcher {
                 }
                 Err(err) => {
                     if !escalatable(&err, self.options.detect_blocks) {
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
+                        return best_thin
+                            .map(|(_, mut thin, ..)| {
+                                if matches!(choice, FetchTier::Browser | FetchTier::Headed) {
+                                    thin.degraded = Some(DegradedInfo {
+                                        reason: degraded_reason_for(&err),
+                                        tier_tried: tier_label(choice).into(),
+                                    });
+                                }
+                                thin
+                            })
+                            .ok_or(err);
+                    }
+                    if best_thin.is_some()
+                        && matches!(choice, FetchTier::Browser | FetchTier::Headed)
+                    {
+                        degraded_reason = Some((degraded_reason_for(&err), choice));
                     }
                     let ms = started.elapsed().as_millis() as u64;
                     self.record_outcome(&request.url, choice, false, ms).await;
@@ -822,8 +874,14 @@ impl Fetcher {
                 }
             }
         }
-        if let Some((_, response, tier, ms)) = best_thin {
+        if let Some((_, mut response, tier, ms)) = best_thin {
             // No later tier produced more; the thin page is still the answer.
+            if let Some((reason, tried)) = degraded_reason {
+                response.degraded = Some(DegradedInfo {
+                    reason,
+                    tier_tried: tier_label(tried).into(),
+                });
+            }
             self.record_outcome(&request.url, tier, true, ms).await;
             return Ok(response);
         }
@@ -921,10 +979,28 @@ impl Fetcher {
                     waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
-                let mut result = if *cloudflare {
-                    browser.fetch_cloudflare(&req.url, headed).await?
+                let browser_fut = async {
+                    if *cloudflare {
+                        browser.fetch_cloudflare(&req.url, headed).await
+                    } else {
+                        browser.fetch(&req.url, headed).await
+                    }
+                };
+                let mut result = if let Some(budget) = self.options.browser_timeout {
+                    tokio::time::timeout(budget, browser_fut)
+                        .await
+                        .map_err(|_| FetchError {
+                            kind: FetchErrorKind::Timeout,
+                            message: format!(
+                                "browser tier timed out after {}ms",
+                                budget.as_millis()
+                            ),
+                            hint: "increase --timeout or retry later".into(),
+                            status: None,
+                            waf_vendor: None,
+                        })??
                 } else {
-                    browser.fetch(&req.url, headed).await?
+                    browser_fut.await?
                 };
                 result.tier = tier;
                 Ok(result)
@@ -994,15 +1070,41 @@ fn note_failure(
     }
 }
 
+fn tier_label(tier: FetchTier) -> &'static str {
+    match tier {
+        FetchTier::Auto => "auto",
+        FetchTier::Http => "http",
+        FetchTier::Browser => "browser",
+        FetchTier::Headed => "headed",
+    }
+}
+
+pub(crate) fn degraded_reason_for(error: &FetchError) -> String {
+    match error.kind {
+        FetchErrorKind::Timeout => "browser_timeout".into(),
+        FetchErrorKind::BrowserUnavailable => "browser_unavailable".into(),
+        _ => format!("browser_{}", error.kind.as_str()),
+    }
+}
+
+fn is_connection_refused(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("os error 111")
+}
+
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
     match error.kind {
         FetchErrorKind::Blocked => {
             detect_blocks && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
         }
+        // DNS, TLS certificate errors, and connection refused will fail in the
+        // browser tier too; return the HTTP error immediately (#124).
+        FetchErrorKind::Dns | FetchErrorKind::Tls => false,
+        FetchErrorKind::Transport => !is_connection_refused(&error.message),
         FetchErrorKind::Timeout
-        | FetchErrorKind::Dns
         | FetchErrorKind::Proxy
-        | FetchErrorKind::Transport
         | FetchErrorKind::Browser
         | FetchErrorKind::BrowserUnavailable
         | FetchErrorKind::Empty
@@ -1560,6 +1662,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: None,
                     clearance: None,
+                    degraded: None,
                 })
             })
         }
@@ -1591,6 +1694,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    degraded: None,
                 })
             })
         }
@@ -1626,6 +1730,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            degraded: None,
         };
         assert_eq!(
             content_defect(
@@ -1650,6 +1755,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            degraded: None,
         };
         assert!(response.success());
     }
@@ -2004,6 +2110,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    degraded: None,
                 })
             })
         }

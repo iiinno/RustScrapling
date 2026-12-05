@@ -107,24 +107,49 @@ impl HttpError {
     }
 
     fn from_wreq(error: wreq::Error) -> Self {
-        let description = error.to_string();
-        let lower = description.to_ascii_lowercase();
+        // Walk the full error source chain so DNS, TLS, proxy, and connection-refused
+        // causes are classified accurately even when the outer error only says
+        // "error sending request", while keeping the returned message redacted.
+        let mut chain = error.to_string();
+        let mut src = std::error::Error::source(&error);
+        while let Some(inner) = src {
+            chain.push(' ');
+            chain.push_str(&inner.to_string());
+            src = inner.source();
+        }
+        let lower = chain.to_ascii_lowercase();
+        let is_conn_refused = lower.contains("connection refused")
+            || lower.contains("econnrefused")
+            || lower.contains("os error 111")
+            || lower.contains("os error 61");
         let kind = if error.is_timeout() {
             ErrorKind::Timeout
         } else if error.is_proxy_connect() || lower.contains("proxy") {
             ErrorKind::Proxy
-        } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        } else if lower.contains("certificate")
+            || lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("unknown issuer")
+        {
             ErrorKind::Tls
-        } else if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
+        } else if lower.contains("dns")
+            || lower.contains("lookup")
+            || lower.contains("resolve")
+            || lower.contains("name or service not known")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no such host")
+        {
             ErrorKind::Dns
         } else {
             ErrorKind::Transport
         };
         // Avoid accidentally exposing credentials in proxy/request URLs from library errors.
-        Self::new(
-            kind,
-            format!("HTTP transport failed ({})", error_class_name(kind)),
-        )
+        let message = if is_conn_refused && kind == ErrorKind::Transport {
+            "HTTP transport failed (connection refused)".to_owned()
+        } else {
+            format!("HTTP transport failed ({})", error_class_name(kind))
+        };
+        Self::new(kind, message)
     }
 
     /// The upstream `is_proxy_error(str(error))` verdict for this client's own

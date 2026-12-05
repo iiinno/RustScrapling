@@ -43,6 +43,7 @@ impl BrowserBackend for MockBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: None,
+                degraded: None,
             })
         })
     }
