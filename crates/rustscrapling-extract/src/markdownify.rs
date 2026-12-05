@@ -13,22 +13,72 @@
 //! two-space line breaks, `strip_document`/`strip_pre` = strip, `**`/`*`
 //! emphasis, empty sub/sup markers, no table header inference, no wrap.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
 
 /// One child in the virtual (post-drop) tree.
 #[derive(Clone, Debug)]
-enum Item {
-    Text(String),
+enum Item<'a> {
+    Text(Cow<'a, str>),
     Element(NodeId),
+}
+
+/// Bitset of ancestor tag properties consulted during conversion, replacing
+/// per-element `HashSet<String>` clones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AncestorFlags(u8);
+
+impl AncestorFlags {
+    const IN_PRE: u8 = 1 << 0;
+    const INLINE: u8 = 1 << 1;
+    const NOFORMAT: u8 = 1 << 2;
+    const IN_LI: u8 = 1 << 3;
+
+    #[inline]
+    fn in_pre(self) -> bool {
+        self.0 & Self::IN_PRE != 0
+    }
+
+    #[inline]
+    fn inline(self) -> bool {
+        self.0 & Self::INLINE != 0
+    }
+
+    #[inline]
+    fn noformat(self) -> bool {
+        self.0 & Self::NOFORMAT != 0
+    }
+
+    #[inline]
+    fn in_li(self) -> bool {
+        self.0 & Self::IN_LI != 0
+    }
+
+    #[inline]
+    fn with_tag(mut self, tag: &str) -> Self {
+        if tag == "pre" {
+            self.0 |= Self::IN_PRE;
+        }
+        if tag == "li" {
+            self.0 |= Self::IN_LI;
+        }
+        if heading_level(tag).is_some() || tag == "td" || tag == "th" {
+            self.0 |= Self::INLINE;
+        }
+        if matches!(tag, "pre" | "code" | "kbd" | "samp") {
+            self.0 |= Self::NOFORMAT;
+        }
+        self
+    }
 }
 
 pub(crate) struct Converter<'a> {
     pub dom: &'a Dom,
     pub dropped: &'a HashSet<NodeId>,
     /// Text cleaning applied to every text node (ZWC/control removal).
-    pub clean: &'a dyn Fn(&str) -> String,
+    pub clean: &'a dyn Fn(&str) -> Cow<'_, str>,
     /// The converted fragment's root: upstream re-parses the fragment, so
     /// nothing above it exists for parent/sibling lookups.
     pub fragment_root: std::cell::Cell<Option<NodeId>>,
@@ -54,88 +104,93 @@ const BLOCK_INSIDE: [&str; 17] = [
     "td",
 ];
 
+#[inline]
 fn heading_level(tag: &str) -> Option<usize> {
     let digits = tag.strip_prefix('h')?;
     let end = digits
-        .char_indices()
-        .find(|(_, c)| !c.is_ascii_digit())
-        .map_or(digits.len(), |(i, _)| i);
+        .as_bytes()
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(digits.len());
     if end == 0 {
         return None;
     }
     digits[..end].parse().ok()
 }
 
+#[inline]
 fn remove_inside(tag: Option<&str>) -> bool {
     tag.is_some_and(|tag| {
         heading_level(tag).is_some() || BLOCK_INSIDE.contains(&tag) || tag == "th"
     })
 }
 
+#[inline]
 fn remove_outside(tag: Option<&str>) -> bool {
     remove_inside(tag) || tag == Some("pre")
 }
 
 /// Python `str.strip()` without arguments.
+#[inline]
 fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
 }
 
+#[inline]
 fn py_space(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
 }
 
+#[inline]
 fn strip_chars<'t>(text: &'t str, chars: &[char]) -> &'t str {
     text.trim_matches(|c| chars.contains(&c))
 }
 
 const WS: [char; 4] = [' ', '\t', '\r', '\n'];
 
-fn chomp(text: &str) -> (&'static str, &'static str, String) {
+#[inline]
+fn chomp(text: &str) -> (&'static str, &'static str, &str) {
     let prefix = if text.starts_with(' ') { " " } else { "" };
     let suffix = if text.ends_with(' ') { " " } else { "" };
-    (prefix, suffix, py_strip(text).to_owned())
+    (prefix, suffix, py_strip(text))
 }
 
 /// `^(.*)` with MULTILINE: transform every line, keeping empty lines empty.
 fn indent_lines(text: &str, indent: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                format!("{indent}{line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mut out = String::with_capacity(text.len() + line_count * indent.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if !line.is_empty() {
+            out.push_str(indent);
+            out.push_str(line);
+        }
+    }
+    out
 }
 
-fn collapse(text: &str, set: &[char], replacement: &str, must_contain_newline: bool) -> String {
+/// Single-pass collapse of `['\t', ' ', '\r', '\n']` runs to `" "`.
+fn collapse_ws_to_space(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if set.contains(&chars[i]) {
-            let start = i;
-            while i < chars.len() && set.contains(&chars[i]) {
-                i += 1;
-            }
-            let run = &chars[start..i];
-            if !must_contain_newline || run.iter().any(|c| matches!(c, '\r' | '\n')) {
-                out.push_str(replacement);
-            } else {
-                out.extend(run);
+    let mut in_ws = false;
+    for c in text.chars() {
+        if matches!(c, '\t' | ' ' | '\r' | '\n') {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
             }
         } else {
-            out.push(chars[i]);
-            i += 1;
+            in_ws = false;
+            out.push(c);
         }
     }
     out
 }
 
 /// Split into (leading newlines, content, trailing newlines).
+#[inline]
 fn extract_newlines(text: &str) -> (usize, &str, usize) {
     let lead = text.len() - text.trim_start_matches('\n').len();
     let rest = &text[lead..];
@@ -143,8 +198,9 @@ fn extract_newlines(text: &str) -> (usize, &str, usize) {
     (lead, content, rest.len() - content.len())
 }
 
-impl Converter<'_> {
+impl<'a> Converter<'a> {
     /// Parent inside the fragment (None at the fragment root).
+    #[inline]
     fn parent(&self, id: NodeId) -> Option<NodeId> {
         if self.fragment_root.get() == Some(id) {
             return None;
@@ -154,48 +210,58 @@ impl Converter<'_> {
             .filter(|parent| self.dom.node(*parent).is_element())
     }
 
-    fn tag(&self, id: NodeId) -> &str {
+    #[inline]
+    fn tag(&self, id: NodeId) -> &'a str {
         &self.dom.node(id).tag
     }
 
-    fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+    #[inline]
+    fn attr(&self, id: NodeId, name: &str) -> Option<&'a str> {
         self.dom.attr(id, name)
     }
 
     /// Children after dropping, with adjacent text merged.
-    fn children(&self, id: NodeId) -> Vec<Item> {
-        let mut items = Vec::new();
-        let mut pending: Option<String> = None;
-        for &child in self.dom.children(id) {
+    fn children(&self, id: NodeId) -> Vec<Item<'a>> {
+        let raw_children = self.dom.children(id);
+        let mut items = Vec::with_capacity(raw_children.len());
+        let mut pending: Option<Cow<'a, str>> = None;
+        for &child in raw_children {
             let node = self.dom.node(child);
             match node.kind {
-                NodeKind::Text => pending
-                    .get_or_insert_with(String::new)
-                    .push_str(&(self.clean)(&node.data)),
+                NodeKind::Text => {
+                    let cleaned = (self.clean)(&node.data);
+                    match &mut pending {
+                        None => pending = Some(cleaned),
+                        Some(existing) => existing.to_mut().push_str(&cleaned),
+                    }
+                }
                 NodeKind::Element if !self.dropped.contains(&child) => {
-                    items.extend(pending.take().map(Item::Text));
+                    if let Some(text) = pending.take() {
+                        items.push(Item::Text(text));
+                    }
                     items.push(Item::Element(child));
                 }
                 _ => {}
             }
         }
-        items.extend(pending.map(Item::Text));
+        if let Some(text) = pending {
+            items.push(Item::Text(text));
+        }
         items
     }
 
-    fn element_children(&self, id: NodeId) -> Vec<NodeId> {
-        self.children(id)
-            .into_iter()
-            .filter_map(|item| match item {
-                Item::Element(id) => Some(id),
-                Item::Text(_) => None,
-            })
-            .collect()
+    #[inline]
+    fn element_children_iter(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.dom
+            .children(id)
+            .iter()
+            .copied()
+            .filter(|&child| self.dom.node(child).is_element() && !self.dropped.contains(&child))
     }
 
     fn descendants_named(&self, id: NodeId, names: &[&str]) -> usize {
         let mut count = 0;
-        for child in self.element_children(id) {
+        for child in self.element_children_iter(id) {
             if names.contains(&self.tag(child)) {
                 count += 1;
             }
@@ -205,7 +271,7 @@ impl Converter<'_> {
     }
 
     fn descendant_tags(&self, id: NodeId, names: &[&str], out: &mut Vec<NodeId>) {
-        for child in self.element_children(id) {
+        for child in self.element_children_iter(id) {
             if names.contains(&self.tag(child)) {
                 out.push(child);
             }
@@ -217,9 +283,9 @@ impl Converter<'_> {
     /// for a document containing only that element.
     pub fn convert_root(&self, root: NodeId) -> String {
         self.fragment_root.set(Some(root));
-        let items = vec![Item::Element(root)];
-        let text = self.process_children(&items, None, &HashSet::new(), false);
-        text.trim_matches('\n').to_owned()
+        let items = [Item::Element(root)];
+        let text = self.process_children(&items, None, AncestorFlags::default(), false);
+        trim_newlines_owned(text)
     }
 
     /// Convert the children of `parent` as the top level of a document
@@ -227,18 +293,19 @@ impl Converter<'_> {
     pub fn convert_children(&self, parent: NodeId) -> String {
         self.fragment_root.set(Some(parent));
         let items = self.children(parent);
-        let text = self.process_children(&items, None, &HashSet::new(), false);
-        text.trim_matches('\n').to_owned()
+        let text = self.process_children(&items, None, AncestorFlags::default(), false);
+        trim_newlines_owned(text)
     }
 
     /// Convert a lone text fragment.
     pub fn convert_text(&self, text: &str) -> String {
-        let items = vec![Item::Text(text.to_owned())];
-        let text = self.process_children(&items, None, &HashSet::new(), false);
-        text.trim_matches('\n').to_owned()
+        let items = [Item::Text(Cow::Borrowed(text))];
+        let text = self.process_children(&items, None, AncestorFlags::default(), false);
+        trim_newlines_owned(text)
     }
 
-    fn item_tag<'b>(&'b self, item: Option<&Item>) -> Option<&'b str> {
+    #[inline]
+    fn item_tag(&self, item: Option<&Item<'_>>) -> Option<&'a str> {
         match item {
             Some(Item::Element(id)) => Some(self.tag(*id)),
             _ => None,
@@ -247,19 +314,20 @@ impl Converter<'_> {
 
     fn process_children(
         &self,
-        items: &[Item],
+        items: &[Item<'_>],
         parent: Option<NodeId>,
-        parent_tags: &HashSet<String>,
+        parent_flags: AncestorFlags,
         in_pre: bool,
     ) -> String {
         let parent_tag = parent.map(|id| self.tag(id));
         let inside = remove_inside(parent_tag);
-        let mut strings = Vec::new();
+        let mut strings: Vec<String> = Vec::with_capacity(items.len());
+        let mut total_len = 0usize;
         for (index, item) in items.iter().enumerate() {
             let previous = index.checked_sub(1).and_then(|i| items.get(i));
             let next = items.get(index + 1);
             let string = match item {
-                Item::Element(id) => self.process_tag(*id, parent_tags),
+                Item::Element(id) => self.process_tag(*id, parent_flags),
                 Item::Text(text) => {
                     if py_strip(text).is_empty() {
                         if inside && (previous.is_none() || next.is_none()) {
@@ -271,130 +339,214 @@ impl Converter<'_> {
                             continue;
                         }
                     }
-                    self.process_text(text, previous, next, parent_tag, parent_tags)
+                    self.process_text(text, previous, next, parent_tag, parent_flags)
                 }
             };
             if !string.is_empty() {
+                total_len += string.len();
                 strings.push(string);
             }
         }
+        if strings.is_empty() {
+            return String::new();
+        }
         if in_pre {
-            return strings.concat();
-        }
-        let mut updated: Vec<String> = vec![String::new()];
-        for string in strings {
-            let (mut lead, content, trail) = extract_newlines(&string);
-            if updated.last().is_some_and(|last| !last.is_empty()) && lead > 0 {
-                let previous_trail = updated.pop().unwrap_or_default();
-                lead = 2.min(previous_trail.len().max(lead));
+            if strings.len() == 1 {
+                return strings.into_iter().next().unwrap();
             }
-            updated.push("\n".repeat(lead));
-            updated.push(content.to_owned());
-            updated.push("\n".repeat(trail));
+            let mut out = String::with_capacity(total_len);
+            for s in strings {
+                out.push_str(&s);
+            }
+            return out;
         }
-        updated.concat()
+        if strings.len() == 1 {
+            return strings.into_iter().next().unwrap();
+        }
+        let mut out = String::with_capacity(total_len);
+        let mut prev_trail = 0usize;
+        for string in &strings {
+            let (mut lead, content, trail) = extract_newlines(string);
+            if prev_trail > 0 && lead > 0 {
+                lead = 2.min(prev_trail.max(lead));
+            } else if prev_trail > 0 {
+                for _ in 0..prev_trail {
+                    out.push('\n');
+                }
+            }
+            for _ in 0..lead {
+                out.push('\n');
+            }
+            out.push_str(content);
+            prev_trail = trail;
+        }
+        for _ in 0..prev_trail {
+            out.push('\n');
+        }
+        out
     }
 
     fn process_text(
         &self,
         text: &str,
-        previous: Option<&Item>,
-        next: Option<&Item>,
+        previous: Option<&Item<'_>>,
+        next: Option<&Item<'_>>,
         parent_tag: Option<&str>,
-        parent_tags: &HashSet<String>,
+        parent_flags: AncestorFlags,
     ) -> String {
-        let mut text = text.to_owned();
-        if !parent_tags.contains("pre") {
-            text = collapse(&text, &['\t', ' ', '\r', '\n'], "\n", true);
-            text = collapse(&text, &['\t', ' '], " ", false);
-        }
-        if !parent_tags.contains("_noformat") {
-            text = text.replace('*', "\\*").replace('_', "\\_");
-        }
-        let inside = remove_inside(parent_tag);
-        if remove_outside(self.item_tag(previous)) || (inside && previous.is_none()) {
-            text = text.trim_start_matches(WS).to_owned();
-        }
-        if remove_outside(self.item_tag(next)) || (inside && next.is_none()) {
-            text = text.trim_end_matches(py_space).to_owned();
-        }
-        text
-    }
-
-    fn has_pre_ancestor(&self, id: NodeId) -> bool {
-        let mut current = self.parent(id);
-        while let Some(parent) = current {
-            if self.dom.node(parent).kind == NodeKind::Element && self.tag(parent) == "pre" {
-                return true;
+        let collapse_ws = !parent_flags.in_pre();
+        let escape_md = !parent_flags.noformat();
+        let mut out = String::with_capacity(text.len() + 8);
+        if collapse_ws {
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                if matches!(c, '\t' | ' ' | '\r' | '\n') {
+                    let mut has_newline = matches!(c, '\r' | '\n');
+                    while let Some(&nc) = chars.peek() {
+                        if matches!(nc, '\t' | ' ' | '\r' | '\n') {
+                            has_newline |= matches!(nc, '\r' | '\n');
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(if has_newline { '\n' } else { ' ' });
+                } else if escape_md && (c == '*' || c == '_') {
+                    out.push('\\');
+                    out.push(c);
+                } else {
+                    out.push(c);
+                }
             }
-            current = self.parent(parent);
+        } else if escape_md {
+            for c in text.chars() {
+                if c == '*' || c == '_' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        } else {
+            out.push_str(text);
         }
-        false
+
+        let inside = remove_inside(parent_tag);
+        let trim_start = remove_outside(self.item_tag(previous)) || (inside && previous.is_none());
+        let trim_end = remove_outside(self.item_tag(next)) || (inside && next.is_none());
+        if trim_start || trim_end {
+            let mut slice = out.as_str();
+            if trim_start {
+                slice = slice.trim_start_matches(WS);
+            }
+            if trim_end {
+                slice = slice.trim_end_matches(py_space);
+            }
+            if slice.len() == out.len() {
+                return out;
+            }
+            if slice.as_ptr() == out.as_ptr() {
+                let new_len = slice.len();
+                out.truncate(new_len);
+                return out;
+            }
+            return slice.to_owned();
+        }
+        out
     }
 
-    fn process_tag(&self, id: NodeId, parent_tags: &HashSet<String>) -> String {
-        let tag = self.tag(id).to_owned();
-        let mut child_tags = parent_tags.clone();
-        child_tags.insert(tag.clone());
-        if heading_level(&tag).is_some() || tag == "td" || tag == "th" {
-            child_tags.insert("_inline".into());
-        }
-        if matches!(tag.as_str(), "pre" | "code" | "kbd" | "samp") {
-            child_tags.insert("_noformat".into());
-        }
-        let in_pre = tag == "pre" || self.has_pre_ancestor(id);
+    fn process_tag(&self, id: NodeId, parent_flags: AncestorFlags) -> String {
+        let tag = self.tag(id);
+        let child_flags = parent_flags.with_tag(tag);
+        let in_pre = child_flags.in_pre();
         let items = self.children(id);
-        let text = self.process_children(&items, Some(id), &child_tags, in_pre);
-        self.convert(id, &tag, text, parent_tags)
+        let text = self.process_children(&items, Some(id), child_flags, in_pre);
+        self.convert(id, tag, text, parent_flags)
     }
 
-    fn inline(&self, markup: &str, text: String, parent_tags: &HashSet<String>) -> String {
-        if parent_tags.contains("_noformat") {
+    fn inline(&self, markup: &str, text: String, parent_flags: AncestorFlags) -> String {
+        if parent_flags.noformat() {
             return text;
         }
-        let (prefix, suffix, text) = chomp(&text);
-        if text.is_empty() {
+        let (prefix, suffix, core) = chomp(&text);
+        if core.is_empty() {
             return String::new();
         }
-        format!("{prefix}{markup}{text}{markup}{suffix}")
+        let mut out =
+            String::with_capacity(prefix.len() + markup.len() * 2 + core.len() + suffix.len());
+        out.push_str(prefix);
+        out.push_str(markup);
+        out.push_str(core);
+        out.push_str(markup);
+        out.push_str(suffix);
+        out
     }
 
-    fn convert(
-        &self,
-        id: NodeId,
-        tag: &str,
-        text: String,
-        parent_tags: &HashSet<String>,
-    ) -> String {
-        let inline_parent = parent_tags.contains("_inline");
+    fn convert(&self, id: NodeId, tag: &str, text: String, parent_flags: AncestorFlags) -> String {
+        let inline_parent = parent_flags.inline();
         match tag {
             "a" => {
-                if parent_tags.contains("_noformat") {
+                if parent_flags.noformat() {
                     return text;
                 }
-                let (prefix, suffix, text) = chomp(&text);
-                if text.is_empty() {
+                let (prefix, suffix, core) = chomp(&text);
+                if core.is_empty() {
                     return String::new();
                 }
                 let href = self.attr(id, "href");
                 let title = self.attr(id, "title").filter(|title| !title.is_empty());
                 if let (Some(href), None) = (href, title) {
-                    if text.replace("\\_", "_") == href {
-                        return format!("<{href}>");
+                    let matches_href = if core.contains("\\_") {
+                        core.replace("\\_", "_") == href
+                    } else {
+                        core == href
+                    };
+                    if matches_href {
+                        let mut out = String::with_capacity(href.len() + 2);
+                        out.push('<');
+                        out.push_str(href);
+                        out.push('>');
+                        return out;
                     }
                 }
-                let title_part = title
-                    .map(|title| format!(" \"{}\"", title.replace('"', "\\\"")))
-                    .unwrap_or_default();
                 match href.filter(|href| !href.is_empty()) {
-                    Some(href) => format!("{prefix}[{text}]({href}{title_part}){suffix}"),
-                    None => text,
+                    Some(href) => {
+                        let mut out = String::with_capacity(
+                            prefix.len()
+                                + core.len()
+                                + href.len()
+                                + suffix.len()
+                                + title.map_or(4, |t| t.len() + 8),
+                        );
+                        out.push_str(prefix);
+                        out.push('[');
+                        out.push_str(core);
+                        out.push_str("](");
+                        out.push_str(href);
+                        if let Some(title) = title {
+                            out.push_str(" \"");
+                            if title.contains('"') {
+                                for c in title.chars() {
+                                    if c == '"' {
+                                        out.push_str("\\\"");
+                                    } else {
+                                        out.push(c);
+                                    }
+                                }
+                            } else {
+                                out.push_str(title);
+                            }
+                            out.push('"');
+                        }
+                        out.push(')');
+                        out.push_str(suffix);
+                        out
+                    }
+                    None => core.to_owned(),
                 }
             }
-            "b" | "strong" => self.inline("**", text, parent_tags),
-            "em" | "i" => self.inline("*", text, parent_tags),
-            "del" | "s" => self.inline("~~", text, parent_tags),
-            "sub" | "sup" => self.inline("", text, parent_tags),
+            "b" | "strong" => self.inline("**", text, parent_flags),
+            "em" | "i" => self.inline("*", text, parent_flags),
+            "del" | "s" => self.inline("~~", text, parent_flags),
+            "sub" | "sup" => self.inline("", text, parent_flags),
             "blockquote" => {
                 let text = strip_chars(&text, &WS);
                 if inline_parent {
@@ -403,18 +555,22 @@ impl Converter<'_> {
                 if text.is_empty() {
                     return "\n".into();
                 }
-                let quoted = text
-                    .split('\n')
-                    .map(|line| {
-                        if line.is_empty() {
-                            ">".to_owned()
-                        } else {
-                            format!("> {line}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!("\n{quoted}\n\n")
+                let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+                let mut out = String::with_capacity(text.len() + line_count * 2 + 4);
+                out.push('\n');
+                for (i, line) in text.split('\n').enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    if line.is_empty() {
+                        out.push('>');
+                    } else {
+                        out.push_str("> ");
+                        out.push_str(line);
+                    }
+                }
+                out.push_str("\n\n");
+                out
             }
             "br" => {
                 if inline_parent {
@@ -428,40 +584,57 @@ impl Converter<'_> {
                 }
             }
             "code" | "kbd" | "samp" => {
-                if parent_tags.contains("_noformat") {
+                if parent_flags.noformat() {
                     return text;
                 }
-                let (prefix, suffix, text) = chomp(&text);
-                if text.is_empty() {
+                let (prefix, suffix, core) = chomp(&text);
+                if core.is_empty() {
                     return String::new();
                 }
                 let mut longest = 0;
                 let mut run = 0;
-                for c in text.chars() {
-                    if c == '`' {
+                for b in core.bytes() {
+                    if b == b'`' {
                         run += 1;
                         longest = longest.max(run);
                     } else {
                         run = 0;
                     }
                 }
-                let delimiter = "`".repeat(longest + 1);
-                let text = if longest > 0 {
-                    format!(" {text} ")
+                let delim_len = longest + 1;
+                let mut out = String::with_capacity(
+                    prefix.len() + delim_len * 2 + core.len() + suffix.len() + 2,
+                );
+                out.push_str(prefix);
+                for _ in 0..delim_len {
+                    out.push('`');
+                }
+                if longest > 0 {
+                    out.push(' ');
+                    out.push_str(core);
+                    out.push(' ');
                 } else {
-                    text
-                };
-                format!("{prefix}{delimiter}{text}{delimiter}{suffix}")
+                    out.push_str(core);
+                }
+                for _ in 0..delim_len {
+                    out.push('`');
+                }
+                out.push_str(suffix);
+                out
             }
             "div" | "article" | "section" | "dl" => {
+                let core = py_strip(&text);
                 if inline_parent {
-                    return format!(" {} ", py_strip(&text));
+                    return format!(" {core} ");
                 }
-                let text = py_strip(&text);
-                if text.is_empty() {
+                if core.is_empty() {
                     String::new()
                 } else {
-                    format!("\n\n{text}\n\n")
+                    let mut out = String::with_capacity(core.len() + 4);
+                    out.push_str("\n\n");
+                    out.push_str(core);
+                    out.push_str("\n\n");
+                    out
                 }
             }
             "dd" => {
@@ -478,7 +651,7 @@ impl Converter<'_> {
                 format!(":{}\n", chars.as_str())
             }
             "dt" => {
-                let text = collapse(py_strip(&text), &['\t', ' ', '\r', '\n'], " ", false);
+                let text = collapse_ws_to_space(py_strip(&text));
                 if inline_parent {
                     return format!(" {text} ");
                 }
@@ -525,28 +698,10 @@ impl Converter<'_> {
                 }
             }
             "ul" | "ol" => {
-                let siblings = self
-                    .dom
-                    .parent(id)
-                    .map(|parent| self.children(parent))
-                    .unwrap_or_default();
-                let position = siblings
-                    .iter()
-                    .position(|item| matches!(item, Item::Element(e) if *e == id));
-                let next = position.and_then(|p| {
-                    siblings[p + 1..].iter().find(|item| match item {
-                        Item::Element(_) => true,
-                        Item::Text(text) => !py_strip(text).is_empty(),
-                    })
-                });
-                let before_paragraph = match next {
-                    Some(Item::Element(next)) => !matches!(self.tag(*next), "ul" | "ol"),
-                    Some(Item::Text(_)) => true,
-                    None => false,
-                };
-                if parent_tags.contains("li") {
+                if parent_flags.in_li() {
                     return format!("\n{}", text.trim_end_matches(py_space));
                 }
+                let before_paragraph = self.ul_ol_before_paragraph(id);
                 format!("\n\n{text}{}", if before_paragraph { "\n" } else { "" })
             }
             "li" => {
@@ -563,12 +718,11 @@ impl Converter<'_> {
                             .and_then(|s| s.parse::<i64>().ok())
                             .unwrap_or(1);
                         let previous = self
-                            .element_children(parent)
-                            .into_iter()
+                            .element_children_iter(parent)
                             .take_while(|child| *child != id)
                             .filter(|child| self.tag(*child) == "li")
                             .count() as i64;
-                        format!("{}.", start + previous)
+                        format!("{}. ", start + previous)
                     }
                     _ => {
                         let mut depth: i64 = -1;
@@ -579,25 +733,42 @@ impl Converter<'_> {
                             }
                             current = self.parent(node);
                         }
-                        let bullets = ['*', '+', '-'];
-                        bullets[depth.rem_euclid(3) as usize].to_string()
+                        let bullets = ["* ", "+ ", "- "];
+                        bullets[depth.rem_euclid(3) as usize].to_owned()
                     }
                 };
-                let bullet = format!("{bullet} ");
-                let width = bullet.chars().count();
-                let indented = indent_lines(text, &" ".repeat(width));
-                let rest: String = indented.chars().skip(width).collect();
-                format!("{bullet}{rest}\n")
+                let width = bullet.len();
+                let mut out = String::with_capacity(text.len() + width + 4);
+                out.push_str(&bullet);
+                let mut lines = text.split('\n');
+                if let Some(first) = lines.next() {
+                    out.push_str(first);
+                }
+                for line in lines {
+                    out.push('\n');
+                    if !line.is_empty() {
+                        for _ in 0..width {
+                            out.push(' ');
+                        }
+                        out.push_str(line);
+                    }
+                }
+                out.push('\n');
+                out
             }
             "p" => {
+                let core = strip_chars(&text, &WS);
                 if inline_parent {
-                    return format!(" {} ", strip_chars(&text, &WS));
+                    return format!(" {core} ");
                 }
-                let text = strip_chars(&text, &WS);
-                if text.is_empty() {
+                if core.is_empty() {
                     String::new()
                 } else {
-                    format!("\n\n{text}\n\n")
+                    let mut out = String::with_capacity(core.len() + 4);
+                    out.push_str("\n\n");
+                    out.push_str(core);
+                    out.push_str("\n\n");
+                    out
                 }
             }
             "pre" => {
@@ -606,17 +777,25 @@ impl Converter<'_> {
                 }
                 let trimmed_start = {
                     // re_pre_lstrip: ^[ \n]*\n
-                    let leading: String = text
-                        .chars()
-                        .take_while(|c| matches!(c, ' ' | '\n'))
-                        .collect();
-                    match leading.rfind('\n') {
+                    let mut last_nl = None;
+                    for (i, b) in text.bytes().enumerate() {
+                        if b == b'\n' {
+                            last_nl = Some(i);
+                        } else if b != b' ' {
+                            break;
+                        }
+                    }
+                    match last_nl {
                         Some(last) => &text[last + 1..],
-                        None => &text[..],
+                        None => text.as_str(),
                     }
                 };
                 let trimmed = trimmed_start.trim_end_matches([' ', '\n']);
-                format!("\n\n```\n{trimmed}\n```\n\n")
+                let mut out = String::with_capacity(trimmed.len() + 12);
+                out.push_str("\n\n```\n");
+                out.push_str(trimmed);
+                out.push_str("\n```\n\n");
+                out
             }
             "q" => format!("\"{text}\""),
             "script" | "style" => String::new(),
@@ -625,11 +804,20 @@ impl Converter<'_> {
             "figcaption" => format!("\n\n{}\n\n", py_strip(&text)),
             "td" | "th" => {
                 let colspan = self.colspan(id);
-                format!(
-                    " {}{}",
-                    py_strip(&text).replace('\n', " "),
-                    " |".repeat(colspan)
-                )
+                let core = py_strip(&text);
+                let mut out = String::with_capacity(core.len() + colspan * 2 + 1);
+                out.push(' ');
+                if core.contains('\n') {
+                    for c in core.chars() {
+                        out.push(if c == '\n' { ' ' } else { c });
+                    }
+                } else {
+                    out.push_str(core);
+                }
+                for _ in 0..colspan {
+                    out.push_str(" |");
+                }
+                out
             }
             "tr" => self.convert_tr(id, text),
             _ => {
@@ -641,9 +829,37 @@ impl Converter<'_> {
         }
     }
 
+    /// Whether a `<ul>`/`<ol>` is followed by a non-list sibling (element or
+    /// non-whitespace text) in its parent's post-drop children.
+    fn ul_ol_before_paragraph(&self, id: NodeId) -> bool {
+        let Some(parent) = self.dom.parent(id) else {
+            return false;
+        };
+        let raw_children = self.dom.children(parent);
+        let Some(pos) = raw_children.iter().position(|&c| c == id) else {
+            return false;
+        };
+        for &child in &raw_children[pos + 1..] {
+            let node = self.dom.node(child);
+            match node.kind {
+                NodeKind::Element if !self.dropped.contains(&child) => {
+                    return !matches!(self.tag(child), "ul" | "ol");
+                }
+                NodeKind::Text => {
+                    let cleaned = (self.clean)(&node.data);
+                    if !py_strip(&cleaned).is_empty() {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn colspan(&self, id: NodeId) -> usize {
         self.attr(id, "colspan")
-            .filter(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
+            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|value| value.parse::<usize>().ok())
             .map_or(1, |value| value.clamp(1, 1000))
     }
@@ -659,20 +875,37 @@ impl Converter<'_> {
             if text.is_empty() {
                 return String::new();
             }
-            let pad = if level == 1 { "=" } else { "-" };
-            return format!("\n\n{text}\n{}\n\n", pad.repeat(text.chars().count()));
+            let pad = if level == 1 { '=' } else { '-' };
+            let count = text.chars().count();
+            let mut out = String::with_capacity(text.len() + count + 5);
+            out.push_str("\n\n");
+            out.push_str(text);
+            out.push('\n');
+            for _ in 0..count {
+                out.push(pad);
+            }
+            out.push_str("\n\n");
+            return out;
         }
-        let text = collapse(text, &['\t', ' ', '\r', '\n'], " ", false);
-        format!("\n\n{} {text}\n\n", "#".repeat(level))
+        let text = collapse_ws_to_space(text);
+        let mut out = String::with_capacity(text.len() + level + 5);
+        out.push_str("\n\n");
+        for _ in 0..level {
+            out.push('#');
+        }
+        out.push(' ');
+        out.push_str(&text);
+        out.push_str("\n\n");
+        out
     }
 
     fn convert_tr(&self, id: NodeId, text: String) -> String {
         let mut cells = Vec::new();
         self.descendant_tags(id, &["td", "th"], &mut cells);
         let parent = self.parent(id);
-        let parent_tag = parent.map(|p| self.tag(p).to_owned()).unwrap_or_default();
+        let parent_tag = parent.map(|p| self.tag(p)).unwrap_or("");
         let is_first_row = match parent {
-            Some(parent) => self.element_children(parent).first() == Some(&id),
+            Some(parent) => self.element_children_iter(parent).next() == Some(id),
             None => true,
         };
         let is_headrow = cells.iter().all(|cell| self.tag(*cell) == "th")
@@ -684,26 +917,62 @@ impl Converter<'_> {
                 && parent_tag == "tbody"
                 && grandparent.is_none_or(|g| self.descendants_named(g, &["thead"]) < 1));
         let full_colspan: usize = cells.iter().map(|cell| self.colspan(*cell)).sum();
-        let mut overline = String::new();
-        let mut underline = String::new();
+        let mut out = String::with_capacity(text.len() + full_colspan * 12 + 8);
         if is_headrow && is_first_row {
-            underline = format!("| {} |\n", vec!["---"; full_colspan].join(" | "));
-        } else if is_head_row_missing
+            out.push('|');
+            out.push_str(&text);
+            out.push('\n');
+            push_table_sep_row(&mut out, "---", full_colspan);
+            return out;
+        }
+        if is_head_row_missing
             || (is_first_row
                 && (parent_tag == "table"
                     || (parent_tag == "tbody"
                         && parent.is_some_and(|p| self.previous_element_sibling(p).is_none()))))
         {
-            overline.push_str(&format!("| {} |\n", vec![""; full_colspan].join(" | ")));
-            overline.push_str(&format!("| {} |\n", vec!["---"; full_colspan].join(" | ")));
+            push_table_sep_row(&mut out, "", full_colspan);
+            push_table_sep_row(&mut out, "---", full_colspan);
         }
-        format!("{overline}|{text}\n{underline}")
+        out.push('|');
+        out.push_str(&text);
+        out.push('\n');
+        out
     }
 
     fn previous_element_sibling(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.parent(id)?;
-        let siblings = self.element_children(parent);
-        let position = siblings.iter().position(|s| *s == id)?;
-        position.checked_sub(1).map(|p| siblings[p])
+        let mut prev = None;
+        for child in self.element_children_iter(parent) {
+            if child == id {
+                return prev;
+            }
+            prev = Some(child);
+        }
+        None
     }
+}
+
+fn push_table_sep_row(out: &mut String, cell: &str, count: usize) {
+    out.push_str("| ");
+    for i in 0..count {
+        if i > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str(cell);
+    }
+    out.push_str(" |\n");
+}
+
+fn trim_newlines_owned(mut text: String) -> String {
+    let trimmed = text.trim_matches('\n');
+    if trimmed.len() == text.len() {
+        return text;
+    }
+    if trimmed.as_ptr() == text.as_ptr() {
+        let new_len = trimmed.len();
+        text.truncate(new_len);
+        return text;
+    }
+    trimmed.to_owned()
 }
