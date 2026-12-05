@@ -15,6 +15,7 @@ mod keys;
 mod net_guard;
 pub mod network;
 mod options;
+pub mod pre_extract;
 pub mod proxy;
 mod settings;
 mod state;
@@ -37,6 +38,10 @@ pub use network::{
 pub use options::{
     parse_additional_args, AdditionalArgs, AdditionalArgsError, Geolocation,
     SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
+};
+pub use pre_extract::{
+    PerformedAction, PerformedActionKind, PreExtractOptions, DEFAULT_MAX_EXPAND_CLICKS,
+    DEFAULT_MAX_SCROLL_STEPS,
 };
 pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
 pub use settings::{
@@ -163,6 +168,9 @@ pub struct BrowserGetOptions {
     /// What to wait for after the load (and after a Cloudflare solve) before
     /// the page is read: upstream `network_idle`, `wait` and `wait_selector`.
     pub wait: PageWait,
+    /// Bounded pre-extraction interaction pass (consent banner dismissal,
+    /// in-page prose expand buttons, and lazy-load scrolling; #133).
+    pub pre_extract: PreExtractOptions,
 }
 
 /// Upstream's post-load waits, applied on the page that was navigated.
@@ -208,6 +216,7 @@ impl Default for BrowserGetOptions {
             referrer: None,
             max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
             wait: PageWait::default(),
+            pre_extract: PreExtractOptions::default(),
         }
     }
 }
@@ -228,6 +237,9 @@ pub struct BrowserResponse {
     pub headers: BTreeMap<String, String>,
     pub blocked: Option<BlockKind>,
     pub network: Vec<NetworkRecord>,
+    /// Pre-extraction interactions performed before DOM capture (#133).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PerformedAction>,
 }
 
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 8 * 1024 * 1024;
@@ -1071,6 +1083,11 @@ impl BrowserClient {
             }
         }
         wait_after_load(tab, &options.wait, solved).await?;
+        let actions = if options.pre_extract.enabled {
+            pre_extract::run_pre_extract(tab, &options.pre_extract).await
+        } else {
+            Vec::new()
+        };
         let body = tab.source().await?;
         let final_url = match tab.monitored_url() {
             Some(monitored) => monitored,
@@ -1103,6 +1120,7 @@ impl BrowserClient {
             headers,
             blocked,
             network,
+            actions,
         })
     }
 

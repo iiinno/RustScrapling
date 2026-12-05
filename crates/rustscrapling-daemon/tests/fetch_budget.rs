@@ -46,6 +46,7 @@ impl FetchBackend for Slow {
                     FetchTier::Http
                 },
                 protocol: None,
+                actions: Vec::new(),
             })
         })
     }

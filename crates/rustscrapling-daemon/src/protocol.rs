@@ -51,6 +51,12 @@ impl FetchRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerformedAction {
+    pub kind: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchResult {
     pub status: u16,
     pub final_url: String,
@@ -58,6 +64,8 @@ pub struct FetchResult {
     pub body: Vec<u8>,
     pub tier: FetchTier,
     pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PerformedAction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

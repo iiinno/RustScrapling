@@ -52,6 +52,18 @@ impl FetchBackend for FetcherBackend {
                 PolicyTier::Browser => FetchTier::Browser,
                 PolicyTier::Headed => FetchTier::Headed,
             };
+            let actions = response
+                .actions
+                .into_iter()
+                .map(|a| crate::protocol::PerformedAction {
+                    kind: match a.kind {
+                        rustscrapling_fetch::PerformedActionKind::Consent => "consent".into(),
+                        rustscrapling_fetch::PerformedActionKind::Expand => "expand".into(),
+                        rustscrapling_fetch::PerformedActionKind::Scroll => "scroll".into(),
+                    },
+                    target: a.target,
+                })
+                .collect();
             Ok(FetchResult {
                 status: response.status,
                 final_url: response.final_url,
@@ -59,6 +71,7 @@ impl FetchBackend for FetcherBackend {
                 body: response.body,
                 tier,
                 protocol: response.protocol,
+                actions,
             })
         })
     }

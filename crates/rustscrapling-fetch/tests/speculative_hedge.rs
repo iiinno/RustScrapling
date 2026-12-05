@@ -144,6 +144,7 @@ impl BrowserBackend for TrackingBrowser {
                 body: self.body.clone(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                actions: Vec::new(),
                 clearance: None,
             })
         })
@@ -159,6 +160,7 @@ impl BrowserBackend for TrackingBrowser {
                 body: self.body.clone(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP; fallback=chrome; reason=blocked".into()),
+                actions: Vec::new(),
                 clearance: None,
             })
         })

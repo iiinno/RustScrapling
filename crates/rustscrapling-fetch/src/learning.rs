@@ -1392,6 +1392,7 @@ mod tests {
             .into_bytes(),
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
+            actions: Vec::new(),
             clearance: None,
         };
         let preserved_ok = fetcher

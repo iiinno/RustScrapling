@@ -367,6 +367,22 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         .await
         .map_err(|_| over_budget(options))??;
         if let Some(result) = via_daemon {
+            let actions = result
+                .actions
+                .into_iter()
+                .filter_map(|a| {
+                    let kind = match a.kind.as_str() {
+                        "consent" => rustscrapling_fetch::PerformedActionKind::Consent,
+                        "expand" => rustscrapling_fetch::PerformedActionKind::Expand,
+                        "scroll" => rustscrapling_fetch::PerformedActionKind::Scroll,
+                        _ => return None,
+                    };
+                    Some(rustscrapling_fetch::PerformedAction {
+                        kind,
+                        target: a.target,
+                    })
+                })
+                .collect();
             return Ok(rustscrapling_fetch::FetchResponse {
                 status: result.status,
                 final_url: result.final_url,
@@ -379,6 +395,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                     DaemonTier::Headed => FetchTier::Headed,
                 },
                 protocol: result.protocol,
+                actions,
                 clearance: None,
             });
         }
@@ -400,13 +417,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             wait_ms: options.wait,
             wait_selector: effective_wait_selector,
         };
-        let lane = BrowserLane::open_with_wait(
+        let lane = BrowserLane::open_with_options(
             options.chrome_path.clone(),
             options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
             init_script,
             wait_policy,
+            rustscrapling_browser::PreExtractOptions::default(),
+            lb.clone(),
         );
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
@@ -439,6 +458,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
+    if !response.actions.is_empty() {
+        document["actions"] = serde_json::to_value(&response.actions).unwrap_or_else(|_| json!([]));
+    }
     emit_output(document, options, decoded.extracted.as_ref())
 }
 

@@ -34,6 +34,7 @@ impl FetchBackend for BrowserPage {
                 .into_bytes(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                actions: Vec::new(),
             })
         })
     }
