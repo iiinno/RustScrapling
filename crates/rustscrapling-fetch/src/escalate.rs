@@ -1,0 +1,343 @@
+//! Escalation, content-metric, redirect URL, and challenge-detection helpers
+//! split out of `lib.rs` (#187).
+
+use crate::*;
+
+pub(crate) fn tier_name(tier: FetchTier) -> &'static str {
+    match tier {
+        FetchTier::Auto => "auto",
+        FetchTier::Http => "http",
+        FetchTier::Browser => "browser",
+        FetchTier::Headed => "headed",
+    }
+}
+
+pub(crate) fn overall_timeout_error(budget: Duration) -> FetchError {
+    FetchError::new(
+        FetchErrorKind::Timeout,
+        format!("fetch did not finish within {}ms", budget.as_millis()),
+        "increase --timeout",
+    )
+    .with_deadline(DEADLINE_OVERALL.to_owned())
+}
+
+/// Keep the first failure as the typed answer and describe the later ones.
+pub(crate) fn note_failure(
+    first: &mut Option<FetchError>,
+    later: &mut Vec<String>,
+    tier: FetchTier,
+    error: FetchError,
+) {
+    if first.is_none() {
+        *first = Some(error);
+    } else {
+        let tier = serde_json::to_value(tier)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "tier".into());
+        later.push(format!(
+            "{tier} tier failed ({}): {}",
+            error.kind.as_str(),
+            error.message
+        ));
+    }
+}
+
+pub(crate) fn attach_warnings(response: &mut FetchResponse) {
+    for warning in ContentInput::from(&*response).warnings() {
+        if !response.warnings.contains(&warning) {
+            response.warnings.push(warning);
+        }
+    }
+}
+
+pub(crate) fn degraded_reason_for(error: &FetchError) -> String {
+    match error.kind {
+        FetchErrorKind::Timeout => "browser_timeout".into(),
+        FetchErrorKind::BrowserUnavailable => "browser_unavailable".into(),
+        _ => format!("browser_{}", error.kind.as_str()),
+    }
+}
+
+pub(crate) fn is_connection_refused(message: &str) -> bool {
+    rustscrapling_http::is_connection_refused_message(&message.to_ascii_lowercase())
+}
+
+pub(crate) fn is_tls_certificate_error(message: &str) -> bool {
+    rustscrapling_http::is_tls_cert_verification_error(&message.to_ascii_lowercase())
+}
+
+pub(crate) fn rate_limited_error(
+    status: Option<u16>,
+    retry_after_s: Option<u64>,
+    message: impl Into<String>,
+) -> FetchError {
+    FetchError::new(
+        FetchErrorKind::RateLimited,
+        message,
+        "Wait for Retry-After or lower request rate",
+    )
+    .with_optional_status(status)
+    .with_retry_after_s(retry_after_s)
+}
+pub(crate) fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
+    match error.kind {
+        FetchErrorKind::Blocked => {
+            detect_blocks
+                && error.status.is_some()
+                && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
+        }
+        // DNS failures, TLS certificate verification failures, and connection
+        // refused will fail in the browser tier too; return the HTTP error
+        // immediately (#124). TLS handshake failures (alert, EOF, reset,
+        // fingerprint rejection) remain escalatable so real Chrome TLS can
+        // succeed (#151).
+        FetchErrorKind::Dns | FetchErrorKind::ConnectionRefused => false,
+        FetchErrorKind::Tls | FetchErrorKind::TlsHandshake => {
+            !is_tls_certificate_error(&error.message)
+        }
+        FetchErrorKind::Transport => !is_connection_refused(&error.message),
+        FetchErrorKind::Timeout
+        | FetchErrorKind::ConnectionReset
+        | FetchErrorKind::UnexpectedEof
+        | FetchErrorKind::Proxy
+        | FetchErrorKind::Browser
+        | FetchErrorKind::BrowserUnavailable
+        | FetchErrorKind::Empty
+        | FetchErrorKind::NeedsRendering
+        | FetchErrorKind::RenderFailed
+        | FetchErrorKind::DecodeFailed => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn domain(input: &str) -> Result<String, FetchError> {
+    let parsed = Url::parse(input).map_err(|_| {
+        FetchError::new(
+            FetchErrorKind::InvalidRequest,
+            "invalid URL",
+            "provide an absolute HTTP(S) URL",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(FetchError::new(
+            FetchErrorKind::InvalidRequest,
+            "unsupported URL scheme",
+            "only HTTP and HTTPS are supported",
+        ));
+    }
+    parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            FetchError::new(
+                FetchErrorKind::InvalidRequest,
+                "missing hostname",
+                "provide a URL hostname",
+            )
+        })
+}
+
+/// Maximum client-side (`<meta http-equiv="refresh">` / trivial JS redirect)
+/// hops followed directly on the HTTP tier.
+pub(crate) const MAX_CLIENT_REDIRECT_HOPS: usize = 3;
+
+/// Minimum visible text an HTML page must carry before the HTTP tier is
+/// trusted. A JavaScript shell or an unrecognised interstitial renders far
+/// less, so the browser is tried; if the browser also finds little, the HTTP
+/// response is still returned rather than turning a usable page into an error.
+pub(crate) const MIN_USEFUL_TEXT: usize = content::MIN_USEFUL_TEXT_LATIN;
+
+pub(crate) fn strip_fragment(url: &Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    normalized.into()
+}
+
+pub(crate) fn normalize_redirect_url(raw: &str) -> Option<String> {
+    Url::parse(raw).ok().map(|u| strip_fragment(&u))
+}
+
+/// What a replay with a WAF clearance gave (D-049, #130).
+pub(crate) enum Replay {
+    /// The page, to return as it is.
+    Page(Box<FetchResponse>),
+    /// Not the page; plain HTTP would not get it either.
+    NeedsBrowser { cloudflare: bool },
+}
+
+/// A replayed page that runs scripts and reads less than its calibrated useful
+/// threshold, or less than the browser read on this same page when that was
+/// shorter: rendering filled it, and HTTP cannot stand in for it. The
+/// browser's measure is the page's own; another page of the host is judged by
+/// the general threshold.
+pub(crate) fn thinner_than_rendered(body: &[u8], rendered_text: Option<usize>) -> bool {
+    let Some((text, threshold)) = content_metrics(&[], body, "") else {
+        return false;
+    };
+    let needed = rendered_text.map_or(threshold, |rendered| threshold.min(rendered * 9 / 10));
+    text < needed && content::has_executable_script(&String::from_utf8_lossy(body))
+}
+
+/// Information-weighted content score and calibrated usability threshold for
+/// an HTML body, or `None` when the body is not HTML.
+///
+/// Decodes with declared charset when headers are available so Shift_JIS/EUC-JP
+/// Japanese pages are scored accurately alongside UTF-8 pages.
+pub(crate) fn content_metrics(
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> Option<(usize, usize)> {
+    let visible = visible_text_len(body)?;
+    if visible >= MIN_USEFUL_TEXT * 10 {
+        return Some((visible, MIN_USEFUL_TEXT));
+    }
+    let decoded = ContentInput::new(200, headers, body, FetchTier::Http, url)
+        .decode_source()
+        .ok();
+    let source = decoded
+        .as_deref()
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| String::from_utf8_lossy(body));
+    let (score, threshold) =
+        rustscrapling_extract::extract(&source, rustscrapling_extract::ExtractOptions::default())
+            .map(|page| {
+                let weighted = content::effective_text_score(&page.markdown);
+                let score = weighted.max(page.stats.page_chars);
+                let threshold = content::useful_text_threshold(&page.markdown);
+                (score, threshold)
+            })
+            .unwrap_or((visible, MIN_USEFUL_TEXT));
+    Some((score, threshold))
+}
+
+/// Visible text length of an HTML body, or `None` when the body is not HTML and
+/// must never be judged by length. Script and style bodies are excluded because
+/// a JavaScript shell can carry more code than prose.
+/// Text of the page a caller would get: the visible text outside navigation,
+/// headers, footers and the document head, as the extractor counts it. A JS
+/// app's server HTML can carry enough menu and footer text to pass
+/// [`MIN_USEFUL_TEXT`] while its content is still a spinner (note.com: 202
+/// visible characters, 13 of them outside the page chrome). `None` for
+/// non-HTML bodies. A page with plenty of visible text is not parsed.
+pub(crate) fn content_text_len(body: &[u8]) -> Option<usize> {
+    content_metrics(&[], body, "").map(|(score, _)| score)
+}
+
+pub(crate) fn visible_text_len(body: &[u8]) -> Option<usize> {
+    // Markup is recognised from the head, but the text is counted over the
+    // whole document: news and app pages carry more than 64 KiB of inline CSS,
+    // JSON and scripts before the first paragraph, and counting only the head
+    // called those pages thin and sent them to the browser.
+    let head = String::from_utf8_lossy(&body[..body.len().min(65_536)]).to_ascii_lowercase();
+    let head = head.as_bytes();
+    // Partial documents often omit <html> and <!doctype>, so any tag pair is
+    // enough evidence that this is markup rather than JSON or an image.
+    let markup = head.windows(5).any(|w| w == b"<html")
+        || head.windows(9).any(|w| w == b"<!doctype")
+        || head.windows(5).any(|w| w == b"<body")
+        || (head.windows(4).any(|w| w == b"<div") && head.windows(5).any(|w| w == b"</div"));
+    if !markup {
+        return None;
+    }
+    let source = String::from_utf8_lossy(body);
+    let bytes = source.as_bytes();
+    const SCRIPT: &[u8] = b"<script";
+    const SCRIPT_END: &[u8] = b"</script";
+    const STYLE: &[u8] = b"<style";
+    const STYLE_END: &[u8] = b"</style";
+    let mut count = 0usize;
+    let mut skipping: u8 = 0;
+    let mut index = 0;
+    let mut text_start = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        let starts_ci = |needle: &[u8]| {
+            rest.len() >= needle.len() && rest[..needle.len()].eq_ignore_ascii_case(needle)
+        };
+        if starts_ci(SCRIPT) {
+            if skipping == 0 && text_start < index {
+                count += content::meaningful_char_count(&source[text_start..index]);
+            }
+            skipping = 2;
+            index += SCRIPT.len();
+            text_start = index;
+            continue;
+        }
+        if starts_ci(SCRIPT_END) {
+            skipping = 0;
+            index += SCRIPT_END.len();
+            text_start = index;
+            continue;
+        }
+        if starts_ci(STYLE) {
+            if skipping == 0 && text_start < index {
+                count += content::meaningful_char_count(&source[text_start..index]);
+            }
+            skipping = 3;
+            index += STYLE.len();
+            text_start = index;
+            continue;
+        }
+        if starts_ci(STYLE_END) {
+            skipping = 0;
+            index += STYLE_END.len();
+            text_start = index;
+            continue;
+        }
+        let byte = bytes[index];
+        // Inside <script> or <style>, a '<' is code, not a tag opener; letting it
+        // reset the state leaked the whole script body into the visible count.
+        if skipping == 2 || skipping == 3 {
+            index += 1;
+            continue;
+        }
+        if byte == b'<' {
+            if skipping == 0 && text_start < index {
+                count += content::meaningful_char_count(&source[text_start..index]);
+            }
+            skipping = 1;
+        } else if byte == b'>' {
+            skipping = 0;
+            text_start = index + 1;
+        }
+        index += 1;
+    }
+    if skipping == 0 && text_start < bytes.len() {
+        count += content::meaningful_char_count(&source[text_start..]);
+    }
+    Some(count)
+}
+
+/// Whether the response headers or body indicate an anti-bot challenge
+/// (Cloudflare challenge, Turnstile, CAPTCHA/bot interstitial). Ordinary 200
+/// pages and plain non-challenge 403/404 refusals return `false`.
+pub fn challenge_detected(headers: &[(String, String)], body: &[u8]) -> bool {
+    if cloudflare_challenge(headers, body) || is_challenge(body) {
+        return true;
+    }
+    let prefix = &body[..body.len().min(65_536)];
+    let source = String::from_utf8_lossy(prefix);
+    content::is_interstitial(&source)
+}
+
+pub(crate) fn is_challenge(body: &[u8]) -> bool {
+    let prefix = &body[..body.len().min(16384)];
+    let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+    // `/cdn-cgi/challenge-platform/` and `cf-chl-` appear in ordinary pages of
+    // Cloudflare-protected sites (Bot Fight Mode's jsd/main.js, an embedded
+    // Turnstile form). Only the interstitial's own markers are evidence; the
+    // status-based 403/429 check in `blocked()` still covers real refusals.
+    (page.contains("<title>just a moment") && page.contains("cloudflare"))
+        || (page.contains("<title>attention required") && page.contains("cloudflare"))
+        || page.contains("checking your browser before accessing")
+        || page.contains("_cf_chl_opt")
+        || [
+            "ctype: 'non-interactive'",
+            "ctype: 'managed'",
+            "ctype: 'interactive'",
+        ]
+        .iter()
+        .any(|needle| page.contains(needle))
+}

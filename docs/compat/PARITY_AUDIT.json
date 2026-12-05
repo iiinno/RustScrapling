@@ -5998,7 +5998,7 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/fetcher_auto.rs",
           "symbol": "fetch"
         },
         {
@@ -6086,7 +6086,7 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/fetcher_auto.rs",
           "symbol": "fetch"
         },
         {
@@ -6697,7 +6697,7 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/fetcher_auto.rs",
           "symbol": "fetch"
         },
         {
@@ -8959,6 +8959,13 @@
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/lib.rs",
           "symbol": "domain"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/escalate.rs",
+          "symbol": "domain"
         }
       ],
       "source": "scrapling/spiders/request.py",
@@ -9614,7 +9621,7 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/fetcher_auto.rs",
           "symbol": "fetch"
         },
         {
@@ -11090,7 +11097,7 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/fetcher_auto.rs",
           "symbol": "fetch"
         },
         {
