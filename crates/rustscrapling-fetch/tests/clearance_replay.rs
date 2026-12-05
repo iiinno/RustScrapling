@@ -158,6 +158,7 @@ impl BrowserBackend for Chrome {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
                 frames: Vec::new(),
             })
@@ -447,6 +448,7 @@ impl BrowserBackend for MultiWafBrowser {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
                 frames: Vec::new(),
             })

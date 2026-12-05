@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use rustscrapling_browser::{
     BrowserClient, BrowserGetOptions, InitScript, LaunchOptions, ObscuraOptions, PageWait,
-    WafChallengeVendor, WafSolveStrategy,
+    PreExtractOptions, WafChallengeVendor, WafSolveStrategy,
 };
 use rustscrapling_fetch::{classify_waf, clearance::is_clearance_cookie, Clearance, WafVendor};
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchResponse,
-    FetchTier,
+    FetchTier, LimitBreakRuntime, PerformedAction, PerformedActionKind,
 };
 use tokio::sync::Mutex;
 
@@ -161,11 +161,15 @@ impl BrowserLane {
             init_script,
             wait,
             rustscrapling_browser::chrome_no_sandbox_from_env(),
+            PreExtractOptions::default(),
+            None,
         )
     }
 
     /// [`Self::open_with_wait`] with explicit Chrome `--no-sandbox` opt-in
-    /// (Issue #148; off by default per D-011).
+    /// (Issue #148; off by default per D-011), pre-extraction interaction options,
+    /// and an optional LimitBreak runtime for per-URL playbook selector lookup (#133).
+    #[allow(clippy::too_many_arguments)]
     pub fn open_with_options(
         chrome_path: Option<PathBuf>,
         obscura_path: Option<PathBuf>,
@@ -174,6 +178,8 @@ impl BrowserLane {
         init_script: Option<InitScript>,
         wait: PageWait,
         chrome_no_sandbox: bool,
+        pre_extract: PreExtractOptions,
+        limitbreak: Option<Arc<LimitBreakRuntime>>,
     ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
         let primary = CdpBackend::with_source_options(
@@ -182,6 +188,8 @@ impl BrowserLane {
             init_script.clone(),
             wait.clone(),
             chrome_no_sandbox,
+            pre_extract.clone(),
+            limitbreak.clone(),
         );
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
@@ -192,6 +200,8 @@ impl BrowserLane {
                     init_script,
                     wait,
                     chrome_no_sandbox,
+                    pre_extract,
+                    limitbreak,
                 );
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
@@ -302,6 +312,10 @@ pub struct CdpBackend {
     wait: PageWait,
     /// Explicit opt-in to Chrome `--no-sandbox` (off by default; Issue #148).
     chrome_no_sandbox: bool,
+    /// Pre-extraction interaction policy (#133).
+    pre_extract: PreExtractOptions,
+    /// Optional LimitBreak runtime for per-URL playbook consent/expand/scroll selectors (#133).
+    limitbreak: Option<Arc<LimitBreakRuntime>>,
     /// Headless browsers, each with its own process, guard and serialized
     /// default page; requests run in parallel across them (#41). They are
     /// launched only when that many requests overlap.
@@ -383,12 +397,15 @@ pub fn set_default_pool_size(size: usize) {
 }
 
 impl CdpBackend {
+    #[allow(clippy::too_many_arguments)]
     fn with_source_options(
         source: BrowserSource,
         proxy: Option<String>,
         init_script: Option<InitScript>,
         wait: PageWait,
         chrome_no_sandbox: bool,
+        pre_extract: PreExtractOptions,
+        limitbreak: Option<Arc<LimitBreakRuntime>>,
     ) -> Arc<Self> {
         Self::with_pool_options(
             source,
@@ -397,6 +414,8 @@ impl CdpBackend {
             wait,
             pool_size(),
             chrome_no_sandbox,
+            pre_extract,
+            limitbreak,
         )
     }
 
@@ -408,9 +427,19 @@ impl CdpBackend {
         wait: PageWait,
         size: usize,
     ) -> Arc<Self> {
-        Self::with_pool_options(source, proxy, init_script, wait, size, false)
+        Self::with_pool_options(
+            source,
+            proxy,
+            init_script,
+            wait,
+            size,
+            false,
+            PreExtractOptions::default(),
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_pool_options(
         source: BrowserSource,
         proxy: Option<String>,
@@ -418,6 +447,8 @@ impl CdpBackend {
         wait: PageWait,
         size: usize,
         chrome_no_sandbox: bool,
+        pre_extract: PreExtractOptions,
+        limitbreak: Option<Arc<LimitBreakRuntime>>,
     ) -> Arc<Self> {
         let idle_ms = idle_timeout_ms_for(&source);
         Arc::new(Self {
@@ -427,6 +458,8 @@ impl CdpBackend {
             init_script,
             wait,
             chrome_no_sandbox,
+            pre_extract,
+            limitbreak,
             headless: (0..size)
                 .map(|_| Mutex::new(BrowserSlot::empty()))
                 .collect(),
@@ -885,6 +918,10 @@ impl CdpBackend {
     /// and — for browsers launched here (not attached via CDP) — the
     /// headless UA fix and a 1920x1080 viewport.
     fn get_options(&self, headed: bool) -> BrowserGetOptions {
+        self.get_options_for_url(None, headed)
+    }
+
+    fn get_options_for_url(&self, url: Option<&str>, headed: bool) -> BrowserGetOptions {
         let settings = match self.source {
             BrowserSource::Endpoint(_) => None,
             BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
@@ -895,6 +932,33 @@ impl CdpBackend {
                 })
             }
         };
+        let mut wait = self.wait.clone();
+        let mut pre_extract = self.pre_extract.clone();
+        if let (Some(url), Some(lb)) = (url, self.limitbreak.as_deref()) {
+            if let Some(pb) = lb.match_playbook_url(url) {
+                if wait.wait_selector.is_none() {
+                    wait.wait_selector = pb.spec.wait_selector.clone();
+                }
+                if pre_extract.consent_selectors.is_empty() && !pb.spec.consent_selectors.is_empty()
+                {
+                    pre_extract.consent_selectors = pb.spec.consent_selectors.clone();
+                }
+                if pre_extract.expand_selectors.is_empty() && !pb.spec.expand_selectors.is_empty() {
+                    pre_extract.expand_selectors = pb.spec.expand_selectors.clone();
+                }
+                if let Some(scroll) = &pb.spec.scroll {
+                    if pre_extract.scroll_selector.is_none() {
+                        pre_extract.scroll_selector = scroll.selector.clone();
+                    }
+                    if let Some(max_steps) = scroll.max_steps {
+                        pre_extract.max_scroll_steps = max_steps.min(10);
+                    }
+                    if let Some(settle_ms) = scroll.settle_ms {
+                        pre_extract.scroll_settle_ms = settle_ms.min(5_000);
+                    }
+                }
+            }
+        }
         BrowserGetOptions {
             navigation_timeout: std::time::Duration::from_secs(30),
             capture_network: true,
@@ -902,8 +966,9 @@ impl CdpBackend {
             settings,
             referrer: Some("https://www.google.com/".into()),
             max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
-            wait: self.wait.clone(),
+            wait,
             resource_filter: rustscrapling_browser::SmartResourceFilter::default(),
+            pre_extract,
         }
     }
 }
@@ -917,7 +982,7 @@ impl CdpBackend {
     ) -> Result<FetchResponse, FetchError> {
         let browser = self.lease(headed).await?;
         let client = browser.as_ref().expect("initialized browser");
-        let options = self.get_options(headed);
+        let options = self.get_options_for_url(Some(url), headed);
         let fetched = match self.source {
             // Obscura cannot clear WAF challenges; its page goes back as it is,
             // and the ladder routes WAF challenges to Chrome.
@@ -1033,6 +1098,24 @@ impl CdpBackend {
             protocol: Some("CDP".into()),
             attempts: Vec::new(),
             source: None,
+            actions: response
+                .actions
+                .into_iter()
+                .map(|a| PerformedAction {
+                    kind: match a.kind {
+                        rustscrapling_browser::PerformedActionKind::Consent => {
+                            PerformedActionKind::Consent
+                        }
+                        rustscrapling_browser::PerformedActionKind::Expand => {
+                            PerformedActionKind::Expand
+                        }
+                        rustscrapling_browser::PerformedActionKind::Scroll => {
+                            PerformedActionKind::Scroll
+                        }
+                    },
+                    target: a.target,
+                })
+                .collect(),
         })
     }
 }
@@ -1780,6 +1863,7 @@ mod tests {
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -1803,6 +1887,7 @@ mod tests {
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })

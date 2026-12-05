@@ -57,8 +57,8 @@ pub use limitbreak::{
 pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
 pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSource};
 pub use plugins::{
-    PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
-    PLUGIN_CONTRACT_VERSION,
+    PlaybookScrollSpec, PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest,
+    PluginResponse, PLUGIN_CONTRACT_VERSION,
 };
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
@@ -123,6 +123,22 @@ pub struct FetchAttempt {
     pub note: Option<String>,
 }
 
+/// Kind of pre-extraction browser interaction performed before DOM capture (#133).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerformedActionKind {
+    Consent,
+    Expand,
+    Scroll,
+}
+
+/// One pre-extraction browser interaction recorded in output metadata (#133).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PerformedAction {
+    pub kind: PerformedActionKind,
+    pub target: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -137,6 +153,10 @@ pub struct FetchResponse {
     /// Populated whenever content was served from an alternate endpoint (#132).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ResponseSource>,
+    /// Pre-extraction browser actions performed before final DOM capture (#133).
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PerformedAction>,
     /// Cloudflare clearance the browser tier collected (D-049). The fetcher
     /// keeps it and takes it off the response: it is never serialized or
     /// handed back.
@@ -184,6 +204,7 @@ impl From<HttpResponse> for FetchResponse {
             protocol: Some(r.http_version),
             attempts: Vec::new(),
             source: None,
+            actions: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         }
@@ -1389,6 +1410,7 @@ impl Fetcher {
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             }));
@@ -2547,6 +2569,7 @@ mod tests {
                     protocol: None,
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -2581,6 +2604,7 @@ mod tests {
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -2621,6 +2645,7 @@ mod tests {
             protocol: None,
             attempts: Vec::new(),
             source: None,
+            actions: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         };
@@ -2648,6 +2673,7 @@ mod tests {
             protocol: None,
             attempts: Vec::new(),
             source: None,
+            actions: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         };
@@ -3007,6 +3033,7 @@ mod tests {
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })

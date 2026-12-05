@@ -146,6 +146,7 @@ impl BrowserBackend for TrackingBrowser {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })
@@ -164,6 +165,7 @@ impl BrowserBackend for TrackingBrowser {
                 protocol: Some("CDP; fallback=chrome; reason=blocked".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })

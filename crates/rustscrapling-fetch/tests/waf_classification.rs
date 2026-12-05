@@ -39,6 +39,7 @@ impl RecordingBrowser {
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -60,6 +61,7 @@ impl RecordingBrowser {
                     protocol: Some("CDP".into()),
                     attempts: Vec::new(),
                     source: None,
+                    actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -85,6 +87,7 @@ impl BrowserBackend for RecordingBrowser {
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
                 source: None,
+                actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })

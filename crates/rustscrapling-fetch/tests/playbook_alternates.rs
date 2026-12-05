@@ -100,6 +100,9 @@ async fn blocked_primary_falls_back_to_json_alternate_and_learns_per_host() {
             format: AlternateFormat::Json,
             when: AlternateTrigger::BlockedOrTimeout,
         }],
+        consent_selectors: Vec::new(),
+        expand_selectors: Vec::new(),
+        scroll: None,
     };
     let index = PlaybookIndex::build(vec![pb]).expect("playbook index");
 
@@ -198,6 +201,9 @@ async fn all_alternates_failing_returns_primary_error() {
             format: AlternateFormat::Json,
             when: AlternateTrigger::BlockedOrTimeout,
         }],
+        consent_selectors: Vec::new(),
+        expand_selectors: Vec::new(),
+        scroll: None,
     };
     let fetcher = Fetcher::new(local_http_client(), FetchOptions::default())
         .with_playbooks(PlaybookIndex::build(vec![pb]).unwrap());
