@@ -454,3 +454,105 @@ async fn safe_redirects_allows_proxied_hostname_and_rejects_direct_internal_with
     assert!(direct_msg.contains("198.18.0.0/15"), "{direct_msg}");
     assert!(direct_msg.contains("benchmarking"), "{direct_msg}");
 }
+
+/// PR #158 review: even when a proxy is configured, `safe_redirects` must
+/// reject internal-by-name hostnames (`localhost`, `*.localhost`, `*.internal`,
+/// `*.local`, `*.home.arpa` — case-insensitive, trailing-dot normalized) before
+/// handing the hop to the proxy, while still allowing public same-host redirects.
+#[tokio::test]
+async fn safe_redirects_via_proxy_rejects_internal_hostnames_and_allows_public_same_host() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_requests = Arc::new(AtomicUsize::new(0));
+    let proxy_requests_bg = Arc::clone(&proxy_requests);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = proxy_listener.accept().await {
+            let proxy_requests = Arc::clone(&proxy_requests_bg);
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let Ok(n) = socket.read(&mut buffer).await else {
+                    return;
+                };
+                proxy_requests.fetch_add(1, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                let first_line = request.lines().next().unwrap_or("");
+                let response = if first_line.contains("/to-localhost-port") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:8080/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/to-localhost-upper-dot") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://LOCALHOST.:8080/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/to-foo-localhost") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://foo.localhost/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/to-google-internal") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://metadata.google.internal/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/to-printer-local") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://printer.local/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/to-router-home-arpa") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://router.home.arpa/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/public-redirect") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://httpbin.org/public-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let fake_ip_dns = RebindingDns::new(vec![socket("198.18.0.1", 80)]);
+    let proxied = HttpClient::new(HttpOptions {
+        direct: false,
+        proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+        impersonate: None,
+        retries: 0,
+        follow_redirects: true,
+        safe_redirects: true,
+        block_internal_destinations: false,
+        destination_resolver: Some(Arc::clone(&fake_ip_dns) as Arc<dyn DestinationResolver>),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+
+    let blocked_cases = [
+        ("/to-localhost-port", "localhost", "RFC 6761"),
+        ("/to-localhost-upper-dot", "localhost", "RFC 6761"),
+        ("/to-foo-localhost", "foo.localhost", "RFC 6761"),
+        (
+            "/to-google-internal",
+            "metadata.google.internal",
+            "*.internal",
+        ),
+        ("/to-printer-local", "printer.local", "*.local"),
+        ("/to-router-home-arpa", "router.home.arpa", "*.home.arpa"),
+    ];
+
+    for (path, expected_host, expected_category) in blocked_cases {
+        let before = proxy_requests.load(Ordering::SeqCst);
+        let err = proxied
+            .get(format!("http://httpbin.org{path}"))
+            .await
+            .expect_err(&format!("{path} must be refused via proxy"));
+        assert_eq!(err.kind, ErrorKind::Blocked, "{path}: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains(expected_host), "{path}: {msg}");
+        assert!(msg.contains(expected_category), "{path}: {msg}");
+        assert_eq!(
+            proxy_requests.load(Ordering::SeqCst),
+            before + 1,
+            "{path}: proxy must only receive the initial request, not the blocked redirect hop"
+        );
+    }
+
+    // Public hostname same-host redirect through the proxy still succeeds.
+    let response = proxied
+        .get("http://httpbin.org/public-redirect")
+        .await
+        .expect("proxied public same-host redirect must succeed");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+    assert_eq!(
+        fake_ip_dns.queries(),
+        0,
+        "local DNS must not be consulted for proxied hostname redirects"
+    );
+}

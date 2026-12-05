@@ -431,6 +431,26 @@ pub fn is_internal_address(address: std::net::IpAddr) -> bool {
     internal_address_category(address).is_some()
 }
 
+/// Hostnames that are unambiguously internal/reserved by name alone, even when
+/// DNS resolution is delegated to a proxy.
+///
+/// Matches are case-insensitive after normalizing (stripping whitespace,
+/// IPv6 brackets, and trailing `.`).
+pub fn internal_hostname_category(host: &str) -> Option<&'static str> {
+    let normalized = guard::normalize_host(host);
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        Some("localhost (RFC 6761)")
+    } else if normalized == "internal" || normalized.ends_with(".internal") {
+        Some("reserved internal domain (*.internal)")
+    } else if normalized == "local" || normalized.ends_with(".local") {
+        Some("mDNS local domain (*.local, RFC 6762)")
+    } else if normalized == "home.arpa" || normalized.ends_with(".home.arpa") {
+        Some("residential home network (*.home.arpa, RFC 8375)")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
     pub method: String,
@@ -861,6 +881,24 @@ impl HttpClient {
                 }
             }
             return Ok(());
+        }
+        // Hostnames that are internal by name alone (e.g. `localhost`,
+        // `*.localhost`, `*.internal`, `*.local`, `*.home.arpa`) must be
+        // refused even when routing through a proxy, because a local proxy
+        // would resolve them to the host machine or LAN.
+        if enforce && !allowed {
+            if let Some(category) = internal_hostname_category(&host) {
+                let message = if policy && !redirect {
+                    format!(
+                        "{host} ({category}) is a reserved/internal hostname and this client refuses internal destinations"
+                    )
+                } else {
+                    format!(
+                        "redirect to reserved/internal hostname {host} ({category}) was refused (follow_redirects=\"safe\")"
+                    )
+                };
+                return Err(HttpError::new(ErrorKind::Blocked, message));
+            }
         }
         // When routing through a proxy under `safe_redirects` (without
         // `block_internal_destinations`), the proxy performs DNS resolution for

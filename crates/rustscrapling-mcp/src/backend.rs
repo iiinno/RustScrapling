@@ -459,6 +459,11 @@ impl RuntimeBackend {
         {
             return Ok(());
         }
+        if let Some(category) = rustscrapling_http::internal_hostname_category(&host) {
+            return Err(Self::blocked(format!(
+                "{host} ({category}) is a reserved/internal hostname; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
+            )));
+        }
         let port = url.port_or_known_default().unwrap_or(443);
         let addresses: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
             Ok(address) => vec![address],
