@@ -1780,6 +1780,7 @@ mod tests {
             clearance: None,
             frames: Vec::new(),
             warnings: Vec::new(),
+            degraded: None,
         };
         let preserved_ok = fetcher
             .observe_fetch_result(

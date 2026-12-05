@@ -553,11 +553,18 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 clearance: None,
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
             });
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        let mut fetcher = Fetcher::new(client, FetchPolicy::default());
+        let mut policy = FetchPolicy::default();
+        if tier == FetchTier::Auto {
+            let total = Duration::from_secs(options.timeout);
+            let margin = Duration::from_secs(3).min(total / 4);
+            policy.browser_timeout = Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
+        }
+        let mut fetcher = Fetcher::new(client, policy);
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
         }
@@ -631,6 +638,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     }
     if let Some(source) = response.source {
         document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
+    }
+    if let Some(degraded) = &response.degraded {
+        document["degraded"] = json!(degraded);
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;

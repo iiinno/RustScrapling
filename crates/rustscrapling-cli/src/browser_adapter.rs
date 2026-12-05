@@ -1122,6 +1122,7 @@ impl CdpBackend {
             clearance,
             frames: Vec::new(),
             warnings: Vec::new(),
+            degraded: None,
             status,
             final_url: response.final_url,
             headers: headers_vec,
@@ -1899,6 +1900,7 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
                 })
             })
         }
@@ -1924,6 +1926,7 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
                 })
             })
         }

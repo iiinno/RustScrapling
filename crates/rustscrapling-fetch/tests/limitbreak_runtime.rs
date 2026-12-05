@@ -48,6 +48,7 @@ impl BrowserBackend for MockBrowser {
                 clearance: None,
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
             })
         })
     }

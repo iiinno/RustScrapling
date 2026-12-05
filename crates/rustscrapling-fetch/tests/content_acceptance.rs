@@ -145,6 +145,7 @@ impl BrowserBackend for Browser {
                 clearance: None,
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
             })
         })
     }
@@ -336,6 +337,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         clearance: None,
         frames: Vec::new(),
         warnings: Vec::new(),
+        degraded: None,
     };
     assert!(!response.success());
     let (text, _) = response.text();

@@ -139,6 +139,15 @@ pub struct PerformedAction {
     pub target: String,
 }
 
+/// Recorded on a [`FetchResponse`] when an upper tier (such as the browser)
+/// timed out or failed and the fetcher carried over an earlier usable HTTP
+/// result (#124).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DegradedInfo {
+    pub reason: String,
+    pub tier_tried: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -169,6 +178,10 @@ pub struct FetchResponse {
     /// `"thin_content"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Present when an upper tier failed or timed out and an earlier usable
+    /// lower-tier response was carried over (#124).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<DegradedInfo>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -212,6 +225,7 @@ impl From<HttpResponse> for FetchResponse {
             clearance: None,
             frames: Vec::new(),
             warnings: Vec::new(),
+            degraded: None,
         }
     }
 }
@@ -250,7 +264,8 @@ impl FetchErrorKind {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::Timeout => "stage_timeout",
-            Self::Dns | Self::Proxy | Self::Browser | Self::Transport => "transport",
+            Self::Dns => "dns",
+            Self::Proxy | Self::Browser | Self::Transport => "transport",
             Self::Tls => "tls_rejected",
             Self::TlsHandshake => "tls_handshake",
             Self::ConnectionRefused => "connection_refused",
@@ -319,10 +334,14 @@ impl From<HttpError> for FetchError {
                 FetchErrorKind::Transport
             }
         };
+        let tls_cert_error = err.is_tls_certificate_error();
         let hint = match kind {
             FetchErrorKind::Blocked => "respect the source access restrictions",
             FetchErrorKind::Timeout => "increase --timeout",
-            FetchErrorKind::Tls => "check trusted CA bundle",
+            FetchErrorKind::Tls | FetchErrorKind::TlsHandshake if tls_cert_error => {
+                "check trusted CA bundle"
+            }
+            FetchErrorKind::Tls => "check TLS compatibility or retry with browser tier",
             FetchErrorKind::Proxy => "check proxy URL and credentials",
             FetchErrorKind::TlsHandshake
             | FetchErrorKind::ConnectionRefused
@@ -347,6 +366,10 @@ pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
     pub max_speculative_hedges: usize,
+    /// Optional per-attempt budget for browser tiers so `auto` can stop an
+    /// unresponsive browser before the caller's overall deadline and carry
+    /// over a usable HTTP result with `degraded` metadata (#124).
+    pub browser_timeout: Option<Duration>,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -354,6 +377,7 @@ impl Default for FetchOptions {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
             max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
+            browser_timeout: None,
         }
     }
 }
@@ -1421,6 +1445,7 @@ impl Fetcher {
                 clearance: None,
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
             }));
         }
         Ok(None)
@@ -1474,6 +1499,7 @@ impl Fetcher {
         let mut last_url: Option<String> = Some(request.url.clone());
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         let mut last_html: Option<String> = None;
+        let mut degraded_reason: Option<(String, FetchTier)> = None;
         if initial == FetchTier::Http {
             if let Some(outcome) = self
                 .try_hedged_http_browser(
@@ -1611,7 +1637,22 @@ impl Fetcher {
                             error.final_url = last_url;
                         }
                         error.attempts = attempts;
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
+                        return best_thin
+                            .map(|(_, mut thin, ..)| {
+                                if matches!(choice, FetchTier::Browser | FetchTier::Headed) {
+                                    thin.degraded = Some(DegradedInfo {
+                                        reason: degraded_reason_for(&error),
+                                        tier_tried: tier_name(choice).into(),
+                                    });
+                                }
+                                thin
+                            })
+                            .ok_or(error);
+                    }
+                    if best_thin.is_some()
+                        && matches!(choice, FetchTier::Browser | FetchTier::Headed)
+                    {
+                        degraded_reason = Some((degraded_reason_for(&error), choice));
                     }
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, error);
@@ -1647,14 +1688,29 @@ impl Fetcher {
                             err.final_url = last_url;
                         }
                         err.attempts = attempts;
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
+                        return best_thin
+                            .map(|(_, mut thin, ..)| {
+                                if matches!(choice, FetchTier::Browser | FetchTier::Headed) {
+                                    thin.degraded = Some(DegradedInfo {
+                                        reason: degraded_reason_for(&err),
+                                        tier_tried: tier_name(choice).into(),
+                                    });
+                                }
+                                thin
+                            })
+                            .ok_or(err);
+                    }
+                    if best_thin.is_some()
+                        && matches!(choice, FetchTier::Browser | FetchTier::Headed)
+                    {
+                        degraded_reason = Some((degraded_reason_for(&err), choice));
                     }
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, err);
                 }
             }
         }
-        if let Some((_, response, tier, ms)) = best_thin {
+        if let Some((_, mut response, tier, ms)) = best_thin {
             // Try playbook alternates (including `<link rel="amphtml">`) when
             // primary produced only a thin page.
             if let Ok(host) = domain(&request.url) {
@@ -1674,6 +1730,12 @@ impl Fetcher {
                 }
             }
             // No later tier or alternate produced more; the thin page is still the answer.
+            if let Some((reason, tried)) = degraded_reason {
+                response.degraded = Some(DegradedInfo {
+                    reason,
+                    tier_tried: tier_name(tried).into(),
+                });
+            }
             self.record_outcome(&request.url, tier, true, ms).await;
             return Ok(response);
         }
@@ -1825,10 +1887,30 @@ impl Fetcher {
                     waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
-                let fetched = if let Some(vendor) = *waf_vendor {
-                    browser.fetch_waf(&req.url, headed, vendor).await
+                let browser_fut = async {
+                    if let Some(vendor) = *waf_vendor {
+                        browser.fetch_waf(&req.url, headed, vendor).await
+                    } else {
+                        browser.fetch(&req.url, headed).await
+                    }
+                };
+                let fetched = if let Some(budget) = self.options.browser_timeout {
+                    tokio::time::timeout(budget, browser_fut)
+                        .await
+                        .map_err(|_| FetchError {
+                            kind: FetchErrorKind::Timeout,
+                            message: format!(
+                                "browser tier timed out after {}ms",
+                                budget.as_millis()
+                            ),
+                            hint: "increase --timeout or retry later".into(),
+                            status: None,
+                            final_url: None,
+                            attempts: Vec::new(),
+                            waf_vendor: None,
+                        })?
                 } else {
-                    browser.fetch(&req.url, headed).await
+                    browser_fut.await
                 };
                 let mut result = fetched.map_err(|mut err| {
                     if err.kind == FetchErrorKind::Blocked && err.waf_vendor.is_none() {
@@ -1940,6 +2022,48 @@ fn attach_warnings(response: &mut FetchResponse) {
     }
 }
 
+pub(crate) fn degraded_reason_for(error: &FetchError) -> String {
+    match error.kind {
+        FetchErrorKind::Timeout => "browser_timeout".into(),
+        FetchErrorKind::BrowserUnavailable => "browser_unavailable".into(),
+        _ => format!("browser_{}", error.kind.as_str()),
+    }
+}
+
+fn is_connection_refused(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("os error 111")
+        || lower.contains("os error 61")
+}
+
+fn is_tls_certificate_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("tls certificate")
+        || lower.contains("certificate_verify_failed")
+        || lower.contains("certificate verify failed")
+        || lower.contains("self signed")
+        || lower.contains("self-signed")
+        || lower.contains("unable to get local issuer")
+        || lower.contains("unable to verify the first certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("certificate has expired")
+        || lower.contains("certificate is not yet valid")
+        || lower.contains("expired certificate")
+        || lower.contains("hostname mismatch")
+        || lower.contains("ip address mismatch")
+        || lower.contains("not valid for")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("invalid certificate")
+        || lower.contains("untrusted certificate")
+        || lower.contains("cert_verify")
+        || lower.contains("x509")
+        || lower.contains("ca bundle")
+        || lower.contains("ca certificate")
+        || lower.contains("trusted root certificates")
+}
+
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
     match error.kind {
         FetchErrorKind::Blocked => {
@@ -1947,14 +2071,20 @@ fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
                 && error.status.is_some()
                 && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
         }
+        // DNS failures, TLS certificate verification failures, and connection
+        // refused will fail in the browser tier too; return the HTTP error
+        // immediately (#124). TLS handshake failures (alert, EOF, reset,
+        // fingerprint rejection) remain escalatable so real Chrome TLS can
+        // succeed (#151).
+        FetchErrorKind::Dns | FetchErrorKind::ConnectionRefused => false,
+        FetchErrorKind::Tls | FetchErrorKind::TlsHandshake => {
+            !is_tls_certificate_error(&error.message)
+        }
+        FetchErrorKind::Transport => !is_connection_refused(&error.message),
         FetchErrorKind::Timeout
-        | FetchErrorKind::Dns
-        | FetchErrorKind::TlsHandshake
-        | FetchErrorKind::ConnectionRefused
         | FetchErrorKind::ConnectionReset
         | FetchErrorKind::UnexpectedEof
         | FetchErrorKind::Proxy
-        | FetchErrorKind::Transport
         | FetchErrorKind::Browser
         | FetchErrorKind::BrowserUnavailable
         | FetchErrorKind::Empty
@@ -2651,6 +2781,7 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
                 })
             })
         }
@@ -2687,6 +2818,7 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
                 })
             })
         }
@@ -2729,6 +2861,7 @@ mod tests {
             clearance: None,
             frames: Vec::new(),
             warnings: Vec::new(),
+            degraded: None,
         };
         assert_eq!(
             content_defect(
@@ -2758,6 +2891,7 @@ mod tests {
             clearance: None,
             frames: Vec::new(),
             warnings: Vec::new(),
+            degraded: None,
         };
         assert!(response.success());
     }
@@ -3135,6 +3269,7 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
                 })
             })
         }
