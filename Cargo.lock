@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-adaptive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "psl",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-browser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chromiumoxide_cdp",
  "chromiumoxide_types",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "flate2",
@@ -2466,7 +2466,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.3.4",
  "rusqlite",
@@ -2480,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-dom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -2493,7 +2493,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "htmd",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-fetch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "chardetng",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-select"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "html5ever 0.39.0",
  "markup5ever_rcdom 0.39.0+unofficial",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "rustscrapling-spider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "csv",

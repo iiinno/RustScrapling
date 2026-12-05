@@ -13,7 +13,15 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
-- Release tag `v0.1.0` and draft GitHub release are pending final review (#95).
+## [0.1.1] - 2026-12-05
+
+### Fixed
+- Fetching a PDF no longer exhausts memory. In 0.1.0, the ToUnicode CMap
+  tokenizer stopped advancing on the second `>` of `>>` (as in
+  `/CIDSystemInfo << ... >>`, present in almost every PDF) and pushed empty
+  tokens until the process was killed; one arXiv PDF reached 19 GB RSS. This
+  affected `get`, `auto`, `research`, the daemon and MCP whenever the response
+  was a PDF. Upgrade from 0.1.0 (#202).
 
 ## [0.1.0] - 2026-12-04
 
