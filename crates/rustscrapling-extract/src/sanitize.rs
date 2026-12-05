@@ -43,6 +43,13 @@ const BLOCK_TAGS: &[&str] = &[
 /// check: that rescan made large pages quadratic.
 pub(crate) struct Exclusions(Vec<bool>);
 
+/// Summary of unmarked chrome blocks stripped by [`Exclusions::filter_unmarked_chrome`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemovedChromeSummary {
+    pub(crate) removed_blocks: usize,
+    pub(crate) reasons: Vec<String>,
+}
+
 impl Exclusions {
     pub(crate) fn new(dom: &Dom) -> Self {
         let mut wraps = vec![false; dom.nodes.len()];
@@ -61,6 +68,343 @@ impl Exclusions {
     pub(crate) fn contains(&self, id: NodeId) -> bool {
         self.0.get(id as usize).copied().unwrap_or(false)
     }
+
+    /// Conservatively exclude unmarked `<div>`/`<section>`/`<p>` chrome blocks
+    /// inside `root` (donation banners, newsletter signup boxes, related-article
+    /// link boxes, share prompts) when they lack semantic chrome tags/classes.
+    ///
+    /// Biased toward preserving prose: blocks with substantial prose or without
+    /// corroborating chrome signals are always kept.
+    pub(crate) fn filter_unmarked_chrome(
+        &mut self,
+        dom: &Dom,
+        root: NodeId,
+    ) -> RemovedChromeSummary {
+        #[derive(Clone, Copy, Default)]
+        struct SubtreeMetrics {
+            visible_chars: usize,
+            link_chars: usize,
+            link_count: usize,
+            has_protected_tag: bool,
+            has_form_control: bool,
+            long_prose_paragraphs: usize,
+            subtree_end: usize,
+        }
+
+        let order = dom.descendants_or_self(root);
+        let mut order_index = vec![0usize; dom.nodes.len()];
+        for (idx, &id) in order.iter().enumerate() {
+            order_index[id as usize] = idx;
+        }
+
+        let mut metrics = vec![SubtreeMetrics::default(); dom.nodes.len()];
+        for &id in order.iter().rev() {
+            let node = dom.node(id);
+            let mut cur = SubtreeMetrics {
+                subtree_end: order_index[id as usize],
+                ..SubtreeMetrics::default()
+            };
+
+            if node.kind == NodeKind::Element {
+                let tag = node.tag.as_ref();
+                if matches!(tag, "form" | "button" | "select" | "textarea")
+                    || (tag == "input"
+                        && dom
+                            .attr(id, "type")
+                            .is_none_or(|t| !t.eq_ignore_ascii_case("hidden")))
+                {
+                    cur.has_form_control = true;
+                }
+            }
+
+            let is_excluded = self.contains(id);
+            if !is_excluded && node.kind == NodeKind::Text {
+                cur.visible_chars = node.data.chars().filter(|c| !c.is_whitespace()).count();
+            }
+
+            if !is_excluded && node.kind == NodeKind::Element {
+                let tag = node.tag.as_ref();
+                if matches!(
+                    tag,
+                    "article" | "main" | "h1" | "pre" | "table" | "blockquote"
+                ) || dom.attr(id, "role") == Some("main")
+                {
+                    cur.has_protected_tag = true;
+                }
+            }
+
+            for &child in dom.children(id) {
+                let child_m = metrics[child as usize];
+                cur.subtree_end = cur.subtree_end.max(child_m.subtree_end);
+                cur.has_form_control |= child_m.has_form_control;
+                if !is_excluded {
+                    cur.visible_chars += child_m.visible_chars;
+                    cur.link_chars += child_m.link_chars;
+                    cur.link_count += child_m.link_count;
+                    cur.has_protected_tag |= child_m.has_protected_tag;
+                    cur.long_prose_paragraphs += child_m.long_prose_paragraphs;
+                }
+            }
+
+            if !is_excluded && node.kind == NodeKind::Element {
+                if node.tag == "a" {
+                    cur.link_chars = cur.visible_chars;
+                    cur.link_count += 1;
+                } else if node.tag == "p" {
+                    let non_link = cur.visible_chars.saturating_sub(cur.link_chars);
+                    let density = cur.link_chars as f64 / cur.visible_chars.max(1) as f64;
+                    if non_link >= 120 && density < 0.35 && !cur.has_form_control {
+                        let text = visible_text(dom, self, id);
+                        if boilerplate_categories(&text).is_empty() {
+                            cur.long_prose_paragraphs += 1;
+                        }
+                    }
+                }
+            }
+
+            metrics[id as usize] = cur;
+        }
+
+        // Locate main-prose boundaries inside `root` so peripheral blocks
+        // (before the first or after the last real prose paragraph) get a mild
+        // positional signal without misclassifying wrappers that contain prose.
+        let mut first_prose_idx: Option<usize> = None;
+        let mut last_prose_idx: Option<usize> = None;
+        for (idx, &id) in order.iter().enumerate() {
+            if self.contains(id) || has_excluded_ancestor(dom, self, id, root) {
+                continue;
+            }
+            if dom.node(id).tag != "p" {
+                continue;
+            }
+            let m = metrics[id as usize];
+            let non_link = m.visible_chars.saturating_sub(m.link_chars);
+            let density = m.link_chars as f64 / m.visible_chars.max(1) as f64;
+            if non_link >= 80 && density < 0.35 && !m.has_form_control {
+                let text = visible_text(dom, self, id);
+                if boilerplate_categories(&text).is_empty() {
+                    if first_prose_idx.is_none() {
+                        first_prose_idx = Some(idx);
+                    }
+                    last_prose_idx = Some(idx);
+                }
+            }
+        }
+
+        let mut summary = RemovedChromeSummary::default();
+        for (idx, &id) in order.iter().enumerate() {
+            if id == root || self.contains(id) || has_excluded_ancestor(dom, self, id, root) {
+                continue;
+            }
+            let node = dom.node(id);
+            if node.kind != NodeKind::Element {
+                continue;
+            }
+            let tag = node.tag.as_ref();
+            if !matches!(tag, "div" | "section" | "p") {
+                continue;
+            }
+
+            let m = metrics[id as usize];
+            if m.has_protected_tag {
+                continue;
+            }
+            if m.visible_chars == 0 && !m.has_form_control {
+                continue;
+            }
+
+            let non_link_chars = m.visible_chars.saturating_sub(m.link_chars);
+            // Hard conservative prose guards: never drop real article prose or
+            // containers holding a substantial prose paragraph.
+            if tag == "p" {
+                if non_link_chars > 140 && !m.has_form_control {
+                    continue;
+                }
+            } else if non_link_chars > 350 || m.long_prose_paragraphs >= 1 {
+                continue;
+            }
+
+            let block_text = block_text_with_controls(dom, self, id);
+            let categories = boilerplate_categories(&block_text);
+            let has_cta_link = block_has_cta_link(dom, self, id);
+
+            // Require an explicit chrome cue (boilerplate keyword or embedded
+            // form/button control) so plain link lists / feeds are never dropped.
+            if categories.is_empty() && !(m.has_form_control && non_link_chars <= 160) {
+                continue;
+            }
+
+            let density = m.link_chars as f64 / m.visible_chars.max(1) as f64;
+            let is_before_prose = first_prose_idx.is_some_and(|first| m.subtree_end < first);
+            let is_after_prose = last_prose_idx.is_some_and(|last| idx > last);
+
+            let mut score: i32 = 0;
+            let mut reasons: Vec<&'static str> = Vec::new();
+
+            if !categories.is_empty() {
+                score += 2;
+                reasons.extend(categories);
+            }
+            if m.has_form_control {
+                score += 3;
+                reasons.push("form_control");
+            }
+            if has_cta_link {
+                score += 2;
+                reasons.push("cta_link");
+            }
+            if (density >= 0.55 && m.link_count >= 2) || (density >= 0.70 && m.link_count >= 1) {
+                score += 2;
+                reasons.push("high_link_density");
+            } else if density >= 0.35 && m.link_count >= 2 {
+                score += 1;
+                reasons.push("elevated_link_density");
+            } else if tag == "p" && density < 0.20 && !m.has_form_control {
+                score -= 1;
+            }
+
+            if non_link_chars <= 120 {
+                score += 1;
+                reasons.push("short_prose");
+            } else if non_link_chars > 220 {
+                score -= 3;
+            }
+
+            if is_before_prose {
+                score += 1;
+                reasons.push("before_prose");
+            } else if is_after_prose {
+                score += 1;
+                reasons.push("after_prose");
+            }
+
+            if score >= 4 {
+                self.0[id as usize] = true;
+                summary.removed_blocks += 1;
+                summary
+                    .reasons
+                    .push(format!("{tag}: {} (score={score})", reasons.join(", ")));
+            }
+        }
+
+        summary
+    }
+}
+
+fn contains_ascii_phrase(haystack_lower: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack_lower[start..].find(phrase) {
+        let idx = start + offset;
+        let before_ok = haystack_lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_idx = idx + phrase.len();
+        let after_ok = haystack_lower[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn boilerplate_categories(text: &str) -> Vec<&'static str> {
+    let lower = text.to_lowercase();
+    let mut categories = Vec::new();
+    if contains_ascii_phrase(&lower, "donate")
+        || contains_ascii_phrase(&lower, "donation")
+        || text.contains("ご寄付")
+        || text.contains("寄付")
+    {
+        categories.push("donation");
+    }
+    if contains_ascii_phrase(&lower, "subscribe")
+        || contains_ascii_phrase(&lower, "newsletter")
+        || contains_ascii_phrase(&lower, "sign up")
+        || text.contains("ニュースレター")
+        || text.contains("登録")
+    {
+        categories.push("newsletter_signup");
+    }
+    if contains_ascii_phrase(&lower, "related articles") || text.contains("関連記事") {
+        categories.push("related_articles");
+    }
+    if contains_ascii_phrase(&lower, "share this") || text.contains("共有") {
+        categories.push("share_prompt");
+    }
+    categories
+}
+
+/// Collect visible text of a candidate block plus text/labels from embedded
+/// `<form>`/`<button>`/`<input>` controls (which `Exclusions::new` excludes).
+fn block_text_with_controls(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
+    let mut out = visible_text(dom, excluded, id);
+    for desc in dom.descendants_or_self(id) {
+        let node = dom.node(desc);
+        if node.kind != NodeKind::Element {
+            continue;
+        }
+        if node.tag == "button" {
+            for child in dom.descendants_or_self(desc) {
+                let cnode = dom.node(child);
+                if cnode.kind == NodeKind::Text {
+                    out.push(' ');
+                    out.push_str(&cnode.data);
+                }
+            }
+        } else if node.tag == "input" {
+            for attr in ["placeholder", "value", "aria-label"] {
+                if let Some(val) = dom.attr(desc, attr) {
+                    out.push(' ');
+                    out.push_str(val);
+                }
+            }
+        }
+    }
+    normalize(&out)
+}
+
+fn block_has_cta_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> bool {
+    const ASCII_CTA: &[&str] = &[
+        "donate",
+        "donation",
+        "subscribe",
+        "newsletter",
+        "sign up",
+        "signup",
+        "register",
+        "share",
+        "sharer",
+        "tweet",
+    ];
+    const JP_CTA: &[&str] = &["ご寄付", "寄付", "ニュースレター", "登録", "共有", "シェア"];
+
+    for desc in dom.descendants_or_self(id) {
+        if excluded.contains(desc) {
+            continue;
+        }
+        if dom.node(desc).tag != "a" {
+            continue;
+        }
+        let text = visible_text(dom, excluded, desc);
+        let lower_text = text.to_lowercase();
+        let href = dom.attr(desc, "href").unwrap_or_default();
+        let lower_href = href.to_lowercase();
+
+        if ASCII_CTA.iter().any(|kw| {
+            contains_ascii_phrase(&lower_text, kw) || contains_ascii_phrase(&lower_href, kw)
+        }) || JP_CTA
+            .iter()
+            .any(|kw| text.contains(kw) || href.contains(kw))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `wraps_main` says whether the node is or contains an `<article>`, a
@@ -773,6 +1117,131 @@ mod markdown_cleanup_tests {
             page.markdown.contains("camo.githubusercontent.com/abcdef"),
             "a README screenshot served through camo must be kept:\n{}",
             page.markdown
+        );
+    }
+
+    #[test]
+    fn unmarked_donation_newsletter_and_related_blocks_are_stripped_with_stats() {
+        let html = r#"
+        <html><body><article>
+          <h1>Rust Memory Safety in Practice</h1>
+          <div class="callout-top">
+            <p>Support independent engineering journalism. Please donate today to keep our articles free.</p>
+            <a href="https://example.org/donate">Donate now</a>
+          </div>
+          <p>Ownership and borrowing allow Rust programs to guarantee memory safety at compile time without relying on a tracing garbage collector or runtime reference counting in hot paths.</p>
+          <p>In real production services, predictable tail latency comes from eliminating stop-the-world pauses while keeping heap allocations explicit and localized to well-defined arenas.</p>
+          <div class="box-signup">
+            <h3>Weekly Systems Digest</h3>
+            <p>Subscribe to our newsletter for weekly Rust benchmarks and deep dives.</p>
+            <form action="/join">
+              <input type="email" placeholder="you@example.com">
+              <button type="submit">Sign up</button>
+            </form>
+          </div>
+          <div class="more-reading">
+            <h3>Related Articles</h3>
+            <ul>
+              <li><a href="https://example.org/post-1">Understanding Pin and Unpin in Async Rust</a></li>
+              <li><a href="https://example.org/post-2">Zero-Copy HTML Parsing Architecture</a></li>
+              <li><a href="https://example.org/post-3">Lock-Free Queues Under Contention</a></li>
+            </ul>
+          </div>
+          <div class="jp-support">
+            <p>この記事が役に立ったら、ご寄付で活動を応援してください。</p>
+            <a href="https://example.org/jp-donate">寄付する</a>
+          </div>
+        </article></body></html>
+        "#;
+        let page = extract(html, ExtractOptions::default()).expect("extract");
+
+        // Main article prose is preserved.
+        assert!(page.markdown.contains("Ownership and borrowing allow Rust"));
+        assert!(page.markdown.contains("predictable tail latency"));
+        assert!(page.text.contains("Ownership and borrowing allow Rust"));
+
+        // Unmarked chrome blocks are stripped from both markdown and text.
+        assert!(
+            !page.markdown.contains("Donate now") && !page.text.contains("Donate now"),
+            "donation banner leaked:\nmd:\n{}\ntext:\n{}",
+            page.markdown,
+            page.text
+        );
+        assert!(
+            !page.markdown.contains("Weekly Systems Digest")
+                && !page.text.contains("Weekly Systems Digest"),
+            "newsletter signup leaked:\nmd:\n{}\ntext:\n{}",
+            page.markdown,
+            page.text
+        );
+        assert!(
+            !page.markdown.contains("Related Articles") && !page.text.contains("Related Articles"),
+            "related articles leaked:\nmd:\n{}\ntext:\n{}",
+            page.markdown,
+            page.text
+        );
+        assert!(
+            !page.markdown.contains("ご寄付で活動を応援")
+                && !page.text.contains("ご寄付で活動を応援"),
+            "Japanese donation banner leaked:\nmd:\n{}\ntext:\n{}",
+            page.markdown,
+            page.text
+        );
+
+        // Stats record count and reasons.
+        assert_eq!(
+            page.stats.removed_chrome_blocks, 4,
+            "stats={:?}",
+            page.stats
+        );
+        assert_eq!(page.stats.removed_chrome_reasons.len(), 4);
+        assert!(page
+            .stats
+            .removed_chrome_reasons
+            .iter()
+            .any(|r| r.contains("donation")));
+        assert!(page
+            .stats
+            .removed_chrome_reasons
+            .iter()
+            .any(|r| r.contains("newsletter_signup")));
+        assert!(page
+            .stats
+            .removed_chrome_reasons
+            .iter()
+            .any(|r| r.contains("related_articles")));
+    }
+
+    #[test]
+    fn prose_mentioning_donate_or_subscribe_is_preserved_and_zero_stats_omitted_in_json() {
+        let html = r#"
+        <html><body><article>
+          <h1>Open Source Sustainability</h1>
+          <p>Many open-source foundations explain how companies can donate engineering time or subscribe to commercial support agreements so core maintainers can fund security audits, continuous integration runners, and long-term maintenance releases.</p>
+          <p>When teams evaluate whether to subscribe to a hosted registry or donate directly to upstream crate authors, transparent governance and predictable release cadences matter far more than one-off sponsorship banners.</p>
+        </article></body></html>
+        "#;
+        let page = extract(html, ExtractOptions::default()).expect("extract");
+
+        assert!(
+            page.markdown
+                .contains("donate engineering time or subscribe"),
+            "first prose paragraph was dropped:\n{}",
+            page.markdown
+        );
+        assert!(
+            page.markdown
+                .contains("donate directly to upstream crate authors"),
+            "second prose paragraph was dropped:\n{}",
+            page.markdown
+        );
+        assert_eq!(page.stats.removed_chrome_blocks, 0);
+        assert!(page.stats.removed_chrome_reasons.is_empty());
+
+        let json = serde_json::to_string(&page.stats).expect("serialize stats");
+        assert!(
+            !json.contains("removed_chrome_blocks") && !json.contains("removed_chrome_reasons"),
+            "zero chrome removal fields should be omitted from JSON: {json}"
         );
     }
 }
