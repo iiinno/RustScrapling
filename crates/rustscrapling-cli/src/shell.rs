@@ -379,6 +379,10 @@ impl Shell {
                 let kind = match e.kind {
                     rustscrapling_fetch::FetchErrorKind::Blocked => "blocked",
                     rustscrapling_fetch::FetchErrorKind::Browser => "browser",
+                    rustscrapling_fetch::FetchErrorKind::TlsHandshake
+                    | rustscrapling_fetch::FetchErrorKind::ConnectionRefused
+                    | rustscrapling_fetch::FetchErrorKind::ConnectionReset
+                    | rustscrapling_fetch::FetchErrorKind::UnexpectedEof => e.kind.as_str(),
                     _ => "transport",
                 };
                 ShellError {

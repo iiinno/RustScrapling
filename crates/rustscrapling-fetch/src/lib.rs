@@ -146,6 +146,10 @@ pub enum FetchErrorKind {
     Timeout,
     Dns,
     Tls,
+    TlsHandshake,
+    ConnectionRefused,
+    ConnectionReset,
+    UnexpectedEof,
     Proxy,
     Blocked,
     HttpStatus,
@@ -166,6 +170,10 @@ impl FetchErrorKind {
             Self::Timeout => "stage_timeout",
             Self::Dns | Self::Proxy | Self::Browser | Self::Transport => "transport",
             Self::Tls => "tls_rejected",
+            Self::TlsHandshake => "tls_handshake",
+            Self::ConnectionRefused => "connection_refused",
+            Self::ConnectionReset => "connection_reset",
+            Self::UnexpectedEof => "unexpected_eof",
             Self::Blocked => "source_refused",
             Self::HttpStatus => "source_http",
             Self::BodyTooLarge => "output_too_large",
@@ -202,6 +210,10 @@ impl From<HttpError> for FetchError {
             HttpErrorKind::Timeout => FetchErrorKind::Timeout,
             HttpErrorKind::Dns => FetchErrorKind::Dns,
             HttpErrorKind::Tls => FetchErrorKind::Tls,
+            HttpErrorKind::TlsHandshake => FetchErrorKind::TlsHandshake,
+            HttpErrorKind::ConnectionRefused => FetchErrorKind::ConnectionRefused,
+            HttpErrorKind::ConnectionReset => FetchErrorKind::ConnectionReset,
+            HttpErrorKind::UnexpectedEof => FetchErrorKind::UnexpectedEof,
             HttpErrorKind::Proxy => FetchErrorKind::Proxy,
             HttpErrorKind::HttpStatus => FetchErrorKind::HttpStatus,
             HttpErrorKind::Blocked => FetchErrorKind::Blocked,
@@ -210,17 +222,22 @@ impl From<HttpError> for FetchError {
                 FetchErrorKind::Transport
             }
         };
+        let hint = match kind {
+            FetchErrorKind::Blocked => "respect the source access restrictions",
+            FetchErrorKind::Timeout => "increase --timeout",
+            FetchErrorKind::Tls => "check trusted CA bundle",
+            FetchErrorKind::Proxy => "check proxy URL and credentials",
+            FetchErrorKind::TlsHandshake
+            | FetchErrorKind::ConnectionRefused
+            | FetchErrorKind::ConnectionReset
+            | FetchErrorKind::UnexpectedEof => err.hint(),
+            _ => "check request and network",
+        }
+        .into();
         Self {
             kind,
             message: err.to_string(),
-            hint: match kind {
-                FetchErrorKind::Blocked => "respect the source access restrictions",
-                FetchErrorKind::Timeout => "increase --timeout",
-                FetchErrorKind::Tls => "check trusted CA bundle",
-                FetchErrorKind::Proxy => "check proxy URL and credentials",
-                _ => "check request and network",
-            }
-            .into(),
+            hint,
             status: err.status,
             final_url: None,
             waf_vendor: None,
@@ -599,6 +616,9 @@ impl Fetcher {
                         fetch_err.kind,
                         FetchErrorKind::Proxy
                             | FetchErrorKind::Timeout
+                            | FetchErrorKind::ConnectionRefused
+                            | FetchErrorKind::ConnectionReset
+                            | FetchErrorKind::UnexpectedEof
                             | FetchErrorKind::Transport
                             | FetchErrorKind::Dns
                             | FetchErrorKind::Blocked
@@ -1037,6 +1057,10 @@ fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
         }
         FetchErrorKind::Timeout
         | FetchErrorKind::Dns
+        | FetchErrorKind::TlsHandshake
+        | FetchErrorKind::ConnectionRefused
+        | FetchErrorKind::ConnectionReset
+        | FetchErrorKind::UnexpectedEof
         | FetchErrorKind::Proxy
         | FetchErrorKind::Transport
         | FetchErrorKind::Browser

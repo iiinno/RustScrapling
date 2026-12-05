@@ -48,10 +48,8 @@ fn options() -> HttpOptions {
 }
 
 fn is_typed_failure(error: &HttpError) -> bool {
-    matches!(
-        error.kind,
-        ErrorKind::Transport | ErrorKind::InvalidRequest | ErrorKind::Timeout
-    )
+    error.kind.is_transport()
+        || matches!(error.kind, ErrorKind::InvalidRequest | ErrorKind::Timeout)
 }
 
 /// A response that decodes to 8 MiB of zeros, far past the 64 KiB limit.

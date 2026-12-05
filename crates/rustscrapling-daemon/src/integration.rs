@@ -31,20 +31,25 @@ impl FetchBackend for FetcherBackend {
                 // it may contain userinfo or proxy credentials.
                 message: "acquisition backend request failed".into(),
                 hint: match e.kind {
-                    FetchErrorKind::Timeout => "Increase timeout or retry later",
-                    FetchErrorKind::Tls => "Check CA trust",
-                    FetchErrorKind::Dns => "Check DNS and hostname",
-                    FetchErrorKind::Blocked => "Respect source access restrictions",
-                    FetchErrorKind::BrowserUnavailable => "Configure a compatible browser",
+                    FetchErrorKind::Timeout => "Increase timeout or retry later".into(),
+                    FetchErrorKind::Tls => "Check CA trust".into(),
+                    FetchErrorKind::TlsHandshake
+                    | FetchErrorKind::ConnectionRefused
+                    | FetchErrorKind::ConnectionReset
+                    | FetchErrorKind::UnexpectedEof => e.hint,
+                    FetchErrorKind::Dns => "Check DNS and hostname".into(),
+                    FetchErrorKind::Blocked => "Respect source access restrictions".into(),
+                    FetchErrorKind::BrowserUnavailable => "Configure a compatible browser".into(),
                     FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
-                        "Use a browser tier or inspect the source content"
+                        "Use a browser tier or inspect the source content".into()
                     }
-                    FetchErrorKind::DecodeFailed => "Inspect the declared charset",
-                    FetchErrorKind::Proxy => "Check proxy configuration",
-                    FetchErrorKind::Plugin => "Check the configured LimitBreak plugin or hook",
-                    _ => "Inspect request parameters and retry",
-                }
-                .into(),
+                    FetchErrorKind::DecodeFailed => "Inspect the declared charset".into(),
+                    FetchErrorKind::Proxy => "Check proxy configuration".into(),
+                    FetchErrorKind::Plugin => {
+                        "Check the configured LimitBreak plugin or hook".into()
+                    }
+                    _ => "Inspect request parameters and retry".into(),
+                },
             })?;
             let tier = match response.tier {
                 PolicyTier::Auto => FetchTier::Auto,
