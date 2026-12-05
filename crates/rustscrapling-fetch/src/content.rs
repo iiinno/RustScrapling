@@ -36,6 +36,10 @@ pub struct ContentInput<'a> {
     allow_empty: bool,
 }
 
+/// Meaningful-character threshold below which a valid HTML page is flagged
+/// with a `"thin_content"` warning (Issue #145).
+pub const THIN_CONTENT_WARNING_CHARS: usize = 120;
+
 #[derive(Debug)]
 pub struct DecodedContent {
     pub source: String,
@@ -44,6 +48,7 @@ pub struct DecodedContent {
     /// octet-stream) so callers emit empty text + metadata instead of garbled
     /// binary output while preserving raw `--out` saving.
     pub binary: Option<BinaryInfo>,
+    pub warnings: Vec<String>,
 }
 
 impl<'a> ContentInput<'a> {
@@ -215,6 +220,25 @@ impl<'a> ContentInput<'a> {
         self.validate_html_or_body(None, None).err()
     }
 
+    /// Non-fatal quality warnings for a response that passed [`Self::defect`].
+    pub fn warnings(&self) -> Vec<String> {
+        if !(200..300).contains(&self.status) {
+            return Vec::new();
+        }
+        let Ok(source) = self.decode_source() else {
+            return Vec::new();
+        };
+        if !self.is_html(&source) {
+            return Vec::new();
+        }
+        let meaningful = content_text_len(&source);
+        if meaningful > 0 && meaningful < THIN_CONTENT_WARNING_CHARS {
+            vec!["thin_content".into()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn empty_or_renderable(&self, source: &str) -> FetchError {
         let kind = if !self.browser_dom() && has_executable_script(source) {
             FetchErrorKind::NeedsRendering
@@ -268,6 +292,7 @@ impl<'a> ContentInput<'a> {
                     source: page.text.clone(),
                     extracted: Some(page),
                     binary: None,
+                    warnings: Vec::new(),
                 });
             }
             if !self.browser_dom() {
@@ -281,6 +306,7 @@ impl<'a> ContentInput<'a> {
                         source: String::new(),
                         extracted: None,
                         binary: Some(binary),
+                        warnings: Vec::new(),
                     });
                 }
             }
@@ -294,6 +320,7 @@ impl<'a> ContentInput<'a> {
                 source: String::new(),
                 extracted: None,
                 binary: None,
+                warnings: Vec::new(),
             });
         }
         let source = self.decode_source()?;
@@ -312,6 +339,7 @@ impl<'a> ContentInput<'a> {
                 source,
                 extracted: None,
                 binary: None,
+                warnings: Vec::new(),
             });
         }
         if html {
@@ -321,6 +349,17 @@ impl<'a> ContentInput<'a> {
                     return Err(self.login_wall_error(reason));
                 }
                 return Err(self.empty_or_renderable(&source));
+            }
+            if let Some(snippet) = detect_render_error(&source) {
+                return Err(FetchError {
+                    kind: FetchErrorKind::RenderFailed,
+                    message: format!("Rendered page contains a client-side error: {snippet}"),
+                    hint: "Retry with another browser engine or inspect page JS errors".into(),
+                    status: Some(self.status),
+                    final_url: None,
+                    attempts: Vec::new(),
+                    waf_vendor: None,
+                });
             }
             let page = extract(
                 &source,
@@ -336,24 +375,27 @@ impl<'a> ContentInput<'a> {
             {
                 return Err(self.login_wall_error(reason));
             }
-            if (page.stats.extracted_chars == 0 || page.markdown.trim().is_empty())
+            if (page.stats.extracted_chars == 0 || meaningful_char_count(&page.markdown) == 0)
                 && !self.allows_empty_body(html)
             {
                 return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
+            let warnings = self.warnings();
             return Ok(DecodedContent {
                 source,
                 extracted: Some(page),
                 binary: None,
+                warnings,
             });
         }
-        if source.trim().is_empty() {
+        if meaningful_char_count(&source) == 0 {
             return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
         }
         Ok(DecodedContent {
             source,
             extracted: None,
             binary: None,
+            warnings: Vec::new(),
         })
     }
 
@@ -536,61 +578,178 @@ pub(crate) fn has_executable_script(source: &str) -> bool {
     })
 }
 
-/// Visible text length of an HTML source, ignoring document metadata.
+/// Whether a character is whitespace or a zero-width/invisible formatting
+/// character that must not count as usable page content (Issue #145).
+pub(crate) fn is_ignorable_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
+        )
+}
+
+/// Number of meaningful (non-whitespace, non-zero-width) characters in `s`.
+pub(crate) fn meaningful_char_count(s: &str) -> usize {
+    s.chars().filter(|&ch| !is_ignorable_char(ch)).count()
+}
+
+/// Visible text length of an HTML source, ignoring document metadata,
+/// whitespace, and zero-width characters.
 ///
 /// `<head>`, `<title>`, `<script>`, `<style>` and comments do not count as
-/// content: a page that only carries a title or a script tag is not usable.
-fn content_text_len(source: &str) -> usize {
+/// content: a page that only carries a title, script tag, or zero-width
+/// characters is not usable.
+pub(crate) fn content_text_len(source: &str) -> usize {
     let mut count = 0usize;
-    walk_text(source, |byte| {
-        if !byte.is_ascii_whitespace() {
-            count += 1;
-        }
+    walk_text_slices(source, |slice| {
+        count += meaningful_char_count(slice);
         true
     });
     count
 }
 
-/// Feeds the bytes of body text outside comments, `<head>`, `<script>`,
+/// Feeds contiguous UTF-8 text slices outside comments, `<head>`, `<script>`,
 /// `<style>`, `<title>` and tags to `visit`, until it returns `false`.
-fn walk_text(source: &str, mut visit: impl FnMut(u8) -> bool) {
+fn walk_text_slices<'a>(source: &'a str, mut visit: impl FnMut(&'a str) -> bool) {
     let bytes = source.as_bytes();
     let mut index = 0usize;
+    let mut text_start = 0usize;
     while index < bytes.len() {
         let rest = &bytes[index..];
-        if rest.starts_with(b"<!--") {
-            index += skip_past(rest, b"-->");
-            continue;
-        }
-        if starts_tag(rest, b"<script") {
-            index += skip_element(rest, b"</script");
-            continue;
-        }
-        if starts_tag(rest, b"<style") {
-            index += skip_element(rest, b"</style");
-            continue;
-        }
-        if starts_tag(rest, b"<head") {
-            index += skip_head(rest);
-            continue;
-        }
-        if starts_tag(rest, b"<title") {
-            index += skip_element(rest, b"</title");
-            continue;
-        }
-        if rest[0] == b'<' {
-            index += skip_tag(rest);
-            // Adjacent elements are separate words.
-            if !visit(b' ') {
+        let skip = if rest.starts_with(b"<!--") {
+            Some((skip_past(rest, b"-->"), false))
+        } else if starts_tag(rest, b"<script") {
+            Some((skip_element(rest, b"</script"), false))
+        } else if starts_tag(rest, b"<style") {
+            Some((skip_element(rest, b"</style"), false))
+        } else if starts_tag(rest, b"<head") {
+            Some((skip_head(rest), false))
+        } else if starts_tag(rest, b"<title") {
+            Some((skip_element(rest, b"</title"), false))
+        } else if rest[0] == b'<' {
+            Some((skip_tag(rest), true))
+        } else {
+            None
+        };
+        if let Some((advance, separator)) = skip {
+            if text_start < index && !visit(&source[text_start..index]) {
                 return;
             }
+            if separator && !visit(" ") {
+                return;
+            }
+            index += advance;
+            text_start = index;
             continue;
-        }
-        if !visit(rest[0]) {
-            return;
         }
         index += 1;
     }
+    if text_start < bytes.len() {
+        let _ = visit(&source[text_start..]);
+    }
+}
+
+/// Extract collapsed visible body text (stripping zero-width chars and
+/// collapsing whitespace to single spaces), bounded by `max_chars`.
+/// Returns `(text, truncated_because_too_long)`.
+fn extract_collapsed_body_text(source: &str, max_chars: usize) -> (String, bool) {
+    let mut out = String::with_capacity(max_chars.min(512));
+    let mut chars = 0usize;
+    let mut too_long = false;
+    walk_text_slices(source, |slice| {
+        for ch in slice.chars() {
+            if matches!(
+                ch,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
+            ) {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    if chars >= max_chars {
+                        too_long = true;
+                        return false;
+                    }
+                    out.push(' ');
+                    chars += 1;
+                }
+                continue;
+            }
+            if chars >= max_chars {
+                too_long = true;
+                return false;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        true
+    });
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    (out, too_long)
+}
+
+/// Maximum collapsed body text length considered a thin/error-only client-side
+/// error screen. Full technical articles that happen to discuss JS exceptions
+/// exceed this bound and are not flagged.
+const RENDER_ERROR_MAX_TEXT: usize = 1_500;
+
+const JS_EXCEPTION_MARKERS: &[&str] = &[
+    "TypeError",
+    "ReferenceError",
+    "SyntaxError",
+    "RangeError",
+    "ChunkLoadError",
+];
+
+const APP_ERROR_PHRASES: &[&str] = &[
+    "unhandled runtime error",
+    "application error",
+    "something went wrong",
+    "a client-side exception has occurred",
+    "an unexpected error has occurred",
+];
+
+/// Detect client-side app error screens / uncaught JS exceptions when the
+/// rendered body is thin/error-only, returning a concise snippet for the error.
+pub(crate) fn detect_render_error(source: &str) -> Option<String> {
+    let (text, too_long) = extract_collapsed_body_text(source, RENDER_ERROR_MAX_TEXT);
+    if too_long || text.is_empty() {
+        return None;
+    }
+    let exception_pos = JS_EXCEPTION_MARKERS.iter().find_map(|marker| {
+        text.match_indices(marker).find_map(|(pos, _)| {
+            let boundary_before = pos == 0
+                || !text[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            boundary_before.then_some(pos)
+        })
+    });
+    let match_pos = exception_pos.or_else(|| {
+        let lower = text.to_ascii_lowercase();
+        APP_ERROR_PHRASES
+            .iter()
+            .find_map(|phrase| lower.find(phrase))
+    })?;
+    if text.chars().count() <= 220 {
+        return Some(text);
+    }
+    let start = if text.is_char_boundary(match_pos) {
+        match_pos
+    } else {
+        0
+    };
+    Some(
+        text[start..]
+            .chars()
+            .take(220)
+            .collect::<String>()
+            .trim()
+            .to_owned(),
+    )
 }
 
 /// An interstitial is a page whose whole body is the bot check: a short body
@@ -621,28 +780,12 @@ const INTERSTITIAL_PROMPTS: &[&str] = &[
 ];
 
 pub fn is_interstitial(source: &str) -> bool {
-    let mut text = Vec::with_capacity(512);
-    let mut too_long = false;
-    walk_text(source, |byte| {
-        if text.len() >= INTERSTITIAL_MAX_TEXT {
-            too_long = true;
-            return false;
-        }
-        let collapsed =
-            byte.is_ascii_whitespace() && text.last().is_none_or(|last: &u8| *last == b' ');
-        if !collapsed {
-            text.push(if byte.is_ascii_whitespace() {
-                b' '
-            } else {
-                byte.to_ascii_lowercase()
-            });
-        }
-        true
-    });
+    let (text, too_long) = extract_collapsed_body_text(source, INTERSTITIAL_MAX_TEXT);
     if too_long {
         return false;
     }
-    let text = String::from_utf8_lossy(&text)
+    let text = text
+        .to_ascii_lowercase()
         .replace('\u{2019}', "'")
         .replace("&#39;", "'")
         .replace("&apos;", "'");
@@ -831,21 +974,8 @@ pub(crate) fn detect_client_redirect(
         return None;
     }
     // Only follow client-side redirects on stub pages without substantive body text.
-    let mut body_sample = Vec::with_capacity(256);
-    let mut has_real_body = false;
-    walk_text(&source, |byte| {
-        if body_sample.len() >= 256 {
-            has_real_body = true;
-            return false;
-        }
-        body_sample.push(byte);
-        true
-    });
-    if has_real_body {
-        return None;
-    }
-    let body_text = String::from_utf8_lossy(&body_sample);
-    if effective_text_score(&body_text) > CLIENT_REDIRECT_MAX_BODY_SCORE {
+    let (body_text, has_real_body) = extract_collapsed_body_text(&source, 256);
+    if has_real_body || effective_text_score(&body_text) > CLIENT_REDIRECT_MAX_BODY_SCORE {
         return None;
     }
 
@@ -1245,6 +1375,50 @@ mod tests {
     }
 
     #[test]
+    fn zero_width_only_browser_dom_fails_as_empty() {
+        let html = "<!doctype html><html><head><title>Blank</title></head><body>\
+            <div> \t\n\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{180e}\u{3000} </div>\
+            <script src=\"/app.js\"></script></body></html>";
+        let headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+        let input = ContentInput::new(
+            200,
+            &headers,
+            html.as_bytes(),
+            FetchTier::Browser,
+            "https://example.test/blank",
+        );
+        let err = input
+            .defect()
+            .expect("zero-width-only browser DOM must fail");
+        assert_eq!(err.kind, FetchErrorKind::Empty);
+        assert_eq!(err.kind.as_str(), "empty");
+    }
+
+    #[test]
+    fn client_side_error_screen_with_type_error_fails_as_render_failed() {
+        let html = "<html><body><h1>Unhandled Runtime Error</h1>\
+            <pre>TypeError: Cannot read properties of undefined (reading 'items')</pre>\
+            </body></html>";
+        let headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+        let input = ContentInput::new(
+            200,
+            &headers,
+            html.as_bytes(),
+            FetchTier::Browser,
+            "https://example.test/crash",
+        );
+        let err = input.defect().expect("TypeError screen must fail");
+        assert_eq!(err.kind, FetchErrorKind::RenderFailed);
+        assert_eq!(err.kind.as_str(), "render_failed");
+        assert!(
+            err.message
+                .contains("TypeError: Cannot read properties of undefined"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
+
+    #[test]
     fn trivial_js_redirect_handles_urls_and_rejects_complex_scripts() {
         assert_eq!(
             parse_trivial_js_redirect(r#"window.location = "https://example.test/real";"#)
@@ -1361,5 +1535,93 @@ mod tests {
                 .map(|e| e.kind),
             Some(FetchErrorKind::Blocked)
         );
+    }
+
+    #[test]
+    fn app_error_screens_are_detected_as_render_failed() {
+        let headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+        for (body, expected_snippet) in [
+            (
+                "<html><body><p>ReferenceError: hydrateRoot is not defined</p></body></html>",
+                "ReferenceError",
+            ),
+            (
+                "<html><body><h2>Something went wrong</h2><p>Please try again.</p></body></html>",
+                "Something went wrong",
+            ),
+            (
+                "<html><body><h2>Application error: a client-side exception has occurred</h2></body></html>",
+                "Application error",
+            ),
+            (
+                "<html><body><h1>Unhandled Runtime Error</h1></body></html>",
+                "Unhandled Runtime Error",
+            ),
+        ] {
+            let input = ContentInput::new(
+                200,
+                &headers,
+                body.as_bytes(),
+                FetchTier::Browser,
+                "https://example.test/err",
+            );
+            let err = input
+                .defect()
+                .unwrap_or_else(|| panic!("expected RenderFailed for {body}"));
+            assert_eq!(err.kind, FetchErrorKind::RenderFailed);
+            assert!(
+                err.message.contains(expected_snippet),
+                "expected {:?} in {:?}",
+                expected_snippet,
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn long_article_mentioning_type_error_is_not_flagged_as_render_failed() {
+        let prose = "In JavaScript, a TypeError occurs when an operation cannot be performed \
+            because a value is not of the expected type. Developers also handle ReferenceError \
+            and Something went wrong banners inside React error boundaries. "
+            .repeat(12);
+        let html = format!(
+            "<html><body><article><h1>JS Errors</h1><p>{prose}</p></article></body></html>"
+        );
+        let headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+        let input = ContentInput::new(
+            200,
+            &headers,
+            html.as_bytes(),
+            FetchTier::Browser,
+            "https://example.test/js-guide",
+        );
+        assert!(input.defect().is_none());
+        assert!(input.warnings().is_empty());
+    }
+
+    #[test]
+    fn tagline_only_page_succeeds_with_thin_content_warning() {
+        let body = response(
+            b"<html><body><h1>Acme Corp</h1><p>Build fast, ship faster.</p></body></html>".to_vec(),
+            "text/html; charset=utf-8",
+        );
+        let input = ContentInput::from(&body);
+        assert!(input.defect().is_none());
+        assert_eq!(input.warnings(), vec!["thin_content"]);
+        let decoded = input.extract(None).unwrap();
+        assert_eq!(decoded.warnings, vec!["thin_content"]);
+    }
+
+    #[test]
+    fn normal_article_has_no_warnings() {
+        let prose = "RustScrapling parses and extracts structured web content cleanly. ".repeat(4);
+        let html =
+            format!("<html><body><article><h1>Guide</h1><p>{prose}</p></article></body></html>");
+        let body = response(html.into_bytes(), "text/html; charset=utf-8");
+        let input = ContentInput::from(&body);
+        assert!(input.defect().is_none());
+        assert!(input.warnings().is_empty());
+        let decoded = input.extract(None).unwrap();
+        assert!(decoded.warnings.is_empty());
     }
 }

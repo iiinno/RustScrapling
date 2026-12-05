@@ -46,6 +46,9 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
                         "Use a browser tier or inspect the source content".into()
                     }
+                    FetchErrorKind::RenderFailed => {
+                        "Retry with another browser engine or inspect page JS errors".into()
+                    }
                     FetchErrorKind::DecodeFailed => "Inspect the declared charset".into(),
                     FetchErrorKind::PdfEncrypted => "Provide an unencrypted PDF".into(),
                     FetchErrorKind::PdfImageOnly => "Run OCR on the image-only PDF".into(),

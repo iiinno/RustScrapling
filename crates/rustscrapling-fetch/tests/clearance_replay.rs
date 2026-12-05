@@ -161,6 +161,7 @@ impl BrowserBackend for Chrome {
                 actions: Vec::new(),
                 clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
                 frames: Vec::new(),
+                warnings: Vec::new(),
             })
         })
     }
@@ -451,6 +452,7 @@ impl BrowserBackend for MultiWafBrowser {
                 actions: Vec::new(),
                 clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
                 frames: Vec::new(),
+                warnings: Vec::new(),
             })
         })
     }

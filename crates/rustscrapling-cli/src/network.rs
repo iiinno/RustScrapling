@@ -466,6 +466,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
     if let Some(source) = response_source {
         document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
     }
+    if !decoded.warnings.is_empty() {
+        document["warnings"] = json!(decoded.warnings);
+    }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
     emit_output(
@@ -549,6 +552,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 actions,
                 clearance: None,
                 frames: Vec::new(),
+                warnings: Vec::new(),
             });
         }
         let client = HttpClient::new(transport_options(options))
@@ -615,6 +619,12 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         decoded.extracted.as_ref(),
         decoded.binary.as_ref(),
     );
+    let mut warnings = response.warnings;
+    for warning in decoded.warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     if !response.frames.is_empty() {
         document["frames"] = json!(response.frames);
@@ -625,7 +635,13 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
     if options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env() {
-        document["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
+        let sandbox_warn = rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING.to_owned();
+        if !warnings.contains(&sandbox_warn) {
+            warnings.push(sandbox_warn);
+        }
+    }
+    if !warnings.is_empty() {
+        document["warnings"] = json!(warnings);
     }
     if !response.actions.is_empty() {
         document["actions"] = serde_json::to_value(&response.actions).unwrap_or_else(|_| json!([]));

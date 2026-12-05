@@ -42,6 +42,7 @@ impl RecordingBrowser {
                     actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
+                    warnings: Vec::new(),
                 })
             }),
         })
@@ -64,6 +65,7 @@ impl RecordingBrowser {
                     actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
+                    warnings: Vec::new(),
                 })
             }),
         })
@@ -90,6 +92,7 @@ impl BrowserBackend for RecordingBrowser {
                 actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
+                warnings: Vec::new(),
             })
         })
     }

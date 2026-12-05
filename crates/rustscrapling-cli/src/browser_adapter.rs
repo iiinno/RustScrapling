@@ -1081,20 +1081,52 @@ impl CdpBackend {
         } else {
             None
         };
+        let tier = if headed {
+            FetchTier::Headed
+        } else {
+            FetchTier::Browser
+        };
+        // If CDP captured uncaught JS exceptions and the rendered page is
+        // empty, error-only, or thin, classify as `RenderFailed` so
+        // `BrowserLadder` can escalate to Chrome with the exception detail.
+        if (200..300).contains(&status) && !response.js_exceptions.is_empty() {
+            let input = rustscrapling_fetch::ContentInput::new(
+                status,
+                &headers_vec,
+                &body_bytes,
+                tier,
+                &response.final_url,
+            );
+            let unusable_or_thin = matches!(
+                input.defect().map(|e| e.kind),
+                Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
+            ) || !input.warnings().is_empty();
+            if unusable_or_thin {
+                return Err(FetchError {
+                    kind: FetchErrorKind::RenderFailed,
+                    message: format!(
+                        "Browser render failed with uncaught exception: {}",
+                        response.js_exceptions[0]
+                    ),
+                    hint: "Retry with another browser engine or inspect page JS errors".into(),
+                    status: Some(status),
+                    final_url: None,
+                    attempts: Vec::new(),
+                    waf_vendor: None,
+                });
+            }
+        }
         // A page that is still a challenge or a refusal is returned with
         // its status; the fetch policy judges it (`content_defect`).
         Ok(FetchResponse {
             clearance,
             frames: Vec::new(),
+            warnings: Vec::new(),
             status,
             final_url: response.final_url,
             headers: headers_vec,
             body: body_bytes,
-            tier: if headed {
-                FetchTier::Headed
-            } else {
-                FetchTier::Browser
-            },
+            tier,
             protocol: Some("CDP".into()),
             attempts: Vec::new(),
             source: None,
@@ -1866,6 +1898,7 @@ mod tests {
                     actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
+                    warnings: Vec::new(),
                 })
             })
         }
@@ -1890,6 +1923,7 @@ mod tests {
                     actions: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
+                    warnings: Vec::new(),
                 })
             })
         }

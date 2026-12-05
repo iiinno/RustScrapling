@@ -715,6 +715,7 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         actions: Vec::new(),
         clearance: None,
         frames: Vec::new(),
+        warnings: Vec::new(),
     };
     // `Response.url`, `.status`, `.headers` and `.body`, then `.encoding`.
     assert_eq!(response.final_url, "http://example.com/page");
