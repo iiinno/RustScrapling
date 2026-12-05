@@ -87,6 +87,8 @@ impl From<rustscrapling_browser::BrowserError> for BackendError {
                 kind: "browser_sandbox_unavailable".into(),
                 message: error.to_string(),
                 hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
+                status: None,
+                final_url: None,
             },
             other => {
                 let kind = match other {

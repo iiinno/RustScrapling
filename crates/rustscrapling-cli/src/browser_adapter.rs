@@ -706,6 +706,7 @@ impl CdpBackend {
                     message: format!("Could not initialize CDP browser: {message}"),
                     hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 },
                 e => FetchError {

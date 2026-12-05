@@ -10466,7 +10466,7 @@
       "test_ids": []
     }
   ],
-  "rust_backend_sha256": "e1d720919eaa6e511e210cdfe8d74029271ac57b81c2a3a267142abe3906dd16",
+  "rust_backend_sha256": "48f59cd4ee56b991381a39e18101ecb0f4f4e52aa74a6bd86f5d250b09591fb1",
   "rust_catalog_sha256": "e0eebf4fc8388e22903f11a0963b0bdd09b6dd6f91f3f1b5972b1fd35fbbca3c",
   "schema_version": 1,
   "unrecognized_executor_action_branches": [],
