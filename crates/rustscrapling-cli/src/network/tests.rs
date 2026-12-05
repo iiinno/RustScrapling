@@ -17,46 +17,30 @@ fn json_is_never_sliced_mid_record() {
 
 #[test]
 fn timeout_error_json_includes_deadline_name() {
-    let nav_err = FetchError {
-        kind: FetchErrorKind::Timeout,
-        message: "CDP navigation timed out: Page.navigate".into(),
-        hint: "Increase --timeout".into(),
-        status: None,
-        waf_vendor: None,
-        deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
-        retry_after_s: None,
-        final_url: None,
-        attempts: Vec::new(),
-    };
+    let nav_err = FetchError::new(
+        FetchErrorKind::Timeout,
+        "CDP navigation timed out: Page.navigate",
+        "Increase --timeout",
+    )
+    .with_deadline(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned());
     let nav_json: Value = serde_json::from_str(&fetch_error(nav_err)).unwrap();
     assert_eq!(nav_json["error"]["kind"], "stage_timeout");
     assert_eq!(nav_json["error"]["deadline"], "navigation");
 
-    let http_err = FetchError {
-        kind: FetchErrorKind::Timeout,
-        message: "HTTP tier timed out".into(),
-        hint: "Increase --timeout".into(),
-        status: None,
-        waf_vendor: None,
-        deadline: Some(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
-        retry_after_s: None,
-        final_url: None,
-        attempts: Vec::new(),
-    };
+    let http_err = FetchError::new(
+        FetchErrorKind::Timeout,
+        "HTTP tier timed out",
+        "Increase --timeout",
+    )
+    .with_deadline(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned());
     let http_json: Value = serde_json::from_str(&fetch_error(http_err)).unwrap();
     assert_eq!(http_json["error"]["deadline"], "tier_http");
 
-    let non_timeout = FetchError {
-        kind: FetchErrorKind::Transport,
-        message: "connection refused".into(),
-        hint: "check host".into(),
-        status: None,
-        waf_vendor: None,
-        deadline: None,
-        retry_after_s: None,
-        final_url: None,
-        attempts: Vec::new(),
-    };
+    let non_timeout = FetchError::new(
+        FetchErrorKind::Transport,
+        "connection refused",
+        "check host",
+    );
     let non_timeout_json: Value = serde_json::from_str(&fetch_error(non_timeout)).unwrap();
     assert!(non_timeout_json["error"].get("deadline").is_none());
 

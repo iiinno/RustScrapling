@@ -88,13 +88,7 @@ fn declared_windows_1252_is_used_for_a_non_document_body() {
 fn json_ld_alone_is_empty_not_a_renderable_shell() {
     let body = response(b"<html><head><script type='application/ld+json'>{\"name\":\"metadata\"}</script></head><body></body></html>".to_vec(), "text/html");
     let result = ContentInput::from(&body).extract(None);
-    assert!(matches!(
-        result,
-        Err(FetchError {
-            kind: FetchErrorKind::Empty,
-            ..
-        })
-    ));
+    assert_eq!(result.unwrap_err().kind, FetchErrorKind::Empty);
 }
 
 #[test]

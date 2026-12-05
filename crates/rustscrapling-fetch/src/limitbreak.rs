@@ -179,39 +179,21 @@ impl From<LimitBreakError> for FetchError {
             LimitBreakError::InvalidSwitch(message)
             | LimitBreakError::InvalidProfile(message)
             | LimitBreakError::Config(message)
-            | LimitBreakError::Playbook(message) => FetchError {
-                kind: FetchErrorKind::InvalidRequest,
+            | LimitBreakError::Playbook(message) => FetchError::new(
+                FetchErrorKind::InvalidRequest,
                 message,
-                hint: "Check --limitbreak, --profile, and LimitBreak extension files".into(),
-                status: None,
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
-            LimitBreakError::Proxy(message) => FetchError {
-                kind: FetchErrorKind::Proxy,
+                "Check --limitbreak, --profile, and LimitBreak extension files",
+            ),
+            LimitBreakError::Proxy(message) => FetchError::new(
+                FetchErrorKind::Proxy,
                 message,
-                hint: "Check LimitBreak proxy list and private proxy state file permissions".into(),
-                status: None,
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
-            LimitBreakError::ChallengeHook(message) => FetchError {
-                kind: FetchErrorKind::Plugin,
+                "Check LimitBreak proxy list and private proxy state file permissions",
+            ),
+            LimitBreakError::ChallengeHook(message) => FetchError::new(
+                FetchErrorKind::Plugin,
                 message,
-                hint: "Check the configured challenge_hook plugin and its credentials".into(),
-                status: None,
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
+                "Check the configured challenge_hook plugin and its credentials",
+            ),
         }
     }
 }

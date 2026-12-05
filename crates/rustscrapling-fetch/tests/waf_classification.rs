@@ -27,29 +27,19 @@ impl RecordingBrowser {
             plain_calls: Arc::new(AtomicUsize::new(0)),
             waf_calls: Arc::new(Mutex::new(Vec::new())),
             response_factory: Arc::new(|url, vendor| {
-                Ok(FetchResponse {
-                    status: 200,
-                    final_url: url.to_owned(),
-                    headers: vec![("content-type".into(), "text/html".into())],
-                    body: format!(
+                Ok(FetchResponse::new(
+                    200,
+                    url.to_owned(),
+                    vec![("content-type".into(), "text/html".into())],
+                    format!(
                         "<html><body><main>Cleared {} page. {}</main></body></html>",
                         vendor,
                         "Real article content after Chrome WAF strategy. ".repeat(10)
                     )
                     .into_bytes(),
-                    tier: FetchTier::Browser,
-                    protocol: Some("CDP".into()),
-                    attempts: Vec::new(),
-                    source: None,
-                    actions: Vec::new(),
-                    clearance: None,
-                    frames: Vec::new(),
-                    warnings: Vec::new(),
-                    degraded: None,
-                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                    tier_attempts: Vec::new(),
-                    fingerprint: None,
-                })
+                    FetchTier::Browser,
+                )
+                .with_protocol("CDP"))
             }),
         })
     }
@@ -59,24 +49,14 @@ impl RecordingBrowser {
             plain_calls: Arc::new(AtomicUsize::new(0)),
             waf_calls: Arc::new(Mutex::new(Vec::new())),
             response_factory: Arc::new(move |url, _vendor| {
-                Ok(FetchResponse {
+                Ok(FetchResponse::new(
                     status,
-                    final_url: url.to_owned(),
-                    headers: headers.clone(),
-                    body: body.clone(),
-                    tier: FetchTier::Browser,
-                    protocol: Some("CDP".into()),
-                    attempts: Vec::new(),
-                    source: None,
-                    actions: Vec::new(),
-                    clearance: None,
-                    frames: Vec::new(),
-                    warnings: Vec::new(),
-                    degraded: None,
-                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                    tier_attempts: Vec::new(),
-                    fingerprint: None,
-                })
+                    url.to_owned(),
+                    headers.clone(),
+                    body.clone(),
+                    FetchTier::Browser,
+                )
+                .with_protocol("CDP"))
             }),
         })
     }
@@ -86,28 +66,18 @@ impl BrowserBackend for RecordingBrowser {
     fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.plain_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.to_owned(),
-                headers: vec![("content-type".into(), "text/html".into())],
-                body: format!(
+            Ok(FetchResponse::new(
+                200,
+                url.to_owned(),
+                vec![("content-type".into(), "text/html".into())],
+                format!(
                     "<html><body><main>{}</main></body></html>",
                     "Plain browser content. ".repeat(15)
                 )
                 .into_bytes(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP"))
         })
     }
 

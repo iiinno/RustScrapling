@@ -81,28 +81,18 @@ impl BrowserBackend for RecordingBrowser {
                 tokio::time::sleep(self.delay).await;
             }
             match &self.result {
-                Ok(body) => Ok(FetchResponse {
-                    status: 200,
-                    final_url: url.to_owned(),
-                    headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-                    body: body.clone(),
-                    tier: if headed {
+                Ok(body) => Ok(FetchResponse::new(
+                    200,
+                    url.to_owned(),
+                    vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                    body.clone(),
+                    if headed {
                         FetchTier::Headed
                     } else {
                         FetchTier::Browser
                     },
-                    protocol: Some("CDP".into()),
-                    attempts: Vec::new(),
-                    source: None,
-                    actions: Vec::new(),
-                    clearance: None,
-                    frames: Vec::new(),
-                    warnings: Vec::new(),
-                    degraded: None,
-                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                    tier_attempts: Vec::new(),
-                    fingerprint: None,
-                }),
+                )
+                .with_protocol("CDP")),
                 Err(err) => Err(err.clone()),
             }
         })
@@ -281,17 +271,12 @@ async fn expired_deadline_name_is_included_in_timeout_errors() {
     // 3. Browser navigation timeout -> deadline == "navigation"
     let nav_browser = RecordingBrowser::err(
         Duration::ZERO,
-        FetchError {
-            kind: FetchErrorKind::Timeout,
-            message: "CDP navigation timed out: Page.navigate".into(),
-            hint: "Increase --timeout".into(),
-            status: None,
-            final_url: None,
-            attempts: Vec::new(),
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: Some(DEADLINE_NAVIGATION.to_owned()),
-        },
+        FetchError::new(
+            FetchErrorKind::Timeout,
+            "CDP navigation timed out: Page.navigate",
+            "Increase --timeout",
+        )
+        .with_deadline(DEADLINE_NAVIGATION.to_owned()),
     );
     let nav_fetcher = Fetcher::new(
         client,

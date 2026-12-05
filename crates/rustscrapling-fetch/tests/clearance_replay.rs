@@ -149,24 +149,15 @@ impl BrowserBackend for Chrome {
                 "expires": -1.0,
                 "secure": false,
             });
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.into(),
-                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-                body: self.rendered.clone(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url,
+                vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                self.rendered.clone(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP")
+            .with_clearance(Clearance::from_cdp_cookies(&[cookie], url, AGENT)))
         })
     }
 }
@@ -444,24 +435,15 @@ impl BrowserBackend for MultiWafBrowser {
                     })
                 })
                 .collect();
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.into(),
-                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-                body: article(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url,
+                vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                article(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP")
+            .with_clearance(Clearance::from_cdp_cookies(&cookies, url, AGENT)))
         })
     }
 

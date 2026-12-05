@@ -239,17 +239,12 @@ impl Fetcher {
             .await
             {
                 Ok(res) => res,
-                Err(_) => Err(FetchError {
-                    kind: FetchErrorKind::Timeout,
-                    message: format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
-                    hint: "increase --timeout".into(),
-                    status: None,
-                    final_url: None,
-                    attempts: Vec::new(),
-                    waf_vendor: None,
-                    retry_after_s: None,
-                    deadline: Some(DEADLINE_TIER_HTTP.to_owned()),
-                }),
+                Err(_) => Err(FetchError::new(
+                    FetchErrorKind::Timeout,
+                    format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
+                    "increase --timeout",
+                )
+                .with_deadline(DEADLINE_TIER_HTTP.to_owned())),
             };
             (res, waf, http_started.elapsed().as_millis() as u64)
         });

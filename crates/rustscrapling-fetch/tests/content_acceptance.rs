@@ -132,24 +132,14 @@ impl BrowserBackend for Browser {
     fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.into(),
-                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-                body: article(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url,
+                vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                article(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP"))
         })
     }
 }
@@ -327,24 +317,13 @@ async fn unsupported_charset_on_a_non_document_body_is_typed() {
 
 #[tokio::test]
 async fn output_text_keeps_the_upstream_replacement_default() {
-    let response = FetchResponse {
-        status: 200,
-        final_url: "https://example.test/legacy".into(),
-        headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-        body: b"<html><body><p>\x93\xfa\x96\x7b\x8c\xea</p></body></html>".to_vec(),
-        tier: FetchTier::Http,
-        protocol: None,
-        attempts: Vec::new(),
-        source: None,
-        actions: Vec::new(),
-        clearance: None,
-        frames: Vec::new(),
-        warnings: Vec::new(),
-        degraded: None,
-        attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-        tier_attempts: Vec::new(),
-        fingerprint: None,
-    };
+    let response = FetchResponse::new(
+        200,
+        "https://example.test/legacy",
+        vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+        b"<html><body><p>\x93\xfa\x96\x7b\x8c\xea</p></body></html>".to_vec(),
+        FetchTier::Http,
+    );
     assert!(!response.success());
     let (text, _) = response.text();
     assert!(text.contains('\u{fffd}'), "text was {text:?}");
@@ -592,17 +571,12 @@ impl BrowserBackend for HeadedRecorder {
     fn fetch<'a>(&'a self, _url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.headed.lock().unwrap().push(headed);
-            Err(rustscrapling_fetch::FetchError {
-                kind: FetchErrorKind::Blocked,
-                message: "still refused".into(),
-                hint: String::new(),
-                status: Some(403),
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            })
+            Err(rustscrapling_fetch::FetchError::new(
+                FetchErrorKind::Blocked,
+                "still refused",
+                String::new(),
+            )
+            .with_status(403))
         })
     }
 }

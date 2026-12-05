@@ -194,7 +194,14 @@ impl Default for AttemptMetadata {
     }
 }
 
+/// Structured result returned by a fetch tier.
+///
+/// Construct via [`FetchResponse::new`] and its `with_*` builders rather than a
+/// struct literal (`#[non_exhaustive]` enforces this outside `rustscrapling-fetch`).
+/// When adding a new field, update this struct, default it in [`FetchResponse::new`],
+/// and expose a `with_*` builder here so call sites across the workspace stay untouched (#184).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FetchResponse {
     pub status: u16,
     pub final_url: String,
@@ -271,6 +278,11 @@ impl FetchResponse {
 
     pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
         self.protocol = Some(protocol.into());
+        self
+    }
+
+    pub fn with_optional_protocol(mut self, protocol: Option<String>) -> Self {
+        self.protocol = protocol;
         self
     }
 
@@ -351,28 +363,13 @@ impl FetchResponse {
 }
 impl From<HttpResponse> for FetchResponse {
     fn from(r: HttpResponse) -> Self {
-        Self {
-            status: r.status,
-            final_url: r.final_url,
-            headers: r.headers,
-            body: r.body,
-            tier: FetchTier::Http,
-            protocol: Some(r.http_version),
-            attempts: Vec::new(),
-            source: None,
-            actions: Vec::new(),
-            clearance: None,
-            frames: Vec::new(),
-            warnings: Vec::new(),
-            degraded: None,
-            attempt_metadata: AttemptMetadata {
+        Self::new(r.status, r.final_url, r.headers, r.body, FetchTier::Http)
+            .with_protocol(r.http_version)
+            .with_attempt_metadata(AttemptMetadata {
                 total: r.attempts.max(1),
                 rate_limit_waits: 0,
                 rate_limit_wait_ms: 0,
-            },
-            tier_attempts: Vec::new(),
-            fingerprint: None,
-        }
+            })
     }
 }
 
@@ -446,7 +443,14 @@ pub struct TierAttempt {
     pub kind: String,
 }
 
+/// Typed failure returned by fetch tiers and content validation.
+///
+/// Construct via [`FetchError::new`] and its `with_*` builders rather than a
+/// struct literal (`#[non_exhaustive]` enforces this outside `rustscrapling-fetch`).
+/// When adding a new field, update this struct, default it in [`FetchError::new`],
+/// and expose a `with_*` builder here so call sites across the workspace stay untouched (#184).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FetchError {
     pub kind: FetchErrorKind,
     pub message: String,
@@ -482,6 +486,11 @@ impl FetchError {
         }
     }
 
+    pub fn with_kind(mut self, kind: FetchErrorKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
         self
@@ -494,6 +503,11 @@ impl FetchError {
 
     pub fn with_final_url(mut self, final_url: impl Into<String>) -> Self {
         self.final_url = Some(final_url.into());
+        self
+    }
+
+    pub fn with_optional_final_url(mut self, final_url: Option<String>) -> Self {
+        self.final_url = final_url;
         self
     }
 
@@ -516,8 +530,14 @@ impl FetchError {
         self.retry_after_s = retry_after_s;
         self
     }
+
     pub fn with_deadline(mut self, deadline: impl Into<String>) -> Self {
         self.deadline = Some(deadline.into());
+        self
+    }
+
+    pub fn with_optional_deadline(mut self, deadline: Option<String>) -> Self {
+        self.deadline = deadline;
         self
     }
 }
@@ -560,19 +580,12 @@ impl From<HttpError> for FetchError {
             | FetchErrorKind::ConnectionReset
             | FetchErrorKind::UnexpectedEof => err.hint(),
             _ => "check request and network",
-        }
-        .into();
-        Self {
-            kind,
-            message: err.to_string(),
-            hint,
-            status: err.status,
-            final_url: None,
-            attempts: Vec::new(),
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: (kind == FetchErrorKind::Timeout).then(|| DEADLINE_TIER_HTTP.to_owned()),
-        }
+        };
+        Self::new(kind, err.to_string(), hint)
+            .with_optional_status(err.status)
+            .with_optional_deadline(
+                (kind == FetchErrorKind::Timeout).then(|| DEADLINE_TIER_HTTP.to_owned()),
+            )
     }
 }
 #[derive(Debug, Clone)]
@@ -611,5 +624,68 @@ impl Default for FetchOptions {
             timeout: None,
             fingerprint: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod constructor_tests {
+    use super::*;
+
+    #[test]
+    fn fetch_error_builders_initialize_defaults_and_chain_optional_fields() {
+        let base = FetchError::new(FetchErrorKind::Transport, "boom", "retry");
+        assert_eq!(base.kind, FetchErrorKind::Transport);
+        assert_eq!(base.message, "boom");
+        assert_eq!(base.hint, "retry");
+        assert_eq!(base.status, None);
+        assert_eq!(base.final_url, None);
+        assert!(base.attempts.is_empty());
+        assert_eq!(base.waf_vendor, None);
+        assert_eq!(base.retry_after_s, None);
+        assert_eq!(base.deadline, None);
+
+        let full = base
+            .with_kind(FetchErrorKind::Timeout)
+            .with_status(504)
+            .with_optional_final_url(Some("https://example.com/".to_owned()))
+            .with_waf_vendor(WafVendor::Cloudflare)
+            .with_retry_after_s(Some(12))
+            .with_optional_deadline(Some(DEADLINE_OVERALL.to_owned()));
+        assert_eq!(full.kind, FetchErrorKind::Timeout);
+        assert_eq!(full.status, Some(504));
+        assert_eq!(full.final_url.as_deref(), Some("https://example.com/"));
+        assert_eq!(full.waf_vendor, Some(WafVendor::Cloudflare));
+        assert_eq!(full.retry_after_s, Some(12));
+        assert_eq!(full.deadline.as_deref(), Some(DEADLINE_OVERALL));
+    }
+
+    #[test]
+    fn fetch_response_builders_initialize_defaults_and_chain_optional_fields() {
+        let base = FetchResponse::new(
+            200,
+            "https://example.com/",
+            vec![("content-type".into(), "text/html".into())],
+            b"ok".to_vec(),
+            FetchTier::Http,
+        );
+        assert_eq!(base.status, 200);
+        assert_eq!(base.final_url, "https://example.com/");
+        assert_eq!(base.protocol, None);
+        assert!(base.attempts.is_empty());
+        assert!(base.source.is_none());
+        assert!(base.actions.is_empty());
+        assert!(base.clearance.is_none());
+        assert!(base.frames.is_empty());
+        assert!(base.warnings.is_empty());
+        assert!(base.degraded.is_none());
+        assert_eq!(
+            base.attempt_metadata.total,
+            AttemptMetadata::default().total
+        );
+        assert!(base.tier_attempts.is_empty());
+        assert!(base.fingerprint.is_none());
+
+        let with_proto = base.with_optional_protocol(Some("HTTP/2".to_owned()));
+        assert_eq!(with_proto.protocol.as_deref(), Some("HTTP/2"));
     }
 }

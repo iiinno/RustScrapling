@@ -733,12 +733,10 @@ impl CdpBackend {
                         rustscrapling_browser::CHROME_SANDBOX_HINT,
                     )
                 }
-                e => FetchError {
-                    // An engine that cannot start is the one failure the ladder
-                    // hands to the other engine (D-041).
-                    kind: FetchErrorKind::BrowserUnavailable,
-                    ..failed(&format!("Could not initialize CDP browser: {e}"))
-                },
+                // An engine that cannot start is the one failure the ladder
+                // hands to the other engine (D-041).
+                e => failed(&format!("Could not initialize CDP browser: {e}"))
+                    .with_kind(FetchErrorKind::BrowserUnavailable),
             })?;
             if guard.evicted_idle {
                 guard.evicted_idle = false;
@@ -1068,21 +1066,13 @@ impl CdpBackend {
             BrowserSource::Chrome(_) | BrowserSource::Endpoint(_)
         ) {
             if let Some(still_waf) = classify_waf(status, &headers_vec, &body_bytes) {
-                return Err(FetchError {
-                    kind: FetchErrorKind::Blocked,
-                    message: format!(
-                        "Source refused the request after Chrome strategy (WAF: {still_waf})"
-                    ),
-                    hint:
-                        "WAF challenge remained unresolved after Chrome escalation; verify manually"
-                            .into(),
-                    status: Some(status),
-                    final_url: None,
-                    attempts: Vec::new(),
-                    waf_vendor: Some(still_waf),
-                    retry_after_s: None,
-                    deadline: None,
-                });
+                return Err(FetchError::new(
+                    FetchErrorKind::Blocked,
+                    format!("Source refused the request after Chrome strategy (WAF: {still_waf})"),
+                    "WAF challenge remained unresolved after Chrome escalation; verify manually",
+                )
+                .with_status(status)
+                .with_waf_vendor(still_waf));
             }
         }
         // Managed browser instances launched here hand over any recognized
@@ -1120,59 +1110,45 @@ impl CdpBackend {
                 Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
             ) || !input.warnings().is_empty();
             if unusable_or_thin {
-                return Err(FetchError {
-                    kind: FetchErrorKind::RenderFailed,
-                    message: format!(
+                return Err(FetchError::new(
+                    FetchErrorKind::RenderFailed,
+                    format!(
                         "Browser render failed with uncaught exception: {}",
                         response.js_exceptions[0]
                     ),
-                    hint: "Retry with another browser engine or inspect page JS errors".into(),
-                    status: Some(status),
-                    final_url: None,
-                    attempts: Vec::new(),
-                    waf_vendor: None,
-                    retry_after_s: None,
-                    deadline: None,
-                });
+                    "Retry with another browser engine or inspect page JS errors",
+                )
+                .with_status(status));
             }
         }
         // A page that is still a challenge or a refusal is returned with
         // its status; the fetch policy judges it (`content_defect`).
-        Ok(FetchResponse {
-            clearance,
-            frames: Vec::new(),
-            warnings: Vec::new(),
-            degraded: None,
-            attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-            tier_attempts: Vec::new(),
-            fingerprint: self.fingerprint.as_ref().map(|fp| fp.metadata()),
-            status,
-            final_url: response.final_url,
-            headers: headers_vec,
-            body: body_bytes,
-            tier,
-            protocol: Some("CDP".into()),
-            attempts: Vec::new(),
-            source: None,
-            actions: response
-                .actions
-                .into_iter()
-                .map(|a| PerformedAction {
-                    kind: match a.kind {
-                        rustscrapling_browser::PerformedActionKind::Consent => {
-                            PerformedActionKind::Consent
-                        }
-                        rustscrapling_browser::PerformedActionKind::Expand => {
-                            PerformedActionKind::Expand
-                        }
-                        rustscrapling_browser::PerformedActionKind::Scroll => {
-                            PerformedActionKind::Scroll
-                        }
-                    },
-                    target: a.target,
-                })
-                .collect(),
-        })
+        Ok(
+            FetchResponse::new(status, response.final_url, headers_vec, body_bytes, tier)
+                .with_protocol("CDP")
+                .with_actions(
+                    response
+                        .actions
+                        .into_iter()
+                        .map(|a| PerformedAction {
+                            kind: match a.kind {
+                                rustscrapling_browser::PerformedActionKind::Consent => {
+                                    PerformedActionKind::Consent
+                                }
+                                rustscrapling_browser::PerformedActionKind::Expand => {
+                                    PerformedActionKind::Expand
+                                }
+                                rustscrapling_browser::PerformedActionKind::Scroll => {
+                                    PerformedActionKind::Scroll
+                                }
+                            },
+                            target: a.target,
+                        })
+                        .collect(),
+                )
+                .with_clearance(clearance)
+                .with_fingerprint(self.fingerprint.as_ref().map(|fp| fp.metadata())),
+        )
     }
 }
 
@@ -1235,23 +1211,13 @@ fn waf_blocked_error(
     status: Option<u16>,
     detail: &str,
 ) -> FetchError {
-    FetchError {
-        kind: FetchErrorKind::Blocked,
-        message: format!("WAF block ({vendor}) detected on mid-response CDP drop: {detail}"),
-        hint: if vendor.browser_bypassable() {
+    FetchError::new(FetchErrorKind::Blocked, format!("WAF block ({vendor}) detected on mid-response CDP drop: {detail}"), if vendor.browser_bypassable() {
             format!(
                 "{vendor} challenge interrupted the primary browser; use Chrome fallback or verify manually"
             )
         } else {
             format!("{vendor} WAF blocked the request; browser bypass is not supported")
-        },
-        status,
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: Some(vendor),
-        retry_after_s: None,
-        deadline: None,
-    }
+        }).with_optional_status(status).with_waf_vendor(vendor)
 }
 
 /// Classify a CDP error, inspecting the last observed document response when
@@ -1283,17 +1249,13 @@ async fn classify_cdp_error(
             let waf_vendor = vendor
                 .or(requested_waf)
                 .or_else(|| infer_waf_vendor_from_message(&message));
-            FetchError {
-                kind: FetchErrorKind::Blocked,
+            FetchError::new(
+                FetchErrorKind::Blocked,
                 message,
-                hint: "Site challenge remains unresolved; verify manually".into(),
-                status,
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor,
-                retry_after_s: None,
-                deadline: None,
-            }
+                "Site challenge remains unresolved; verify manually",
+            )
+            .with_optional_status(status)
+            .with_optional_waf_vendor(waf_vendor)
         }
         rustscrapling_browser::BrowserError::Disconnected
         | rustscrapling_browser::BrowserError::Io(_)
@@ -1313,17 +1275,12 @@ async fn classify_cdp_error(
             }
             failed(&format!("CDP navigation failed: {error}"))
         }
-        rustscrapling_browser::BrowserError::Timeout(detail) => FetchError {
-            kind: FetchErrorKind::Timeout,
-            message: format!("CDP navigation timed out: {detail}"),
-            hint: "Increase --timeout or retry later".into(),
-            status: None,
-            final_url: None,
-            attempts: Vec::new(),
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
-        },
+        rustscrapling_browser::BrowserError::Timeout(detail) => FetchError::new(
+            FetchErrorKind::Timeout,
+            format!("CDP navigation timed out: {detail}"),
+            "Increase --timeout or retry later",
+        )
+        .with_deadline(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
         other => failed(&format!("CDP navigation failed: {other}")),
     }
 }

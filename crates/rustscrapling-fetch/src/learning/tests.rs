@@ -381,28 +381,18 @@ async fn recording_failure_never_breaks_success_or_masks_fetch_error() {
         conn.execute_batch("DROP TABLE request_telemetry;").unwrap();
     }
 
-    let ok_page = FetchResponse {
-        status: 200,
-        final_url: "https://safe.example/article".into(),
-        headers: vec![("content-type".into(), "text/html".into())],
-        body: format!(
+    let ok_page = FetchResponse::new(
+        200,
+        "https://safe.example/article",
+        vec![("content-type".into(), "text/html".into())],
+        format!(
             "<html><body><article><p>{}</p></article></body></html>",
             "reliable article content ".repeat(20)
         )
         .into_bytes(),
-        tier: FetchTier::Http,
-        protocol: Some("HTTP/2".into()),
-        attempts: Vec::new(),
-        source: None,
-        actions: Vec::new(),
-        clearance: None,
-        frames: Vec::new(),
-        warnings: Vec::new(),
-        degraded: None,
-        attempt_metadata: crate::AttemptMetadata::default(),
-        tier_attempts: Vec::new(),
-        fingerprint: None,
-    };
+        FetchTier::Http,
+    )
+    .with_protocol("HTTP/2");
     let preserved_ok = fetcher
         .observe_fetch_result(
             "https://safe.example/article",
@@ -416,17 +406,12 @@ async fn recording_failure_never_breaks_success_or_masks_fetch_error() {
     assert_eq!(preserved_ok.status, 200);
     assert!(preserved_ok.success());
 
-    let failed = FetchError {
-        kind: FetchErrorKind::Blocked,
-        message: "Source returned a challenge".into(),
-        hint: "retry".into(),
-        status: Some(403),
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: None,
-        retry_after_s: None,
-        deadline: None,
-    };
+    let failed = FetchError::new(
+        FetchErrorKind::Blocked,
+        "Source returned a challenge",
+        "retry",
+    )
+    .with_status(403);
     let preserved_err = fetcher
         .observe_fetch_result(
             "https://safe.example/blocked",

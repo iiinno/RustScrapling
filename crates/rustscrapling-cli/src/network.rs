@@ -304,17 +304,14 @@ pub(crate) fn validate_extracted_content(
         return Err(fetch_error(err));
     }
     if format != "html" && is_interstitial(text) {
-        return Err(fetch_error(FetchError {
-            kind: FetchErrorKind::Blocked,
-            message: "Source returned a bot check instead of the page".into(),
-            hint: "Inspect the source response and its declared encoding".into(),
-            status: Some(status),
-            final_url: None,
-            attempts: Vec::new(),
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: None,
-        }));
+        return Err(fetch_error(
+            FetchError::new(
+                FetchErrorKind::Blocked,
+                "Source returned a bot check instead of the page",
+                "Inspect the source response and its declared encoding",
+            )
+            .with_status(status),
+        ));
     }
     Ok(())
 }
@@ -600,29 +597,21 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                     })
                 })
                 .collect();
-            return Ok(rustscrapling_fetch::FetchResponse {
-                status: result.status,
-                final_url: result.final_url,
-                headers: result.headers,
-                body: result.body,
-                tier: match result.tier {
+            return Ok(rustscrapling_fetch::FetchResponse::new(
+                result.status,
+                result.final_url,
+                result.headers,
+                result.body,
+                match result.tier {
                     DaemonTier::Auto => FetchTier::Auto,
                     DaemonTier::Http => FetchTier::Http,
                     DaemonTier::Browser => FetchTier::Browser,
                     DaemonTier::Headed => FetchTier::Headed,
                 },
-                protocol: result.protocol,
-                attempts: Vec::new(),
-                source: None,
-                actions,
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: Some(fingerprint.metadata()),
-            });
+            )
+            .with_optional_protocol(result.protocol)
+            .with_actions(actions)
+            .with_fingerprint(Some(fingerprint.metadata())));
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;

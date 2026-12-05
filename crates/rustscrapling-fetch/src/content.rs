@@ -93,17 +93,9 @@ impl<'a> ContentInput<'a> {
             FetchErrorKind::Blocked => "Respect the source access restrictions",
             _ => "Inspect the source response and its declared encoding",
         };
-        FetchError {
-            kind,
-            message: message.into(),
-            hint: hint.into(),
-            status: Some(self.status),
-            final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
-            attempts: Vec::new(),
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: None,
-        }
+        FetchError::new(kind, message, hint)
+            .with_status(self.status)
+            .with_optional_final_url((!self.url.is_empty()).then(|| self.url.to_owned()))
     }
 
     pub fn header(&self, name: &str) -> Option<&'a str> {
@@ -283,17 +275,13 @@ impl<'a> ContentInput<'a> {
         if self.status == 429 && !is_challenge(self.body) {
             let retry_after_s = crate::rate_limit::parse_retry_after(self.headers)
                 .map(crate::rate_limit::duration_to_retry_after_secs);
-            return Err(FetchError {
-                kind: FetchErrorKind::RateLimited,
-                message: "Source rate-limited the request (HTTP 429)".into(),
-                hint: "Wait for Retry-After or lower request rate".into(),
-                status: Some(self.status),
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s,
-                deadline: None,
-            });
+            return Err(FetchError::new(
+                FetchErrorKind::RateLimited,
+                "Source rate-limited the request (HTTP 429)",
+                "Wait for Retry-After or lower request rate",
+            )
+            .with_status(self.status)
+            .with_retry_after_s(retry_after_s));
         }
         if !is_raw_2xx_pdf && blocked_page(self.status, self.body) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
@@ -383,17 +371,12 @@ impl<'a> ContentInput<'a> {
                 return Err(self.empty_or_renderable(&source));
             }
             if let Some(snippet) = detect_render_error(&source) {
-                return Err(FetchError {
-                    kind: FetchErrorKind::RenderFailed,
-                    message: format!("Rendered page contains a client-side error: {snippet}"),
-                    hint: "Retry with another browser engine or inspect page JS errors".into(),
-                    status: Some(self.status),
-                    final_url: None,
-                    attempts: Vec::new(),
-                    waf_vendor: None,
-                    retry_after_s: None,
-                    deadline: None,
-                });
+                return Err(FetchError::new(
+                    FetchErrorKind::RenderFailed,
+                    format!("Rendered page contains a client-side error: {snippet}"),
+                    "Retry with another browser engine or inspect page JS errors",
+                )
+                .with_status(self.status));
             }
             let page = extract(
                 &source,
@@ -454,54 +437,14 @@ impl<'a> ContentInput<'a> {
 
     fn pdf_failure(&self, err: PdfError) -> FetchError {
         match err {
-            PdfError::Encrypted => FetchError {
-                kind: FetchErrorKind::PdfEncrypted,
-                message: "PDF is encrypted and cannot be extracted without decryption".into(),
-                hint: "Provide an unencrypted PDF or download the raw bytes directly".into(),
-                status: Some(self.status),
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
-            PdfError::ImageOnly { page_count } => FetchError {
-                kind: FetchErrorKind::PdfImageOnly,
-                message: format!(
+            PdfError::Encrypted => FetchError::new(FetchErrorKind::PdfEncrypted, "PDF is encrypted and cannot be extracted without decryption", "Provide an unencrypted PDF or download the raw bytes directly").with_status(self.status),
+            PdfError::ImageOnly { page_count } => FetchError::new(FetchErrorKind::PdfImageOnly, format!(
                     "PDF contains no extractable text ({page_count} page(s); likely scanned or image-only)"
-                ),
-                hint: "Run OCR on the PDF or inspect the source document".into(),
-                status: Some(self.status),
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
-            PdfError::TooLarge { size, max_bytes } => FetchError {
-                kind: FetchErrorKind::BodyTooLarge,
-                message: format!(
+                ), "Run OCR on the PDF or inspect the source document").with_status(self.status),
+            PdfError::TooLarge { size, max_bytes } => FetchError::new(FetchErrorKind::BodyTooLarge, format!(
                     "PDF size ({size} bytes) exceeds extraction limit ({max_bytes} bytes)"
-                ),
-                hint: "Increase the PDF size cap or download the raw file directly".into(),
-                status: Some(self.status),
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
-            PdfError::Invalid(reason) => FetchError {
-                kind: FetchErrorKind::UnsupportedContent,
-                message: format!("PDF extraction failed: {reason}"),
-                hint: "Verify the PDF is valid or inspect the raw response bytes".into(),
-                status: Some(self.status),
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            },
+                ), "Increase the PDF size cap or download the raw file directly").with_status(self.status),
+            PdfError::Invalid(reason) => FetchError::new(FetchErrorKind::UnsupportedContent, format!("PDF extraction failed: {reason}"), "Verify the PDF is valid or inspect the raw response bytes").with_status(self.status),
         }
     }
 
@@ -513,17 +456,16 @@ impl<'a> ContentInput<'a> {
         } else {
             "WAF blocks are not bypassed automatically; respect source access restrictions"
         };
-        Some(FetchError {
-            kind: FetchErrorKind::Blocked,
-            message: format!("Source refused the request (WAF: {vendor})"),
-            hint: hint.into(),
-            status: Some(self.status),
-            final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
-            attempts: Vec::new(),
-            waf_vendor: Some(vendor),
-            retry_after_s: None,
-            deadline: None,
-        })
+        Some(
+            FetchError::new(
+                FetchErrorKind::Blocked,
+                format!("Source refused the request (WAF: {vendor})"),
+                hint,
+            )
+            .with_status(self.status)
+            .with_optional_final_url((!self.url.is_empty()).then(|| self.url.to_owned()))
+            .with_waf_vendor(vendor),
+        )
     }
 }
 

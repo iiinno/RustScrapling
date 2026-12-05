@@ -137,48 +137,28 @@ impl BrowserBackend for TrackingBrowser {
                 tokio::time::sleep(self.delay).await;
             }
             self.completed.fetch_add(1, Ordering::SeqCst);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.to_string(),
-                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-                body: self.body.clone(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url.to_string(),
+                vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                self.body.clone(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP"))
         })
     }
 
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.cloudflare_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(FetchResponse {
-                status: 200,
-                final_url: url.to_string(),
-                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-                body: self.body.clone(),
-                tier: FetchTier::Browser,
-                protocol: Some("CDP; fallback=chrome; reason=blocked".into()),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            })
+            Ok(FetchResponse::new(
+                200,
+                url.to_string(),
+                vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                self.body.clone(),
+                FetchTier::Browser,
+            )
+            .with_protocol("CDP; fallback=chrome; reason=blocked"))
         })
     }
 }

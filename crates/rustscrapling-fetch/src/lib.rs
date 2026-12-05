@@ -657,16 +657,14 @@ impl Fetcher {
                     return Ok(resp);
                 }
                 let html_hint = String::from_utf8_lossy(&resp.body).into_owned();
-                let synthetic_err = blocked.then(|| FetchError {
-                    kind: FetchErrorKind::Blocked,
-                    message: format!("HTTP {} blocked", resp.status),
-                    hint: String::new(),
-                    status: Some(resp.status),
-                    final_url: Some(resp.final_url.clone()),
-                    attempts: Vec::new(),
-                    waf_vendor: None,
-                    retry_after_s: None,
-                    deadline: None,
+                let synthetic_err = blocked.then(|| {
+                    FetchError::new(
+                        FetchErrorKind::Blocked,
+                        format!("HTTP {} blocked", resp.status),
+                        String::new(),
+                    )
+                    .with_status(resp.status)
+                    .with_final_url(resp.final_url.clone())
                 });
                 if let Some(alt) = self
                     .try_playbook_alternates(
@@ -964,16 +962,12 @@ impl Fetcher {
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| FetchError {
-            kind: FetchErrorKind::Proxy,
-            message: "all LimitBreak proxy candidates failed".into(),
-            hint: "Check configured LimitBreak proxies".into(),
-            status: None,
-            final_url: None,
-            attempts: Vec::new(),
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: None,
+        Err(last_error.unwrap_or_else(|| {
+            FetchError::new(
+                FetchErrorKind::Proxy,
+                "all LimitBreak proxy candidates failed",
+                "Check configured LimitBreak proxies",
+            )
         }))
     }
 
@@ -1296,24 +1290,17 @@ impl Fetcher {
             return Ok(Some(next));
         }
         if let Some(html) = resolution.html {
-            return Ok(Some(FetchResponse {
-                status: 200,
-                final_url: response.final_url.clone(),
-                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
-                body: html.into_bytes(),
-                tier,
-                protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
-                attempts: Vec::new(),
-                source: None,
-                actions: Vec::new(),
-                clearance: None,
-                frames: Vec::new(),
-                warnings: Vec::new(),
-                degraded: None,
-                attempt_metadata: response.attempt_metadata,
-                tier_attempts: Vec::new(),
-                fingerprint: None,
-            }));
+            return Ok(Some(
+                FetchResponse::new(
+                    200,
+                    response.final_url.clone(),
+                    vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                    html.into_bytes(),
+                    tier,
+                )
+                .with_protocol(format!("challenge_hook:{}", resolution.plugin_id))
+                .with_attempt_metadata(response.attempt_metadata),
+            ));
         }
         Ok(None)
     }
@@ -1430,17 +1417,12 @@ impl Fetcher {
                 .await
                 {
                     Ok(res) => res,
-                    Err(_) => Err(FetchError {
-                        kind: FetchErrorKind::Timeout,
-                        message: format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
-                        hint: "increase --timeout".into(),
-                        status: None,
-                        final_url: None,
-                        attempts: Vec::new(),
-                        waf_vendor: None,
-                        retry_after_s: None,
-                        deadline: Some(DEADLINE_TIER_HTTP.to_owned()),
-                    }),
+                    Err(_) => Err(FetchError::new(
+                        FetchErrorKind::Timeout,
+                        format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
+                        "increase --timeout",
+                    )
+                    .with_deadline(DEADLINE_TIER_HTTP.to_owned())),
                 }
             } else {
                 match tokio::time::timeout_at(
@@ -1714,17 +1696,15 @@ impl Fetcher {
             }
             error.attempts = attempts.clone();
         }
-        let primary_err = first_error.unwrap_or(FetchError {
-            kind: FetchErrorKind::BrowserUnavailable,
-            message: "no acquisition backend available".into(),
-            hint: NO_BROWSER_HINT.into(),
-            status: None,
-            final_url: last_url,
-            attempts,
-            waf_vendor: None,
-            retry_after_s: None,
-            deadline: None,
-        });
+        let primary_err = first_error.unwrap_or(
+            FetchError::new(
+                FetchErrorKind::BrowserUnavailable,
+                "no acquisition backend available",
+                NO_BROWSER_HINT,
+            )
+            .with_optional_final_url(last_url)
+            .with_attempts(attempts),
+        );
         if let Ok(host) = domain(&request.url) {
             if let Some(alt) = self
                 .try_playbook_alternates(
@@ -1845,17 +1825,11 @@ impl Fetcher {
             FetchTier::Http => self.http_request_following_client_redirects(req).await,
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
-                    return Err(FetchError {
-                        kind: FetchErrorKind::InvalidRequest,
-                        message: "browser tier only supports GET requests".into(),
-                        hint: "use HTTP for POST or PUT".into(),
-                        status: None,
-                        final_url: None,
-                        attempts: Vec::new(),
-                        waf_vendor: None,
-                        retry_after_s: None,
-                        deadline: None,
-                    });
+                    return Err(FetchError::new(
+                        FetchErrorKind::InvalidRequest,
+                        "browser tier only supports GET requests",
+                        "use HTTP for POST or PUT",
+                    ));
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| {
                     FetchError::new(
@@ -1890,19 +1864,13 @@ impl Fetcher {
                 let fetched = if let Some(budget) = self.options.browser_timeout {
                     tokio::time::timeout(budget, browser_fut)
                         .await
-                        .map_err(|_| FetchError {
-                            kind: FetchErrorKind::Timeout,
-                            message: format!(
-                                "browser tier timed out after {}ms",
-                                budget.as_millis()
-                            ),
-                            hint: "increase --timeout or retry later".into(),
-                            status: None,
-                            final_url: None,
-                            attempts: Vec::new(),
-                            waf_vendor: None,
-                            retry_after_s: None,
-                            deadline: Some(DEADLINE_NAVIGATION.to_owned()),
+                        .map_err(|_| {
+                            FetchError::new(
+                                FetchErrorKind::Timeout,
+                                format!("browser tier timed out after {}ms", budget.as_millis()),
+                                "increase --timeout or retry later",
+                            )
+                            .with_deadline(DEADLINE_NAVIGATION.to_owned())
                         })?
                 } else {
                     browser_fut.await
@@ -1988,17 +1956,12 @@ fn tier_name(tier: FetchTier) -> &'static str {
 }
 
 pub(crate) fn overall_timeout_error(budget: Duration) -> FetchError {
-    FetchError {
-        kind: FetchErrorKind::Timeout,
-        message: format!("fetch did not finish within {}ms", budget.as_millis()),
-        hint: "increase --timeout".into(),
-        status: None,
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: None,
-        retry_after_s: None,
-        deadline: Some(DEADLINE_OVERALL.to_owned()),
-    }
+    FetchError::new(
+        FetchErrorKind::Timeout,
+        format!("fetch did not finish within {}ms", budget.as_millis()),
+        "increase --timeout",
+    )
+    .with_deadline(DEADLINE_OVERALL.to_owned())
 }
 
 /// Keep the first failure as the typed answer and describe the later ones.
@@ -2052,17 +2015,13 @@ fn rate_limited_error(
     retry_after_s: Option<u64>,
     message: impl Into<String>,
 ) -> FetchError {
-    FetchError {
-        kind: FetchErrorKind::RateLimited,
-        message: message.into(),
-        hint: "Wait for Retry-After or lower request rate".into(),
-        status,
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: None,
-        retry_after_s,
-        deadline: None,
-    }
+    FetchError::new(
+        FetchErrorKind::RateLimited,
+        message,
+        "Wait for Retry-After or lower request rate",
+    )
+    .with_optional_status(status)
+    .with_retry_after_s(retry_after_s)
 }
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
     match error.kind {
