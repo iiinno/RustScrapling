@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rustscrapling"
-version = "0.1.1"
+version = "0.1.2"
 description = "Python CLI binary wrapper for RustScrapling"
 readme = "../../docs/README.ja.md"
 license = {text = "BSD-3-Clause"}

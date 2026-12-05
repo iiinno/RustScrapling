@@ -4296,8 +4296,8 @@
   {
    "type": "library",
    "name": "rustscrapling-adaptive",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-adaptive@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-adaptive@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4313,8 +4313,8 @@
   {
    "type": "library",
    "name": "rustscrapling-browser",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-browser@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-browser@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4330,8 +4330,8 @@
   {
    "type": "application",
    "name": "rustscrapling-cli",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-cli@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-cli@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4347,8 +4347,8 @@
   {
    "type": "library",
    "name": "rustscrapling-daemon",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-daemon@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-daemon@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4364,8 +4364,8 @@
   {
    "type": "library",
    "name": "rustscrapling-dom",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-dom@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-dom@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4381,8 +4381,8 @@
   {
    "type": "library",
    "name": "rustscrapling-extract",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-extract@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-extract@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4398,8 +4398,8 @@
   {
    "type": "library",
    "name": "rustscrapling-fetch",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-fetch@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-fetch@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4415,8 +4415,8 @@
   {
    "type": "library",
    "name": "rustscrapling-http",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-http@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-http@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4432,8 +4432,8 @@
   {
    "type": "library",
    "name": "rustscrapling-mcp",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-mcp@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-mcp@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4449,8 +4449,8 @@
   {
    "type": "library",
    "name": "rustscrapling-select",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-select@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-select@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4466,8 +4466,8 @@
   {
    "type": "library",
    "name": "rustscrapling-spider",
-   "version": "0.1.1",
-   "purl": "pkg:cargo/rustscrapling-spider@0.1.1",
+   "version": "0.1.2",
+   "purl": "pkg:cargo/rustscrapling-spider@0.1.2",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
