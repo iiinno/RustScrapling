@@ -378,6 +378,7 @@ impl Shell {
             .map_err(|e| {
                 let kind = match e.kind {
                     rustscrapling_fetch::FetchErrorKind::Blocked => "blocked",
+                    rustscrapling_fetch::FetchErrorKind::RateLimited => "rate_limited",
                     rustscrapling_fetch::FetchErrorKind::Browser => "browser",
                     rustscrapling_fetch::FetchErrorKind::TlsHandshake
                     | rustscrapling_fetch::FetchErrorKind::ConnectionRefused

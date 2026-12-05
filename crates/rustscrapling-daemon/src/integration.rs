@@ -39,6 +39,9 @@ impl FetchBackend for FetcherBackend {
                     | FetchErrorKind::UnexpectedEof => e.hint,
                     FetchErrorKind::Dns => "Check DNS and hostname".into(),
                     FetchErrorKind::Blocked => "Respect source access restrictions".into(),
+                    FetchErrorKind::RateLimited => {
+                        "Wait for Retry-After or lower request rate".into()
+                    }
                     FetchErrorKind::BrowserUnavailable => "Configure a compatible browser".into(),
                     FetchErrorKind::BrowserSandboxUnavailable => {
                         "Run as a non-root user with user namespaces enabled, or opt in with --chrome-no-sandbox or RUSTSCRAPLING_CHROME_NO_SANDBOX=1".into()

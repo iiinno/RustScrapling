@@ -48,6 +48,8 @@ impl BrowserBackend for MockBrowser {
                 clearance: None,
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

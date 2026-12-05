@@ -101,6 +101,7 @@ impl<'a> ContentInput<'a> {
             final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         }
     }
 
@@ -267,6 +268,20 @@ impl<'a> ContentInput<'a> {
         if let Some(err) = self.waf_defect() {
             return Err(err);
         }
+        if self.status == 429 && !is_challenge(self.body) {
+            let retry_after_s = crate::rate_limit::parse_retry_after(self.headers)
+                .map(crate::rate_limit::duration_to_retry_after_secs);
+            return Err(FetchError {
+                kind: FetchErrorKind::RateLimited,
+                message: "Source rate-limited the request (HTTP 429)".into(),
+                hint: "Wait for Retry-After or lower request rate".into(),
+                status: Some(self.status),
+                final_url: None,
+                attempts: Vec::new(),
+                waf_vendor: None,
+                retry_after_s,
+            });
+        }
         if blocked_page(self.status, self.body) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
@@ -359,6 +374,7 @@ impl<'a> ContentInput<'a> {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
             }
             let page = extract(
@@ -425,6 +441,7 @@ impl<'a> ContentInput<'a> {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
             PdfError::ImageOnly { page_count } => FetchError {
                 kind: FetchErrorKind::PdfImageOnly,
@@ -436,6 +453,7 @@ impl<'a> ContentInput<'a> {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
             PdfError::TooLarge { size, max_bytes } => FetchError {
                 kind: FetchErrorKind::BodyTooLarge,
@@ -447,6 +465,7 @@ impl<'a> ContentInput<'a> {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
             PdfError::Invalid(reason) => FetchError {
                 kind: FetchErrorKind::UnsupportedContent,
@@ -456,6 +475,7 @@ impl<'a> ContentInput<'a> {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
         }
     }
@@ -476,6 +496,7 @@ impl<'a> ContentInput<'a> {
             final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
             attempts: Vec::new(),
             waf_vendor: Some(vendor),
+            retry_after_s: None,
         })
     }
 }

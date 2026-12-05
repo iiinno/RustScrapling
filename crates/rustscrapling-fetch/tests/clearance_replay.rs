@@ -162,6 +162,8 @@ impl BrowserBackend for Chrome {
                 clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }
@@ -453,6 +455,8 @@ impl BrowserBackend for MultiWafBrowser {
                 clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

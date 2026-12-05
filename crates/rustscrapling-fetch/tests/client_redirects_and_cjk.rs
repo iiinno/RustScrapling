@@ -167,6 +167,8 @@ impl BrowserBackend for CountingBrowser {
                 clearance: None,
                 frames: Vec::new(),
                 warnings: Vec::new(),
+                degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

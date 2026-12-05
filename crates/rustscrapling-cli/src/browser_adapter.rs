@@ -743,6 +743,7 @@ impl CdpBackend {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 },
                 e => FetchError {
                     // An engine that cannot start is the one failure the ladder
@@ -897,6 +898,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         final_url: None,
         attempts: Vec::new(),
         waf_vendor: None,
+        retry_after_s: None,
     }
 }
 
@@ -910,6 +912,7 @@ fn failed(message: &str) -> FetchError {
         final_url: None,
         attempts: Vec::new(),
         waf_vendor: None,
+        retry_after_s: None,
     }
 }
 
@@ -1041,6 +1044,7 @@ impl CdpBackend {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
             }
         };
@@ -1064,6 +1068,7 @@ impl CdpBackend {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: Some(still_waf),
+                    retry_after_s: None,
                 });
             }
         }
@@ -1113,6 +1118,7 @@ impl CdpBackend {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
             }
         }
@@ -1122,6 +1128,8 @@ impl CdpBackend {
             clearance,
             frames: Vec::new(),
             warnings: Vec::new(),
+            degraded: None,
+            attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             status,
             final_url: response.final_url,
             headers: headers_vec,
@@ -1171,6 +1179,7 @@ fn waf_blocked_error(
         final_url: None,
         attempts: Vec::new(),
         waf_vendor: Some(vendor),
+        retry_after_s: None,
     }
 }
 
@@ -1211,6 +1220,7 @@ async fn classify_cdp_error(
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor,
+                retry_after_s: None,
             }
         }
         rustscrapling_browser::BrowserError::Disconnected
@@ -1899,6 +1909,8 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
+                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                 })
             })
         }
@@ -1924,6 +1936,8 @@ mod tests {
                     clearance: None,
                     frames: Vec::new(),
                     warnings: Vec::new(),
+                    degraded: None,
+                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                 })
             })
         }
