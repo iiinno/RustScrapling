@@ -1,0 +1,16 @@
+# kind url  (kind: core = must return text, html = must not crash, pdf). Public pages only; keep the list short and stable.
+html https://example.com/
+core https://en.wikipedia.org/wiki/Web_scraping
+html https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%82%B9%E3%82%AF%E3%83%AC%E3%82%A4%E3%83%94%E3%83%B3%E3%82%B0
+core https://docs.python.org/3/library/asyncio.html
+core https://www.rust-lang.org/
+html https://github.com/D4Vinci/Scrapling
+core https://pypi.org/project/scrapling/
+core https://www.mhlw.go.jp/
+core https://dev.to/
+html https://news.ycombinator.com/
+pdf https://arxiv.org/pdf/1706.03762
+pdf https://arxiv.org/pdf/2005.14165
+pdf https://www.mhlw.go.jp/content/11200000/001753404.pdf
+pdf https://arxiv.org/pdf/2310.06825
+pdf https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-63-3.pdf
