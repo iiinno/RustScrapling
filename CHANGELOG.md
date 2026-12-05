@@ -13,7 +13,66 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
-- Release tag `v0.1.0` and draft GitHub release are pending final review (#95).
+## [0.1.1] - 2026-12-05
+
+### Fixed
+- **Critical PDF OOM fix (#202)**: Fetching a PDF no longer exhausts memory. In
+  0.1.0, the ToUnicode CMap tokenizer stopped advancing on the second `>` of
+  `>>` (as in `/CIDSystemInfo << ... >>`, present in almost every PDF) and
+  pushed empty tokens until the process was killed; one arXiv PDF reached 19 GB
+  RSS. This affected `get`, `auto`, `research`, the daemon, and MCP whenever the
+  response was a PDF. Upgrade from 0.1.0.
+- **PDF hardening, decryption, and fast-path (#211, #212, #214, #218, #221, #223, #225)**:
+  - Hardened PDF parsing against adversarial cycles, bombs, and malformed streams.
+  - Added standard security handler R2–R6 decryption for PDFs encrypted with an
+    empty user password (e.g. Cabinet Office PDFs), using `aes 0.8` and `md-5 0.10`.
+  - Skipped redundant WAF/HTML byte scans and capped `chardetng` probing to
+    64 KiB on 2xx `%PDF-` responses (cutting multi-MB daemon PDF fetch latency
+    from ~28 s to 2.9–5.5 s).
+  - Unified `md` local-file and stdin PDF error kinds with `get`
+    (`pdf_encrypted`, `pdf_image_only`, `output_too_large`, `unsupported_content`).
+- **Deep HTML safety & encoding (#217, #219, #221)**:
+  - Converted `Dom::descendants_or_self` and `sanitize.rs` walks to iterative
+    traversal with `MAX_HTML_NESTING_DEPTH = 128` and JSON-LD depth cap 32,
+    preventing `SIGABRT` stack overflows on deeply nested HTML.
+  - Decoded non-UTF-8 local HTML files and stdin (e.g. Shift-JIS) via
+    `decode_body_owned` in `md` and DOM loading.
+- **Extraction & CLI truncation (#142, #209, #213, #216, #220, #221, #222, #224, #225)**:
+  - Fixed chrome removal emptying the main region (#142, #209).
+  - Truncated both `paragraphs` and `headings` arrays alongside `content` under
+    `--max-chars` so headline-heavy pages no longer starve `content.text`.
+  - Extracted GitHub blob source code from `react-app.embeddedData` (`rawLines`)
+    with safe backtick fences (#213).
+  - Classified generic empty placeholder mounts with inline scripts and fewer
+    than 60 body chars as typed `thin` content (#220).
+  - Recovered standalone specification TOC pages (such as the WHATWG HTML
+    Standard multipage index and large standalone `<nav>` TOCs) while keeping
+    small chrome-only JS app shells `empty` (#123, #224).
+- **Daemon, network & stability hardening (#114, #124, #127, #145, #147, #151, #204, #214, #216)**:
+  - Base64-encoded `FetchResult.body` (with array backward compatibility) and
+    raised daemon reply cap to 48 MiB for large payloads (#204, #214).
+  - Added DoH streaming 64 KiB cap, WARC 256 MiB decompression cap, and HTTP/QUIC
+    1 MiB initial buffer cap; recorded hedge `attempts`/`tier_attempts` and
+    verified timeout slot release (#114, #216).
+  - Unified per-stage deadline budgets (#147), post-render browser DOM guards
+    (#145), degraded-DNS ladder carry-over (#124), TLS handshake escalation
+    (#151), and `--max-chars` envelope compaction (#127).
+
+### Added
+- **Opt-in Tier 0 structured extraction, persistent plugin worker & delayed-JS render wait (#98, #105, #107, #115, #215)**:
+  - Opt-in `__NEXT_DATA__` / `__NUXT__` / JSON-LD extraction with `articleBody`
+    fallback, persistent NDJSON plugin worker pool, and safer delayed-JS render
+    stillness waits with trace logging.
+- **Playbook alternates, pre-extraction actions, Retry-After AIMD & geo-locale fingerprinting (#132, #133, #134, #137, #199, #200, #203, #205)**:
+  - Alternate endpoint fallback and source attribution, cookie-consent dismissal /
+    expand / lazy-scroll actions, per-host `Retry-After` + AIMD backoff, and
+    aligned HTTP/browser timezone, locale, and `Accept-Language` via offline GeoIP.
+- **Release real-URL memory-cap gate (#206)**: Added `scripts/real_url_gate.sh`
+  and the `real-urls` job to `.github/workflows/release.yml`.
+
+### Changed
+- **Modularization (#208)**: Split 10 monolithic source files across the
+  workspace into focused submodules without altering public behavior.
 
 ## [0.1.0] - 2026-12-04
 
