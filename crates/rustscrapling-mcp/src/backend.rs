@@ -475,6 +475,11 @@ impl RuntimeBackend {
         {
             return Ok(());
         }
+        if let Some(category) = rustscrapling_http::internal_hostname_category(&host) {
+            return Err(Self::blocked(format!(
+                "{host} ({category}) is a reserved/internal hostname; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
+            )));
+        }
         let port = url.port_or_known_default().unwrap_or(443);
         let addresses: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
             Ok(address) => vec![address],
@@ -484,13 +489,16 @@ impl RuntimeBackend {
                 .map(|socket| socket.ip())
                 .collect(),
         };
-        if addresses.is_empty()
-            || addresses
-                .iter()
-                .any(|address| rustscrapling_http::is_internal_address(*address))
-        {
+        if addresses.is_empty() {
             return Err(Self::blocked(format!(
                 "{host} is a loopback/private/internal address; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
+            )));
+        }
+        if let Some((ip, category)) = addresses.iter().find_map(|address| {
+            rustscrapling_http::internal_address_category(*address).map(|cat| (*address, cat))
+        }) {
+            return Err(Self::blocked(format!(
+                "{host} resolved to {ip} ({category}), which is a loopback/private/internal address; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
             )));
         }
         Ok(())
