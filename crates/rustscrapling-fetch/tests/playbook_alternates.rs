@@ -131,7 +131,12 @@ async fn blocked_primary_falls_back_to_json_alternate_and_learns_per_host() {
     let extracted = decoded.extracted.expect("extracted page");
     assert!(extracted.text.contains("RustScrapling Alternates"));
     assert!(extracted.text.contains("Official JSON endpoint"));
-    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    // Initial request (+ at most 1 reactive homepage-warmup retry) before alternate fallback.
+    let hits_after_first = primary_hits.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&hits_after_first),
+        "expected 1..=2 primary hits before alternate fallback, got {hits_after_first}"
+    );
     assert_eq!(alt_hits.load(Ordering::SeqCst), 1);
 
     // 2nd request with a fresh Fetcher sharing the SQLite learning DB:
@@ -158,7 +163,7 @@ async fn blocked_primary_falls_back_to_json_alternate_and_learns_per_host() {
     );
     assert_eq!(
         primary_hits.load(Ordering::SeqCst),
-        1,
+        hits_after_first,
         "learned alternate must bypass primary"
     );
     assert_eq!(alt_hits.load(Ordering::SeqCst), 2);
