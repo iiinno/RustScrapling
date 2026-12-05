@@ -343,11 +343,60 @@ impl TierStats {
     }
 }
 
+/// Per-host homepage warmup preference derived from observed warmup outcomes
+/// (Issue #131).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmupPreference {
+    /// No learned preference yet; reactively warm up on deep-page block/empty.
+    Unknown,
+    /// Homepage warmup succeeded for this host; proactively warm up before deep-page fetches.
+    PreferWarmup,
+    /// Homepage warmup failed for this host; skip warmup on deep-page block/empty.
+    SkipWarmup,
+}
+
+/// Per-host homepage warmup outcome statistics persisted in [`LearningStore`]
+/// (Issue #131).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WarmupStats {
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+impl WarmupStats {
+    pub fn record(&mut self, success: bool, now_unix_ms: u64) {
+        self.attempts = self.attempts.saturating_add(1);
+        if success {
+            self.successes = self.successes.saturating_add(1);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+        self.updated_at_unix_ms = now_unix_ms;
+    }
+
+    #[inline]
+    pub fn preference(&self) -> WarmupPreference {
+        if self.attempts == 0 {
+            WarmupPreference::Unknown
+        } else if self.successes > 0 && self.successes >= self.failures {
+            WarmupPreference::PreferWarmup
+        } else {
+            WarmupPreference::SkipWarmup
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LearnedExport {
     pub schema_version: u32,
     /// Domain-only tier statistics (never contains URLs, query strings, or page bodies).
     pub domains: BTreeMap<String, BTreeMap<FetchTier, TierStats>>,
+    /// Domain-only homepage warmup statistics (never contains URLs or page bodies).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub warmup_domains: BTreeMap<String, WarmupStats>,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -440,7 +489,14 @@ impl LearningStore {
             CREATE INDEX IF NOT EXISTS idx_request_telemetry_domain_arm
                 ON request_telemetry (domain, arm, recorded_at_unix_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_request_telemetry_recorded_at
-                ON request_telemetry (recorded_at_unix_ms ASC, id ASC);",
+                ON request_telemetry (recorded_at_unix_ms ASC, id ASC);
+            CREATE TABLE IF NOT EXISTS host_warmup_learning (
+                domain TEXT NOT NULL PRIMARY KEY,
+                attempts INTEGER NOT NULL,
+                successes INTEGER NOT NULL,
+                failures INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL
+            );",
         )
         .map_err(|e| format!("initializing learning tables: {e}"))?;
 
@@ -503,6 +559,94 @@ impl LearningStore {
             )
             .map_err(|e| format!("upserting tier_learning: {e}"))?;
         Ok(())
+    }
+
+    /// Persist per-host homepage warmup statistics (Issue #131).
+    pub fn upsert_warmup(&self, domain: &str, stats: &WarmupStats) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO host_warmup_learning
+                 (domain, attempts, successes, failures, updated_at_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(domain) DO UPDATE SET
+                   attempts=excluded.attempts,
+                   successes=excluded.successes,
+                   failures=excluded.failures,
+                   updated_at_unix_ms=excluded.updated_at_unix_ms",
+                params![
+                    domain,
+                    stats.attempts as i64,
+                    stats.successes as i64,
+                    stats.failures as i64,
+                    stats.updated_at_unix_ms as i64,
+                ],
+            )
+            .map_err(|e| format!("upserting host_warmup_learning: {e}"))?;
+        Ok(())
+    }
+
+    /// Load homepage warmup statistics for `domain`, if recorded.
+    pub fn warmup_stats(&self, domain: &str) -> Result<Option<WarmupStats>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT attempts, successes, failures, updated_at_unix_ms
+                 FROM host_warmup_learning
+                 WHERE domain = ?1",
+            )
+            .map_err(|e| format!("preparing warmup_stats: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![domain], |row| {
+                Ok(WarmupStats {
+                    attempts: row.get::<_, i64>(0)?.max(0) as u64,
+                    successes: row.get::<_, i64>(1)?.max(0) as u64,
+                    failures: row.get::<_, i64>(2)?.max(0) as u64,
+                    updated_at_unix_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })
+            .map_err(|e| format!("querying warmup_stats: {e}"))?;
+        match rows.next() {
+            Some(row) => row
+                .map(Some)
+                .map_err(|e| format!("reading warmup_stats row: {e}")),
+            None => Ok(None),
+        }
+    }
+
+    /// Return the learned homepage warmup preference for `domain`.
+    pub fn warmup_preference(&self, domain: &str) -> Result<WarmupPreference, String> {
+        Ok(self
+            .warmup_stats(domain)?
+            .map_or(WarmupPreference::Unknown, |s| s.preference()))
+    }
+
+    /// Load all per-host homepage warmup statistics.
+    pub fn load_all_warmup(&self) -> Result<BTreeMap<String, WarmupStats>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT domain, attempts, successes, failures, updated_at_unix_ms
+                 FROM host_warmup_learning",
+            )
+            .map_err(|e| format!("preparing load_all_warmup: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let domain: String = row.get(0)?;
+                let stats = WarmupStats {
+                    attempts: row.get::<_, i64>(1)?.max(0) as u64,
+                    successes: row.get::<_, i64>(2)?.max(0) as u64,
+                    failures: row.get::<_, i64>(3)?.max(0) as u64,
+                    updated_at_unix_ms: row.get::<_, i64>(4)?.max(0) as u64,
+                };
+                Ok((domain, stats))
+            })
+            .map_err(|e| format!("querying host_warmup_learning: {e}"))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (domain, stats) = row.map_err(|e| format!("reading warmup row: {e}"))?;
+            out.insert(domain, stats);
+        }
+        Ok(out)
     }
 
     /// Record a single per-request telemetry row and rotate oldest rows when
@@ -841,9 +985,11 @@ impl LearningStore {
                 domains.entry(domain).or_default().insert(tier, stats);
             }
         }
+        let warmup_domains = self.load_all_warmup()?;
         Ok(LearnedExport {
             schema_version: 1,
             domains,
+            warmup_domains,
         })
     }
 
@@ -854,6 +1000,10 @@ impl LearningStore {
                 self.upsert(domain, tier, stats)?;
                 count += 1;
             }
+        }
+        for (domain, stats) in &export.warmup_domains {
+            self.upsert_warmup(domain, stats)?;
+            count += 1;
         }
         Ok(count)
     }
@@ -893,10 +1043,12 @@ impl Fetcher {
                 let mut map = self.learned.lock().await;
                 let entry = map.entry(dom.clone()).or_insert_with(|| Learned {
                     tiers: BTreeMap::new(),
+                    warmup: None,
                     expires: now + self.options.learning_ttl,
                 });
                 if entry.expires <= now {
                     entry.tiers.clear();
+                    entry.warmup = None;
                 }
                 entry.expires = now + self.options.learning_ttl;
                 let stats = entry.tiers.entry(tier).or_default();
@@ -1396,6 +1548,7 @@ mod tests {
             .into_bytes(),
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
+            attempts: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         };

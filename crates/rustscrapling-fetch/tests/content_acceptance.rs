@@ -139,6 +139,7 @@ impl BrowserBackend for Browser {
                 body: article(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                attempts: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             })
@@ -332,6 +333,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         body: b"<html><body><p>\x93\xfa\x96\x7b\x8c\xea</p></body></html>".to_vec(),
         tier: FetchTier::Http,
         protocol: None,
+        attempts: Vec::new(),
         clearance: None,
         frames: Vec::new(),
     };

@@ -34,6 +34,7 @@ mod private_file;
 pub mod response;
 pub mod vault;
 pub mod waf;
+mod warmup;
 
 pub use clearance::Clearance;
 pub use frameset::{
@@ -41,7 +42,7 @@ pub use frameset::{
     MAX_FRAME_DEPTH,
 };
 pub use handoff::{HandoffCookie, SessionHandoff};
-pub use learning::{LearnedExport, LearningStore, TierStats};
+pub use learning::{LearnedExport, LearningStore, TierStats, WarmupPreference, WarmupStats};
 pub use limitbreak::{
     ChallengeResolution, CompiledPlaybook, LimitBreakConfig, LimitBreakError, LimitBreakProfile,
     LimitBreakReceipt, LimitBreakRuntime, LimitBreakStatus, PlaybookIndex, ProfileSpec,
@@ -80,6 +81,29 @@ pub enum FetchTier {
     Headed,
 }
 
+/// Kind of attempt recorded in [`FetchResponse::attempts`] (Issue #131).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchAttemptKind {
+    Initial,
+    HomepageWarmup,
+    WarmupRetry,
+    Escalation,
+}
+
+/// Ordered attempt record attached to [`FetchResponse::attempts`].
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FetchAttempt {
+    pub kind: FetchAttemptKind,
+    pub tier: FetchTier,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -88,6 +112,9 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
     pub tier: FetchTier,
     pub protocol: Option<String>,
+    /// Ordered record of fetch and homepage-warmup attempts made for this response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<FetchAttempt>,
     /// Cloudflare clearance the browser tier collected (D-049). The fetcher
     /// keeps it and takes it off the response: it is never serialized or
     /// handed back.
@@ -133,6 +160,7 @@ impl From<HttpResponse> for FetchResponse {
             body: r.body,
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
+            attempts: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         }
@@ -262,6 +290,7 @@ impl Default for FetchOptions {
 #[derive(Clone)]
 struct Learned {
     tiers: BTreeMap<FetchTier, TierStats>,
+    warmup: Option<WarmupStats>,
     expires: Instant,
 }
 impl Learned {
@@ -337,11 +366,24 @@ impl Fetcher {
                 "tier learning is in use; attach the database before fetching".to_string()
             })?;
             let now = Instant::now();
+            let mut warmup_domains = export.warmup_domains;
             for (dom, tiers) in export.domains {
+                let warmup = warmup_domains.remove(&dom);
                 map.insert(
                     dom,
                     Learned {
                         tiers,
+                        warmup,
+                        expires: now + self.options.learning_ttl,
+                    },
+                );
+            }
+            for (dom, warmup) in warmup_domains {
+                map.insert(
+                    dom,
+                    Learned {
+                        tiers: BTreeMap::new(),
+                        warmup: Some(warmup),
                         expires: now + self.options.learning_ttl,
                     },
                 );
@@ -356,6 +398,14 @@ impl Fetcher {
         if let Some(store) = &self.learning_db {
             if let Ok(store) = store.lock() {
                 let _ = store.upsert(domain, tier, stats);
+            }
+        }
+    }
+    /// Persist one domain's homepage warmup statistics. Advisory only.
+    pub(crate) fn persist_warmup(&self, domain: &str, stats: &WarmupStats) {
+        if let Some(store) = &self.learning_db {
+            if let Ok(store) = store.lock() {
+                let _ = store.upsert_warmup(domain, stats);
             }
         }
     }
@@ -379,10 +429,12 @@ impl Fetcher {
                 let mut map = self.learned.lock().await;
                 let entry = map.entry(domain.clone()).or_insert_with(|| Learned {
                     tiers: BTreeMap::new(),
+                    warmup: None,
                     expires: now + self.options.learning_ttl,
                 });
                 if entry.expires <= now {
                     entry.tiers.clear();
+                    entry.warmup = None;
                 }
                 entry.expires = now + self.options.learning_ttl;
                 let stats = entry.tiers.entry(tier).or_default();
@@ -401,6 +453,7 @@ impl Fetcher {
                 let mut map = self.learned.lock().await;
                 let entry = map.entry(domain.clone()).or_insert_with(|| Learned {
                     tiers: BTreeMap::new(),
+                    warmup: None,
                     expires: now + self.options.learning_ttl,
                 });
                 entry.expires = now + self.options.learning_ttl;
@@ -420,12 +473,18 @@ impl Fetcher {
         let map = self.learned.lock().await;
         let domains = map
             .iter()
-            .filter(|(_, v)| v.expires > now)
+            .filter(|(_, v)| v.expires > now && !v.tiers.is_empty())
             .map(|(k, v)| (k.clone(), v.tiers.clone()))
+            .collect();
+        let warmup_domains = map
+            .iter()
+            .filter(|(_, v)| v.expires > now)
+            .filter_map(|(k, v)| v.warmup.clone().map(|w| (k.clone(), w)))
             .collect();
         LearnedExport {
             schema_version: 1,
             domains,
+            warmup_domains,
         }
     }
     pub async fn export_learning_json(&self) -> Result<String, String> {
@@ -437,13 +496,27 @@ impl Fetcher {
         {
             let mut map = self.learned.lock().await;
             for (domain, tiers) in &export.domains {
+                let warmup = export.warmup_domains.get(domain).cloned();
                 map.insert(
                     domain.clone(),
                     Learned {
                         tiers: tiers.clone(),
+                        warmup,
                         expires: now + self.options.learning_ttl,
                     },
                 );
+            }
+            for (domain, warmup) in &export.warmup_domains {
+                map.entry(domain.clone())
+                    .and_modify(|entry| {
+                        entry.warmup = Some(warmup.clone());
+                        entry.expires = now + self.options.learning_ttl;
+                    })
+                    .or_insert_with(|| Learned {
+                        tiers: BTreeMap::new(),
+                        warmup: Some(warmup.clone()),
+                        expires: now + self.options.learning_ttl,
+                    });
             }
         }
         if let Some(store) = &self.learning_db {
@@ -491,6 +564,9 @@ impl Fetcher {
         let host = domain(&request.url)?;
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
         if tier != FetchTier::Auto {
+            if tier == FetchTier::Http {
+                return self.attempt_http_with_warmup(&request, &mut false).await;
+            }
             return self.attempt(&request, tier, &mut false).await;
         }
         let start = match playbook_tier {
@@ -692,6 +768,7 @@ impl Fetcher {
                 body: html.into_bytes(),
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
+                attempts: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             }));
@@ -773,7 +850,13 @@ impl Fetcher {
                 break;
             }
             let started = Instant::now();
-            match self.attempt(&request, choice, &mut cloudflare).await {
+            let attempt_result = if choice == FetchTier::Http {
+                self.attempt_http_with_warmup(&request, &mut cloudflare)
+                    .await
+            } else {
+                self.attempt(&request, choice, &mut cloudflare).await
+            };
+            match attempt_result {
                 Ok(response) => {
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
@@ -1648,6 +1731,7 @@ mod tests {
                     body: b"actual content".to_vec(),
                     tier: FetchTier::Browser,
                     protocol: None,
+                    attempts: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -1680,6 +1764,7 @@ mod tests {
                     body,
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    attempts: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })
@@ -1717,6 +1802,7 @@ mod tests {
             body: shell(),
             tier: FetchTier::Http,
             protocol: None,
+            attempts: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         };
@@ -1742,6 +1828,7 @@ mod tests {
             body: article(),
             tier: FetchTier::Http,
             protocol: None,
+            attempts: Vec::new(),
             clearance: None,
             frames: Vec::new(),
         };
@@ -2098,6 +2185,7 @@ mod tests {
                     body: article(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    attempts: Vec::new(),
                     clearance: None,
                     frames: Vec::new(),
                 })

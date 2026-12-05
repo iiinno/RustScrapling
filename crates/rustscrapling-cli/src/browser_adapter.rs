@@ -917,6 +917,7 @@ impl BrowserBackend for CdpBackend {
                     FetchTier::Browser
                 },
                 protocol: Some("CDP".into()),
+                attempts: Vec::new(),
             })
         })
     }
