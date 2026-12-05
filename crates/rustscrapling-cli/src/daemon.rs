@@ -280,6 +280,7 @@ async fn serve(
         None,
         None,
         rustscrapling_browser::PageWait::default(),
+        rustscrapling_browser::chrome_no_sandbox_from_env(),
         rustscrapling_browser::PreExtractOptions::default(),
         lb.clone(),
     );
