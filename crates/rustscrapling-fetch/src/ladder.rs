@@ -1,0 +1,507 @@
+//! Two-engine [`BrowserLadder`] fallback routing and protocol fallback notes.
+
+use crate::content::content_defect;
+use crate::types::{
+    BrowserBackend, BrowserFuture, FetchError, FetchErrorKind, FetchResponse, FetchTier,
+};
+use crate::waf::{classify_waf, WafVendor};
+use crate::{domain, is_challenge, visible_text_len, MIN_USEFUL_TEXT};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Why a [`BrowserLadder`] left its first browser.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    /// The page was an interstitial, a 403/429 refusal, or a CAPTCHA.
+    Blocked,
+    /// The document rendered less than a usable article (JavaScript shell).
+    ThinContent,
+    /// The primary browser did not answer within its budget.
+    Timeout,
+    /// Any other browser or transport failure.
+    Error,
+    /// The primary browser could not be started at all.
+    Unavailable,
+}
+
+impl FallbackReason {
+    /// The word this reason carries in a `protocol` note.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::ThinContent => "thin_content",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// The engine switch a [`BrowserLadder`] recorded on a response.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FallbackNote {
+    /// Engine that produced the returned page.
+    pub browser: String,
+    pub reason: FallbackReason,
+    /// Status the primary engine reported, when it produced a page at all.
+    pub primary_status: Option<u16>,
+}
+
+/// Marker that separates the fallback note from the transport name in
+/// [`FetchResponse::protocol`]. The response shape is shared with callers that
+/// build it literally, so the note travels in the existing transport field
+/// rather than a new member nobody can see.
+pub const FALLBACK_PROTOCOL_KEY: &str = "fallback=";
+
+/// Shown when a browser tier is asked for and no browser was found.
+pub(crate) const NO_BROWSER_HINT: &str =
+    "run `rustscrapling install obscura`, or pass --obscura-path, --chrome-path or --cdp-url";
+
+impl FallbackNote {
+    /// Read the note back out of a response's `protocol` value.
+    pub fn from_protocol(protocol: &str) -> Option<Self> {
+        let mut browser = None;
+        let mut reason = None;
+        let mut primary_status = None;
+        for part in protocol.split("; ") {
+            let Some((key, value)) = part.split_once('=') else {
+                continue;
+            };
+            match key {
+                "fallback" => browser = Some(value.to_owned()),
+                "reason" => {
+                    reason = Some(match value {
+                        "blocked" => FallbackReason::Blocked,
+                        "thin_content" => FallbackReason::ThinContent,
+                        "timeout" => FallbackReason::Timeout,
+                        "unavailable" => FallbackReason::Unavailable,
+                        _ => FallbackReason::Error,
+                    })
+                }
+                "status" => primary_status = value.parse::<u16>().ok(),
+                _ => {}
+            }
+        }
+        Some(Self {
+            browser: browser?,
+            reason: reason?,
+            primary_status,
+        })
+    }
+
+    /// Render this note into a `protocol` value, keeping the transport name in
+    /// `base` (e.g. `CDP`) when there is one. Callers that own the browser
+    /// themselves — the MCP executor — record a switch in the same field the
+    /// CLI receipt prints.
+    pub fn to_protocol(&self, base: Option<&str>) -> String {
+        self.render(base)
+    }
+
+    fn render(&self, base: Option<&str>) -> String {
+        let mut value = match base {
+            Some(base) if !base.is_empty() => base.to_owned(),
+            _ => "CDP".to_owned(),
+        };
+        value.push_str("; fallback=");
+        value.push_str(&self.browser);
+        value.push_str("; reason=");
+        value.push_str(self.reason.label());
+        if let Some(status) = self.primary_status {
+            value.push_str("; status=");
+            value.push_str(&status.to_string());
+        }
+        value
+    }
+}
+
+/// The recorded engine switch of a response, when a ladder served it.
+pub fn fallback_note(response: &FetchResponse) -> Option<FallbackNote> {
+    let protocol = response.protocol.as_deref()?;
+    FallbackNote::from_protocol(protocol)
+}
+
+/// Whether a captured page is worth a second engine, and why.
+///
+/// This is the rule [`BrowserLadder`] applies, exposed for callers that own the
+/// browser session themselves (the MCP executor navigates one long-lived page
+/// and cannot hand the ladder a [`BrowserBackend`]). Any recognized WAF
+/// challenge/block escalates as [`FallbackReason::Blocked`] (D-041, D-061);
+/// a bare 403 without WAF markers stays on the primary.
+pub fn ladder_page_reason(status: u16, body: &[u8]) -> Option<FallbackReason> {
+    classify_waf(status, &[], body)
+        .filter(|vendor| vendor.browser_bypassable())
+        .map(|_| FallbackReason::Blocked)
+}
+
+/// Whether a response is a Cloudflare challenge: the interstitial's own
+/// markers, or Cloudflare's `cf-mitigated: challenge` header (D-041).
+pub fn cloudflare_challenge(headers: &[(String, String)], body: &[u8]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge")
+    }) || is_challenge(body)
+}
+
+/// Whether the second engine's page should replace the primary's: it is a
+/// usable page, it got past a refusal the primary's page still shows, or it
+/// carries more of the document than the primary's did. A cleared challenge
+/// wins even when the page behind it is short: the interstitial often has
+/// more text than that page, and keeping it returned the challenge's 403
+/// (D-045).
+pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bool {
+    if post_render_failed(fallback.0, fallback.1) {
+        return false;
+    }
+    usable_page(fallback.0, fallback.1)
+        || (blocked_page(primary.0, primary.1) && !blocked_page(fallback.0, fallback.1))
+        || (post_render_failed(primary.0, primary.1)
+            && (200..300).contains(&fallback.0)
+            && !blocked_page(fallback.0, fallback.1))
+        || visible_text_len(fallback.1).unwrap_or_default()
+            > visible_text_len(primary.1).unwrap_or_default()
+}
+
+/// Two browsers in priority order, used as a single [`BrowserBackend`].
+///
+/// The primary is asked first. The secondary is the Chrome WAF engine (D-041,
+/// D-061): it is asked once when the primary answers with a recognized WAF
+/// challenge/block or cannot start, and its result is kept when it is at least
+/// as usable. A host seen behind a WAF vendor is remembered, and its later
+/// pages go to the secondary directly with that vendor's strategy. The switch
+/// is recorded on the response `protocol` ([`FALLBACK_PROTOCOL_KEY`]) so a
+/// caller can tell that the configured default browser did not produce the
+/// page. When the secondary is absent from the deployment, nothing changes: the
+/// primary's typed error is returned as it was.
+pub struct BrowserLadder {
+    primary: Arc<dyn BrowserBackend>,
+    secondary: Arc<dyn BrowserBackend>,
+    primary_name: String,
+    secondary_name: String,
+    /// Hosts seen behind a WAF vendor, with the detected vendor and last-seen instant.
+    waf_hosts: std::sync::Mutex<HashMap<String, (WafVendor, Instant)>>,
+}
+
+/// How long a host stays on the Chrome WAF engine after its last challenge.
+const WAF_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Bound on remembered WAF hosts; the oldest is forgotten first.
+const MAX_WAF_HOSTS: usize = 4096;
+
+impl BrowserLadder {
+    /// Wrap a primary and a fallback backend under the labels used in the note.
+    pub fn with_fallback(
+        primary: Arc<dyn BrowserBackend>,
+        primary_name: &str,
+        secondary: Arc<dyn BrowserBackend>,
+        secondary_name: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            primary,
+            secondary,
+            primary_name: primary_name.to_owned(),
+            secondary_name: secondary_name.to_owned(),
+            waf_hosts: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn remember_waf(&self, url: &str, vendor: WafVendor) {
+        let Ok(host) = domain(url) else {
+            return;
+        };
+        let mut hosts = self
+            .waf_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        hosts.retain(|_, (_, seen)| now.duration_since(*seen) < WAF_HOST_TTL);
+        if hosts.len() >= MAX_WAF_HOSTS && !hosts.contains_key(&host) {
+            if let Some(oldest) = hosts
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(host, _)| host.clone())
+            {
+                hosts.remove(&oldest);
+            }
+        }
+        hosts.insert(host, (vendor, now));
+    }
+
+    fn known_waf(&self, url: &str) -> Option<WafVendor> {
+        let Ok(host) = domain(url) else {
+            return None;
+        };
+        self.waf_hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&host)
+            .and_then(|(vendor, seen)| (seen.elapsed() < WAF_HOST_TTL).then_some(*vendor))
+    }
+
+    /// Fetch on the Chrome WAF engine. If it cannot start, the primary still
+    /// answers, so a deployment without Chrome keeps working as before.
+    async fn fetch_on_secondary(
+        &self,
+        url: &str,
+        headed: bool,
+        vendor: WafVendor,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<FetchResponse, FetchError> {
+        let secondary_res = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary
+                    .fetch_waf_with_timeout(url, headed, vendor, rem)
+                    .await
+            }
+            None => self.secondary.fetch_waf(url, headed, vendor).await,
+        };
+        match secondary_res {
+            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => match deadline {
+                Some(d) => {
+                    let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                    self.primary.fetch_with_timeout(url, headed, rem).await
+                }
+                None => self.primary.fetch(url, headed).await,
+            },
+            Ok(mut page) => {
+                // The configured default browser did not produce this page.
+                let note = self.switch_note(FallbackReason::Blocked, None);
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_ladder(
+        &self,
+        url: &str,
+        headed: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<FetchResponse, FetchError> {
+        if let Some(vendor) = self.known_waf(url) {
+            return self.fetch_on_secondary(url, headed, vendor, deadline).await;
+        }
+        let primary = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.primary.fetch_with_timeout(url, headed, rem).await
+            }
+            None => self.primary.fetch(url, headed).await,
+        };
+        let (reason, detected_waf) = match &primary {
+            Ok(response) => match ladder_defect(response) {
+                Some((reason, vendor)) => (reason, vendor),
+                None => return primary,
+            },
+            Err(error) => match ladder_error_reason(error) {
+                Some(reason) => (reason, error.waf_vendor),
+                None => return primary,
+            },
+        };
+        if let Some(vendor) = detected_waf {
+            if reason == FallbackReason::Blocked {
+                self.remember_waf(url, vendor);
+            }
+        }
+        let primary_status = match &primary {
+            Ok(response) => response.status.into(),
+            Err(error) => error.status,
+        };
+        let secondary = match (deadline, detected_waf) {
+            (Some(d), Some(vendor)) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary
+                    .fetch_waf_with_timeout(url, headed, vendor, rem)
+                    .await
+            }
+            (Some(d), None) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary.fetch_with_timeout(url, headed, rem).await
+            }
+            (None, Some(vendor)) => self.secondary.fetch_waf(url, headed, vendor).await,
+            (None, None) => self.secondary.fetch(url, headed).await,
+        };
+        let note = self.switch_note(reason, primary_status);
+        match (primary, secondary) {
+            // Both answered: keep the fallback when it is usable or simply
+            // carries more of the document than the challenged page did.
+            (Ok(primary), Ok(mut page)) => {
+                let improved = ladder_page_improves(
+                    (page.status, &page.body),
+                    (primary.status, &primary.body),
+                );
+                if !improved {
+                    return Ok(primary);
+                }
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            // The fallback failed: the primary's answer is still better
+            // than an error, and it keeps its challenge status for callers.
+            (Ok(primary), Err(_)) => Ok(primary),
+            // Only the fallback answered: return its page, marked.
+            (Err(_), Ok(mut page)) => {
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            // Neither engine produced a page: report the fallback's typed
+            // error, naming the primary failure so the log is not silent.
+            (Err(primary_error), Err(mut error)) => {
+                let described = self.describe_primary(reason);
+                error.message = format!(
+                    "{} [{}; primary: {}]",
+                    error.message, described, primary_error.message
+                );
+                if error.status.is_none() {
+                    error.status = primary_error.status;
+                }
+                if error.waf_vendor.is_none() {
+                    error.waf_vendor = primary_error.waf_vendor;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn switch_note(&self, reason: FallbackReason, status: Option<u16>) -> FallbackNote {
+        FallbackNote {
+            browser: self.secondary_name.clone(),
+            reason,
+            primary_status: status,
+        }
+    }
+
+    fn describe_primary(&self, reason: FallbackReason) -> String {
+        format!(
+            "{} after {} {}",
+            self.secondary_name,
+            self.primary_name,
+            reason.label()
+        )
+    }
+}
+
+impl BrowserBackend for BrowserLadder {
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        self.fetch_waf(url, headed, WafVendor::Cloudflare)
+    }
+
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch_waf_with_timeout(url, headed, WafVendor::Cloudflare, timeout)
+    }
+
+    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.remember_waf(url, vendor);
+            self.fetch_on_secondary(url, headed, vendor, None).await
+        })
+    }
+
+    fn fetch_waf_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        vendor: WafVendor,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.remember_waf(url, vendor);
+            let deadline = tokio::time::Instant::now() + timeout;
+            self.fetch_on_secondary(url, headed, vendor, Some(deadline))
+                .await
+        })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_ladder(url, headed, None).await })
+    }
+
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            self.fetch_ladder(url, headed, Some(deadline)).await
+        })
+    }
+}
+
+/// Whether a 2xx browser page failed post-render validation (`Empty` or
+/// `RenderFailed`, Issue #145).
+fn post_render_failed(status: u16, body: &[u8]) -> bool {
+    (200..300).contains(&status)
+        && matches!(
+            content_defect(status, &[], body, FetchTier::Browser, "").map(|e| e.kind),
+            Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
+        )
+}
+
+/// The defect that makes a primary browser result worth a second engine: any
+/// recognized WAF vendor challenge/block eligible for Chrome escalation (D-041,
+/// D-061), or a post-render validation failure (`Empty` / `RenderFailed`,
+/// Issue #145).
+fn ladder_defect(response: &FetchResponse) -> Option<(FallbackReason, Option<WafVendor>)> {
+    if let Some(vendor) = classify_waf(response.status, &response.headers, &response.body)
+        .filter(|vendor| vendor.browser_bypassable())
+    {
+        return Some((FallbackReason::Blocked, Some(vendor)));
+    }
+    if (200..300).contains(&response.status) {
+        if let Some(defect) = content_defect(
+            response.status,
+            &response.headers,
+            &response.body,
+            response.tier,
+            &response.final_url,
+        ) {
+            match defect.kind {
+                FetchErrorKind::Empty => return Some((FallbackReason::ThinContent, None)),
+                FetchErrorKind::RenderFailed => return Some((FallbackReason::Error, None)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// A page a caller can work with: not a refusal, not a post-render failure,
+/// and not a JavaScript shell.
+fn usable_page(status: u16, body: &[u8]) -> bool {
+    !blocked_page(status, body)
+        && !post_render_failed(status, body)
+        && visible_text_len(body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
+}
+
+/// A refusal: a 403/429 status, a challenge document, or a recognized WAF block.
+pub(crate) fn blocked_page(status: u16, body: &[u8]) -> bool {
+    status == 403
+        || status == 429
+        || is_challenge(body)
+        || classify_waf(status, &[], body).is_some()
+}
+
+/// A primary failure worth the second engine: an engine that cannot start, a
+/// browser-bypassable WAF block (#149), or a post-render validation failure
+/// (`Empty` / `RenderFailed`, Issue #145). A timeout, non-bypassable WAF block,
+/// or generic navigation error stays the primary's answer (D-041, D-044).
+fn ladder_error_reason(error: &FetchError) -> Option<FallbackReason> {
+    match error.kind {
+        FetchErrorKind::BrowserUnavailable => Some(FallbackReason::Unavailable),
+        FetchErrorKind::Blocked if error.waf_vendor.is_some_and(WafVendor::browser_bypassable) => {
+            Some(FallbackReason::Blocked)
+        }
+        FetchErrorKind::Empty => Some(FallbackReason::ThinContent),
+        FetchErrorKind::RenderFailed => Some(FallbackReason::Error),
+        _ => None,
+    }
+}

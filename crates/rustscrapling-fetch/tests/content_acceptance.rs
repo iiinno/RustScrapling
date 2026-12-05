@@ -381,19 +381,11 @@ impl BrowserBackend for FailingBrowser {
     fn fetch<'a>(&'a self, _url: &'a str, _headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(rustscrapling_fetch::FetchError {
-                kind: FetchErrorKind::Browser,
-                message:
-                    "Could not initialize CDP browser: Chrome exited before opening a CDP port"
-                        .into(),
-                hint: "check the browser".into(),
-                status: None,
-                final_url: None,
-                attempts: Vec::new(),
-                waf_vendor: None,
-                retry_after_s: None,
-                deadline: None,
-            })
+            Err(rustscrapling_fetch::FetchError::new(
+                FetchErrorKind::Browser,
+                "Could not initialize CDP browser: Chrome exited before opening a CDP port",
+                "check the browser",
+            ))
         })
     }
 }
