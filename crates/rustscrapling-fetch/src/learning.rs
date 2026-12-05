@@ -1393,6 +1393,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
             clearance: None,
+            attempts: Vec::new(),
         };
         let preserved_ok = fetcher
             .observe_fetch_result(
@@ -1413,6 +1414,7 @@ mod tests {
             hint: "retry".into(),
             status: Some(403),
             waf_vendor: None,
+            deadline: None,
         };
         let preserved_err = fetcher
             .observe_fetch_result(

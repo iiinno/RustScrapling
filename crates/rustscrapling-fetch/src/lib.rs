@@ -52,6 +52,48 @@ pub use response::{
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{classify_waf, WafVendor};
 
+/// Deadline label emitted on timeout errors when browser navigation or
+/// post-load selector wait expires (#147).
+pub const DEADLINE_NAVIGATION: &str = "navigation";
+/// Deadline label emitted on timeout errors when the HTTP tier's share of an
+/// `auto` fetch (or a direct HTTP request) expires (#147).
+pub const DEADLINE_TIER_HTTP: &str = "tier_http";
+/// Deadline label emitted on timeout errors when the overall command/fetch
+/// deadline expires (#147).
+pub const DEADLINE_OVERALL: &str = "overall";
+/// Maximum share of the overall budget given to the HTTP tier in `auto` mode
+/// when a browser fallback is available (#147).
+pub const AUTO_HTTP_TIER_CAP: Duration = Duration::from_secs(15);
+
+/// Compute the HTTP tier's bounded timeout budget in `auto` mode (#147).
+///
+/// When a browser backend is available, HTTP receives at most 1/3 of the
+/// overall budget, capped at [`AUTO_HTTP_TIER_CAP`] (15 s), so a hung HTTP
+/// server cannot consume the entire deadline before the browser tier runs.
+/// When no browser is available, HTTP gets the full overall budget.
+pub fn auto_http_tier_budget(overall: Duration, has_browser: bool) -> Duration {
+    if !has_browser {
+        return overall;
+    }
+    let share = overall / 3;
+    let bounded = share.min(AUTO_HTTP_TIER_CAP);
+    if bounded.is_zero() && !overall.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        bounded
+    }
+}
+
+/// Record of one tier attempt during an acquisition (#147).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TierAttempt {
+    pub tier: FetchTier,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a>;
@@ -61,6 +103,29 @@ pub trait BrowserBackend: Send + Sync {
     /// challenge (D-041); a single engine fetches it as any other page.
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         self.fetch(url, headed)
+    }
+
+    /// Fetch with an explicit remaining budget from the unified overall
+    /// deadline (#147). Backends that do not override this fall back to
+    /// [`Self::fetch`].
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        _timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch(url, headed)
+    }
+
+    /// Fetch a Cloudflare-challenged page with an explicit remaining budget
+    /// from the unified overall deadline (#147).
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        _timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch_cloudflare(url, headed)
     }
 }
 
@@ -86,6 +151,9 @@ pub struct FetchResponse {
     /// handed back.
     #[serde(skip)]
     pub clearance: Option<Clearance>,
+    /// Ordered trace of tier attempts made to produce this response (#147).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<TierAttempt>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -124,6 +192,7 @@ impl From<HttpResponse> for FetchResponse {
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
             clearance: None,
+            attempts: Vec::new(),
         }
     }
 }
@@ -173,6 +242,16 @@ pub struct FetchError {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf_vendor: Option<WafVendor>,
+    /// Which deadline expired on timeout errors: `"navigation"`, `"tier_http"`,
+    /// or `"overall"` (#147).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+}
+impl FetchError {
+    pub fn with_deadline(mut self, deadline: impl Into<String>) -> Self {
+        self.deadline = Some(deadline.into());
+        self
+    }
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -208,6 +287,7 @@ impl From<HttpError> for FetchError {
             .into(),
             status: err.status,
             waf_vendor: None,
+            deadline: (kind == FetchErrorKind::Timeout).then(|| DEADLINE_TIER_HTTP.to_owned()),
         }
     }
 }
@@ -216,6 +296,9 @@ pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
     pub max_speculative_hedges: usize,
+    /// Overall deadline budget for a single `fetch` call (#147). When `None`,
+    /// defaults to the underlying `HttpClient`'s configured timeout.
+    pub timeout: Option<Duration>,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -223,6 +306,7 @@ impl Default for FetchOptions {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
             max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
+            timeout: None,
         }
     }
 }
@@ -450,6 +534,12 @@ impl Fetcher {
         self.import_learning(&parsed).await;
         Ok(count)
     }
+    pub(crate) fn overall_budget(&self) -> Duration {
+        self.options
+            .timeout
+            .unwrap_or_else(|| self.http.options().timeout)
+    }
+
     pub async fn fetch(
         &self,
         mut request: HttpRequest,
@@ -458,7 +548,17 @@ impl Fetcher {
         let host = domain(&request.url)?;
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
         if tier != FetchTier::Auto {
-            return self.attempt(&request, tier, &mut false).await;
+            let budget = self.overall_budget();
+            let deadline = tokio::time::Instant::now() + budget;
+            return match tokio::time::timeout_at(
+                deadline,
+                self.attempt_within(&request, tier, &mut false, Some(deadline)),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(overall_timeout_error(budget)),
+            };
         }
         let start = match playbook_tier {
             Some(preferred) if preferred != FetchTier::Auto => preferred,
@@ -600,6 +700,7 @@ impl Fetcher {
             hint: "Check configured LimitBreak proxies".into(),
             status: None,
             waf_vendor: None,
+            deadline: None,
         }))
     }
 
@@ -630,6 +731,7 @@ impl Fetcher {
             hint: "Check the LimitBreak challenge_hook plugin".into(),
             status: None,
             waf_vendor: None,
+            deadline: None,
         })?
         .map_err(FetchError::from)?;
         let Some(resolution) = resolution else {
@@ -655,6 +757,7 @@ impl Fetcher {
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 clearance: None,
+                attempts: Vec::new(),
             }));
         }
         Ok(None)
@@ -696,8 +799,11 @@ impl Fetcher {
             FetchTier::Headed => &[FetchTier::Headed][..],
             FetchTier::Auto => unreachable!(),
         };
+        let overall_budget = self.overall_budget();
+        let overall_deadline = tokio::time::Instant::now() + overall_budget;
         let mut first_error = None;
         let mut later_errors: Vec<String> = Vec::new();
+        let mut attempts: Vec<TierAttempt> = Vec::new();
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         if initial == FetchTier::Http {
             if let Some(outcome) = self
@@ -708,6 +814,8 @@ impl Fetcher {
                     &mut later_errors,
                     &mut best_thin,
                     force_hedge,
+                    overall_budget,
+                    overall_deadline,
                 )
                 .await
             {
@@ -730,16 +838,64 @@ impl Fetcher {
             if choice == FetchTier::Headed && (!cloudflare || best_thin.is_some()) {
                 break;
             }
+            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let err = overall_timeout_error(overall_budget);
+                if let Some((_, mut response, tier, ms)) = best_thin {
+                    self.record_outcome(&request.url, tier, true, ms).await;
+                    response.attempts = attempts;
+                    return Ok(response);
+                }
+                return Err(err);
+            }
             let started = Instant::now();
-            match self.attempt(&request, choice, &mut cloudflare).await {
-                Ok(response) => {
+            let tier_result = if choice == FetchTier::Http {
+                let http_budget =
+                    auto_http_tier_budget(overall_budget, self.browser.is_some()).min(remaining);
+                let tier_deadline = tokio::time::Instant::now() + http_budget;
+                match tokio::time::timeout_at(
+                    tier_deadline,
+                    self.attempt_within(&request, choice, &mut cloudflare, Some(tier_deadline)),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(FetchError {
+                        kind: FetchErrorKind::Timeout,
+                        message: format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
+                        hint: "increase --timeout".into(),
+                        status: None,
+                        waf_vendor: None,
+                        deadline: Some(DEADLINE_TIER_HTTP.to_owned()),
+                    }),
+                }
+            } else {
+                match tokio::time::timeout_at(
+                    overall_deadline,
+                    self.attempt_within(&request, choice, &mut cloudflare, Some(overall_deadline)),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(overall_timeout_error(overall_budget)),
+                }
+            };
+            match tier_result {
+                Ok(mut response) => {
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
                     if request.method == "HEAD" {
+                        let ms = started.elapsed().as_millis() as u64;
+                        attempts.push(TierAttempt {
+                            tier: choice,
+                            outcome: "ok".into(),
+                            deadline: None,
+                            elapsed_ms: ms,
+                        });
                         if (200..300).contains(&response.status) {
-                            let ms = started.elapsed().as_millis() as u64;
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
+                        response.attempts = attempts;
                         return Ok(response);
                     }
                     let Some(error) = content_defect(
@@ -764,6 +920,12 @@ impl Fetcher {
                                 &response.body,
                             ))
                         {
+                            attempts.push(TierAttempt {
+                                tier: choice,
+                                outcome: "thin".into(),
+                                deadline: None,
+                                elapsed_ms: ms,
+                            });
                             let visible = content.unwrap_or_default();
                             if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
                                 best_thin = Some((visible, response, choice, ms));
@@ -772,10 +934,17 @@ impl Fetcher {
                         }
                         if thin {
                             let visible = content.unwrap_or_default();
-                            if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
+                            if let Some((seen, mut earlier, tier, earlier_ms)) = best_thin.take() {
                                 if seen > visible {
+                                    attempts.push(TierAttempt {
+                                        tier: choice,
+                                        outcome: "thin".into(),
+                                        deadline: None,
+                                        elapsed_ms: ms,
+                                    });
                                     self.record_outcome(&request.url, tier, true, earlier_ms)
                                         .await;
+                                    earlier.attempts = attempts;
                                     return Ok(earlier);
                                 }
                             }
@@ -786,9 +955,16 @@ impl Fetcher {
                                     .await;
                             }
                         }
+                        attempts.push(TierAttempt {
+                            tier: choice,
+                            outcome: "ok".into(),
+                            deadline: None,
+                            elapsed_ms: ms,
+                        });
                         if (200..300).contains(&response.status) {
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
+                        response.attempts = attempts;
                         return Ok(response);
                     };
                     // A definitive non-2xx answer is not a success, but it is
@@ -797,34 +973,60 @@ impl Fetcher {
                     if !(200..300).contains(&response.status)
                         && error.kind != FetchErrorKind::Blocked
                     {
-                        return Ok(best_thin.map_or(response, |(_, thin, ..)| thin));
+                        let mut chosen = best_thin.map_or(response, |(_, thin, ..)| thin);
+                        chosen.attempts = attempts;
+                        return Ok(chosen);
                     }
                     // A refusal stays a failure, but the next tier may still
                     // serve the page. `detect_blocks=false` keeps the old
                     // "return the refusal without escalating" contract.
                     if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
+                        response.attempts = attempts;
                         return Ok(response);
                     }
                     if !escalatable(&error, self.options.detect_blocks) {
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(error);
+                        return best_thin
+                            .map(|(_, mut thin, ..)| {
+                                thin.attempts = attempts;
+                                thin
+                            })
+                            .ok_or(error);
                     }
                     let ms = started.elapsed().as_millis() as u64;
+                    attempts.push(TierAttempt {
+                        tier: choice,
+                        outcome: error.kind.as_str().into(),
+                        deadline: error.deadline.clone(),
+                        elapsed_ms: ms,
+                    });
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, error);
                 }
                 Err(err) => {
-                    if !escalatable(&err, self.options.detect_blocks) {
-                        return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
-                    }
                     let ms = started.elapsed().as_millis() as u64;
+                    attempts.push(TierAttempt {
+                        tier: choice,
+                        outcome: err.kind.as_str().into(),
+                        deadline: err.deadline.clone(),
+                        elapsed_ms: ms,
+                    });
+                    if !escalatable(&err, self.options.detect_blocks) {
+                        return best_thin
+                            .map(|(_, mut thin, ..)| {
+                                thin.attempts = attempts;
+                                thin
+                            })
+                            .ok_or(err);
+                    }
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, err);
                 }
             }
         }
-        if let Some((_, response, tier, ms)) = best_thin {
+        if let Some((_, mut response, tier, ms)) = best_thin {
             // No later tier produced more; the thin page is still the answer.
             self.record_outcome(&request.url, tier, true, ms).await;
+            response.attempts = attempts;
             return Ok(response);
         }
         if let Some(error) = first_error.as_mut() {
@@ -838,6 +1040,7 @@ impl Fetcher {
             hint: NO_BROWSER_HINT.into(),
             status: None,
             waf_vendor: None,
+            deadline: None,
         }))
     }
     /// The page over HTTP with a kept Cloudflare clearance, when one applies
@@ -895,11 +1098,12 @@ impl Fetcher {
     /// set, the browser is asked through [`BrowserBackend::fetch_cloudflare`];
     /// when this tier's own answer is a Cloudflare challenge, it is set for the
     /// tiers after it.
-    async fn attempt(
+    async fn attempt_within(
         &self,
         req: &HttpRequest,
         tier: FetchTier,
         cloudflare: &mut bool,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
             FetchTier::Http => self.http_request(req).await,
@@ -911,6 +1115,7 @@ impl Fetcher {
                         hint: "use HTTP for POST or PUT".into(),
                         status: None,
                         waf_vendor: None,
+                        deadline: None,
                     });
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
@@ -919,12 +1124,24 @@ impl Fetcher {
                     hint: NO_BROWSER_HINT.into(),
                     status: None,
                     waf_vendor: None,
+                    deadline: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
-                let mut result = if *cloudflare {
-                    browser.fetch_cloudflare(&req.url, headed).await?
-                } else {
-                    browser.fetch(&req.url, headed).await?
+                let remaining =
+                    deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+                let mut result = match (remaining, *cloudflare) {
+                    (Some(timeout), true) => {
+                        browser
+                            .fetch_cloudflare_with_timeout(&req.url, headed, timeout)
+                            .await?
+                    }
+                    (Some(timeout), false) => {
+                        browser
+                            .fetch_with_timeout(&req.url, headed, timeout)
+                            .await?
+                    }
+                    (None, true) => browser.fetch_cloudflare(&req.url, headed).await?,
+                    (None, false) => browser.fetch(&req.url, headed).await?,
                 };
                 result.tier = tier;
                 Ok(result)
@@ -971,6 +1188,17 @@ impl Fetcher {
 
 mod hedge;
 pub use hedge::DEFAULT_MAX_SPECULATIVE_HEDGES;
+
+pub(crate) fn overall_timeout_error(budget: Duration) -> FetchError {
+    FetchError {
+        kind: FetchErrorKind::Timeout,
+        message: format!("fetch did not finish within {}ms", budget.as_millis()),
+        hint: "increase --timeout".into(),
+        status: None,
+        waf_vendor: None,
+        deadline: Some(DEADLINE_OVERALL.to_owned()),
+    }
+}
 
 /// Keep the first failure as the typed answer and describe the later ones.
 fn note_failure(
@@ -1238,11 +1466,25 @@ impl BrowserLadder {
         &self,
         url: &str,
         headed: bool,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
-        match self.secondary.fetch_cloudflare(url, headed).await {
-            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => {
-                self.primary.fetch(url, headed).await
+        let secondary_res = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary
+                    .fetch_cloudflare_with_timeout(url, headed, rem)
+                    .await
             }
+            None => self.secondary.fetch_cloudflare(url, headed).await,
+        };
+        match secondary_res {
+            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => match deadline {
+                Some(d) => {
+                    let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                    self.primary.fetch_with_timeout(url, headed, rem).await
+                }
+                None => self.primary.fetch(url, headed).await,
+            },
             Ok(mut page) => {
                 // The configured default browser did not produce this page.
                 let note = self.switch_note(FallbackReason::Blocked, None);
@@ -1250,6 +1492,82 @@ impl BrowserLadder {
                 Ok(page)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_ladder(
+        &self,
+        url: &str,
+        headed: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<FetchResponse, FetchError> {
+        if self.known_cloudflare(url) {
+            return self.fetch_on_secondary(url, headed, deadline).await;
+        }
+        let primary = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.primary.fetch_with_timeout(url, headed, rem).await
+            }
+            None => self.primary.fetch(url, headed).await,
+        };
+        let reason = match &primary {
+            Ok(response) => ladder_defect(response),
+            Err(error) => ladder_error_reason(error.kind),
+        };
+        let Some(reason) = reason else {
+            return primary;
+        };
+        if reason == FallbackReason::Blocked {
+            self.remember_cloudflare(url);
+        }
+        let primary_status = match &primary {
+            Ok(response) => response.status.into(),
+            Err(error) => error.status,
+        };
+        let secondary = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary.fetch_with_timeout(url, headed, rem).await
+            }
+            None => self.secondary.fetch(url, headed).await,
+        };
+        let note = self.switch_note(reason, primary_status);
+        match (primary, secondary) {
+            // Both answered: keep the fallback when it is usable or simply
+            // carries more of the document than the challenged page did.
+            (Ok(primary), Ok(mut page)) => {
+                let improved = ladder_page_improves(
+                    (page.status, &page.body),
+                    (primary.status, &primary.body),
+                );
+                if !improved {
+                    return Ok(primary);
+                }
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            // The fallback failed: the primary's answer is still better
+            // than an error, and it keeps its challenge status for callers.
+            (Ok(primary), Err(_)) => Ok(primary),
+            // Only the fallback answered: return its page, marked.
+            (Err(_), Ok(mut page)) => {
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            // Neither engine produced a page: report the fallback's typed
+            // error, naming the primary failure so the log is not silent.
+            (Err(primary_error), Err(mut error)) => {
+                let described = self.describe_primary(reason);
+                error.message = format!(
+                    "{} [{}; primary: {}]",
+                    error.message, described, primary_error.message
+                );
+                if error.status.is_none() {
+                    error.status = primary_error.status;
+                }
+                Err(error)
+            }
         }
     }
 
@@ -1275,68 +1593,36 @@ impl BrowserBackend for BrowserLadder {
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.remember_cloudflare(url);
-            self.fetch_on_secondary(url, headed).await
+            self.fetch_on_secondary(url, headed, None).await
+        })
+    }
+
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.remember_cloudflare(url);
+            let deadline = tokio::time::Instant::now() + timeout;
+            self.fetch_on_secondary(url, headed, Some(deadline)).await
         })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_ladder(url, headed, None).await })
+    }
+
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
         Box::pin(async move {
-            if self.known_cloudflare(url) {
-                return self.fetch_on_secondary(url, headed).await;
-            }
-            let primary = self.primary.fetch(url, headed).await;
-            let reason = match &primary {
-                Ok(response) => ladder_defect(response),
-                Err(error) => ladder_error_reason(error.kind),
-            };
-            let Some(reason) = reason else {
-                return primary;
-            };
-            if reason == FallbackReason::Blocked {
-                self.remember_cloudflare(url);
-            }
-            let primary_status = match &primary {
-                Ok(response) => response.status.into(),
-                Err(error) => error.status,
-            };
-            let secondary = self.secondary.fetch(url, headed).await;
-            let note = self.switch_note(reason, primary_status);
-            match (primary, secondary) {
-                // Both answered: keep the fallback when it is usable or simply
-                // carries more of the document than the challenged page did.
-                (Ok(primary), Ok(mut page)) => {
-                    let improved = ladder_page_improves(
-                        (page.status, &page.body),
-                        (primary.status, &primary.body),
-                    );
-                    if !improved {
-                        return Ok(primary);
-                    }
-                    page.protocol = Some(note.render(page.protocol.as_deref()));
-                    Ok(page)
-                }
-                // The fallback failed: the primary's answer is still better
-                // than an error, and it keeps its challenge status for callers.
-                (Ok(primary), Err(_)) => Ok(primary),
-                // Only the fallback answered: return its page, marked.
-                (Err(_), Ok(mut page)) => {
-                    page.protocol = Some(note.render(page.protocol.as_deref()));
-                    Ok(page)
-                }
-                // Neither engine produced a page: report the fallback's typed
-                // error, naming the primary failure so the log is not silent.
-                (Err(primary_error), Err(mut error)) => {
-                    let described = self.describe_primary(reason);
-                    error.message = format!(
-                        "{} [{}; primary: {}]",
-                        error.message, described, primary_error.message
-                    );
-                    if error.status.is_none() {
-                        error.status = primary_error.status;
-                    }
-                    Err(error)
-                }
-            }
+            let deadline = tokio::time::Instant::now() + timeout;
+            self.fetch_ladder(url, headed, Some(deadline)).await
         })
     }
 }
@@ -1371,6 +1657,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         hint: "provide an absolute HTTP(S) URL".into(),
         status: None,
         waf_vendor: None,
+        deadline: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(FetchError {
@@ -1379,6 +1666,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             hint: "only HTTP and HTTPS are supported".into(),
             status: None,
             waf_vendor: None,
+            deadline: None,
         });
     }
     parsed
@@ -1390,6 +1678,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             hint: "provide a URL hostname".into(),
             status: None,
             waf_vendor: None,
+            deadline: None,
         })
 }
 
@@ -1560,6 +1849,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: None,
                     clearance: None,
+                    attempts: Vec::new(),
                 })
             })
         }
@@ -1591,6 +1881,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    attempts: Vec::new(),
                 })
             })
         }
@@ -1614,6 +1905,7 @@ mod tests {
             hint: String::new(),
             status: None,
             waf_vendor: None,
+            deadline: None,
         }
     }
     #[test]
@@ -1626,6 +1918,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            attempts: Vec::new(),
         };
         assert_eq!(
             content_defect(
@@ -1650,6 +1943,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            attempts: Vec::new(),
         };
         assert!(response.success());
     }
@@ -1990,6 +2284,7 @@ mod tests {
                     hint: String::new(),
                     status: None,
                     waf_vendor: None,
+                    deadline: None,
                 })
             })
         }
@@ -2004,6 +2299,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    attempts: Vec::new(),
                 })
             })
         }

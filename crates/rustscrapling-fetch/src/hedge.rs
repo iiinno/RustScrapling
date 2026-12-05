@@ -6,11 +6,12 @@
 //! first usable result and cancelling the other in-flight request.
 
 use crate::{
-    content, content_defect, content_text_len, domain, escalatable, note_failure, FetchError,
-    FetchErrorKind, FetchResponse, FetchTier, Fetcher, TierStats, MIN_USEFUL_TEXT,
+    auto_http_tier_budget, content, content_defect, content_text_len, domain, escalatable,
+    note_failure, overall_timeout_error, FetchError, FetchErrorKind, FetchResponse, FetchTier,
+    Fetcher, TierStats, DEADLINE_TIER_HTTP, MIN_USEFUL_TEXT,
 };
 use rustscrapling_http::HttpRequest;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Default cap on concurrent speculative HTTP + Browser hedged requests (#93).
 pub const DEFAULT_MAX_SPECULATIVE_HEDGES: usize = 2;
@@ -172,6 +173,7 @@ impl Fetcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_hedged_http_browser(
         &self,
         request: &HttpRequest,
@@ -180,6 +182,8 @@ impl Fetcher {
         later_errors: &mut Vec<String>,
         best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
         force_hedge: bool,
+        overall_budget: Duration,
+        overall_deadline: tokio::time::Instant,
     ) -> Option<HedgeResult> {
         let eligible = self.browser.is_some()
             && request.method == "GET"
@@ -194,17 +198,43 @@ impl Fetcher {
             return None;
         };
 
+        let http_budget = auto_http_tier_budget(overall_budget, true)
+            .min(overall_deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let http_deadline = tokio::time::Instant::now() + http_budget;
         let http_started = Instant::now();
         let browser_started = Instant::now();
         let mut http_fut = Box::pin(async {
             let mut cf = false;
-            let res = self.attempt(request, FetchTier::Http, &mut cf).await;
+            let res = match tokio::time::timeout_at(
+                http_deadline,
+                self.attempt_within(request, FetchTier::Http, &mut cf, Some(http_deadline)),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(FetchError {
+                    kind: FetchErrorKind::Timeout,
+                    message: format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
+                    hint: "increase --timeout".into(),
+                    status: None,
+                    waf_vendor: None,
+                    deadline: Some(DEADLINE_TIER_HTTP.to_owned()),
+                }),
+            };
             (res, cf, http_started.elapsed().as_millis() as u64)
         });
         let initial_browser_cf = *cloudflare;
         let mut browser_fut = Box::pin(async {
             let mut cf = initial_browser_cf;
-            let res = self.attempt(request, FetchTier::Browser, &mut cf).await;
+            let res = match tokio::time::timeout_at(
+                overall_deadline,
+                self.attempt_within(request, FetchTier::Browser, &mut cf, Some(overall_deadline)),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(overall_timeout_error(overall_budget)),
+            };
             (res, cf, browser_started.elapsed().as_millis() as u64)
         });
 

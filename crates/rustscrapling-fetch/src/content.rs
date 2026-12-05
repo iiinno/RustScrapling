@@ -58,6 +58,7 @@ impl<'a> ContentInput<'a> {
             hint: "Inspect the source response and its declared encoding".into(),
             status: Some(self.status),
             waf_vendor: None,
+            deadline: None,
         }
     }
 
@@ -231,6 +232,7 @@ impl<'a> ContentInput<'a> {
             hint: hint.into(),
             status: Some(self.status),
             waf_vendor: Some(vendor),
+            deadline: None,
         })
     }
 }

@@ -421,7 +421,7 @@ impl CdpBackend {
             let guard = backend.headless[0].lock().await;
             if let Ok(mut guard) = backend.ensure_browser(guard, false).await {
                 if let Some(client) = guard.client.as_ref() {
-                    let options = backend.get_options(false);
+                    let options = backend.get_options(false, DEFAULT_NAVIGATION_TIMEOUT);
                     let _ = client
                         .prepare_default_page(options.capture_network, options.settings.as_ref())
                         .await;
@@ -797,6 +797,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
         status: None,
         waf_vendor: None,
+        deadline: None,
     }
 }
 
@@ -808,14 +809,18 @@ fn failed(message: &str) -> FetchError {
             .into(),
         status: None,
         waf_vendor: None,
+        deadline: None,
     }
 }
 
 impl CdpBackend {
-    /// Upstream StealthyFetcher defaults: Google referrer, 30 s navigation,
-    /// and — for browsers launched here (not attached via CDP) — the
-    /// headless UA fix and a 1920x1080 viewport.
-    fn get_options(&self, headed: bool) -> BrowserGetOptions {
+    /// Build CDP fetch options using the caller's remaining deadline budget
+    /// (#147), instead of a hardcoded 30 s cap.
+    fn get_options(
+        &self,
+        headed: bool,
+        navigation_timeout: std::time::Duration,
+    ) -> BrowserGetOptions {
         let settings = match self.source {
             BrowserSource::Endpoint(_) => None,
             BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
@@ -827,7 +832,7 @@ impl CdpBackend {
             }
         };
         BrowserGetOptions {
-            navigation_timeout: std::time::Duration::from_secs(30),
+            navigation_timeout,
             capture_network: true,
             capture_network_bodies: false,
             settings,
@@ -836,82 +841,122 @@ impl CdpBackend {
             wait: self.wait.clone(),
         }
     }
+
+    async fn fetch_inner(
+        &self,
+        url: &str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> Result<FetchResponse, FetchError> {
+        let browser = self.lease(headed).await?;
+        let client = browser.as_ref().expect("initialized browser");
+        let options = self.get_options(headed, timeout);
+        let solve_timeout_ms = (timeout.as_secs_f64() * 1000.0).max(1.0);
+        let fetched = match self.source {
+            // Obscura cannot clear a Cloudflare challenge; its page goes
+            // back as it is, and the ladder sends a challenge to Chrome.
+            BrowserSource::Obscura(_) => client.get(url, options).await,
+            // Chrome clears the challenge on the same navigation, as
+            // upstream `solve_cloudflare` does (D-041).
+            BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => {
+                client
+                    .get_solving_cloudflare(url, options, solve_timeout_ms)
+                    .await
+            }
+        }
+        .map_err(|error| match error {
+            rustscrapling_browser::BrowserError::Blocked(message) => FetchError {
+                kind: FetchErrorKind::Blocked,
+                message,
+                hint: "Site challenge remains unresolved; verify manually".into(),
+                status: None,
+                waf_vendor: None,
+                deadline: None,
+            },
+            rustscrapling_browser::BrowserError::Timeout(detail) => FetchError {
+                kind: FetchErrorKind::Timeout,
+                message: format!("CDP navigation timed out: {detail}"),
+                hint: "Increase --timeout or retry later".into(),
+                status: None,
+                waf_vendor: None,
+                deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
+            },
+            other => failed(&format!("CDP navigation failed: {other}")),
+        });
+        // The guard refused a destination this page reached for (a
+        // redirect hop, a subresource, a script's request): the fetch is
+        // refused as a whole, as the MCP server does (D-027).
+        let refused = client.take_blocked_destinations();
+        if !refused.is_empty() {
+            return Err(public_only_refusal(&format!(
+                "refused internal destinations: {}",
+                refused.join(", ")
+            )));
+        }
+        let response = fetched?;
+        let status = response.status.ok_or_else(|| FetchError {
+            kind: FetchErrorKind::Transport,
+            message: "CDP did not supply an HTTP status for this navigation".into(),
+            hint: "Enable network capture or inspect the page".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: None,
+        })?;
+        // Chrome launched here hands over the Cloudflare clearance it holds
+        // for the page, for the fetcher to replay over HTTP (D-049). An
+        // attached browser (`--cdp-url`) is the user's own: nothing is
+        // taken from it.
+        let clearance = if matches!(self.source, BrowserSource::Chrome(_))
+            && response.blocked.is_none()
+            && (200..300).contains(&status)
+        {
+            browser_clearance(client, &response.final_url).await
+        } else {
+            None
+        };
+        // A page that is still a challenge or a refusal is returned with
+        // its status; the fetch policy judges it (`content_defect`).
+        Ok(FetchResponse {
+            clearance,
+            status,
+            final_url: response.final_url,
+            headers: response.headers.into_iter().collect(),
+            body: response.body.into_bytes(),
+            tier: if headed {
+                FetchTier::Headed
+            } else {
+                FetchTier::Browser
+            },
+            protocol: Some("CDP".into()),
+            attempts: Vec::new(),
+        })
+    }
 }
 
 impl BrowserBackend for CdpBackend {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
-            let browser = self.lease(headed).await?;
-            let client = browser.as_ref().expect("initialized browser");
-            let options = self.get_options(headed);
-            let fetched = match self.source {
-                // Obscura cannot clear a Cloudflare challenge; its page goes
-                // back as it is, and the ladder sends a challenge to Chrome.
-                BrowserSource::Obscura(_) => client.get(url, options).await,
-                // Chrome clears the challenge on the same navigation, as
-                // upstream `solve_cloudflare` does (D-041).
-                BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => {
-                    client
-                        .get_solving_cloudflare(url, options, CLOUDFLARE_SOLVE_TIMEOUT_MS)
-                        .await
-                }
-            }
-            .map_err(|error| match error {
-                rustscrapling_browser::BrowserError::Blocked(message) => FetchError {
-                    kind: FetchErrorKind::Blocked,
-                    message,
-                    hint: "Site challenge remains unresolved; verify manually".into(),
-                    status: None,
-                    waf_vendor: None,
-                },
-                other => failed(&format!("CDP navigation failed: {other}")),
-            });
-            // The guard refused a destination this page reached for (a
-            // redirect hop, a subresource, a script's request): the fetch is
-            // refused as a whole, as the MCP server does (D-027).
-            let refused = client.take_blocked_destinations();
-            if !refused.is_empty() {
-                return Err(public_only_refusal(&format!(
-                    "refused internal destinations: {}",
-                    refused.join(", ")
-                )));
-            }
-            let response = fetched?;
-            let status = response.status.ok_or_else(|| FetchError {
-                kind: FetchErrorKind::Transport,
-                message: "CDP did not supply an HTTP status for this navigation".into(),
-                hint: "Enable network capture or inspect the page".into(),
-                status: None,
-                waf_vendor: None,
-            })?;
-            // Chrome launched here hands over the Cloudflare clearance it holds
-            // for the page, for the fetcher to replay over HTTP (D-049). An
-            // attached browser (`--cdp-url`) is the user's own: nothing is
-            // taken from it.
-            let clearance = if matches!(self.source, BrowserSource::Chrome(_))
-                && response.blocked.is_none()
-                && (200..300).contains(&status)
-            {
-                browser_clearance(client, &response.final_url).await
-            } else {
-                None
-            };
-            // A page that is still a challenge or a refusal is returned with
-            // its status; the fetch policy judges it (`content_defect`).
-            Ok(FetchResponse {
-                clearance,
-                status,
-                final_url: response.final_url,
-                headers: response.headers.into_iter().collect(),
-                body: response.body.into_bytes(),
-                tier: if headed {
-                    FetchTier::Headed
-                } else {
-                    FetchTier::Browser
-                },
-                protocol: Some("CDP".into()),
-            })
+            self.fetch_inner(url, headed, DEFAULT_NAVIGATION_TIMEOUT)
+                .await
         })
+    }
+
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_inner(url, headed, timeout).await })
+    }
+
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_inner(url, headed, timeout).await })
     }
 }
 
@@ -929,8 +974,9 @@ async fn browser_clearance(client: &BrowserClient, page_url: &str) -> Option<Cle
     Clearance::from_cdp_cookies(&cookies, page_url, &user_agent)
 }
 
-/// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
-const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
+/// Fallback navigation budget when a caller invokes `BrowserBackend::fetch`
+/// without an explicit per-request timeout.
+const DEFAULT_NAVIGATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_CHROME_PATH") {
@@ -1356,5 +1402,18 @@ mod tests {
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(backend.idle_stats(), (1, 1));
         backend.shutdown().await;
+    }
+
+    #[test]
+    fn get_options_scales_navigation_timeout_beyond_30s() {
+        let backend = CdpBackend::with_pool(
+            BrowserSource::Endpoint("ws://127.0.0.1:9222/devtools/browser/test".into()),
+            None,
+            None,
+            PageWait::default(),
+            1,
+        );
+        let opts = backend.get_options(false, std::time::Duration::from_secs(120));
+        assert_eq!(opts.navigation_timeout, std::time::Duration::from_secs(120));
     }
 }

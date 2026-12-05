@@ -136,10 +136,14 @@ fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
 }
 
 fn transport_options(args: &RequestOptions) -> HttpOptions {
+    let total = Duration::from_secs(args.timeout);
     let mut options = HttpOptions {
         proxy: args.proxy.clone(),
         retries: args.retries,
-        timeout: Duration::from_secs(args.timeout),
+        timeout: total,
+        read_timeout: total,
+        connect_timeout: total.min(Duration::from_secs(30)),
+        http3_probe_timeout: Duration::from_secs(2).min(total),
         follow_redirects: !args.no_redirects,
         protocol: if args.http3 {
             Protocol::Http3Preferred
@@ -158,15 +162,24 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
 }
 
 fn error(kind: &str, description: &str, hint: &str) -> String {
-    failure(kind, description, hint, None)
+    failure(kind, description, hint, None, None)
 }
 
-fn failure(kind: &str, description: &str, hint: &str, status: Option<u16>) -> String {
+fn failure(
+    kind: &str,
+    description: &str,
+    hint: &str,
+    status: Option<u16>,
+    deadline: Option<&str>,
+) -> String {
     let mut document = json!({ "schema_version": 1, "error": {
         "kind": kind, "message": description, "hint": hint
     }});
     if let Some(status) = status {
         document["error"]["status"] = json!(status);
+    }
+    if let Some(deadline) = deadline {
+        document["error"]["deadline"] = json!(deadline);
     }
     document.to_string()
 }
@@ -180,11 +193,18 @@ fn over_budget(options: &RequestOptions) -> String {
         ),
         "Increase --timeout or retry later",
         None,
+        Some(rustscrapling_fetch::DEADLINE_OVERALL),
     )
 }
 
 fn fetch_error(err: FetchError) -> String {
-    failure(err.kind.as_str(), &err.message, &err.hint, err.status)
+    failure(
+        err.kind.as_str(),
+        &err.message,
+        &err.hint,
+        err.status,
+        err.deadline.as_deref(),
+    )
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot
@@ -318,7 +338,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 }
                 _ => "Inspect the URL and retry using another acquisition tier",
             };
-            error(err.kind.as_str(), &err.message, hint)
+            let deadline = (err.kind == rustscrapling_http::ErrorKind::Timeout)
+                .then_some(rustscrapling_fetch::DEADLINE_TIER_HTTP);
+            failure(err.kind.as_str(), &err.message, hint, err.status, deadline)
         })
     })?;
     let decoded = ContentInput::from(&response)
@@ -380,11 +402,16 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 },
                 protocol: result.protocol,
                 clearance: None,
+                attempts: Vec::new(),
             });
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        let mut fetcher = Fetcher::new(client, FetchPolicy::default());
+        let policy = FetchPolicy {
+            timeout: Some(Duration::from_secs(options.timeout)),
+            ..FetchPolicy::default()
+        };
+        let mut fetcher = Fetcher::new(client, policy);
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
         }
@@ -432,11 +459,14 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         headers: response.headers,
         body: response.body,
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
-        attempts: 1,
+        attempts: response.attempts.len().max(1) as u32,
         http3_attempted: false,
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
+    if !response.attempts.is_empty() {
+        document["tier_attempts"] = json!(response.attempts);
+    }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
@@ -646,5 +676,85 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&s).is_ok());
         assert_eq!(doc["content"]["text"], "漢字");
         assert_eq!(doc["truncated"], true);
+    }
+
+    #[test]
+    fn timeout_error_json_includes_deadline_name() {
+        let nav_err = FetchError {
+            kind: FetchErrorKind::Timeout,
+            message: "CDP navigation timed out: Page.navigate".into(),
+            hint: "Increase --timeout".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
+        };
+        let nav_json: Value = serde_json::from_str(&fetch_error(nav_err)).unwrap();
+        assert_eq!(nav_json["error"]["kind"], "stage_timeout");
+        assert_eq!(nav_json["error"]["deadline"], "navigation");
+
+        let http_err = FetchError {
+            kind: FetchErrorKind::Timeout,
+            message: "HTTP tier timed out".into(),
+            hint: "Increase --timeout".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: Some(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
+        };
+        let http_json: Value = serde_json::from_str(&fetch_error(http_err)).unwrap();
+        assert_eq!(http_json["error"]["deadline"], "tier_http");
+
+        let non_timeout = FetchError {
+            kind: FetchErrorKind::Transport,
+            message: "connection refused".into(),
+            hint: "check host".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: None,
+        };
+        let non_timeout_json: Value = serde_json::from_str(&fetch_error(non_timeout)).unwrap();
+        assert!(non_timeout_json["error"].get("deadline").is_none());
+
+        let overall_json: Value = serde_json::from_str(&failure(
+            FetchErrorKind::Timeout.as_str(),
+            "overall expired",
+            "Increase --timeout",
+            None,
+            Some(rustscrapling_fetch::DEADLINE_OVERALL),
+        ))
+        .unwrap();
+        assert_eq!(overall_json["error"]["deadline"], "overall");
+    }
+
+    #[test]
+    fn transport_options_scales_read_timeout_with_flag() {
+        let args = RequestOptions {
+            format: OutputFormat::Json,
+            out: None,
+            max_chars: None,
+            query: None,
+            impersonate: None,
+            proxy: None,
+            retries: 2,
+            timeout: 120,
+            http3: false,
+            no_redirects: false,
+            direct: true,
+            ca_bundle: None,
+            data: None,
+            chrome_path: None,
+            obscura_path: None,
+            cdp_url: None,
+            init_script: None,
+            network_idle: false,
+            wait: None,
+            wait_selector: None,
+            limitbreak: crate::limitbreak::LimitBreakArgs {
+                limitbreak: false,
+                profile: None,
+            },
+        };
+        let opts = transport_options(&args);
+        assert_eq!(opts.timeout, Duration::from_secs(120));
+        assert_eq!(opts.read_timeout, Duration::from_secs(120));
     }
 }
