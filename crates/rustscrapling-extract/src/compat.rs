@@ -13,9 +13,10 @@
 //! and options as Scrapling's lxml `Selector`); Markdown uses the ported
 //! `markdownify` converter (`crate::markdownify`).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
-use regex::Regex;
 use rustscrapling_dom::libxml_backend::{parse_html, CompatOptions};
 use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use rustscrapling_select::{css::css, Selection};
@@ -50,6 +51,20 @@ const BOOLEAN_ATTRS: [&str; 13] = [
     "checked", "compact", "declare", "defer", "disabled", "ismap", "multiple", "nohref",
     "noresize", "noshade", "nowrap", "readonly", "selected",
 ];
+
+static EMPTY_DOM: OnceLock<Dom> = OnceLock::new();
+
+fn empty_dom() -> &'static Dom {
+    EMPTY_DOM.get_or_init(|| {
+        parse_html("<html><body></body></html>", &CompatOptions::default())
+            .expect("empty HTML document parses")
+    })
+}
+
+#[inline]
+fn identity_cow(s: &str) -> Cow<'_, str> {
+    Cow::Borrowed(s)
+}
 
 /// Convert `html` like upstream `Convertor._extract_content`, returning one
 /// chunk per selected element (without upstream's trailing empty chunk).
@@ -117,10 +132,10 @@ pub fn convert_content(
         .map(|target| match target {
             Target::Text(text) => match format {
                 ContentFormat::Markdown => {
-                    let clean: &dyn Fn(&str) -> String = if renderer.clean_text {
-                        &clean_text
+                    let clean: &dyn Fn(&str) -> Cow<'_, str> = if renderer.clean_text {
+                        &clean_text_cow
                     } else {
-                        &str::to_owned
+                        &identity_cow
                     };
                     markdown_from_text(&text, clean)
                 }
@@ -204,7 +219,7 @@ pub fn response_markdown(
                         continue;
                     }
                     for text in renderer.text_runs(id, |_| {}) {
-                        chunks.push(markdown_from_text(&text, &str::to_owned)?);
+                        chunks.push(markdown_from_text(&text, &identity_cow)?);
                     }
                 }
             }
@@ -219,7 +234,8 @@ pub fn response_markdown(
                         }
                     }
                     Selection::Text(text) => {
-                        chunks.push(markdown_from_text(&clean_text(&text), &str::to_owned)?)
+                        let cleaned = clean_text_cow(&text);
+                        chunks.push(markdown_from_text(&cleaned, &identity_cow)?)
                     }
                 }
             }
@@ -241,15 +257,20 @@ fn select_body(dom: &Dom, root: NodeId) -> NodeId {
 /// or below the page root, and every hidden element below it.
 fn sanitized_dropped(dom: &Dom, page: NodeId) -> HashSet<NodeId> {
     let mut dropped = HashSet::new();
-    for id in dom.descendants_or_self(page) {
+    fn walk(dom: &Dom, page: NodeId, id: NodeId, dropped: &mut HashSet<NodeId>) {
         let node = dom.node(id);
-        if !node.is_element() {
-            continue;
-        }
-        if NOISE_TAGS.contains(&node.tag.as_ref()) || (id != page && is_hidden_element(dom, id)) {
+        if node.is_element()
+            && (NOISE_TAGS.contains(&node.tag.as_ref())
+                || (id != page && is_hidden_element(dom, id)))
+        {
             dropped.insert(id);
+            return;
+        }
+        for &child in dom.children(id) {
+            walk(dom, page, child, dropped);
         }
     }
+    walk(dom, page, page, &mut dropped);
     dropped
 }
 
@@ -257,7 +278,7 @@ fn markdown_of_node(dom: &Dom, dropped: &HashSet<NodeId>, id: NodeId) -> String 
     crate::markdownify::Converter {
         dom,
         dropped,
-        clean: &clean_text,
+        clean: &clean_text_cow,
         fragment_root: std::cell::Cell::new(None),
     }
     .convert_root(id)
@@ -265,7 +286,7 @@ fn markdown_of_node(dom: &Dom, dropped: &HashSet<NodeId>, id: NodeId) -> String 
 
 /// markdownify of one text result. Upstream converts
 /// `element.html_content`, so markup inside the string becomes elements again.
-fn markdown_from_text(text: &str, clean: &dyn Fn(&str) -> String) -> Result<String, String> {
+fn markdown_from_text(text: &str, clean: &dyn Fn(&str) -> Cow<'_, str>) -> Result<String, String> {
     let empty = HashSet::new();
     if text.contains('<') {
         let fragment = parse_html(
@@ -279,15 +300,14 @@ fn markdown_from_text(text: &str, clean: &dyn Fn(&str) -> String) -> Result<Stri
             return Ok(crate::markdownify::Converter {
                 dom: &fragment,
                 dropped: &empty,
-                clean: &str::to_owned,
+                clean: &identity_cow,
                 fragment_root: std::cell::Cell::new(None),
             }
             .convert_children(body));
         }
     }
-    let dom = parse_html("<html><body></body></html>", &CompatOptions::default())?;
     Ok(crate::markdownify::Converter {
-        dom: &dom,
+        dom: empty_dom(),
         dropped: &empty,
         clean,
         fragment_root: std::cell::Cell::new(None),
@@ -309,31 +329,44 @@ fn text_base_selector(selector: &str) -> Option<String> {
 }
 
 fn first_descendant(dom: &Dom, root: NodeId, tag: &str) -> Option<NodeId> {
-    dom.descendants_or_self(root)
-        .into_iter()
-        .find(|&id| id != root && dom.node(id).is_element() && dom.node(id).tag == tag)
+    fn walk(dom: &Dom, root: NodeId, id: NodeId, tag: &str) -> Option<NodeId> {
+        if id != root && dom.node(id).is_element() && dom.node(id).tag == tag {
+            return Some(id);
+        }
+        for &child in dom.children(id) {
+            if let Some(found) = walk(dom, root, child, tag) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(dom, root, root, tag)
 }
 
 /// Subtree roots removed by upstream `_strip_noise_tags` (including `root`
 /// itself) and `_sanitize_for_ai` (descendants only, like `.//`).
 fn hidden_or_noise(dom: &Dom, root: NodeId) -> HashSet<NodeId> {
     let mut dropped = HashSet::new();
-    for id in dom.descendants_or_self(root) {
+    fn walk(dom: &Dom, root: NodeId, id: NodeId, dropped: &mut HashSet<NodeId>) {
         let node = dom.node(id);
-        if !node.is_element() {
-            continue;
+        if node.is_element() {
+            // Beyond upstream (D-013): elements with the HTML `hidden` attribute
+            // are not rendered either, so their text (e.g. hidden prompt
+            // injection) is dropped too. Upstream only drops hidden <slot>s.
+            let hidden_attribute = id != root && dom.attr(id, "hidden").is_some();
+            if NOISE_TAGS.contains(&node.tag.as_ref())
+                || (id != root && is_hidden_element(dom, id))
+                || hidden_attribute
+            {
+                dropped.insert(id);
+                return;
+            }
         }
-        // Beyond upstream (D-013): elements with the HTML `hidden` attribute
-        // are not rendered either, so their text (e.g. hidden prompt
-        // injection) is dropped too. Upstream only drops hidden <slot>s.
-        let hidden_attribute = id != root && dom.attr(id, "hidden").is_some();
-        if NOISE_TAGS.contains(&node.tag.as_ref())
-            || (id != root && is_hidden_element(dom, id))
-            || hidden_attribute
-        {
-            dropped.insert(id);
+        for &child in dom.children(id) {
+            walk(dom, root, child, dropped);
         }
     }
+    walk(dom, root, root, &mut dropped);
     dropped
 }
 
@@ -356,29 +389,54 @@ pub fn is_hidden_element(dom: &Dom, id: NodeId) -> bool {
 /// zero opacity/font-size/(max-)width/(max-)height, compared declaration by
 /// declaration after blanking CSS comments, strings and `url()` tokens.
 pub fn style_hides(style: &str) -> bool {
-    static ZERO: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static IMPORTANT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let zero = ZERO.get_or_init(|| {
-        Regex::new(r"^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?[a-z%]*$").expect("regex")
-    });
-    let important = IMPORTANT.get_or_init(|| Regex::new(r"![ \t\n]*important$").expect("regex"));
-    let normalized = style.replace("\r\n", "\n").replace(['\r', '\x0c'], "\n");
-    let blanked = blank_style_tokens(&normalized);
-    for declaration in blanked.split(';') {
+    // Zero-allocation fast path when there are no CSS escapes, strings,
+    // comments, CR/FF newlines, or unquoted `url(` tokens.
+    let needs_blanking = style
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\\' | b'"' | b'\'' | b'/' | b'\r' | b'\x0c'))
+        || contains_ascii_ci(style.as_bytes(), b"url(");
+
+    if !needs_blanking {
+        return style_declarations_hide(style);
+    }
+
+    let blanked = blank_style_tokens(style);
+    style_declarations_hide(&blanked)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+#[inline]
+fn style_declarations_hide(style: &str) -> bool {
+    for declaration in style.split(';') {
         let (property, value) = declaration.split_once(':').unwrap_or((declaration, ""));
-        let property = property.trim_matches([' ', '\t', '\n']).to_lowercase();
-        let value = value.trim_matches([' ', '\t', '\n']).to_lowercase();
-        let value = important.replace(&value, "");
-        let value = value.trim_end_matches([' ', '\t', '\n']);
-        if (property == "display" && value == "none")
-            || (property == "visibility" && value == "hidden")
-        {
+        let property = property.trim_matches([' ', '\t', '\n']);
+        if property.is_empty() {
+            continue;
+        }
+        let value = strip_important(value.trim_matches([' ', '\t', '\n']));
+        if property.eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none") {
             return true;
         }
-        if matches!(
-            property.as_str(),
-            "opacity" | "font-size" | "height" | "width" | "max-height" | "max-width"
-        ) && zero.is_match(value)
+        if property.eq_ignore_ascii_case("visibility") && value.eq_ignore_ascii_case("hidden") {
+            return true;
+        }
+        if (property.eq_ignore_ascii_case("opacity")
+            || property.eq_ignore_ascii_case("font-size")
+            || property.eq_ignore_ascii_case("height")
+            || property.eq_ignore_ascii_case("width")
+            || property.eq_ignore_ascii_case("max-height")
+            || property.eq_ignore_ascii_case("max-width"))
+            && is_css_zero(value)
         {
             return true;
         }
@@ -386,90 +444,249 @@ pub fn style_hides(style: &str) -> bool {
     false
 }
 
+/// Zero-allocation equivalent of `Regex::new(r"![ \t\n]*important$")` followed
+/// by `trim_end_matches([' ', '\t', '\n'])` (ASCII case-insensitive).
+#[inline]
+fn strip_important(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 10 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"important") {
+        let prefix = value[..bytes.len() - 9].trim_end_matches([' ', '\t', '\n']);
+        if let Some(before_bang) = prefix.strip_suffix('!') {
+            return before_bang.trim_end_matches([' ', '\t', '\n']);
+        }
+    }
+    value
+}
+
+/// Zero-allocation equivalent of
+/// `Regex::new(r"^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?[a-z%]*$")`
+/// (ASCII case-insensitive).
+#[inline]
+fn is_css_zero(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let start_zeros = i;
+    while i < bytes.len() && bytes[i] == b'0' {
+        i += 1;
+    }
+    let had_leading_zero = i > start_zeros;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i] == b'0' {
+            i += 1;
+        }
+        if i == frac_start {
+            // Trailing '.' with no fractional zeros is not matched by either
+            // `0+(?:\.0+)?` or `\.0+`.
+            return false;
+        }
+    } else if !had_leading_zero {
+        return false;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            // `e` might be the start of a unit such as `em` or `ex`.
+            i = save;
+        }
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'%') {
+        i += 1;
+    }
+    i == bytes.len()
+}
+
 /// Port of upstream `_STYLE_TOKEN_PATTERN.sub(_blank_style_token, ...)`:
-/// keep escapes, replace comments with a space and strings / unquoted
-/// `url()` tokens with `""`.
+/// normalize CR/FF to LF, keep escapes, replace comments with a space and
+/// strings / unquoted `url()` tokens with `""`.
 fn blank_style_tokens(style: &str) -> String {
-    let chars: Vec<char> = style.chars().collect();
+    let bytes = style.as_bytes();
     let mut out = String::with_capacity(style.len());
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() {
-            out.push(c);
-            out.push(chars[i + 1]);
-            i += 2;
-        } else if c == '"' || c == '\'' {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            out.push('\n');
+        } else if b == b'\x0c' {
+            out.push('\n');
             i += 1;
-            while i < chars.len() && chars[i] != c && chars[i] != '\n' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
+        } else if b == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            i += 1;
+            // Copy one full UTF-8 char (normalizing \r\n / \r / \x0c if needed).
+            if bytes[i] == b'\r' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                     i += 2;
-                } else if chars[i] == '\\' {
+                } else {
+                    i += 1;
+                }
+                out.push('\n');
+            } else if bytes[i] == b'\x0c' {
+                out.push('\n');
+                i += 1;
+            } else {
+                let ch = style[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        } else if b == b'"' || b == b'\'' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b && !matches!(bytes[i], b'\n' | b'\r' | b'\x0c') {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        let ch = style[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
+                    }
+                } else if bytes[i] == b'\\' {
                     break;
                 } else {
                     i += 1;
                 }
             }
-            if i < chars.len() && chars[i] == c {
+            if i < bytes.len() && bytes[i] == b {
                 i += 1;
             }
             out.push_str("\"\"");
-        } else if is_url_token(&chars, i) {
+        } else if is_url_token_bytes(style, i) {
             i += 4;
-            while i < chars.len() && chars[i] != ')' {
-                i += if chars[i] == '\\' { 2 } else { 1 };
+            while i < bytes.len() && bytes[i] != b')' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    let ch = style[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 1).min(chars.len());
+            i = (i + 1).min(bytes.len());
             out.push_str("\"\"");
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
-            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+            while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
                 i += 1;
             }
-            i = (i + 2).min(chars.len());
+            i = (i + 2).min(bytes.len());
             out.push(' ');
-        } else {
-            out.push(c);
+        } else if b < 0x80 {
+            out.push(b as char);
             i += 1;
+        } else {
+            let ch = style[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
 }
 
-fn is_url_token(chars: &[char], i: usize) -> bool {
-    let matches_url = chars.len() >= i + 4
-        && chars[i..i + 3]
-            .iter()
-            .collect::<String>()
-            .eq_ignore_ascii_case("url")
-        && chars[i + 3] == '(';
-    if !matches_url {
+fn is_url_token_bytes(style: &str, i: usize) -> bool {
+    let bytes = style.as_bytes();
+    if bytes.len() < i + 4 || !bytes[i..i + 3].eq_ignore_ascii_case(b"url") || bytes[i + 3] != b'('
+    {
         return false;
     }
-    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '-') {
-        return false;
+    if i > 0 {
+        let prev = style[..i].chars().next_back().unwrap();
+        if prev.is_alphanumeric() || prev == '_' || prev == '-' {
+            return false;
+        }
     }
-    let next = chars[i + 4..]
+    let next = bytes[i + 4..]
         .iter()
-        .find(|c| !matches!(c, ' ' | '\t' | '\n'));
-    !matches!(next, Some('"') | Some('\''))
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'));
+    !matches!(next, Some(b'"') | Some(b'\''))
 }
 
-fn clean_text(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            !matches!(
-                c,
-                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
-            ) && !matches!(c as u32, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f)
-        })
-        .collect()
+#[inline]
+fn is_stripped_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
+    ) || matches!(c as u32, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f)
 }
 
-fn escape_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn clean_text_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        let needs_clean = text
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f));
+        if !needs_clean {
+            return Cow::Borrowed(text);
+        }
+    } else if !text.chars().any(is_stripped_char) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !is_stripped_char(c) {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn push_escaped_text(text: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, b) in text.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&text[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&text[last..]);
+}
+
+fn push_escaped_attr_single(value: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, b) in value.bytes().enumerate() {
+        if b == b'&' {
+            out.push_str(&value[last..i]);
+            out.push_str("&amp;");
+            last = i + 1;
+        }
+    }
+    out.push_str(&value[last..]);
+}
+
+fn push_escaped_attr_double(value: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, b) in value.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&value[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&value[last..]);
 }
 
 struct Renderer<'a> {
@@ -485,9 +702,9 @@ impl Renderer<'_> {
             dom: self.dom,
             dropped: self.dropped,
             clean: if self.clean_text {
-                &clean_text
+                &clean_text_cow
             } else {
-                &str::to_owned
+                &identity_cow
             },
             fragment_root: std::cell::Cell::new(None),
         }
@@ -508,19 +725,29 @@ impl Renderer<'_> {
         }
     }
 
-    fn text_of(&self, data: &str) -> String {
+    #[inline]
+    fn text_of<'t>(&self, data: &'t str) -> Cow<'t, str> {
         if self.clean_text {
-            clean_text(data)
+            clean_text_cow(data)
         } else {
-            data.to_owned()
+            Cow::Borrowed(data)
         }
     }
 
     /// lxml `tostring(method="html", with_tail=False)` of a sanitised node.
     fn html(&self, id: NodeId) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(256);
         self.write(id, &mut out, false);
-        out.trim().to_owned()
+        let trimmed = out.trim();
+        if trimmed.len() == out.len() {
+            out
+        } else if trimmed.as_ptr() == out.as_ptr() {
+            let new_len = trimmed.len();
+            out.truncate(new_len);
+            out
+        } else {
+            trimmed.to_owned()
+        }
     }
 
     fn write(&self, id: NodeId, out: &mut String, raw_text: bool) {
@@ -534,7 +761,7 @@ impl Renderer<'_> {
                 if raw_text {
                     out.push_str(&text);
                 } else {
-                    out.push_str(&escape_text(&text));
+                    push_escaped_text(&text, out);
                 }
             }
             NodeKind::Element => {
@@ -544,18 +771,18 @@ impl Renderer<'_> {
                     out.push(' ');
                     out.push_str(name);
                     let valueless = index < 64 && node.valueless_attrs & (1 << index) != 0;
-                    if valueless || BOOLEAN_ATTRS.contains(&name.to_ascii_lowercase().as_str()) {
+                    if valueless || BOOLEAN_ATTRS.iter().any(|b| b.eq_ignore_ascii_case(name)) {
                         continue;
                     }
                     // libxml2's HTML serializer quotes with ' when the value
                     // contains " (and no '), otherwise escapes " as &quot;.
                     if value.contains('"') && !value.contains('\'') {
                         out.push_str("='");
-                        out.push_str(&value.replace('&', "&amp;"));
+                        push_escaped_attr_single(value, out);
                         out.push('\'');
                     } else {
                         out.push_str("=\"");
-                        out.push_str(&value.replace('&', "&amp;").replace('"', "&quot;"));
+                        push_escaped_attr_double(value, out);
                         out.push('"');
                     }
                 }
@@ -583,22 +810,18 @@ impl Renderer<'_> {
     /// `get_all_text(strip=True, ignore_tags=(script, style, noscript, svg,
     /// iframe))` followed by upstream's per-character whitespace collapsing.
     fn text(&self, id: NodeId) -> String {
-        let mut parts = Vec::new();
-        self.collect_text(id, &mut parts);
-        let mut text = parts.join("\n");
-        for separator in ['\n', '\r', '\t', ' '] {
-            let mut collapsed = String::with_capacity(text.len());
-            let mut previous = None;
-            for c in text.chars() {
-                if c == separator && previous == Some(separator) {
-                    continue;
-                }
-                collapsed.push(c);
-                previous = Some(c);
+        let mut raw = String::with_capacity(256);
+        self.collect_text(id, &mut raw);
+        let mut collapsed = String::with_capacity(raw.len());
+        let mut previous = None;
+        for c in raw.chars() {
+            if matches!(c, '\n' | '\r' | '\t' | ' ') && previous == Some(c) {
+                continue;
             }
-            text = collapsed;
+            collapsed.push(c);
+            previous = Some(c);
         }
-        text
+        collapsed
     }
 
     /// Text runs directly below `id`. Text nodes separated only by dropped
@@ -624,36 +847,43 @@ impl Renderer<'_> {
         runs
     }
 
-    fn collect_text(&self, id: NodeId, parts: &mut Vec<String>) {
+    fn collect_text(&self, id: NodeId, out: &mut String) {
         let node = self.dom.node(id);
         if self.dropped.contains(&id)
             || (node.kind == NodeKind::Element && TEXT_IGNORED_TAGS.contains(&node.tag.as_ref()))
         {
             return;
         }
-        let flush = |pending: &mut Option<String>, parts: &mut Vec<String>| {
+        let flush = |pending: &mut Option<Cow<'_, str>>, out: &mut String| {
             if let Some(text) = pending.take() {
                 let stripped = text.trim();
                 if !stripped.is_empty() {
-                    parts.push(stripped.to_owned());
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(stripped);
                 }
             }
         };
-        let mut pending: Option<String> = None;
+        let mut pending: Option<Cow<'_, str>> = None;
         for &child in self.dom.children(id) {
             let child_node = self.dom.node(child);
             match child_node.kind {
-                NodeKind::Text => pending
-                    .get_or_insert_with(String::new)
-                    .push_str(&self.text_of(&child_node.data)),
+                NodeKind::Text => {
+                    let cleaned = self.text_of(&child_node.data);
+                    match &mut pending {
+                        None => pending = Some(cleaned),
+                        Some(existing) => existing.to_mut().push_str(&cleaned),
+                    }
+                }
                 NodeKind::Element if !self.dropped.contains(&child) => {
-                    flush(&mut pending, parts);
-                    self.collect_text(child, parts);
+                    flush(&mut pending, out);
+                    self.collect_text(child, out);
                 }
                 _ => {}
             }
         }
-        flush(&mut pending, parts);
+        flush(&mut pending, out);
     }
 }
 

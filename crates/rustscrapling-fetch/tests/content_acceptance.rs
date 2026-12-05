@@ -140,6 +140,7 @@ impl BrowserBackend for Browser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: None,
+                frames: Vec::new(),
             })
         })
     }
@@ -332,6 +333,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         tier: FetchTier::Http,
         protocol: None,
         clearance: None,
+        frames: Vec::new(),
     };
     assert!(!response.success());
     let (text, _) = response.text();
@@ -376,6 +378,7 @@ impl BrowserBackend for FailingBrowser {
                         .into(),
                 hint: "check the browser".into(),
                 status: None,
+                final_url: None,
                 waf_vendor: None,
             })
         })
@@ -427,9 +430,15 @@ async fn menus_and_footers_do_not_make_an_empty_app_page_look_rendered() {
     assert_eq!(response.tier, FetchTier::Browser);
 }
 
+/// A thin JavaScript page with a small amount of real body text (< 200 chars):
+/// HTTP returns a usable (non-empty) thin page, so `auto` tries the browser
+/// when available and falls back to the thin HTTP page when no browser works.
+const THIN_JS_PAGE: &[u8] = b"<html><body><nav><a href=/>Quotes to Scrape</a></nav>\
+<main><p>Quotes to Scrape</p></main><script>render()</script></body></html>";
+
 #[tokio::test]
 async fn a_thin_http_page_survives_a_browser_that_cannot_start() {
-    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", THIN_JS_PAGE);
     let calls = Arc::new(AtomicUsize::new(0));
     let fetcher =
         Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(FailingBrowser {
@@ -442,12 +451,12 @@ async fn a_thin_http_page_survives_a_browser_that_cannot_start() {
     // Browser only: a headed window is not opened to improve a thin page.
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(response.tier, FetchTier::Http);
-    assert_eq!(response.body, JS_SHELL_WITH_NAV);
+    assert_eq!(response.body, THIN_JS_PAGE);
 }
 
 #[tokio::test]
 async fn a_thin_http_page_without_a_browser_is_returned_as_is() {
-    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", THIN_JS_PAGE);
     let fetcher = Fetcher::new(client(), FetchOptions::default());
     let response = fetcher
         .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
@@ -583,6 +592,7 @@ impl BrowserBackend for HeadedRecorder {
                 message: "still refused".into(),
                 hint: String::new(),
                 status: Some(403),
+                final_url: None,
                 waf_vendor: None,
             })
         })
@@ -617,5 +627,114 @@ async fn only_a_cloudflare_challenge_opens_a_headed_window() {
         )
         .await,
         [false, true]
+    );
+}
+
+#[tokio::test]
+async fn issue_123_chrome_only_zero_extracted_chars_is_empty() {
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", JS_SHELL_WITH_NAV);
+    let fetcher = Fetcher::new(client(), FetchOptions::default());
+    let err = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Http)
+        .await
+        .expect_err("chrome-only HTML with 0 extracted chars must fail as empty");
+    assert_eq!(err.kind, FetchErrorKind::Empty);
+    assert_eq!(err.status, Some(200));
+    assert_eq!(err.final_url.as_deref(), Some(fixture.url.as_str()));
+}
+
+#[tokio::test]
+async fn issue_123_redirect_to_login_url_is_login_required() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/");
+            if path == "/trend" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/login?redirect_to=%2Ftrend\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let body =
+                    "<html><body><h1>Log in</h1><p>Please sign in to continue.</p></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let fetcher = Fetcher::new(client(), FetchOptions::default());
+    let err = fetcher
+        .fetch(
+            HttpRequest::get(format!("http://{addr}/trend")),
+            FetchTier::Auto,
+        )
+        .await
+        .expect_err("redirect to /login must fail as login_required");
+    assert_eq!(err.kind, FetchErrorKind::LoginRequired);
+    assert_eq!(err.kind.as_str(), "login_required");
+    assert_eq!(err.status, Some(200));
+    assert_eq!(
+        err.final_url.as_deref(),
+        Some(format!("http://{addr}/login?redirect_to=%2Ftrend").as_str())
+    );
+}
+
+#[tokio::test]
+async fn issue_123_password_form_only_is_login_required_but_sidebar_article_succeeds() {
+    let password_only = b"<html><body><h1>Sign In</h1><form><input type='email' name='u'><input type='password' name='p'><button>Log in</button></form></body></html>";
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", password_only);
+    let fetcher = Fetcher::new(client(), FetchOptions::default());
+    let err = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect_err("password-only page must fail as login_required");
+    assert_eq!(err.kind, FetchErrorKind::LoginRequired);
+    assert_eq!(err.status, Some(200));
+    assert_eq!(err.final_url.as_deref(), Some(fixture.url.as_str()));
+
+    let article_with_sidebar = b"<html><body><article><h1>Systems Programming in Rust</h1>\
+        <p>Ownership and borrowing guarantee memory safety without a garbage collector across concurrent workloads.</p></article>\
+        <aside class='sidebar'><form><input type='email'><input type='password'><button>Sign in</button></form></aside></body></html>";
+    let ok_fixture = HttpFixture::new(200, "text/html; charset=utf-8", article_with_sidebar);
+    let resp = fetcher
+        .fetch(HttpRequest::get(&ok_fixture.url), FetchTier::Auto)
+        .await
+        .expect("normal article with sidebar login form must succeed");
+    assert_eq!(resp.status, 200);
+}
+
+#[tokio::test]
+async fn issue_123_google_unusual_traffic_is_source_refused() {
+    let body = b"<html><head><title>Sorry...</title></head><body>\
+        <div>Our systems have detected unusual traffic from your computer network. \
+        This page checks to see if it's really you sending the requests, and not a robot.</div></body></html>";
+    let fixture = HttpFixture::new(200, "text/html; charset=utf-8", body);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(Arc::new(Browser {
+        calls: Arc::clone(&calls),
+    }));
+    let err = fetcher
+        .fetch(HttpRequest::get(&fixture.url), FetchTier::Auto)
+        .await
+        .expect_err("Google unusual traffic block must return source_refused");
+    assert_eq!(err.kind, FetchErrorKind::Blocked);
+    assert_eq!(err.kind.as_str(), "source_refused");
+    assert_eq!(err.waf_vendor, Some(rustscrapling_fetch::WafVendor::Google));
+    assert_eq!(err.status, Some(200));
+    assert_eq!(err.final_url.as_deref(), Some(fixture.url.as_str()));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "non-bypassable Google /sorry/ block must not escalate to browser"
     );
 }

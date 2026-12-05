@@ -1393,6 +1393,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
             clearance: None,
+            frames: Vec::new(),
         };
         let preserved_ok = fetcher
             .observe_fetch_result(
@@ -1412,6 +1413,7 @@ mod tests {
             message: "Source returned a challenge".into(),
             hint: "retry".into(),
             status: Some(403),
+            final_url: None,
             waf_vendor: None,
         };
         let preserved_err = fetcher

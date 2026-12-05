@@ -52,11 +52,19 @@ impl<'a> ContentInput<'a> {
     }
 
     fn failure(&self, kind: FetchErrorKind, message: &str) -> FetchError {
+        let hint = match kind {
+            FetchErrorKind::LoginRequired => {
+                "Page requires authentication; supply valid session credentials or cookies"
+            }
+            FetchErrorKind::Blocked => "Respect the source access restrictions",
+            _ => "Inspect the source response and its declared encoding",
+        };
         FetchError {
             kind,
             message: message.into(),
-            hint: "Inspect the source response and its declared encoding".into(),
+            hint: hint.into(),
             status: Some(self.status),
+            final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
             waf_vendor: None,
         }
     }
@@ -146,39 +154,7 @@ impl<'a> ContentInput<'a> {
 
     /// The typed reason this response is not a usable page, or `None`.
     pub fn defect(&self) -> Option<FetchError> {
-        if let Some(err) = self.waf_defect() {
-            return Some(err);
-        }
-        if blocked_page(self.status, self.body) {
-            return Some(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
-        }
-        if !(200..300).contains(&self.status) {
-            return Some(self.failure(
-                FetchErrorKind::HttpStatus,
-                "Source returned a non-success status",
-            ));
-        }
-        let source = match self.decode_source() {
-            Ok(source) => source,
-            Err(error) => return Some(error),
-        };
-        if is_challenge(source.as_bytes()) {
-            return Some(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
-        }
-        if self.is_html(&source) && is_interstitial(&source) {
-            return Some(self.failure(
-                FetchErrorKind::Blocked,
-                "Source returned a bot check instead of the page",
-            ));
-        }
-        let html = self.is_html(&source);
-        if html && content_text_len(&source) == 0 {
-            return Some(self.empty_or_renderable(&source));
-        }
-        if !html && source.trim().is_empty() {
-            return Some(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
-        }
-        None
+        self.validate_html_or_body(None).err()
     }
 
     fn empty_or_renderable(&self, source: &str) -> FetchError {
@@ -189,16 +165,51 @@ impl<'a> ContentInput<'a> {
         };
         self.failure(kind, "Source has no usable content")
     }
-    /// Validate the response, decode its source, and extract structured
-    /// markdown for HTML documents (returning typed defects instead of empty
-    /// or refused content).
-    pub fn extract(&self, query: Option<&str>) -> Result<DecodedContent, FetchError> {
-        if let Some(error) = self.defect() {
-            return Err(error);
+
+    fn login_wall_error(&self, reason: crate::login_wall::LoginWallReason) -> FetchError {
+        let message = match reason {
+            crate::login_wall::LoginWallReason::LoginUrl => {
+                "Source redirected to a login page instead of usable content"
+            }
+            crate::login_wall::LoginWallReason::PasswordForm => {
+                "Source returned a login form instead of usable content"
+            }
+        };
+        self.failure(FetchErrorKind::LoginRequired, message)
+    }
+
+    fn validate_html_or_body(&self, query: Option<&str>) -> Result<DecodedContent, FetchError> {
+        if let Some(err) = self.waf_defect() {
+            return Err(err);
+        }
+        if blocked_page(self.status, self.body) {
+            return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
+        }
+        if !(200..300).contains(&self.status) {
+            return Err(self.failure(
+                FetchErrorKind::HttpStatus,
+                "Source returned a non-success status",
+            ));
         }
         let source = self.decode_source()?;
+        if is_challenge(source.as_bytes()) {
+            return Err(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
+        }
         let html = self.is_html(&source);
-        let extracted = if html {
+        if html && is_interstitial(&source) {
+            return Err(self.failure(
+                FetchErrorKind::Blocked,
+                "Source returned a bot check instead of the page",
+            ));
+        }
+        if html {
+            let visible_raw = content_text_len(&source);
+            if visible_raw == 0 {
+                if let Some(reason) = crate::login_wall::detect_login_wall(self.url, &source, 0) {
+                    return Err(self.login_wall_error(reason));
+                }
+                return Err(self.empty_or_renderable(&source));
+            }
             let page = extract(
                 &source,
                 ExtractOptions {
@@ -208,18 +219,38 @@ impl<'a> ContentInput<'a> {
                 },
             )
             .map_err(|_| self.failure(FetchErrorKind::DecodeFailed, "HTML extraction failed"))?;
-            if page.markdown.trim().is_empty() {
-                return Err(self.empty_or_renderable(&source));
+            if let Some(reason) =
+                crate::login_wall::detect_login_wall(self.url, &source, page.stats.extracted_chars)
+            {
+                return Err(self.login_wall_error(reason));
             }
-            Some(page)
-        } else {
-            None
-        };
-        Ok(DecodedContent { source, extracted })
+            if page.stats.extracted_chars == 0 || page.markdown.trim().is_empty() {
+                return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
+            }
+            return Ok(DecodedContent {
+                source,
+                extracted: Some(page),
+            });
+        }
+        if source.trim().is_empty() {
+            return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
+        }
+        Ok(DecodedContent {
+            source,
+            extracted: None,
+        })
+    }
+
+    /// Validate the response, decode its source, and extract structured
+    /// markdown for HTML documents (returning typed defects instead of empty
+    /// or refused content).
+    pub fn extract(&self, query: Option<&str>) -> Result<DecodedContent, FetchError> {
+        self.validate_html_or_body(query)
     }
 
     fn waf_defect(&self) -> Option<FetchError> {
-        let vendor = crate::waf::classify_waf(self.status, self.headers, self.body)?;
+        let vendor =
+            crate::waf::classify_waf_with_url(self.status, self.headers, self.body, self.url)?;
         let hint = if vendor.browser_bypassable() {
             "Inspect the source response and its declared encoding"
         } else {
@@ -230,6 +261,7 @@ impl<'a> ContentInput<'a> {
             message: format!("Source refused the request (WAF: {vendor})"),
             hint: hint.into(),
             status: Some(self.status),
+            final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
             waf_vendor: Some(vendor),
         })
     }

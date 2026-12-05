@@ -251,7 +251,24 @@ fn matches_schema(value: &Value, schema: &Value, root: &Value) -> bool {
 }
 
 fn typed_error(kind: &str, message: &str, hint: &str) -> CallToolResult {
-    let details = json!({"error": {"kind":kind, "message":message, "hint":hint}});
+    typed_error_with_context(kind, message, hint, None, None)
+}
+
+fn typed_error_with_context(
+    kind: &str,
+    message: &str,
+    hint: &str,
+    status: Option<u16>,
+    final_url: Option<&str>,
+) -> CallToolResult {
+    let mut err_obj = json!({"kind": kind, "message": message, "hint": hint});
+    if let Some(status) = status {
+        err_obj["status"] = json!(status);
+    }
+    if let Some(final_url) = final_url {
+        err_obj["final_url"] = json!(final_url);
+    }
+    let details = json!({"error": err_obj});
     CallToolResult::error(vec![ContentBlock::text(details.to_string())])
 }
 
@@ -313,7 +330,13 @@ impl RustScraplingMcp {
                     _ => result,
                 }
             }
-            Err(error) => typed_error(&error.kind, &error.message, &error.hint),
+            Err(error) => typed_error_with_context(
+                &error.kind,
+                &error.message,
+                &error.hint,
+                error.status,
+                error.final_url.as_deref(),
+            ),
         })
     }
 }

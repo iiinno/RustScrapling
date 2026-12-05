@@ -43,6 +43,8 @@ pub struct BackendError {
     pub kind: String,
     pub message: String,
     pub hint: String,
+    pub status: Option<u16>,
+    pub final_url: Option<String>,
 }
 type Outcome = Result<CallToolResult, BackendError>;
 
@@ -52,6 +54,18 @@ impl BackendError {
             kind: kind.into(),
             message: message.into(),
             hint: "Check tool arguments and available backends".into(),
+            status: None,
+            final_url: None,
+        }
+    }
+
+    pub(crate) fn from_fetch_error(error: rustscrapling_fetch::FetchError) -> Self {
+        Self {
+            kind: error.kind.as_str().into(),
+            message: error.message,
+            hint: error.hint,
+            status: error.status,
+            final_url: error.final_url,
         }
     }
 }
@@ -61,6 +75,8 @@ impl From<rustscrapling_http::HttpError> for BackendError {
             kind: error.kind.as_str().into(),
             hint: error.hint().into(),
             message: error.message,
+            status: error.status,
+            final_url: None,
         }
     }
 }
@@ -2697,6 +2713,17 @@ fn render_http(
     args: &Map<String, Value>,
     limitbreak: Option<&LimitBreakRuntime>,
 ) -> Outcome {
+    if let Some(err) = rustscrapling_fetch::ContentInput::from(&response).defect() {
+        if matches!(
+            err.kind,
+            rustscrapling_fetch::FetchErrorKind::Blocked
+                | rustscrapling_fetch::FetchErrorKind::LoginRequired
+                | rustscrapling_fetch::FetchErrorKind::Empty
+                | rustscrapling_fetch::FetchErrorKind::NeedsRendering
+        ) {
+            return Err(BackendError::from_fetch_error(err));
+        }
+    }
     let (body, _charset) = decode_body(&response.headers, &response.body, &response.final_url);
     let content = render_args(&body, args)?;
     let mut result = json!({"status":response.status,"url":response.final_url,"content":content});
@@ -2790,6 +2817,22 @@ fn render_browser_with_note(
     note: Option<&FallbackNote>,
     limitbreak: Option<&LimitBreakRuntime>,
 ) -> Outcome {
+    if let Some(err) = rustscrapling_fetch::content_defect(
+        status.unwrap_or(200),
+        &[],
+        html.as_bytes(),
+        FetchTier::Browser,
+        url,
+    ) {
+        if matches!(
+            err.kind,
+            rustscrapling_fetch::FetchErrorKind::Blocked
+                | rustscrapling_fetch::FetchErrorKind::LoginRequired
+                | rustscrapling_fetch::FetchErrorKind::Empty
+        ) {
+            return Err(BackendError::from_fetch_error(err));
+        }
+    }
     let content = render_args(html, args)?;
     let mut result = json!({"status":status.unwrap_or(0),"url":url,"content":content});
     record_note(&mut result, note);

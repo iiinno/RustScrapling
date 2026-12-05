@@ -130,6 +130,11 @@ struct Shared {
     requests: AtomicU64,
     upstream: AtomicU64,
     coalesced: AtomicU64,
+    fetch_errors: AtomicU64,
+    session_http: AtomicU64,
+    session_http_errors: AtomicU64,
+    session_browser: AtomicU64,
+    session_browser_errors: AtomicU64,
 }
 
 impl Shared {
@@ -181,10 +186,23 @@ impl Shared {
             requests: AtomicU64::new(0),
             upstream: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
+            fetch_errors: AtomicU64::new(0),
+            session_http: AtomicU64::new(0),
+            session_http_errors: AtomicU64::new(0),
+            session_browser: AtomicU64::new(0),
+            session_browser_errors: AtomicU64::new(0),
         }
     }
 
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResult, DaemonError> {
+        let result = self.fetch_inner(request).await;
+        if result.is_err() {
+            self.fetch_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn fetch_inner(&self, request: FetchRequest) -> Result<FetchResult, DaemonError> {
         let url = Url::parse(&request.url)
             .map_err(|e| DaemonError::new("invalid_request", e.to_string()))?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -491,6 +509,46 @@ impl Shared {
             .collect())
     }
 
+    async fn tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let route = classify_tool_route(name);
+        match route {
+            Some(ToolRoute::SessionHttp) => {
+                self.session_http.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(ToolRoute::SessionBrowser) => {
+                self.session_browser.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+        let result = match &self.tools {
+            Some(tools) => tools.call(name, arguments).await,
+            None => Err(DaemonError::new(
+                "unsupported",
+                "this daemon does not host browser/HTTP sessions",
+            )),
+        };
+        let failed = match &result {
+            Ok(value) => is_tool_error(value),
+            Err(_) => true,
+        };
+        if failed {
+            match route {
+                Some(ToolRoute::SessionHttp) => {
+                    self.session_http_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(ToolRoute::SessionBrowser) => {
+                    self.session_browser_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+        result
+    }
+
     async fn status(&self, address: &str) -> Status {
         let (browsers_closed_idle, browser_idle_relaunches) = self.read_browser_idle_stats();
         Status {
@@ -505,8 +563,34 @@ impl Shared {
             limitbreak: self.config.limitbreak.clone(),
             browsers_closed_idle,
             browser_idle_relaunches,
+            fetch_errors: self.fetch_errors.load(Ordering::Relaxed),
+            session_http: self.session_http.load(Ordering::Relaxed),
+            session_http_errors: self.session_http_errors.load(Ordering::Relaxed),
+            session_browser: self.session_browser.load(Ordering::Relaxed),
+            session_browser_errors: self.session_browser_errors.load(Ordering::Relaxed),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolRoute {
+    SessionHttp,
+    SessionBrowser,
+}
+
+fn classify_tool_route(name: &str) -> Option<ToolRoute> {
+    match name {
+        "session_make_request" | "make_request" => Some(ToolRoute::SessionHttp),
+        "browser_fetch" | "browser_fetch_once" => Some(ToolRoute::SessionBrowser),
+        _ => None,
+    }
+}
+
+fn is_tool_error(result: &serde_json::Value) -> bool {
+    result
+        .get("isError")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -913,15 +997,9 @@ async fn handle(
                 Ok(records) => DaemonResponse::NetworkSearch(records),
                 Err(err) => DaemonResponse::Error(err),
             },
-            DaemonRequest::Tool { name, arguments } => match &shared.tools {
-                Some(tools) => match tools.call(&name, arguments).await {
-                    Ok(result) => DaemonResponse::Tool(result),
-                    Err(err) => DaemonResponse::Error(err),
-                },
-                None => DaemonResponse::Error(DaemonError::new(
-                    "unsupported",
-                    "this daemon does not host browser/HTTP sessions",
-                )),
+            DaemonRequest::Tool { name, arguments } => match shared.tool(&name, arguments).await {
+                Ok(result) => DaemonResponse::Tool(result),
+                Err(err) => DaemonResponse::Error(err),
             },
         },
         Ok(_) => DaemonResponse::Error(DaemonError::new("unauthorized", "invalid local token")),
