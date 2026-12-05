@@ -89,6 +89,21 @@ pub struct Status {
     /// Number of requests that had to relaunch a browser after an idle close (#109).
     #[serde(default)]
     pub browser_idle_relaunches: u64,
+    /// Number of failed `fetch` requests (#154).
+    #[serde(default)]
+    pub fetch_errors: u64,
+    /// Number of HTTP session requests (`session_make_request`, `make_request`) (#154).
+    #[serde(default)]
+    pub session_http: u64,
+    /// Number of failed HTTP session requests (#154).
+    #[serde(default)]
+    pub session_http_errors: u64,
+    /// Number of browser session requests (`browser_fetch`, `browser_fetch_once`) (#154).
+    #[serde(default)]
+    pub session_browser: u64,
+    /// Number of failed browser session requests (#154).
+    #[serde(default)]
+    pub session_browser_errors: u64,
 }
 
 /// Sanitized metadata for one completed upstream daemon fetch.
@@ -178,5 +193,27 @@ mod tests {
         let decoded: DaemonError = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.status, Some(204));
         assert_eq!(decoded.kind, "empty");
+    }
+
+    #[test]
+    fn legacy_status_defaults_route_and_error_counters_to_zero() {
+        let legacy = r#"{
+            "pid": 42,
+            "address": "127.0.0.1:9999",
+            "requests": 3,
+            "upstream_requests": 2,
+            "coalesced_requests": 1,
+            "cache_entries": 1,
+            "learned_sites": 1
+        }"#;
+        let status: Status = serde_json::from_str(legacy).unwrap();
+        assert_eq!(status.requests, 3);
+        assert_eq!(status.upstream_requests, 2);
+        assert_eq!(status.coalesced_requests, 1);
+        assert_eq!(status.fetch_errors, 0);
+        assert_eq!(status.session_http, 0);
+        assert_eq!(status.session_http_errors, 0);
+        assert_eq!(status.session_browser, 0);
+        assert_eq!(status.session_browser_errors, 0);
     }
 }
