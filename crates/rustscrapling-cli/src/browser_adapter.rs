@@ -904,6 +904,7 @@ impl BrowserBackend for CdpBackend {
             // its status; the fetch policy judges it (`content_defect`).
             Ok(FetchResponse {
                 clearance,
+                frames: Vec::new(),
                 status,
                 final_url: response.final_url,
                 headers: response.headers.into_iter().collect(),

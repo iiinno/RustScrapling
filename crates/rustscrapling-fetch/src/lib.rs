@@ -24,6 +24,7 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod frameset;
 pub mod handoff;
 pub mod learning;
 pub mod limitbreak;
@@ -35,6 +36,10 @@ pub mod vault;
 pub mod waf;
 
 pub use clearance::Clearance;
+pub use frameset::{
+    extract_same_origin_frame_urls, fetch_frameset_html, FrameSummary, FramesetResult, MAX_FRAMES,
+    MAX_FRAME_DEPTH,
+};
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
 pub use limitbreak::{
@@ -88,6 +93,9 @@ pub struct FetchResponse {
     /// handed back.
     #[serde(skip)]
     pub clearance: Option<Clearance>,
+    /// Per-frame attribution when a `<frameset>`-only page was expanded (#126).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<FrameSummary>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -126,6 +134,7 @@ impl From<HttpResponse> for FetchResponse {
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
             clearance: None,
+            frames: Vec::new(),
         }
     }
 }
@@ -664,6 +673,7 @@ impl Fetcher {
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 clearance: None,
+                frames: Vec::new(),
             }));
         }
         Ok(None)
@@ -967,6 +977,20 @@ impl Fetcher {
         // A HEAD response has no body by definition; every other 2xx candidate
         // must carry content the caller can actually use.
         if req.method != "HEAD" && (200..300).contains(&response.status) {
+            if let Ok(decoded) = ContentInput::from(&response).decode_source() {
+                if let Some(fs) =
+                    frameset::fetch_frameset_html(&self.http, &decoded, &response.final_url).await
+                {
+                    response.body = fs.combined_html.into_bytes();
+                    response
+                        .headers
+                        .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                    response
+                        .headers
+                        .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
+                    response.frames = fs.frames;
+                }
+            }
             if let Some(error) = content_defect(
                 response.status,
                 &response.headers,
@@ -1575,6 +1599,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: None,
                     clearance: None,
+                    frames: Vec::new(),
                 })
             })
         }
@@ -1606,6 +1631,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    frames: Vec::new(),
                 })
             })
         }
@@ -1642,6 +1668,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            frames: Vec::new(),
         };
         assert_eq!(
             content_defect(
@@ -1666,6 +1693,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            frames: Vec::new(),
         };
         assert!(response.success());
     }
@@ -2021,6 +2049,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    frames: Vec::new(),
                 })
             })
         }
