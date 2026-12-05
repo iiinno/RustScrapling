@@ -6,6 +6,7 @@
 use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
@@ -1012,7 +1013,7 @@ impl HttpClient {
             self.check_hop(&url, false).await?;
         }
         let pinned = url.host_str().and_then(|host| self.pins.pinned_ips(host));
-        let mut headers = HeaderMap::new();
+        let mut headers = HeaderMap::with_capacity(request.headers.len());
         for (name, value) in &request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid header name"))?;
@@ -1152,10 +1153,8 @@ impl HttpClient {
                     let content_length = response.content_length();
                     let mut response_headers = Vec::with_capacity(response.headers().len());
                     for (name, value) in response.headers().iter() {
-                        response_headers.push((
-                            name.as_str().to_owned(),
-                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                        ));
+                        response_headers
+                            .push((name.as_str().to_owned(), header_value_to_string(value)));
                     }
                     response_headers.sort_unstable();
                     if content_length.is_some_and(|len| len > self.options.max_body_bytes as u64) {
@@ -1426,43 +1425,86 @@ fn proxy_from_url(raw: &str, scope: ProxyScope) -> Result<Proxy, HttpError> {
     Ok(proxy.no_proxy(wreq::NoProxy::from_env()))
 }
 
-/// Decode an HTTP body into text, resolving the charset from the response header,
-/// an inline `<meta>` declaration in the first 2 KiB, a byte-order mark, valid
-/// UTF-8, and finally a statistical guess biased by the URL's top-level domain.
-///
-/// Returns the decoded text and the name of the encoding that produced it, so
-/// callers can report which path fired instead of silently mojibake-ing.
-pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (String, &'static str) {
-    let from_header = charset_from_headers_ref(headers)
-        .and_then(|label| Encoding::for_label(label.trim().trim_matches('"').as_bytes()));
-    let from_meta = || {
-        let head = &body[..body.len().min(2048)];
-        let start = head
-            .windows(8)
-            .position(|w| w.eq_ignore_ascii_case(b"charset="))?;
-        let mut rest = &head[start + 8..];
-        while let Some(&b) = rest.first() {
-            if b == b'"' || b == b'\'' {
-                rest = &rest[1..];
-            } else {
-                break;
+/// Maximum number of leading bytes scanned for an inline HTML `<meta charset>`
+/// or `http-equiv` declaration without converting the body into a `String`.
+const META_PRESCAN_LIMIT: usize = 2048;
+
+pub(crate) fn header_value_to_string(value: &HeaderValue) -> String {
+    match value.to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => String::from_utf8_lossy(value.as_bytes()).into_owned(),
+    }
+}
+
+/// Zero-allocation ASCII byte scan for `charset=...` within the leading
+/// [`META_PRESCAN_LIMIT`] bytes of an HTML response.
+fn sniff_meta_charset(body: &[u8]) -> Option<&'static Encoding> {
+    let head = &body[..body.len().min(META_PRESCAN_LIMIT)];
+    let mut i = 0;
+    while i + 8 <= head.len() {
+        let rel = head[i..head.len() - 7]
+            .iter()
+            .position(|&b| b == b'c' || b == b'C')?;
+        i += rel;
+        let boundary_ok = i == 0 || !(head[i - 1].is_ascii_alphanumeric() || head[i - 1] == b'_');
+        if boundary_ok && head[i..i + 7].eq_ignore_ascii_case(b"charset") {
+            let mut j = i + 7;
+            while j < head.len() && head[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < head.len() && head[j] == b'=' {
+                j += 1;
+                while j < head.len() && head[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                while j < head.len() && (head[j] == b'"' || head[j] == b'\'') {
+                    j += 1;
+                }
+                let label_start = j;
+                while j < head.len()
+                    && (head[j].is_ascii_alphanumeric()
+                        || matches!(head[j], b'-' | b'_' | b'.' | b':'))
+                {
+                    j += 1;
+                }
+                if j > label_start {
+                    if let Some(enc) = Encoding::for_label(&head[label_start..j]) {
+                        return Some(enc);
+                    }
+                }
+                i = j;
+                continue;
             }
         }
-        let end = rest
-            .iter()
-            .position(|&b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-            .unwrap_or(rest.len());
-        Encoding::for_label(&rest[..end])
-    };
-    let explicit = from_header
-        .or_else(from_meta)
-        .or_else(|| Encoding::for_bom(body).map(|(encoding, _)| encoding));
-    let encoding = match explicit {
+        i += 1;
+    }
+    None
+}
+
+fn resolve_explicit_encoding(
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<&'static Encoding> {
+    charset_from_headers_ref(headers)
+        .and_then(|label| Encoding::for_label(label.trim().trim_matches(['"', '\'']).as_bytes()))
+        .or_else(|| sniff_meta_charset(body))
+        .or_else(|| Encoding::for_bom(body).map(|(encoding, _)| encoding))
+}
+
+/// Zero-copy variant of [`decode_body`]: borrows `body` directly when the
+/// resolved encoding is UTF-8 (or unspecified) and the bytes are valid UTF-8.
+pub fn decode_body_cow<'a>(
+    headers: &[(String, String)],
+    body: &'a [u8],
+    url: &str,
+) -> (Cow<'a, str>, &'static str) {
+    let encoding = match resolve_explicit_encoding(headers, body) {
         Some(enc) => enc,
         None => {
-            let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-            if let Ok(utf8) = std::str::from_utf8(trimmed) {
-                return (utf8.to_owned(), encoding_rs::UTF_8.name());
+            // `Encoding::for_bom` already ran and found no BOM, so we can
+            // validate UTF-8 directly without stripping a prefix.
+            if let Ok(utf8) = std::str::from_utf8(body) {
+                return (Cow::Borrowed(utf8), encoding_rs::UTF_8.name());
             }
             let mut detector = chardetng::EncodingDetector::new();
             detector.feed(body, true);
@@ -1472,10 +1514,59 @@ pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (Str
     if encoding == encoding_rs::UTF_8 {
         let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
         if let Ok(utf8) = std::str::from_utf8(trimmed) {
-            return (utf8.to_owned(), encoding.name());
+            return (Cow::Borrowed(utf8), encoding.name());
         }
     }
     let (text, _, _) = encoding.decode(body);
+    (text, encoding.name())
+}
+
+/// Decode an HTTP body into text, resolving the charset from the response header,
+/// an inline `<meta>` declaration in the first 2 KiB, a byte-order mark, valid
+/// UTF-8, and finally a statistical guess biased by the URL's top-level domain.
+///
+/// Returns the decoded text and the name of the encoding that produced it, so
+/// callers can report which path fired instead of silently mojibake-ing.
+pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (String, &'static str) {
+    let (text, encoding) = decode_body_cow(headers, body, url);
+    (text.into_owned(), encoding)
+}
+
+/// Owned-buffer variant of [`decode_body`]: reuses the `Vec<u8>` allocation in
+/// place without copying when the response is valid UTF-8 without a BOM.
+pub fn decode_body_owned(
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    url: &str,
+) -> (String, &'static str) {
+    let explicit = resolve_explicit_encoding(headers, &body);
+    let can_reuse_utf8 = match explicit {
+        None => true,
+        Some(enc) => enc == encoding_rs::UTF_8 && !body.starts_with(b"\xEF\xBB\xBF"),
+    };
+    if can_reuse_utf8 {
+        match String::from_utf8(body) {
+            Ok(utf8) => return (utf8, encoding_rs::UTF_8.name()),
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let encoding = explicit.unwrap_or_else(|| {
+                    let mut detector = chardetng::EncodingDetector::new();
+                    detector.feed(&bytes, true);
+                    detector.guess(tld_hint_bytes(url), true)
+                });
+                let (text, _, _) = encoding.decode(&bytes);
+                return (text.into_owned(), encoding.name());
+            }
+        }
+    }
+    let encoding = explicit.expect("explicit encoding is Some when can_reuse_utf8 is false");
+    if encoding == encoding_rs::UTF_8 {
+        let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&body);
+        if let Ok(utf8) = std::str::from_utf8(trimmed) {
+            return (utf8.to_owned(), encoding.name());
+        }
+    }
+    let (text, _, _) = encoding.decode(&body);
     (text.into_owned(), encoding.name())
 }
 
@@ -1500,12 +1591,24 @@ pub fn charset_from_headers(headers: &[(String, String)]) -> Option<String> {
     charset_from_headers_ref(headers).map(str::to_owned)
 }
 
+/// Zero-copy variant of [`decode_with_label`]: borrows `body` directly when
+/// `label` resolves to UTF-8 and the bytes are valid UTF-8.
+pub fn decode_with_label_cow<'a>(label: &str, body: &'a [u8]) -> Option<Cow<'a, str>> {
+    let encoding = Encoding::for_label(label.trim().trim_matches(['"', '\'']).as_bytes())?;
+    if encoding == encoding_rs::UTF_8 {
+        let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+        if let Ok(utf8) = std::str::from_utf8(trimmed) {
+            return Some(Cow::Borrowed(utf8));
+        }
+    }
+    Some(encoding.decode(body).0)
+}
+
 /// Decode `body` with an explicit encoding label, which is how upstream
 /// `Response(encoding=...)` hands its charset to the parser. Returns `None` for
 /// an unknown label so the caller can fall back to charset detection.
 pub fn decode_with_label(label: &str, body: &[u8]) -> Option<String> {
-    let encoding = Encoding::for_label(label.trim().trim_matches('"').as_bytes())?;
-    Some(encoding.decode(body).0.into_owned())
+    decode_with_label_cow(label, body).map(Cow::into_owned)
 }
 
 /// The top-level-domain label of the URL's host, used as a chardetng hint.
@@ -1598,6 +1701,198 @@ mod stealth_default_tests {
         assert!(
             !echoed_plain.contains("referer:"),
             "referer should be omitted when stealthy_headers=false:\n{echoed_plain}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod decode_perf_tests {
+    use super::*;
+    use std::borrow::Cow;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn utf8_fast_path_is_zero_copy_for_cow_and_owned() {
+        let html = "<!doctype html><html><head><title>高速テスト</title></head><body><p>Hello UTF-8 世界</p></body></html>";
+        let bytes = html.as_bytes();
+        let headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+
+        // Explicit UTF-8 header: Cow::Borrowed pointing directly into `bytes`.
+        let (cow_hdr, enc_hdr) = decode_body_cow(&headers, bytes, "https://example.com/");
+        assert_eq!(enc_hdr, "UTF-8");
+        assert!(matches!(cow_hdr, Cow::Borrowed(_)));
+        assert_eq!(cow_hdr.as_ptr(), bytes.as_ptr());
+        assert_eq!(cow_hdr.as_ref(), html);
+
+        // Unspecified charset + valid UTF-8: Cow::Borrowed zero-copy.
+        let (cow_none, enc_none) = decode_body_cow(&[], bytes, "https://example.com/");
+        assert_eq!(enc_none, "UTF-8");
+        assert!(matches!(cow_none, Cow::Borrowed(_)));
+        assert_eq!(cow_none.as_ptr(), bytes.as_ptr());
+        assert_eq!(cow_none.as_ref(), html);
+
+        // UTF-8 BOM: strips BOM and borrows the remainder without copying.
+        let mut with_bom = Vec::with_capacity(3 + bytes.len());
+        with_bom.extend_from_slice(b"\xEF\xBB\xBF");
+        with_bom.extend_from_slice(bytes);
+        let (cow_bom, enc_bom) = decode_body_cow(&[], &with_bom, "https://example.com/");
+        assert_eq!(enc_bom, "UTF-8");
+        assert!(matches!(cow_bom, Cow::Borrowed(_)));
+        assert_eq!(cow_bom.as_ptr(), with_bom[3..].as_ptr());
+        assert_eq!(cow_bom.as_ref(), html);
+
+        // Owned buffer reuse: pointer stays identical (zero allocation / zero copy).
+        let owned_buf = html.as_bytes().to_vec();
+        let orig_ptr = owned_buf.as_ptr();
+        let (owned_text, enc_owned) =
+            decode_body_owned(&headers, owned_buf, "https://example.com/");
+        assert_eq!(enc_owned, "UTF-8");
+        assert_eq!(owned_text.as_ptr(), orig_ptr);
+        assert_eq!(owned_text, html);
+
+        // Explicit label fast path.
+        let labeled = decode_with_label_cow("UTF-8", bytes).expect("utf-8 label");
+        assert!(matches!(labeled, Cow::Borrowed(_)));
+        assert_eq!(labeled.as_ptr(), bytes.as_ptr());
+    }
+
+    #[test]
+    fn meta_prescan_handles_charsets_and_respects_bound() {
+        // Shift_JIS via <meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS">
+        let sjis_html = "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset = Shift_JIS\"></head><body>日本語シフトJIS</body></html>";
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode(sjis_html);
+        let (decoded, enc) = decode_body(&[], &sjis_bytes, "https://example.jp/");
+        assert_eq!(enc, "Shift_JIS");
+        assert_eq!(decoded, sjis_html);
+
+        // EUC-JP after a decoy empty charset="" in an inline script.
+        let euc_html = "<html><head><script>var charset='';</script><meta charset='EUC-JP'></head><body>日本語EUC-JP</body></html>";
+        let (euc_bytes, _, _) = encoding_rs::EUC_JP.encode(euc_html);
+        let (decoded, enc) = decode_body(&[], &euc_bytes, "https://example.jp/");
+        assert_eq!(enc, "EUC-JP");
+        assert_eq!(decoded, euc_html);
+
+        // GBK via <meta charset="gbk">
+        let gbk_html = "<html><head><meta charset=\"gbk\"></head><body>中文编码测试</body></html>";
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode(gbk_html);
+        let (decoded, enc) = decode_body(&[], &gbk_bytes, "https://example.cn/");
+        assert_eq!(enc, "GBK");
+        assert_eq!(decoded, gbk_html);
+
+        // ISO-8859-1 (maps to windows-1252 per WHATWG Encoding Standard).
+        let latin1_html =
+            "<html><head><meta charset=\"iso-8859-1\"></head><body>Caf\u{00E9}</body></html>";
+        let (latin1_bytes, _, _) = encoding_rs::WINDOWS_1252.encode(latin1_html);
+        let (decoded, enc) = decode_body(&[], &latin1_bytes, "https://example.fr/");
+        assert_eq!(enc, "windows-1252");
+        assert_eq!(decoded, latin1_html);
+
+        // A `<meta charset="Shift_JIS">` placed past META_PRESCAN_LIMIT (2048 bytes)
+        // must be ignored by the bounded prescan, letting valid UTF-8 take the fast path.
+        let mut late_meta = String::with_capacity(META_PRESCAN_LIMIT + 256);
+        late_meta.push_str("<html><head><!-- ");
+        late_meta.push_str(&"x".repeat(META_PRESCAN_LIMIT + 64));
+        late_meta.push_str(" --><meta charset=\"Shift_JIS\"></head><body>UTF-8本文</body></html>");
+        let (cow, enc) = decode_body_cow(&[], late_meta.as_bytes(), "https://example.com/");
+        assert_eq!(enc, "UTF-8");
+        assert!(matches!(cow, Cow::Borrowed(_)));
+        assert_eq!(cow.as_ref(), late_meta);
+    }
+
+    #[test]
+    fn microbench_fast_utf8_vs_non_utf8_charsets_parity() {
+        let mut sample = String::with_capacity(64 * 1024);
+        sample.push_str("<!doctype html><html><head><title>Bench</title></head><body>");
+        while sample.len() < 60 * 1024 {
+            sample.push_str(
+                "<p>RustScrapling高速デコード検証: 日本語とASCIIの混在テキスト 0123456789.</p>",
+            );
+        }
+        sample.push_str("</body></html>");
+
+        let utf8_bytes = sample.as_bytes();
+        let mut utf8_bom_bytes = Vec::with_capacity(3 + utf8_bytes.len());
+        utf8_bom_bytes.extend_from_slice(b"\xEF\xBB\xBF");
+        utf8_bom_bytes.extend_from_slice(utf8_bytes);
+
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode(&sample);
+        let (euc_bytes, _, _) = encoding_rs::EUC_JP.encode(&sample);
+
+        let utf8_headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+        let sjis_headers = vec![("Content-Type".into(), "text/html; charset=Shift_JIS".into())];
+        let euc_headers = vec![("Content-Type".into(), "text/html; charset=EUC-JP".into())];
+
+        // Parity check against reference encoding_rs::Encoding::decode.
+        let (ref_utf8, _, _) = encoding_rs::UTF_8.decode(utf8_bytes);
+        let (ref_bom, _, _) = encoding_rs::UTF_8.decode(&utf8_bom_bytes);
+        let (ref_sjis, _, _) = encoding_rs::SHIFT_JIS.decode(&sjis_bytes);
+        let (ref_euc, _, _) = encoding_rs::EUC_JP.decode(&euc_bytes);
+
+        let (fast_utf8, enc) = decode_body_cow(&utf8_headers, utf8_bytes, "https://example.jp/");
+        assert_eq!(enc, "UTF-8");
+        assert_eq!(fast_utf8.as_ref(), ref_utf8.as_ref());
+
+        let (fast_bom, enc) = decode_body_cow(&[], &utf8_bom_bytes, "https://example.jp/");
+        assert_eq!(enc, "UTF-8");
+        assert_eq!(fast_bom.as_ref(), ref_bom.as_ref());
+
+        let (dec_sjis, enc) = decode_body_cow(&sjis_headers, &sjis_bytes, "https://example.jp/");
+        assert_eq!(enc, "Shift_JIS");
+        assert_eq!(dec_sjis.as_ref(), ref_sjis.as_ref());
+
+        let (dec_euc, enc) = decode_body_cow(&euc_headers, &euc_bytes, "https://example.jp/");
+        assert_eq!(enc, "EUC-JP");
+        assert_eq!(dec_euc.as_ref(), ref_euc.as_ref());
+
+        // Timing harness (kept small so `cargo test` stays fast).
+        const ITERS: usize = 200;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let (out, _) = decode_body_cow(
+                black_box(&utf8_headers),
+                black_box(utf8_bytes),
+                "https://example.jp/",
+            );
+            black_box(out.len());
+        }
+        let utf8_fast_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let (out, _) = decode_body_cow(
+                black_box(&[]),
+                black_box(&utf8_bom_bytes),
+                "https://example.jp/",
+            );
+            black_box(out.len());
+        }
+        let bom_elapsed = t1.elapsed();
+
+        let t2 = Instant::now();
+        for _ in 0..ITERS {
+            let (out, _) = decode_body_cow(
+                black_box(&sjis_headers),
+                black_box(&sjis_bytes),
+                "https://example.jp/",
+            );
+            black_box(out.len());
+        }
+        let sjis_elapsed = t2.elapsed();
+
+        let t3 = Instant::now();
+        for _ in 0..ITERS {
+            let (out, _) = decode_body_cow(
+                black_box(&euc_headers),
+                black_box(&euc_bytes),
+                "https://example.jp/",
+            );
+            black_box(out.len());
+        }
+        let euc_elapsed = t3.elapsed();
+
+        eprintln!(
+            "[decode microbench {ITERS}x ~60KiB] utf8_zero_copy={utf8_fast_elapsed:?} utf8_bom={bom_elapsed:?} shift_jis={sjis_elapsed:?} euc_jp={euc_elapsed:?}"
         );
     }
 }
