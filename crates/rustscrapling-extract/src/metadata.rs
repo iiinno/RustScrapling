@@ -369,7 +369,10 @@ fn is_article_type(value: &str) -> bool {
 
 fn article_objects(value: &Value) -> Vec<&Value> {
     let mut candidates = Vec::new();
-    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+    fn walk<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
+        if depth > 32 {
+            return;
+        }
         match value {
             Value::Object(map) => {
                 let is_article = map.get("@type").is_some_and(|kind| {
@@ -382,18 +385,18 @@ fn article_objects(value: &Value) -> Vec<&Value> {
                     out.push(value);
                 }
                 if let Some(graph) = map.get("@graph") {
-                    walk(graph, out);
+                    walk(graph, depth + 1, out);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    walk(item, out);
+                    walk(item, depth + 1, out);
                 }
             }
             _ => {}
         }
     }
-    walk(value, &mut candidates);
+    walk(value, 0, &mut candidates);
     candidates
 }
 

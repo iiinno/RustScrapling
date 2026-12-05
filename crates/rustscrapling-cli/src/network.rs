@@ -788,8 +788,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
                 )
             })?
         } else {
-            let html = String::from_utf8(raw)
-                .map_err(|e| error("io", &e.to_string(), "Provide UTF-8 HTML on stdin"))?;
+            let (html, _) = rustscrapling_http::decode_body_owned(&[], raw, "");
             extract(
                 &html,
                 ExtractOptions {
@@ -821,8 +820,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
                 )
             })?
         } else {
-            let html = String::from_utf8(raw)
-                .map_err(|e| error("io", &e.to_string(), "Check the source file encoding"))?;
+            let (html, _) = rustscrapling_http::decode_body_owned(&[], raw, target);
             extract(
                 &html,
                 ExtractOptions {

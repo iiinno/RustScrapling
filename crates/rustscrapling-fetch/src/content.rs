@@ -227,6 +227,12 @@ impl<'a> ContentInput<'a> {
         if !(200..300).contains(&self.status) {
             return Vec::new();
         }
+        if !self.browser_dom()
+            && (is_pdf(Some(self.content_type()), self.body)
+                || detect_binary_info(Some(self.content_type()), self.body).is_some())
+        {
+            return Vec::new();
+        }
         let Ok(source) = self.decode_source() else {
             return Vec::new();
         };
@@ -266,8 +272,13 @@ impl<'a> ContentInput<'a> {
         query: Option<&str>,
         pdf_options: Option<PdfExtractOptions>,
     ) -> Result<DecodedContent, FetchError> {
-        if let Some(err) = self.waf_defect() {
-            return Err(err);
+        let is_raw_2xx_pdf = (200..300).contains(&self.status)
+            && !self.browser_dom()
+            && self.body.starts_with(b"%PDF-");
+        if !is_raw_2xx_pdf {
+            if let Some(err) = self.waf_defect() {
+                return Err(err);
+            }
         }
         if self.status == 429 && !is_challenge(self.body) {
             let retry_after_s = crate::rate_limit::parse_retry_after(self.headers)
@@ -284,7 +295,7 @@ impl<'a> ContentInput<'a> {
                 deadline: None,
             });
         }
-        if blocked_page(self.status, self.body) {
+        if !is_raw_2xx_pdf && blocked_page(self.status, self.body) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
         if !(200..300).contains(&self.status) && self.status != 304 {
@@ -328,11 +339,15 @@ impl<'a> ContentInput<'a> {
                 }
             }
         } else if !self.browser_dom()
-            && detect_binary_info(Some(self.content_type()), self.body).is_some()
+            && (is_pdf(Some(self.content_type()), self.body)
+                || detect_binary_info(Some(self.content_type()), self.body).is_some())
         {
             if self.body.is_empty() {
                 return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
+            // Still reject explicitly declared unsupported `charset=` header
+            // values (O(1) header-only check, never scans binary body bytes).
+            let _ = self.source_encoding()?;
             return Ok(DecodedContent {
                 source: String::new(),
                 extracted: None,
@@ -910,16 +925,85 @@ impl<'a> ContentInput<'a> {
     fn thin_scripted_browser_defect(&self, source: &str, page_chars: usize) -> Option<FetchError> {
         if !(self.browser_dom()
             && page_chars < MIN_BROWSER_SCRIPTED_TEXT
-            && has_executable_script(source)
-            && is_unrendered_loading_shell(source))
+            && has_executable_script(source))
         {
             return None;
         }
-        Some(self.failure(
-            FetchErrorKind::ThinContent,
-            "Browser rendered page remained too thin after waiting for scripts",
-        ))
+        if is_unrendered_loading_shell(source)
+            || (page_chars < 60 && is_empty_script_placeholder_shell(source))
+        {
+            Some(self.failure(
+                FetchErrorKind::ThinContent,
+                "Browser rendered page remained too thin after waiting for scripts",
+            ))
+        } else {
+            None
+        }
     }
+}
+
+/// Whether `source` contains an empty placeholder/mount container (`<div>` /
+/// `<main>` / `<section>` / `<ul>` / `<ol>` with no inner text) paired with a
+/// non-trivial inline `<script>` (>= 256 bytes) that has not populated it yet (#220).
+fn is_empty_script_placeholder_shell(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let mut script_bytes = 0usize;
+    let mut rest = lower.as_str();
+    while let Some(start) = rest.find("<script") {
+        let after_tag = &rest[start + 7..];
+        let Some(open_end) = after_tag.find('>') else {
+            break;
+        };
+        let body_start = &after_tag[open_end + 1..];
+        let Some(close) = body_start.find("</script") else {
+            break;
+        };
+        script_bytes = script_bytes.saturating_add(body_start[..close].trim().len());
+        if script_bytes >= 256 {
+            break;
+        }
+        rest = &body_start[close + 8..];
+    }
+    if script_bytes < 256 {
+        return false;
+    }
+    let body = match lower.find("<body") {
+        Some(idx) => &lower[idx..],
+        None => &lower,
+    };
+    for tag in ["div", "main", "section", "ul", "ol"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        let mut cursor = body;
+        while let Some(pos) = cursor.find(&open_pat) {
+            let after_name = &cursor[pos + open_pat.len()..];
+            if !after_name
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                cursor = after_name;
+                continue;
+            }
+            let Some(gt) = after_name.find('>') else {
+                break;
+            };
+            let attrs = &after_name[..gt];
+            let inner = &after_name[gt + 1..];
+            let is_mount = attrs.contains("placeholder")
+                || attrs.contains("id=\"root\"")
+                || attrs.contains("id='root'")
+                || attrs.contains("id=\"app\"")
+                || attrs.contains("id='app'")
+                || attrs.contains("id=\"__next\"")
+                || attrs.contains("id=\"__nuxt\"");
+            if is_mount && inner.trim_start().starts_with(&close_pat) {
+                return true;
+            }
+            cursor = inner;
+        }
+    }
+    false
 }
 
 /// Whether `body` (already lowercased) contains a generic `loading <label>...`

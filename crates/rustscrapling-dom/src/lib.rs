@@ -308,17 +308,17 @@ impl Dom {
     }
 
     /// Every node in document order (pre-order), starting at `id`.
+    /// Iterative so arbitrarily deep HTML trees cannot overflow the stack (#217).
     pub fn descendants_or_self(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        self.walk(id, &mut out);
-        out
-    }
-
-    fn walk(&self, id: NodeId, out: &mut Vec<NodeId>) {
-        out.push(id);
-        for &child in self.children(id) {
-            self.walk(child, out);
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            out.push(cur);
+            for &child in self.children(cur).iter().rev() {
+                stack.push(child);
+            }
         }
+        out
     }
 
     pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
