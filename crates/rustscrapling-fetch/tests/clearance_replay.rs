@@ -312,3 +312,268 @@ async fn a_public_only_client_never_sends_a_replay_to_an_internal_address() {
         "the guard refuses the replay like any other HTTP request"
     );
 }
+
+/// Multi-WAF localhost server that requires specific clearance cookie(s)
+/// AND aligned User-Agent + Sec-CH-UA Chrome major version, otherwise returns
+/// a vendor-specific refusal (403, 429, 202, or 200 WAF interstitial).
+struct MultiWafSite {
+    url: String,
+    version: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl MultiWafSite {
+    fn new(
+        required_cookies: Vec<&'static str>,
+        refusal_status: &'static str,
+        refusal_headers: &'static str,
+        refusal_body: &'static [u8],
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/item", listener.local_addr().unwrap());
+        let version = Arc::new(AtomicUsize::new(1));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (current, count, stopping) = (
+            Arc::clone(&version),
+            Arc::clone(&requests),
+            Arc::clone(&stop),
+        );
+        let page = article();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !stopping.load(Ordering::SeqCst) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut buffer = [0; 4096];
+                        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            let size = socket.read(&mut buffer).unwrap_or(0);
+                            if size == 0 {
+                                break;
+                            }
+                            request.extend_from_slice(&buffer[..size]);
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let ver = current.load(Ordering::SeqCst);
+                        let cookies_ok = required_cookies
+                            .iter()
+                            .all(|name| head.contains(&format!("{name}=tok-v{ver}")));
+                        let ua_ok = head
+                            .contains(&format!("user-agent: {}", AGENT.to_ascii_lowercase()))
+                            && head.contains("sec-ch-ua:")
+                            && head.contains("\"156\"");
+                        let (status, extra, body) = if cookies_ok && ua_ok {
+                            ("200 OK", "", page.as_slice())
+                        } else {
+                            (refusal_status, refusal_headers, refusal_body)
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(body);
+                        let _ = socket.write_all(&response);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("multi-waf site accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            url,
+            version,
+            requests,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for MultiWafSite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct MultiWafBrowser {
+    plain_calls: Arc<AtomicUsize>,
+    cloudflare_calls: Arc<AtomicUsize>,
+    version: Arc<AtomicUsize>,
+    cookie_names: Vec<&'static str>,
+}
+
+impl BrowserBackend for MultiWafBrowser {
+    fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.plain_calls.fetch_add(1, Ordering::SeqCst);
+            let ver = self.version.load(Ordering::SeqCst);
+            let cookies: Vec<serde_json::Value> = self
+                .cookie_names
+                .iter()
+                .map(|name| {
+                    json!({
+                        "name": name,
+                        "value": format!("tok-v{ver}"),
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "expires": -1.0,
+                        "secure": false,
+                    })
+                })
+                .collect();
+            Ok(FetchResponse {
+                status: 200,
+                final_url: url.into(),
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: article(),
+                tier: FetchTier::Browser,
+                protocol: Some("CDP".into()),
+                clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
+            })
+        })
+    }
+
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.cloudflare_calls.fetch_add(1, Ordering::SeqCst);
+            self.fetch(url, headed).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn multi_waf_clearances_replay_over_http_and_evict_on_refusal_then_resolve() {
+    type Case = (
+        &'static str,
+        Vec<&'static str>,
+        &'static str,
+        &'static str,
+        &'static [u8],
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "akamai",
+            vec!["_abck", "bm_sz", "ak_bmsc", "bm_sv"],
+            "403 Forbidden",
+            "Server: AkamaiGHost\r\n",
+            b"<html><title>Access Denied</title>Reference #18.akamai</html>",
+        ),
+        (
+            "datadome",
+            vec!["datadome"],
+            "403 Forbidden",
+            "X-DataDome: protected\r\n",
+            b"<html><body>DataDome blocked</body></html>",
+        ),
+        (
+            "perimeterx",
+            vec!["_px3", "_pxvid", "_pxhd"],
+            "429 Too Many Requests",
+            "X-PX-Blocked: 1\r\n",
+            b"<html><div id=\"px-captcha\"></div></html>",
+        ),
+        (
+            "aws_waf",
+            vec!["aws-waf-token"],
+            "202 Accepted",
+            "x-amzn-waf-action: challenge\r\n",
+            b"<html><script src=\"https://token.awswaf.com/challenge.js\"></script></html>",
+        ),
+        (
+            "incapsula",
+            vec!["reese84", "incap_ses_100_200", "visid_incap_200"],
+            "200 OK",
+            "",
+            b"<html><body>Request unsuccessful. Incapsula incident ID: 9999</body></html>",
+        ),
+    ];
+
+    for (label, cookie_names, refusal_status, refusal_headers, refusal_body) in cases {
+        let site = MultiWafSite::new(
+            cookie_names.clone(),
+            refusal_status,
+            refusal_headers,
+            refusal_body,
+        );
+        let plain_calls = Arc::new(AtomicUsize::new(0));
+        let cf_calls = Arc::new(AtomicUsize::new(0));
+        let fetcher = Fetcher::new(
+            HttpClient::new(HttpOptions::default()).unwrap(),
+            FetchOptions::default(),
+        )
+        .with_browser(Arc::new(MultiWafBrowser {
+            plain_calls: Arc::clone(&plain_calls),
+            cloudflare_calls: Arc::clone(&cf_calls),
+            version: Arc::clone(&site.version),
+            cookie_names,
+        }));
+
+        // 1. Initial browser solve collects the vendor's clearance bundle.
+        let first = fetcher
+            .fetch(HttpRequest::get(site.url.clone()), FetchTier::Browser)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: initial browser solve failed: {e}"));
+        assert_eq!(first.tier, FetchTier::Browser, "{label}");
+        assert!(
+            first.clearance.is_none(),
+            "{label}: clearance stays internal"
+        );
+        assert_eq!(plain_calls.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(cf_calls.load(Ordering::SeqCst), 0, "{label}");
+
+        // 2. Subsequent Auto fetches replay over HTTP with aligned UA + Sec-CH-UA.
+        for _ in 0..2 {
+            let replayed = fetcher
+                .fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: HTTP replay failed: {e}"));
+            assert_eq!(replayed.tier, FetchTier::Http, "{label}");
+            assert_eq!(replayed.status, 200, "{label}");
+        }
+        assert_eq!(
+            plain_calls.load(Ordering::SeqCst),
+            1,
+            "{label}: no browser call while clearance holds"
+        );
+
+        // 3. Site rotates token -> HTTP replay is refused (403/429/202/200 WAF block),
+        //    clearance is immediately evicted, browser re-solves (NOT fetch_cloudflare),
+        //    and subsequent Auto fetch resumes fast HTTP replay with the new token.
+        site.version.store(2, Ordering::SeqCst);
+        let refreshed = fetcher
+            .fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: re-solve after refusal failed: {e}"));
+        assert_eq!(refreshed.tier, FetchTier::Browser, "{label}");
+        assert_eq!(plain_calls.load(Ordering::SeqCst), 2, "{label}");
+        assert_eq!(
+            cf_calls.load(Ordering::SeqCst),
+            0,
+            "{label}: non-Cloudflare refusal must not route to fetch_cloudflare"
+        );
+
+        let replayed_v2 = fetcher
+            .fetch(HttpRequest::get(site.url.clone()), FetchTier::Auto)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: HTTP replay after refresh failed: {e}"));
+        assert_eq!(replayed_v2.tier, FetchTier::Http, "{label}");
+        assert_eq!(replayed_v2.status, 200, "{label}");
+        assert_eq!(plain_calls.load(Ordering::SeqCst), 2, "{label}");
+        assert!(site.requests.load(Ordering::SeqCst) >= 4, "{label}");
+    }
+}
