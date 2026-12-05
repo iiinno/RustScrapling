@@ -7,6 +7,8 @@ description = "Article and text extraction for RustScrapling"
 repository.workspace = true
 
 [dependencies]
+aes = "0.8"
+md-5 = "0.10"
 rustscrapling-dom = { path = "../rustscrapling-dom" }
 rustscrapling-select = { path = "../rustscrapling-select" }
 regex = { workspace = true }
