@@ -110,3 +110,44 @@ fn md_decodes_non_utf8_local_html_files() {
         "unexpected bad_text: {bad_text}"
     );
 }
+
+#[test]
+fn md_reports_typed_pdf_encrypted_error_for_file_and_stdin() {
+    // Regression for #223: local-file and stdin `md` both emit `pdf_encrypted`
+    // for a password-protected PDF.
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let pdf = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n\
+4 0 obj << /Filter /Standard /V 4 /R 4 /Length 128 >> endobj\n\
+trailer << /Root 1 0 R /Encrypt 4 0 R >>\n%%EOF\n";
+
+    let path = std::env::temp_dir().join(format!("rs_enc_{}.pdf", std::process::id()));
+    std::fs::write(&path, pdf).unwrap();
+    let file_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args(["md", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!file_out.status.success());
+    let file_err: Value =
+        serde_json::from_slice(&file_out.stderr).expect("json error on stderr (file)");
+    assert_eq!(file_err["error"]["kind"], "pdf_encrypted");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args(["md", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(pdf).unwrap();
+    let stdin_out = child.wait_with_output().unwrap();
+    assert!(!stdin_out.status.success());
+    let stdin_err: Value =
+        serde_json::from_slice(&stdin_out.stderr).expect("json error on stderr (stdin)");
+    assert_eq!(stdin_err["error"]["kind"], "pdf_encrypted");
+}

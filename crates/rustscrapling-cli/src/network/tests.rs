@@ -156,3 +156,57 @@ fn paragraphs_are_trimmed_to_the_same_budget_as_content() {
     assert!(serialized <= 200, "{serialized}");
     assert_eq!(doc["truncated"], true);
 }
+
+#[test]
+fn headings_are_trimmed_to_the_same_budget_as_content() {
+    // Regression for #222: news/portal pages with dozens of long headlines must
+    // not let `headings` starve `content` under `--max-chars`.
+    let headings: Vec<Value> = (0..100)
+        .map(|i| {
+            json!(format!(
+                "Headline number {i}: breaking systems engineering story"
+            ))
+        })
+        .collect();
+    let mut doc = json!({
+        "schema_version": 1,
+        "headings": headings,
+        "paragraphs": [],
+        "content": {"text": "body text", "markdown": "body text", "html": "<p>body text</p>"},
+        "truncated": false
+    });
+    let originals = vec![
+        "body text".into(),
+        "body text".into(),
+        "<p>body text</p>".into(),
+    ];
+    shrink_contents(&mut doc, &originals, 250);
+    let kept = doc["headings"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept.len() < 100, "kept {}", kept.len());
+    assert!(kept[0].as_str().unwrap().starts_with("Headline number 0"));
+    let serialized: usize = kept.iter().map(|h| h.to_string().chars().count() + 1).sum();
+    assert!(serialized <= 250, "{serialized}");
+    assert_eq!(doc["truncated"], true);
+}
+
+#[test]
+fn md_pdf_errors_use_typed_kinds_matching_get() {
+    // Regression for #223: `md` must map `PdfError` variants to the same typed
+    // CLI error kinds as `get` instead of collapsing them to `unsupported_content`.
+    let cases = [
+        (PdfError::Encrypted, "pdf_encrypted"),
+        (PdfError::ImageOnly { page_count: 3 }, "pdf_image_only"),
+        (
+            PdfError::TooLarge {
+                size: 40_000_000,
+                max_bytes: 33_554_432,
+            },
+            "output_too_large",
+        ),
+        (PdfError::Invalid("truncated".into()), "unsupported_content"),
+    ];
+    for (err, expected_kind) in cases {
+        let json: Value = serde_json::from_str(&pdf_cli_error(err)).unwrap();
+        assert_eq!(json["error"]["kind"], expected_kind);
+    }
+}
