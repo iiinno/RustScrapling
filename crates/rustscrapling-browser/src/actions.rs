@@ -80,6 +80,23 @@ impl LoadState {
             Self::NetworkIdle => "networkIdle",
         }
     }
+
+    /// Returns whether the observed main-frame CDP lifecycle events satisfy
+    /// this load state.
+    ///
+    /// Both Chrome and Obscura v0.2.8+ emit `networkAlmostIdle` alongside
+    /// `networkIdle`. Accepting either for [`LoadState::NetworkIdle`] avoids
+    /// stalling on persistent background connections while staying compatible
+    /// with servers that only emit `networkIdle`.
+    fn is_satisfied_by(self, lifecycle: &HashSet<String>) -> bool {
+        match self {
+            Self::DomContentLoaded => lifecycle.contains("DOMContentLoaded"),
+            Self::Load => lifecycle.contains("load"),
+            Self::NetworkIdle => {
+                lifecycle.contains("networkIdle") || lifecycle.contains("networkAlmostIdle")
+            }
+        }
+    }
 }
 
 /// An element selector (Playwright syntax or `aria-ref=<ref>`) or a
@@ -261,9 +278,8 @@ pub(crate) struct MonitorState {
     /// User-Agent applied via `Emulation.setUserAgentOverride`, so clearance
     /// capture can read it without a `Runtime.evaluate` round-trip.
     pub(crate) applied_user_agent: Option<String>,
-    /// While set, paused requests of a disabled resource type are failed as
-    /// blocked by the client; all others continue unchanged.
-    pub(crate) block_paused_requests: bool,
+    /// WAF-safe resource and tracker filter applied to paused CDP requests.
+    pub(crate) resource_filter: crate::settings::SmartResourceFilter,
     /// Whether `Fetch.enable` is currently sent for this page, so the domain
     /// is enabled once and disabled only when the last user is gone.
     pub(crate) fetch_enabled: bool,
@@ -569,23 +585,19 @@ pub(crate) fn spawn_monitor(
                     else {
                         continue;
                     };
-                    let (block_paused_requests, local_documents, local_origin) = {
+                    let (resource_filter, local_documents, local_origin) = {
                         let mut state = shared.lock();
                         state.requests_paused += 1;
                         (
-                            state.block_paused_requests,
+                            state.resource_filter,
                             state.local_documents,
                             state.local_origin.clone(),
                         )
                     };
-                    let block = block_paused_requests
-                        && event
-                            .params
-                            .get("resourceType")
-                            .and_then(Value::as_str)
-                            .is_some_and(|kind| {
-                                crate::settings::DISABLED_RESOURCE_TYPES.contains(&kind)
-                            });
+                    let request_url = event.params.pointer("/request/url").and_then(Value::as_str);
+                    let resource_type = event.params.get("resourceType").and_then(Value::as_str);
+                    let block =
+                        resource_filter.should_block(request_url.unwrap_or(""), resource_type);
                     // A local-document page is answered from this process only:
                     // its navigation commits at the origin the caller asked for
                     // and every other request is aborted, so a state file can
@@ -1508,7 +1520,7 @@ impl BrowserPage {
                 let notified = self.monitor.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.monitor.lock().lifecycle.contains(wanted) {
+                if state.is_satisfied_by(&self.monitor.lock().lifecycle) {
                     return Ok(());
                 }
                 // Lifecycle events can predate this page monitor (e.g. an
@@ -1941,7 +1953,8 @@ fn action_message(error: BrowserError) -> String {
         | BrowserError::Timeout(message)
         | BrowserError::Protocol(message)
         | BrowserError::Io(message)
-        | BrowserError::Blocked(message) => message,
+        | BrowserError::Blocked(message)
+        | BrowserError::SandboxUnavailable(message) => message,
         BrowserError::Disconnected => "Target page, context or browser has been closed".into(),
     }
 }

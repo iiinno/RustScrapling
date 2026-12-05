@@ -36,6 +36,9 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::Dns => "Check DNS and hostname",
                     FetchErrorKind::Blocked => "Respect source access restrictions",
                     FetchErrorKind::BrowserUnavailable => "Configure a compatible browser",
+                    FetchErrorKind::BrowserSandboxUnavailable => {
+                        "Run as a non-root user with user namespaces enabled, or opt in with --chrome-no-sandbox or RUSTSCRAPLING_CHROME_NO_SANDBOX=1"
+                    }
                     FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
                         "Use a browser tier or inspect the source content"
                     }

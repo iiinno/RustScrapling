@@ -727,6 +727,8 @@ pub struct ScoreBreakdown {
     pub parent_attr_similarity: Option<f64>,
     pub parent_text_similarity: Option<f64>,
     pub siblings_similarity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_shape_similarity: Option<f64>,
     pub total_checks: u32,
 }
 
@@ -859,40 +861,318 @@ fn score_breakdown<'a>(
             parent_attr_similarity,
             parent_text_similarity,
             siblings_similarity,
+            child_shape_similarity: None,
             total_checks: checks,
         },
     )
 }
 
-/// Calibrate raw percentage score into `[0.0, 1.0]` probability-like confidence
-/// accounting for margin over the runner-up candidate and tag-match stability.
+/// Minimum effective score gap (on the 0..100 scale) required between rank #1
+/// and rank #2 when the top match is not an exact 100% match.
+const MIN_RELOCATE_MARGIN: f64 = 5.0;
+
+/// Weight of `child_shape_similarity` (0..100) vs upstream `raw_score` when
+/// relocating multi-child container elements in `relocate_with_report`.
+const CONTAINER_CHILD_SHAPE_WEIGHT: f64 = 0.65;
+
+/// Precomputed child-shape profile of a saved multi-child container element
+/// (`original.children.len() >= 2`). Used exclusively by the calibrated
+/// decision layer (`relocate_with_report`) so upstream `relocate` parity stays
+/// bit-identical.
+struct ContainerProfile<'a> {
+    children: Vec<&'a str>,
+    tag_freqs: HashMap<&'a str, f64>,
+    dominant_tag: &'a str,
+    dominant_count: usize,
+    dominant_ratio: f64,
+}
+
+impl<'a> ContainerProfile<'a> {
+    fn from_dict(original: &'a ElementDict) -> Option<Self> {
+        let children_slice = original.children.as_deref()?;
+        if children_slice.len() < 2 {
+            return None;
+        }
+        let children: Vec<&'a str> = children_slice.iter().map(|s| s.as_str()).collect();
+        let total = children.len() as f64;
+        let mut counts: HashMap<&'a str, usize> = HashMap::new();
+        for &tag in &children {
+            *counts.entry(tag).or_insert(0) += 1;
+        }
+        let (&dominant_tag, &dominant_count) = counts
+            .iter()
+            .max_by(|(t1, c1), (t2, c2)| c1.cmp(c2).then_with(|| t2.cmp(t1)))
+            .expect("children len >= 2");
+        let tag_freqs = counts
+            .into_iter()
+            .map(|(t, c)| (t, c as f64 / total))
+            .collect();
+        Some(Self {
+            children,
+            tag_freqs,
+            dominant_tag,
+            dominant_count,
+            dominant_ratio: dominant_count as f64 / total,
+        })
+    }
+
+    fn score_candidate(&self, dom: &Dom, candidate: NodeId) -> f64 {
+        let cand_child_ids = dom.element_children(candidate);
+        if cand_child_ids.is_empty() {
+            return 0.0;
+        }
+        let cand_tags: Vec<&str> = cand_child_ids
+            .iter()
+            .map(|&c| dom.node(c).tag.as_ref())
+            .collect();
+        let cand_len = cand_tags.len();
+        let orig_len = self.children.len();
+
+        // 1. Normalized child tag distribution overlap (histogram intersection).
+        let mut cand_counts: HashMap<&str, usize> = HashMap::new();
+        for &tag in &cand_tags {
+            *cand_counts.entry(tag).or_insert(0) += 1;
+        }
+        let cand_total = cand_len as f64;
+        let mut dist_sim = 0.0;
+        for (&tag, &orig_p) in &self.tag_freqs {
+            if let Some(&c) = cand_counts.get(tag) {
+                dist_sim += orig_p.min(c as f64 / cand_total);
+            }
+        }
+
+        // 2. Child count similarity.
+        let count_sim = orig_len.min(cand_len) as f64 / orig_len.max(cand_len) as f64;
+
+        // 3. Repeating child shape similarity (dominant tag, repetition ratio,
+        //    internal sub-child homogeneity, and child tag sequence order).
+        let seq_sim = seq_ratio(&self.children, &cand_tags);
+        let repeat_sim = if self.dominant_count >= 2 && self.dominant_ratio >= 0.5 {
+            let (&cand_dom_tag, &cand_dom_count) = cand_counts
+                .iter()
+                .max_by(|(t1, c1), (t2, c2)| c1.cmp(c2).then_with(|| t2.cmp(t1)))
+                .expect("cand_len >= 1");
+            let dom_tag_sim = if self.dominant_tag == cand_dom_tag {
+                1.0
+            } else if tags_compatible(self.dominant_tag, cand_dom_tag) {
+                0.5
+            } else {
+                0.0
+            };
+            let cand_rep_ratio = cand_dom_count as f64 / cand_total;
+            let rep_ratio_sim = 1.0 - (self.dominant_ratio - cand_rep_ratio).abs();
+
+            // Measure internal shape homogeneity across the candidate's
+            // repeating children (distinguishes real item lists from layout
+            // wrappers that happen to contain several heterogeneous <div>s).
+            let cand_homogeneity = if cand_dom_count >= 2 {
+                let mut sig_counts: HashMap<smallvec::SmallVec<[&str; 6]>, usize> = HashMap::new();
+                for &cid in &cand_child_ids {
+                    if dom.node(cid).tag.as_ref() == cand_dom_tag {
+                        let sig: smallvec::SmallVec<[&str; 6]> = dom
+                            .element_children(cid)
+                            .iter()
+                            .map(|&gc| dom.node(gc).tag.as_ref())
+                            .collect();
+                        *sig_counts.entry(sig).or_insert(0) += 1;
+                    }
+                }
+                let max_sig = sig_counts.values().copied().max().unwrap_or(0);
+                max_sig as f64 / cand_dom_count as f64
+            } else {
+                0.0
+            };
+
+            dom_tag_sim * (0.50 + 0.30 * rep_ratio_sim + 0.20 * cand_homogeneity) * 0.85
+                + 0.15 * seq_sim
+        } else {
+            seq_sim
+        };
+
+        (0.40 * dist_sim + 0.25 * count_sim + 0.35 * repeat_sim).clamp(0.0, 1.0)
+    }
+}
+
+fn tag_family(tag: &str) -> Option<&'static str> {
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some("heading"),
+        "ul" | "ol" | "menu" => Some("list"),
+        "div" | "section" | "article" | "main" | "aside" | "header" | "footer" | "nav" => {
+            Some("block_container")
+        }
+        "span" | "strong" | "em" | "b" | "i" | "small" | "mark" | "label" | "time" => {
+            Some("inline_text")
+        }
+        "p" | "blockquote" | "figcaption" => Some("paragraph"),
+        "a" | "button" => Some("interactive"),
+        "td" | "th" => Some("table_cell"),
+        _ => None,
+    }
+}
+
+fn tags_compatible(a: &str, b: &str) -> bool {
+    a == b || (tag_family(a).is_some() && tag_family(a) == tag_family(b))
+}
+
+fn strip_doc_boilerplate<'a>(ancestors: &'a [&'a str]) -> &'a [&'a str] {
+    let mut s = ancestors;
+    if s.first().copied() == Some("html") {
+        s = &s[1..];
+    }
+    if s.first().copied() == Some("body") {
+        s = &s[1..];
+    }
+    s
+}
+
+/// Ancestor tag path similarity excluding universal `html`/`body` wrappers and
+/// the element's own tag, so unrelated elements under `<html><body>` do not get
+/// an inflated baseline path score.
+fn ancestor_path_similarity(dom: &Dom, orig_path: &[&str], candidate: NodeId) -> (f64, bool) {
+    let orig_anc_raw = &orig_path[..orig_path.len().saturating_sub(1)];
+    let orig_anc = strip_doc_boilerplate(orig_anc_raw);
+
+    let mut cand_anc_rev: smallvec::SmallVec<[&str; 12]> = smallvec::SmallVec::new();
+    let mut cur = element_parent(dom, candidate);
+    while let Some(p) = cur {
+        cand_anc_rev.push(dom.node(p).tag.as_ref());
+        cur = element_parent(dom, p);
+    }
+    cand_anc_rev.reverse();
+    let cand_anc = strip_doc_boilerplate(&cand_anc_rev);
+
+    let sim = if orig_anc.is_empty() && cand_anc.is_empty() {
+        1.0
+    } else if orig_anc.is_empty() || cand_anc.is_empty() {
+        0.0
+    } else {
+        seq_ratio(orig_anc, cand_anc)
+    };
+    (sim, orig_anc.is_empty())
+}
+
+fn has_strong_id_anchor(dom: &Dom, ctx: &OriginalCtx<'_>, candidate: NodeId) -> bool {
+    let Some((_, orig_id)) = ctx.special_attrs.iter().find(|(k, _)| *k == "id") else {
+        return false;
+    };
+    let cand_attrs = cleaned_attr_view(dom, candidate);
+    let Some(cand_id) = view_lookup(&cand_attrs, "id") else {
+        return false;
+    };
+    str_ratio(orig_id, cand_id) >= 0.85
+}
+
+/// Detect when the top candidate diverges sharply from the saved fingerprint in
+/// tag compatibility, ancestor path, and child structure, so unrelated elements
+/// are rejected even when thresholds are lowered.
+fn detect_structural_mismatch(
+    dom: &Dom,
+    ctx: &OriginalCtx<'_>,
+    container: Option<&ContainerProfile<'_>>,
+    original_children_len: usize,
+    candidate: NodeId,
+    breakdown: &ScoreBreakdown,
+) -> Option<String> {
+    let cand_tag = dom.node(candidate).tag.as_ref();
+    let tag_compat = tags_compatible(ctx.tag, cand_tag);
+    let (anc_sim, orig_anc_empty) = ancestor_path_similarity(dom, &ctx.path, candidate);
+    let cand_children_len = dom.element_children(candidate).len();
+    let strong_id = has_strong_id_anchor(dom, ctx, candidate);
+    let text_sim = breakdown.text_similarity.unwrap_or(0.0);
+    let special_attr_sim = breakdown.special_attr_similarity.unwrap_or(0.0);
+    let strong_anchor = strong_id || text_sim >= 0.55 || special_attr_sim >= 0.65;
+
+    if container.is_some() {
+        let child_sim = breakdown.child_shape_similarity.unwrap_or(0.0);
+        if cand_children_len == 0 && !strong_id {
+            return Some(format!(
+                "container fingerprint ({original_children_len} children) cannot relocate to leaf <{cand_tag}>"
+            ));
+        }
+        if child_sim < 0.30 && !strong_anchor {
+            return Some(format!(
+                "container child structure diverged (child_shape_similarity={child_sim:.2})"
+            ));
+        }
+        if child_sim < 0.45 && !tag_compat && anc_sim < 0.40 && !strong_anchor {
+            return Some(format!(
+                "container tag <{}> vs <{cand_tag}>, ancestor path ({anc_sim:.2}), and child structure ({child_sim:.2}) diverged",
+                ctx.tag
+            ));
+        }
+        return None;
+    }
+
+    if original_children_len == 0 && cand_children_len >= 2 && !strong_anchor {
+        return Some(format!(
+            "leaf fingerprint <{}> cannot relocate to multi-child container <{cand_tag}> ({cand_children_len} children)",
+            ctx.tag
+        ));
+    }
+
+    if !tag_compat && !strong_anchor {
+        if anc_sim < 0.45 {
+            return Some(format!(
+                "incompatible tag <{}> vs <{cand_tag}> with diverged ancestor path ({anc_sim:.2})",
+                ctx.tag
+            ));
+        }
+        if text_sim < 0.35 && special_attr_sim < 0.40 {
+            return Some(format!(
+                "incompatible tag <{}> vs <{cand_tag}> without text or attribute anchor",
+                ctx.tag
+            ));
+        }
+    }
+
+    if !strong_id
+        && ctx.text.is_some()
+        && text_sim < 0.25
+        && special_attr_sim < 0.35
+        && ((anc_sim < 0.35 && breakdown.parent_tag_similarity.unwrap_or(0.0) < 0.5)
+            || (orig_anc_empty && text_sim < 0.20))
+    {
+        return Some(format!(
+            "ancestor path ({anc_sim:.2}), text ({text_sim:.2}), and attributes ({special_attr_sim:.2}) all diverged"
+        ));
+    }
+
+    None
+}
+
+/// Calibrate effective percentage score into `[0.0, 1.0]` probability-like
+/// confidence accounting for margin over the runner-up candidate and
+/// tag-match / child-shape stability.
 #[inline]
 fn calibrate_confidence(
-    raw_score: f64,
-    second_distinct_score: Option<f64>,
+    effective_score: f64,
+    second_score: Option<f64>,
     breakdown: &ScoreBreakdown,
 ) -> f64 {
-    let base = (raw_score / 100.0).clamp(0.0, 1.0);
-    let margin_factor = match second_distinct_score {
-        Some(second) if raw_score < 85.0 => {
-            let margin = ((raw_score - second).max(0.0) / 8.0).min(1.0);
+    let base = (effective_score / 100.0).clamp(0.0, 1.0);
+    let margin_factor = match second_score {
+        Some(second) if effective_score < 85.0 => {
+            let margin = ((effective_score - second).max(0.0) / 8.0).min(1.0);
             0.80 + 0.20 * margin
         }
         _ => 1.0,
     };
-    // Penalize tag mismatches when text similarity is also weak (common false-positive mode).
-    let anchor_factor =
-        if breakdown.tag_match < 0.5 && breakdown.text_similarity.unwrap_or(0.0) < 0.65 {
-            0.75
-        } else {
-            1.0
-        };
+    // Penalize tag mismatches when neither text nor child shape strongly anchors the match.
+    let anchor_factor = if breakdown.tag_match < 0.5
+        && breakdown.text_similarity.unwrap_or(0.0) < 0.65
+        && breakdown.child_shape_similarity.unwrap_or(0.0) < 0.70
+    {
+        0.75
+    } else {
+        1.0
+    };
     let calibrated = (base * margin_factor * anchor_factor).clamp(0.0, 1.0);
     (calibrated * 10_000.0).round() / 10_000.0
 }
 
 /// Calibrated relocation returning top-k candidates, per-feature score breakdowns,
-/// and explicit abstention when candidates fall below `percentage` or `min_confidence`.
+/// and explicit abstention when candidates fail structural compatibility, margin,
+/// `percentage`, or `min_confidence` guards.
 pub fn relocate_with_report(
     dom: &Dom,
     scope: NodeId,
@@ -914,21 +1194,59 @@ pub fn relocate_with_report(
     }
 
     let ctx = OriginalCtx::new(original);
-    let scores = relocation_scores(dom, &ctx, &candidates);
+    let raw_scores = relocation_scores(dom, &ctx, &candidates);
+    let container_profile = ContainerProfile::from_dict(original);
+    let original_children_len = original.children.as_ref().map_or(0, Vec::len);
 
-    let mut ranked: Vec<(NodeId, f64)> = candidates.into_iter().zip(scores).collect();
+    // Ranked tuple: (node_id, effective_score, raw_score, child_shape_similarity)
+    let mut ranked: Vec<(NodeId, f64, f64, Option<f64>)> =
+        if let Some(ref profile) = container_profile {
+            candidates
+                .par_iter()
+                .zip(raw_scores.par_iter())
+                .map(|(&node_id, &raw)| {
+                    let child_sim = profile.score_candidate(dom, node_id);
+                    let eff = py_round2(
+                        (1.0 - CONTAINER_CHILD_SHAPE_WEIGHT) * raw
+                            + CONTAINER_CHILD_SHAPE_WEIGHT * (child_sim * 100.0),
+                    );
+                    (
+                        node_id,
+                        eff,
+                        raw,
+                        Some(py_round2(child_sim * 100.0) / 100.0),
+                    )
+                })
+                .collect()
+        } else {
+            candidates
+                .into_iter()
+                .zip(raw_scores)
+                .map(|(node_id, raw)| (node_id, raw, raw, None))
+                .collect()
+        };
+
     ranked.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.0.cmp(&b.0))
     });
 
     let highest = ranked[0].1;
-    let second_distinct = ranked.iter().map(|(_, s)| *s).find(|&s| s < highest);
+    let second_score = ranked.get(1).map(|r| r.1);
+    let second_distinct = ranked.iter().map(|r| r.1).find(|&s| s < highest);
+    let competitor_score = if highest >= 99.99 {
+        second_distinct
+    } else {
+        second_score
+    };
+
     let mut caches = ThreadCaches::default();
-    let mut describe = |node_id: NodeId| {
-        let (raw_score, breakdown) = score_breakdown(dom, &ctx, node_id, &mut caches);
-        let confidence = calibrate_confidence(raw_score, second_distinct, &breakdown);
+    let mut describe = |node_id: NodeId, eff: f64, child_sim: Option<f64>| {
+        let (raw_score, mut breakdown) = score_breakdown(dom, &ctx, node_id, &mut caches);
+        breakdown.child_shape_similarity = child_sim;
+        let confidence = calibrate_confidence(eff, competitor_score, &breakdown);
         RelocateCandidate {
             node_id,
             tag: dom.node(node_id).tag.to_string(),
@@ -942,18 +1260,36 @@ pub fn relocate_with_report(
     let top_candidates: Vec<RelocateCandidate> = ranked
         .iter()
         .take(k)
-        .map(|&(node_id, _)| describe(node_id))
+        .map(|&(node_id, eff, _, child_sim)| describe(node_id, eff, child_sim))
         .collect();
     // `relocate` returns every element tied at the top score, however many;
     // the report must adopt the same set even when it exceeds `top_k`.
-    let tied: Vec<NodeId> = ranked
+    let tied: Vec<(NodeId, f64, Option<f64>)> = ranked
         .iter()
-        .take_while(|(_, score)| *score == highest)
-        .map(|&(node_id, _)| node_id)
+        .take_while(|r| r.1 == highest)
+        .map(|&(node_id, eff, _, child_sim)| (node_id, eff, child_sim))
         .collect();
 
-    let best_conf = top_candidates.first().map(|c| c.confidence).unwrap_or(0.0);
-    if highest < percentage as f64 {
+    let best = &top_candidates[0];
+    let best_conf = best.confidence;
+
+    if let Some(mismatch_detail) = detect_structural_mismatch(
+        dom,
+        &ctx,
+        container_profile.as_ref(),
+        original_children_len,
+        best.node_id,
+        &best.breakdown,
+    ) {
+        RelocateReport {
+            decision: RelocateDecision::Abstained,
+            threshold_percentage: percentage,
+            min_confidence,
+            selected: Vec::new(),
+            top_k: top_candidates,
+            abstain_reason: Some(format!("structural_mismatch: {mismatch_detail}")),
+        }
+    } else if highest < percentage as f64 {
         RelocateReport {
             decision: RelocateDecision::Abstained,
             threshold_percentage: percentage,
@@ -962,6 +1298,18 @@ pub fn relocate_with_report(
             top_k: top_candidates,
             abstain_reason: Some(format!(
                 "best score {highest:.2} is below threshold {percentage}"
+            )),
+        }
+    } else if let Some(comp) = competitor_score.filter(|&c| highest - c < MIN_RELOCATE_MARGIN) {
+        let gap = highest - comp;
+        RelocateReport {
+            decision: RelocateDecision::Abstained,
+            threshold_percentage: percentage,
+            min_confidence,
+            selected: Vec::new(),
+            top_k: top_candidates,
+            abstain_reason: Some(format!(
+                "ambiguous_margin: rank #1 ({highest:.2}) and rank #2 ({comp:.2}) gap {gap:.2} is below minimum {MIN_RELOCATE_MARGIN:.2}"
             )),
         }
     } else if best_conf < min_confidence {
@@ -978,12 +1326,12 @@ pub fn relocate_with_report(
     } else {
         let selected: Vec<RelocateCandidate> = tied
             .into_iter()
-            .map(|node_id| {
+            .map(|(node_id, eff, child_sim)| {
                 top_candidates
                     .iter()
                     .find(|c| c.node_id == node_id)
                     .cloned()
-                    .unwrap_or_else(|| describe(node_id))
+                    .unwrap_or_else(|| describe(node_id, eff, child_sim))
             })
             .collect();
         RelocateReport {
@@ -1114,5 +1462,199 @@ mod confidence_tests {
             let (raw, _) = score_breakdown(&after, &ctx, node, &mut caches);
             assert_eq!(raw, score, "node {node}");
         }
+    }
+
+    #[test]
+    fn lowered_threshold_still_abstains_instead_of_picking_unrelated_price_div() {
+        // Case 1: saved leaf headline inside <main><article> is removed; only an
+        // unrelated price <div> remains. Lowering percentage/min_confidence to 0
+        // must still abstain with structural_mismatch.
+        let before_leaf = parse_html(
+            "<html><body><main><article><h2 class='post-title'>Rust Release Notes</h2></article></main></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let orig_h2 = before_leaf
+            .descendants_or_self(before_leaf.root)
+            .into_iter()
+            .find(|&n| before_leaf.node(n).tag == "h2")
+            .unwrap();
+        let leaf_dict = element_to_dict(&before_leaf, orig_h2);
+
+        let after_unrelated = parse_html(
+            "<html><body><aside><div class='price'>¥3,980</div></aside></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let root_after = after_unrelated.document_element().unwrap();
+        let rep_leaf = relocate_with_report(&after_unrelated, root_after, &leaf_dict, 0, 3, 0.0);
+        assert_eq!(rep_leaf.decision, RelocateDecision::Abstained);
+        assert!(rep_leaf.selected.is_empty());
+        assert!(
+            rep_leaf
+                .abstain_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("structural_mismatch")),
+            "expected structural_mismatch, got {:?}",
+            rep_leaf.abstain_reason
+        );
+
+        // Case 2: saved multi-child container is removed; only an unrelated leaf
+        // price <div> remains. Must also abstain with structural_mismatch even at 0%.
+        let before_container = parse_html(
+            "<html><body><main><div class='article-list'>\
+             <article><h3>A1</h3><p>Body 1</p></article>\
+             <article><h3>A2</h3><p>Body 2</p></article>\
+             <article><h3>A3</h3><p>Body 3</p></article>\
+             </div></main></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let orig_container = before_container
+            .descendants_or_self(before_container.root)
+            .into_iter()
+            .find(|&n| {
+                before_container.node(n).tag == "div"
+                    && before_container
+                        .node(n)
+                        .attrs
+                        .iter()
+                        .any(|(k, v)| k.as_ref() == "class" && v == "article-list")
+            })
+            .unwrap();
+        let container_dict = element_to_dict(&before_container, orig_container);
+
+        let rep_container =
+            relocate_with_report(&after_unrelated, root_after, &container_dict, 0, 3, 0.0);
+        assert_eq!(rep_container.decision, RelocateDecision::Abstained);
+        assert!(rep_container.selected.is_empty());
+        assert!(
+            rep_container
+                .abstain_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("structural_mismatch")),
+            "expected structural_mismatch, got {:?}",
+            rep_container.abstain_reason
+        );
+    }
+
+    #[test]
+    fn article_list_container_relocates_across_class_rename_and_nesting_depth() {
+        let before = parse_html(
+            "<html><body><main><div class='article-list'>\
+             <article><h2>Post 1</h2><p>Summary 1</p></article>\
+             <article><h2>Post 2</h2><p>Summary 2</p></article>\
+             <article><h2>Post 3</h2><p>Summary 3</p></article>\
+             <article><h2>Post 4</h2><p>Summary 4</p></article>\
+             </div></main></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let orig_container = before
+            .descendants_or_self(before.root)
+            .into_iter()
+            .find(|&n| {
+                before.node(n).tag == "div"
+                    && before
+                        .node(n)
+                        .attrs
+                        .iter()
+                        .any(|(k, v)| k.as_ref() == "class" && v == "article-list")
+            })
+            .unwrap();
+        let dict = element_to_dict(&before, orig_container);
+
+        // Redesigned page:
+        // - Decoy <div> sits at the old nesting depth (<main> > <div>)
+        // - Real article list has a renamed class ('feed-v2-cards') and is nested deeper
+        //   inside extra wrapper elements, with 5 articles instead of 4.
+        let after = parse_html(
+            "<html><body><main>\
+             <div class='promo-banner'><span>Spring Sale</span></div>\
+             <div class='layout-shell'><section class='feed-wrap'>\
+             <div class='feed-v2-cards'>\
+             <article><h2>Post 1</h2><p>Summary 1</p></article>\
+             <article><h2>Post 2</h2><p>Summary 2</p></article>\
+             <article><h2>Post 3</h2><p>Summary 3</p></article>\
+             <article><h2>Post 4</h2><p>Summary 4</p></article>\
+             <article><h2>Post 5</h2><p>Summary 5</p></article>\
+             </div>\
+             </section></div>\
+             </main></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let root_after = after.document_element().unwrap();
+        let expected_node = after
+            .descendants_or_self(after.root)
+            .into_iter()
+            .find(|&n| {
+                after.node(n).tag == "div"
+                    && after
+                        .node(n)
+                        .attrs
+                        .iter()
+                        .any(|(k, v)| k.as_ref() == "class" && v == "feed-v2-cards")
+            })
+            .unwrap();
+
+        let report = relocate_with_report(&after, root_after, &dict, 50, 5, 0.5);
+        assert_eq!(
+            report.decision,
+            RelocateDecision::Adopted,
+            "report={report:?}"
+        );
+        assert_eq!(report.selected.len(), 1);
+        assert_eq!(report.selected[0].node_id, expected_node);
+        assert!(
+            report.selected[0]
+                .breakdown
+                .child_shape_similarity
+                .is_some_and(|s| s >= 0.85),
+            "expected high child_shape_similarity, got {:?}",
+            report.selected[0].breakdown.child_shape_similarity
+        );
+    }
+
+    #[test]
+    fn close_rank1_rank2_tie_abstains_with_ambiguous_margin() {
+        let before = parse_html(
+            "<html><body><section id='catalog'><span class='price-tag' data-sku='SKU-100'>¥12,800</span></section></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let orig_span = before
+            .descendants_or_self(before.root)
+            .into_iter()
+            .find(|&n| before.node(n).tag == "span")
+            .unwrap();
+        let dict = element_to_dict(&before, orig_span);
+
+        // Two competing drifted candidates with nearly identical scores (both
+        // structurally valid, differing only by 1 character in class/text).
+        let after = parse_html(
+            "<html><body><section id='catalog'>\
+             <span class='item-cost-a' data-sku='SKU-101'>¥12,900</span>\
+             <span class='item-cost-b' data-sku='SKU-102'>¥12,850</span>\
+             </section></body></html>",
+            &Html5Options::default(),
+        )
+        .unwrap();
+        let root_after = after.document_element().unwrap();
+        let report = relocate_with_report(&after, root_after, &dict, 20, 3, 0.2);
+        assert_eq!(
+            report.decision,
+            RelocateDecision::Abstained,
+            "expected abstention on close #1/#2 tie, got {report:?}"
+        );
+        assert!(report.selected.is_empty());
+        assert!(
+            report
+                .abstain_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("ambiguous_margin")),
+            "expected ambiguous_margin, got {:?}",
+            report.abstain_reason
+        );
     }
 }

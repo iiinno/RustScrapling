@@ -152,17 +152,46 @@ impl BrowserLane {
         init_script: Option<InitScript>,
         wait: PageWait,
     ) -> Option<Arc<Self>> {
+        Self::open_with_options(
+            chrome_path,
+            obscura_path,
+            endpoint,
+            proxy,
+            init_script,
+            wait,
+            rustscrapling_browser::chrome_no_sandbox_from_env(),
+        )
+    }
+
+    /// [`Self::open_with_wait`] with explicit Chrome `--no-sandbox` opt-in
+    /// (Issue #148; off by default per D-011).
+    pub fn open_with_options(
+        chrome_path: Option<PathBuf>,
+        obscura_path: Option<PathBuf>,
+        endpoint: Option<String>,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+        wait: PageWait,
+        chrome_no_sandbox: bool,
+    ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
-        let primary = CdpBackend::with_source(
+        let primary = CdpBackend::with_source_options(
             lane.primary.clone(),
             proxy.clone(),
             init_script.clone(),
             wait.clone(),
+            chrome_no_sandbox,
         );
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
             Some(source) => {
-                let fallback = CdpBackend::with_source(source.clone(), proxy, init_script, wait);
+                let fallback = CdpBackend::with_source_options(
+                    source.clone(),
+                    proxy,
+                    init_script,
+                    wait,
+                    chrome_no_sandbox,
+                );
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
                     primary,
@@ -270,6 +299,8 @@ pub struct CdpBackend {
     init_script: Option<InitScript>,
     /// Upstream post-load waits for every page this engine reads.
     wait: PageWait,
+    /// Explicit opt-in to Chrome `--no-sandbox` (off by default; Issue #148).
+    chrome_no_sandbox: bool,
     /// Headless browsers, each with its own process, guard and serialized
     /// default page; requests run in parallel across them (#41). They are
     /// launched only when that many requests overlap.
@@ -351,21 +382,41 @@ pub fn set_default_pool_size(size: usize) {
 }
 
 impl CdpBackend {
-    fn with_source(
+    fn with_source_options(
         source: BrowserSource,
         proxy: Option<String>,
         init_script: Option<InitScript>,
         wait: PageWait,
+        chrome_no_sandbox: bool,
     ) -> Arc<Self> {
-        Self::with_pool(source, proxy, init_script, wait, pool_size())
+        Self::with_pool_options(
+            source,
+            proxy,
+            init_script,
+            wait,
+            pool_size(),
+            chrome_no_sandbox,
+        )
     }
 
+    #[cfg(test)]
     fn with_pool(
         source: BrowserSource,
         proxy: Option<String>,
         init_script: Option<InitScript>,
         wait: PageWait,
         size: usize,
+    ) -> Arc<Self> {
+        Self::with_pool_options(source, proxy, init_script, wait, size, false)
+    }
+
+    fn with_pool_options(
+        source: BrowserSource,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+        wait: PageWait,
+        size: usize,
+        chrome_no_sandbox: bool,
     ) -> Arc<Self> {
         let idle_ms = idle_timeout_ms_for(&source);
         Arc::new(Self {
@@ -374,6 +425,7 @@ impl CdpBackend {
             proxy,
             init_script,
             wait,
+            chrome_no_sandbox,
             headless: (0..size)
                 .map(|_| Mutex::new(BrowserSlot::empty()))
                 .collect(),
@@ -638,6 +690,7 @@ impl CdpBackend {
                 BrowserSource::Chrome(path) => {
                     let mut launch = LaunchOptions::new(path);
                     launch.headless = !headed;
+                    launch.no_sandbox = self.chrome_no_sandbox;
                     launch.proxy = self.proxy.clone();
                     launch.extra_args = rustscrapling_browser::upstream_launch_args(!headed);
                     launch.init_script = self.init_script.clone();
@@ -647,11 +700,21 @@ impl CdpBackend {
                     BrowserClient::launch(launch).await
                 }
             }
-            .map_err(|e| FetchError {
-                // An engine that cannot start is the one failure the ladder
-                // hands to the other engine (D-041).
-                kind: FetchErrorKind::BrowserUnavailable,
-                ..failed(&format!("Could not initialize CDP browser: {e}"))
+            .map_err(|e| match e {
+                rustscrapling_browser::BrowserError::SandboxUnavailable(message) => FetchError {
+                    kind: FetchErrorKind::BrowserSandboxUnavailable,
+                    message: format!("Could not initialize CDP browser: {message}"),
+                    hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
+                    status: None,
+                    final_url: None,
+                    waf_vendor: None,
+                },
+                e => FetchError {
+                    // An engine that cannot start is the one failure the ladder
+                    // hands to the other engine (D-041).
+                    kind: FetchErrorKind::BrowserUnavailable,
+                    ..failed(&format!("Could not initialize CDP browser: {e}"))
+                },
             })?;
             if guard.evicted_idle {
                 guard.evicted_idle = false;
@@ -836,6 +899,7 @@ impl CdpBackend {
             referrer: Some("https://www.google.com/".into()),
             max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
             wait: self.wait.clone(),
+            resource_filter: rustscrapling_browser::SmartResourceFilter::default(),
         }
     }
 }
@@ -937,7 +1001,7 @@ async fn browser_clearance(client: &BrowserClient, page_url: &str) -> Option<Cle
 /// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
 const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
 
-fn chrome_executable() -> Option<PathBuf> {
+pub(crate) fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_CHROME_PATH") {
         let executable = PathBuf::from(path);
         if executable.is_file() {

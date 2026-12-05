@@ -174,7 +174,8 @@ impl BlockKind {
             | FetchErrorKind::Proxy
             | FetchErrorKind::Transport
             | FetchErrorKind::Browser
-            | FetchErrorKind::BrowserUnavailable => Self::Transport,
+            | FetchErrorKind::BrowserUnavailable
+            | FetchErrorKind::BrowserSandboxUnavailable => Self::Transport,
             _ => Self::Other,
         }
     }

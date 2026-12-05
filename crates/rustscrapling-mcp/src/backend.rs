@@ -82,15 +82,27 @@ impl From<rustscrapling_http::HttpError> for BackendError {
 }
 impl From<rustscrapling_browser::BrowserError> for BackendError {
     fn from(error: rustscrapling_browser::BrowserError) -> Self {
-        let kind = match error {
-            rustscrapling_browser::BrowserError::Timeout(_) => "timeout",
-            rustscrapling_browser::BrowserError::InvalidArgument(_) => "invalid_arguments",
-            rustscrapling_browser::BrowserError::Disconnected => "browser_disconnected",
-            rustscrapling_browser::BrowserError::Io(_) => "browser_io",
-            rustscrapling_browser::BrowserError::Protocol(_) => "browser_protocol",
-            rustscrapling_browser::BrowserError::Blocked(_) => "blocked",
-        };
-        Self::new(kind, error.to_string())
+        match error {
+            rustscrapling_browser::BrowserError::SandboxUnavailable(_) => Self {
+                kind: "browser_sandbox_unavailable".into(),
+                message: error.to_string(),
+                hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
+                status: None,
+                final_url: None,
+            },
+            other => {
+                let kind = match other {
+                    rustscrapling_browser::BrowserError::Timeout(_) => "timeout",
+                    rustscrapling_browser::BrowserError::InvalidArgument(_) => "invalid_arguments",
+                    rustscrapling_browser::BrowserError::Disconnected => "browser_disconnected",
+                    rustscrapling_browser::BrowserError::Io(_) => "browser_io",
+                    rustscrapling_browser::BrowserError::Protocol(_) => "browser_protocol",
+                    rustscrapling_browser::BrowserError::Blocked(_) => "blocked",
+                    rustscrapling_browser::BrowserError::SandboxUnavailable(_) => unreachable!(),
+                };
+                Self::new(kind, other.to_string())
+            }
+        }
     }
 }
 
@@ -395,10 +407,26 @@ pub struct RuntimeBackend {
     init_script: Option<InitScript>,
     /// Opt-in LimitBreak runtime (D-060). `None` by default for zero overhead.
     limitbreak: Option<Arc<LimitBreakRuntime>>,
+    /// Server-wide opt-in for Chrome `--no-sandbox` (off by default; Issue #148).
+    chrome_no_sandbox: bool,
 }
 impl RuntimeBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Explicitly enable Chrome `--no-sandbox` server-wide (Issue #148).
+    pub fn with_chrome_no_sandbox(mut self, enabled: bool) -> Self {
+        self.chrome_no_sandbox = enabled;
+        self
+    }
+
+    /// Whether Chrome `--no-sandbox` was explicitly opted into via server flag,
+    /// `RUSTSCRAPLING_CHROME_NO_SANDBOX=1`, or per-call `no_sandbox: true`.
+    fn chrome_no_sandbox_enabled(&self, args: &Map<String, Value>) -> Result<bool, BackendError> {
+        Ok(self.chrome_no_sandbox
+            || rustscrapling_browser::chrome_no_sandbox_from_env()
+            || opt_bool(args, "no_sandbox", false)?)
     }
 
     /// Attach an opt-in LimitBreak runtime (D-060).
@@ -475,6 +503,11 @@ impl RuntimeBackend {
         {
             return Ok(());
         }
+        if let Some(category) = rustscrapling_http::internal_hostname_category(&host) {
+            return Err(Self::blocked(format!(
+                "{host} ({category}) is a reserved/internal hostname; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
+            )));
+        }
         let port = url.port_or_known_default().unwrap_or(443);
         let addresses: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
             Ok(address) => vec![address],
@@ -484,13 +517,16 @@ impl RuntimeBackend {
                 .map(|socket| socket.ip())
                 .collect(),
         };
-        if addresses.is_empty()
-            || addresses
-                .iter()
-                .any(|address| rustscrapling_http::is_internal_address(*address))
-        {
+        if addresses.is_empty() {
             return Err(Self::blocked(format!(
                 "{host} is a loopback/private/internal address; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
+            )));
+        }
+        if let Some((ip, category)) = addresses.iter().find_map(|address| {
+            rustscrapling_http::internal_address_category(*address).map(|cat| (*address, cat))
+        }) {
+            return Err(Self::blocked(format!(
+                "{host} resolved to {ip} ({category}), which is a loopback/private/internal address; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
             )));
         }
         Ok(())
@@ -635,7 +671,11 @@ impl RuntimeBackend {
                 AddOptions::new(),
             )
             .map_err(|_| duplicate_session(&id))?;
-        Ok(structured(json!({"session_id":id,"session_type":ty})))
+        let mut payload = json!({"session_id":id,"session_type":ty});
+        if ty == "stealthy" && self.chrome_no_sandbox_enabled(args)? {
+            record_sandbox_warning(&mut payload, true);
+        }
+        Ok(structured(payload))
     }
 
     /// Upstream `StealthySession.start` / `AsyncStealthySession.start` refuse a
@@ -1213,14 +1253,15 @@ impl RuntimeBackend {
         }
     }
 
-    async fn launch_chrome(
+    fn build_chrome_launch_options(
         &self,
         args: &Map<String, Value>,
         path: &Path,
         proxy: Option<&ProxyConfig>,
-    ) -> Result<BrowserClient, BackendError> {
+    ) -> Result<LaunchOptions, BackendError> {
         let mut launch = LaunchOptions::new(path.to_path_buf());
         launch.headless = opt_bool(args, "headless", true)?;
+        launch.no_sandbox = self.chrome_no_sandbox_enabled(args)?;
         if self.policy.block_private {
             launch.net_guard = Some(self.browser_net_guard());
         }
@@ -1254,6 +1295,16 @@ impl RuntimeBackend {
                 .extra_args
                 .push("--fingerprinting-canvas-image-data-noise".to_owned());
         }
+        Ok(launch)
+    }
+
+    async fn launch_chrome(
+        &self,
+        args: &Map<String, Value>,
+        path: &Path,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<BrowserClient, BackendError> {
+        let launch = self.build_chrome_launch_options(args, path, proxy)?;
         Ok(BrowserClient::launch(launch).await?)
     }
 
@@ -1329,6 +1380,7 @@ impl RuntimeBackend {
             headless: opt_bool(args, "headless", true)? && opt_str(args, "cdp_url")?.is_none(),
             cookies,
             viewport: opt_str(args, "cdp_url")?.is_none().then_some((1920, 1080)),
+            ..PageSettings::default()
         };
         if let Err(error) = page.apply_settings(&settings).await {
             let _ = page.close().await;
@@ -1443,6 +1495,7 @@ impl RuntimeBackend {
         let effective = self.apply_limitbreak_browser_args(args, url);
         let plan = self.browser_plan(&effective)?;
         let (capture, note) = self.capture_with_ladder(&effective, &plan).await?;
+        let no_sandbox = self.chrome_no_sandbox_enabled(&effective)?;
         render_browser_with_note(
             &capture.body,
             &capture.final_url,
@@ -1450,6 +1503,7 @@ impl RuntimeBackend {
             &effective,
             note.as_ref(),
             self.limitbreak.as_deref(),
+            no_sandbox,
         )
     }
     async fn browser_fetch(&self, args: &Map<String, Value>) -> Outcome {
@@ -1547,9 +1601,13 @@ impl RuntimeBackend {
             let mut result =
                 json!({"status":status.unwrap_or(0),"url":final_url,"content":[snapshot]});
             record_note(&mut result, note.as_ref());
+            let no_sandbox =
+                self.chrome_no_sandbox_enabled(&session_launch_args(&session.settings))?;
+            record_sandbox_warning(&mut result, no_sandbox);
             record_limitbreak(&mut result, &final_url, &body, self.limitbreak.as_deref())?;
             return Ok(structured(result));
         }
+        let no_sandbox = self.chrome_no_sandbox_enabled(&session_launch_args(&session.settings))?;
         render_browser_with_note(
             &body,
             &final_url,
@@ -1557,6 +1615,7 @@ impl RuntimeBackend {
             args,
             note.as_ref(),
             self.limitbreak.as_deref(),
+            no_sandbox,
         )
     }
     /// Fetch the call's URL on one engine: launch it, open a configured page,
@@ -2681,6 +2740,7 @@ fn browser_session_settings(args: &Map<String, Value>) -> Result<Value, BackendE
             "hide_canvas",
             "block_webrtc",
             "allow_webgl",
+            "no_sandbox",
         ] {
             if let Some(value) = args.get(key).filter(|v| !v.is_object() && !v.is_array()) {
                 settings.insert(key.to_owned(), value.clone());
@@ -2807,6 +2867,14 @@ fn record_note(result: &mut Value, note: Option<&FallbackNote>) {
     }
 }
 
+/// Record a warning whenever Chrome `--no-sandbox` was explicitly opted into
+/// (Issue #148).
+fn record_sandbox_warning(result: &mut Value, no_sandbox: bool) {
+    if no_sandbox {
+        result["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
+    }
+}
+
 /// Upstream `_translate_response`, plus the ladder's `protocol` note when the
 /// default engine was switched for this page.
 fn render_browser_with_note(
@@ -2816,6 +2884,7 @@ fn render_browser_with_note(
     args: &Map<String, Value>,
     note: Option<&FallbackNote>,
     limitbreak: Option<&LimitBreakRuntime>,
+    no_sandbox: bool,
 ) -> Outcome {
     if let Some(err) = rustscrapling_fetch::content_defect(
         status.unwrap_or(200),
@@ -2836,6 +2905,7 @@ fn render_browser_with_note(
     let content = render_args(html, args)?;
     let mut result = json!({"status":status.unwrap_or(0),"url":url,"content":content});
     record_note(&mut result, note);
+    record_sandbox_warning(&mut result, no_sandbox);
     record_limitbreak(&mut result, url, html, limitbreak)?;
     Ok(structured(result))
 }
@@ -3556,5 +3626,60 @@ mod timestamp_tests {
         assert_eq!(civil_from_days(47_541), (2100, 3, 1));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+}
+
+#[cfg(test)]
+mod sandbox_mcp_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn browser_error_sandbox_unavailable_maps_to_typed_backend_error() {
+        let err = BackendError::from(rustscrapling_browser::BrowserError::SandboxUnavailable(
+            "Chrome exited; Running as root without --no-sandbox".into(),
+        ));
+        assert_eq!(err.kind, "browser_sandbox_unavailable");
+        assert!(err.hint.contains("--chrome-no-sandbox"));
+        assert!(err.hint.contains("RUSTSCRAPLING_CHROME_NO_SANDBOX=1"));
+    }
+
+    #[test]
+    fn mcp_launch_options_keep_sandbox_on_by_default_and_warn_on_opt_in() {
+        let backend = RuntimeBackend::new();
+        let default_args = Map::new();
+        let default_launch = backend
+            .build_chrome_launch_options(&default_args, Path::new("/chrome"), None)
+            .unwrap();
+        assert!(!default_launch.no_sandbox);
+        let cli_default =
+            rustscrapling_browser::chrome_launch_args(&default_launch, Path::new("/tmp/p"));
+        assert!(!cli_default.iter().any(|a| a == "--no-sandbox"));
+
+        let mut opt_in_args = Map::new();
+        opt_in_args.insert("no_sandbox".into(), json!(true));
+        let opt_in_launch = backend
+            .build_chrome_launch_options(&opt_in_args, Path::new("/chrome"), None)
+            .unwrap();
+        assert!(opt_in_launch.no_sandbox);
+        let cli_opt_in =
+            rustscrapling_browser::chrome_launch_args(&opt_in_launch, Path::new("/tmp/p"));
+        assert!(cli_opt_in.iter().any(|a| a == "--no-sandbox"));
+
+        let rendered = render_browser_with_note(
+            "<html><body>hello</body></html>",
+            "https://example.com/",
+            Some(200),
+            &opt_in_args,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let structured = rendered.structured_content.unwrap();
+        assert_eq!(
+            structured["warnings"],
+            json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING])
+        );
     }
 }
