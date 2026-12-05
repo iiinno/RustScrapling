@@ -1,8 +1,13 @@
-//! Opt-in LimitBreak runtime: profiles, indexed playbooks, native Rust weighted
-//! proxy rotation, and on-demand challenge hooks (D-060, issues #47, #48, #106).
+//! Bundled extensions runtime: profiles, indexed playbooks, native Rust weighted
+//! proxy rotation, and on-demand challenge hooks (D-060, D-062, issues #47,
+//! #48, #106).
 //!
-//! LimitBreak is disabled by default. When disabled, nothing in this module is
-//! constructed, loaded, or executed on the acquisition hot path.
+//! Playbooks, the `low-load` / `reliability` / `research` profiles and proxy
+//! rotation over a user-supplied pool are standard features (D-062). Only the
+//! features that override a site's wishes stay behind LimitBreak
+//! (`--limitbreak` / `RUSTSCRAPLING_LIMITBREAK=1`): the `speed` profile, which
+//! ignores robots.txt, and `challenge_hook` plugins, which call an external
+//! challenge solver. Without LimitBreak those plugins are never loaded.
 
 use crate::plugins::{PlaybookSpec, PluginManifest, PluginRegistry, PluginRequest};
 use crate::private_file;
@@ -22,6 +27,8 @@ use url::Url;
 pub const LIMITBREAK_ENV: &str = "RUSTSCRAPLING_LIMITBREAK";
 pub const LIMITBREAK_PROFILE_ENV: &str = "RUSTSCRAPLING_LIMITBREAK_PROFILE";
 pub const LIMITBREAK_DIR_ENV: &str = "RUSTSCRAPLING_LIMITBREAK_DIR";
+/// Standard name for the proxy pool rotated by [`WeightedProxyRotator`] (D-062).
+pub const PROXIES_ENV: &str = "RUSTSCRAPLING_PROXIES";
 pub const LIMITBREAK_PROXIES_ENV: &str = "RUSTSCRAPLING_LIMITBREAK_PROXIES";
 pub const LIMITBREAK_PROXIES_FALLBACK_ENV: &str = "LIMITBREAK_PROXIES";
 pub const LIMITBREAK_PROXY_STATE_ENV: &str = "LIMITBREAK_PROXY_STATE";
@@ -242,14 +249,14 @@ impl LimitBreakReceipt {
         }
     }
 
-    pub fn enabled(
-        profile: LimitBreakProfile,
+    pub fn new(
+        status: LimitBreakStatus,
         playbook: Option<String>,
         extracted: BTreeMap<String, String>,
     ) -> Self {
         Self {
-            enabled: true,
-            profile: Some(profile),
+            enabled: status.enabled,
+            profile: status.profile,
             playbook,
             extracted: if extracted.is_empty() {
                 None
@@ -277,7 +284,10 @@ pub fn parse_env_switch(raw: Option<&str>) -> Result<bool, LimitBreakError> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitBreakConfig {
-    pub profile: LimitBreakProfile,
+    /// LimitBreak itself: the `speed` profile and `challenge_hook` plugins.
+    pub limitbreak: bool,
+    /// Tuning profile; `None` keeps the built-in defaults.
+    pub profile: Option<LimitBreakProfile>,
     /// Set only when the caller explicitly chose a profile (CLI `--profile` or
     /// `RUSTSCRAPLING_LIMITBREAK_PROFILE`). `speed`'s `obey_robots = false` is
     /// honoured only when `explicit_profile == Some(LimitBreakProfile::Speed)`.
@@ -291,29 +301,23 @@ pub struct LimitBreakConfig {
 impl LimitBreakConfig {
     /// Resolve configuration from CLI flags and environment variables.
     ///
-    /// Returns `Ok(None)` when LimitBreak is disabled (the default), doing no
-    /// filesystem work and allocating nothing.
+    /// Always succeeds with a configuration unless a flag or variable is
+    /// invalid: playbooks, tuning profiles and proxy rotation are standard
+    /// (D-062). `--profile speed` ignores robots.txt and is refused unless
+    /// LimitBreak is on.
     pub fn from_flags_and_env(
         cli_limitbreak: bool,
         cli_profile: Option<LimitBreakProfile>,
-    ) -> Result<Option<Self>, LimitBreakError> {
+    ) -> Result<Self, LimitBreakError> {
         let env_raw = std::env::var(LIMITBREAK_ENV).ok();
         let env_enabled = parse_env_switch(env_raw.as_deref())?;
-        let enabled = cli_limitbreak || env_enabled;
-        if !enabled {
-            if cli_profile.is_some() {
-                return Err(LimitBreakError::InvalidProfile(
-                    "--profile requires --limitbreak or RUSTSCRAPLING_LIMITBREAK=1".into(),
-                ));
-            }
-            return Ok(None);
-        }
+        let limitbreak = cli_limitbreak || env_enabled;
         let env_profile = match std::env::var(LIMITBREAK_PROFILE_ENV) {
             Ok(raw) if !raw.trim().is_empty() => Some(LimitBreakProfile::parse(&raw)?),
             _ => None,
         };
         let explicit_profile = cli_profile.or(env_profile);
-        let profile = explicit_profile.unwrap_or(LimitBreakProfile::Reliability);
+        let profile = effective_profile(limitbreak, explicit_profile)?;
         let extra_dir = std::env::var(LIMITBREAK_DIR_ENV)
             .ok()
             .map(|s| s.trim().to_owned())
@@ -325,21 +329,45 @@ impl LimitBreakConfig {
         } else {
             Some(default_proxy_state_path()?)
         };
-        Ok(Some(Self {
+        Ok(Self {
+            limitbreak,
             profile,
             explicit_profile,
             extra_dir,
             proxies,
             proxy_state_path,
             load_default_plugin_dirs: true,
-        }))
+        })
     }
 }
 
+/// The tuning profile a run uses (D-062).
+///
+/// `speed` ignores robots.txt, so it is refused unless LimitBreak is on. The
+/// other profiles are standard. Turning LimitBreak on without a profile keeps
+/// its historical `reliability` default (D-060); a standard run without one
+/// changes no tuning.
+pub fn effective_profile(
+    limitbreak: bool,
+    explicit: Option<LimitBreakProfile>,
+) -> Result<Option<LimitBreakProfile>, LimitBreakError> {
+    if explicit == Some(LimitBreakProfile::Speed) && !limitbreak {
+        return Err(LimitBreakError::InvalidProfile(
+            "--profile speed ignores robots.txt and requires --limitbreak or RUSTSCRAPLING_LIMITBREAK=1".into(),
+        ));
+    }
+    Ok(explicit.or(limitbreak.then_some(LimitBreakProfile::Reliability)))
+}
+
 fn parse_env_proxies() -> Vec<String> {
-    let raw = std::env::var(LIMITBREAK_PROXIES_ENV)
+    let raw = std::env::var(PROXIES_ENV)
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var(LIMITBREAK_PROXIES_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| {
             std::env::var(LIMITBREAK_PROXIES_FALLBACK_ENV)
                 .ok()
@@ -739,7 +767,8 @@ pub struct ChallengeResolution {
 /// Active LimitBreak runtime shared across requests via `Arc`.
 #[derive(Debug)]
 pub struct LimitBreakRuntime {
-    profile: LimitBreakProfile,
+    limitbreak: bool,
+    profile: Option<LimitBreakProfile>,
     explicit_profile: Option<LimitBreakProfile>,
     profile_spec: ProfileSpec,
     playbooks: PlaybookIndex,
@@ -750,8 +779,10 @@ pub struct LimitBreakRuntime {
 
 impl LimitBreakRuntime {
     pub fn load(config: LimitBreakConfig) -> Result<Self, LimitBreakError> {
-        let profile_spec =
-            ProfileSpec::load_with_override(config.profile, config.extra_dir.as_deref())?;
+        let profile_spec = match config.profile {
+            Some(profile) => ProfileSpec::load_with_override(profile, config.extra_dir.as_deref())?,
+            None => ProfileSpec::default(),
+        };
 
         // User-supplied directories load before bundled playbooks so first-wins
         // lets users override built-in playbooks without editing the binary.
@@ -791,10 +822,16 @@ impl LimitBreakRuntime {
             }
         }
 
+        if !config.limitbreak {
+            // Executable plugins (challenge hooks) are LimitBreak-only (D-062):
+            // a standard run keeps the playbooks and never loads a plugin.
+            registry.plugins.clear();
+        }
         let playbooks = PlaybookIndex::build(registry.playbooks.clone())?;
         let rotator = WeightedProxyRotator::open(config.proxy_state_path)?;
 
         Ok(Self {
+            limitbreak: config.limitbreak,
             profile: config.profile,
             explicit_profile: config.explicit_profile,
             profile_spec,
@@ -805,7 +842,13 @@ impl LimitBreakRuntime {
         })
     }
 
-    pub fn profile(&self) -> LimitBreakProfile {
+    /// Whether LimitBreak itself (speed profile, challenge hooks) is on.
+    pub fn limitbreak_enabled(&self) -> bool {
+        self.limitbreak
+    }
+
+    /// The tuning profile in effect, if any.
+    pub fn profile(&self) -> Option<LimitBreakProfile> {
         self.profile
     }
 
@@ -833,7 +876,10 @@ impl LimitBreakRuntime {
     }
 
     pub fn status(&self) -> LimitBreakStatus {
-        LimitBreakStatus::enabled(self.profile)
+        LimitBreakStatus {
+            enabled: self.limitbreak,
+            profile: self.profile,
+        }
     }
 
     pub fn playbooks(&self) -> &PlaybookIndex {
@@ -856,17 +902,13 @@ impl LimitBreakRuntime {
         match self.match_playbook_url(url) {
             Some(pb) => {
                 let extracted = extract_playbook_selectors(&pb.spec, html)?;
-                Ok(LimitBreakReceipt::enabled(
-                    self.profile,
+                Ok(LimitBreakReceipt::new(
+                    self.status(),
                     Some(pb.spec.id.clone()),
                     extracted,
                 ))
             }
-            None => Ok(LimitBreakReceipt::enabled(
-                self.profile,
-                None,
-                BTreeMap::new(),
-            )),
+            None => Ok(LimitBreakReceipt::new(self.status(), None, BTreeMap::new())),
         }
     }
 
@@ -1039,7 +1081,8 @@ mod tests {
         }
 
         let explicit_speed = LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Speed,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Speed),
             explicit_profile: Some(LimitBreakProfile::Speed),
             extra_dir: None,
             proxies: Vec::new(),
@@ -1050,7 +1093,8 @@ mod tests {
         assert_eq!(explicit_speed.effective_obey_robots(), Some(false));
 
         let implicit_speed = LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Speed,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Speed),
             explicit_profile: None,
             extra_dir: None,
             proxies: Vec::new(),
@@ -1061,7 +1105,8 @@ mod tests {
         assert_eq!(implicit_speed.effective_obey_robots(), Some(true));
 
         let default_rel = LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: None,
             extra_dir: None,
             proxies: Vec::new(),
@@ -1071,6 +1116,53 @@ mod tests {
         .unwrap();
         assert_eq!(default_rel.effective_obey_robots(), Some(true));
         assert_eq!(default_rel.profile_spec().max_blocked_retries, Some(3));
+    }
+
+    #[test]
+    fn only_speed_needs_limitbreak_and_standard_runs_keep_default_tuning() {
+        for profile in [
+            LimitBreakProfile::LowLoad,
+            LimitBreakProfile::Reliability,
+            LimitBreakProfile::Research,
+        ] {
+            assert_eq!(effective_profile(false, Some(profile)), Ok(Some(profile)));
+        }
+        assert!(matches!(
+            effective_profile(false, Some(LimitBreakProfile::Speed)),
+            Err(LimitBreakError::InvalidProfile(_))
+        ));
+        assert_eq!(
+            effective_profile(true, Some(LimitBreakProfile::Speed)),
+            Ok(Some(LimitBreakProfile::Speed))
+        );
+        assert_eq!(effective_profile(false, None), Ok(None));
+        assert_eq!(
+            effective_profile(true, None),
+            Ok(Some(LimitBreakProfile::Reliability))
+        );
+
+        let standard = LimitBreakRuntime::load(LimitBreakConfig {
+            limitbreak: false,
+            profile: None,
+            explicit_profile: None,
+            extra_dir: None,
+            proxies: Vec::new(),
+            proxy_state_path: None,
+            load_default_plugin_dirs: false,
+        })
+        .unwrap();
+        assert!(!standard.limitbreak_enabled());
+        assert_eq!(standard.profile(), None);
+        assert_eq!(standard.profile_spec(), &ProfileSpec::default());
+        assert_eq!(standard.effective_obey_robots(), None);
+        assert_eq!(standard.status(), LimitBreakStatus::disabled());
+        // The bundled playbooks are standard.
+        assert_eq!(
+            standard
+                .match_playbook_host("docs.rs")
+                .map(|pb| pb.spec.id.as_str()),
+            Some("docs-rs")
+        );
     }
 
     #[test]
@@ -1158,7 +1250,8 @@ mod tests {
     fn playbook_selector_extraction_returns_fields_and_errors_on_invalid_css() {
         let html = "<html><body><h1 class=\"fqn\">crate serde</h1><div id=\"main-content\"><p>Fast   serialization.</p></div></body></html>";
         let lb = LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: None,
             extra_dir: None,
             proxies: Vec::new(),

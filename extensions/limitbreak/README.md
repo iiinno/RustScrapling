@@ -1,8 +1,10 @@
-# LimitBreak (Bundled Opt-in Extension)
+# LimitBreak (Bundled Extensions)
 
-`extensions/limitbreak/` は、旧独立リポジトリ `iiinno/RustScrapling-LimitBreak`（`28619e5`）を本体へ取り込んだオプトイン拡張です（`docs/DECISIONS.md` の D-060）。
+`extensions/limitbreak/` は、旧独立リポジトリ `iiinno/RustScrapling-LimitBreak`（`28619e5`）を本体へ取り込んだ拡張です（`docs/DECISIONS.md` の D-060、D-062）。
 
-既定は**無効**です。`--limitbreak` または環境変数 `RUSTSCRAPLING_LIMITBREAK=1` で有効にし、`--profile speed|reliability|low-load|research` でプロファイルを選びます。無効のままでは挙動・速度・メモリ消費に一切影響しません。
+playbook、`low-load` / `reliability` / `research` のプロファイル、proxy の切り替えは標準の機能で、`--limitbreak` なしで効きます（D-062）。`--profile` でプロファイルを選び、`RUSTSCRAPLING_PROXIES` に proxy の一覧を書きます。
+
+`--limitbreak` または環境変数 `RUSTSCRAPLING_LIMITBREAK=1` で有効になるのは、サイトの意思を越える2つだけです。robots.txt を無視する `--profile speed` と、challenge hook です。LimitBreak が無効のときは、challenge hook を読み込みません。
 
 ## 同梱内容
 
