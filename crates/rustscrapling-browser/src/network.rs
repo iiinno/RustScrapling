@@ -407,12 +407,12 @@ impl NetworkCapture {
             .and_then(|request| request.get("postData"))
             .and_then(Value::as_str)
             .filter(|post| !post.is_empty())
-            .and_then(|post| sanitized_request_body(post, content_type.as_deref()));
+            .and_then(|post| sanitized_request_body(post, content_type));
         // Upstream's `request.post_data_buffer` always carries the body;
         // Chrome omits it for streams and large uploads, so the refresh loop
         // asks for it separately (`Network.getRequestPostData`).
         if body.is_none()
-            && content_type.as_deref().is_some_and(is_text_content_type)
+            && content_type.is_some_and(is_text_content_type)
             && request
                 .and_then(|request| request.get("hasPostData"))
                 .and_then(Value::as_bool)
@@ -676,24 +676,35 @@ const RECORDED_REQUEST_HEADERS: &[&str] = &[
 /// Request-side headers, allow-listed by name and redacted by value.
 /// `Referer` goes through the same redaction as a recorded URL, since it can
 /// carry a query string with a token in it.
-fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
+pub(crate) fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
         return true;
+    };
+    if needle.len() > haystack.len() {
+        return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    let first_lower = first.to_ascii_lowercase();
+    let limit = haystack.len() - needle.len();
+    for i in 0..=limit {
+        if haystack[i].to_ascii_lowercase() == first_lower
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+    }
+    false
 }
 
-fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+pub(crate) fn starts_with_ascii_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-fn ends_with_ascii_ignore_case(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len()
-        && s.is_char_boundary(s.len() - suffix.len())
-        && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+pub(crate) fn ends_with_ascii_ignore_case(s: &str, suffix: &str) -> bool {
+    let bytes = s.as_bytes();
+    let suffix = suffix.as_bytes();
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 pub(crate) fn sanitized_request_headers(headers: Option<&Value>) -> BTreeMap<String, String> {
@@ -725,13 +736,12 @@ pub(crate) fn sanitized_request_headers(headers: Option<&Value>) -> BTreeMap<Str
         .collect()
 }
 
-fn request_content_type(headers: Option<&Value>) -> Option<String> {
+fn request_content_type(headers: Option<&Value>) -> Option<&str> {
     headers
         .and_then(Value::as_object)?
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .and_then(|(_, value)| value.as_str())
-        .map(|value| value.to_ascii_lowercase())
 }
 
 /// Values that look like a credential are never shown. The markers mirror the
@@ -781,15 +791,18 @@ pub(crate) fn sanitized_request_body(raw: &str, content_type: Option<&str>) -> O
     if raw.is_empty() || raw.len() > MAX_NETWORK_BODY_BYTES {
         return None;
     }
-    let content_type = content_type?.to_ascii_lowercase();
-    if !is_text_content_type(&content_type) {
+    let content_type = content_type?;
+    if !is_text_content_type(content_type) {
         return None;
     }
-    let body = if content_type.contains("json") {
+    let body = if contains_ascii_ignore_case(content_type.as_bytes(), b"json") {
         let mut parsed: Value = serde_json::from_str(raw).ok()?;
         redact_json_values(&mut parsed);
         serde_json::to_string(&parsed).ok()?
-    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+    } else if starts_with_ascii_ignore_case(
+        content_type.trim_start(),
+        "application/x-www-form-urlencoded",
+    ) {
         redacted_form_body(raw)
     } else if credential_marker(raw) {
         // Plain text cannot be field-redacted safely; drop it whole.
@@ -881,12 +894,11 @@ fn eligible_api_body(record: &NetworkRecord) -> bool {
                 .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
                 .map(|(_, value)| value.as_str())
         })
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !(mime.starts_with("application/json")
-        || mime.contains("+json")
-        || mime.starts_with("text/json")
-        || mime.starts_with("text/plain"))
+        .unwrap_or("");
+    if !(starts_with_ascii_ignore_case(mime, "application/json")
+        || contains_ascii_ignore_case(mime.as_bytes(), b"+json")
+        || starts_with_ascii_ignore_case(mime, "text/json")
+        || starts_with_ascii_ignore_case(mime, "text/plain"))
     {
         return false;
     }
@@ -899,27 +911,42 @@ fn eligible_api_body(record: &NetworkRecord) -> bool {
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
-    let compact: String = key
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
+    const SENSITIVE: [&[u8]; 12] = [
+        b"password",
+        b"passwd",
+        b"secret",
+        b"token",
+        b"apikey",
+        b"accesskey",
+        b"authorization",
+        b"credential",
+        b"cookie",
+        b"session",
+        b"privatekey",
+        b"jwt",
+    ];
+    if key.len() <= 64 {
+        let mut stack = [0u8; 64];
+        let mut len = 0usize;
+        for b in key.bytes() {
+            if b.is_ascii_alphanumeric() {
+                stack[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        }
+        let compact = &stack[..len];
+        return SENSITIVE
+            .iter()
+            .any(|word| compact.windows(word.len()).any(|w| w == *word));
+    }
+    let compact: Vec<u8> = key
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase())
         .collect();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "apikey",
-        "accesskey",
-        "authorization",
-        "credential",
-        "cookie",
-        "session",
-        "privatekey",
-        "jwt",
-    ]
-    .iter()
-    .any(|word| compact.contains(word))
+    SENSITIVE
+        .iter()
+        .any(|word| compact.windows(word.len()).any(|w| w == *word))
 }
 
 fn redact_json_values(value: &mut Value) {
@@ -935,16 +962,17 @@ fn redact_json_values(value: &mut Value) {
         }
         Value::Array(values) => values.iter_mut().for_each(redact_json_values),
         Value::String(text) => {
-            let lower = text.to_ascii_lowercase();
-            if [
-                "bearer ",
-                "authorization:",
-                "token=",
-                "password=",
-                "api_key=",
-            ]
-            .iter()
-            .any(|marker| lower.contains(marker))
+            const MARKERS: [&[u8]; 5] = [
+                b"bearer ",
+                b"authorization:",
+                b"token=",
+                b"password=",
+                b"api_key=",
+            ];
+            let bytes = text.as_bytes();
+            if MARKERS
+                .iter()
+                .any(|marker| contains_ascii_ignore_case(bytes, marker))
             {
                 *text = "[REDACTED]".into();
             }
@@ -957,27 +985,28 @@ pub(crate) fn sanitized_api_body(raw: &str, mime_type: Option<&str>) -> Option<S
     if raw.len() > MAX_NETWORK_BODY_BYTES {
         return None;
     }
-    let mime = mime_type?.to_ascii_lowercase();
-    if mime.contains("json") {
+    let mime = mime_type?;
+    if contains_ascii_ignore_case(mime.as_bytes(), b"json") {
         let mut parsed: Value = serde_json::from_str(raw).ok()?;
         redact_json_values(&mut parsed);
         let serialized = serde_json::to_string(&parsed).ok()?;
         (serialized.len() <= MAX_NETWORK_BODY_BYTES).then_some(serialized)
-    } else if mime.starts_with("text/plain") {
+    } else if starts_with_ascii_ignore_case(mime.trim_start(), "text/plain") {
         // Plain text cannot be field-redacted safely; drop obvious credentials.
-        let lower = raw.to_ascii_lowercase();
-        if [
-            "bearer ",
-            "authorization",
-            "set-cookie",
-            "password",
-            "secret",
-            "token=",
-            "api_key",
-            "session=",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
+        const MARKERS: [&[u8]; 8] = [
+            b"bearer ",
+            b"authorization",
+            b"set-cookie",
+            b"password",
+            b"secret",
+            b"token=",
+            b"api_key",
+            b"session=",
+        ];
+        let bytes = raw.as_bytes();
+        if MARKERS
+            .iter()
+            .any(|marker| contains_ascii_ignore_case(bytes, marker))
         {
             None
         } else {
@@ -985,5 +1014,70 @@ pub(crate) fn sanitized_api_body(raw: &str, mime_type: Option<&str>) -> Option<S
         }
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod ascii_matching_tests {
+    use super::*;
+
+    #[test]
+    fn zero_alloc_ascii_helpers_match_case_insensitively() {
+        assert!(contains_ascii_ignore_case(b"Application/JSON", b"json"));
+        assert!(contains_ascii_ignore_case(b"BEARER secret", b"bearer "));
+        assert!(contains_ascii_ignore_case(b"anything", b""));
+        assert!(!contains_ascii_ignore_case(b"short", b"longer_needle"));
+        assert!(!contains_ascii_ignore_case(b"text/html", b"json"));
+
+        assert!(starts_with_ascii_ignore_case(
+            "APPLICATION/JSON; charset=utf-8",
+            "application/json"
+        ));
+        assert!(starts_with_ascii_ignore_case("Text/Plain", "text/plain"));
+        assert!(!starts_with_ascii_ignore_case("text", "text/plain"));
+        assert!(!starts_with_ascii_ignore_case("日本語/plain", "text/"));
+
+        assert!(ends_with_ascii_ignore_case("application/ld+JSON", "+json"));
+        assert!(ends_with_ascii_ignore_case("application/atom+XML", "+xml"));
+        assert!(!ends_with_ascii_ignore_case("+j", "+json"));
+        assert!(!ends_with_ascii_ignore_case("日本語", "+json"));
+    }
+
+    #[test]
+    fn sensitive_json_key_handles_short_and_long_keys() {
+        assert!(is_sensitive_json_key("api_key"));
+        assert!(is_sensitive_json_key("X-Access-Token"));
+        assert!(is_sensitive_json_key("userPasswordHash"));
+        assert!(!is_sensitive_json_key("display_name"));
+        let long_safe = "a".repeat(80);
+        assert!(!is_sensitive_json_key(&long_safe));
+        let long_secret = format!("{}_Secret_Value", "a".repeat(70));
+        assert!(is_sensitive_json_key(&long_secret));
+    }
+
+    #[test]
+    fn sanitized_api_and_request_bodies_redact_without_lowering_payload() {
+        let json_body = r#"{"user":"Alice","Auth_Token":"abc","note":"Bearer XYZ"}"#;
+        let sanitized = sanitized_api_body(json_body, Some("APPLICATION/JSON; charset=utf-8"))
+            .expect("json body");
+        assert!(sanitized.contains("\"Alice\""));
+        assert!(!sanitized.contains("abc"));
+        assert!(!sanitized.contains("XYZ"));
+
+        assert_eq!(
+            sanitized_api_body("Hello World", Some("TEXT/PLAIN; charset=utf-8")),
+            Some("Hello World".to_owned())
+        );
+        assert_eq!(
+            sanitized_api_body("Authorization: Bearer 123", Some("TEXT/PLAIN")),
+            None
+        );
+
+        let form = sanitized_request_body(
+            "q=rust&Password=123",
+            Some("Application/X-WWW-Form-Urlencoded"),
+        )
+        .expect("form body");
+        assert_eq!(form, "q=rust&Password=[REDACTED]");
     }
 }

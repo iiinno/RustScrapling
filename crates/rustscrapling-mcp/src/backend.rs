@@ -1313,6 +1313,7 @@ impl RuntimeBackend {
             headless: opt_bool(args, "headless", true)? && opt_str(args, "cdp_url")?.is_none(),
             cookies,
             viewport: opt_str(args, "cdp_url")?.is_none().then_some((1920, 1080)),
+            ..PageSettings::default()
         };
         if let Err(error) = page.apply_settings(&settings).await {
             let _ = page.close().await;

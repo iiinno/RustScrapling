@@ -208,6 +208,233 @@ pub const DISABLED_RESOURCE_TYPES: [&str; 8] = [
     "Stylesheet",
 ];
 
+/// WAF challenge and bot-defense hostnames that MUST NEVER be blocked by
+/// [`SmartResourceFilter`], even when aggressive resource or tracker blocking
+/// is enabled.
+pub const WAF_ALLOWLIST_HOSTS: &[&str] = &[
+    "challenges.cloudflare.com",
+    "geo.captcha-delivery.com",
+    "datadome.co",
+    "arkoselabs.com",
+    "px-cdn.net",
+    "perimeterx.net",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "awswaf.com",
+    "token.awswaf.com",
+    "imperva.com",
+    "incapsula.com",
+];
+
+/// Host + path-prefix WAF challenge rules (`(host, path_prefix)`).
+pub const WAF_ALLOWLIST_HOST_PATHS: &[(&str, &str)] = &[
+    ("cloudflare.com", "/cdn-cgi/"),
+    ("gstatic.com", "/recaptcha"),
+];
+
+/// First-party path prefixes served directly by WAF reverse proxies on any
+/// protected origin (for example, Cloudflare's `/cdn-cgi/challenge-platform/`).
+pub const WAF_ALLOWLIST_PATH_PREFIXES: &[&str] = &["/cdn-cgi/challenge-platform", "/cdn-cgi/bm/"];
+
+/// Heavy third-party analytics, ad, and telemetry hosts blocked when
+/// [`SmartResourceFilter::block_trackers`] is enabled so pages reach
+/// `networkAlmostIdle` / `networkIdle` faster and use less bandwidth and RAM.
+pub const TRACKER_BLOCKLIST_HOSTS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "hotjar.com",
+    "clarity.ms",
+    "ads-twitter.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "scorecardresearch.com",
+    "quantserve.com",
+    "segment.io",
+    "mixpanel.com",
+    "fullstory.com",
+    "nr-data.net",
+    "amplitude.com",
+];
+
+/// Host + path-prefix tracker rules (`(host, path_prefix)`).
+pub const TRACKER_BLOCKLIST_HOST_PATHS: &[(&str, &str)] = &[("facebook.net", "/tr")];
+
+/// WAF-safe resource and tracker filter evaluated on paused CDP requests.
+///
+/// Requests to known WAF challenge and bot-defense endpoints
+/// ([`WAF_ALLOWLIST_HOSTS`], [`WAF_ALLOWLIST_HOST_PATHS`],
+/// [`WAF_ALLOWLIST_PATH_PREFIXES`]) are always allowed even when resource or
+/// tracker blocking is active, so blocking images/fonts/media/trackers never
+/// breaks WAF solving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmartResourceFilter {
+    /// Block non-essential resource types ([`DISABLED_RESOURCE_TYPES`]) except
+    /// on WAF challenge endpoints.
+    pub disable_resources: bool,
+    /// Block known heavy third-party analytics/ad/tracker endpoints
+    /// ([`TRACKER_BLOCKLIST_HOSTS`] / [`TRACKER_BLOCKLIST_HOST_PATHS`]) except
+    /// on WAF challenge endpoints.
+    pub block_trackers: bool,
+}
+
+impl SmartResourceFilter {
+    /// Everything allowed (default; preserves upstream parity).
+    pub const fn disabled() -> Self {
+        Self {
+            disable_resources: false,
+            block_trackers: false,
+        }
+    }
+
+    /// Fast-fetch preset: blocks both heavy static resource types and known
+    /// analytics/ad/tracker hosts while keeping all WAF challenge endpoints
+    /// allowed.
+    pub const fn fast_fetch() -> Self {
+        Self {
+            disable_resources: true,
+            block_trackers: true,
+        }
+    }
+
+    /// Blocks only known third-party analytics/ad/tracker hosts while keeping
+    /// page styling, images, and WAF challenge endpoints intact.
+    pub const fn trackers_only() -> Self {
+        Self {
+            disable_resources: false,
+            block_trackers: true,
+        }
+    }
+
+    /// Returns `true` if any blocking rule is enabled.
+    pub const fn is_active(&self) -> bool {
+        self.disable_resources || self.block_trackers
+    }
+
+    /// Zero-allocation decision for a paused CDP request.
+    pub fn should_block(&self, url: &str, resource_type: Option<&str>) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if is_waf_challenge_url(url) {
+            return false;
+        }
+        if self.disable_resources
+            && resource_type.is_some_and(|kind| DISABLED_RESOURCE_TYPES.contains(&kind))
+        {
+            return true;
+        }
+        self.block_trackers && is_tracker_url(url)
+    }
+}
+
+/// Extract `(host, path)` from an absolute URL (`scheme://[user@]host[:port]/path?...`)
+/// without allocating. Returns `None` for non-hierarchical URLs (`data:`, `about:`).
+fn split_url_host_path(url: &str) -> Option<(&str, &str)> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let auth_end = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let after_auth = &rest[auth_end..];
+    let path_end = after_auth
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'?' | b'#'))
+        .unwrap_or(after_auth.len());
+    let path = &after_auth[..path_end];
+
+    let host_port = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let host = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[..=end],
+            None => host_port,
+        }
+    } else {
+        match host_port.rfind(':') {
+            Some(colon) => &host_port[..colon],
+            None => host_port,
+        }
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, path))
+}
+
+/// Zero-allocation case-insensitive ASCII host suffix match (`host == domain`
+/// or `host` is a subdomain `*.{domain}`).
+pub fn host_matches_domain(host: &str, domain: &str) -> bool {
+    if host.len() < domain.len() {
+        return false;
+    }
+    let offset = host.len() - domain.len();
+    if !host.is_char_boundary(offset) {
+        return false;
+    }
+    if !host[offset..].eq_ignore_ascii_case(domain) {
+        return false;
+    }
+    offset == 0 || host.as_bytes()[offset - 1] == b'.'
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if !crate::network::starts_with_ascii_ignore_case(path, prefix) {
+        return false;
+    }
+    if prefix.ends_with('/') || path.len() == prefix.len() {
+        return true;
+    }
+    path.as_bytes()[prefix.len()] == b'/'
+}
+
+/// Returns `true` when `url` belongs to a known WAF challenge or bot-defense
+/// endpoint that must stay allowed during resource/tracker filtering.
+pub fn is_waf_challenge_url(url: &str) -> bool {
+    let Some((host, path)) = split_url_host_path(url) else {
+        return false;
+    };
+    if WAF_ALLOWLIST_HOSTS
+        .iter()
+        .any(|domain| host_matches_domain(host, domain))
+    {
+        return true;
+    }
+    if WAF_ALLOWLIST_HOST_PATHS.iter().any(|(domain, prefix)| {
+        host_matches_domain(host, domain) && path_matches_prefix(path, prefix)
+    }) {
+        return true;
+    }
+    WAF_ALLOWLIST_PATH_PREFIXES
+        .iter()
+        .any(|prefix| path_matches_prefix(path, prefix))
+}
+
+/// Returns `true` when `url` targets a known heavy third-party analytics, ad,
+/// or tracker endpoint.
+pub fn is_tracker_url(url: &str) -> bool {
+    let Some((host, path)) = split_url_host_path(url) else {
+        return false;
+    };
+    if TRACKER_BLOCKLIST_HOSTS
+        .iter()
+        .any(|domain| host_matches_domain(host, domain))
+    {
+        return true;
+    }
+    TRACKER_BLOCKLIST_HOST_PATHS.iter().any(|(domain, prefix)| {
+        host_matches_domain(host, domain) && path_matches_prefix(path, prefix)
+    })
+}
+
 /// A browser identity whose parts really co-occur in the wild. The table is
 /// fixed rather than assembled from random pieces: a user agent that disagrees
 /// with `Sec-CH-UA`, the accept language or the timezone is itself a signal.
@@ -588,6 +815,10 @@ pub struct PageSettings {
     pub cookies: Vec<Value>,
     /// Viewport and screen size (upstream uses 1920x1080).
     pub viewport: Option<(u32, u32)>,
+    /// Optional WAF-safe resource & tracker filter applied when the page is
+    /// configured. Defaults to disabled to preserve existing behavior and
+    /// upstream parity.
+    pub resource_filter: SmartResourceFilter,
 }
 
 impl BrowserPage {
@@ -684,6 +915,9 @@ impl BrowserPage {
         }
         if !settings.cookies.is_empty() {
             self.set_cookies(&settings.cookies).await?;
+        }
+        if settings.resource_filter.is_active() {
+            self.set_resource_filter(settings.resource_filter).await?;
         }
         Ok(())
     }
@@ -979,15 +1213,38 @@ impl BrowserPage {
 
     /// Fail requests of the given CDP resource types (upstream
     /// `disable_resources`) through `Fetch` interception of only those
-    /// types; `false` stops intercepting.
+    /// types; `false` stops intercepting. WAF challenge domains are always
+    /// exempt so solver widgets never break.
     pub async fn set_resources_disabled(&self, disabled: bool) -> Result<(), BrowserError> {
         // Pause every request and decide by its resource type in the page
         // monitor; type-specific Fetch filters differ between versions. The
         // same `Fetch.enable` carries the proxy auth hook, and a second
         // `Fetch.enable` would replace both its patterns and that flag, so
         // every user of the domain goes through one sync (D-035).
-        self.monitor.lock().block_paused_requests = disabled;
+        self.monitor.lock().resource_filter.disable_resources = disabled;
         self.sync_fetch_interception().await
+    }
+
+    /// Enable or disable blocking of known third-party analytics/ad/tracker
+    /// endpoints while keeping WAF challenge endpoints exempt.
+    pub async fn set_block_trackers(&self, enabled: bool) -> Result<(), BrowserError> {
+        self.monitor.lock().resource_filter.block_trackers = enabled;
+        self.sync_fetch_interception().await
+    }
+
+    /// Replace the page's [`SmartResourceFilter`] and synchronize CDP `Fetch`
+    /// interception.
+    pub async fn set_resource_filter(
+        &self,
+        filter: SmartResourceFilter,
+    ) -> Result<(), BrowserError> {
+        self.monitor.lock().resource_filter = filter;
+        self.sync_fetch_interception().await
+    }
+
+    /// Current [`SmartResourceFilter`] active on this page.
+    pub fn resource_filter(&self) -> SmartResourceFilter {
+        self.monitor.lock().resource_filter
     }
 }
 
@@ -1030,6 +1287,109 @@ mod timezone_override_tests {
         assert!(!timezone_names_agree("Asia/Tokyo", "UTC"));
         assert!(!timezone_names_agree("America/New_York", "America/Chicago"));
         assert!(!timezone_names_agree("Etc/UTC", "Etc/GMT+5"));
+    }
+}
+
+#[cfg(test)]
+mod smart_resource_filter_tests {
+    use super::*;
+
+    #[test]
+    fn waf_challenge_domains_are_never_blocked_even_under_fast_fetch() {
+        let aggressive = SmartResourceFilter::fast_fetch();
+        let waf_urls = [
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            "https://CHALLENGES.CLOUDFLARE.COM/cdn-cgi/challenge-platform/h/b/orchestrate.js",
+            "https://cloudflare.com/cdn-cgi/l/chk_jschl",
+            "https://www.cloudflare.com/cdn-cgi/challenge-platform/scripts/jsd/main.js",
+            "https://example.com/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1",
+            "https://geo.captcha-delivery.com/captcha/?initialCid=abc",
+            "https://js.datadome.co/tags.js",
+            "https://client-api.arkoselabs.com/fc/gc/",
+            "https://client.px-cdn.net/PX12345/main.min.js",
+            "https://collector.perimeterx.net/api/v2/collector",
+            "https://js.hcaptcha.com/1/api.js",
+            "https://www.recaptcha.net/recaptcha/api.js",
+            "https://www.gstatic.com/recaptcha/releases/v1/recaptcha__en.js",
+            "https://abc.awswaf.com/challenge.js",
+            "https://abc.token.awswaf.com/token",
+            "https://cdn.imperva.com/waf/check.png",
+            "https://cdn.incapsula.com/reese84/font.woff2",
+        ];
+
+        for url in waf_urls {
+            assert!(
+                is_waf_challenge_url(url),
+                "expected WAF allowlist match for {url}"
+            );
+            for resource_type in DISABLED_RESOURCE_TYPES {
+                assert!(
+                    !aggressive.should_block(url, Some(resource_type)),
+                    "WAF URL {url} ({resource_type}) must NEVER be blocked"
+                );
+            }
+            assert!(
+                !aggressive.should_block(url, Some("Script")),
+                "WAF script {url} must NEVER be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn trackers_and_disabled_resources_are_blocked_when_enabled() {
+        let tracker_urls = [
+            "https://ad.doubleclick.net/ddm/activity/src=1",
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://www.google-analytics.com/g/collect?v=2",
+            "https://www.googletagmanager.com/gtm.js?id=GTM-1234",
+            "https://www.facebook.net/tr?id=12345&ev=PageView",
+            "https://FACEBOOK.NET/tr/pixel",
+            "https://static.hotjar.com/c/hotjar-123.js",
+            "https://www.clarity.ms/tag/abc",
+            "https://static.ads-twitter.com/uwt.js",
+        ];
+
+        let default_filter = SmartResourceFilter::default();
+        let trackers_only = SmartResourceFilter::trackers_only();
+        let fast_fetch = SmartResourceFilter::fast_fetch();
+
+        for url in tracker_urls {
+            assert!(is_tracker_url(url), "expected tracker match for {url}");
+            assert!(!default_filter.should_block(url, Some("Script")));
+            assert!(trackers_only.should_block(url, Some("Script")));
+            assert!(fast_fetch.should_block(url, Some("Script")));
+        }
+
+        // Media / images / fonts blocked when disable_resources is on, allowed when only trackers_only.
+        let hero_img = "https://cdn.example.com/assets/hero.webp";
+        let font_url = "https://cdn.example.com/fonts/inter.woff2";
+        let app_script = "https://cdn.example.com/app.js";
+        assert!(!trackers_only.should_block(hero_img, Some("Image")));
+        assert!(fast_fetch.should_block(hero_img, Some("Image")));
+        assert!(fast_fetch.should_block(font_url, Some("Font")));
+        assert!(!fast_fetch.should_block(app_script, Some("Script")));
+        assert!(!fast_fetch.should_block("https://example.com/", Some("Document")));
+    }
+
+    #[test]
+    fn host_and_path_matching_avoid_partial_label_false_positives() {
+        assert!(host_matches_domain("datadome.co", "datadome.co"));
+        assert!(host_matches_domain("js.DataDome.CO", "datadome.co"));
+        assert!(host_matches_domain("a.b.datadome.co", "datadome.co"));
+        assert!(!host_matches_domain("evil-datadome.co", "datadome.co"));
+        assert!(!host_matches_domain("notdatadome.co", "datadome.co"));
+        assert!(!host_matches_domain("co", "datadome.co"));
+
+        // Path boundary checks: `/translate` must not match `/tr`.
+        assert!(!is_tracker_url("https://facebook.net/translate"));
+        assert!(is_tracker_url("https://facebook.net/tr?id=1"));
+        assert!(!is_waf_challenge_url(
+            "https://www.gstatic.com/images/logo.png"
+        ));
+        assert!(is_waf_challenge_url(
+            "https://www.gstatic.com/recaptcha/api.js"
+        ));
+        assert!(!is_waf_challenge_url("data:image/png;base64,AAAA"));
     }
 }
 
