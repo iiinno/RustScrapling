@@ -2152,6 +2152,25 @@ impl BrowserPage {
             let wait_until = quiet_until.min(settle_deadline);
             match tokio::time::timeout_at(wait_until, receiver.recv()).await {
                 Ok(Ok(event)) if event.session_id.as_deref() == Some(&self.session_id) => {
+                    if event.method == "Page.lifecycleEvent" {
+                        let frame = event.params.get("frameId").and_then(Value::as_str);
+                        let loader = event.params.get("loaderId").and_then(Value::as_str);
+                        let name = event
+                            .params
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let same_loader = match (expected_loader.as_deref(), loader) {
+                            (Some(expected), Some(actual)) => expected == actual,
+                            _ => true,
+                        };
+                        if same_loader
+                            && frame == Some(self.main_frame.as_str())
+                            && matches!(name, "networkAlmostIdle" | "networkIdle")
+                        {
+                            break;
+                        }
+                    }
                     if matches!(
                         event.method.as_str(),
                         "Network.requestWillBeSent"

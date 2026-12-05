@@ -70,7 +70,7 @@ jobs:
       - name: Install Obscura headless browser (pinned release)
         env:
           GH_TOKEN: ${{ github.token }}
-          OBSCURA_VERSION: v0.2.7
+          OBSCURA_VERSION: v0.2.8
         run: |
           mkdir -p "$RUNNER_TEMP/obscura"
           gh release download "$OBSCURA_VERSION" -R h4ckf0r0day/obscura \

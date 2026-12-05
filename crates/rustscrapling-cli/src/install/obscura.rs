@@ -20,7 +20,7 @@ use super::{
     MAX_EXTRACTED_BYTES,
 };
 
-const VERSION: &str = "0.2.7";
+const VERSION: &str = "0.2.8";
 const RELEASES: &str = "https://github.com/h4ckf0r0day/obscura/releases/download";
 
 /// One archive of the pinned release: the `stealth` build the test suite uses.
@@ -35,32 +35,32 @@ const PINS: &[Pin] = &[
     Pin {
         platform: "linux64",
         asset: "obscura-x86_64-linux-stealth.tar.gz",
-        sha256: "1d6514beacef9fe75671f4bf7a66d3a7bceef9bde39f8156d1ca4a701eb1e216",
-        size: 75_424_462,
+        sha256: "d0238212da6f6951928826c992071d0cf77f6fd6f7061899758799dbbd25c245",
+        size: 75_739_119,
     },
     Pin {
         platform: "linux-arm64",
         asset: "obscura-aarch64-linux-stealth.tar.gz",
-        sha256: "f51167d7ae98be6c6327d3e7e015e74430e190ea6846589e3c131e10641a52b7",
-        size: 73_185_137,
+        sha256: "667d7a11227ab740ade0cc8859cb0005bfd750b0c586212bed3fb9bca7518991",
+        size: 73_471_171,
     },
     Pin {
         platform: "mac-x64",
         asset: "obscura-x86_64-macos-stealth.tar.gz",
-        sha256: "62bd094388a1f97480fd06be349299e721a3488c216c86a2fce9367310594ec3",
-        size: 73_143_771,
+        sha256: "2dd3e73023e6ecc94b5130834a0c06ee364c13ce8f46aea658ef325c3c8f3800",
+        size: 73_461_554,
     },
     Pin {
         platform: "mac-arm64",
         asset: "obscura-aarch64-macos-stealth.tar.gz",
-        sha256: "3b05ebcd4755a325be224992fad6a038d86f7e5ab483e4c781f14de06cab973f",
-        size: 70_695_537,
+        sha256: "4ca40ef7bf9aac3b24646bc10f4e27df942bf269a2e7918e8ecf3ec9c84ed64b",
+        size: 70_992_032,
     },
     Pin {
         platform: "win64",
         asset: "obscura-x86_64-windows-stealth.zip",
-        sha256: "ffae5e71cfca0108709b57ad83ce7d6b588eff6a15a43093b0cf867dbd18c867",
-        size: 77_011_421,
+        sha256: "3943fb58ec44705a11049dc2366fec8b634edc4405b3a3970f060b45cd9137c7",
+        size: 77_318_230,
     },
 ];
 
