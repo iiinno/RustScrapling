@@ -177,6 +177,9 @@ struct BrowserArgs {
     hide_canvas: bool,
     #[arg(long, overrides_with = "hide_canvas")]
     show_canvas: bool,
+    /// Launch Chrome with `--no-sandbox` (unsafe; only for root or containers without a usable sandbox).
+    #[arg(long)]
+    chrome_no_sandbox: bool,
 }
 
 fn error(kind: &str, message: impl Into<String>, hint: &str) -> String {
@@ -363,6 +366,7 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
             .with_dns_over_https(pair(args.dns_over_https, args.no_dns_over_https, false))
             .with_init_script(init_script),
     ));
+    let no_sandbox = args.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
     let mut open = json!({
         "session_id": "extract",
         "headless": pair(args.headless, args.no_headless, true),
@@ -371,6 +375,9 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
         "allow_webgl": pair(args.allow_webgl, args.block_webgl, true),
         "hide_canvas": pair(args.hide_canvas, args.show_canvas, false),
     });
+    if no_sandbox {
+        open["no_sandbox"] = json!(true);
+    }
     if let Some(path) = args.executable_path.clone().or_else(|| {
         std::env::var("SCRAPLING_EXECUTABLE_PATH")
             .ok()
@@ -516,11 +523,18 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
             "Check the output path",
         )
     })?;
-    println!(
-        "{}",
-        json!({"schema_version":1,"saved_to":path.to_string_lossy(),"format":format,
-            "chars":text.chars().count(),"status":document["status"],"url":document["url"]})
-    );
+    let mut receipt = json!({
+        "schema_version": 1,
+        "saved_to": path.to_string_lossy(),
+        "format": format,
+        "chars": text.chars().count(),
+        "status": document["status"],
+        "url": document["url"]
+    });
+    if let Some(warnings) = document.get("warnings") {
+        receipt["warnings"] = warnings.clone();
+    }
+    println!("{receipt}");
     // Upstream `__Request_and_Save`: log.info(f"Content successfully saved to '{output_path}'")
     logging::log(
         logging::Level::Info,

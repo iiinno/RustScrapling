@@ -89,6 +89,10 @@ pub struct InstallArgs {
     /// (Chrome only) or linux-arm64 (Obscura only).
     #[arg(long)]
     platform: Option<String>,
+    /// Check installed browser status, missing libraries, and Chrome sandbox
+    /// availability without downloading or installing anything.
+    #[arg(long)]
+    check: bool,
 }
 
 struct Failure {
@@ -516,10 +520,84 @@ fn write_record(root: &Path, file: &str, record: &InstallRecord) -> Result<(), F
 }
 
 pub fn run(args: InstallArgs) -> Result<(), String> {
+    if args.check {
+        return run_check(&args);
+    }
     match args.product {
         Product::Chrome => run_chrome(args),
         Product::Obscura => obscura::run(args).map_err(String::from),
     }
+}
+
+fn run_check(args: &InstallArgs) -> Result<(), String> {
+    let sandbox = rustscrapling_browser::check_sandbox_availability();
+    let no_sandbox_env = rustscrapling_browser::chrome_no_sandbox_from_env();
+    let (product, executable) = match args.product {
+        Product::Chrome => (
+            "chrome-for-testing",
+            crate::browser_adapter::chrome_executable(),
+        ),
+        Product::Obscura => (
+            "obscura",
+            rustscrapling_browser::installed::obscura_executable(),
+        ),
+    };
+    let missing = executable
+        .as_deref()
+        .map(missing_libraries)
+        .unwrap_or_default();
+    let mut report = json!({
+        "schema_version": 1,
+        "status": "check",
+        "product": product,
+        "installed": executable.is_some(),
+        "executable": executable.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "missing_libraries": missing,
+        "chrome_sandbox": sandbox,
+        "chrome_no_sandbox_env": no_sandbox_env,
+    });
+    if no_sandbox_env {
+        report["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
+    }
+    println!("{report}");
+    Ok(())
+}
+
+/// `rustscrapling doctor`: report installed browser binaries, missing shared
+/// libraries, and Chrome sandbox readiness (Issue #148).
+pub fn run_doctor() -> Result<(), String> {
+    let chrome = crate::browser_adapter::chrome_executable();
+    let chrome_missing = chrome.as_deref().map(missing_libraries).unwrap_or_default();
+    let obscura = rustscrapling_browser::installed::obscura_executable();
+    let obscura_missing = obscura
+        .as_deref()
+        .map(missing_libraries)
+        .unwrap_or_default();
+    let sandbox = rustscrapling_browser::check_sandbox_availability();
+    let no_sandbox_env = rustscrapling_browser::chrome_no_sandbox_from_env();
+    let ok = (chrome.is_some() && chrome_missing.is_empty() && (sandbox.usable || no_sandbox_env))
+        || (obscura.is_some() && obscura_missing.is_empty());
+    let mut report = json!({
+        "schema_version": 1,
+        "ok": ok,
+        "chrome": {
+            "installed": chrome.is_some(),
+            "executable": chrome.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "missing_libraries": chrome_missing,
+        },
+        "obscura": {
+            "installed": obscura.is_some(),
+            "executable": obscura.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "missing_libraries": obscura_missing,
+        },
+        "chrome_sandbox": sandbox,
+        "chrome_no_sandbox_env": no_sandbox_env,
+    });
+    if no_sandbox_env {
+        report["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
+    }
+    println!("{report}");
+    Ok(())
 }
 
 fn run_chrome(args: InstallArgs) -> Result<(), String> {
@@ -579,6 +657,7 @@ fn run_chrome(args: InstallArgs) -> Result<(), String> {
             "{}",
             json!({"schema_version":1,"status":"already_installed","version":resolved.version,
                 "executable":executable.to_string_lossy(),
+                "chrome_sandbox": rustscrapling_browser::check_sandbox_availability(),
                 "hint":"Pass --force to reinstall"})
         );
         return Ok(());
@@ -651,6 +730,7 @@ fn run_chrome(args: InstallArgs) -> Result<(), String> {
             "sha256":digest,"checksum_source":resolved.checksum_source,"files":files,
             "executable":executable.to_string_lossy(),"reported_version":reported,
             "missing_libraries":missing,
+            "chrome_sandbox": rustscrapling_browser::check_sandbox_availability(),
             "hint": if missing.is_empty() { Value::Null } else {
                 json!("Install the listed shared libraries with your OS package manager (upstream runs `playwright install-deps`, which needs root)")
             },
