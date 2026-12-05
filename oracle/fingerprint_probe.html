@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>RustScrapling Obscura vs Chrome Fingerprint Probe</title>
+</head>
+<body>
+  <main>
+    <h1>Fingerprint Probe</h1>
+    <pre id="fp-result">collecting...</pre>
+  </main>
+  <script>
+    (async () => {
+      "use strict";
+
+      const NATIVE_CODE_RE = /^function\s*[^\(]*\(\)\s*\{\s*\[native code\]\s*\}$/;
+
+      function fnv1aHex(str) {
+        let h1 = 0x811c9dc5 >>> 0;
+        let h2 = 0x01000193 >>> 0;
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i);
+          h1 ^= c;
+          h1 = Math.imul(h1, 0x01000193) >>> 0;
+          h2 ^= (c + i) & 0xff;
+          h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+        }
+        return (
+          h1.toString(16).padStart(8, "0") +
+          h2.toString(16).padStart(8, "0")
+        );
+      }
+
+      function fnv1aBytesHex(bytes) {
+        let h1 = 0x811c9dc5 >>> 0;
+        let h2 = 0x01000193 >>> 0;
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          h1 ^= b;
+          h1 = Math.imul(h1, 0x01000193) >>> 0;
+          h2 ^= (b ^ (i & 0xff)) & 0xff;
+          h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+        }
+        return (
+          h1.toString(16).padStart(8, "0") +
+          h2.toString(16).padStart(8, "0")
+        );
+      }
+
+      function safe(fn, fallback = null) {
+        try {
+          const v = fn();
+          return v === undefined ? fallback : v;
+        } catch (_) {
+          return fallback;
+        }
+      }
+
+      function isNativeFunction(fn) {
+        if (typeof fn !== "function") return null;
+        try {
+          const text = Function.prototype.toString.call(fn).trim();
+          return NATIVE_CODE_RE.test(text);
+        } catch (_) {
+          return false;
+        }
+      }
+
+      async function collectNavigator() {
+        const nav = window.navigator;
+        const plugins = safe(() => nav.plugins, null);
+        const pluginNames = plugins
+          ? safe(() => Array.from(plugins).map((p) => String(p.name || "")), null)
+          : null;
+        const uad = safe(() => nav.userAgentData, null);
+        let highEntropy = null;
+        if (uad && typeof uad.getHighEntropyValues === "function") {
+          try {
+            const values = await Promise.race([
+              uad.getHighEntropyValues([
+                "architecture",
+                "bitness",
+                "model",
+                "platformVersion",
+              ]),
+              new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+            ]);
+            if (values && typeof values === "object") {
+              highEntropy = {
+                architecture: values.architecture ?? null,
+                bitness: values.bitness ?? null,
+                model: values.model ?? null,
+                platformVersion: values.platformVersion ?? null,
+              };
+            }
+          } catch (_) {
+            highEntropy = null;
+          }
+        }
+        return {
+          webdriver: safe(() => nav.webdriver, null),
+          plugins_length: plugins ? safe(() => plugins.length, null) : null,
+          plugins_names: pluginNames,
+          plugins_to_string: plugins
+            ? safe(() => Object.prototype.toString.call(plugins), null)
+            : null,
+          mime_types_length: safe(() => (nav.mimeTypes ? nav.mimeTypes.length : null), null),
+          languages: safe(() => (Array.isArray(nav.languages) ? Array.from(nav.languages) : null), null),
+          language: safe(() => nav.language, null),
+          hardware_concurrency: safe(() => nav.hardwareConcurrency, null),
+          device_memory: safe(() => ("deviceMemory" in nav ? nav.deviceMemory : null), null),
+          platform: safe(() => nav.platform, null),
+          vendor: safe(() => nav.vendor, null),
+          max_touch_points: safe(() => ("maxTouchPoints" in nav ? nav.maxTouchPoints : null), null),
+          cookie_enabled: safe(() => nav.cookieEnabled, null),
+          pdf_viewer_enabled: safe(() => ("pdfViewerEnabled" in nav ? nav.pdfViewerEnabled : null), null),
+          user_agent: safe(() => nav.userAgent, null),
+          user_agent_data_present: Boolean(uad),
+          user_agent_data_mobile: uad ? safe(() => uad.mobile, null) : null,
+          user_agent_data_platform: uad ? safe(() => uad.platform, null) : null,
+          user_agent_data_brands: uad
+            ? safe(
+                () =>
+                  Array.isArray(uad.brands)
+                    ? uad.brands.map((b) => String(b.brand || ""))
+                    : null,
+                null
+              )
+            : null,
+          user_agent_data_high_entropy: highEntropy,
+        };
+      }
+
+      function collectWebGL() {
+        const canvas = safe(() => document.createElement("canvas"), null);
+        if (!canvas || typeof canvas.getContext !== "function") {
+          return { available: false, webgl2_available: false };
+        }
+        const gl = safe(
+          () => canvas.getContext("webgl") || canvas.getContext("experimental-webgl"),
+          null
+        );
+        const gl2 = safe(() => canvas.getContext("webgl2"), null);
+        if (!gl) {
+          return {
+            available: false,
+            webgl2_available: Boolean(gl2),
+            vendor: null,
+            renderer: null,
+            unmasked_vendor: null,
+            unmasked_renderer: null,
+            version: null,
+            shading_language_version: null,
+            supported_extensions_count: null,
+            max_texture_size: null,
+            max_vertex_attribs: null,
+            max_vertex_uniform_vectors: null,
+            max_fragment_uniform_vectors: null,
+            max_renderbuffer_size: null,
+            max_viewport_dims: null,
+            aliased_line_width_range: null,
+            aliased_point_size_range: null,
+          };
+        }
+        const dbg = safe(() => gl.getExtension("WEBGL_debug_renderer_info"), null);
+        const param = (name) => safe(() => gl.getParameter(gl[name]), null);
+        const arrParam = (name) => {
+          const v = param(name);
+          return v && typeof v.length === "number" ? Array.from(v) : null;
+        };
+        return {
+          available: true,
+          webgl2_available: Boolean(gl2),
+          vendor: param("VENDOR"),
+          renderer: param("RENDERER"),
+          unmasked_vendor: dbg
+            ? safe(() => gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL), null)
+            : null,
+          unmasked_renderer: dbg
+            ? safe(() => gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL), null)
+            : null,
+          version: param("VERSION"),
+          shading_language_version: param("SHADING_LANGUAGE_VERSION"),
+          supported_extensions_count: safe(() => {
+            const exts = gl.getSupportedExtensions();
+            return Array.isArray(exts) ? exts.length : null;
+          }, null),
+          max_texture_size: param("MAX_TEXTURE_SIZE"),
+          max_vertex_attribs: param("MAX_VERTEX_ATTRIBS"),
+          max_vertex_uniform_vectors: param("MAX_VERTEX_UNIFORM_VECTORS"),
+          max_fragment_uniform_vectors: param("MAX_FRAGMENT_UNIFORM_VECTORS"),
+          max_renderbuffer_size: param("MAX_RENDERBUFFER_SIZE"),
+          max_viewport_dims: arrParam("MAX_VIEWPORT_DIMS"),
+          aliased_line_width_range: arrParam("ALIASED_LINE_WIDTH_RANGE"),
+          aliased_point_size_range: arrParam("ALIASED_POINT_SIZE_RANGE"),
+        };
+      }
+
+      function collectCanvas() {
+        const canvas = safe(() => document.createElement("canvas"), null);
+        if (!canvas || typeof canvas.getContext !== "function") {
+          return {
+            available: false,
+            data_url_hash: null,
+            data_url_length: null,
+            image_data_hash: null,
+            winding_rule_supported: null,
+          };
+        }
+        canvas.width = 280;
+        canvas.height = 60;
+        const ctx = safe(() => canvas.getContext("2d"), null);
+        if (!ctx) {
+          return {
+            available: false,
+            data_url_hash: null,
+            data_url_length: null,
+            image_data_hash: null,
+            winding_rule_supported: null,
+          };
+        }
+        try {
+          ctx.textBaseline = "top";
+          ctx.fillStyle = "#f60";
+          ctx.fillRect(125, 1, 62, 20);
+          ctx.fillStyle = "#069";
+          ctx.font = "14px Arial, sans-serif";
+          ctx.fillText("RustScrapling FP \u2603 \u65e5\u672c\u8a9e", 2, 15);
+          ctx.fillStyle = "rgba(102, 204, 0, 0.7)";
+          ctx.font = "18px 'Times New Roman', serif";
+          ctx.fillText("Obscura/Chrome 12345", 4, 34);
+          ctx.beginPath();
+          ctx.arc(240, 30, 18, 0, Math.PI * 2, true);
+          ctx.arc(240, 30, 8, 0, Math.PI * 2, true);
+          ctx.fill("evenodd");
+        } catch (_) {
+          // Record partial results below
+        }
+        const dataUrl = safe(() => canvas.toDataURL("image/png"), null);
+        const imageData = safe(() => ctx.getImageData(0, 0, canvas.width, canvas.height), null);
+        const winding = safe(() => {
+          ctx.beginPath();
+          ctx.rect(0, 0, 10, 10);
+          ctx.rect(2, 2, 6, 6);
+          return ctx.isPointInPath(5, 5, "evenodd") === false;
+        }, null);
+        return {
+          available: true,
+          data_url_hash: typeof dataUrl === "string" ? fnv1aHex(dataUrl) : null,
+          data_url_length: typeof dataUrl === "string" ? dataUrl.length : null,
+          image_data_hash: imageData && imageData.data ? fnv1aBytesHex(imageData.data) : null,
+          winding_rule_supported: winding,
+        };
+      }
+
+      async function collectAudio() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext || null;
+        const OfflineCtx =
+          window.OfflineAudioContext || window.webkitOfflineAudioContext || null;
+        const result = {
+          audio_context_available: Boolean(AudioCtx),
+          offline_audio_context_available: Boolean(OfflineCtx),
+          sample_rate: null,
+          fingerprint_hash: null,
+          signal_sum: null,
+        };
+        if (!OfflineCtx) {
+          return result;
+        }
+        try {
+          const ctx = new OfflineCtx(1, 5000, 44100);
+          result.sample_rate = safe(() => ctx.sampleRate, null);
+          const osc = ctx.createOscillator();
+          osc.type = "triangle";
+          osc.frequency.setValueAtTime(10000, ctx.currentTime);
+          const comp = ctx.createDynamicsCompressor();
+          if (comp.threshold) comp.threshold.setValueAtTime(-50, ctx.currentTime);
+          if (comp.knee) comp.knee.setValueAtTime(40, ctx.currentTime);
+          if (comp.ratio) comp.ratio.setValueAtTime(12, ctx.currentTime);
+          if (comp.attack) comp.attack.setValueAtTime(0, ctx.currentTime);
+          if (comp.release) comp.release.setValueAtTime(0.25, ctx.currentTime);
+          osc.connect(comp);
+          comp.connect(ctx.destination);
+          osc.start(0);
+
+          const rendered = await Promise.race([
+            new Promise((resolve, reject) => {
+              let settled = false;
+              ctx.oncomplete = (ev) => {
+                if (!settled) {
+                  settled = true;
+                  resolve(ev && ev.renderedBuffer ? ev.renderedBuffer : null);
+                }
+              };
+              try {
+                const p = ctx.startRendering();
+                if (p && typeof p.then === "function") {
+                  p.then(
+                    (buf) => {
+                      if (!settled) {
+                        settled = true;
+                        resolve(buf);
+                      }
+                    },
+                    (err) => {
+                      if (!settled) {
+                        settled = true;
+                        reject(err);
+                      }
+                    }
+                  );
+                }
+              } catch (err) {
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+              }
+            }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+          ]);
+
+          if (rendered && typeof rendered.getChannelData === "function") {
+            const data = rendered.getChannelData(0);
+            let sum = 0;
+            const parts = [];
+            const start = Math.min(4500, data.length);
+            const end = Math.min(5000, data.length);
+            for (let i = start; i < end; i++) {
+              const v = Math.abs(data[i]);
+              sum += v;
+              parts.push(v.toFixed(6));
+            }
+            result.signal_sum = Number(sum.toFixed(6));
+            result.fingerprint_hash = fnv1aHex(parts.join(","));
+          }
+        } catch (_) {
+          // Keep partial fields
+        }
+        return result;
+      }
+
+      function collectFonts() {
+        const candidates = [
+          "Arial",
+          "Courier New",
+          "DejaVu Sans",
+          "Georgia",
+          "Helvetica",
+          "Hiragino Sans",
+          "Liberation Sans",
+          "Noto Sans",
+          "Roboto",
+          "Segoe UI",
+          "SF Pro",
+          "Times New Roman",
+          "Trebuchet MS",
+          "Ubuntu",
+          "Verdana",
+        ];
+        const canvas = safe(() => document.createElement("canvas"), null);
+        const ctx = canvas ? safe(() => canvas.getContext("2d"), null) : null;
+        const documentFontsAvailable = Boolean(safe(() => document.fonts, null));
+        if (!ctx || typeof ctx.measureText !== "function") {
+          return {
+            document_fonts_available: documentFontsAvailable,
+            detected_fonts: null,
+            detected_count: null,
+          };
+        }
+        const sample = "mmmmmmmmmmlli1234567890!@#$%";
+        const bases = ["monospace", "sans-serif", "serif"];
+        const baseWidths = {};
+        for (const base of bases) {
+          ctx.font = `72px ${base}`;
+          baseWidths[base] = ctx.measureText(sample).width;
+        }
+        const detected = [];
+        for (const font of candidates) {
+          let matched = false;
+          for (const base of bases) {
+            ctx.font = `72px "${font}", ${base}`;
+            if (ctx.measureText(sample).width !== baseWidths[base]) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) detected.push(font);
+        }
+        detected.sort();
+        return {
+          document_fonts_available: documentFontsAvailable,
+          detected_fonts: detected,
+          detected_count: detected.length,
+        };
+      }
+
+      function collectWindowChrome() {
+        const ch = safe(() => window.chrome, null);
+        const present = typeof ch === "object" && ch !== null;
+        return {
+          present,
+          keys: present ? safe(() => Object.keys(ch).sort(), null) : null,
+          runtime_present: present ? safe(() => "runtime" in ch, false) : false,
+          app_present: present ? safe(() => "app" in ch, false) : false,
+          csi_type: present ? safe(() => typeof ch.csi, null) : null,
+          load_times_type: present ? safe(() => typeof ch.loadTimes, null) : null,
+        };
+      }
+
+      async function collectPermissions() {
+        const perms = safe(() => navigator.permissions, null);
+        const result = {
+          present: Boolean(perms),
+          query_type: perms ? safe(() => typeof perms.query, null) : null,
+          notifications: null,
+          geolocation: null,
+          camera: null,
+          microphone: null,
+          clipboard_read: null,
+          persistent_storage: null,
+        };
+        if (!perms || typeof perms.query !== "function") {
+          return result;
+        }
+        const targets = [
+          ["notifications", "notifications"],
+          ["geolocation", "geolocation"],
+          ["camera", "camera"],
+          ["microphone", "microphone"],
+          ["clipboard-read", "clipboard_read"],
+          ["persistent-storage", "persistent_storage"],
+        ];
+        for (const [apiName, key] of targets) {
+          try {
+            const status = await Promise.race([
+              perms.query({ name: apiName }),
+              new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
+            ]);
+            result[key] = status && typeof status.state === "string" ? status.state : null;
+          } catch (_) {
+            result[key] = null;
+          }
+        }
+        return result;
+      }
+
+      function collectIframeConsistency() {
+        let iframe = null;
+        try {
+          iframe = document.createElement("iframe");
+          iframe.style.display = "none";
+          document.body.appendChild(iframe);
+          const cw = iframe.contentWindow;
+          const nav = cw ? cw.navigator : null;
+          if (!cw || !nav) {
+            return {
+              iframe_accessible: false,
+              user_agent_match: null,
+              webdriver_match: null,
+              platform_match: null,
+              languages_match: null,
+              hardware_concurrency_match: null,
+              plugins_length_match: null,
+              chrome_present_match: null,
+            };
+          }
+          return {
+            iframe_accessible: true,
+            user_agent_match: safe(() => nav.userAgent === navigator.userAgent, null),
+            webdriver_match: safe(() => nav.webdriver === navigator.webdriver, null),
+            platform_match: safe(() => nav.platform === navigator.platform, null),
+            languages_match: safe(
+              () => JSON.stringify(nav.languages) === JSON.stringify(navigator.languages),
+              null
+            ),
+            hardware_concurrency_match: safe(
+              () => nav.hardwareConcurrency === navigator.hardwareConcurrency,
+              null
+            ),
+            plugins_length_match: safe(
+              () =>
+                (nav.plugins ? nav.plugins.length : null) ===
+                (navigator.plugins ? navigator.plugins.length : null),
+              null
+            ),
+            chrome_present_match: safe(
+              () => Boolean(cw.chrome) === Boolean(window.chrome),
+              null
+            ),
+          };
+        } catch (_) {
+          return {
+            iframe_accessible: false,
+            user_agent_match: null,
+            webdriver_match: null,
+            platform_match: null,
+            languages_match: null,
+            hardware_concurrency_match: null,
+            plugins_length_match: null,
+            chrome_present_match: null,
+          };
+        } finally {
+          if (iframe && iframe.parentNode) {
+            iframe.parentNode.removeChild(iframe);
+          }
+        }
+      }
+
+      function collectJsEngine() {
+        let stackText = null;
+        try {
+          throw new Error("fp_stack_probe");
+        } catch (err) {
+          stackText = err && typeof err.stack === "string" ? err.stack : null;
+        }
+        let stackFormat = null;
+        if (typeof stackText === "string" && stackText.length > 0) {
+          if (/^\s+at\s+/m.test(stackText)) {
+            stackFormat = "v8";
+          } else if (/@/.test(stackText)) {
+            stackFormat = "spidermonkey_jsc";
+          } else {
+            stackFormat = "other";
+          }
+        }
+        const webdriverGetter = safe(() => {
+          const desc = Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver");
+          return desc ? desc.get : null;
+        }, null);
+        return {
+          error_stack_present: typeof stackText === "string" && stackText.length > 0,
+          error_stack_format: stackFormat,
+          webdriver_own_property: safe(
+            () => Object.prototype.hasOwnProperty.call(navigator, "webdriver"),
+            null
+          ),
+          webdriver_proto_getter_native: isNativeFunction(webdriverGetter),
+          to_string_function_native: isNativeFunction(Function.prototype.toString),
+          to_string_permissions_query_native: isNativeFunction(
+            safe(() => navigator.permissions.query, null)
+          ),
+          to_string_canvas_to_data_url_native: isNativeFunction(
+            safe(() => HTMLCanvasElement.prototype.toDataURL, null)
+          ),
+          to_string_webgl_get_parameter_native: isNativeFunction(
+            safe(() => WebGLRenderingContext.prototype.getParameter, null)
+          ),
+        };
+      }
+
+      const report = {
+        schema_version: 1,
+        surfaces: {
+          navigator: await collectNavigator(),
+          webgl: collectWebGL(),
+          canvas: collectCanvas(),
+          audio: await collectAudio(),
+          fonts: collectFonts(),
+          window_chrome: collectWindowChrome(),
+          permissions: await collectPermissions(),
+          iframe_consistency: collectIframeConsistency(),
+          js_engine: collectJsEngine(),
+        },
+      };
+
+      window.__FINGERPRINT_REPORT__ = report;
+      window.__FINGERPRINT_READY__ = true;
+      const pre = document.getElementById("fp-result");
+      if (pre) {
+        pre.textContent = JSON.stringify(report, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>
