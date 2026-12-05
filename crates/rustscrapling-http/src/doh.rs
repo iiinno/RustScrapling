@@ -21,6 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use url::Url;
 use wreq::redirect::Policy;
 use wreq::Client;
@@ -142,17 +143,37 @@ impl DohResolver {
                 ),
             ));
         }
-        let body = response.bytes().await.map_err(|error| {
-            HttpError::new(
-                ErrorKind::Dns,
-                format!("DNS-over-HTTPS response failed: {error}"),
-            )
-        })?;
-        if body.len() as u64 > MAX_RESPONSE_BYTES {
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES)
+        {
             return Err(HttpError::new(
                 ErrorKind::Dns,
                 "DNS-over-HTTPS response is too large",
             ));
+        }
+        let max_bytes = MAX_RESPONSE_BYTES as usize;
+        let mut body = Vec::with_capacity(
+            response
+                .content_length()
+                .unwrap_or(0)
+                .min(MAX_RESPONSE_BYTES) as usize,
+        );
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                HttpError::new(
+                    ErrorKind::Dns,
+                    format!("DNS-over-HTTPS response failed: {error}"),
+                )
+            })?;
+            if chunk.len() > max_bytes.saturating_sub(body.len()) {
+                return Err(HttpError::new(
+                    ErrorKind::Dns,
+                    "DNS-over-HTTPS response is too large",
+                ));
+            }
+            body.extend_from_slice(&chunk);
         }
         parse_response(&body[..], name, record_type)
     }

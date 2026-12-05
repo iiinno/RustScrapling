@@ -286,22 +286,53 @@ pub fn append_warc_response(path: &Path, record: &WarcRecord) -> Result<(), Stri
     WarcWriter::create(path)?.append(record)
 }
 
+/// Upper bound on bytes read/decompressed by [`read_warc_responses`] (256 MiB)
+/// so a malicious `.warc.gz` gzip bomb cannot exhaust process memory.
+const MAX_WARC_READ_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WARC_PREALLOC_BYTES: usize = 1024 * 1024;
+
+fn read_bounded<R: Read>(
+    reader: R,
+    max_bytes: u64,
+    initial_cap: usize,
+    path: &Path,
+    verb: &str,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(initial_cap.min(MAX_WARC_PREALLOC_BYTES));
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{verb} WARC {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "WARC {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
 /// Read all WARC/1.1 `response` records from `path` (transparently handles `.warc.gz`).
 pub fn read_warc_responses(path: &Path) -> Result<Vec<WarcRecord>, String> {
     let file = File::open(path).map_err(|e| format!("opening WARC {}: {e}", path.display()))?;
     let buf = if is_gzip_path(path) {
-        let mut buf = Vec::new();
-        let mut gz = MultiGzDecoder::new(BufReader::new(file));
-        gz.read_to_end(&mut buf)
-            .map_err(|e| format!("decompressing WARC {}: {e}", path.display()))?;
-        buf
+        let gz = MultiGzDecoder::new(BufReader::new(file));
+        read_bounded(gz, MAX_WARC_READ_BYTES, 0, path, "decompressing")?
     } else {
-        let capacity = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-        let mut buf = Vec::with_capacity(capacity);
-        BufReader::new(file)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("reading WARC {}: {e}", path.display()))?;
-        buf
+        let meta_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if meta_len > MAX_WARC_READ_BYTES {
+            return Err(format!(
+                "WARC {} exceeds maximum size of {MAX_WARC_READ_BYTES} bytes",
+                path.display()
+            ));
+        }
+        read_bounded(
+            BufReader::new(file),
+            MAX_WARC_READ_BYTES,
+            meta_len as usize,
+            path,
+            "reading",
+        )?
     };
 
     let mut records = Vec::new();
@@ -610,5 +641,23 @@ mod tests {
         let error = read_warc_responses(&path).unwrap_err();
         assert!(error.contains("digest mismatch"), "{error}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_bounded_rejects_oversized_gzip_stream() {
+        let path = scratch("bomb.warc.gz");
+        let _ = std::fs::remove_file(&path);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&vec![b'A'; 4096]).unwrap();
+        let compressed = gz.finish().unwrap();
+        let err = read_bounded(
+            MultiGzDecoder::new(std::io::Cursor::new(compressed)),
+            1024,
+            0,
+            &path,
+            "decompressing",
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
     }
 }
