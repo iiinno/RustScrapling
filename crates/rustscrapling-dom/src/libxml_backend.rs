@@ -346,7 +346,8 @@ unsafe fn cstr_to_cow<'a>(ptr: *const i8) -> std::borrow::Cow<'a, str> {
     if ptr.is_null() {
         return std::borrow::Cow::Borrowed("");
     }
-    CStr::from_ptr(ptr).to_string_lossy()
+    // `c_char` is unsigned (`u8`) on Linux aarch64 and signed (`i8`) on x86_64.
+    CStr::from_ptr(ptr.cast::<std::ffi::c_char>()).to_string_lossy()
 }
 
 #[cfg(test)]
