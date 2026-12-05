@@ -1,24 +1,24 @@
-# RustScrapling の現在地（2026-12-04）
+# RustScrapling の現在地（2026-12-05）
 
 この文書は、リポジトリと配備の今の状態を 1 か所にまとめたものです。方針は `docs/PRINCIPLES.md`、決定の経緯は `docs/DECISIONS.md` にあります。`docs/archive/HANDOFF.md`（2026-11-03）と `docs/archive/IMPLEMENTATION_STATUS.md`（2026-11-03）は当時の記録で、内容は古くなっています。
 
-## リポジトリ
+## リポジトリ・リリース
 
+- 最新公開リリースは **[v0.1.1](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.1)**（2026-12-05、`8e28f94`、#202 PDF CMap OOM 修正・R2–R6 PDF 復号・round 1/2 dogfooding 修正まで同梱）です。
 - 開発は `main` だけで行います。変更は作業ごとのブランチとワークツリーで作り、PR を `main` へマージします。マージ済みのブランチは消します。
-- 2026-12-04 に、マージ済みのブランチと閉じた PR のブランチを整理しました。PR のないまま残っていたブランチは `archive/*` のタグにしました。閉じた PR の中身は GitHub の `refs/pull/<番号>/head` から取り出せます。
-- `Plan.md`（v5）に書かれた作業ブランチ `claude/laughing-clarke-xb55gw` は使っていません。
-- 公式サイトの初版（概要 `/` と技術レポート `/report/`）を `site/` と `.github/workflows/pages.yml` に追加しました（#116）。
+- 公式サイト（概要 `/` と技術レポート `/report/`）は `site/` と `.github/workflows/pages.yml` にあります（#116）。
+- バージョン・edition・ライセンスはルート `Cargo.toml` の `[workspace.package]` で一元管理し、リリースワークフローでは `scripts/build_static_libxml2.sh` で `libxml2` 2.14.6 を静的リンクします。
 
 ## 構成
 
 - クレートは 11 個です（adaptive、browser、cli、daemon、dom、extract、fetch、http、mcp、select、spider）。
-- 取得の段は HTTP、ブラウザ、Headed の 3 つです。自動の段階上げ（`auto`）は HTTP から始め、本文が薄いときやブロックされたときに上の段へ上がります。学習済みホストの再試行では HTTP とブラウザを投機的に並走できます（#93、#103）。
-- ブラウザの既定は Obscura 0.2.7 です。Chrome は Cloudflare の challenge を見たページだけに使います（D-041）。Headed 段も Cloudflare のときだけです（D-044）。非 Cloudflare の WAF（DataDome / Akamai / PerimeterX / AWS WAF / Incapsula）は型付きで判別し、Chrome へ上げずに短絡します（#66、#118）。
-- Chrome が越えた Cloudflare の clearance は、同じ UA・同じ出口 `(host, egress)` の HTTP で再利用します（D-049、D-052、#69、#119）。2 回目以降の同じホストは HTTP の 1 秒前後で取れます。
-- daemon は取得の段と要求ごとのテレメトリをホストごとに覚え（#68、#120）、再起動の直後と 10 分ごとに HTTP から試し直します（D-050）。待機中のブラウザはアイドル時間超過で自動回収し、`status` に回収・再起動回数を出します（#109、#117）。
-- LimitBreak（`extensions/limitbreak/`）をオプトイン（`--limitbreak` / `RUSTSCRAPLING_LIMITBREAK=1`、既定は無効）で同梱しました（#106、#112、D-060）。
-- 起動した Chrome は所有者と一緒に終わり、所有者の cgroup に留まります（D-053）。
-- Cloudflare を解いた後のページは、静かになった時点で読みます（D-056）。`load` が来ないページは 3 秒で見切り、構文解析の完了で読みます（D-058）。`Page.navigate` の応答待ちが長いページでも、本文の準備完了を先行プローブして早期完了します（#85、#113）。
+- 取得の段は HTTP、ブラウザ、Headed の 3 つです。自動の段階上げ（`auto`）は HTTP から始め、本文が薄いときやブロックされたときに上の段へ上がります。学習済みホストの再試行では HTTP とブラウザを投機的に並走できます（#93、#103、#114、#216）。
+- ブラウザの既定は **Obscura 0.2.8** です（#140）。Chrome は Cloudflare および対応 6 WAF ベンダーの challenge を見たページだけに使います（D-041、D-061）。`rustscrapling install all` で双方を一括導入、`rustscrapling doctor` で環境診断できます。
+- Chrome が越えた Cloudflare の clearance は、同じ UA・同じ出口 `(host, egress)` の HTTP で再利用します（D-049、D-052、#69、#119）。
+- daemon は取得の段と要求ごとのテレメトリをホストごとに覚え（#68、#120）、再起動の直後と 10 分ごとに HTTP から試し直します（D-050）。待機中のブラウザはアイドル時間超過で自動回収し、`status` に回収・再起動回数を出します（#109、#117）。大きい応答ボディは base64 符号化で 48 MiB まで返せます（#204、#214）。
+- PDF 抽出は pure-Rust で R2–R6 空パスワード復号・CMap/Flate/サイクル耐性・64 KiB `chardetng` 上限を備え、`md` / `get` とも型付きエラー（`pdf_encrypted` / `pdf_image_only` / `output_too_large`）を返します（#202、#211、#212、#218、#223）。
+- 抽出系は反復走査と深さ上限（`MAX_HTML_NESTING_DEPTH = 128`）、GitHub blob `rawLines` 抽出（#213）、独立仕様書 TOC 救済（#224）、`--max-chars` の `paragraphs`/`headings` 双方の切り詰め（#222）、オプトイン Tier 0 構造データ抽出（#67、#115、#215）を備えます。
+- LimitBreak（`extensions/limitbreak/`）を同梱（#106、#112、D-060）。`FetchError` / `FetchResponse` は `#[non_exhaustive]` かつビルダー生成に統一済み（#184、PR #227）。
 
 ## 配備
 
@@ -60,9 +60,9 @@
 
 ## 主な開いている issue
 
-- 取得率と性能: #85（Obscura 側の再計算調査）、#93（p90 改善の継続検証）、#98（遅延描画ページでの待機と `thin` 判定）、#110（nowsecure.nl の cold 取得時間短縮）、#114（投機分岐の失敗観測とタイムアウト後のスロット・タブ解放試験）。
-- リリース・運用・ベンチ: #94（公平ベンチの継続整備）、#95（正式公開に向けた資料・リリース準備）、#96（リサーチスタックでの実運用比較）。
-- LimitBreak / 拡張提案: #47・#48（外部 provider の配線・常駐化）、#67（構造データ直取り）、#68（Contextual Bandit 学習）、#69（オンデマンド Sticky プロキシ分離）。
+- リファクタリング・UX: #121（playbook / profile / proxy 切替の標準化）、#187（`fetch/src/lib.rs` の役割別分割）。
+- 機能提案: #122（`auth login` と SSO 自動化）。
+- 性能・運用: #85（Obscura 側の再計算調査）、#96（リサーチスタックでの実運用比較）、#110（`nowsecure.nl` cold 取得時間の継続確認）。
 
 ## 作業の決まり
 

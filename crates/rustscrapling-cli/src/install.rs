@@ -54,12 +54,13 @@ fn mirrored(url: &str) -> String {
 pub enum Product {
     Chrome,
     Obscura,
+    All,
 }
 
 #[derive(Args)]
 pub struct InstallArgs {
-    /// Browser to install: obscura (the default browser) or chrome (Chrome
-    /// for Testing, used for Cloudflare challenges).
+    /// Browser to install: obscura (the default browser), chrome (Chrome for
+    /// Testing, used for Cloudflare challenges), or all (both).
     #[arg(value_enum, default_value = "chrome")]
     product: Product,
     /// Chrome for Testing version: exact (e.g. 156.0.8078.80), "pinned"
@@ -526,10 +527,32 @@ pub fn run(args: InstallArgs) -> Result<(), String> {
     match args.product {
         Product::Chrome => run_chrome(args),
         Product::Obscura => obscura::run(args).map_err(String::from),
+        Product::All => {
+            let obscura_args = InstallArgs {
+                product: Product::Obscura,
+                version: args.version.clone(),
+                sha256: args.sha256.clone(),
+                allow_unpinned: args.allow_unpinned,
+                dir: args.dir.clone(),
+                force: args.force,
+                dry_run: args.dry_run,
+                platform: args.platform.clone(),
+                check: false,
+            };
+            obscura::run(obscura_args).map_err(String::from)?;
+            let chrome_args = InstallArgs {
+                product: Product::Chrome,
+                ..args
+            };
+            run_chrome(chrome_args)
+        }
     }
 }
 
 fn run_check(args: &InstallArgs) -> Result<(), String> {
+    if args.product == Product::All {
+        return run_doctor();
+    }
     let sandbox = rustscrapling_browser::check_sandbox_availability();
     let no_sandbox_env = rustscrapling_browser::chrome_no_sandbox_from_env();
     let (product, executable) = match args.product {
@@ -541,6 +564,7 @@ fn run_check(args: &InstallArgs) -> Result<(), String> {
             "obscura",
             rustscrapling_browser::installed::obscura_executable(),
         ),
+        Product::All => unreachable!(),
     };
     let missing = executable
         .as_deref()

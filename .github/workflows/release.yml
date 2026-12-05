@@ -1,22 +1,24 @@
 name: Release
 
-# A version tag (v0.1.0, ...) builds the locked Linux and Windows binaries,
-# runs the release smoke tests, installs the packaged archives with
-# scripts/install.sh and scripts/install.ps1, and attaches the archives, SBOM
-# and SHA256SUMS to a *draft* GitHub release. The owner reviews and publishes
-# the draft by hand; nothing is published automatically. A pull request that
-# touches the release tooling runs everything except the draft.
+# A version tag (v0.1.1, ...) builds self-contained locked binaries (static
+# libxml2 on Linux/macOS/Windows), runs release smoke tests and the real-URL
+# memory-cap gate, installs the packaged archives with scripts/install.sh and
+# scripts/install.ps1, and attaches the archives, SBOM and SHA256SUMS to a
+# *draft* GitHub release. The owner reviews and publishes the draft by hand;
+# nothing is published automatically. A pull request that touches the release
+# tooling runs everything except the draft.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)build, for example v0.1.0"
+        description: "Existing tag to (re)build, for example v0.1.1"
         required: true
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - scripts/build_static_libxml2.sh
       - scripts/install.sh
       - scripts/install.ps1
       - scripts/release_smoke.sh
@@ -53,7 +55,19 @@ jobs:
         env:
           REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/rustscrapling-cli/Cargo.toml | head -1)
+          version="$(python3 - <<'PY'
+          import re
+          cli = open("crates/rustscrapling-cli/Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'^version = "([^"]+)"', cli, re.M)
+          if not m and re.search(r'^version\.workspace\s*=\s*true\b', cli, re.M):
+              root = open("Cargo.toml", encoding="utf-8").read()
+              ws = re.search(r'^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)', root, re.M | re.S)
+              if ws:
+                  m = re.search(r'^version = "([^"]+)"', ws.group(1), re.M)
+          assert m, "could not resolve rustscrapling-cli version"
+          print(m.group(1))
+          PY
+          )"
           # A pull request has no tag: rehearse with the crate version.
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             REQUESTED="v$version"
@@ -65,9 +79,11 @@ jobs:
           echo "tag=$REQUESTED" >> "$GITHUB_OUTPUT"
 
   linux:
-    name: Build the Linux archive
+    name: Build the Linux x86_64 archive
     needs: prepare
-    runs-on: ubuntu-24.04
+    # Ubuntu 22.04 provides glibc 2.35 so the release binary runs across
+    # Ubuntu 22.04+/24.04+, Debian 12+, Arch, Fedora, and RHEL 9+.
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -76,15 +92,27 @@ jobs:
         with:
           ref: ${{ env.REF }}
           persist-credentials: false
-      - name: Install native dependencies
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev \
-            pkg-config libxml2-dev nasm
+            pkg-config nasm xz-utils curl
+      - name: Build static libxml2 (no runtime libxml2.so dependency)
+        run: |
+          sh scripts/build_static_libxml2.sh "$PWD/target/libxml2-static"
+          echo "LIBXML2_STATIC=1" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PWD/target/libxml2-static/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal
       - name: Build locked release binary
         run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Verify self-contained dynamic links (no libxml2/libicu)
+        run: |
+          ldd target/release/rustscrapling
+          if ldd target/release/rustscrapling | grep -Ei 'libxml2|libicu'; then
+            echo "release binary must not dynamically link libxml2 or libicu" >&2
+            exit 1
+          fi
       - name: Smoke test
         run: scripts/release_smoke.sh target/release/rustscrapling target/release-smoke
       - name: SBOM and third-party licenses
@@ -110,8 +138,117 @@ jobs:
           path: target/dist/
           if-no-files-found: error
 
+  linux-arm64:
+    name: Build the Linux arm64 archive
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config xz-utils curl
+      - name: Build static libxml2 (no runtime libxml2.so dependency)
+        run: |
+          sh scripts/build_static_libxml2.sh "$PWD/target/libxml2-static"
+          echo "LIBXML2_STATIC=1" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PWD/target/libxml2-static/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build locked release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Verify self-contained dynamic links (no libxml2/libicu)
+        run: |
+          ldd target/release/rustscrapling
+          if ldd target/release/rustscrapling | grep -Ei 'libxml2|libicu'; then
+            echo "release binary must not dynamically link libxml2 or libicu" >&2
+            exit 1
+          fi
+      - name: Smoke test
+        run: scripts/release_smoke.sh target/release/rustscrapling target/release-smoke
+      - name: Third-party licenses
+        run: python3 scripts/third_party_licenses.py --out target/release-smoke/THIRD_PARTY_LICENSES.md
+      - name: Package
+        run: |
+          name="rustscrapling-${TAG}-aarch64-unknown-linux-gnu"
+          stage="target/dist-stage/$name"
+          mkdir -p "$stage" target/dist
+          cp target/release-smoke/rustscrapling "$stage/"
+          cp LICENSE NOTICE README.md CHANGELOG.md "$stage/"
+          cp -r licenses "$stage/licenses"
+          cp target/release-smoke/THIRD_PARTY_LICENSES.md target/release-smoke/manifest.json "$stage/"
+          tar -C target/dist-stage --owner=0 --group=0 --numeric-owner --sort=name \
+            --mtime="@$(git log -1 --format=%ct)" -czf "target/dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-arm64
+          path: target/dist/
+          if-no-files-found: error
+
+  macos-arm64:
+    name: Build the macOS arm64 archive
+    needs: prepare
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - name: Install build tools
+        run: brew install pkg-config cmake xz
+      - name: Build static libxml2
+        run: |
+          sh scripts/build_static_libxml2.sh "$PWD/target/libxml2-static"
+          echo "LIBXML2_STATIC=1" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$PWD/target/libxml2-static/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build locked release binary
+        run: cargo +stable build --release --locked -p rustscrapling-cli
+      - name: Verify no Homebrew dynamic library dependency
+        run: |
+          otool -L target/release/rustscrapling
+          if otool -L target/release/rustscrapling | grep -E '/opt/homebrew|/usr/local/Cellar|libxml2'; then
+            echo "release binary must not dynamically link Homebrew or external libxml2" >&2
+            exit 1
+          fi
+      - name: Smoke test
+        run: |
+          target/release/rustscrapling --version
+          target/release/rustscrapling install obscura --dry-run --dir target/release-smoke/browsers
+          target/release/rustscrapling install all --dry-run --dir target/release-smoke/browsers
+      - name: Third-party licenses
+        run: |
+          mkdir -p target/release-smoke
+          python3 scripts/third_party_licenses.py --target aarch64-apple-darwin \
+            --out target/release-smoke/THIRD_PARTY_LICENSES.md
+      - name: Package
+        run: |
+          name="rustscrapling-${TAG}-aarch64-apple-darwin"
+          stage="target/dist-stage/$name"
+          mkdir -p "$stage" target/dist
+          cp target/release/rustscrapling LICENSE NOTICE README.md CHANGELOG.md "$stage/"
+          cp -r licenses "$stage/licenses"
+          cp target/release-smoke/THIRD_PARTY_LICENSES.md "$stage/"
+          tar -C target/dist-stage -czf "target/dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: target/dist/
+          if-no-files-found: error
+
   windows:
-    name: Build the Windows archive
+    name: Build the Windows x86_64 archive
     needs: prepare
     runs-on: windows-2022
     timeout-minutes: 120
@@ -163,7 +300,7 @@ jobs:
 
   checksums:
     name: Checksum all assets
-    needs: [prepare, linux, windows]
+    needs: [prepare, linux, linux-arm64, macos-arm64, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -177,8 +314,12 @@ jobs:
       - name: SHA256SUMS
         run: |
           cd dist
-          sha256sum "rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
-            "rustscrapling-${TAG}-x86_64-pc-windows-msvc.zip" SBOM.cdx.json > SHA256SUMS
+          sha256sum \
+            "rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "rustscrapling-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+            "rustscrapling-${TAG}-aarch64-apple-darwin.tar.gz" \
+            "rustscrapling-${TAG}-x86_64-pc-windows-msvc.zip" \
+            SBOM.cdx.json > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -202,8 +343,8 @@ jobs:
         with:
           name: dist-linux
           path: dist
-      - name: Install the runtime library and GNU time
-        run: sudo apt-get update && sudo apt-get install -y libxml2 time
+      - name: Install GNU time only (libxml2 is statically linked)
+        run: sudo apt-get update && sudo apt-get install -y time
       - name: Fetch real HTML and PDF pages; fail on crash, hang or memory blow-up
         run: |
           tar -xzf "dist/rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -C dist
@@ -225,9 +366,7 @@ jobs:
         with:
           name: release-assets
           path: dist
-      - name: Install the runtime library
-        run: sudo apt-get update && sudo apt-get install -y libxml2
-      - name: Install from a local copy of the release, then render a page
+      - name: Install from a local copy of the release (no extra apt packages), then render a page
         run: |
           releases="$RUNNER_TEMP/releases"
           mkdir -p "$releases/latest/download" "$releases/download/$TAG" "$RUNNER_TEMP/site"
@@ -237,6 +376,10 @@ jobs:
           python3 -m http.server 8761 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
           printf '<html><body><main><h1>Install E2E</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered-by-js"</script></main></body></html>' > "$RUNNER_TEMP/site/index.html"
           sleep 2
+          # Verify --no-browser skips Obscura cleanly.
+          RUSTSCRAPLING_RELEASE_BASE_URL=http://127.0.0.1:8760 sh scripts/install.sh --no-browser --dir "$RUNNER_TEMP/nobrowser"
+          "$RUNNER_TEMP/nobrowser/rustscrapling" --version
+          # Full default install with Obscura.
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
           RUSTSCRAPLING_RELEASE_BASE_URL=http://127.0.0.1:8760 sh scripts/install.sh
@@ -341,5 +484,7 @@ jobs:
           gh release create "$TAG" --draft --verify-tag --title "RustScrapling $TAG" \
             --notes-file NOTES.md \
             "dist/rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "dist/rustscrapling-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+            "dist/rustscrapling-${TAG}-aarch64-apple-darwin.tar.gz" \
             "dist/rustscrapling-${TAG}-x86_64-pc-windows-msvc.zip" \
             dist/SBOM.cdx.json dist/SHA256SUMS

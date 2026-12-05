@@ -200,8 +200,14 @@ class Checker:
         )
         rust_names = [tool["name"] for tool in tools]
         readme = (self.repo / "README.md").read_text(encoding="utf-8")
-        claims = {int(value) for value in re.findall(r"\((\d+) tools\)", readme)}
-        claims |= {int(value) for value in re.findall(r"(\d+) tools\b", readme)}
+        claims = {
+            int(value)
+            for value in re.findall(r"MCP(?:\s+server)?[^.\n]*?\((\d+)\s+tools\b", readme)
+        }
+        claims |= {
+            int(value)
+            for value in re.findall(r"\b(\d+)\s+MCP\s+tools\b", readme)
+        }
         if not claims:
             self.fail("README.md does not state the number of MCP tools")
         elif claims != {len(tools)}:
@@ -257,6 +263,15 @@ class Checker:
         printed = result.stdout.strip()
         cargo = (self.repo / "crates/rustscrapling-cli/Cargo.toml").read_text(encoding="utf-8")
         match = re.search(r'^version = "([^"]+)"', cargo, re.MULTILINE)
+        if not match and re.search(r'^version\.workspace\s*=\s*true\b', cargo, re.MULTILINE):
+            root_cargo = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+            ws_section = re.search(
+                r'^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)',
+                root_cargo,
+                re.MULTILINE | re.DOTALL,
+            )
+            if ws_section:
+                match = re.search(r'^version = "([^"]+)"', ws_section.group(1), re.MULTILINE)
         if not match:
             self.fail("crates/rustscrapling-cli/Cargo.toml has no version")
             return

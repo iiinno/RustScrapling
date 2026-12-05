@@ -37,7 +37,13 @@ function findBinary() {
 
 const bin = findBinary();
 if (!bin) {
-  console.error("rustscrapling: binary not found; set RUSTSCRAPLING_BIN or install a platform package");
+  console.error(
+    "rustscrapling: binary not found.\n" +
+      "Install via:\n" +
+      "  Linux/macOS: curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh\n" +
+      "  Windows:     irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex\n" +
+      "Or set RUSTSCRAPLING_BIN=/path/to/rustscrapling."
+  );
   process.exit(127);
 }
 const res = spawnSync(bin, process.argv.slice(2), {

@@ -31,67 +31,48 @@ The original Python Scrapling is used only as a test oracle; production code is 
 
 ## Install
 
-Install a release binary (recommended) or build from source. Either way,
-`rustscrapling install obscura` then installs the default browser.
+Latest release: **[v0.1.1](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.1)** ([日本語ガイド](docs/README.ja.md)).
 
-### Release binary, Linux x86_64 (recommended)
-
-**No release is published yet: this works once v0.1.0 is published.** Until
-then, build from source (below).
+### Linux & macOS (one-line installer, recommended)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh
 ```
 
-[scripts/install.sh](scripts/install.sh) downloads the archive of the latest
-GitHub release, checks it against the release's `SHA256SUMS`, checks that the
-binary runs on your machine, puts it in `~/.local/bin` and runs
-`rustscrapling install obscura`. It does not use `sudo`. Set
-`RUSTSCRAPLING_VERSION=v0.1.0` for a particular release and
-`RUSTSCRAPLING_INSTALL_DIR` for another directory.
+Useful installer options (no `sudo` required):
 
-The Linux binary is built on Ubuntu 24.04. It needs glibc 2.39 or newer and
-`libxml2.so.2` (`sudo apt-get install libxml2` if it is missing). It does not
-run on Debian 12 (older glibc) or on a distribution that ships only
-`libxml2.so.16` (for example Arch Linux without `libxml2-legacy`); build from
-source there. There are no release binaries for macOS or Linux on ARM.
+```sh
+# HTTP / PDF / MCP only — skip the ~75 MB Obscura browser download
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh -s -- --no-browser
 
-### Release binary, Windows x86_64
+# Install both Obscura (default browser) and Chrome for Testing (Cloudflare tier)
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh -s -- --with-chrome
+```
 
-**No release is published yet: this works once v0.1.0 is published.** In
-PowerShell:
+[scripts/install.sh](scripts/install.sh) verifies the archive against the release's `SHA256SUMS`, confirms the binary runs on your machine, installs it to `~/.local/bin`, and installs Obscura unless `--no-browser` (`RUSTSCRAPLING_SKIP_BROWSER=1`) is set. Set `RUSTSCRAPLING_VERSION=v0.1.1` for a pinned release, `RUSTSCRAPLING_INSTALL_DIR` for another directory, or `RUSTSCRAPLING_WITH_CHROME=1` to also install Chrome for Testing.
+
+From the release workflow on `main`, Linux (`x86_64` built on Ubuntu 22.04 / glibc 2.35+, `aarch64`) and macOS Apple Silicon (`arm64`) archives statically link `libxml2` 2.14.6 (`scripts/build_static_libxml2.sh`) so no runtime `libxml2.so` or `libicu` package is required across Ubuntu 22.04+/24.04+, Debian 12+, Arch, or Fedora. Note: the already-published `v0.1.1` release provides `Linux x86_64` (Ubuntu 24.04 glibc 2.39 + `libxml2.so.2`) and `Windows x86_64`; static `libxml2`, Linux `arm64`, and macOS `arm64` archives ship starting from the next tagged release.
+
+### Windows x86_64 (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex
 ```
 
-[scripts/install.ps1](scripts/install.ps1) does the same checks, puts
-`rustscrapling.exe` in `%LOCALAPPDATA%\rustscrapling\bin` and runs
-`rustscrapling install obscura`. It needs no administrator rights and does not
-change `PATH`; it prints the command that does. The binary needs the Microsoft
-Visual C++ 2015-2022 x64 runtime, which most Windows installations already
-have.
+[scripts/install.ps1](scripts/install.ps1) verifies `SHA256SUMS`, puts `rustscrapling.exe` in `%LOCALAPPDATA%\rustscrapling\bin`, and installs Obscura unless `RUSTSCRAPLING_SKIP_BROWSER=1` is set (`RUSTSCRAPLING_WITH_CHROME=1` adds Chrome for Testing). No administrator rights required.
 
-To build on Windows yourself, install the `x64-windows-static-md` triplet of
-`libxml2` with vcpkg, NASM and CMake, and set `VCPKG_ROOT` and
-`VCPKGRS_TRIPLET=x64-windows-static-md`, as
-[.github/workflows/windows-build.yml](.github/workflows/windows-build.yml)
-does. Linux is the main tested platform; on Windows, CI builds the CLI,
-installs Obscura and renders a localhost page.
+To build on Windows yourself, install the `x64-windows-static-md` triplet of `libxml2` with vcpkg, NASM and CMake, and set `VCPKG_ROOT` and `VCPKGRS_TRIPLET=x64-windows-static-md`, as [.github/workflows/windows-build.yml](.github/workflows/windows-build.yml) does.
 
-### Browsers
+### Browsers & diagnostics
 
 ```sh
-rustscrapling install obscura   # Obscura 0.2.7, the default browser
-rustscrapling install           # Chrome for Testing, used for Cloudflare challenges
+rustscrapling install obscura   # Obscura 0.2.8, the default browser
+rustscrapling install chrome    # Chrome for Testing, used for Cloudflare challenges
+rustscrapling install all       # Both Obscura and Chrome for Testing
+rustscrapling doctor            # Check installed browsers, shared libraries, and sandbox
 ```
 
-Both download a pinned release, check its size and SHA-256 and unpack it into a
-per-user directory (`RUSTSCRAPLING_BROWSERS_PATH`; by default
-`~/.local/share/rustscrapling/browsers` on Linux,
-`~/Library/Application Support/rustscrapling/browsers` on macOS and
-`%LOCALAPPDATA%\rustscrapling\browsers` on Windows). Obscura is a separate
-project under its own license.
+Both browsers download a pinned release, check size and SHA-256, and unpack into a per-user directory (`RUSTSCRAPLING_BROWSERS_PATH`; default `~/.local/share/rustscrapling/browsers` on Linux, `~/Library/Application Support/rustscrapling/browsers` on macOS, `%LOCALAPPDATA%\rustscrapling\browsers` on Windows). Obscura is a separate project under its own license.
 
 The browser is chosen in this order:
 
@@ -127,7 +108,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libxml2-dev clang libclang-dev cmake nasm
 
-# 3. Build and install the CLI
+# 3. Build and install the CLI (optional: build a static libxml2 with
+#    `sh scripts/build_static_libxml2.sh` and set LIBXML2_STATIC=1 + PKG_CONFIG_PATH
+#    for a portable binary with zero runtime libxml2.so dependency)
 cargo build --release --locked -p rustscrapling-cli
 sudo install -D -m0755 target/release/rustscrapling /usr/local/bin/rustscrapling
 rustscrapling --version
@@ -196,7 +179,7 @@ Run `rustscrapling --help`, or `rustscrapling <command> --help`, for every optio
 | Crawl and research | `crawl` (bounded TOML spec, NDJSON/JSON/CSV/XML, optional WARC), `research` (search through RustXNG/SearXNG, fetch concurrently, cited Markdown/JSONL), `replay` (deterministic replay from a WARC) |
 | Daemon and sessions | `daemon start/stop/status`, `session` (open/close/list/save-state/load-state/fetch/request/tool), `network`, `learning` |
 | Integration | `mcp` (stdio or `--http`), `shell` (interactive console), `skills` (print the bundled agent `SKILL.md`), `plugin`, `vault` (AEAD-encrypted local credentials) |
-| Setup | `install` (Chrome for Testing) and `install obscura`, both size and SHA-256 verified; never installs OS packages |
+| Setup | `install` (`obscura`, `chrome`, or `all`, size and SHA-256 verified; never installs OS packages), `doctor` (verify browsers, shared libraries, and Chrome sandbox) |
 
 Examples:
 

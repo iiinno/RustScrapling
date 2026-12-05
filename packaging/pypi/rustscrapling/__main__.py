@@ -28,7 +28,12 @@ def _find_binary() -> str:
     # so PATH may return this wrapper itself.
     if found and not _is_self(found) and _GUARD not in os.environ:
         return found
-    raise FileNotFoundError("rustscrapling binary not found; set RUSTSCRAPLING_BIN or install the platform wheel")
+    raise FileNotFoundError(
+        "rustscrapling binary not found. Install via:\n"
+        "  Linux/macOS: curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh\n"
+        "  Windows:     irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex\n"
+        "Or set RUSTSCRAPLING_BIN=/path/to/rustscrapling."
+    )
 
 
 def main() -> int:
