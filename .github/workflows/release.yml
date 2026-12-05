@@ -20,6 +20,8 @@ on:
       - scripts/install.sh
       - scripts/install.ps1
       - scripts/release_smoke.sh
+      - scripts/real_url_gate.sh
+      - scripts/real_url_gate.txt
       - scripts/third_party_licenses.py
       - crates/rustscrapling-cli/src/install.rs
       - crates/rustscrapling-cli/src/install/**
@@ -184,6 +186,29 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  real-urls:
+    name: Real URLs under a memory cap
+    needs: [prepare, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: dist
+      - name: Install the runtime library and GNU time
+        run: sudo apt-get update && sudo apt-get install -y libxml2 time
+      - name: Fetch real HTML and PDF pages; fail on crash, hang or memory blow-up
+        run: |
+          tar -xzf "dist/rustscrapling-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -C dist
+          scripts/real_url_gate.sh "dist/rustscrapling-${TAG}-x86_64-unknown-linux-gnu/rustscrapling"
+
   install-linux:
     name: Install with install.sh
     needs: [prepare, checksums]
@@ -282,7 +307,7 @@ jobs:
 
   draft:
     name: Create the draft release
-    needs: [prepare, checksums, install-linux, install-windows]
+    needs: [prepare, checksums, install-linux, install-windows, real-urls]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
