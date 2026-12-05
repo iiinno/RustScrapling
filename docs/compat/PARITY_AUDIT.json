@@ -9785,6 +9785,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs",
           "symbol": "parse"
         }
@@ -10180,6 +10187,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs",
           "symbol": "parse"
         }
@@ -10241,6 +10255,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-extract/src/compat.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
           "symbol": "parse"
         },
         {
@@ -10318,6 +10339,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-extract/src/compat.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
           "symbol": "parse"
         },
         {
@@ -10471,6 +10499,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/limitbreak.rs",
           "symbol": "parse"
         }
@@ -10592,6 +10627,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-extract/src/compat.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
           "symbol": "parse"
         },
         {
@@ -10769,6 +10811,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-extract/src/compat.rs",
+          "symbol": "parse"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/auth.rs",
           "symbol": "parse"
         },
         {
