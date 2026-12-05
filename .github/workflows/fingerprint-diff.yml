@@ -1,0 +1,130 @@
+name: Obscura vs Chrome fingerprint diff
+
+on:
+  workflow_dispatch:
+    inputs:
+      chrome_version:
+        description: "Chrome for Testing version: pinned (default), an exact version, or stable"
+        required: true
+        default: "pinned"
+        type: string
+      obscura_version:
+        description: "Obscura release tag (default: v0.2.7)"
+        required: true
+        default: "v0.2.7"
+        type: string
+      fail_on_regression:
+        description: "Fail the workflow if regressions are detected against oracle/fingerprint_baseline.json"
+        required: false
+        default: true
+        type: boolean
+  schedule:
+    - cron: "0 3 * * 1"
+  pull_request:
+    paths:
+      - .github/workflows/fingerprint-diff.yml
+      - oracle/fingerprint_diff.py
+      - oracle/fingerprint_probe.html
+      - oracle/fingerprint_baseline.json
+      - tests/test_fingerprint_diff.py
+      - crates/rustscrapling-browser/**
+      - crates/rustscrapling-cli/src/install/**
+      - crates/rustscrapling-cli/src/chrome_for_testing.json
+
+permissions:
+  contents: read
+
+jobs:
+  unit-test:
+    name: Fingerprint diff engine unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run fingerprint diff unit tests
+        run: python3 -m unittest discover -s tests -p test_fingerprint_diff.py -v
+
+  fingerprint-diff:
+    name: Live Obscura vs Chrome fingerprint diff (localhost probe)
+    needs: unit-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+      CHROME_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.chrome_version || 'pinned' }}
+      OBSCURA_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.obscura_version || 'v0.2.7' }}
+      FAIL_ON_REGRESSION: ${{ github.event_name == 'workflow_dispatch' && inputs.fail_on_regression || true }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config libxml2-dev nasm
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+      - name: Build rustscrapling CLI
+        run: cargo +stable build --locked -p rustscrapling-cli
+      - name: Install Obscura headless browser (pinned release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/obscura"
+          gh release download "$OBSCURA_VERSION" -R h4ckf0r0day/obscura \
+            -p 'obscura-x86_64-linux-stealth.tar.gz' -D "$RUNNER_TEMP/obscura"
+          tar -xzf "$RUNNER_TEMP/obscura/obscura-x86_64-linux-stealth.tar.gz" \
+            -C "$RUNNER_TEMP/obscura"
+          bin="$(find "$RUNNER_TEMP/obscura" -type f -name obscura -perm -u+x | head -n1)"
+          test -n "$bin"
+          "$bin" --version
+          echo "OBSCURA_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Allow Chrome sandbox for binaries outside /opt (Ubuntu 24.04 AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install Chrome for Testing
+        run: |
+          target/debug/rustscrapling install --dir "$RUNNER_TEMP/cft" --version "$CHROME_VERSION"
+          binary="$(find "$RUNNER_TEMP/cft" -path '*chrome-linux64/chrome' -type f | head -n 1)"
+          test -x "$binary"
+          "$binary" --version
+          echo "CHROME_BIN=$binary" >> "$GITHUB_ENV"
+      - name: Collect and diff Obscura vs Chrome fingerprints
+        id: diff
+        run: |
+          out_dir="$RUNNER_TEMP/fingerprint-diff"
+          mkdir -p "$out_dir"
+          args=(
+            --rust target/debug/rustscrapling
+            --chrome "$CHROME_BIN"
+            --obscura "$OBSCURA_BIN"
+            --save-chrome-json "$out_dir/chrome.json"
+            --save-obscura-json "$out_dir/obscura.json"
+            --out "$out_dir/report.json"
+            --markdown-out "$out_dir/summary.md"
+          )
+          if [ -f oracle/fingerprint_baseline.json ]; then
+            args+=(--baseline oracle/fingerprint_baseline.json)
+            if [ "$FAIL_ON_REGRESSION" = "true" ]; then
+              args+=(--fail-on-regression)
+            fi
+          fi
+          set +e
+          python3 oracle/fingerprint_diff.py "${args[@]}"
+          rc=$?
+          set -e
+          if [ -f "$out_dir/summary.md" ]; then
+            cat "$out_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+      - name: Upload fingerprint diff artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-diff-${{ github.sha }}
+          path: ${{ runner.temp }}/fingerprint-diff
+          if-no-files-found: warn
+          retention-days: 30
