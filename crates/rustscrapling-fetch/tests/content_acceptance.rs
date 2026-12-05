@@ -140,6 +140,7 @@ impl BrowserBackend for Browser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: None,
+                attempts: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }
@@ -332,6 +333,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         tier: FetchTier::Http,
         protocol: None,
         clearance: None,
+        attempts: rustscrapling_fetch::AttemptMetadata::default(),
     };
     assert!(!response.success());
     let (text, _) = response.text();
@@ -377,6 +379,7 @@ impl BrowserBackend for FailingBrowser {
                 hint: "check the browser".into(),
                 status: None,
                 waf_vendor: None,
+                retry_after_s: None,
             })
         })
     }
@@ -584,6 +587,7 @@ impl BrowserBackend for HeadedRecorder {
                 hint: String::new(),
                 status: Some(403),
                 waf_vendor: None,
+                retry_after_s: None,
             })
         })
     }

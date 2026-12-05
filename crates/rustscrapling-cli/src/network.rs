@@ -184,7 +184,19 @@ fn over_budget(options: &RequestOptions) -> String {
 }
 
 fn fetch_error(err: FetchError) -> String {
-    failure(err.kind.as_str(), &err.message, &err.hint, err.status)
+    let mut document = json!({ "schema_version": 1, "error": {
+        "kind": err.kind.as_str(), "message": err.message, "hint": err.hint
+    }});
+    if let Some(status) = err.status {
+        document["error"]["status"] = json!(status);
+    }
+    if let Some(vendor) = err.waf_vendor {
+        document["error"]["waf_vendor"] = json!(vendor);
+    }
+    if let Some(retry_after_s) = err.retry_after_s {
+        document["error"]["retry_after_s"] = json!(retry_after_s);
+    }
+    document.to_string()
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot
@@ -302,7 +314,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 headers: resp.headers,
                 body: resp.body,
                 http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
-                attempts: 1,
+                attempts: resp.attempts.total,
                 http3_attempted: false,
             });
         }
@@ -380,11 +392,18 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 },
                 protocol: result.protocol,
                 clearance: None,
+                attempts: rustscrapling_fetch::AttemptMetadata::default(),
             });
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        let mut fetcher = Fetcher::new(client, FetchPolicy::default());
+        let mut fetcher = Fetcher::new(
+            client,
+            FetchPolicy {
+                request_budget: Some(Duration::from_secs(options.timeout)),
+                ..FetchPolicy::default()
+            },
+        );
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
         }
@@ -426,16 +445,21 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     let decoded = ContentInput::from(&response)
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
+    let attempt_meta = response.attempts;
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,
         headers: response.headers,
         body: response.body,
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
-        attempts: 1,
+        attempts: attempt_meta.total,
         http3_attempted: false,
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
+    if attempt_meta.rate_limit_waits > 0 {
+        document["rate_limit_waits"] = json!(attempt_meta.rate_limit_waits);
+        document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);
+    }
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;

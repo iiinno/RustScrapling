@@ -29,6 +29,7 @@ pub mod learning;
 pub mod limitbreak;
 pub mod plugins;
 mod private_file;
+pub mod rate_limit;
 pub mod response;
 pub mod vault;
 pub mod waf;
@@ -44,6 +45,9 @@ pub use limitbreak::{
 pub use plugins::{
     PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
     PLUGIN_CONTRACT_VERSION,
+};
+pub use rate_limit::{
+    parse_retry_after, parse_retry_after_value, AimdConfig, HostAimdSnapshot, HostRateController,
 };
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
@@ -73,6 +77,27 @@ pub enum FetchTier {
     Headed,
 }
 
+/// Summary of acquisition attempts and rate-limit waits recorded on a fetch (#134).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttemptMetadata {
+    /// Total number of attempts performed (1 for a first-try success).
+    pub total: u32,
+    /// Number of waits performed due to `Retry-After` or AIMD pacing.
+    pub rate_limit_waits: u32,
+    /// Cumulative milliseconds spent waiting due to `Retry-After` or AIMD pacing.
+    pub rate_limit_wait_ms: u64,
+}
+
+impl Default for AttemptMetadata {
+    fn default() -> Self {
+        Self {
+            total: 1,
+            rate_limit_waits: 0,
+            rate_limit_wait_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -86,6 +111,9 @@ pub struct FetchResponse {
     /// handed back.
     #[serde(skip)]
     pub clearance: Option<Clearance>,
+    /// Attempt count and rate-limit wait metadata for this response (#134).
+    #[serde(default)]
+    pub attempts: AttemptMetadata,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -124,6 +152,11 @@ impl From<HttpResponse> for FetchResponse {
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
             clearance: None,
+            attempts: AttemptMetadata {
+                total: r.attempts.max(1),
+                rate_limit_waits: 0,
+                rate_limit_wait_ms: 0,
+            },
         }
     }
 }
@@ -137,6 +170,7 @@ pub enum FetchErrorKind {
     Tls,
     Proxy,
     Blocked,
+    RateLimited,
     HttpStatus,
     BodyTooLarge,
     BrowserUnavailable,
@@ -155,6 +189,7 @@ impl FetchErrorKind {
             Self::Dns | Self::Proxy | Self::Browser | Self::Transport => "transport",
             Self::Tls => "tls_rejected",
             Self::Blocked => "source_refused",
+            Self::RateLimited => "rate_limited",
             Self::HttpStatus => "source_http",
             Self::BodyTooLarge => "output_too_large",
             Self::BrowserUnavailable => "unavailable",
@@ -173,6 +208,8 @@ pub struct FetchError {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf_vendor: Option<WafVendor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -208,6 +245,7 @@ impl From<HttpError> for FetchError {
             .into(),
             status: err.status,
             waf_vendor: None,
+            retry_after_s: None,
         }
     }
 }
@@ -216,6 +254,13 @@ pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
     pub max_speculative_hedges: usize,
+    /// Overall deadline budget for a fetch (including `Retry-After` waits).
+    /// Defaults to the HTTP client's configured `timeout` when `None`.
+    pub request_budget: Option<Duration>,
+    /// Maximum rate-limit (429/503) retries per HTTP fetch attempt.
+    pub max_rate_limit_retries: u32,
+    /// Per-host AIMD concurrency and pacing configuration.
+    pub aimd: AimdConfig,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -223,6 +268,9 @@ impl Default for FetchOptions {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
             max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
+            request_budget: None,
+            max_rate_limit_retries: 3,
+            aimd: AimdConfig::default(),
         }
     }
 }
@@ -260,12 +308,14 @@ pub struct Fetcher {
     /// rotation is active.
     proxy_clients: Option<Arc<std::sync::Mutex<HashMap<String, HttpClient>>>>,
     speculative_permits: Arc<tokio::sync::Semaphore>,
+    rate_limiter: HostRateController,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
         let max_hedges = options.max_speculative_hedges;
+        let rate_limiter = HostRateController::new(options.aimd.clone());
         Self {
-            http,
+            http: http.without_rate_limit_retries(),
             browser: None,
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
@@ -274,7 +324,11 @@ impl Fetcher {
             limitbreak: None,
             proxy_clients: None,
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
+            rate_limiter,
         }
+    }
+    pub fn rate_limiter(&self) -> &HostRateController {
+        &self.rate_limiter
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
         self.browser = Some(backend);
@@ -515,7 +569,11 @@ impl Fetcher {
                 }
             }
         }
-        let client = self.http.with_proxy(proxy).map_err(FetchError::from)?;
+        let client = self
+            .http
+            .with_proxy(proxy)
+            .map_err(FetchError::from)?
+            .without_rate_limit_retries();
         if let Some(cache) = &self.proxy_clients {
             if let Ok(mut map) = cache.lock() {
                 map.entry(proxy.to_owned())
@@ -525,7 +583,7 @@ impl Fetcher {
         Ok(client)
     }
 
-    async fn http_request(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
+    async fn http_request_once(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
         let Some(lb) = &self.limitbreak else {
             return self
                 .http
@@ -600,7 +658,125 @@ impl Fetcher {
             hint: "Check configured LimitBreak proxies".into(),
             status: None,
             waf_vendor: None,
+            retry_after_s: None,
         }))
+    }
+
+    async fn http_request(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
+        let host = domain(&req.url)?;
+        let budget = self
+            .options
+            .request_budget
+            .unwrap_or_else(|| self.http.options().timeout);
+        let deadline = Instant::now() + budget;
+        let retry_allowed = self.http.options().retry_non_idempotent
+            || matches!(
+                req.method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE"
+            );
+        let max_retries = self.options.max_rate_limit_retries;
+
+        let mut total_attempts: u32 = 0;
+        let mut rate_limit_waits: u32 = 0;
+        let mut rate_limit_wait_ms: u64 = 0;
+
+        for rl_attempt in 0..=max_retries {
+            let (permit, pace_waits, pace_wait_ms) = self
+                .rate_limiter
+                .acquire(&host, deadline)
+                .await
+                .map_err(|exceeded| {
+                    rate_limited_error(
+                        None,
+                        Some(rate_limit::duration_to_retry_after_secs(
+                            exceeded.required_wait,
+                        )),
+                        "rate-limit wait exceeds remaining request deadline",
+                    )
+                })?;
+            rate_limit_waits = rate_limit_waits.saturating_add(pace_waits);
+            rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(pace_wait_ms);
+
+            let result = self.http_request_once(req).await;
+            drop(permit);
+
+            let mut resp = result?;
+            total_attempts = total_attempts.saturating_add(resp.attempts.total.max(1));
+
+            if matches!(resp.status, 429 | 503) {
+                // Keep WAF-triggered 429/503 responses classified as Blocked
+                // with `waf_vendor` rather than treating them as plain rate limits.
+                if waf::classify_waf(resp.status, &resp.headers, &resp.body).is_some() {
+                    resp.attempts = AttemptMetadata {
+                        total: total_attempts,
+                        rate_limit_waits,
+                        rate_limit_wait_ms,
+                    };
+                    return Ok(resp);
+                }
+
+                let retry_after = rate_limit::parse_retry_after(&resp.headers);
+                let retry_after_s = retry_after.map(rate_limit::duration_to_retry_after_secs);
+                let aimd_wait = self.rate_limiter.record_rate_limited(&host, retry_after);
+                let required_wait = retry_after.unwrap_or(aimd_wait);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+
+                if required_wait > remaining {
+                    return Err(rate_limited_error(
+                        Some(resp.status),
+                        retry_after_s,
+                        format!(
+                            "HTTP {} Retry-After ({}s) exceeds remaining request deadline",
+                            resp.status,
+                            rate_limit::duration_to_retry_after_secs(required_wait)
+                        ),
+                    ));
+                }
+
+                if rl_attempt < max_retries && retry_allowed {
+                    if !required_wait.is_zero() {
+                        let wait_started = Instant::now();
+                        tokio::time::sleep(required_wait).await;
+                        let waited =
+                            wait_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(waited);
+                    }
+                    rate_limit_waits = rate_limit_waits.saturating_add(1);
+                    continue;
+                }
+
+                if resp.status == 429 || retry_after.is_some() {
+                    return Err(rate_limited_error(
+                        Some(resp.status),
+                        retry_after_s,
+                        format!("Source rate-limited the request (HTTP {})", resp.status),
+                    ));
+                }
+
+                resp.attempts = AttemptMetadata {
+                    total: total_attempts,
+                    rate_limit_waits,
+                    rate_limit_wait_ms,
+                };
+                return Ok(resp);
+            }
+
+            if (200..400).contains(&resp.status) {
+                self.rate_limiter.record_success(&host);
+            }
+            resp.attempts = AttemptMetadata {
+                total: total_attempts,
+                rate_limit_waits,
+                rate_limit_wait_ms,
+            };
+            return Ok(resp);
+        }
+
+        Err(rate_limited_error(
+            Some(429),
+            None,
+            "Source rate-limited the request after retries",
+        ))
     }
 
     async fn try_challenge_hook(
@@ -630,6 +806,7 @@ impl Fetcher {
             hint: "Check the LimitBreak challenge_hook plugin".into(),
             status: None,
             waf_vendor: None,
+            retry_after_s: None,
         })?
         .map_err(FetchError::from)?;
         let Some(resolution) = resolution else {
@@ -655,6 +832,7 @@ impl Fetcher {
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 clearance: None,
+                attempts: response.attempts,
             }));
         }
         Ok(None)
@@ -838,6 +1016,7 @@ impl Fetcher {
             hint: NO_BROWSER_HINT.into(),
             status: None,
             waf_vendor: None,
+            retry_after_s: None,
         }))
     }
     /// The page over HTTP with a kept Cloudflare clearance, when one applies
@@ -911,6 +1090,7 @@ impl Fetcher {
                         hint: "use HTTP for POST or PUT".into(),
                         status: None,
                         waf_vendor: None,
+                        retry_after_s: None,
                     });
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
@@ -919,6 +1099,7 @@ impl Fetcher {
                     hint: NO_BROWSER_HINT.into(),
                     status: None,
                     waf_vendor: None,
+                    retry_after_s: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
                 let mut result = if *cloudflare {
@@ -991,6 +1172,21 @@ fn note_failure(
             error.kind.as_str(),
             error.message
         ));
+    }
+}
+
+fn rate_limited_error(
+    status: Option<u16>,
+    retry_after_s: Option<u64>,
+    message: impl Into<String>,
+) -> FetchError {
+    FetchError {
+        kind: FetchErrorKind::RateLimited,
+        message: message.into(),
+        hint: "Wait for Retry-After or lower request rate".into(),
+        status,
+        waf_vendor: None,
+        retry_after_s,
     }
 }
 
@@ -1371,6 +1567,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         hint: "provide an absolute HTTP(S) URL".into(),
         status: None,
         waf_vendor: None,
+        retry_after_s: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(FetchError {
@@ -1379,6 +1576,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             hint: "only HTTP and HTTPS are supported".into(),
             status: None,
             waf_vendor: None,
+            retry_after_s: None,
         });
     }
     parsed
@@ -1390,6 +1588,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             hint: "provide a URL hostname".into(),
             status: None,
             waf_vendor: None,
+            retry_after_s: None,
         })
 }
 
@@ -1560,6 +1759,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: None,
                     clearance: None,
+                    attempts: AttemptMetadata::default(),
                 })
             })
         }
@@ -1591,6 +1791,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    attempts: AttemptMetadata::default(),
                 })
             })
         }
@@ -1614,6 +1815,7 @@ mod tests {
             hint: String::new(),
             status: None,
             waf_vendor: None,
+            retry_after_s: None,
         }
     }
     #[test]
@@ -1626,6 +1828,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            attempts: AttemptMetadata::default(),
         };
         assert_eq!(
             content_defect(
@@ -1650,6 +1853,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            attempts: AttemptMetadata::default(),
         };
         assert!(response.success());
     }
@@ -1990,6 +2194,7 @@ mod tests {
                     hint: String::new(),
                     status: None,
                     waf_vendor: None,
+                    retry_after_s: None,
                 })
             })
         }
@@ -2004,6 +2209,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    attempts: AttemptMetadata::default(),
                 })
             })
         }

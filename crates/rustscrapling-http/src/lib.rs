@@ -470,6 +470,9 @@ pub struct HttpClient {
     /// Opt-in per-request tracing (`RUSTSCRAPLING_HTTP_TRACE`). `None` adds no
     /// work to the request path.
     trace: Option<metrics::Tracer>,
+    /// When true, leave HTTP 429/503 retries to the caller (`rustscrapling-fetch`)
+    /// so it can honor `Retry-After`, WAF classification, and AIMD backoff.
+    suppress_rate_limit_retries: bool,
 }
 
 /// The production resolver, used when neither a DoH endpoint nor a test
@@ -665,7 +668,24 @@ impl HttpClient {
             pins,
             resolver,
             trace,
+            suppress_rate_limit_retries: false,
         })
+    }
+
+    /// Clone this client with 429/503 status retries suppressed while preserving
+    /// connection pools and transport retries.
+    pub fn without_rate_limit_retries(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.suppress_rate_limit_retries = true;
+        cloned
+    }
+
+    fn is_retryable_status(&self, status: u16) -> bool {
+        if self.suppress_rate_limit_retries {
+            matches!(status, 408 | 500 | 502 | 504)
+        } else {
+            matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+        }
     }
 
     /// Options this client was constructed with.
@@ -961,7 +981,7 @@ impl HttpClient {
                         || !(300..=399).contains(&response.status))
                         && (self.options.protocol == Protocol::Http3Only
                             || !retry_allowed
-                            || !matches!(response.status, 408 | 429 | 500 | 502 | 503 | 504))
+                            || !self.is_retryable_status(response.status))
                     {
                         return Ok(response);
                     }
@@ -1021,7 +1041,7 @@ impl HttpClient {
                     let status = response.status().as_u16();
                     if self.options.retry_on_status
                         && attempt < max_attempts
-                        && matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+                        && self.is_retryable_status(status)
                     {
                         tokio::time::sleep(self.retry_delay(attempt)).await;
                         continue;

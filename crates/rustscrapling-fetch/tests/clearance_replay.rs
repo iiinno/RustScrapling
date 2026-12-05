@@ -157,6 +157,7 @@ impl BrowserBackend for Chrome {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
+                attempts: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

@@ -797,6 +797,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
         status: None,
         waf_vendor: None,
+        retry_after_s: None,
     }
 }
 
@@ -808,6 +809,7 @@ fn failed(message: &str) -> FetchError {
             .into(),
         status: None,
         waf_vendor: None,
+        retry_after_s: None,
     }
 }
 
@@ -863,6 +865,7 @@ impl BrowserBackend for CdpBackend {
                     hint: "Site challenge remains unresolved; verify manually".into(),
                     status: None,
                     waf_vendor: None,
+                    retry_after_s: None,
                 },
                 other => failed(&format!("CDP navigation failed: {other}")),
             });
@@ -883,6 +886,7 @@ impl BrowserBackend for CdpBackend {
                 hint: "Enable network capture or inspect the page".into(),
                 status: None,
                 waf_vendor: None,
+                retry_after_s: None,
             })?;
             // Chrome launched here hands over the Cloudflare clearance it holds
             // for the page, for the fetcher to replay over HTTP (D-049). An
@@ -910,6 +914,7 @@ impl BrowserBackend for CdpBackend {
                     FetchTier::Browser
                 },
                 protocol: Some("CDP".into()),
+                attempts: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

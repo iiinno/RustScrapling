@@ -35,6 +35,7 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::Tls => "Check CA trust",
                     FetchErrorKind::Dns => "Check DNS and hostname",
                     FetchErrorKind::Blocked => "Respect source access restrictions",
+                    FetchErrorKind::RateLimited => "Wait for Retry-After or lower request rate",
                     FetchErrorKind::BrowserUnavailable => "Configure a compatible browser",
                     FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
                         "Use a browser tier or inspect the source content"

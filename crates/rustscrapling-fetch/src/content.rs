@@ -58,6 +58,7 @@ impl<'a> ContentInput<'a> {
             hint: "Inspect the source response and its declared encoding".into(),
             status: Some(self.status),
             waf_vendor: None,
+            retry_after_s: None,
         }
     }
 
@@ -149,6 +150,18 @@ impl<'a> ContentInput<'a> {
         if let Some(err) = self.waf_defect() {
             return Some(err);
         }
+        if self.status == 429 && !is_challenge(self.body) {
+            let retry_after_s = crate::rate_limit::parse_retry_after(self.headers)
+                .map(crate::rate_limit::duration_to_retry_after_secs);
+            return Some(FetchError {
+                kind: FetchErrorKind::RateLimited,
+                message: "Source rate-limited the request (HTTP 429)".into(),
+                hint: "Wait for Retry-After or lower request rate".into(),
+                status: Some(self.status),
+                waf_vendor: None,
+                retry_after_s,
+            });
+        }
         if blocked_page(self.status, self.body) {
             return Some(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
@@ -231,6 +244,7 @@ impl<'a> ContentInput<'a> {
             hint: hint.into(),
             status: Some(self.status),
             waf_vendor: Some(vendor),
+            retry_after_s: None,
         })
     }
 }
