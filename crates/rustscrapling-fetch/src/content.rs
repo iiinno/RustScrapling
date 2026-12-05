@@ -27,6 +27,8 @@ pub struct ContentInput<'a> {
     body: &'a [u8],
     tier: FetchTier,
     url: &'a str,
+    method: Option<&'a str>,
+    allow_empty: bool,
 }
 
 pub struct DecodedContent {
@@ -48,7 +50,24 @@ impl<'a> ContentInput<'a> {
             body,
             tier,
             url,
+            method: None,
+            allow_empty: false,
         }
+    }
+
+    /// Attach the HTTP request method so body-less responses to methods such
+    /// as `DELETE`, `HEAD`, `OPTIONS`, or non-HTML mutation calls are not
+    /// misclassified as empty pages.
+    pub fn with_method(mut self, method: &'a str) -> Self {
+        self.method = Some(method);
+        self
+    }
+
+    /// Explicitly allow an empty body on a successful response (for example,
+    /// when a CSS selector legitimately matched an empty element).
+    pub fn allow_empty_body(mut self) -> Self {
+        self.allow_empty = true;
+        self
     }
 
     fn failure(&self, kind: FetchErrorKind, message: &str) -> FetchError {
@@ -144,6 +163,34 @@ impl<'a> ContentInput<'a> {
             || looks_html(source.as_bytes())
     }
 
+    fn is_bodyless_status(status: u16) -> bool {
+        matches!(status, 204 | 205 | 304)
+    }
+
+    fn allows_empty_body(&self, html: bool) -> bool {
+        if self.allow_empty || Self::is_bodyless_status(self.status) {
+            return true;
+        }
+        match self.method.map(str::trim) {
+            Some(m)
+                if m.eq_ignore_ascii_case("DELETE")
+                    || m.eq_ignore_ascii_case("HEAD")
+                    || m.eq_ignore_ascii_case("OPTIONS") =>
+            {
+                true
+            }
+            Some(m)
+                if !html
+                    && (m.eq_ignore_ascii_case("POST")
+                        || m.eq_ignore_ascii_case("PUT")
+                        || m.eq_ignore_ascii_case("PATCH")) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The typed reason this response is not a usable page, or `None`.
     pub fn defect(&self) -> Option<FetchError> {
         if let Some(err) = self.waf_defect() {
@@ -152,7 +199,7 @@ impl<'a> ContentInput<'a> {
         if blocked_page(self.status, self.body) {
             return Some(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
-        if !(200..300).contains(&self.status) {
+        if !(200..300).contains(&self.status) && self.status != 304 {
             return Some(self.failure(
                 FetchErrorKind::HttpStatus,
                 "Source returned a non-success status",
@@ -165,13 +212,16 @@ impl<'a> ContentInput<'a> {
         if is_challenge(source.as_bytes()) {
             return Some(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
         }
-        if self.is_html(&source) && is_interstitial(&source) {
+        let html = self.is_html(&source);
+        if html && is_interstitial(&source) {
             return Some(self.failure(
                 FetchErrorKind::Blocked,
                 "Source returned a bot check instead of the page",
             ));
         }
-        let html = self.is_html(&source);
+        if self.allows_empty_body(html) {
+            return None;
+        }
         if html && content_text_len(&source) == 0 {
             return Some(self.empty_or_renderable(&source));
         }
@@ -198,6 +248,12 @@ impl<'a> ContentInput<'a> {
         }
         let source = self.decode_source()?;
         let html = self.is_html(&source);
+        if self.allows_empty_body(html) && source.trim().is_empty() {
+            return Ok(DecodedContent {
+                source,
+                extracted: None,
+            });
+        }
         let extracted = if html {
             let page = extract(
                 &source,
@@ -208,7 +264,7 @@ impl<'a> ContentInput<'a> {
                 },
             )
             .map_err(|_| self.failure(FetchErrorKind::DecodeFailed, "HTML extraction failed"))?;
-            if page.markdown.trim().is_empty() {
+            if page.markdown.trim().is_empty() && !self.allows_empty_body(html) {
                 return Err(self.empty_or_renderable(&source));
             }
             Some(page)
@@ -664,5 +720,66 @@ mod tests {
         );
         let body = response(html.into_bytes(), "text/html; charset=utf-8");
         assert!(ContentInput::from(&body).defect().is_none());
+    }
+
+    #[test]
+    fn bodyless_success_statuses_are_not_rejected_as_empty() {
+        for status in [204u16, 205, 304] {
+            let mut resp = response(Vec::new(), "");
+            resp.status = status;
+            let input = ContentInput::from(&resp);
+            assert!(
+                input.defect().is_none(),
+                "status {status} should not be flagged as a defect"
+            );
+            let decoded = input.extract(None).expect("extract should succeed");
+            assert!(decoded.source.is_empty());
+            assert!(decoded.extracted.is_none());
+        }
+    }
+
+    #[test]
+    fn bodyless_methods_and_non_html_mutations_allow_empty_body() {
+        for method in ["DELETE", "HEAD", "OPTIONS"] {
+            let resp = response(Vec::new(), "text/html; charset=utf-8");
+            let input = ContentInput::from(&resp).with_method(method);
+            assert!(
+                input.defect().is_none(),
+                "{method} with empty body should not be rejected"
+            );
+            assert!(input.extract(None).is_ok());
+        }
+        for method in ["POST", "PUT", "PATCH"] {
+            let resp = response(Vec::new(), "application/json");
+            let input = ContentInput::from(&resp).with_method(method);
+            assert!(
+                input.defect().is_none(),
+                "{method} non-HTML empty body should not be rejected"
+            );
+            assert!(input.extract(None).is_ok());
+        }
+    }
+
+    #[test]
+    fn get_empty_and_delete_bot_check_still_fail() {
+        let empty_get = response(Vec::new(), "text/html; charset=utf-8");
+        assert_eq!(
+            ContentInput::from(&empty_get)
+                .with_method("GET")
+                .defect()
+                .map(|e| e.kind),
+            Some(FetchErrorKind::Empty)
+        );
+        let captcha_delete = response(
+            b"<html><body><h4>Enter the characters you see below</h4></body></html>".to_vec(),
+            "text/html; charset=utf-8",
+        );
+        assert_eq!(
+            ContentInput::from(&captcha_delete)
+                .with_method("DELETE")
+                .defect()
+                .map(|e| e.kind),
+            Some(FetchErrorKind::Blocked)
+        );
     }
 }

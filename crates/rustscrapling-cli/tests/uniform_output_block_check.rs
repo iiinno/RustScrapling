@@ -49,17 +49,24 @@ fn start_server() -> String {
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/");
-                let body = match path {
-                    "/amazon-en" => AMAZON_CAPTCHA_EN,
-                    "/amazon-ja" => AMAZON_CAPTCHA_JA,
-                    "/empty" => EMPTY_HTML,
-                    _ => "<html><body><main><h1>OK</h1><p>Normal page content.</p></main></body></html>",
+                let response = match path {
+                    "/no-content" => {
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned()
+                    }
+                    _ => {
+                        let body = match path {
+                            "/amazon-en" => AMAZON_CAPTCHA_EN,
+                            "/amazon-ja" => AMAZON_CAPTCHA_JA,
+                            "/empty" => EMPTY_HTML,
+                            _ => "<html><body><main><h1>OK</h1><p>Normal page content.</p></main></body></html>",
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
                 };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
                 let _ = stream.write_all(response.as_bytes());
             });
         }
@@ -166,5 +173,31 @@ fn bot_check_and_empty_pages_fail_uniformly_across_all_formats_and_commands() {
             "extract get .{ext} must not write file on blocked page"
         );
     }
+
+    // 5. Body-less success responses (204 No Content, DELETE) must succeed.
+    let no_content_url = format!("{base}/no-content");
+    for format in ["json", "ndjson", "md", "text", "html"] {
+        let output = run_cli(&["delete", &no_content_url, "--direct", "--format", format]);
+        assert!(
+            output.status.success(),
+            "delete 204 --format {format} should succeed, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let get_204 = run_cli(&["get", &no_content_url, "--direct", "--format", "json"]);
+    assert!(
+        get_204.status.success(),
+        "get 204 should succeed, stderr={}",
+        String::from_utf8_lossy(&get_204.stderr)
+    );
+    let del_out = dir.join("deleted.txt");
+    let del_out_str = del_out.to_string_lossy().into_owned();
+    let extract_del = run_cli(&["extract", "delete", &no_content_url, &del_out_str]);
+    assert!(
+        extract_del.status.success(),
+        "extract delete 204 should succeed, stderr={}",
+        String::from_utf8_lossy(&extract_del.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&del_out).unwrap(), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
