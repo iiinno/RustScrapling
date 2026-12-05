@@ -718,6 +718,8 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         warnings: Vec::new(),
         degraded: None,
         attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+        tier_attempts: Vec::new(),
+        fingerprint: None,
     };
     // `Response.url`, `.status`, `.headers` and `.body`, then `.encoding`.
     assert_eq!(response.final_url, "http://example.com/page");

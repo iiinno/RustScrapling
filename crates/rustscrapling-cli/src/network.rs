@@ -19,7 +19,7 @@ use rustscrapling_extract::{
 };
 use rustscrapling_fetch::{
     is_interstitial, ContentInput, DecodedContent, FetchError, FetchErrorKind,
-    FetchOptions as FetchPolicy, FetchTier, Fetcher,
+    FetchOptions as FetchPolicy, FetchTier, Fetcher, FingerprintOverrides, FingerprintProfile,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
@@ -101,8 +101,35 @@ pub struct RequestOptions {
     /// Launch Chrome with `--no-sandbox` (unsafe; only for root or containers without a usable sandbox).
     #[arg(long)]
     pub chrome_no_sandbox: bool,
+    /// Override IANA timezone ID (e.g. Asia/Tokyo, America/New_York) across HTTP and browser tiers.
+    #[arg(long, value_name = "IANA_TZ")]
+    pub timezone: Option<String>,
+    /// Override BCP 47 locale (e.g. ja-JP, en-US) across HTTP and browser tiers.
+    #[arg(long, value_name = "BCP47")]
+    pub locale: Option<String>,
+    /// Override HTTP Accept-Language header (and browser navigator.languages).
+    #[arg(long, value_name = "VALUE")]
+    pub accept_language: Option<String>,
+    /// Local offline GeoIP CSV database path (overrides RUSTSCRAPLING_GEOIP_DB).
+    #[arg(long, value_name = "PATH")]
+    pub geoip_db: Option<PathBuf>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
+}
+
+fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
+    let overrides = FingerprintOverrides {
+        timezone: options.timezone.clone(),
+        locale: options.locale.clone(),
+        accept_language: options.accept_language.clone(),
+        geoip_db_path: options.geoip_db.clone(),
+    };
+    let proxy = if options.direct {
+        None
+    } else {
+        options.proxy.as_deref()
+    };
+    FingerprintProfile::resolve(proxy, &overrides)
 }
 
 /// Validate `--init-script` before a browser is started, so a bad path is an
@@ -142,10 +169,14 @@ fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
 }
 
 fn transport_options(args: &RequestOptions) -> HttpOptions {
+    let total = Duration::from_secs(args.timeout);
     let mut options = HttpOptions {
         proxy: args.proxy.clone(),
         retries: args.retries,
-        timeout: Duration::from_secs(args.timeout),
+        timeout: total,
+        read_timeout: total,
+        connect_timeout: total.min(Duration::from_secs(30)),
+        http3_probe_timeout: Duration::from_secs(2).min(total),
         follow_redirects: !args.no_redirects,
         protocol: if args.http3 {
             Protocol::Http3Preferred
@@ -164,7 +195,7 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
 }
 
 fn error(kind: &str, description: &str, hint: &str) -> String {
-    failure(kind, description, hint, None, None, &[])
+    failure(kind, description, hint, None, None, &[], None)
 }
 
 fn failure(
@@ -174,6 +205,7 @@ fn failure(
     status: Option<u16>,
     final_url: Option<&str>,
     attempts: &[rustscrapling_fetch::TierAttempt],
+    deadline: Option<&str>,
 ) -> String {
     let mut document = json!({ "schema_version": 1, "error": {
         "kind": kind, "message": description, "hint": hint
@@ -186,6 +218,9 @@ fn failure(
     }
     if !attempts.is_empty() {
         document["error"]["attempts"] = json!(attempts);
+    }
+    if let Some(deadline) = deadline {
+        document["error"]["deadline"] = json!(deadline);
     }
     document.to_string()
 }
@@ -201,6 +236,7 @@ fn over_budget(options: &RequestOptions) -> String {
         None,
         None,
         &[],
+        Some(rustscrapling_fetch::DEADLINE_OVERALL),
     )
 }
 
@@ -224,6 +260,9 @@ pub(crate) fn fetch_error(err: FetchError) -> String {
     }
     if let Some(retry_after_s) = err.retry_after_s {
         document["error"]["retry_after_s"] = json!(retry_after_s);
+    }
+    if let Some(deadline) = err.deadline.as_deref() {
+        document["error"]["deadline"] = json!(deadline);
     }
     document.to_string()
 }
@@ -273,6 +312,7 @@ pub(crate) fn validate_extracted_content(
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         }));
     }
     Ok(())
@@ -301,6 +341,10 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.wait.is_none()
         && options.wait_selector.is_none()
         && !options.chrome_no_sandbox
+        && options.timezone.is_none()
+        && options.locale.is_none()
+        && options.accept_language.is_none()
+        && options.geoip_db.is_none()
 }
 
 async fn request_via_daemon(
@@ -350,6 +394,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             "Set --timeout to a positive number",
         ));
     }
+    let fingerprint = resolve_fingerprint(options);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -388,11 +433,13 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             )
         })?;
         let mut request = HttpRequest::new(method, target);
+        fingerprint.apply_to_http_request(&mut request);
         if let Some(data) = &options.data {
             request = request.body(data.as_bytes().to_vec());
         }
         if let Some(lb_runtime) = &lb {
             let fetcher = Fetcher::new(client, FetchPolicy::default())
+                .with_fingerprint(fingerprint.clone())
                 .with_limitbreak(std::sync::Arc::clone(lb_runtime));
             let resp = fetcher
                 .fetch(request, FetchTier::Http)
@@ -434,7 +481,17 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                     _ => "Inspect the URL and retry using another acquisition tier",
                 }
             };
-            error(err.kind.as_str(), &err.message, hint)
+            let deadline = (err.kind == rustscrapling_http::ErrorKind::Timeout)
+                .then_some(rustscrapling_fetch::DEADLINE_TIER_HTTP);
+            failure(
+                err.kind.as_str(),
+                &err.message,
+                hint,
+                err.status,
+                None,
+                &[],
+                deadline,
+            )
         })?;
         let mut frames = Vec::new();
         if (200..300).contains(&resp.status) {
@@ -464,6 +521,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         decoded.extracted.as_ref(),
         decoded.binary.as_ref(),
     );
+    document["fingerprint"] = json!(fingerprint.metadata());
     if !frames.is_empty() {
         document["frames"] = json!(frames);
     }
@@ -500,6 +558,8 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     // Upstream validates `init_script` while the config is built, so a bad path
     // fails before any browser starts.
     let init_script = browser_init_script(options)?;
+    let fingerprint = resolve_fingerprint(options);
+    let explicit_timezone = options.timezone.is_some();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -559,11 +619,14 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 warnings: Vec::new(),
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                tier_attempts: Vec::new(),
+                fingerprint: Some(fingerprint.metadata()),
             });
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
         let mut policy = FetchPolicy {
+            timeout: Some(Duration::from_secs(options.timeout)),
             request_budget: Some(Duration::from_secs(options.timeout)),
             ..FetchPolicy::default()
         };
@@ -572,7 +635,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             let margin = Duration::from_secs(3).min(total / 4);
             policy.browser_timeout = Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
         }
-        let mut fetcher = Fetcher::new(client, policy);
+        let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
         }
@@ -590,7 +653,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         };
         let chrome_no_sandbox =
             options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
-        let lane = BrowserLane::open_with_options(
+        let lane = BrowserLane::open_with_full_options(
             options.chrome_path.clone(),
             options.obscura_path.clone(),
             options.cdp_url.clone(),
@@ -600,6 +663,8 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             chrome_no_sandbox,
             rustscrapling_browser::PreExtractOptions::default(),
             lb.clone(),
+            Some(fingerprint.clone()),
+            explicit_timezone,
         );
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
@@ -618,13 +683,19 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     })?;
     let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())?;
     let attempt_meta = response.attempt_metadata;
+    let fp_meta = response
+        .fingerprint
+        .unwrap_or_else(|| fingerprint.metadata());
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,
         headers: response.headers,
         body: response.body,
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
-        attempts: attempt_meta.total.max(response.attempts.len() as u32),
+        attempts: attempt_meta
+            .total
+            .max(response.attempts.len() as u32)
+            .max(response.tier_attempts.len() as u32),
         http3_attempted: false,
         ip_family: None,
         ip_family_failed_over: false,
@@ -655,6 +726,10 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if let Some(degraded) = &response.degraded {
         document["degraded"] = json!(degraded);
     }
+    if !response.tier_attempts.is_empty() {
+        document["tier_attempts"] = json!(response.tier_attempts);
+    }
+    document["fingerprint"] = json!(fp_meta);
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
     if options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env() {
@@ -986,5 +1061,131 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&s).is_ok());
         assert_eq!(doc["content"]["text"], "漢字");
         assert_eq!(doc["truncated"], true);
+    }
+
+    #[test]
+    fn timeout_error_json_includes_deadline_name() {
+        let nav_err = FetchError {
+            kind: FetchErrorKind::Timeout,
+            message: "CDP navigation timed out: Page.navigate".into(),
+            hint: "Increase --timeout".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
+            retry_after_s: None,
+            final_url: None,
+            attempts: Vec::new(),
+        };
+        let nav_json: Value = serde_json::from_str(&fetch_error(nav_err)).unwrap();
+        assert_eq!(nav_json["error"]["kind"], "stage_timeout");
+        assert_eq!(nav_json["error"]["deadline"], "navigation");
+
+        let http_err = FetchError {
+            kind: FetchErrorKind::Timeout,
+            message: "HTTP tier timed out".into(),
+            hint: "Increase --timeout".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: Some(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
+            retry_after_s: None,
+            final_url: None,
+            attempts: Vec::new(),
+        };
+        let http_json: Value = serde_json::from_str(&fetch_error(http_err)).unwrap();
+        assert_eq!(http_json["error"]["deadline"], "tier_http");
+
+        let non_timeout = FetchError {
+            kind: FetchErrorKind::Transport,
+            message: "connection refused".into(),
+            hint: "check host".into(),
+            status: None,
+            waf_vendor: None,
+            deadline: None,
+            retry_after_s: None,
+            final_url: None,
+            attempts: Vec::new(),
+        };
+        let non_timeout_json: Value = serde_json::from_str(&fetch_error(non_timeout)).unwrap();
+        assert!(non_timeout_json["error"].get("deadline").is_none());
+
+        let overall_json: Value = serde_json::from_str(&failure(
+            FetchErrorKind::Timeout.as_str(),
+            "overall expired",
+            "Increase --timeout",
+            None,
+            None,
+            &[],
+            Some(rustscrapling_fetch::DEADLINE_OVERALL),
+        ))
+        .unwrap();
+        assert_eq!(overall_json["error"]["deadline"], "overall");
+    }
+
+    #[test]
+    fn transport_options_scales_read_timeout_with_flag() {
+        let args = RequestOptions {
+            format: OutputFormat::Json,
+            out: None,
+            max_chars: None,
+            query: None,
+            impersonate: None,
+            proxy: None,
+            retries: 2,
+            timeout: 120,
+            http3: false,
+            no_redirects: false,
+            direct: true,
+            ca_bundle: None,
+            data: None,
+            chrome_path: None,
+            chrome_no_sandbox: false,
+            timezone: None,
+            locale: None,
+            accept_language: None,
+            geoip_db: None,
+            obscura_path: None,
+            cdp_url: None,
+            init_script: None,
+            network_idle: false,
+            wait: None,
+            wait_selector: None,
+            limitbreak: crate::limitbreak::LimitBreakArgs {
+                limitbreak: false,
+                profile: None,
+            },
+        };
+        let opts = transport_options(&args);
+        assert_eq!(opts.timeout, Duration::from_secs(120));
+        assert_eq!(opts.read_timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn fingerprint_cli_overrides_disable_daemon_and_take_precedence() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            opts: RequestOptions,
+        }
+
+        let parsed = Wrapper::parse_from([
+            "test",
+            "--proxy",
+            "http://78.46.0.1:8080",
+            "--timezone",
+            "Asia/Tokyo",
+            "--locale",
+            "ja-JP",
+        ]);
+        assert!(!daemon_compatible(&parsed.opts));
+        let fp = resolve_fingerprint(&parsed.opts);
+        assert_eq!(fp.timezone, "Asia/Tokyo");
+        assert_eq!(fp.locale, "ja-JP");
+        assert_eq!(fp.accept_language, "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7");
+        assert_eq!(fp.egress_country.as_deref(), Some("DE"));
+
+        let tz_only = Wrapper::parse_from(["test", "--timezone", "UTC"]);
+        assert!(!daemon_compatible(&tz_only.opts));
     }
 }

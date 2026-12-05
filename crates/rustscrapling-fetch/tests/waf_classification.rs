@@ -1,3 +1,5 @@
+#![allow(clippy::result_large_err)]
+
 use rustscrapling_fetch::{
     BrowserBackend, BrowserFuture, BrowserLadder, FetchError, FetchErrorKind, FetchOptions,
     FetchResponse, FetchTier, Fetcher, WafVendor,
@@ -45,6 +47,8 @@ impl RecordingBrowser {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             }),
         })
@@ -70,6 +74,8 @@ impl RecordingBrowser {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             }),
         })
@@ -99,6 +105,8 @@ impl BrowserBackend for RecordingBrowser {
                 warnings: Vec::new(),
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                tier_attempts: Vec::new(),
+                fingerprint: None,
             })
         })
     }
