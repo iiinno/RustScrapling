@@ -710,6 +710,7 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         body: upstream_page.to_vec(),
         tier: FetchTier::Http,
         protocol: None,
+        attempts: Vec::new(),
         clearance: None,
         frames: Vec::new(),
     };
