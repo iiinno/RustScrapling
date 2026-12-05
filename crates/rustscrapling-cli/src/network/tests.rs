@@ -156,3 +156,35 @@ fn paragraphs_are_trimmed_to_the_same_budget_as_content() {
     assert!(serialized <= 200, "{serialized}");
     assert_eq!(doc["truncated"], true);
 }
+
+#[test]
+fn headings_are_trimmed_to_the_same_budget_as_content() {
+    // Regression for #222: news/portal pages with dozens of long headlines must
+    // not let `headings` starve `content` under `--max-chars`.
+    let headings: Vec<Value> = (0..100)
+        .map(|i| {
+            json!(format!(
+                "Headline number {i}: breaking systems engineering story"
+            ))
+        })
+        .collect();
+    let mut doc = json!({
+        "schema_version": 1,
+        "headings": headings,
+        "paragraphs": [],
+        "content": {"text": "body text", "markdown": "body text", "html": "<p>body text</p>"},
+        "truncated": false
+    });
+    let originals = vec![
+        "body text".into(),
+        "body text".into(),
+        "<p>body text</p>".into(),
+    ];
+    shrink_contents(&mut doc, &originals, 250);
+    let kept = doc["headings"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept.len() < 100, "kept {}", kept.len());
+    assert!(kept[0].as_str().unwrap().starts_with("Headline number 0"));
+    let serialized: usize = kept.iter().map(|h| h.to_string().chars().count() + 1).sum();
+    assert!(serialized <= 250, "{serialized}");
+    assert_eq!(doc["truncated"], true);
+}

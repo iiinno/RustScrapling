@@ -1040,20 +1040,26 @@ fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
     for (field, content) in ["text", "markdown", "html"].iter().zip(contents) {
         document["content"][*field] = Value::String(content.chars().take(limit).collect());
     }
-    // `paragraphs` can be far larger than the content itself (a PDF yields one
-    // record per line), so it gets the same budget: the leading records whose
+    // `paragraphs` and `headings` can be far larger than the content itself
+    // (a PDF yields one paragraph per line; news/portal pages carry dozens of
+    // long headlines), so both get the same budget: the leading records whose
     // serialized size adds up to at most `limit` chars. The caller always
-    // passes the untrimmed document, so this only ever shortens the array.
-    if let Some(paragraphs) = document.get_mut("paragraphs").and_then(Value::as_array_mut) {
+    // passes the untrimmed document, so this only ever shortens the arrays.
+    truncate_json_array(document, "paragraphs", limit);
+    truncate_json_array(document, "headings", limit);
+}
+
+fn truncate_json_array(document: &mut Value, key: &str, limit: usize) {
+    if let Some(items) = document.get_mut(key).and_then(Value::as_array_mut) {
         let mut used = 0usize;
-        let keep = paragraphs
+        let keep = items
             .iter()
-            .take_while(|paragraph| {
-                used += paragraph.to_string().chars().count() + 1;
+            .take_while(|item| {
+                used += item.to_string().chars().count() + 1;
                 used <= limit
             })
             .count();
-        paragraphs.truncate(keep);
+        items.truncate(keep);
     }
 }
 
