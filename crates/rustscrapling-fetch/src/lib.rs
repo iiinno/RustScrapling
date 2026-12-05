@@ -774,6 +774,7 @@ impl Fetcher {
                             .into(),
                     hint: "respect the source access restrictions".into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 });
             }
@@ -785,6 +786,7 @@ impl Fetcher {
                     ),
                     hint: "Check for a client-side redirect loop".into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 });
             }
@@ -795,6 +797,7 @@ impl Fetcher {
                     message: "client-side redirect loop detected".into(),
                     hint: "Check for a circular meta refresh or JavaScript redirect".into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 });
             }
@@ -829,6 +832,7 @@ impl Fetcher {
             message: "URL has no host".into(),
             hint: "provide an absolute HTTP(S) URL".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         })?;
         let host = raw_host
@@ -848,6 +852,7 @@ impl Fetcher {
                     .into(),
             hint: "respect the source access restrictions".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         };
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -871,6 +876,7 @@ impl Fetcher {
                         message: format!("could not resolve {host}"),
                         hint: "check request and network".into(),
                         status: None,
+                        final_url: None,
                         waf_vendor: None,
                     })?
                     .collect()
@@ -881,6 +887,7 @@ impl Fetcher {
                 message: format!("could not resolve {host}"),
                 hint: "check request and network".into(),
                 status: None,
+                final_url: None,
                 waf_vendor: None,
             });
         }

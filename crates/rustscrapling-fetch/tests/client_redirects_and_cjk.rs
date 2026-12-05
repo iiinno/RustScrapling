@@ -161,7 +161,9 @@ impl BrowserBackend for CountingBrowser {
                     .into_bytes(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                attempts: Vec::new(),
                 clearance: None,
+                frames: Vec::new(),
             })
         })
     }
