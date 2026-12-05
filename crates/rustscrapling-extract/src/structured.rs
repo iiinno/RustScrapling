@@ -202,3 +202,99 @@ pub(crate) fn extract_json_ld_article_body(json_ld: &[Value]) -> Option<String> 
 pub(crate) fn non_whitespace_chars(s: &str) -> usize {
     s.chars().filter(|c| !c.is_whitespace()).count()
 }
+
+/// Extract source code lines embedded in a GitHub blob page's React payload
+/// (`<script type="application/json" data-target="react-app.embeddedData">`),
+/// returning the joined source text and optional language hint (#213).
+/// Bounded by [`MAX_STRUCTURED_BLOB_BYTES`] so oversized scripts are skipped.
+pub(crate) fn extract_github_blob_code(
+    dom: &Dom,
+    page_url: Option<&str>,
+) -> Option<(String, String)> {
+    for id in dom.descendants_or_self(dom.root) {
+        let node = dom.node(id);
+        if node.tag.as_ref() != "script" {
+            continue;
+        }
+        let target = dom.attr(id, "data-target").unwrap_or_default().trim();
+        if target != "react-app.embeddedData" {
+            continue;
+        }
+        let raw = dom.text_content(id);
+        if raw.len() > MAX_STRUCTURED_BLOB_BYTES {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+            continue;
+        };
+        let Some(payload) = val.get("payload") else {
+            continue;
+        };
+        let Some(blob) = payload
+            .get("codeViewBlobLayoutRoute.StyledBlob")
+            .or_else(|| payload.pointer("/codeViewBlobLayoutRoute/StyledBlob"))
+            .or_else(|| payload.get("blob"))
+        else {
+            continue;
+        };
+        let Some(lines) = blob.get("rawLines").and_then(Value::as_array) else {
+            continue;
+        };
+        if lines.is_empty() {
+            continue;
+        }
+        let mut out = String::new();
+        let mut all_strings = true;
+        for (i, line) in lines.iter().enumerate() {
+            let Some(s) = line.as_str() else {
+                all_strings = false;
+                break;
+            };
+            if out.len().saturating_add(s.len()).saturating_add(1) > MAX_STRUCTURED_BLOB_BYTES {
+                return None;
+            }
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(s);
+        }
+        if !all_strings || non_whitespace_chars(&out) == 0 {
+            continue;
+        }
+        let lang = blob
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .or_else(|| {
+                page_url
+                    .and_then(|u| u.split(['?', '#']).next())
+                    .and_then(|u| u.rsplit('.').next())
+                    .filter(|ext| {
+                        !ext.is_empty()
+                            && ext.len() <= 12
+                            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    })
+                    .map(str::to_ascii_lowercase)
+            })
+            .unwrap_or_default();
+        return Some((out, lang));
+    }
+    None
+}
+
+/// Wrap source code in a Markdown backtick fence guaranteed to be longer than
+/// any consecutive backtick run contained in `code`.
+pub(crate) fn fenced_code_markdown(code: &str, lang: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in code.bytes() {
+        if b == b'`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    format!("{fence}{lang}\n{code}\n{fence}")
+}

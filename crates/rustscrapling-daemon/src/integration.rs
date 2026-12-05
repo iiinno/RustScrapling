@@ -24,7 +24,20 @@ impl FetchBackend for FetcherBackend {
             } else {
                 self.0.fetch(http, policy_tier).await
             }
-            .map_err(|e| DaemonError {
+            .map_err(|e| {
+                if request.hedge_browser && !e.attempts.is_empty() {
+                    let trace = e
+                        .attempts
+                        .iter()
+                        .map(|a| format!("{}:{}:{}ms", a.tier, a.kind, a.ms))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    eprintln!(
+                        "daemon hedge failure: kind={} attempts=[{trace}]",
+                        e.kind.as_str()
+                    );
+                }
+                DaemonError {
                 kind: e.kind.as_str().into(),
                 status: e.status,
                 // Never relay backend/URL/proxy diagnostic text over IPC:
@@ -66,7 +79,8 @@ impl FetchBackend for FetcherBackend {
                     }
                     _ => "Inspect request parameters and retry".into(),
                 },
-            })?;
+            }})
+            ?;
             let tier = match response.tier {
                 PolicyTier::Auto => FetchTier::Auto,
                 PolicyTier::Http => FetchTier::Http,

@@ -240,7 +240,8 @@ pub(super) async fn fetch(
         let mut received = Vec::with_capacity(
             content_length
                 .unwrap_or(0)
-                .min(options.max_body_bytes as u64) as usize,
+                .min(options.max_body_bytes as u64)
+                .min(1024 * 1024) as usize,
         );
         while let Some(mut chunk) = stream
             .recv_data()

@@ -1308,7 +1308,7 @@ impl HttpClient {
                         content_length
                             .unwrap_or(0)
                             .min(self.options.max_body_bytes as u64)
-                            as usize,
+                            .min(1024 * 1024) as usize,
                     );
                     let mut stream = response.bytes_stream();
                     while let Some(chunk) = stream.next().await {
