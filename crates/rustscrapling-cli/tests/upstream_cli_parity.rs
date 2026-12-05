@@ -711,6 +711,7 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         tier: FetchTier::Http,
         protocol: None,
         attempts: Vec::new(),
+        source: None,
         clearance: None,
         frames: Vec::new(),
     };

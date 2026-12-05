@@ -2651,7 +2651,7 @@
       "same_name_candidates": [
         {
           "crate": "rustscrapling-fetch",
-          "line": 158,
+          "line": 165,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -5541,7 +5541,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 640,
+          "line": 708,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -5621,7 +5621,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 640,
+          "line": 708,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -6171,7 +6171,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 640,
+          "line": 708,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -6269,7 +6269,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 158,
+          "line": 165,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -8168,6 +8168,12 @@
           "line": 854,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-spider/src/templates.rs"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "line": 63,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/playbook.rs"
         }
       ],
       "source": "scrapling/spiders/links.py",
@@ -8800,7 +8806,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 640,
+          "line": 708,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },
@@ -10130,7 +10136,7 @@
         },
         {
           "crate": "rustscrapling-fetch",
-          "line": 640,
+          "line": 708,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/lib.rs"
         },

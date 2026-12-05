@@ -140,6 +140,7 @@ impl BrowserBackend for Browser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 attempts: Vec::new(),
+                source: None,
                 clearance: None,
                 frames: Vec::new(),
             })
@@ -328,6 +329,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         tier: FetchTier::Http,
         protocol: None,
         attempts: Vec::new(),
+        source: None,
         clearance: None,
         frames: Vec::new(),
     };

@@ -1,0 +1,13 @@
+{
+  "contract_version": 1,
+  "id": "youtube",
+  "domain_pattern": "*.youtube.com",
+  "alternates": [
+    {
+      "id": "youtube_oembed",
+      "rewrite": "https://www.youtube.com/oembed?url={encoded_url}&format=json",
+      "format": "oembed",
+      "when": "blocked_or_timeout"
+    }
+  ]
+}

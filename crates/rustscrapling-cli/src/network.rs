@@ -350,7 +350,11 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .enable_all()
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
-    let response = runtime.block_on(async {
+    let (response, frames, response_source): (
+        rustscrapling_http::HttpResponse,
+        Vec<rustscrapling_fetch::FrameSummary>,
+        Option<rustscrapling_fetch::ResponseSource>,
+    ) = runtime.block_on(async {
         if method == "GET" {
             if let Some(result) =
                 request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
@@ -368,6 +372,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                         ip_family_failed_over: false,
                     },
                     Vec::new(),
+                    None,
                 ));
             }
         }
@@ -402,6 +407,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                     ip_family_failed_over: false,
                 },
                 resp.frames,
+                resp.source,
             ));
         }
         let mut resp = client.request(request).await.map_err(|err| {
@@ -442,9 +448,8 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 }
             }
         }
-        Ok((resp, frames))
+        Ok((resp, frames, None))
     })?;
-    let (response, frames) = response;
     let decoded = validate_and_extract(
         ContentInput::from(&response).with_method(method),
         options.query.as_deref(),
@@ -457,6 +462,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
     );
     if !frames.is_empty() {
         document["frames"] = json!(frames);
+    }
+    if let Some(source) = response_source {
+        document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
@@ -521,6 +529,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 },
                 protocol: result.protocol,
                 attempts: Vec::new(),
+                source: None,
                 clearance: None,
                 frames: Vec::new(),
             });
@@ -590,6 +599,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     if !response.frames.is_empty() {
         document["frames"] = json!(response.frames);
+    }
+    if let Some(source) = response.source {
+        document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
