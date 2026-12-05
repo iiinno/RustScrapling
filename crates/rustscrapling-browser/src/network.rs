@@ -148,6 +148,8 @@ pub(crate) const MAX_NETWORK_TOTAL_BODY_BYTES: usize = UPSTREAM_MAX_TOTAL_BODY_B
 /// sub-resource events (Obscura reports them all at once after load) cannot
 /// evict the navigation's own status and headers.
 pub(crate) const MAX_DOCUMENT_RECORDS: usize = 16;
+/// Maximum uncaught JS exceptions kept per navigation (`Runtime.exceptionThrown`).
+pub(crate) const MAX_JS_EXCEPTIONS: usize = 16;
 
 pub(crate) struct NetworkCapture {
     pub(crate) records: VecDeque<NetworkRecord>,
@@ -175,6 +177,9 @@ pub(crate) struct NetworkCapture {
     /// post-solve stillness knows about requests that started before
     /// `DOMContentLoaded`.
     pub(crate) in_flight: HashMap<String, InFlightResource>,
+    /// Uncaught JS exceptions observed via `Runtime.exceptionThrown` during
+    /// this navigation (passively captured without sending `Runtime.enable`).
+    pub(crate) js_exceptions: Vec<String>,
 }
 
 /// Request-side data from `Network.requestWillBeSent`.
@@ -199,6 +204,7 @@ impl Default for NetworkCapture {
             sensitive: HashSet::new(),
             ready: VecDeque::new(),
             in_flight: HashMap::new(),
+            js_exceptions: Vec::new(),
         }
     }
 }
@@ -228,9 +234,18 @@ impl NetworkCapture {
         self.sensitive.clear();
         self.ready.clear();
         self.in_flight.clear();
+        self.js_exceptions.clear();
     }
 
     pub(crate) fn observe(&mut self, event: &CdpEvent) {
+        if event.method == "Runtime.exceptionThrown" {
+            if self.js_exceptions.len() < MAX_JS_EXCEPTIONS {
+                if let Some(snippet) = extract_js_exception(&event.params) {
+                    self.js_exceptions.push(snippet);
+                }
+            }
+            return;
+        }
         let id = event
             .params
             .get("requestId")
@@ -985,5 +1000,57 @@ pub(crate) fn sanitized_api_body(raw: &str, mime_type: Option<&str>) -> Option<S
         }
     } else {
         None
+    }
+}
+
+/// Extract a bounded single-line summary from a CDP `Runtime.exceptionThrown` event.
+pub(crate) fn extract_js_exception(params: &Value) -> Option<String> {
+    let description = params
+        .pointer("/exceptionDetails/exception/description")
+        .and_then(Value::as_str)
+        .and_then(|s| s.lines().find(|line| !line.trim().is_empty()))
+        .map(str::trim);
+    let text = params
+        .pointer("/exceptionDetails/text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw = description.or(text)?;
+    let snippet: String = raw.chars().take(240).collect();
+    if snippet.is_empty() {
+        None
+    } else {
+        Some(snippet)
+    }
+}
+
+#[cfg(test)]
+mod exception_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn runtime_exception_thrown_is_captured_and_cleared() {
+        let mut capture = NetworkCapture::default();
+        capture.observe(&CdpEvent {
+            method: "Runtime.exceptionThrown".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "exception": {
+                        "type": "object",
+                        "subtype": "error",
+                        "description": "TypeError: Cannot read properties of undefined (reading 'foo')\n    at app.js:12:3"
+                    }
+                }
+            }),
+        });
+        assert_eq!(
+            capture.js_exceptions,
+            vec!["TypeError: Cannot read properties of undefined (reading 'foo')"]
+        );
+        capture.clear();
+        assert!(capture.js_exceptions.is_empty());
     }
 }

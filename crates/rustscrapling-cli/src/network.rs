@@ -325,6 +325,9 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
     let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    if !decoded.warnings.is_empty() {
+        document["warnings"] = json!(decoded.warnings);
+    }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
@@ -380,6 +383,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 },
                 protocol: result.protocol,
                 clearance: None,
+                warnings: Vec::new(),
             });
         }
         let client = HttpClient::new(transport_options(options))
@@ -436,6 +440,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         http3_attempted: false,
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
+    let mut warnings = response.warnings;
+    for warning in decoded.warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    if !warnings.is_empty() {
+        document["warnings"] = json!(warnings);
+    }
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;

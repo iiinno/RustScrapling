@@ -167,7 +167,9 @@ impl BlockKind {
                     Self::HttpRefusal
                 }
             }
-            FetchErrorKind::NeedsRendering | FetchErrorKind::Empty => Self::ThinContent,
+            FetchErrorKind::NeedsRendering
+            | FetchErrorKind::Empty
+            | FetchErrorKind::RenderFailed => Self::ThinContent,
             FetchErrorKind::Timeout => Self::Timeout,
             FetchErrorKind::Dns
             | FetchErrorKind::Tls
@@ -1393,6 +1395,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
             clearance: None,
+            warnings: Vec::new(),
         };
         let preserved_ok = fetcher
             .observe_fetch_result(

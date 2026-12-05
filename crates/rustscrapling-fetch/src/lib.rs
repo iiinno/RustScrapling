@@ -4,7 +4,7 @@
 
 pub mod clearance;
 mod content;
-pub use content::{content_defect, ContentInput, DecodedContent};
+pub use content::{content_defect, ContentInput, DecodedContent, THIN_CONTENT_WARNING_CHARS};
 
 use rustscrapling_http::{
     ErrorKind as HttpErrorKind, HttpClient, HttpError, HttpRequest, HttpResponse,
@@ -86,6 +86,10 @@ pub struct FetchResponse {
     /// handed back.
     #[serde(skip)]
     pub clearance: Option<Clearance>,
+    /// Non-fatal quality warnings observed on an accepted response (e.g.
+    /// `"thin_content"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -124,6 +128,7 @@ impl From<HttpResponse> for FetchResponse {
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
             clearance: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -144,6 +149,7 @@ pub enum FetchErrorKind {
     Transport,
     Empty,
     NeedsRendering,
+    RenderFailed,
     DecodeFailed,
     Plugin,
 }
@@ -160,6 +166,7 @@ impl FetchErrorKind {
             Self::BrowserUnavailable => "unavailable",
             Self::Empty => "empty",
             Self::NeedsRendering => "needs_rendering",
+            Self::RenderFailed => "render_failed",
             Self::DecodeFailed => "decode_failed",
             Self::Plugin => "plugin",
         }
@@ -655,6 +662,7 @@ impl Fetcher {
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 clearance: None,
+                warnings: Vec::new(),
             }));
         }
         Ok(None)
@@ -874,6 +882,8 @@ impl Fetcher {
                 } else if thinner_than_rendered(&response.body, rendered_text) {
                     (Replay::NeedsBrowser, true)
                 } else {
+                    let mut response = response;
+                    attach_warnings(&mut response);
                     (Replay::Page(Box::new(response)), true)
                 }
             }
@@ -964,6 +974,7 @@ impl Fetcher {
             ) {
                 return Err(error);
             }
+            attach_warnings(&mut response);
         }
         Ok(response)
     }
@@ -994,6 +1005,14 @@ fn note_failure(
     }
 }
 
+fn attach_warnings(response: &mut FetchResponse) {
+    for warning in ContentInput::from(&*response).warnings() {
+        if !response.warnings.contains(&warning) {
+            response.warnings.push(warning);
+        }
+    }
+}
+
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
     match error.kind {
         FetchErrorKind::Blocked => {
@@ -1007,6 +1026,7 @@ fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
         | FetchErrorKind::BrowserUnavailable
         | FetchErrorKind::Empty
         | FetchErrorKind::NeedsRendering
+        | FetchErrorKind::RenderFailed
         | FetchErrorKind::DecodeFailed => true,
         _ => false,
     }
@@ -1152,8 +1172,14 @@ pub fn cloudflare_challenge(headers: &[(String, String)], body: &[u8]) -> bool {
 /// more text than that page, and keeping it returned the challenge's 403
 /// (D-045).
 pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bool {
+    if post_render_failed(fallback.0, fallback.1) {
+        return false;
+    }
     usable_page(fallback.0, fallback.1)
         || (blocked_page(primary.0, primary.1) && !blocked_page(fallback.0, fallback.1))
+        || (post_render_failed(primary.0, primary.1)
+            && (200..300).contains(&fallback.0)
+            && !blocked_page(fallback.0, fallback.1))
         || visible_text_len(fallback.1).unwrap_or_default()
             > visible_text_len(primary.1).unwrap_or_default()
 }
@@ -1341,15 +1367,46 @@ impl BrowserBackend for BrowserLadder {
     }
 }
 
-/// The defect that makes a primary browser result worth a second engine: a
-/// Cloudflare challenge (D-041).
-fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
-    cloudflare_challenge(&response.headers, &response.body).then_some(FallbackReason::Blocked)
+/// Whether a 2xx browser page failed post-render validation (`Empty` or
+/// `RenderFailed`, Issue #145).
+fn post_render_failed(status: u16, body: &[u8]) -> bool {
+    (200..300).contains(&status)
+        && matches!(
+            content_defect(status, &[], body, FetchTier::Browser, "").map(|e| e.kind),
+            Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
+        )
 }
 
-/// A page a caller can work with: not a refusal, and not a JavaScript shell.
+/// The defect that makes a primary browser result worth a second engine:
+/// a Cloudflare challenge (D-041) or a post-render validation failure
+/// (`Empty` / `RenderFailed`, Issue #145).
+fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
+    if cloudflare_challenge(&response.headers, &response.body) {
+        return Some(FallbackReason::Blocked);
+    }
+    if (200..300).contains(&response.status) {
+        if let Some(defect) = content_defect(
+            response.status,
+            &response.headers,
+            &response.body,
+            response.tier,
+            &response.final_url,
+        ) {
+            match defect.kind {
+                FetchErrorKind::Empty => return Some(FallbackReason::ThinContent),
+                FetchErrorKind::RenderFailed => return Some(FallbackReason::Error),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// A page a caller can work with: not a refusal, not a post-render failure,
+/// and not a JavaScript shell.
 fn usable_page(status: u16, body: &[u8]) -> bool {
     !blocked_page(status, body)
+        && !post_render_failed(status, body)
         && visible_text_len(body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
 }
 
@@ -1358,10 +1415,16 @@ fn blocked_page(status: u16, body: &[u8]) -> bool {
     status == 403 || status == 429 || is_challenge(body)
 }
 
-/// A primary failure worth the second engine: only an engine that cannot
-/// start. A timeout or a navigation error stays the primary's answer (D-041).
+/// A primary failure worth the second engine: an engine that cannot start
+/// (D-041) or a post-render validation failure (`Empty` / `RenderFailed`,
+/// Issue #145). A timeout or a navigation error stays the primary's answer.
 fn ladder_error_reason(kind: FetchErrorKind) -> Option<FallbackReason> {
-    (kind == FetchErrorKind::BrowserUnavailable).then_some(FallbackReason::Unavailable)
+    match kind {
+        FetchErrorKind::BrowserUnavailable => Some(FallbackReason::Unavailable),
+        FetchErrorKind::Empty => Some(FallbackReason::ThinContent),
+        FetchErrorKind::RenderFailed => Some(FallbackReason::Error),
+        _ => None,
+    }
 }
 
 fn domain(input: &str) -> Result<String, FetchError> {
@@ -1458,8 +1521,8 @@ fn visible_text_len(body: &[u8]) -> Option<usize> {
     if !markup {
         return None;
     }
-    let lowered = body.to_ascii_lowercase();
-    let bytes = lowered.as_slice();
+    let source = String::from_utf8_lossy(body);
+    let bytes = source.as_bytes();
     const SCRIPT: &[u8] = b"<script";
     const SCRIPT_END: &[u8] = b"</script";
     const STYLE: &[u8] = b"<style";
@@ -1467,26 +1530,40 @@ fn visible_text_len(body: &[u8]) -> Option<usize> {
     let mut count = 0usize;
     let mut skipping: u8 = 0;
     let mut index = 0;
+    let mut text_start = 0;
     while index < bytes.len() {
         let rest = &bytes[index..];
-        if rest.starts_with(SCRIPT) {
+        let starts_ci = |needle: &[u8]| {
+            rest.len() >= needle.len() && rest[..needle.len()].eq_ignore_ascii_case(needle)
+        };
+        if starts_ci(SCRIPT) {
+            if skipping == 0 && text_start < index {
+                count += content::meaningful_char_count(&source[text_start..index]);
+            }
             skipping = 2;
             index += SCRIPT.len();
+            text_start = index;
             continue;
         }
-        if rest.starts_with(SCRIPT_END) {
+        if starts_ci(SCRIPT_END) {
             skipping = 0;
             index += SCRIPT_END.len();
+            text_start = index;
             continue;
         }
-        if rest.starts_with(STYLE) {
+        if starts_ci(STYLE) {
+            if skipping == 0 && text_start < index {
+                count += content::meaningful_char_count(&source[text_start..index]);
+            }
             skipping = 3;
             index += STYLE.len();
+            text_start = index;
             continue;
         }
-        if rest.starts_with(STYLE_END) {
+        if starts_ci(STYLE_END) {
             skipping = 0;
             index += STYLE_END.len();
+            text_start = index;
             continue;
         }
         let byte = bytes[index];
@@ -1497,13 +1574,18 @@ fn visible_text_len(body: &[u8]) -> Option<usize> {
             continue;
         }
         if byte == b'<' {
+            if skipping == 0 && text_start < index {
+                count += content::meaningful_char_count(&source[text_start..index]);
+            }
             skipping = 1;
         } else if byte == b'>' {
             skipping = 0;
-        } else if skipping == 0 && !byte.is_ascii_whitespace() {
-            count += 1;
+            text_start = index + 1;
         }
         index += 1;
+    }
+    if skipping == 0 && text_start < bytes.len() {
+        count += content::meaningful_char_count(&source[text_start..]);
     }
     Some(count)
 }
@@ -1560,6 +1642,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: None,
                     clearance: None,
+                    warnings: Vec::new(),
                 })
             })
         }
@@ -1591,6 +1674,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    warnings: Vec::new(),
                 })
             })
         }
@@ -1626,6 +1710,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            warnings: Vec::new(),
         };
         assert_eq!(
             content_defect(
@@ -1650,6 +1735,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            warnings: Vec::new(),
         };
         assert!(response.success());
     }
@@ -1874,12 +1960,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_javascript_shell_stays_on_the_primary() {
+    async fn an_empty_javascript_shell_escalates_to_fallback_while_short_text_stays_on_primary() {
+        // An empty shell fails post-render validation (`Empty`) and escalates to Chrome.
         let primary = Scripted::new(Ok((200, shell())));
         let fallback = Scripted::new(Ok((200, article())));
         let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback.clone(), "chrome");
         let page = ladder
             .fetch("https://example.com/app", false)
+            .await
+            .unwrap();
+        let note = fallback_note(&page).expect("empty browser DOM must escalate to fallback");
+        assert_eq!(note.browser, "chrome");
+        assert_eq!(note.reason, FallbackReason::ThinContent);
+        assert_eq!(*fallback.calls.lock().await, 1);
+
+        // A genuine tagline-only page stays on primary.
+        let tagline =
+            b"<html><body><h1>Acme</h1><p>Build fast, ship faster.</p></body></html>".to_vec();
+        let primary = Scripted::new(Ok((200, tagline)));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder = BrowserLadder::with_fallback(primary, "obscura", fallback.clone(), "chrome");
+        let page = ladder
+            .fetch("https://example.com/tagline", false)
             .await
             .unwrap();
         assert!(fallback_note(&page).is_none());
@@ -2004,6 +2106,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    warnings: Vec::new(),
                 })
             })
         }
@@ -2166,5 +2269,91 @@ mod tests {
             (403, b"<html><body>denied</body></html>"),
             (403, wordy_interstitial.as_bytes())
         ));
+    }
+
+    #[tokio::test]
+    async fn browser_ladder_escalates_on_zero_width_empty_page() {
+        let zw =
+            "<html><body><div>\u{200b}\u{200c}\u{200d}\u{feff}\u{2060}\u{180e}</div></body></html>"
+                .as_bytes()
+                .to_vec();
+        let primary = Scripted::new(Ok((200, zw)));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(primary.clone(), "obscura", fallback.clone(), "chrome");
+        let page = ladder.fetch("https://example.com/zw", false).await.unwrap();
+        assert!(page.success());
+        let note = fallback_note(&page).expect("zero-width page must escalate to chrome");
+        assert_eq!(note.browser, "chrome");
+        assert_eq!(note.reason, FallbackReason::ThinContent);
+        assert_eq!(*fallback.calls.lock().await, 1);
+    }
+
+    #[tokio::test]
+    async fn browser_ladder_escalates_on_render_failed_page_and_error() {
+        let err_page = b"<html><body><h1>Application error</h1>\
+            <p>TypeError: Cannot read properties of null (reading 'root')</p></body></html>"
+            .to_vec();
+        let primary = Scripted::new(Ok((200, err_page)));
+        let fallback = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(primary.clone(), "obscura", fallback.clone(), "chrome");
+        let page = ladder
+            .fetch("https://example.com/err", false)
+            .await
+            .unwrap();
+        assert!(page.success());
+        let note = fallback_note(&page).expect("error screen must escalate to chrome");
+        assert_eq!(note.browser, "chrome");
+        assert_eq!(note.reason, FallbackReason::Error);
+        assert_eq!(*fallback.calls.lock().await, 1);
+
+        // Also escalate when primary returns `Err(FetchErrorKind::RenderFailed)` directly.
+        let primary_err = Scripted::new(Err(failure(FetchErrorKind::RenderFailed)));
+        let fallback_ok = Scripted::new(Ok((200, article())));
+        let ladder =
+            BrowserLadder::with_fallback(primary_err, "obscura", fallback_ok.clone(), "chrome");
+        let page = ladder
+            .fetch("https://example.com/exc", false)
+            .await
+            .unwrap();
+        assert!(page.success());
+        let note = fallback_note(&page).expect("RenderFailed error must escalate to chrome");
+        assert_eq!(note.browser, "chrome");
+        assert_eq!(note.reason, FallbackReason::Error);
+        assert_eq!(*fallback_ok.calls.lock().await, 1);
+    }
+
+    #[tokio::test]
+    async fn fetcher_attaches_thin_content_warning_only_for_thin_pages() {
+        let tagline =
+            b"<html><body><h1>Acme</h1><p>Build fast, ship faster.</p></body></html>".to_vec();
+        let browser_thin = Scripted::new(Ok((200, tagline)));
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let fetcher =
+            Fetcher::new(client.clone(), FetchOptions::default()).with_browser(browser_thin);
+        let resp = fetcher
+            .fetch(
+                HttpRequest::get("https://example.com/tagline"),
+                FetchTier::Browser,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.warnings, vec!["thin_content"]);
+
+        let browser_article = Scripted::new(Ok((200, article())));
+        let fetcher = Fetcher::new(client, FetchOptions::default()).with_browser(browser_article);
+        let resp = fetcher
+            .fetch(
+                HttpRequest::get("https://example.com/article"),
+                FetchTier::Browser,
+            )
+            .await
+            .unwrap();
+        assert!(resp.warnings.is_empty());
     }
 }

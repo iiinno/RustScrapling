@@ -39,6 +39,9 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
                         "Use a browser tier or inspect the source content"
                     }
+                    FetchErrorKind::RenderFailed => {
+                        "Retry with another browser engine or inspect page JS errors"
+                    }
                     FetchErrorKind::DecodeFailed => "Inspect the declared charset",
                     FetchErrorKind::Proxy => "Check proxy configuration",
                     FetchErrorKind::Plugin => "Check the configured LimitBreak plugin or hook",

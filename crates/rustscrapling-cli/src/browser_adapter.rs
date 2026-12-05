@@ -896,20 +896,52 @@ impl BrowserBackend for CdpBackend {
             } else {
                 None
             };
+            let headers: Vec<(String, String)> = response.headers.into_iter().collect();
+            let body = response.body.into_bytes();
+            let tier = if headed {
+                FetchTier::Headed
+            } else {
+                FetchTier::Browser
+            };
+            // If CDP captured uncaught JS exceptions and the rendered page is
+            // empty, error-only, or thin, classify as `RenderFailed` so
+            // `BrowserLadder` can escalate to Chrome with the exception detail.
+            if (200..300).contains(&status) && !response.js_exceptions.is_empty() {
+                let input = rustscrapling_fetch::ContentInput::new(
+                    status,
+                    &headers,
+                    &body,
+                    tier,
+                    &response.final_url,
+                );
+                let unusable_or_thin = matches!(
+                    input.defect().map(|e| e.kind),
+                    Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
+                ) || !input.warnings().is_empty();
+                if unusable_or_thin {
+                    return Err(FetchError {
+                        kind: FetchErrorKind::RenderFailed,
+                        message: format!(
+                            "Browser render failed with uncaught exception: {}",
+                            response.js_exceptions[0]
+                        ),
+                        hint: "Retry with another browser engine or inspect page JS errors".into(),
+                        status: Some(status),
+                        waf_vendor: None,
+                    });
+                }
+            }
             // A page that is still a challenge or a refusal is returned with
             // its status; the fetch policy judges it (`content_defect`).
             Ok(FetchResponse {
                 clearance,
                 status,
                 final_url: response.final_url,
-                headers: response.headers.into_iter().collect(),
-                body: response.body.into_bytes(),
-                tier: if headed {
-                    FetchTier::Headed
-                } else {
-                    FetchTier::Browser
-                },
+                headers,
+                body,
+                tier,
                 protocol: Some("CDP".into()),
+                warnings: Vec::new(),
             })
         })
     }

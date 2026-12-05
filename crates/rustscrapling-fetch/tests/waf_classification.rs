@@ -40,6 +40,7 @@ impl BrowserBackend for CountingBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: None,
+                warnings: Vec::new(),
             })
         })
     }
@@ -59,6 +60,7 @@ impl BrowserBackend for CountingBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: None,
+                warnings: Vec::new(),
             })
         })
     }
