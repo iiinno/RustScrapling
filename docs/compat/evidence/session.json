@@ -12,7 +12,7 @@
         "crates/rustscrapling-browser/tests/ad_domains.rs::block_ads_unions_the_caller_list_with_the_builtin_domains",
         "crates/rustscrapling-browser/tests/additional_args_mock.rs::every_supported_option_reaches_the_page",
         "crates/rustscrapling-browser/tests/additional_args_mock.rs::unsupported_options_are_refused_before_anything_is_applied",
-        "crates/rustscrapling-browser/src/lib.rs::the_record_cap_follows_max_recorded_requests",
+        "crates/rustscrapling-browser/src/tests.rs::the_record_cap_follows_max_recorded_requests",
         "crates/rustscrapling-browser/src/init_script.rs::a_missing_path_names_itself",
         "crates/rustscrapling-browser/src/init_script.rs::a_relative_path_is_refused_even_when_it_exists",
         "crates/rustscrapling-browser/tests/init_script_mock.rs::the_script_is_registered_on_every_page",
@@ -372,7 +372,7 @@
         "crates/rustscrapling-browser/tests/proxy_validation.rs::a_dictionary_server_may_not_carry_credentials",
         "crates/rustscrapling-browser/tests/proxy_validation.rs::credentials_never_appear_in_debug_or_error_text",
         "crates/rustscrapling-browser/tests/proxy_auth_mock.rs::proxy_credentials_are_supplied_only_in_the_auth_response",
-        "crates/rustscrapling-mcp/src/backend.rs::a_validated_proxy_becomes_a_server_and_an_in_memory_credential"
+        "crates/rustscrapling-mcp/src/backend/tests.rs::a_validated_proxy_becomes_a_server_and_an_in_memory_credential"
       ],
       "notes": "上流の検証関数の意味をそのまま移植した。文字列は urlparse と同じ分割(scheme は http/https/socks4/socks5 のみ、hostname 必須、userinfo は最後の @ と最初の :、既定ポートも書かれたとおり保持、0 番ポートは falsy として除去、int にできないポートは upstream と同じ \"The proxy argument's string is in invalid format!\")。辞書は ProxyDict と同じ(server 必須、username/pass は文字列で既定 \"\"、未宣言キーは msgspec 同様に無視)。戻り値は Playwright の proxy 辞書 {server, username, pass} に相当する ProxyConfig で、適用時に Chrome の --proxy-server へ渡すのは server だけ、資格情報は CDP Fetch.authRequired の応答にだけ載せる。上流より厳しい点は2つだけで、いずれも安全側: 辞書の server に userinfo が入っていたら型付きで拒否(上流は Playwright に素通しし、Chrome が --proxy-server の資格情報を無視するため黙って捨てられる)、server の scheme が許可リスト外なら型付きで拒否(上流は Chrome 側で失敗する)。値は決して文言へ埋め込まない(資格情報を含み得るため)。"
     }
