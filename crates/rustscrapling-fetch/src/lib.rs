@@ -50,7 +50,7 @@ pub use response::{
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
-pub use waf::{classify_waf, WafVendor};
+pub use waf::{classify_waf, classify_waf_mid_response, WafVendor};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
@@ -1287,7 +1287,7 @@ impl BrowserBackend for BrowserLadder {
             let primary = self.primary.fetch(url, headed).await;
             let reason = match &primary {
                 Ok(response) => ladder_defect(response),
-                Err(error) => ladder_error_reason(error.kind),
+                Err(error) => ladder_error_reason(error),
             };
             let Some(reason) = reason else {
                 return primary;
@@ -1299,7 +1299,11 @@ impl BrowserBackend for BrowserLadder {
                 Ok(response) => response.status.into(),
                 Err(error) => error.status,
             };
-            let secondary = self.secondary.fetch(url, headed).await;
+            let secondary = if reason == FallbackReason::Blocked {
+                self.secondary.fetch_cloudflare(url, headed).await
+            } else {
+                self.secondary.fetch(url, headed).await
+            };
             let note = self.switch_note(reason, primary_status);
             match (primary, secondary) {
                 // Both answered: keep the fallback when it is usable or simply
@@ -1334,6 +1338,9 @@ impl BrowserBackend for BrowserLadder {
                     if error.status.is_none() {
                         error.status = primary_error.status;
                     }
+                    if error.waf_vendor.is_none() {
+                        error.waf_vendor = primary_error.waf_vendor;
+                    }
                     Err(error)
                 }
             }
@@ -1358,10 +1365,18 @@ fn blocked_page(status: u16, body: &[u8]) -> bool {
     status == 403 || status == 429 || is_challenge(body)
 }
 
-/// A primary failure worth the second engine: only an engine that cannot
-/// start. A timeout or a navigation error stays the primary's answer (D-041).
-fn ladder_error_reason(kind: FetchErrorKind) -> Option<FallbackReason> {
-    (kind == FetchErrorKind::BrowserUnavailable).then_some(FallbackReason::Unavailable)
+/// A primary failure worth the second engine: an engine that cannot start, or
+/// a browser-bypassable WAF block (Cloudflare challenge drop on Obscura, #149).
+/// A timeout, non-Cloudflare WAF block, or generic navigation error stays the
+/// primary's answer (D-041, D-044).
+fn ladder_error_reason(error: &FetchError) -> Option<FallbackReason> {
+    match error.kind {
+        FetchErrorKind::BrowserUnavailable => Some(FallbackReason::Unavailable),
+        FetchErrorKind::Blocked if error.waf_vendor.is_some_and(WafVendor::browser_bypassable) => {
+            Some(FallbackReason::Blocked)
+        }
+        _ => None,
+    }
 }
 
 fn domain(input: &str) -> Result<String, FetchError> {
@@ -2166,5 +2181,63 @@ mod tests {
             (403, b"<html><body>denied</body></html>"),
             (403, wordy_interstitial.as_bytes())
         ));
+    }
+
+    #[tokio::test]
+    async fn cloudflare_blocked_primary_error_falls_back_via_fetch_cloudflare() {
+        let primary = Scripted::new(Err(FetchError {
+            kind: FetchErrorKind::Blocked,
+            message: "WAF block (cloudflare) detected on mid-response CDP drop".into(),
+            hint: String::new(),
+            status: Some(403),
+            waf_vendor: Some(WafVendor::Cloudflare),
+        }));
+        let chrome = Arc::new(Routes {
+            plain: Arc::new(Mutex::new(0)),
+            cloudflare: Arc::new(Mutex::new(0)),
+        });
+        let ladder =
+            BrowserLadder::with_fallback(primary.clone(), "obscura", chrome.clone(), "chrome");
+        let page = ladder
+            .fetch("https://stackoverflow.com/questions/1", false)
+            .await
+            .expect("Cloudflare drop on Obscura must fall back to Chrome");
+        assert!(page.success());
+        assert_eq!(*primary.calls.lock().await, 1);
+        assert_eq!(
+            *chrome.cloudflare.lock().await,
+            1,
+            "fallback must invoke fetch_cloudflare so Chrome's solver runs"
+        );
+        assert_eq!(*chrome.plain.lock().await, 0);
+        assert_eq!(
+            page.protocol.as_deref(),
+            Some("CDP; fallback=chrome; reason=blocked; status=403")
+        );
+    }
+
+    #[tokio::test]
+    async fn non_cloudflare_waf_error_does_not_fall_back_to_chrome() {
+        let primary = Scripted::new(Err(FetchError {
+            kind: FetchErrorKind::Blocked,
+            message: "WAF block (datadome) detected on mid-response CDP drop".into(),
+            hint: String::new(),
+            status: Some(403),
+            waf_vendor: Some(WafVendor::DataDome),
+        }));
+        let chrome = Arc::new(Routes {
+            plain: Arc::new(Mutex::new(0)),
+            cloudflare: Arc::new(Mutex::new(0)),
+        });
+        let ladder =
+            BrowserLadder::with_fallback(primary.clone(), "obscura", chrome.clone(), "chrome");
+        let error = ladder
+            .fetch("https://example.com/protected", false)
+            .await
+            .expect_err("non-Cloudflare WAF must not fall back to Chrome");
+        assert_eq!(error.kind, FetchErrorKind::Blocked);
+        assert_eq!(error.waf_vendor, Some(WafVendor::DataDome));
+        assert_eq!(*chrome.plain.lock().await, 0);
+        assert_eq!(*chrome.cloudflare.lock().await, 0);
     }
 }

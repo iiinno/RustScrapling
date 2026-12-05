@@ -230,6 +230,17 @@ pub struct BrowserResponse {
     pub network: Vec<NetworkRecord>,
 }
 
+/// Last observed top-level document response from CDP network events, retained
+/// even when navigation or DOM reading drops mid-response (#149).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservedDocument {
+    pub url: String,
+    pub status: Option<u16>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<String>,
+    pub failed: Option<String>,
+}
+
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 8 * 1024 * 1024;
 
 /// Budget for one local-document navigation. The page is served from memory,
@@ -999,6 +1010,37 @@ impl BrowserClient {
             .map(str::to_owned))
     }
 
+    /// Last top-level document response observed on the default page for `url`,
+    /// including status/headers captured before a mid-response CDP disconnect or
+    /// EOF (#149). When the connection is still open and no body was captured,
+    /// attempts a short best-effort DOM read.
+    pub async fn last_observed_document(&self, url: &str) -> Option<ObservedDocument> {
+        let page = self.default_page.lock().await;
+        let tab = page.as_ref()?;
+        let mut observed = tab.last_observed_document(url).await;
+        if !self.is_disconnected() && observed.as_ref().is_none_or(|doc| doc.body.is_none()) {
+            if let Ok(Ok(html)) =
+                tokio::time::timeout(Duration::from_millis(250), tab.source()).await
+            {
+                if !html.is_empty() {
+                    match observed.as_mut() {
+                        Some(doc) => doc.body = Some(html),
+                        None => {
+                            observed = Some(ObservedDocument {
+                                url: redact_network_url(url),
+                                status: None,
+                                headers: BTreeMap::new(),
+                                body: Some(html),
+                                failed: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        observed
+    }
+
     async fn ensure_default_page<'a>(
         &self,
         page: &'a mut tokio::sync::MutexGuard<'_, Option<BrowserPage>>,
@@ -1737,6 +1779,44 @@ impl BrowserPage {
             .find(|entry| entry.url == matching_url)
             .or_else(|| state.documents.back())
             .and_then(|entry| entry.status)
+    }
+
+    /// Inspect the most recent top-level document response captured by this
+    /// page's network feed without draining it (#149).
+    pub async fn last_observed_document(&self, url: &str) -> Option<ObservedDocument> {
+        let matching_url = redact_network_url(url);
+        self.wait_network_caught_up(Duration::from_millis(50)).await;
+        for attempt in 0..2 {
+            {
+                let state = self.network.lock().await;
+                let entry = state
+                    .documents
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.url == matching_url)
+                    .or_else(|| state.documents.back())
+                    .or_else(|| {
+                        state.records.iter().rev().find(|entry| {
+                            entry.resource_type.as_deref() == Some("Document")
+                                || entry.url == matching_url
+                        })
+                    });
+                if let Some(entry) = entry {
+                    return Some(ObservedDocument {
+                        url: entry.url.clone(),
+                        status: entry.status,
+                        headers: entry.headers.clone(),
+                        body: entry.body.clone(),
+                        failed: entry.failed.clone(),
+                    });
+                }
+            }
+            if attempt == 0 {
+                sleep(Duration::from_millis(5)).await;
+                self.wait_network_caught_up(Duration::from_millis(20)).await;
+            }
+        }
+        None
     }
 
     /// Interception counters for this page (D-027 measurement and the proxy
