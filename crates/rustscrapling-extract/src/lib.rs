@@ -60,11 +60,14 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
 
 /// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
-    let excluded = sanitize::Exclusions::new(dom);
+    let mut excluded = sanitize::Exclusions::new(dom);
     let metadata =
         metadata::extract_metadata(dom, &excluded, options.page_url, options.content_language);
     let selection = select_content_node(dom, &excluded);
-    let (root, stats) = (selection.root.unwrap_or(dom.root), selection.stats);
+    let (root, mut stats) = (selection.root.unwrap_or(dom.root), selection.stats);
+    let removed_chrome = excluded.filter_unmarked_chrome(dom, root);
+    stats.removed_chrome_blocks = removed_chrome.removed_blocks;
+    stats.removed_chrome_reasons = removed_chrome.reasons;
     let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
     let markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
     let text = sanitize::plain_text(dom, &excluded, root);
@@ -101,16 +104,24 @@ pub fn markdown(html: &str) -> Result<String, String> {
     Ok(extract(html, ExtractOptions::default())?.markdown)
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Coverage statistics comparing the selected extraction root against the
 /// whole non-chrome page body, so callers can tell when content was discarded
 /// or when the full-page fallback kicked in.
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct ExtractionStats {
     pub page_chars: usize,
     pub extracted_chars: usize,
     pub retained_ratio: f64,
     pub discarded_ratio: f64,
     pub used_full_page_fallback: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub removed_chrome_blocks: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_chrome_reasons: Vec<String>,
 }
 
 struct ContentSelection {
@@ -140,6 +151,8 @@ fn build_stats(
         retained_ratio,
         discarded_ratio,
         used_full_page_fallback,
+        removed_chrome_blocks: 0,
+        removed_chrome_reasons: Vec::new(),
     }
 }
 
