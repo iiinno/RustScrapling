@@ -145,6 +145,9 @@ pub enum FetchErrorKind {
     Empty,
     NeedsRendering,
     DecodeFailed,
+    PdfEncrypted,
+    PdfImageOnly,
+    UnsupportedContent,
     Plugin,
 }
 impl FetchErrorKind {
@@ -161,6 +164,9 @@ impl FetchErrorKind {
             Self::Empty => "empty",
             Self::NeedsRendering => "needs_rendering",
             Self::DecodeFailed => "decode_failed",
+            Self::PdfEncrypted => "pdf_encrypted",
+            Self::PdfImageOnly => "pdf_image_only",
+            Self::UnsupportedContent => "unsupported_content",
             Self::Plugin => "plugin",
         }
     }
