@@ -1042,6 +1042,21 @@ fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
     for (field, content) in ["text", "markdown", "html"].iter().zip(contents) {
         document["content"][*field] = Value::String(content.chars().take(limit).collect());
     }
+    // `paragraphs` can be far larger than the content itself (a PDF yields one
+    // record per line), so it gets the same budget: the leading records whose
+    // serialized size adds up to at most `limit` chars. The caller always
+    // passes the untrimmed document, so this only ever shortens the array.
+    if let Some(paragraphs) = document.get_mut("paragraphs").and_then(Value::as_array_mut) {
+        let mut used = 0usize;
+        let keep = paragraphs
+            .iter()
+            .take_while(|paragraph| {
+                used += paragraph.to_string().chars().count() + 1;
+                used <= limit
+            })
+            .count();
+        paragraphs.truncate(keep);
+    }
 }
 
 #[cfg(test)]
