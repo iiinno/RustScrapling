@@ -910,6 +910,7 @@ impl BrowserBackend for CdpBackend {
                     FetchTier::Browser
                 },
                 protocol: Some("CDP".into()),
+                source: None,
             })
         })
     }

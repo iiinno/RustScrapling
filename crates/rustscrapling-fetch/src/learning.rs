@@ -339,11 +339,65 @@ impl TierStats {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AlternateStats {
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub total_elapsed_ms: u64,
+    pub updated_at_unix_ms: u64,
+}
+
+impl AlternateStats {
+    pub fn record(&mut self, success: bool, elapsed_ms: u64, now_ms: u64) {
+        self.attempts = self.attempts.saturating_add(1);
+        if success {
+            self.successes = self.successes.saturating_add(1);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+        self.total_elapsed_ms = self.total_elapsed_ms.saturating_add(elapsed_ms);
+        self.updated_at_unix_ms = now_ms;
+    }
+
+    pub fn avg_elapsed_ms(&self) -> u64 {
+        self.total_elapsed_ms
+            .checked_div(self.attempts)
+            .unwrap_or(0)
+    }
+
+    pub fn success_rate(&self) -> f64 {
+        if self.attempts == 0 {
+            0.0
+        } else {
+            self.successes as f64 / self.attempts as f64
+        }
+    }
+}
+
+pub(crate) fn best_alternate_id(alternates: &BTreeMap<String, AlternateStats>) -> Option<String> {
+    alternates
+        .iter()
+        .filter(|(_, st)| st.successes > 0 && st.success_rate() >= 0.5)
+        .max_by(|(id_a, a), (id_b, b)| {
+            a.success_rate()
+                .partial_cmp(&b.success_rate())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.successes.cmp(&b.successes))
+                .then_with(|| b.avg_elapsed_ms().cmp(&a.avg_elapsed_ms()))
+                .then_with(|| id_b.cmp(id_a))
+        })
+        .map(|(id, _)| id.clone())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LearnedExport {
     pub schema_version: u32,
     /// Domain-only tier statistics (never contains URLs, query strings, or page bodies).
     pub domains: BTreeMap<String, BTreeMap<FetchTier, TierStats>>,
+    /// Per-host alternate endpoint statistics (Issue #132).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternates: BTreeMap<String, BTreeMap<String, AlternateStats>>,
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -436,7 +490,17 @@ impl LearningStore {
             CREATE INDEX IF NOT EXISTS idx_request_telemetry_domain_arm
                 ON request_telemetry (domain, arm, recorded_at_unix_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_request_telemetry_recorded_at
-                ON request_telemetry (recorded_at_unix_ms ASC, id ASC);",
+                ON request_telemetry (recorded_at_unix_ms ASC, id ASC);
+            CREATE TABLE IF NOT EXISTS alternate_learning (
+                domain TEXT NOT NULL,
+                alternate_id TEXT NOT NULL,
+                attempts INTEGER NOT NULL,
+                successes INTEGER NOT NULL,
+                failures INTEGER NOT NULL,
+                total_elapsed_ms INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY (domain, alternate_id)
+            );",
         )
         .map_err(|e| format!("initializing learning tables: {e}"))?;
 
@@ -499,6 +563,79 @@ impl LearningStore {
             )
             .map_err(|e| format!("upserting tier_learning: {e}"))?;
         Ok(())
+    }
+
+    /// Persist per-host alternate endpoint statistics (Issue #132).
+    pub fn upsert_alternate(
+        &self,
+        domain: &str,
+        alternate_id: &str,
+        stats: &AlternateStats,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO alternate_learning
+                 (domain, alternate_id, attempts, successes, failures, total_elapsed_ms, updated_at_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(domain, alternate_id) DO UPDATE SET
+                   attempts=excluded.attempts,
+                   successes=excluded.successes,
+                   failures=excluded.failures,
+                   total_elapsed_ms=excluded.total_elapsed_ms,
+                   updated_at_unix_ms=excluded.updated_at_unix_ms",
+                params![
+                    domain,
+                    alternate_id,
+                    stats.attempts as i64,
+                    stats.successes as i64,
+                    stats.failures as i64,
+                    stats.total_elapsed_ms as i64,
+                    stats.updated_at_unix_ms as i64,
+                ],
+            )
+            .map_err(|e| format!("upserting alternate_learning: {e}"))?;
+        Ok(())
+    }
+
+    /// Load all persisted per-host alternate endpoint statistics.
+    pub fn load_alternates(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeMap<String, AlternateStats>>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT domain, alternate_id, attempts, successes, failures, total_elapsed_ms, updated_at_unix_ms
+                 FROM alternate_learning",
+            )
+            .map_err(|e| format!("preparing load_alternates: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let domain: String = row.get(0)?;
+                let alternate_id: String = row.get(1)?;
+                let stats = AlternateStats {
+                    attempts: row.get::<_, i64>(2)?.max(0) as u64,
+                    successes: row.get::<_, i64>(3)?.max(0) as u64,
+                    failures: row.get::<_, i64>(4)?.max(0) as u64,
+                    total_elapsed_ms: row.get::<_, i64>(5)?.max(0) as u64,
+                    updated_at_unix_ms: row.get::<_, i64>(6)?.max(0) as u64,
+                };
+                Ok((domain, alternate_id, stats))
+            })
+            .map_err(|e| format!("querying alternate_learning: {e}"))?;
+        let mut out: BTreeMap<String, BTreeMap<String, AlternateStats>> = BTreeMap::new();
+        for row in rows {
+            let (domain, alternate_id, stats) =
+                row.map_err(|e| format!("reading alternate_learning row: {e}"))?;
+            out.entry(domain).or_default().insert(alternate_id, stats);
+        }
+        Ok(out)
+    }
+
+    /// Return the best learned alternate_id for `domain` (if any has successes >= 1
+    /// and success rate >= 0.5).
+    pub fn best_alternate_for_domain(&self, domain: &str) -> Result<Option<String>, String> {
+        let all = self.load_alternates()?;
+        Ok(all.get(domain).and_then(|alts| best_alternate_id(alts)))
     }
 
     /// Record a single per-request telemetry row and rotate oldest rows when
@@ -837,9 +974,11 @@ impl LearningStore {
                 domains.entry(domain).or_default().insert(tier, stats);
             }
         }
+        let alternates = self.load_alternates()?;
         Ok(LearnedExport {
             schema_version: 1,
             domains,
+            alternates,
         })
     }
 
@@ -848,6 +987,12 @@ impl LearningStore {
         for (domain, tiers) in &export.domains {
             for (&tier, stats) in tiers {
                 self.upsert(domain, tier, stats)?;
+                count += 1;
+            }
+        }
+        for (domain, alts) in &export.alternates {
+            for (alt_id, stats) in alts {
+                self.upsert_alternate(domain, alt_id, stats)?;
                 count += 1;
             }
         }
@@ -1392,6 +1537,7 @@ mod tests {
             .into_bytes(),
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
+            source: None,
             clearance: None,
         };
         let preserved_ok = fetcher

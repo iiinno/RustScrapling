@@ -778,7 +778,14 @@ impl LimitBreakRuntime {
                 }
             }
         }
-        for raw in [BUNDLED_PLAYBOOK_DOCS_RS, BUNDLED_PLAYBOOK_GITHUB_REPO] {
+        for raw in [
+            BUNDLED_PLAYBOOK_DOCS_RS,
+            BUNDLED_PLAYBOOK_GITHUB_REPO,
+            crate::playbook::BUNDLED_PLAYBOOK_REDDIT,
+            crate::playbook::BUNDLED_PLAYBOOK_YOUTUBE,
+            crate::playbook::BUNDLED_PLAYBOOK_YOUTU_BE,
+            crate::playbook::BUNDLED_PLAYBOOK_HACKER_NEWS,
+        ] {
             let pb: PlaybookSpec = serde_json::from_str(raw)
                 .map_err(|e| LimitBreakError::Playbook(format!("parsing bundled playbook: {e}")))?;
             if !registry
@@ -1083,6 +1090,7 @@ mod tests {
                 wait_selector: None,
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::new(),
+                alternates: Vec::new(),
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1092,6 +1100,7 @@ mod tests {
                 wait_selector: Some("main".into()),
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::new(),
+                alternates: Vec::new(),
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1101,6 +1110,7 @@ mod tests {
                 wait_selector: None,
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::new(),
+                alternates: Vec::new(),
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1110,6 +1120,7 @@ mod tests {
                 wait_selector: None,
                 headers: BTreeMap::new(),
                 extract_selectors: BTreeMap::from([("title".into(), "h1".into())]),
+                alternates: Vec::new(),
             },
         ])
         .unwrap();
@@ -1168,6 +1179,7 @@ mod tests {
             wait_selector: None,
             headers: BTreeMap::new(),
             extract_selectors: BTreeMap::from([("x".into(), "[[[invalid".into())]),
+            alternates: Vec::new(),
         };
         assert!(extract_playbook_selectors(&bad, html).is_err());
     }

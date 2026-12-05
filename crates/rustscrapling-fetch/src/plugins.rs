@@ -76,6 +76,8 @@ pub struct PlaybookSpec {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub extract_selectors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub alternates: Vec<crate::playbook::AlternateRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -27,6 +27,7 @@ pub type BrowserFuture<'a> =
 pub mod handoff;
 pub mod learning;
 pub mod limitbreak;
+pub mod playbook;
 pub mod plugins;
 mod private_file;
 pub mod response;
@@ -35,12 +36,13 @@ pub mod waf;
 
 pub use clearance::Clearance;
 pub use handoff::{HandoffCookie, SessionHandoff};
-pub use learning::{LearnedExport, LearningStore, TierStats};
+pub use learning::{AlternateStats, LearnedExport, LearningStore, TierStats};
 pub use limitbreak::{
     ChallengeResolution, CompiledPlaybook, LimitBreakConfig, LimitBreakError, LimitBreakProfile,
     LimitBreakReceipt, LimitBreakRuntime, LimitBreakStatus, PlaybookIndex, ProfileSpec,
     ProxySelection, ProxyStats, WeightedProxyRotator,
 };
+pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSource};
 pub use plugins::{
     PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest, PluginResponse,
     PLUGIN_CONTRACT_VERSION,
@@ -81,6 +83,9 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
     pub tier: FetchTier,
     pub protocol: Option<String>,
+    /// Populated whenever content was served from an alternate endpoint (#132).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ResponseSource>,
     /// Cloudflare clearance the browser tier collected (D-049). The fetcher
     /// keeps it and takes it off the response: it is never serialized or
     /// handed back.
@@ -123,6 +128,7 @@ impl From<HttpResponse> for FetchResponse {
             body: r.body,
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
+            source: None,
             clearance: None,
         }
     }
@@ -252,8 +258,11 @@ pub struct Fetcher {
     browser: Option<Arc<dyn BrowserBackend>>,
     options: FetchOptions,
     learned: Arc<Mutex<HashMap<String, Learned>>>,
+    learned_alternates: Arc<Mutex<HashMap<String, BTreeMap<String, AlternateStats>>>>,
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
     clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
+    /// Optional explicit playbook index (e.g., custom alternates without full LimitBreak).
+    playbooks: Option<Arc<PlaybookIndex>>,
     /// Opt-in LimitBreak runtime (D-060). `None` by default for zero overhead.
     limitbreak: Option<Arc<LimitBreakRuntime>>,
     /// Per-proxy pooled HTTP clients built lazily only when LimitBreak proxy
@@ -269,8 +278,10 @@ impl Fetcher {
             browser: None,
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
+            learned_alternates: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
             clearances: Arc::default(),
+            playbooks: None,
             limitbreak: None,
             proxy_clients: None,
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
@@ -278,6 +289,11 @@ impl Fetcher {
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
         self.browser = Some(backend);
+        self
+    }
+    /// Attach a custom [`PlaybookIndex`] for alternate endpoint resolution.
+    pub fn with_playbooks(mut self, playbooks: PlaybookIndex) -> Self {
+        self.playbooks = Some(Arc::new(playbooks));
         self
     }
     /// Attach an opt-in LimitBreak runtime (D-060). When not called, the
@@ -312,6 +328,14 @@ impl Fetcher {
                         expires: now + self.options.learning_ttl,
                     },
                 );
+            }
+        }
+        {
+            let mut alt_map = self.learned_alternates.try_lock().map_err(|_| {
+                "alternate learning is in use; attach the database before fetching".to_string()
+            })?;
+            for (dom, alts) in export.alternates {
+                alt_map.insert(dom, alts);
             }
         }
         self.learning_db = Some(Arc::new(std::sync::Mutex::new(store)));
@@ -382,6 +406,34 @@ impl Fetcher {
     async fn remember(&self, url: &str, tier: FetchTier) {
         self.record_outcome(url, tier, true, 0).await;
     }
+    pub async fn learned_alternate(&self, url: &str) -> Option<String> {
+        let dom = domain(url).ok()?;
+        let map = self.learned_alternates.lock().await;
+        map.get(&dom).and_then(learning::best_alternate_id)
+    }
+    pub async fn record_alternate_outcome(
+        &self,
+        url: &str,
+        alternate_id: &str,
+        success: bool,
+        elapsed_ms: u64,
+    ) {
+        if let Ok(dom) = domain(url) {
+            let now_ms = learning::now_unix_ms();
+            let updated = {
+                let mut map = self.learned_alternates.lock().await;
+                let entry = map.entry(dom.clone()).or_default();
+                let stats = entry.entry(alternate_id.to_owned()).or_default();
+                stats.record(success, elapsed_ms, now_ms);
+                stats.clone()
+            };
+            if let Some(store) = &self.learning_db {
+                if let Ok(store) = store.lock() {
+                    let _ = store.upsert_alternate(&dom, alternate_id, &updated);
+                }
+            }
+        }
+    }
     pub async fn export_learning(&self) -> LearnedExport {
         let now = Instant::now();
         let map = self.learned.lock().await;
@@ -390,9 +442,18 @@ impl Fetcher {
             .filter(|(_, v)| v.expires > now)
             .map(|(k, v)| (k.clone(), v.tiers.clone()))
             .collect();
+        drop(map);
+        let alternates = self
+            .learned_alternates
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         LearnedExport {
             schema_version: 1,
             domains,
+            alternates,
         }
     }
     pub async fn export_learning_json(&self) -> Result<String, String> {
@@ -411,6 +472,12 @@ impl Fetcher {
                         expires: now + self.options.learning_ttl,
                     },
                 );
+            }
+        }
+        {
+            let mut alt_map = self.learned_alternates.lock().await;
+            for (domain, alts) in &export.alternates {
+                alt_map.insert(domain.clone(), alts.clone());
             }
         }
         if let Some(store) = &self.learning_db {
@@ -457,8 +524,27 @@ impl Fetcher {
     ) -> Result<FetchResponse, FetchError> {
         let host = domain(&request.url)?;
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
+
+        // Learned-first alternate shortcut: when a host has a proven alternate,
+        // try it directly before spending time on the primary URL (Issue #132).
+        let mut tried_alternate: Option<String> = None;
+        if request.method == "GET" && request.body.is_none() {
+            if let Some(learned_id) = self.learned_alternate(&request.url).await {
+                if let Some(resp) = self
+                    .try_learned_alternate(&request, &host, &learned_id)
+                    .await
+                {
+                    return Ok(resp);
+                }
+                tried_alternate = Some(learned_id);
+            }
+        }
+
         if tier != FetchTier::Auto {
-            return self.attempt(&request, tier, &mut false).await;
+            let outcome = self.attempt(&request, tier, &mut false).await;
+            return self
+                .maybe_fallback_alternates(&request, &host, outcome, tried_alternate.as_deref())
+                .await;
         }
         let start = match playbook_tier {
             Some(preferred) if preferred != FetchTier::Auto => preferred,
@@ -467,7 +553,8 @@ impl Fetcher {
                 .await
                 .unwrap_or(FetchTier::Http),
         };
-        self.fetch_auto(request, start).await
+        self.fetch_auto_internal(request, start, false, tried_alternate.as_deref())
+            .await
     }
 
     /// The automatic ladder from `start` rather than from the tier this
@@ -483,7 +570,240 @@ impl Fetcher {
             return self.fetch(request, FetchTier::Auto).await;
         }
         let _ = self.apply_limitbreak_playbook(&host, &mut request);
-        self.fetch_auto(request, start).await
+        let mut tried_alternate: Option<String> = None;
+        if request.method == "GET" && request.body.is_none() {
+            if let Some(learned_id) = self.learned_alternate(&request.url).await {
+                if let Some(resp) = self
+                    .try_learned_alternate(&request, &host, &learned_id)
+                    .await
+                {
+                    return Ok(resp);
+                }
+                tried_alternate = Some(learned_id);
+            }
+        }
+        self.fetch_auto_internal(request, start, false, tried_alternate.as_deref())
+            .await
+    }
+
+    /// Match a playbook for alternate resolution: LimitBreak playbooks take
+    /// precedence, then explicit `with_playbooks`, then bundled built-ins.
+    fn match_playbook_for_alternates(&self, host: &str) -> Option<&CompiledPlaybook> {
+        if let Some(lb) = &self.limitbreak {
+            if let Some(pb) = lb.match_playbook_host(host) {
+                return Some(pb);
+            }
+        }
+        if let Some(pb_idx) = &self.playbooks {
+            if let Some(pb) = pb_idx.match_host(host) {
+                return Some(pb);
+            }
+        }
+        playbook::builtin_playbook_index().match_host(host)
+    }
+
+    async fn try_learned_alternate(
+        &self,
+        request: &HttpRequest,
+        host: &str,
+        learned_id: &str,
+    ) -> Option<FetchResponse> {
+        let pb = self.match_playbook_for_alternates(host)?;
+        let (idx, rule) = pb
+            .spec
+            .alternates
+            .iter()
+            .enumerate()
+            .find(|(idx, r)| r.effective_id(*idx) == learned_id)?;
+        let alt_id = rule.effective_id(idx);
+        let alt_url = playbook::rewrite_alternate_url(rule, &request.url, None)?;
+        self.fetch_alternate_candidate(request, rule, &alt_id, &alt_url)
+            .await
+    }
+
+    async fn maybe_fallback_alternates(
+        &self,
+        request: &HttpRequest,
+        host: &str,
+        outcome: Result<FetchResponse, FetchError>,
+        skip_alternate_id: Option<&str>,
+    ) -> Result<FetchResponse, FetchError> {
+        if request.method != "GET" || request.body.is_some() {
+            return outcome;
+        }
+        match outcome {
+            Ok(resp) => {
+                let blocked = self.options.detect_blocks && resp.blocked();
+                let thin = (200..300).contains(&resp.status)
+                    && self.options.detect_blocks
+                    && content_text_len(&resp.body).is_some_and(|v| v < MIN_USEFUL_TEXT);
+                if !blocked && !thin {
+                    return Ok(resp);
+                }
+                let html_hint = String::from_utf8_lossy(&resp.body).into_owned();
+                let synthetic_err = blocked.then(|| FetchError {
+                    kind: FetchErrorKind::Blocked,
+                    message: format!("HTTP {} blocked", resp.status),
+                    hint: String::new(),
+                    status: Some(resp.status),
+                    waf_vendor: None,
+                });
+                if let Some(alt) = self
+                    .try_playbook_alternates(
+                        request,
+                        host,
+                        synthetic_err.as_ref(),
+                        thin,
+                        Some(&html_hint),
+                        skip_alternate_id,
+                    )
+                    .await
+                {
+                    return Ok(alt);
+                }
+                Ok(resp)
+            }
+            Err(err) => {
+                if let Some(alt) = self
+                    .try_playbook_alternates(
+                        request,
+                        host,
+                        Some(&err),
+                        false,
+                        None,
+                        skip_alternate_id,
+                    )
+                    .await
+                {
+                    return Ok(alt);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn try_playbook_alternates(
+        &self,
+        request: &HttpRequest,
+        host: &str,
+        primary_error: Option<&FetchError>,
+        primary_thin: bool,
+        primary_html: Option<&str>,
+        skip_alternate_id: Option<&str>,
+    ) -> Option<FetchResponse> {
+        if request.method != "GET" || request.body.is_some() {
+            return None;
+        }
+        let mut candidates: Vec<(String, AlternateRule, String)> = Vec::new();
+        let mut has_amp_rule = false;
+        if let Some(pb) = self.match_playbook_for_alternates(host) {
+            for (idx, rule) in pb.spec.alternates.iter().enumerate() {
+                if rule.format == AlternateFormat::AmpHtml
+                    || rule.rewrite.eq_ignore_ascii_case("amphtml")
+                {
+                    has_amp_rule = true;
+                }
+                if !rule.when.matches(primary_error, primary_thin) {
+                    continue;
+                }
+                let alt_id = rule.effective_id(idx);
+                if skip_alternate_id == Some(alt_id.as_str()) {
+                    continue;
+                }
+                if let Some(alt_url) =
+                    playbook::rewrite_alternate_url(rule, &request.url, primary_html)
+                {
+                    candidates.push((alt_id, rule.clone(), alt_url));
+                }
+            }
+        }
+        if !has_amp_rule && skip_alternate_id != Some("amphtml") {
+            if let Some(html) = primary_html {
+                if let Some(amp_url) = playbook::discover_amphtml_url(html, &request.url) {
+                    let rule = AlternateRule {
+                        id: "amphtml".to_owned(),
+                        rewrite: "amphtml".to_owned(),
+                        format: AlternateFormat::AmpHtml,
+                        when: AlternateTrigger::BlockedOrTimeout,
+                    };
+                    if rule.when.matches(primary_error, primary_thin) {
+                        candidates.push(("amphtml".to_owned(), rule, amp_url));
+                    }
+                }
+            }
+        }
+        for (alt_id, rule, alt_url) in candidates {
+            if let Some(resp) = self
+                .fetch_alternate_candidate(request, &rule, &alt_id, &alt_url)
+                .await
+            {
+                return Some(resp);
+            }
+        }
+        None
+    }
+
+    async fn fetch_alternate_candidate(
+        &self,
+        original: &HttpRequest,
+        rule: &AlternateRule,
+        alt_id: &str,
+        alt_url: &str,
+    ) -> Option<FetchResponse> {
+        let mut alt_req = HttpRequest::get(alt_url);
+        for (k, v) in &original.headers {
+            if k.eq_ignore_ascii_case("user-agent") || k.eq_ignore_ascii_case("accept-language") {
+                alt_req.headers.insert(k.clone(), v.clone());
+            }
+        }
+        if matches!(rule.format, AlternateFormat::Json | AlternateFormat::Oembed) {
+            alt_req
+                .headers
+                .insert("Accept".to_owned(), "application/json".to_owned());
+        }
+        let started = Instant::now();
+        let outcome = self.http_request(&alt_req).await;
+        let ms = started.elapsed().as_millis() as u64;
+        let Ok(mut resp) = outcome else {
+            self.record_alternate_outcome(&original.url, alt_id, false, ms)
+                .await;
+            return None;
+        };
+        if !(200..300).contains(&resp.status) || (self.options.detect_blocks && resp.blocked()) {
+            self.record_alternate_outcome(&original.url, alt_id, false, ms)
+                .await;
+            return None;
+        }
+        let Ok((formatted_body, formatted_headers)) = playbook::format_alternate_payload(
+            rule.format,
+            &resp.body,
+            &resp.headers,
+            &resp.final_url,
+            alt_id,
+        ) else {
+            self.record_alternate_outcome(&original.url, alt_id, false, ms)
+                .await;
+            return None;
+        };
+        if content_defect(
+            resp.status,
+            &formatted_headers,
+            &formatted_body,
+            resp.tier,
+            &resp.final_url,
+        )
+        .is_some()
+        {
+            self.record_alternate_outcome(&original.url, alt_id, false, ms)
+                .await;
+            return None;
+        }
+        resp.body = formatted_body;
+        resp.headers = formatted_headers;
+        resp.source = Some(ResponseSource::alternate(resp.final_url.clone(), alt_id));
+        self.record_alternate_outcome(&original.url, alt_id, true, ms)
+            .await;
+        Some(resp)
     }
 
     /// Apply matched LimitBreak playbook headers and return its `preferred_tier`
@@ -654,25 +974,29 @@ impl Fetcher {
                 body: html.into_bytes(),
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
+                source: None,
                 clearance: None,
             }));
         }
         Ok(None)
     }
 
-    async fn fetch_auto(
+    pub(crate) async fn fetch_auto_with_hedge(
         &self,
         request: HttpRequest,
         initial: FetchTier,
+        force_hedge: bool,
     ) -> Result<FetchResponse, FetchError> {
-        self.fetch_auto_with_hedge(request, initial, false).await
+        self.fetch_auto_internal(request, initial, force_hedge, None)
+            .await
     }
 
-    pub(crate) async fn fetch_auto_with_hedge(
+    async fn fetch_auto_internal(
         &self,
         request: HttpRequest,
         mut initial: FetchTier,
         force_hedge: bool,
+        skip_alternate_id: Option<&str>,
     ) -> Result<FetchResponse, FetchError> {
         // Only a Cloudflare host is ever learned on the headed tier (D-044);
         // without this a ladder that starts there would skip it.
@@ -699,6 +1023,7 @@ impl Fetcher {
         let mut first_error = None;
         let mut later_errors: Vec<String> = Vec::new();
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
+        let mut last_html: Option<String> = None;
         if initial == FetchTier::Http {
             if let Some(outcome) = self
                 .try_hedged_http_browser(
@@ -791,6 +1116,14 @@ impl Fetcher {
                         }
                         return Ok(response);
                     };
+                    if !response.body.is_empty() {
+                        let candidate = String::from_utf8_lossy(&response.body).into_owned();
+                        if last_html.is_none()
+                            || playbook::discover_amphtml_url(&candidate, &request.url).is_some()
+                        {
+                            last_html = Some(candidate);
+                        }
+                    }
                     // A definitive non-2xx answer is not a success, but it is
                     // still the answer: callers (robots.txt, a 404 page) need
                     // the status rather than a transport error.
@@ -814,6 +1147,21 @@ impl Fetcher {
                 }
                 Err(err) => {
                     if !escalatable(&err, self.options.detect_blocks) {
+                        if let Ok(host) = domain(&request.url) {
+                            if let Some(alt) = self
+                                .try_playbook_alternates(
+                                    &request,
+                                    &host,
+                                    Some(&err),
+                                    false,
+                                    last_html.as_deref(),
+                                    skip_alternate_id,
+                                )
+                                .await
+                            {
+                                return Ok(alt);
+                            }
+                        }
                         return best_thin.map(|(_, thin, ..)| thin).ok_or(err);
                     }
                     let ms = started.elapsed().as_millis() as u64;
@@ -823,7 +1171,25 @@ impl Fetcher {
             }
         }
         if let Some((_, response, tier, ms)) = best_thin {
-            // No later tier produced more; the thin page is still the answer.
+            // Try playbook alternates (including `<link rel="amphtml">`) when
+            // primary produced only a thin page.
+            if let Ok(host) = domain(&request.url) {
+                let html_hint = String::from_utf8_lossy(&response.body).into_owned();
+                if let Some(alt) = self
+                    .try_playbook_alternates(
+                        &request,
+                        &host,
+                        None,
+                        true,
+                        Some(&html_hint),
+                        skip_alternate_id,
+                    )
+                    .await
+                {
+                    return Ok(alt);
+                }
+            }
+            // No later tier or alternate produced more; the thin page is still the answer.
             self.record_outcome(&request.url, tier, true, ms).await;
             return Ok(response);
         }
@@ -832,13 +1198,29 @@ impl Fetcher {
                 error.message = format!("{}; then {}", error.message, later_errors.join("; "));
             }
         }
-        Err(first_error.unwrap_or(FetchError {
+        let primary_err = first_error.unwrap_or(FetchError {
             kind: FetchErrorKind::BrowserUnavailable,
             message: "no acquisition backend available".into(),
             hint: NO_BROWSER_HINT.into(),
             status: None,
             waf_vendor: None,
-        }))
+        });
+        if let Ok(host) = domain(&request.url) {
+            if let Some(alt) = self
+                .try_playbook_alternates(
+                    &request,
+                    &host,
+                    Some(&primary_err),
+                    false,
+                    last_html.as_deref(),
+                    skip_alternate_id,
+                )
+                .await
+            {
+                return Ok(alt);
+            }
+        }
+        Err(primary_err)
     }
     /// The page over HTTP with a kept Cloudflare clearance, when one applies
     /// (`None` when none does). A challenge, a refusal or a transport error
@@ -1559,6 +1941,7 @@ mod tests {
                     body: b"actual content".to_vec(),
                     tier: FetchTier::Browser,
                     protocol: None,
+                    source: None,
                     clearance: None,
                 })
             })
@@ -1590,6 +1973,7 @@ mod tests {
                     body,
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    source: None,
                     clearance: None,
                 })
             })
@@ -1625,6 +2009,7 @@ mod tests {
             body: shell(),
             tier: FetchTier::Http,
             protocol: None,
+            source: None,
             clearance: None,
         };
         assert_eq!(
@@ -1649,6 +2034,7 @@ mod tests {
             body: article(),
             tier: FetchTier::Http,
             protocol: None,
+            source: None,
             clearance: None,
         };
         assert!(response.success());
@@ -2003,6 +2389,7 @@ mod tests {
                     body: article(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    source: None,
                     clearance: None,
                 })
             })

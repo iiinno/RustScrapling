@@ -42,6 +42,7 @@ impl BrowserBackend for MockBrowser {
                 body: html.into_bytes(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                source: None,
                 clearance: None,
             })
         })

@@ -39,6 +39,7 @@ impl BrowserBackend for CountingBrowser {
                 .into_bytes(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                source: None,
                 clearance: None,
             })
         })
@@ -58,6 +59,7 @@ impl BrowserBackend for CountingBrowser {
                 .into_bytes(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                source: None,
                 clearance: None,
             })
         })

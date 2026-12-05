@@ -262,20 +262,26 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .enable_all()
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
-    let response = runtime.block_on(async {
+    let (response, response_source): (
+        rustscrapling_http::HttpResponse,
+        Option<rustscrapling_fetch::ResponseSource>,
+    ) = runtime.block_on(async {
         if method == "GET" {
             if let Some(result) =
                 request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
             {
-                return Ok(rustscrapling_http::HttpResponse {
-                    status: result.status,
-                    final_url: result.final_url,
-                    headers: result.headers,
-                    body: result.body,
-                    http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
-                    attempts: 1,
-                    http3_attempted: false,
-                });
+                return Ok::<_, String>((
+                    rustscrapling_http::HttpResponse {
+                        status: result.status,
+                        final_url: result.final_url,
+                        headers: result.headers,
+                        body: result.body,
+                        http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
+                        attempts: 1,
+                        http3_attempted: false,
+                    },
+                    None,
+                ));
             }
         }
         let client = HttpClient::new(transport_options(options)).map_err(|err| {
@@ -296,17 +302,20 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 .fetch(request, FetchTier::Http)
                 .await
                 .map_err(fetch_error)?;
-            return Ok(rustscrapling_http::HttpResponse {
-                status: resp.status,
-                final_url: resp.final_url,
-                headers: resp.headers,
-                body: resp.body,
-                http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
-                attempts: 1,
-                http3_attempted: false,
-            });
+            return Ok((
+                rustscrapling_http::HttpResponse {
+                    status: resp.status,
+                    final_url: resp.final_url,
+                    headers: resp.headers,
+                    body: resp.body,
+                    http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
+                    attempts: 1,
+                    http3_attempted: false,
+                },
+                resp.source,
+            ));
         }
-        client.request(request).await.map_err(|err| {
+        let resp = client.request(request).await.map_err(|err| {
             let hint = match err.kind {
                 rustscrapling_http::ErrorKind::Proxy => {
                     "Check the configured proxy and credentials"
@@ -319,12 +328,16 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 _ => "Inspect the URL and retry using another acquisition tier",
             };
             error(err.kind.as_str(), &err.message, hint)
-        })
+        })?;
+        Ok((resp, None))
     })?;
     let decoded = ContentInput::from(&response)
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
     let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    if let Some(source) = response_source {
+        document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
+    }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
@@ -379,6 +392,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                     DaemonTier::Headed => FetchTier::Headed,
                 },
                 protocol: result.protocol,
+                source: None,
                 clearance: None,
             });
         }
@@ -437,6 +451,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
+    if let Some(source) = response.source {
+        document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
+    }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
