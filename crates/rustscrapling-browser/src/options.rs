@@ -287,6 +287,7 @@ impl BrowserPage {
             headless: false,
             cookies: Vec::new(),
             viewport: None,
+            ..PageSettings::default()
         };
         if args.locale.is_some() || args.timezone_id.is_some() || args.user_agent.is_some() {
             // Shares the settings path, including the timezone read-back check.

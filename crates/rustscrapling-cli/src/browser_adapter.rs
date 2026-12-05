@@ -836,6 +836,7 @@ impl CdpBackend {
             referrer: Some("https://www.google.com/".into()),
             max_recorded_requests: rustscrapling_browser::UPSTREAM_MAX_RECORDED_REQUESTS,
             wait: self.wait.clone(),
+            resource_filter: rustscrapling_browser::SmartResourceFilter::default(),
         }
     }
 }
