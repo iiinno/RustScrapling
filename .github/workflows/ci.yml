@@ -1,13 +1,66 @@
 name: RustScrapling verification
 
+# PR ごとには速い検査（互換監査、RustSec、linux）だけを走らせる。
+# 重いジョブ（Chrome の E2E とマトリクス、リリースの組み立て）は、次の時だけ走る。
+#   - 統合 PR（ブランチ名 integrate/*）
+#   - full-ci ラベルの付いた PR（ラベルは push の時点で見るので、付けたら push し直す）
+#   - main への push
+#   - workflow_dispatch（例: gh workflow run ci.yml --ref <ブランチ>）
+# 文書だけの変更では Rust のジョブを飛ばす。docs/compat/** は互換監査が読むので飛ばさない。
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: Classify changed files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.classify.outputs.rust }}
+      heavy: ${{ steps.classify.outputs.heavy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Decide which jobs to run
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          rust=true
+          if [ "$EVENT" = pull_request ]; then
+            changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
+            printf '%s\n' "$changed"
+            # 変わったのが文書（docs/ と .md）だけなら Rust のジョブを飛ばす。docs/compat/** は互換監査が読むので飛ばさない。
+            if [ -n "$changed" ] && ! printf '%s\n' "$changed" \
+                | grep -vE '^docs/' | grep -vE '\.md$' | grep -q . \
+              && ! printf '%s\n' "$changed" | grep -qE '^docs/compat/'; then
+              rust=false
+            fi
+          fi
+          heavy=false
+          if [ "$EVENT" != pull_request ] || [[ "$HEAD_REF" == integrate/* ]] || [ "$FULL_LABEL" = true ]; then
+            heavy=true
+          fi
+          if [ "$rust" = false ]; then heavy=false; fi
+          echo "rust=$rust heavy=$heavy"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "heavy=$heavy" >> "$GITHUB_OUTPUT"
+
   upstream-parity:
     name: Python v0.5 API and MCP parity snapshots
     runs-on: ubuntu-24.04
@@ -48,13 +101,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Cache the cargo-audit binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.2-${{ runner.os }}
       - name: Install cargo-audit (locked)
-        run: cargo install cargo-audit --locked --version 0.22.2
+        run: |
+          if ! cargo audit --version 2>/dev/null | grep -q ' 0.22.2$'; then
+            cargo install cargo-audit --locked --version 0.22.2 --force
+          fi
       - name: Audit Cargo.lock against the RustSec database
         run: cargo audit --deny warnings
 
   linux:
     name: Rust / Ubuntu 24.04
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -83,6 +146,9 @@ jobs:
           echo "RUSTSCRAPLING_OBSCURA_PATH=$bin" >> "$GITHUB_ENV"
       - name: Install Rust stable components
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: SBOM generation and dependency license audit
@@ -116,6 +182,8 @@ jobs:
 
   chrome-e2e:
     name: Real Chrome E2E / localhost only
+    needs: [changes, upstream-parity, linux]
+    if: needs.changes.outputs.heavy == 'true'
     # Kept separate from the mocked workspace tests (AGENTS.md / Plan 8.4 L4).
     # Uses the runner's preinstalled Chrome; it is not Chrome 155/156 and
     # therefore does not by itself satisfy G-03.
@@ -136,6 +204,9 @@ jobs:
             pkg-config libxml2-dev nasm
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Record browser version
         run: /usr/bin/google-chrome --version
       - name: Opt-in real Chrome browser tests (ignored by default)
@@ -145,6 +216,8 @@ jobs:
 
   chrome-matrix:
     name: Chrome for Testing 155/156 matrix (installed by rustscrapling install)
+    needs: [changes, upstream-parity, linux]
+    if: needs.changes.outputs.heavy == 'true'
     # Plan G-03: same real-browser suites on pinned Chrome for Testing builds,
     # headless and headed (Xvfb), including long-lived session reuse.
     runs-on: ubuntu-24.04
@@ -163,6 +236,9 @@ jobs:
             pkg-config libxml2-dev nasm xvfb
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build CLI
         run: cargo +stable build --locked -p rustscrapling-cli
       - name: Allow the Chrome sandbox for binaries outside /opt (Ubuntu 24.04 AppArmor)
@@ -180,6 +256,8 @@ jobs:
 
   release-smoke:
     name: Release binary smoke and checksums
+    needs: [changes, upstream-parity, linux]
+    if: needs.changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -193,6 +271,9 @@ jobs:
             pkg-config libxml2-dev nasm
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build locked release binary
         run: cargo +stable build --release --locked -p rustscrapling-cli
       - name: Smoke test and checksums
