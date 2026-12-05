@@ -118,38 +118,17 @@ impl HttpError {
             src = inner.source();
         }
         let lower = chain.to_ascii_lowercase();
-        let is_conn_refused = lower.contains("connection refused")
-            || lower.contains("econnrefused")
-            || lower.contains("os error 111")
-            || lower.contains("os error 61");
-        let kind = if error.is_timeout() {
-            ErrorKind::Timeout
-        } else if error.is_proxy_connect() || lower.contains("proxy") {
-            ErrorKind::Proxy
-        } else if lower.contains("certificate")
-            || lower.contains("tls")
-            || lower.contains("ssl")
-            || lower.contains("unknown issuer")
-        {
-            ErrorKind::Tls
-        } else if lower.contains("dns")
-            || lower.contains("lookup")
-            || lower.contains("resolve")
-            || lower.contains("name or service not known")
-            || lower.contains("nodename nor servname")
-            || lower.contains("no such host")
-        {
-            ErrorKind::Dns
-        } else {
-            ErrorKind::Transport
-        };
-        // Avoid accidentally exposing credentials in proxy/request URLs from library errors.
-        let message = if is_conn_refused && kind == ErrorKind::Transport {
-            "HTTP transport failed (connection refused)".to_owned()
-        } else {
-            format!("HTTP transport failed ({})", error_class_name(kind))
-        };
+        let (kind, message) =
+            classify_wreq_error_chain(&lower, error.is_timeout(), error.is_proxy_connect());
         Self::new(kind, message)
+    }
+
+    /// Whether this error represents a TLS certificate verification or CA trust
+    /// failure (expired, hostname/SAN mismatch, unknown issuer/CA, self-signed)
+    /// rather than a TLS handshake alert/EOF/reset.
+    pub fn is_tls_certificate_error(&self) -> bool {
+        self.kind == ErrorKind::Tls
+            && is_tls_cert_verification_error(&self.message.to_ascii_lowercase())
     }
 
     /// The upstream `is_proxy_error(str(error))` verdict for this client's own
@@ -179,6 +158,78 @@ impl HttpError {
             ErrorKind::Transport => "Check connectivity or retry with another proxy",
         }
     }
+}
+
+fn is_tls_cert_verification_error(lower: &str) -> bool {
+    lower.contains("tls certificate")
+        || lower.contains("certificate_verify_failed")
+        || lower.contains("certificate verify failed")
+        || lower.contains("self signed")
+        || lower.contains("self-signed")
+        || lower.contains("unable to get local issuer")
+        || lower.contains("unable to verify the first certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("certificate has expired")
+        || lower.contains("certificate is not yet valid")
+        || lower.contains("expired certificate")
+        || lower.contains("hostname mismatch")
+        || lower.contains("ip address mismatch")
+        || lower.contains("not valid for")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("invalid certificate")
+        || lower.contains("untrusted certificate")
+        || lower.contains("cert_verify")
+        || lower.contains("x509")
+        || lower.contains("ca bundle")
+        || lower.contains("ca certificate")
+        || lower.contains("trusted root certificates")
+}
+
+fn classify_wreq_error_chain(
+    lower: &str,
+    is_timeout: bool,
+    is_proxy_connect: bool,
+) -> (ErrorKind, String) {
+    let is_conn_refused = lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("os error 111")
+        || lower.contains("os error 61");
+    let is_tls_cert = is_tls_cert_verification_error(lower);
+    let is_tls = is_tls_cert
+        || lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake");
+    let kind = if is_timeout {
+        ErrorKind::Timeout
+    } else if is_proxy_connect || lower.contains("proxy") {
+        ErrorKind::Proxy
+    } else if is_tls {
+        ErrorKind::Tls
+    } else if lower.contains("dns")
+        || lower.contains("lookup")
+        || lower.contains("resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+    {
+        ErrorKind::Dns
+    } else {
+        ErrorKind::Transport
+    };
+    // Avoid accidentally exposing credentials in proxy/request URLs from library errors.
+    let message = if is_conn_refused && kind == ErrorKind::Transport {
+        "HTTP transport failed (connection refused)".to_owned()
+    } else if kind == ErrorKind::Tls {
+        if is_tls_cert {
+            "HTTP transport failed (tls certificate verification)".to_owned()
+        } else {
+            "HTTP transport failed (tls handshake)".to_owned()
+        }
+    } else {
+        format!("HTTP transport failed ({})", error_class_name(kind))
+    };
+    (kind, message)
 }
 
 fn error_class_name(kind: ErrorKind) -> &'static str {
@@ -1444,5 +1495,39 @@ mod stealth_default_tests {
             !echoed_plain.contains("referer:"),
             "referer should be omitted when stealthy_headers=false:\n{echoed_plain}"
         );
+    }
+
+    #[test]
+    fn tls_classification_distinguishes_cert_verification_from_handshake_failures() {
+        for cert_case in [
+            "error:1000007d:ssl routines:openssl_internal:certificate_verify_failed",
+            "tls error: certificate has expired",
+            "ssl error: hostname mismatch for localhost",
+            "x509: certificate signed by unknown issuer",
+            "self-signed certificate in certificate chain",
+        ] {
+            let (kind, msg) = classify_wreq_error_chain(cert_case, false, false);
+            assert_eq!(kind, ErrorKind::Tls, "case={cert_case}");
+            let err = HttpError::new(kind, msg);
+            assert!(
+                err.is_tls_certificate_error(),
+                "expected cert verification error for {cert_case}, got {err:?}"
+            );
+        }
+
+        for handshake_case in [
+            "error:10000410:ssl routines:openssl_internal:sslv3_alert_handshake_failure",
+            "error:10000438:ssl routines:openssl_internal:tlsv1_alert_internal_error",
+            "tls handshake failed: unexpected eof",
+            "ssl connection reset by peer during handshake",
+        ] {
+            let (kind, msg) = classify_wreq_error_chain(handshake_case, false, false);
+            assert_eq!(kind, ErrorKind::Tls, "case={handshake_case}");
+            let err = HttpError::new(kind, msg);
+            assert!(
+                !err.is_tls_certificate_error(),
+                "expected handshake failure (not cert error) for {handshake_case}, got {err:?}"
+            );
+        }
     }
 }

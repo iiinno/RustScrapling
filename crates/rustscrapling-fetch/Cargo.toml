@@ -23,3 +23,8 @@ url = { workspace = true }
 ring = "0.17"
 base64 = "0.23"
 zeroize = "1"
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = "0.23"
+tokio-rustls = "0.26"

@@ -210,13 +210,15 @@ impl From<HttpError> for FetchError {
                 FetchErrorKind::Transport
             }
         };
+        let tls_cert_error = err.is_tls_certificate_error();
         Self {
             kind,
             message: err.to_string(),
             hint: match kind {
                 FetchErrorKind::Blocked => "respect the source access restrictions",
                 FetchErrorKind::Timeout => "increase --timeout",
-                FetchErrorKind::Tls => "check trusted CA bundle",
+                FetchErrorKind::Tls if tls_cert_error => "check trusted CA bundle",
+                FetchErrorKind::Tls => "check TLS compatibility or retry with browser tier",
                 FetchErrorKind::Proxy => "check proxy URL and credentials",
                 _ => "check request and network",
             }
@@ -1092,6 +1094,33 @@ fn is_connection_refused(message: &str) -> bool {
     lower.contains("connection refused")
         || lower.contains("econnrefused")
         || lower.contains("os error 111")
+        || lower.contains("os error 61")
+}
+
+fn is_tls_certificate_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("tls certificate")
+        || lower.contains("certificate_verify_failed")
+        || lower.contains("certificate verify failed")
+        || lower.contains("self signed")
+        || lower.contains("self-signed")
+        || lower.contains("unable to get local issuer")
+        || lower.contains("unable to verify the first certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("certificate has expired")
+        || lower.contains("certificate is not yet valid")
+        || lower.contains("expired certificate")
+        || lower.contains("hostname mismatch")
+        || lower.contains("ip address mismatch")
+        || lower.contains("not valid for")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("invalid certificate")
+        || lower.contains("untrusted certificate")
+        || lower.contains("cert_verify")
+        || lower.contains("x509")
+        || lower.contains("ca bundle")
+        || lower.contains("ca certificate")
+        || lower.contains("trusted root certificates")
 }
 
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
@@ -1099,9 +1128,13 @@ fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
         FetchErrorKind::Blocked => {
             detect_blocks && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
         }
-        // DNS, TLS certificate errors, and connection refused will fail in the
-        // browser tier too; return the HTTP error immediately (#124).
-        FetchErrorKind::Dns | FetchErrorKind::Tls => false,
+        // DNS failures, TLS certificate verification failures, and connection
+        // refused will fail in the browser tier too; return the HTTP error
+        // immediately (#124). TLS handshake failures (alert, EOF, reset,
+        // fingerprint rejection) remain escalatable so real Chrome TLS can
+        // succeed (#151).
+        FetchErrorKind::Dns => false,
+        FetchErrorKind::Tls => !is_tls_certificate_error(&error.message),
         FetchErrorKind::Transport => !is_connection_refused(&error.message),
         FetchErrorKind::Timeout
         | FetchErrorKind::Proxy
