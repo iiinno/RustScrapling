@@ -4,14 +4,17 @@
 
 pub mod clearance;
 mod content;
-pub use content::{content_defect, ContentInput, DecodedContent};
+pub use content::{
+    content_defect, effective_text_score, is_cjk_char, useful_text_threshold, ContentInput,
+    DecodedContent,
+};
 
 use rustscrapling_http::{
     ErrorKind as HttpErrorKind, HttpClient, HttpError, HttpRequest, HttpResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -642,6 +645,181 @@ impl Fetcher {
         }))
     }
 
+    /// Follow immediate/short-delay `<meta http-equiv="refresh">` and trivial
+    /// redirect-only JS stubs directly on the HTTP tier (up to
+    /// [`MAX_CLIENT_REDIRECT_HOPS`]), enforcing D-042 SSRF / `safe_redirects`
+    /// checks and loop detection.
+    async fn http_request_following_client_redirects(
+        &self,
+        req: &HttpRequest,
+    ) -> Result<FetchResponse, FetchError> {
+        let mut current_req = req.clone();
+        let origin = Url::parse(&req.url).ok();
+        let mut visited = HashSet::new();
+        if let Some(norm) = normalize_redirect_url(&current_req.url) {
+            visited.insert(norm);
+        }
+
+        let mut response = self.http_request(&current_req).await?;
+        if !self.http.options().follow_redirects || !current_req.method.eq_ignore_ascii_case("GET")
+        {
+            return Ok(response);
+        }
+
+        for hop in 0..=MAX_CLIENT_REDIRECT_HOPS {
+            if let Some(norm) = normalize_redirect_url(&response.final_url) {
+                visited.insert(norm);
+            }
+            if !(200..300).contains(&response.status)
+                || blocked_page(response.status, &response.body)
+                || challenge_detected(&response.headers, &response.body)
+            {
+                return Ok(response);
+            }
+            let Some(raw_target) = content::detect_client_redirect(
+                &response.headers,
+                &response.body,
+                &response.final_url,
+            ) else {
+                return Ok(response);
+            };
+            let Ok(base) = Url::parse(&response.final_url) else {
+                return Ok(response);
+            };
+            let Ok(next) = base.join(raw_target.trim()) else {
+                return Ok(response);
+            };
+            if !matches!(next.scheme(), "http" | "https")
+                || !next.username().is_empty()
+                || next.password().is_some()
+            {
+                return Err(FetchError {
+                    kind: FetchErrorKind::Blocked,
+                    message:
+                        "client-side redirect to a non-HTTP or credential-bearing URL was refused"
+                            .into(),
+                    hint: "respect the source access restrictions".into(),
+                    status: None,
+                    waf_vendor: None,
+                });
+            }
+            if hop >= MAX_CLIENT_REDIRECT_HOPS {
+                return Err(FetchError {
+                    kind: FetchErrorKind::InvalidRequest,
+                    message: format!(
+                        "maximum of {MAX_CLIENT_REDIRECT_HOPS} client-side redirects exceeded"
+                    ),
+                    hint: "Check for a client-side redirect loop".into(),
+                    status: None,
+                    waf_vendor: None,
+                });
+            }
+            let next_norm = strip_fragment(&next);
+            if visited.contains(&next_norm) {
+                return Err(FetchError {
+                    kind: FetchErrorKind::InvalidRequest,
+                    message: "client-side redirect loop detected".into(),
+                    hint: "Check for a circular meta refresh or JavaScript redirect".into(),
+                    status: None,
+                    waf_vendor: None,
+                });
+            }
+            self.check_client_redirect_target(&next).await?;
+            if origin.as_ref().map(Url::origin) != Some(next.origin()) {
+                current_req.headers.retain(|name, _| {
+                    !name.eq_ignore_ascii_case("authorization")
+                        && !name.eq_ignore_ascii_case("cookie")
+                });
+            }
+            visited.insert(next_norm);
+            current_req.url = next.to_string();
+            response = self.http_request(&current_req).await?;
+        }
+        Ok(response)
+    }
+
+    async fn check_client_redirect_target(&self, next: &Url) -> Result<(), FetchError> {
+        let opts = self.http.options();
+        if opts.block_internal_destinations {
+            return self
+                .http
+                .check_destination(next.as_str())
+                .await
+                .map_err(FetchError::from);
+        }
+        if !opts.safe_redirects {
+            return Ok(());
+        }
+        let raw_host = next.host_str().ok_or_else(|| FetchError {
+            kind: FetchErrorKind::InvalidRequest,
+            message: "URL has no host".into(),
+            hint: "provide an absolute HTTP(S) URL".into(),
+            status: None,
+            waf_vendor: None,
+        })?;
+        let host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let allowed = opts.allowed_internal_hosts.iter().any(|allowed_host| {
+            allowed_host
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&host)
+        });
+        let refusal = || FetchError {
+            kind: FetchErrorKind::Blocked,
+            message:
+                "redirect to an internal or private address was refused (follow_redirects=\"safe\")"
+                    .into(),
+            hint: "respect the source access restrictions".into(),
+            status: None,
+            waf_vendor: None,
+        };
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if !allowed && rustscrapling_http::is_internal_address(ip) {
+                return Err(refusal());
+            }
+            return Ok(());
+        }
+        let port = next.port_or_known_default().unwrap_or(443);
+        let addresses: Vec<std::net::SocketAddr> =
+            if let Some(resolver) = &opts.destination_resolver {
+                resolver
+                    .resolve(&host, port)
+                    .await
+                    .map_err(FetchError::from)?
+            } else {
+                tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(|_| FetchError {
+                        kind: FetchErrorKind::Dns,
+                        message: format!("could not resolve {host}"),
+                        hint: "check request and network".into(),
+                        status: None,
+                        waf_vendor: None,
+                    })?
+                    .collect()
+            };
+        if addresses.is_empty() {
+            return Err(FetchError {
+                kind: FetchErrorKind::Dns,
+                message: format!("could not resolve {host}"),
+                hint: "check request and network".into(),
+                status: None,
+                waf_vendor: None,
+            });
+        }
+        if !allowed
+            && addresses
+                .iter()
+                .any(|addr| rustscrapling_http::is_internal_address(addr.ip()))
+        {
+            return Err(refusal());
+        }
+        Ok(())
+    }
+
     async fn try_challenge_hook(
         &self,
         req: &HttpRequest,
@@ -794,10 +972,11 @@ impl Fetcher {
                         &response.final_url,
                     ) else {
                         let ms = started.elapsed().as_millis() as u64;
-                        let content = content_text_len(&response.body);
+                        let metrics =
+                            content_metrics(&response.headers, &response.body, &response.final_url);
                         let thin = (200..300).contains(&response.status)
                             && self.options.detect_blocks
-                            && content.is_some_and(|visible| visible < MIN_USEFUL_TEXT);
+                            && metrics.is_some_and(|(visible, threshold)| visible < threshold);
                         // Only a thin HTTP page that runs scripts is rendered: a
                         // short static page is what the page is, a thin browser
                         // page too, and no headed window is opened for either.
@@ -808,14 +987,14 @@ impl Fetcher {
                                 &response.body,
                             ))
                         {
-                            let visible = content.unwrap_or_default();
+                            let visible = metrics.map_or(0, |(v, _)| v);
                             if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
                                 best_thin = Some((visible, response, choice, ms));
                             }
                             continue;
                         }
                         if thin {
-                            let visible = content.unwrap_or_default();
+                            let visible = metrics.map_or(0, |(v, _)| v);
                             if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
                                 if seen > visible {
                                     self.record_outcome(&request.url, tier, true, earlier_ms)
@@ -968,7 +1147,7 @@ impl Fetcher {
         cloudflare: &mut bool,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
-            FetchTier::Http => self.http_request(req).await,
+            FetchTier::Http => self.http_request_following_client_redirects(req).await,
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
                     return Err(FetchError {
@@ -1081,7 +1260,9 @@ fn note_failure(
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
     match error.kind {
         FetchErrorKind::Blocked => {
-            detect_blocks && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
+            detect_blocks
+                && error.status.is_some()
+                && error.waf_vendor.is_none_or(WafVendor::browser_bypassable)
         }
         FetchErrorKind::Timeout
         | FetchErrorKind::Dns
@@ -1499,11 +1680,25 @@ fn domain(input: &str) -> Result<String, FetchError> {
         })
 }
 
+/// Maximum client-side (`<meta http-equiv="refresh">` / trivial JS redirect)
+/// hops followed directly on the HTTP tier.
+const MAX_CLIENT_REDIRECT_HOPS: usize = 3;
+
 /// Minimum visible text an HTML page must carry before the HTTP tier is
 /// trusted. A JavaScript shell or an unrecognised interstitial renders far
 /// less, so the browser is tried; if the browser also finds little, the HTTP
 /// response is still returned rather than turning a usable page into an error.
-const MIN_USEFUL_TEXT: usize = 200;
+const MIN_USEFUL_TEXT: usize = content::MIN_USEFUL_TEXT_LATIN;
+
+fn strip_fragment(url: &Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    normalized.into()
+}
+
+fn normalize_redirect_url(raw: &str) -> Option<String> {
+    Url::parse(raw).ok().map(|u| strip_fragment(&u))
+}
 
 /// What a replay with a WAF clearance gave (D-049, #130).
 enum Replay {
@@ -1513,17 +1708,50 @@ enum Replay {
     NeedsBrowser { cloudflare: bool },
 }
 
-/// A replayed page that runs scripts and reads less than [`MIN_USEFUL_TEXT`],
-/// or less than the browser read on this same page when that was shorter:
-/// rendering filled it, and HTTP cannot stand in for it. The browser's
-/// measure is the page's own; another page of the host is judged by the
-/// general threshold.
+/// A replayed page that runs scripts and reads less than its calibrated useful
+/// threshold, or less than the browser read on this same page when that was
+/// shorter: rendering filled it, and HTTP cannot stand in for it. The
+/// browser's measure is the page's own; another page of the host is judged by
+/// the general threshold.
 fn thinner_than_rendered(body: &[u8], rendered_text: Option<usize>) -> bool {
-    let needed = rendered_text.map_or(MIN_USEFUL_TEXT, |rendered| {
-        MIN_USEFUL_TEXT.min(rendered * 9 / 10)
-    });
-    content_text_len(body).is_some_and(|text| text < needed)
-        && content::has_executable_script(&String::from_utf8_lossy(body))
+    let Some((text, threshold)) = content_metrics(&[], body, "") else {
+        return false;
+    };
+    let needed = rendered_text.map_or(threshold, |rendered| threshold.min(rendered * 9 / 10));
+    text < needed && content::has_executable_script(&String::from_utf8_lossy(body))
+}
+
+/// Information-weighted content score and calibrated usability threshold for
+/// an HTML body, or `None` when the body is not HTML.
+///
+/// Decodes with declared charset when headers are available so Shift_JIS/EUC-JP
+/// Japanese pages are scored accurately alongside UTF-8 pages.
+pub(crate) fn content_metrics(
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> Option<(usize, usize)> {
+    let visible = visible_text_len(body)?;
+    if visible >= MIN_USEFUL_TEXT * 10 {
+        return Some((visible, MIN_USEFUL_TEXT));
+    }
+    let decoded = ContentInput::new(200, headers, body, FetchTier::Http, url)
+        .decode_source()
+        .ok();
+    let source = decoded
+        .as_deref()
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| String::from_utf8_lossy(body));
+    let (score, threshold) =
+        rustscrapling_extract::extract(&source, rustscrapling_extract::ExtractOptions::default())
+            .map(|page| {
+                let weighted = content::effective_text_score(&page.markdown);
+                let score = weighted.max(page.stats.page_chars);
+                let threshold = content::useful_text_threshold(&page.markdown);
+                (score, threshold)
+            })
+            .unwrap_or((visible, MIN_USEFUL_TEXT));
+    Some((score, threshold))
 }
 
 /// Visible text length of an HTML body, or `None` when the body is not HTML and
@@ -1536,16 +1764,7 @@ fn thinner_than_rendered(body: &[u8], rendered_text: Option<usize>) -> bool {
 /// visible characters, 13 of them outside the page chrome). `None` for
 /// non-HTML bodies. A page with plenty of visible text is not parsed.
 fn content_text_len(body: &[u8]) -> Option<usize> {
-    let visible = visible_text_len(body)?;
-    if visible >= MIN_USEFUL_TEXT * 10 {
-        return Some(visible);
-    }
-    let source = String::from_utf8_lossy(body);
-    Some(
-        rustscrapling_extract::extract(&source, rustscrapling_extract::ExtractOptions::default())
-            .map(|page| page.stats.page_chars)
-            .unwrap_or(visible),
-    )
+    content_metrics(&[], body, "").map(|(score, _)| score)
 }
 
 fn visible_text_len(body: &[u8]) -> Option<usize> {

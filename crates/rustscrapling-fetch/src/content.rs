@@ -16,9 +16,11 @@
 
 use crate::{blocked_page, is_challenge, FetchError, FetchErrorKind, FetchResponse, FetchTier};
 use encoding_rs::{Encoding, UTF_8};
+use regex::Regex;
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
 use rustscrapling_http::HttpResponse;
+use std::sync::OnceLock;
 
 /// Borrowed acquisition metadata. Browser tiers contain UTF-8 DOM, not HTTP bytes.
 pub struct ContentInput<'a> {
@@ -540,6 +542,380 @@ fn skip_tag(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
+/// Minimum effective text score required before an HTTP HTML page is trusted
+/// without browser escalation for Latin-script pages.
+pub(crate) const MIN_USEFUL_TEXT_LATIN: usize = 200;
+
+/// Calibrated minimum effective text score for CJK-heavy pages (Japanese,
+/// Chinese, Korean). With 2.5x per-character weighting, a concise ~60-char
+/// Japanese notice/summary scores ~150 and passes cleanly without false
+/// browser escalation, while short loading/login stubs (< ~55 chars) still
+/// escalate.
+pub(crate) const MIN_USEFUL_TEXT_CJK: usize = 140;
+
+/// Maximum effective body text score for an HTML page to still be considered
+/// a redirect-only stub (allows tiny placeholder text like "Redirecting...").
+const CLIENT_REDIRECT_MAX_BODY_SCORE: usize = 80;
+
+/// Maximum `<meta http-equiv="refresh">` delay in seconds eligible for
+/// immediate HTTP-tier following.
+const MAX_META_REFRESH_DELAY_SECS: f64 = 5.0;
+
+/// Whether `ch` is a CJK ideograph, Japanese kana, or Korean Hangul character
+/// whose per-character information density is ~2.5x Latin prose.
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF66..=0xFF9D // Halfwidth Katakana
+            | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
+    )
+}
+
+/// Information-weighted character score for visible text.
+///
+/// CJK characters carry ~2.5x the information density of Latin characters
+/// (a 60-character Japanese notice conveys roughly as much information as a
+/// 150-character English paragraph). Whitespace is collapsed so spacing alone
+/// cannot inflate the score, while non-CJK text scores ~1.0 per character.
+pub fn effective_text_score(text: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut non_cjk = 0usize;
+    let mut prev_ws = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                non_cjk += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        prev_ws = false;
+        if is_cjk_char(ch) {
+            cjk += 1;
+        } else {
+            non_cjk += 1;
+        }
+    }
+    if prev_ws && non_cjk > 0 {
+        non_cjk -= 1;
+    }
+    (non_cjk * 2 + cjk * 5) / 2
+}
+
+/// Minimum effective text score required before an HTTP HTML page is trusted
+/// without browser escalation. CJK-heavy pages (>= 30% CJK among
+/// non-whitespace characters) use [`MIN_USEFUL_TEXT_CJK`]; other pages keep
+/// [`MIN_USEFUL_TEXT_LATIN`].
+pub fn useful_text_threshold(text: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut non_ws = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            continue;
+        }
+        non_ws += 1;
+        if is_cjk_char(ch) {
+            cjk += 1;
+        }
+    }
+    if non_ws > 0 && cjk * 10 >= non_ws * 3 {
+        MIN_USEFUL_TEXT_CJK
+    } else {
+        MIN_USEFUL_TEXT_LATIN
+    }
+}
+
+/// Detect an immediate/short-delay (`<= 5s`) `<meta http-equiv="refresh">` or
+/// trivial redirect-only `<script>` stub on an HTML page with no real body
+/// text, returning the raw target URL string to resolve against the page URL.
+pub(crate) fn detect_client_redirect(
+    headers: &[(String, String)],
+    body: &[u8],
+    url: &str,
+) -> Option<String> {
+    let input = ContentInput::new(200, headers, body, FetchTier::Http, url);
+    if !input.html_document() {
+        return None;
+    }
+    let source = input.decode_source().ok()?;
+    if is_interstitial(&source) {
+        return None;
+    }
+    // Only follow client-side redirects on stub pages without substantive body text.
+    let mut body_sample = Vec::with_capacity(256);
+    let mut has_real_body = false;
+    walk_text(&source, |byte| {
+        if body_sample.len() >= 256 {
+            has_real_body = true;
+            return false;
+        }
+        body_sample.push(byte);
+        true
+    });
+    if has_real_body {
+        return None;
+    }
+    let body_text = String::from_utf8_lossy(&body_sample);
+    if effective_text_score(&body_text) > CLIENT_REDIRECT_MAX_BODY_SCORE {
+        return None;
+    }
+
+    let dom = parse_html(&source, &Html5Options::default()).ok()?;
+    // 1. Check `<meta http-equiv="refresh" content="...;url=...">` outside `<noscript>`.
+    for id in dom.descendants_or_self(dom.root) {
+        if dom.node(id).tag != "meta" || has_ancestor_tag(&dom, id, "noscript") {
+            continue;
+        }
+        let is_refresh = dom
+            .attr(id, "http-equiv")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
+        if !is_refresh {
+            continue;
+        }
+        if let Some(target) = dom.attr(id, "content").and_then(parse_meta_refresh) {
+            return Some(target);
+        }
+    }
+
+    // 2. Check trivial redirect-only inline `<script>` stubs (no external script bundles).
+    let mut inline_scripts = Vec::new();
+    for id in dom.descendants_or_self(dom.root) {
+        if dom.node(id).tag != "script" {
+            continue;
+        }
+        let kind = dom
+            .attr(id, "type")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "" | "module" | "text/javascript" | "application/javascript"
+        ) {
+            continue;
+        }
+        if dom
+            .attr(id, "src")
+            .is_some_and(|src| !src.trim().is_empty())
+        {
+            return None;
+        }
+        let text = dom.text_content(id);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            inline_scripts.push(trimmed.to_owned());
+        }
+    }
+    if inline_scripts.len() == 1 {
+        return parse_trivial_js_redirect(&inline_scripts[0]);
+    }
+    None
+}
+
+fn has_ancestor_tag(
+    dom: &rustscrapling_dom::Dom,
+    mut id: rustscrapling_dom::NodeId,
+    tag: &str,
+) -> bool {
+    while let Some(parent) = dom.node(id).parent {
+        if dom.node(parent).tag == tag {
+            return true;
+        }
+        id = parent;
+    }
+    false
+}
+
+/// Parse `<meta http-equiv="refresh" content="<delay>; url=<target>">`.
+/// Returns `Some(target)` only when `0 <= delay <= 5` seconds and a non-empty,
+/// non-fragment target URL is present.
+fn parse_meta_refresh(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sep_idx = trimmed.find([';', ','])?;
+    let delay_str = trimmed[..sep_idx].trim();
+    let delay: f64 = delay_str.parse().ok()?;
+    if !delay.is_finite() || !(0.0..=MAX_META_REFRESH_DELAY_SECS).contains(&delay) {
+        return None;
+    }
+    let mut rest = trimmed[sep_idx + 1..].trim();
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("url") {
+        let after_url = rest[3..].trim_start();
+        if let Some(after_eq) = after_url.strip_prefix('=') {
+            rest = after_eq.trim();
+        }
+    }
+    let target = strip_matching_quotes(rest).trim();
+    if target.is_empty() || target.starts_with('#') {
+        return None;
+    }
+    Some(target.to_owned())
+}
+
+fn strip_matching_quotes(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+/// Parse a trivial redirect-only JS stub such as:
+/// - `window.location = "/real-page";`
+/// - `location.href = '/real-page';`
+/// - `window.location.replace("/real-page");`
+/// - `location.assign("/real-page");`
+fn parse_trivial_js_redirect(script: &str) -> Option<String> {
+    let cleaned = strip_js_comments(script);
+    let mut body = cleaned.trim();
+    for strict in [
+        "\"use strict\";",
+        "'use strict';",
+        "\"use strict\"",
+        "'use strict'",
+    ] {
+        if let Some(rest) = body.strip_prefix(strict) {
+            body = rest.trim();
+        }
+    }
+    // Unwrap a single trivial IIFE if present.
+    body = unwrap_trivial_iife(body).trim();
+
+    static JS_REDIRECT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = JS_REDIRECT_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?s)^(?:(?:window|self|top|document)\.)?location(?:\.href)?\s*=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')\s*;?$|^((?:(?:window|self|top|document)\.)?location\.(?:replace|assign))\s*\(\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')\s*\)\s*;?$"#,
+        )
+        .expect("valid JS redirect regex")
+    });
+
+    let caps = re.captures(body)?;
+    let raw = caps
+        .get(1)
+        .or_else(|| caps.get(2))
+        .or_else(|| caps.get(4))
+        .or_else(|| caps.get(5))?
+        .as_str();
+    let unescaped = unescape_js_string(raw);
+    let target = unescaped.trim();
+    if target.is_empty() || target.starts_with('#') {
+        return None;
+    }
+    Some(target.to_owned())
+}
+
+fn unwrap_trivial_iife(body: &str) -> &str {
+    static IIFE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = IIFE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?s)^\(\s*(?:function\s*\(\s*\)|\(\s*\)\s*=>)\s*\{(.*)\}\s*\)\s*\(\s*\)\s*;?$|^\(\s*function\s*\(\s*\)\s*\{(.*)\}\s*\(\s*\)\s*\)\s*;?$",
+        )
+        .expect("valid IIFE regex")
+    });
+    if let Some(caps) = re.captures(body) {
+        if let Some(inner) = caps.get(1).or_else(|| caps.get(2)) {
+            return inner.as_str();
+        }
+    }
+    body
+}
+
+/// Remove JS `//` and `/* */` comments while preserving string literals
+/// (so `"https://..."` is never truncated).
+fn strip_js_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    out.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn unescape_js_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('/') => out.push('/'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,5 +1036,62 @@ mod tests {
     fn short_visible_paragraph_is_usable() {
         let body = response(b"<html><body><p>OK</p></body></html>".to_vec(), "text/html");
         assert!(ContentInput::from(&body).defect().is_none());
+    }
+
+    #[test]
+    fn meta_refresh_parsing_respects_delay_and_url() {
+        assert_eq!(
+            parse_meta_refresh("0;url=/real-page").as_deref(),
+            Some("/real-page")
+        );
+        assert_eq!(
+            parse_meta_refresh("5; URL='https://example.test/next'").as_deref(),
+            Some("https://example.test/next")
+        );
+        assert_eq!(parse_meta_refresh("6;url=/too-slow"), None);
+        assert_eq!(parse_meta_refresh("0"), None);
+        assert_eq!(parse_meta_refresh("0;url=#anchor"), None);
+    }
+
+    #[test]
+    fn noscript_meta_refresh_is_not_followed() {
+        let headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
+        let body = b"<html><head><noscript><meta http-equiv='refresh' content='0;url=/nojs'></noscript></head><body></body></html>";
+        assert_eq!(
+            detect_client_redirect(&headers, body, "https://example.test/"),
+            None
+        );
+    }
+
+    #[test]
+    fn trivial_js_redirect_handles_urls_and_rejects_complex_scripts() {
+        assert_eq!(
+            parse_trivial_js_redirect(r#"window.location = "https://example.test/real";"#)
+                .as_deref(),
+            Some("https://example.test/real")
+        );
+        assert_eq!(
+            parse_trivial_js_redirect("// jump\nlocation.replace('/next\\/page');").as_deref(),
+            Some("/next/page")
+        );
+        assert_eq!(
+            parse_trivial_js_redirect(r#"(function(){ location.href = "/iife"; })();"#).as_deref(),
+            Some("/iife")
+        );
+        assert_eq!(
+            parse_trivial_js_redirect(r#"if (navigator.webdriver) { location.href = "/bot"; }"#),
+            None
+        );
+    }
+
+    #[test]
+    fn cjk_scoring_weights_japanese_and_keeps_latin_threshold() {
+        let jp = "本日のシステムメンテナンスは午前3時から午前5時まで実施されます。作業中は一部サービスをご利用いただけません。ご不便をおかけします。";
+        assert!(effective_text_score(jp) >= useful_text_threshold(jp));
+        assert_eq!(useful_text_threshold(jp), MIN_USEFUL_TEXT_CJK);
+
+        let en_short = "This short English stub has fewer than two hundred characters.";
+        assert_eq!(useful_text_threshold(en_short), MIN_USEFUL_TEXT_LATIN);
+        assert!(effective_text_score(en_short) < useful_text_threshold(en_short));
     }
 }
