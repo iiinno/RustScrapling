@@ -222,7 +222,8 @@ async fn playbook_preferred_tier_headers_and_extract_selectors_take_effect() {
 
     let lb = Arc::new(
         LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: Some(LimitBreakProfile::Reliability),
             extra_dir: Some(dir.clone()),
             proxies: Vec::new(),
@@ -269,7 +270,8 @@ async fn playbook_preferred_tier_headers_and_extract_selectors_take_effect() {
     .unwrap();
     let lb_http = Arc::new(
         LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: Some(LimitBreakProfile::Reliability),
             extra_dir: Some(dir.clone()),
             proxies: Vec::new(),
@@ -325,7 +327,8 @@ async fn native_rust_proxy_rotator_retries_reports_and_avoids_python_overhead() 
 
     let lb = Arc::new(
         LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: Some(LimitBreakProfile::Reliability),
             extra_dir: None,
             proxies: vec![bad_url.clone(), good_url.clone()],
@@ -455,7 +458,8 @@ async fn challenge_hook_fires_only_on_challenges_and_failures_are_typed_errors()
     ));
     let lb_fail = Arc::new(
         LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: Some(LimitBreakProfile::Reliability),
             extra_dir: Some(dir.clone()),
             proxies: Vec::new(),
@@ -502,7 +506,8 @@ async fn challenge_hook_fires_only_on_challenges_and_failures_are_typed_errors()
     ));
     let lb_empty = Arc::new(
         LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: Some(LimitBreakProfile::Reliability),
             extra_dir: Some(dir.clone()),
             proxies: Vec::new(),
@@ -526,7 +531,8 @@ async fn challenge_hook_fires_only_on_challenges_and_failures_are_typed_errors()
     ));
     let lb_ok = Arc::new(
         LimitBreakRuntime::load(LimitBreakConfig {
-            profile: LimitBreakProfile::Reliability,
+            limitbreak: true,
+            profile: Some(LimitBreakProfile::Reliability),
             explicit_profile: Some(LimitBreakProfile::Reliability),
             extra_dir: Some(dir.clone()),
             proxies: Vec::new(),
@@ -544,4 +550,56 @@ async fn challenge_hook_fires_only_on_challenges_and_failures_are_typed_errors()
     assert!(String::from_utf8_lossy(&solved.body).contains("Challenge cleared via hook replay."));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standard_mode_keeps_user_playbooks_but_never_loads_challenge_hooks() {
+    let dir = scratch("standard-mode-plugins");
+    std::fs::create_dir_all(dir.join("providers")).unwrap();
+    std::fs::create_dir_all(dir.join("playbooks")).unwrap();
+    std::fs::write(
+        dir.join("providers/hook.plugin.json"),
+        r#"{
+            "contract_version": 1,
+            "id": "test-challenge-hook",
+            "kind": "provider",
+            "version": "0.1.0",
+            "entry": "python3 providers/hook.py",
+            "domain_patterns": ["*"],
+            "capabilities": ["challenge_hook"],
+            "enabled": true,
+            "timeout_ms": 5000
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("playbooks/user.playbook.json"),
+        r#"{"contract_version": 1, "id": "user-site", "domain_pattern": "user.example.test", "preferred_tier": "http"}"#,
+    )
+    .unwrap();
+    let load = |limitbreak: bool| {
+        LimitBreakRuntime::load(LimitBreakConfig {
+            limitbreak,
+            profile: None,
+            explicit_profile: None,
+            extra_dir: Some(dir.clone()),
+            proxies: Vec::new(),
+            proxy_state_path: None,
+            load_default_plugin_dirs: false,
+        })
+        .unwrap()
+    };
+    let standard = load(false);
+    assert!(standard.challenge_hook().is_none());
+    assert_eq!(
+        standard
+            .match_playbook_host("user.example.test")
+            .map(|pb| pb.spec.id.as_str()),
+        Some("user-site")
+    );
+    let limitbreak = load(true);
+    assert_eq!(
+        limitbreak.challenge_hook().map(|p| p.id.as_str()),
+        Some("test-challenge-hook")
+    );
 }

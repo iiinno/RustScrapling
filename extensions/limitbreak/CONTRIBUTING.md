@@ -2,7 +2,7 @@
 
 ## 新規プレイブックの追加手順
 1. 実在サイト向けは `extensions/limitbreak/playbooks/<site>.playbook.json` に `contract_version: 1` 形式で作成します（`id`, `domain_pattern`, `preferred_tier`, `wait_selector`, `headers`, `extract_selectors`）。例示ドメイン向けテンプレートは `extensions/limitbreak/examples/playbooks/<name>.playbook.example.json` へ置きます。
-2. 対象サイトまたはローカルフィクスチャに対して `rustscrapling auto <URL> --limitbreak` で抽出が成立することを確認します。
+2. 対象サイトまたはローカルフィクスチャに対して `rustscrapling auto <URL>` で抽出が成立することを確認します。
 3. `python3 extensions/limitbreak/scripts/verify_plugins.py` と `cargo test` が通ることを確認します。
 
 ## 新規プロバイダー／セッションプラグインの追加手順

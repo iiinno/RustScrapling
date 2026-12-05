@@ -26,7 +26,8 @@ RustScrapling は、リサーチ用のエージェント向けに作った、Rus
 - **HTTP、ブラウザ、Headed の自動の段階上げ。** `rustscrapling auto` は HTTP から始め、本文が薄いときやブロックされたときに上の段へ上がります。
 - **daemon がホストごとの段を学習する。** daemon はホストごとに通った段を覚え、再起動の直後と 10 分ごとに HTTP から試し直します（D-050）。`rustscrapling learning` で、この統計（ドメイン単位で、URL や本文は含まない）を書き出し・読み込みできます。
 - **MCP サーバ。** `rustscrapling mcp` は、本家の `tools/list` と同じカタログを stdio または streamable HTTP で提供します。
-- **オプトインの LimitBreak モード（`extensions/limitbreak/`）。** 既定は無効で、無効のままでは挙動・速度・メモリに一切影響しません。`--limitbreak`（または `RUSTSCRAPLING_LIMITBREAK=1`）と `--profile speed|reliability|low-load|research` を指定すると、プロファイル、事前索引付きのドメイン別プレイブック（`preferred_tier`・ヘッダ・`wait_selector`・`extract_selectors`）、Rust 実装の重み付きプロキシ選択・報告（状態ファイルは `$XDG_STATE_HOME/limitbreak/` 配下に `0600`・シンボリックリンク拒否で保存、`/tmp` は不使用）、チャレンジ検出時のみ呼ばれる challenge hook が `fetch`・`auto`・`daemon`・`mcp`・`crawl`・`research` で共通に効きます（D-060）。`speed` の `obey_robots = false` は明示的に `--profile speed` を選んだときだけ有効になります。
+- **playbook、調整用のプロファイル、proxy の切り替え（`extensions/limitbreak/`）。** ドメイン別の playbook（`preferred_tier`・ヘッダ・`wait_selector`・`extract_selectors`）は、事前に索引を作って常に照合します。`--profile low-load|reliability|research` で同時接続数・待ち時間・再試行を調整できます。`RUSTSCRAPLING_PROXIES` に一覧を書くと、Rust 実装の重み付き選択で proxy を切り替えます（状態ファイルは `$XDG_STATE_HOME/limitbreak/` 配下に `0600` で保存し、`/tmp` は使いません）。どれも `fetch`・`auto`・`daemon`・`mcp`・`crawl`・`research` で同じように効きます（D-060、D-062）。
+- **オプトインの LimitBreak モード。** サイトの意思を越える機能だけを `--limitbreak`（または `RUSTSCRAPLING_LIMITBREAK=1`）の後ろに置いています。robots.txt を無視する `speed` プロファイルと、チャレンジを検出したときだけ外部の解決手段を呼ぶ challenge hook の2つです（D-062）。
 - **互換の範囲。** 本家の 7 項目は意図して未対応です（IPython ベースの shell の内部や Scrapy 連携など）。理由は [docs/compat/EVIDENCE.md](compat/EVIDENCE.md) にあります。挙動の違いは [docs/COMPAT.md](COMPAT.md) にあります。ボット対策を越えられるかはサイト次第で、保証はしません。
 
 ## 導入
