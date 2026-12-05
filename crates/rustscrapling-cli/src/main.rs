@@ -995,6 +995,13 @@ fn run() -> Result<(), String> {
                         .collect::<serde_json::Map<_, _>>()
                         .into();
                 }
+                let bandit_arms = store.contextual_domain_summaries(
+                    &rustscrapling_fetch::learning::RewardConfig::default(),
+                )?;
+                if !bandit_arms.is_empty() {
+                    report["bandit_arms"] = serde_json::to_value(&bandit_arms)
+                        .map_err(|e| format!("serializing bandit arm summaries: {e}"))?;
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report)

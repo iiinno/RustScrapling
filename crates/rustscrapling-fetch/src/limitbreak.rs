@@ -775,6 +775,7 @@ pub struct LimitBreakRuntime {
     registry: PluginRegistry,
     proxies: Vec<String>,
     rotator: WeightedProxyRotator,
+    sticky_router: crate::sticky_proxy::StickyProxyRouter,
 }
 
 impl LimitBreakRuntime {
@@ -829,6 +830,7 @@ impl LimitBreakRuntime {
         }
         let playbooks = PlaybookIndex::build(registry.playbooks.clone())?;
         let rotator = WeightedProxyRotator::open(config.proxy_state_path)?;
+        let sticky_router = crate::sticky_proxy::StickyProxyRouter::from_env();
 
         Ok(Self {
             limitbreak: config.limitbreak,
@@ -839,7 +841,19 @@ impl LimitBreakRuntime {
             registry,
             proxies: config.proxies,
             rotator,
+            sticky_router,
         })
+    }
+
+    /// Override the on-demand sticky residential proxy router (#69).
+    pub fn with_sticky_router(mut self, router: crate::sticky_proxy::StickyProxyRouter) -> Self {
+        self.sticky_router = router;
+        self
+    }
+
+    /// Two-class `Direct` vs `StickyResidential` proxy router (#69).
+    pub fn sticky_router(&self) -> &crate::sticky_proxy::StickyProxyRouter {
+        &self.sticky_router
     }
 
     /// Whether LimitBreak itself (speed profile, challenge hooks) is on.

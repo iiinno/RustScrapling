@@ -322,11 +322,42 @@ impl Fetcher {
             return self.send_direct_http(req).await;
         };
         let opts = self.http.options();
-        if lb.proxies().is_empty()
-            || opts.direct
-            || opts.block_internal_destinations
-            || opts.proxy.is_some()
-        {
+        if opts.direct || opts.block_internal_destinations || opts.proxy.is_some() {
+            return self.send_direct_http(req).await;
+        }
+        // Two-class on-demand sticky residential escalation (#69): normal hosts
+        // stay Direct; only WAF refusals (403/429/challenge) pin a host to a
+        // residential proxy preserving clearance egress affinity.
+        if lb.proxies().is_empty() && lb.sticky_router().is_configured() {
+            let host = domain(&req.url).unwrap_or_default();
+            if let (ProxyClass::StickyResidential, Some(proxy)) =
+                lb.sticky_router().resolve_for_host(&host)
+            {
+                let client = self.http_client_for_proxy(&proxy)?;
+                let resp = client
+                    .request(req.clone())
+                    .await
+                    .map_err(FetchError::from)?;
+                return Ok(FetchResponse::from(resp));
+            }
+            let direct_resp = self.send_direct_http(req).await?;
+            let needs_sticky = matches!(direct_resp.status, 403 | 429)
+                || blocked_page(direct_resp.status, &direct_resp.body)
+                || challenge_detected(&direct_resp.headers, &direct_resp.body);
+            if needs_sticky {
+                if let Some(proxy) = lb
+                    .sticky_router()
+                    .escalate_host(&host, format!("http_{}", direct_resp.status))
+                {
+                    let client = self.http_client_for_proxy(&proxy)?;
+                    if let Ok(resp) = client.request(req.clone()).await {
+                        return Ok(FetchResponse::from(resp));
+                    }
+                }
+            }
+            return Ok(direct_resp);
+        }
+        if lb.proxies().is_empty() {
             return self.send_direct_http(req).await;
         }
         let Some(selection) = lb.select_proxy().map_err(FetchError::from)? else {

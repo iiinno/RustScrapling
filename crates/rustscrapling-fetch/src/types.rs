@@ -244,6 +244,10 @@ pub struct FetchResponse {
     /// Resolved geo-locale fingerprint metadata applied to this fetch (#137).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<FingerprintMetadata>,
+    /// Bounded XHR/fetch JSON payloads captured during browser navigation for
+    /// Dual-Path extraction (#67).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_json: Vec<rustscrapling_extract::CapturedJson>,
 }
 impl FetchResponse {
     /// Construct a [`FetchResponse`] with optional diagnostic/metadata fields
@@ -273,6 +277,7 @@ impl FetchResponse {
             attempt_metadata: AttemptMetadata::default(),
             tier_attempts: Vec::new(),
             fingerprint: None,
+            captured_json: Vec::new(),
         }
     }
 
@@ -333,6 +338,14 @@ impl FetchResponse {
 
     pub fn with_fingerprint(mut self, fingerprint: Option<FingerprintMetadata>) -> Self {
         self.fingerprint = fingerprint;
+        self
+    }
+
+    pub fn with_captured_json(
+        mut self,
+        captured_json: Vec<rustscrapling_extract::CapturedJson>,
+    ) -> Self {
+        self.captured_json = captured_json;
         self
     }
     pub fn blocked(&self) -> bool {

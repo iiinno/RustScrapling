@@ -18,15 +18,20 @@ const MAX_STRUCTURED_BLOB_BYTES: usize = 2 * 1024 * 1024;
 /// as usable fallback prose (and below which a DOM body is treated as thin).
 pub(crate) const ARTICLE_BODY_MIN_CHARS: usize = 120;
 
-/// Opt-in structured data extracted from embedded `<script>` payloads.
+/// Opt-in structured data extracted from embedded `<script>` payloads and
+/// RSS/Atom feeds (#67).
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct StructuredData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nuxt_data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remix_context: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub json_ld: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub feed_items: Vec<crate::dual_path::FeedItem>,
     /// Extracted exclusively from JSON-LD `Article`-family `articleBody`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub article_body: Option<String>,
@@ -36,7 +41,9 @@ impl StructuredData {
     pub fn has_data(&self) -> bool {
         self.next_data.is_some()
             || self.nuxt_data.is_some()
+            || self.remix_context.is_some()
             || !self.json_ld.is_empty()
+            || !self.feed_items.is_empty()
             || self.article_body.is_some()
     }
 }
@@ -93,15 +100,22 @@ pub fn extract_structured(dom: &Dom) -> StructuredData {
             continue;
         }
 
-        if out.nuxt_data.is_none()
+        if (out.nuxt_data.is_none() || out.remix_context.is_none())
             && (script_type.is_empty()
                 || script_type.eq_ignore_ascii_case("text/javascript")
                 || script_type.eq_ignore_ascii_case("application/javascript"))
         {
             let raw = dom.text_content(id);
             if raw.len() <= MAX_STRUCTURED_BLOB_BYTES {
-                if let Some(val) = parse_window_nuxt_json(&raw) {
-                    out.nuxt_data = Some(val);
+                if out.nuxt_data.is_none() {
+                    if let Some(val) = parse_window_assignment_json(&raw, "window.__NUXT__") {
+                        out.nuxt_data = Some(val);
+                    }
+                }
+                if out.remix_context.is_none() {
+                    if let Some(val) = parse_window_assignment_json(&raw, "window.__remixContext") {
+                        out.remix_context = Some(val);
+                    }
                 }
             }
         }
@@ -111,15 +125,28 @@ pub fn extract_structured(dom: &Dom) -> StructuredData {
     out
 }
 
-fn parse_window_nuxt_json(script: &str) -> Option<Value> {
-    let pos = script.find("window.__NUXT__")?;
-    let after = &script[pos + "window.__NUXT__".len()..];
+/// Extract Tier 0 structured payloads including RSS 2.0 / Atom 1.0 feed items
+/// directly from the raw response text and parsed DOM (#67).
+pub fn extract_structured_from_raw(raw: &str, dom: &Dom) -> StructuredData {
+    let mut out = extract_structured(dom);
+    out.feed_items = crate::dual_path::extract_feed_items(raw);
+    out
+}
+
+fn parse_window_assignment_json(script: &str, marker: &str) -> Option<Value> {
+    let pos = script.find(marker)?;
+    let after = &script[pos + marker.len()..];
     let after = after.trim_start().strip_prefix('=')?.trim_start();
     let trimmed = after.trim_end().trim_end_matches(';').trim_end();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
         return None;
     }
-    serde_json::from_str::<Value>(trimmed).ok()
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Some(val);
+    }
+    // Support trailing inline statements after the top-level JSON literal.
+    let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+    de.next().and_then(Result::ok)
 }
 
 fn is_strict_article_type(value: &str) -> bool {
@@ -297,4 +324,34 @@ pub(crate) fn fenced_code_markdown(code: &str, lang: &str) -> String {
     }
     let fence = "`".repeat(max_run.max(2) + 1);
     format!("{fence}{lang}\n{code}\n{fence}")
+}
+
+#[cfg(test)]
+mod remix_and_feed_tests {
+    use super::*;
+    use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
+
+    #[test]
+    fn extracts_remix_context_and_feed_items() {
+        let html = r#"<!doctype html><html><head><script>window.__remixContext = {"url":"/docs","state":{"loaderData":{"root":{"title":"RustScrapling"}}}};window.__other = 1;</script></head><body><p>Hello</p></body></html>"#;
+        let dom = parse_html(html, &Html5Options::default()).unwrap();
+        let data = extract_structured_from_raw(html, &dom);
+        assert!(data.has_data());
+        let remix = data.remix_context.expect("remix_context parsed");
+        assert_eq!(remix["url"], "/docs");
+        assert_eq!(
+            remix["state"]["loaderData"]["root"]["title"],
+            "RustScrapling"
+        );
+        assert!(data.feed_items.is_empty());
+
+        let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title><item><title>Release v0.1.2</title><link>https://example.com/v012</link><description>Static libxml2</description></item></channel></rss>"#;
+        let rss_dom = parse_html(rss, &Html5Options::default()).unwrap();
+        let rss_data = extract_structured_from_raw(rss, &rss_dom);
+        assert_eq!(rss_data.feed_items.len(), 1);
+        assert_eq!(
+            rss_data.feed_items[0].title.as_deref(),
+            Some("Release v0.1.2")
+        );
+    }
 }
