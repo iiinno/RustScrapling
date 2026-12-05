@@ -2,6 +2,10 @@
 //! and a 24-hour per-host success memory. This is a library for the daemon
 //! and CLI, not an HTTP server.
 
+// `FetchError` carries public diagnostic fields from #127, #134, and #147
+// (`final_url`, `attempts`, `retry_after_s`, `deadline`) and now spans 144 bytes.
+#![allow(clippy::result_large_err)]
+
 pub mod clearance;
 mod content;
 pub use content::{
@@ -74,6 +78,48 @@ pub use waf::{
     classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor,
 };
 
+/// Deadline label emitted on timeout errors when browser navigation or
+/// post-load selector wait expires (#147).
+pub const DEADLINE_NAVIGATION: &str = "navigation";
+/// Deadline label emitted on timeout errors when the HTTP tier's share of an
+/// `auto` fetch (or a direct HTTP request) expires (#147).
+pub const DEADLINE_TIER_HTTP: &str = "tier_http";
+/// Deadline label emitted on timeout errors when the overall command/fetch
+/// deadline expires (#147).
+pub const DEADLINE_OVERALL: &str = "overall";
+/// Maximum share of the overall budget given to the HTTP tier in `auto` mode
+/// when a browser fallback is available (#147).
+pub const AUTO_HTTP_TIER_CAP: Duration = Duration::from_secs(15);
+
+/// Compute the HTTP tier's bounded timeout budget in `auto` mode (#147).
+///
+/// When a browser backend is available, HTTP receives at most 1/3 of the
+/// overall budget, capped at [`AUTO_HTTP_TIER_CAP`] (15 s), so a hung HTTP
+/// server cannot consume the entire deadline before the browser tier runs.
+/// When no browser is available, HTTP gets the full overall budget.
+pub fn auto_http_tier_budget(overall: Duration, has_browser: bool) -> Duration {
+    if !has_browser {
+        return overall;
+    }
+    let share = overall / 3;
+    let bounded = share.min(AUTO_HTTP_TIER_CAP);
+    if bounded.is_zero() && !overall.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        bounded
+    }
+}
+
+/// Record of one tier attempt during an acquisition (#147).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TierAttemptTrace {
+    pub tier: FetchTier,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a>;
@@ -92,6 +138,41 @@ pub trait BrowserBackend: Send + Sync {
     fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
         let _ = vendor;
         self.fetch_cloudflare(url, headed)
+    }
+
+    /// Fetch with an explicit remaining budget from the unified overall
+    /// deadline (#147). Backends that do not override this fall back to
+    /// [`Self::fetch`].
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        _timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch(url, headed)
+    }
+
+    /// Fetch a Cloudflare-challenged page with an explicit remaining budget
+    /// from the unified overall deadline (#147).
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        _timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch_cloudflare(url, headed)
+    }
+
+    /// Fetch a WAF-challenged page with an explicit remaining budget from the
+    /// unified overall deadline (#147, #129).
+    fn fetch_waf_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        vendor: WafVendor,
+        _timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch_waf(url, headed, vendor)
     }
 }
 
@@ -210,6 +291,9 @@ pub struct FetchResponse {
     /// Attempt count and rate-limit wait metadata for this response (#134).
     #[serde(default)]
     pub attempt_metadata: AttemptMetadata,
+    /// Ordered trace of tier attempts made to produce this response (#147).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier_attempts: Vec<TierAttemptTrace>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -259,6 +343,7 @@ impl From<HttpResponse> for FetchResponse {
                 rate_limit_waits: 0,
                 rate_limit_wait_ms: 0,
             },
+            tier_attempts: Vec::new(),
         }
     }
 }
@@ -345,6 +430,16 @@ pub struct FetchError {
     pub waf_vendor: Option<WafVendor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
+    /// Which deadline expired on timeout errors: `"navigation"`, `"tier_http"`,
+    /// or `"overall"` (#147).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+}
+impl FetchError {
+    pub fn with_deadline(mut self, deadline: impl Into<String>) -> Self {
+        self.deadline = Some(deadline.into());
+        self
+    }
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -396,6 +491,7 @@ impl From<HttpError> for FetchError {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: (kind == FetchErrorKind::Timeout).then(|| DEADLINE_TIER_HTTP.to_owned()),
         }
     }
 }
@@ -415,6 +511,9 @@ pub struct FetchOptions {
     pub max_rate_limit_retries: u32,
     /// Per-host AIMD concurrency and pacing configuration.
     pub aimd: AimdConfig,
+    /// Overall deadline budget for a single `fetch` call (#147). When `None`,
+    /// defaults to `request_budget` or the underlying `HttpClient`'s configured timeout.
+    pub timeout: Option<Duration>,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -426,6 +525,7 @@ impl Default for FetchOptions {
             request_budget: None,
             max_rate_limit_retries: 3,
             aimd: AimdConfig::default(),
+            timeout: None,
         }
     }
 }
@@ -811,6 +911,13 @@ impl Fetcher {
         self.import_learning(&parsed).await;
         Ok(count)
     }
+    pub(crate) fn overall_budget(&self) -> Duration {
+        self.options
+            .timeout
+            .or(self.options.request_budget)
+            .unwrap_or_else(|| self.http.options().timeout)
+    }
+
     pub async fn fetch(
         &self,
         mut request: HttpRequest,
@@ -835,10 +942,20 @@ impl Fetcher {
         }
 
         if tier != FetchTier::Auto {
-            let outcome = if tier == FetchTier::Http {
-                self.attempt_http_with_warmup(&request, &mut None).await
-            } else {
-                self.attempt(&request, tier, &mut None).await
+            let budget = self.overall_budget();
+            let deadline = tokio::time::Instant::now() + budget;
+            let outcome = match tokio::time::timeout_at(deadline, async {
+                if tier == FetchTier::Http {
+                    self.attempt_http_with_warmup(&request, &mut None).await
+                } else {
+                    self.attempt_within(&request, tier, &mut None, Some(deadline))
+                        .await
+                }
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(overall_timeout_error(budget)),
             };
             return self
                 .maybe_fallback_alternates(&request, &host, outcome, tried_alternate.as_deref())
@@ -948,6 +1065,7 @@ impl Fetcher {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
                 if let Some(alt) = self
                     .try_playbook_alternates(
@@ -1254,6 +1372,7 @@ impl Fetcher {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         }))
     }
 
@@ -1433,6 +1552,7 @@ impl Fetcher {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
             if hop >= MAX_CLIENT_REDIRECT_HOPS {
@@ -1447,6 +1567,7 @@ impl Fetcher {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
             let next_norm = strip_fragment(&next);
@@ -1460,6 +1581,7 @@ impl Fetcher {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
             self.check_client_redirect_target(&next).await?;
@@ -1497,6 +1619,7 @@ impl Fetcher {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         })?;
         let host = raw_host
             .trim_start_matches('[')
@@ -1519,6 +1642,7 @@ impl Fetcher {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         };
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             if !allowed && rustscrapling_http::is_internal_address(ip) {
@@ -1545,6 +1669,7 @@ impl Fetcher {
                         attempts: Vec::new(),
                         waf_vendor: None,
                         retry_after_s: None,
+                        deadline: None,
                     })?
                     .collect()
             };
@@ -1558,6 +1683,7 @@ impl Fetcher {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             });
         }
         if !allowed
@@ -1600,6 +1726,7 @@ impl Fetcher {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         })?
         .map_err(FetchError::from)?;
         let Some(resolution) = resolution else {
@@ -1632,6 +1759,7 @@ impl Fetcher {
                 warnings: Vec::new(),
                 degraded: None,
                 attempt_metadata: response.attempt_metadata,
+                tier_attempts: Vec::new(),
             }));
         }
         Ok(None)
@@ -1679,9 +1807,12 @@ impl Fetcher {
             FetchTier::Headed => &[FetchTier::Headed][..],
             FetchTier::Auto => unreachable!(),
         };
+        let overall_budget = self.overall_budget();
+        let overall_deadline = tokio::time::Instant::now() + overall_budget;
         let mut first_error = None;
         let mut later_errors: Vec<String> = Vec::new();
         let mut attempts: Vec<TierAttempt> = Vec::new();
+        let mut tier_attempts: Vec<TierAttemptTrace> = Vec::new();
         let mut last_url: Option<String> = Some(request.url.clone());
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         let mut last_html: Option<String> = None;
@@ -1695,6 +1826,8 @@ impl Fetcher {
                     &mut later_errors,
                     &mut best_thin,
                     force_hedge,
+                    overall_budget,
+                    overall_deadline,
                 )
                 .await
             {
@@ -1720,22 +1853,67 @@ impl Fetcher {
             {
                 break;
             }
+            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let err = overall_timeout_error(overall_budget);
+                if let Some((_, mut response, tier, ms)) = best_thin {
+                    self.record_outcome(&request.url, tier, true, ms).await;
+                    response.tier_attempts = tier_attempts;
+                    return Ok(response);
+                }
+                return Err(err);
+            }
             let started = Instant::now();
-            let attempt_result = if choice == FetchTier::Http {
-                self.attempt_http_with_warmup(&request, &mut waf_vendor)
-                    .await
+            let tier_result = if choice == FetchTier::Http {
+                let http_budget =
+                    auto_http_tier_budget(overall_budget, self.browser.is_some()).min(remaining);
+                let tier_deadline = tokio::time::Instant::now() + http_budget;
+                match tokio::time::timeout_at(
+                    tier_deadline,
+                    self.attempt_http_with_warmup(&request, &mut waf_vendor),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(FetchError {
+                        kind: FetchErrorKind::Timeout,
+                        message: format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
+                        hint: "increase --timeout".into(),
+                        status: None,
+                        final_url: None,
+                        attempts: Vec::new(),
+                        waf_vendor: None,
+                        retry_after_s: None,
+                        deadline: Some(DEADLINE_TIER_HTTP.to_owned()),
+                    }),
+                }
             } else {
-                self.attempt(&request, choice, &mut waf_vendor).await
+                match tokio::time::timeout_at(
+                    overall_deadline,
+                    self.attempt_within(&request, choice, &mut waf_vendor, Some(overall_deadline)),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(overall_timeout_error(overall_budget)),
+                }
             };
-            match attempt_result {
-                Ok(response) => {
+            match tier_result {
+                Ok(mut response) => {
                     // HEAD carries no body by definition, so a 2xx answer is
                     // usable without a content check.
                     if request.method == "HEAD" {
+                        let ms = started.elapsed().as_millis() as u64;
+                        tier_attempts.push(TierAttemptTrace {
+                            tier: choice,
+                            outcome: "ok".into(),
+                            deadline: None,
+                            elapsed_ms: ms,
+                        });
                         if (200..300).contains(&response.status) {
-                            let ms = started.elapsed().as_millis() as u64;
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
+                        response.tier_attempts = tier_attempts;
                         return Ok(response);
                     }
                     let Some(error) = content_defect(
@@ -1761,6 +1939,12 @@ impl Fetcher {
                                 &response.body,
                             ))
                         {
+                            tier_attempts.push(TierAttemptTrace {
+                                tier: choice,
+                                outcome: "thin".into(),
+                                deadline: None,
+                                elapsed_ms: ms,
+                            });
                             let visible = metrics.map_or(0, |(v, _)| v);
                             if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
                                 best_thin = Some((visible, response, choice, ms));
@@ -1769,10 +1953,17 @@ impl Fetcher {
                         }
                         if thin {
                             let visible = metrics.map_or(0, |(v, _)| v);
-                            if let Some((seen, earlier, tier, earlier_ms)) = best_thin.take() {
+                            if let Some((seen, mut earlier, tier, earlier_ms)) = best_thin.take() {
                                 if seen > visible {
+                                    tier_attempts.push(TierAttemptTrace {
+                                        tier: choice,
+                                        outcome: "thin".into(),
+                                        deadline: None,
+                                        elapsed_ms: ms,
+                                    });
                                     self.record_outcome(&request.url, tier, true, earlier_ms)
                                         .await;
+                                    earlier.tier_attempts = tier_attempts;
                                     return Ok(earlier);
                                 }
                             }
@@ -1783,9 +1974,16 @@ impl Fetcher {
                                     .await;
                             }
                         }
+                        tier_attempts.push(TierAttemptTrace {
+                            tier: choice,
+                            outcome: "ok".into(),
+                            deadline: None,
+                            elapsed_ms: ms,
+                        });
                         if (200..300).contains(&response.status) {
                             self.record_outcome(&request.url, choice, true, ms).await;
                         }
+                        response.tier_attempts = tier_attempts;
                         return Ok(response);
                     };
                     if !response.body.is_empty() {
@@ -1802,12 +2000,15 @@ impl Fetcher {
                     if !(200..300).contains(&response.status)
                         && error.kind != FetchErrorKind::Blocked
                     {
-                        return Ok(best_thin.map_or(response, |(_, thin, ..)| thin));
+                        let mut chosen = best_thin.map_or(response, |(_, thin, ..)| thin);
+                        chosen.tier_attempts = tier_attempts;
+                        return Ok(chosen);
                     }
                     // A refusal stays a failure, but the next tier may still
                     // serve the page. `detect_blocks=false` keeps the old
                     // "return the refusal without escalating" contract.
                     if error.kind == FetchErrorKind::Blocked && !self.options.detect_blocks {
+                        response.tier_attempts = tier_attempts;
                         return Ok(response);
                     }
                     last_url = Some(response.final_url.clone());
@@ -1831,10 +2032,17 @@ impl Fetcher {
                                         tier_tried: tier_name(choice).into(),
                                     });
                                 }
+                                thin.tier_attempts = tier_attempts;
                                 thin
                             })
                             .ok_or(error);
                     }
+                    tier_attempts.push(TierAttemptTrace {
+                        tier: choice,
+                        outcome: error.kind.as_str().into(),
+                        deadline: error.deadline.clone(),
+                        elapsed_ms: ms,
+                    });
                     if best_thin.is_some()
                         && matches!(choice, FetchTier::Browser | FetchTier::Headed)
                     {
@@ -1852,6 +2060,12 @@ impl Fetcher {
                         tier: tier_name(choice).into(),
                         ms,
                         kind: err.kind.as_str().into(),
+                    });
+                    tier_attempts.push(TierAttemptTrace {
+                        tier: choice,
+                        outcome: err.kind.as_str().into(),
+                        deadline: err.deadline.clone(),
+                        elapsed_ms: ms,
                     });
                     if !escalatable(&err, self.options.detect_blocks) {
                         if let Ok(host) = domain(&request.url) {
@@ -1882,6 +2096,7 @@ impl Fetcher {
                                         tier_tried: tier_name(choice).into(),
                                     });
                                 }
+                                thin.tier_attempts = tier_attempts;
                                 thin
                             })
                             .ok_or(err);
@@ -1923,6 +2138,7 @@ impl Fetcher {
                 });
             }
             self.record_outcome(&request.url, tier, true, ms).await;
+            response.tier_attempts = tier_attempts;
             return Ok(response);
         }
         if let Some(error) = first_error.as_mut() {
@@ -1943,6 +2159,7 @@ impl Fetcher {
             attempts,
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         });
         if let Ok(host) = domain(&request.url) {
             if let Some(alt) = self
@@ -2040,15 +2257,25 @@ impl Fetcher {
         Some(outcome)
     }
 
-    /// One tier's attempt. `waf_vendor` carries what earlier tiers saw: when
-    /// set, the browser is asked through [`BrowserBackend::fetch_waf`]; when
-    /// this tier's own answer matches a WAF vendor, it is set for the tiers
-    /// after it.
     async fn attempt(
         &self,
         req: &HttpRequest,
         tier: FetchTier,
         waf_vendor: &mut Option<WafVendor>,
+    ) -> Result<FetchResponse, FetchError> {
+        self.attempt_within(req, tier, waf_vendor, None).await
+    }
+
+    /// One tier's attempt. `waf_vendor` carries what earlier tiers saw: when
+    /// set, the browser is asked through [`BrowserBackend::fetch_waf`]; when
+    /// this tier's own answer matches a WAF vendor, it is set for the tiers
+    /// after it.
+    async fn attempt_within(
+        &self,
+        req: &HttpRequest,
+        tier: FetchTier,
+        waf_vendor: &mut Option<WafVendor>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
             FetchTier::Http => self.http_request_following_client_redirects(req).await,
@@ -2063,6 +2290,7 @@ impl Fetcher {
                         attempts: Vec::new(),
                         waf_vendor: None,
                         retry_after_s: None,
+                        deadline: None,
                     });
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
@@ -2074,13 +2302,29 @@ impl Fetcher {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
+                let remaining =
+                    deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+                let effective_timeout = match (remaining, self.options.browser_timeout) {
+                    (Some(r), Some(bt)) => Some(r.min(bt)),
+                    (Some(r), None) => Some(r),
+                    (None, Some(bt)) => Some(bt),
+                    (None, None) => None,
+                };
                 let browser_fut = async {
-                    if let Some(vendor) = *waf_vendor {
-                        browser.fetch_waf(&req.url, headed, vendor).await
-                    } else {
-                        browser.fetch(&req.url, headed).await
+                    match (effective_timeout, *waf_vendor) {
+                        (Some(timeout), Some(vendor)) => {
+                            browser
+                                .fetch_waf_with_timeout(&req.url, headed, vendor, timeout)
+                                .await
+                        }
+                        (Some(timeout), None) => {
+                            browser.fetch_with_timeout(&req.url, headed, timeout).await
+                        }
+                        (None, Some(vendor)) => browser.fetch_waf(&req.url, headed, vendor).await,
+                        (None, None) => browser.fetch(&req.url, headed).await,
                     }
                 };
                 let fetched = if let Some(budget) = self.options.browser_timeout {
@@ -2098,6 +2342,7 @@ impl Fetcher {
                             attempts: Vec::new(),
                             waf_vendor: None,
                             retry_after_s: None,
+                            deadline: Some(DEADLINE_NAVIGATION.to_owned()),
                         })?
                 } else {
                     browser_fut.await
@@ -2179,6 +2424,20 @@ fn tier_name(tier: FetchTier) -> &'static str {
         FetchTier::Http => "http",
         FetchTier::Browser => "browser",
         FetchTier::Headed => "headed",
+    }
+}
+
+pub(crate) fn overall_timeout_error(budget: Duration) -> FetchError {
+    FetchError {
+        kind: FetchErrorKind::Timeout,
+        message: format!("fetch did not finish within {}ms", budget.as_millis()),
+        hint: "increase --timeout".into(),
+        status: None,
+        final_url: None,
+        attempts: Vec::new(),
+        waf_vendor: None,
+        retry_after_s: None,
+        deadline: Some(DEADLINE_OVERALL.to_owned()),
     }
 }
 
@@ -2268,6 +2527,7 @@ fn rate_limited_error(
         attempts: Vec::new(),
         waf_vendor: None,
         retry_after_s,
+        deadline: None,
     }
 }
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
@@ -2535,11 +2795,25 @@ impl BrowserLadder {
         url: &str,
         headed: bool,
         vendor: WafVendor,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
-        match self.secondary.fetch_waf(url, headed, vendor).await {
-            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => {
-                self.primary.fetch(url, headed).await
+        let secondary_res = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary
+                    .fetch_waf_with_timeout(url, headed, vendor, rem)
+                    .await
             }
+            None => self.secondary.fetch_waf(url, headed, vendor).await,
+        };
+        match secondary_res {
+            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => match deadline {
+                Some(d) => {
+                    let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                    self.primary.fetch_with_timeout(url, headed, rem).await
+                }
+                None => self.primary.fetch(url, headed).await,
+            },
             Ok(mut page) => {
                 // The configured default browser did not produce this page.
                 let note = self.switch_note(FallbackReason::Blocked, None);
@@ -2547,6 +2821,97 @@ impl BrowserLadder {
                 Ok(page)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_ladder(
+        &self,
+        url: &str,
+        headed: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<FetchResponse, FetchError> {
+        if let Some(vendor) = self.known_waf(url) {
+            return self.fetch_on_secondary(url, headed, vendor, deadline).await;
+        }
+        let primary = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.primary.fetch_with_timeout(url, headed, rem).await
+            }
+            None => self.primary.fetch(url, headed).await,
+        };
+        let (reason, detected_waf) = match &primary {
+            Ok(response) => match ladder_defect(response) {
+                Some((reason, vendor)) => (reason, vendor),
+                None => return primary,
+            },
+            Err(error) => match ladder_error_reason(error) {
+                Some(reason) => (reason, error.waf_vendor),
+                None => return primary,
+            },
+        };
+        if let Some(vendor) = detected_waf {
+            if reason == FallbackReason::Blocked {
+                self.remember_waf(url, vendor);
+            }
+        }
+        let primary_status = match &primary {
+            Ok(response) => response.status.into(),
+            Err(error) => error.status,
+        };
+        let secondary = match (deadline, detected_waf) {
+            (Some(d), Some(vendor)) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary
+                    .fetch_waf_with_timeout(url, headed, vendor, rem)
+                    .await
+            }
+            (Some(d), None) => {
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                self.secondary.fetch_with_timeout(url, headed, rem).await
+            }
+            (None, Some(vendor)) => self.secondary.fetch_waf(url, headed, vendor).await,
+            (None, None) => self.secondary.fetch(url, headed).await,
+        };
+        let note = self.switch_note(reason, primary_status);
+        match (primary, secondary) {
+            // Both answered: keep the fallback when it is usable or simply
+            // carries more of the document than the challenged page did.
+            (Ok(primary), Ok(mut page)) => {
+                let improved = ladder_page_improves(
+                    (page.status, &page.body),
+                    (primary.status, &primary.body),
+                );
+                if !improved {
+                    return Ok(primary);
+                }
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            // The fallback failed: the primary's answer is still better
+            // than an error, and it keeps its challenge status for callers.
+            (Ok(primary), Err(_)) => Ok(primary),
+            // Only the fallback answered: return its page, marked.
+            (Err(_), Ok(mut page)) => {
+                page.protocol = Some(note.render(page.protocol.as_deref()));
+                Ok(page)
+            }
+            // Neither engine produced a page: report the fallback's typed
+            // error, naming the primary failure so the log is not silent.
+            (Err(primary_error), Err(mut error)) => {
+                let described = self.describe_primary(reason);
+                error.message = format!(
+                    "{} [{}; primary: {}]",
+                    error.message, described, primary_error.message
+                );
+                if error.status.is_none() {
+                    error.status = primary_error.status;
+                }
+                if error.waf_vendor.is_none() {
+                    error.waf_vendor = primary_error.waf_vendor;
+                }
+                Err(error)
+            }
         }
     }
 
@@ -2573,82 +2938,50 @@ impl BrowserBackend for BrowserLadder {
         self.fetch_waf(url, headed, WafVendor::Cloudflare)
     }
 
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        self.fetch_waf_with_timeout(url, headed, WafVendor::Cloudflare, timeout)
+    }
+
     fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
         Box::pin(async move {
             self.remember_waf(url, vendor);
-            self.fetch_on_secondary(url, headed, vendor).await
+            self.fetch_on_secondary(url, headed, vendor, None).await
+        })
+    }
+
+    fn fetch_waf_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        vendor: WafVendor,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.remember_waf(url, vendor);
+            let deadline = tokio::time::Instant::now() + timeout;
+            self.fetch_on_secondary(url, headed, vendor, Some(deadline))
+                .await
         })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_ladder(url, headed, None).await })
+    }
+
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: Duration,
+    ) -> BrowserFuture<'a> {
         Box::pin(async move {
-            if let Some(vendor) = self.known_waf(url) {
-                return self.fetch_on_secondary(url, headed, vendor).await;
-            }
-            let primary = self.primary.fetch(url, headed).await;
-            let (reason, detected_waf) = match &primary {
-                Ok(response) => match ladder_defect(response) {
-                    Some((reason, vendor)) => (reason, vendor),
-                    None => return primary,
-                },
-                Err(error) => match ladder_error_reason(error) {
-                    Some(reason) => (reason, error.waf_vendor),
-                    None => return primary,
-                },
-            };
-            if let Some(vendor) = detected_waf {
-                if reason == FallbackReason::Blocked {
-                    self.remember_waf(url, vendor);
-                }
-            }
-            let primary_status = match &primary {
-                Ok(response) => response.status.into(),
-                Err(error) => error.status,
-            };
-            let secondary = match detected_waf {
-                Some(vendor) => self.secondary.fetch_waf(url, headed, vendor).await,
-                None => self.secondary.fetch(url, headed).await,
-            };
-            let note = self.switch_note(reason, primary_status);
-            match (primary, secondary) {
-                // Both answered: keep the fallback when it is usable or simply
-                // carries more of the document than the challenged page did.
-                (Ok(primary), Ok(mut page)) => {
-                    let improved = ladder_page_improves(
-                        (page.status, &page.body),
-                        (primary.status, &primary.body),
-                    );
-                    if !improved {
-                        return Ok(primary);
-                    }
-                    page.protocol = Some(note.render(page.protocol.as_deref()));
-                    Ok(page)
-                }
-                // The fallback failed: the primary's answer is still better
-                // than an error, and it keeps its challenge status for callers.
-                (Ok(primary), Err(_)) => Ok(primary),
-                // Only the fallback answered: return its page, marked.
-                (Err(_), Ok(mut page)) => {
-                    page.protocol = Some(note.render(page.protocol.as_deref()));
-                    Ok(page)
-                }
-                // Neither engine produced a page: report the fallback's typed
-                // error, naming the primary failure so the log is not silent.
-                (Err(primary_error), Err(mut error)) => {
-                    let described = self.describe_primary(reason);
-                    error.message = format!(
-                        "{} [{}; primary: {}]",
-                        error.message, described, primary_error.message
-                    );
-                    if error.status.is_none() {
-                        error.status = primary_error.status;
-                    }
-                    if error.waf_vendor.is_none() {
-                        error.waf_vendor = primary_error.waf_vendor;
-                    }
-                    Err(error)
-                }
-            }
+            let deadline = tokio::time::Instant::now() + timeout;
+            self.fetch_ladder(url, headed, Some(deadline)).await
         })
     }
 }
@@ -2733,6 +3066,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         attempts: Vec::new(),
         waf_vendor: None,
         retry_after_s: None,
+        deadline: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(FetchError {
@@ -2744,6 +3078,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         });
     }
     parsed
@@ -2758,6 +3093,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         })
 }
 
@@ -2992,6 +3328,7 @@ mod tests {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
                 })
             })
         }
@@ -3030,6 +3367,7 @@ mod tests {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
                 })
             })
         }
@@ -3056,6 +3394,7 @@ mod tests {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         }
     }
     #[test]
@@ -3075,6 +3414,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: None,
             attempt_metadata: AttemptMetadata::default(),
+            tier_attempts: Vec::new(),
         };
         assert_eq!(
             content_defect(
@@ -3106,6 +3446,7 @@ mod tests {
             warnings: Vec::new(),
             degraded: None,
             attempt_metadata: AttemptMetadata::default(),
+            tier_attempts: Vec::new(),
         };
         assert!(response.success());
     }
@@ -3465,6 +3806,7 @@ mod tests {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 })
             })
         }
@@ -3486,6 +3828,7 @@ mod tests {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
                 })
             })
         }
@@ -3661,6 +4004,7 @@ mod tests {
             attempts: Vec::new(),
             waf_vendor: Some(WafVendor::Cloudflare),
             retry_after_s: None,
+            deadline: None,
         }));
         let chrome = Arc::new(Routes {
             plain: Arc::new(Mutex::new(0)),
@@ -3697,6 +4041,7 @@ mod tests {
             attempts: Vec::new(),
             waf_vendor: Some(WafVendor::Google),
             retry_after_s: None,
+            deadline: None,
         }));
         let chrome = Arc::new(Routes {
             plain: Arc::new(Mutex::new(0)),

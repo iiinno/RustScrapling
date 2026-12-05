@@ -2541,29 +2541,48 @@ async fn fetch_on_page(
     if disable_resources {
         page.set_resources_disabled(true).await?;
     }
+    let total_timeout =
+        Duration::try_from_secs_f64(timeout_ms / 1000.0).unwrap_or(Duration::from_secs(30));
+    let deadline = tokio::time::Instant::now()
+        .checked_add(total_timeout)
+        .unwrap_or_else(tokio::time::Instant::now);
+    let remaining_budget = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let outcome = async {
-        page.navigate_with_referrer(
-            url,
-            Duration::try_from_secs_f64(timeout_ms / 1000.0).unwrap_or(Duration::from_secs(30)),
-            referrer.as_deref(),
-        )
-        .await?;
+        let nav_budget = remaining_budget();
+        if nav_budget.is_zero() {
+            return Err(BackendError::new("timeout", "navigation deadline exceeded"));
+        }
+        page.navigate_with_referrer(url, nav_budget, referrer.as_deref())
+            .await?;
         // Upstream: the stability waits are best effort ("continue if the wait
         // fails"). `_wait_for_page_stability` runs once after `page.goto`, then
         // again after the Cloudflare solver.
         if opt_bool(args, "network_idle", false)? {
-            best_effort_network_idle(page, timeout_ms).await;
+            let idle_ms = remaining_budget().as_secs_f64() * 1000.0;
+            if idle_ms > 0.0 {
+                best_effort_network_idle(page, idle_ms).await;
+            }
         }
         // Upstream `StealthySession.fetch` solves before `page_action` and
         // `wait_selector`, so a caller's selector is waited for on the settled
         // page, not on the interstitial the solver is about to clear.
         if solves_cloudflare {
+            let solve_ms = remaining_budget().as_secs_f64() * 1000.0;
+            if solve_ms <= 0.0 {
+                return Err(BackendError::new(
+                    "timeout",
+                    "cloudflare solve deadline exceeded",
+                ));
+            }
             // The single `_cloudflare_solver` port, shared with the CLI's
             // browser tier; its `BrowserError::Blocked` becomes `blocked` here.
-            rustscrapling_browser::solve_cloudflare(page, timeout_ms).await?;
+            rustscrapling_browser::solve_cloudflare(page, solve_ms).await?;
             // "Make sure the page is fully loaded after the captcha".
             if opt_bool(args, "network_idle", false)? {
-                best_effort_network_idle(page, timeout_ms).await;
+                let idle_ms = remaining_budget().as_secs_f64() * 1000.0;
+                if idle_ms > 0.0 {
+                    best_effort_network_idle(page, idle_ms).await;
+                }
             }
         }
         if let Some(selector) = opt_str(args, "wait_selector")? {
@@ -2579,20 +2598,26 @@ async fn fetch_on_page(
                     ))
                 }
             };
-            let _ = page
-                .run_actions(
-                    &[BrowserAction::WaitElement {
-                        target: format!("{selector} >> nth=0"),
-                        state,
-                        timeout_ms,
-                    }],
-                    false,
-                )
-                .await;
+            let selector_ms = remaining_budget().as_secs_f64() * 1000.0;
+            if selector_ms > 0.0 {
+                let _ = page
+                    .run_actions(
+                        &[BrowserAction::WaitElement {
+                            target: format!("{selector} >> nth=0"),
+                            state,
+                            timeout_ms: selector_ms,
+                        }],
+                        false,
+                    )
+                    .await;
+            }
         }
         let wait = number(args, "wait", 0.0)?;
         if wait > 0.0 {
-            sleep(Duration::from_millis(wait as u64)).await;
+            let rem = remaining_budget();
+            if !rem.is_zero() {
+                sleep(Duration::from_millis(wait as u64).min(rem)).await;
+            }
         }
         // Upstream returns page.content() (no shadow DOM) unless
         // `pierce_shadow`, which serializes open shadow roots as

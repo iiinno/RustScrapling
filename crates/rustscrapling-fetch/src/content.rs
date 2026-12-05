@@ -102,6 +102,7 @@ impl<'a> ContentInput<'a> {
             attempts: Vec::new(),
             waf_vendor: None,
             retry_after_s: None,
+            deadline: None,
         }
     }
 
@@ -280,6 +281,7 @@ impl<'a> ContentInput<'a> {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s,
+                deadline: None,
             });
         }
         if blocked_page(self.status, self.body) {
@@ -375,6 +377,7 @@ impl<'a> ContentInput<'a> {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
             let page = extract(
@@ -442,6 +445,7 @@ impl<'a> ContentInput<'a> {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             },
             PdfError::ImageOnly { page_count } => FetchError {
                 kind: FetchErrorKind::PdfImageOnly,
@@ -454,6 +458,7 @@ impl<'a> ContentInput<'a> {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             },
             PdfError::TooLarge { size, max_bytes } => FetchError {
                 kind: FetchErrorKind::BodyTooLarge,
@@ -466,6 +471,7 @@ impl<'a> ContentInput<'a> {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             },
             PdfError::Invalid(reason) => FetchError {
                 kind: FetchErrorKind::UnsupportedContent,
@@ -476,6 +482,7 @@ impl<'a> ContentInput<'a> {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             },
         }
     }
@@ -497,6 +504,7 @@ impl<'a> ContentInput<'a> {
             attempts: Vec::new(),
             waf_vendor: Some(vendor),
             retry_after_s: None,
+            deadline: None,
         })
     }
 }

@@ -237,8 +237,6 @@ impl PageWait {
 /// Network-idle budget: polling or analytics can keep a page busy forever,
 /// so the wait gives up and the page is read as it is.
 const NETWORK_IDLE_WAIT_MS: f64 = 8_000.0;
-/// Upstream `wait_selector` uses the page timeout (30 s by default).
-const WAIT_SELECTOR_TIMEOUT_MS: f64 = 30_000.0;
 /// A page whose main region has fewer visible characters than this after the
 /// load is still rendering (a JavaScript shell); it is given time to render
 /// unasked (#38).
@@ -390,22 +388,30 @@ pub struct BrowserClient {
 /// reports every request, so the wait also ends once the page has been still
 /// for [`SOLVED_PAGE_QUIET`]. Obscura reports idle before an app's data
 /// request lands (D-048), so its pages keep the full wait.
+fn remaining_until(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
+}
+
 async fn wait_after_load(
     page: &BrowserPage,
     wait: &PageWait,
     after_solve: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<(), BrowserError> {
     if wait.network_idle {
         // Best effort, as upstream: a page that never goes idle is still read.
-        let _ = page
-            .run_actions(
-                &[BrowserAction::WaitLoad {
-                    state: LoadState::NetworkIdle,
-                    timeout_ms: NETWORK_IDLE_WAIT_MS,
-                }],
-                false,
-            )
-            .await;
+        let remaining_ms = remaining_until(deadline).as_secs_f64() * 1000.0;
+        if remaining_ms > 0.0 {
+            let _ = page
+                .run_actions(
+                    &[BrowserAction::WaitLoad {
+                        state: LoadState::NetworkIdle,
+                        timeout_ms: NETWORK_IDLE_WAIT_MS.min(remaining_ms),
+                    }],
+                    false,
+                )
+                .await;
+        }
     } else if !wait.is_requested() {
         let initial_text = main_text(page).await;
         let is_interstitial = if after_solve {
@@ -420,7 +426,9 @@ async fn wait_after_load(
             // Wait for the content itself rather than for the network: Obscura
             // reports idle before an app's data request lands, and a page's
             // navigation text alone made the whole body look rendered (note.com).
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTENT_WAIT_MS);
+            let content_deadline = (tokio::time::Instant::now()
+                + Duration::from_millis(CONTENT_WAIT_MS))
+            .min(deadline);
             let mut stillness = if after_solve {
                 Some(Stillness::new(page, initial_text).await)
             } else {
@@ -431,8 +439,8 @@ async fn wait_after_load(
             } else {
                 CONTENT_POLL
             };
-            while tokio::time::Instant::now() < deadline {
-                sleep(poll).await;
+            while tokio::time::Instant::now() < content_deadline {
+                sleep(poll.min(remaining_until(content_deadline))).await;
                 if after_solve && page.is_main_navigating() {
                     if let Some(stillness) = stillness.as_mut() {
                         stillness.mark_active();
@@ -452,11 +460,17 @@ async fn wait_after_load(
         }
     }
     if let Some(selector) = &wait.wait_selector {
+        let remaining = remaining_until(deadline);
+        if remaining.is_zero() {
+            return Err(BrowserError::Timeout(format!(
+                "waiting for selector `{selector}`: deadline exceeded"
+            )));
+        }
         page.run_actions(
             &[BrowserAction::WaitElement {
                 target: selector.clone(),
                 state: ElementState::Visible,
-                timeout_ms: WAIT_SELECTOR_TIMEOUT_MS,
+                timeout_ms: remaining.as_secs_f64() * 1000.0,
             }],
             false,
         )
@@ -466,7 +480,10 @@ async fn wait_after_load(
         })?;
     }
     if let Some(milliseconds) = wait.wait_ms.filter(|&ms| ms > 0) {
-        sleep(Duration::from_millis(milliseconds)).await;
+        let remaining = remaining_until(deadline);
+        if !remaining.is_zero() {
+            sleep(Duration::from_millis(milliseconds).min(remaining)).await;
+        }
     }
     Ok(())
 }
@@ -1178,18 +1195,31 @@ impl BrowserClient {
         }
         tab.set_max_recorded_requests(options.max_recorded_requests)
             .await?;
+        let overall_deadline = tokio::time::Instant::now()
+            .checked_add(options.navigation_timeout)
+            .ok_or_else(|| BrowserError::InvalidArgument("navigation timeout too large".into()))?;
         tab.navigate_with_options(
             url,
-            options.navigation_timeout,
+            remaining_until(overall_deadline),
             options.referrer.as_deref(),
             solve_waf.is_none(),
         )
         .await?;
         let mut solved = false;
         if let Some((vendor, strategy, timeout_ms)) = solve_waf {
-            solved = waf::solve_waf_challenge(tab, vendor, strategy, timeout_ms).await?;
+            let remaining = remaining_until(overall_deadline);
+            if remaining.is_zero() {
+                return Err(BrowserError::Timeout("waf solve: deadline exceeded".into()));
+            }
+            let remaining_ms = remaining.as_secs_f64() * 1000.0;
+            let solve_budget_ms = if timeout_ms > 0.0 && timeout_ms.is_finite() {
+                timeout_ms.min(remaining_ms)
+            } else {
+                remaining_ms
+            };
+            solved = waf::solve_waf_challenge(tab, vendor, strategy, solve_budget_ms).await?;
         }
-        wait_after_load(tab, &options.wait, solved).await?;
+        wait_after_load(tab, &options.wait, solved, overall_deadline).await?;
         let actions = if options.pre_extract.enabled {
             pre_extract::run_pre_extract(tab, &options.pre_extract).await
         } else {
@@ -4247,14 +4277,24 @@ mod solved_page_wait_tests {
         let base = serve().await;
         let (client, page) = chrome_page(&format!("{base}/still")).await;
         let started = tokio::time::Instant::now();
-        wait_after_load(&page, &PageWait::default(), true)
-            .await
-            .unwrap();
+        wait_after_load(
+            &page,
+            &PageWait::default(),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         let after_solve = started.elapsed();
         let started = tokio::time::Instant::now();
-        wait_after_load(&page, &PageWait::default(), false)
-            .await
-            .unwrap();
+        wait_after_load(
+            &page,
+            &PageWait::default(),
+            false,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         let without_solve = started.elapsed();
         client.shutdown().await.unwrap();
         assert!(
@@ -4272,9 +4312,14 @@ mod solved_page_wait_tests {
     async fn a_request_in_flight_after_a_solve_is_still_waited_for() {
         let base = serve().await;
         let (client, page) = chrome_page(&format!("{base}/slow")).await;
-        wait_after_load(&page, &PageWait::default(), true)
-            .await
-            .unwrap();
+        wait_after_load(
+            &page,
+            &PageWait::default(),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         let body = page.source().await.unwrap();
         client.shutdown().await.unwrap();
         assert!(body.contains("Rendered after the load"), "{body}");

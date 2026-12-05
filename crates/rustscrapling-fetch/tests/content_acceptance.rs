@@ -147,6 +147,7 @@ impl BrowserBackend for Browser {
                 warnings: Vec::new(),
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                tier_attempts: Vec::new(),
             })
         })
     }
@@ -340,6 +341,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         warnings: Vec::new(),
         degraded: None,
         attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+        tier_attempts: Vec::new(),
     };
     assert!(!response.success());
     let (text, _) = response.text();
@@ -388,6 +390,7 @@ impl BrowserBackend for FailingBrowser {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             })
         })
     }
@@ -604,6 +607,7 @@ impl BrowserBackend for HeadedRecorder {
                 attempts: Vec::new(),
                 waf_vendor: None,
                 retry_after_s: None,
+                deadline: None,
             })
         })
     }

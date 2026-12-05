@@ -164,6 +164,7 @@ impl BrowserBackend for Chrome {
                 warnings: Vec::new(),
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                tier_attempts: Vec::new(),
             })
         })
     }
@@ -457,6 +458,7 @@ impl BrowserBackend for MultiWafBrowser {
                 warnings: Vec::new(),
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                tier_attempts: Vec::new(),
             })
         })
     }

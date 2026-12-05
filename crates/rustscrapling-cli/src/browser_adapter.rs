@@ -1,6 +1,8 @@
 //! Bridges the low-level CDP browser to the shared tiered fetch policy.
 //! The default browser Page/FrameManager abstraction is never instantiated.
 
+#![allow(clippy::result_large_err)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -507,7 +509,7 @@ impl CdpBackend {
             let guard = backend.headless[0].lock().await;
             if let Ok(mut guard) = backend.ensure_browser(guard, false).await {
                 if let Some(client) = guard.client.as_ref() {
-                    let options = backend.get_options(false);
+                    let options = backend.get_options(false, DEFAULT_NAVIGATION_TIMEOUT);
                     let _ = client
                         .prepare_default_page(options.capture_network, options.settings.as_ref())
                         .await;
@@ -744,6 +746,7 @@ impl CdpBackend {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 },
                 e => FetchError {
                     // An engine that cannot start is the one failure the ladder
@@ -899,6 +902,7 @@ fn public_only_refusal(detail: &str) -> FetchError {
         attempts: Vec::new(),
         waf_vendor: None,
         retry_after_s: None,
+        deadline: None,
     }
 }
 
@@ -913,18 +917,27 @@ fn failed(message: &str) -> FetchError {
         attempts: Vec::new(),
         waf_vendor: None,
         retry_after_s: None,
+        deadline: None,
     }
 }
 
 impl CdpBackend {
-    /// Upstream StealthyFetcher defaults: Google referrer, 30 s navigation,
-    /// and — for browsers launched here (not attached via CDP) — the
-    /// headless UA fix and a 1920x1080 viewport.
-    fn get_options(&self, headed: bool) -> BrowserGetOptions {
-        self.get_options_for_url(None, headed)
+    /// Build CDP fetch options using the caller's remaining deadline budget
+    /// (#147), instead of a hardcoded 30 s cap.
+    fn get_options(
+        &self,
+        headed: bool,
+        navigation_timeout: std::time::Duration,
+    ) -> BrowserGetOptions {
+        self.get_options_for_url(None, headed, navigation_timeout)
     }
 
-    fn get_options_for_url(&self, url: Option<&str>, headed: bool) -> BrowserGetOptions {
+    fn get_options_for_url(
+        &self,
+        url: Option<&str>,
+        headed: bool,
+        navigation_timeout: std::time::Duration,
+    ) -> BrowserGetOptions {
         let settings = match self.source {
             BrowserSource::Endpoint(_) => None,
             BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
@@ -963,7 +976,7 @@ impl CdpBackend {
             }
         }
         BrowserGetOptions {
-            navigation_timeout: std::time::Duration::from_secs(30),
+            navigation_timeout,
             capture_network: true,
             capture_network_bodies: false,
             settings,
@@ -974,18 +987,18 @@ impl CdpBackend {
             pre_extract,
         }
     }
-}
 
-impl CdpBackend {
     async fn fetch_with_waf(
         &self,
         url: &str,
         headed: bool,
         waf_vendor: Option<WafVendor>,
+        timeout: std::time::Duration,
     ) -> Result<FetchResponse, FetchError> {
         let browser = self.lease(headed).await?;
         let client = browser.as_ref().expect("initialized browser");
-        let options = self.get_options_for_url(Some(url), headed);
+        let options = self.get_options_for_url(Some(url), headed, timeout);
+        let solve_budget_ms = (timeout.as_secs_f64() * 1000.0).max(1.0);
         let fetched = match self.source {
             // Obscura cannot clear WAF challenges; its page goes back as it is,
             // and the ladder routes WAF challenges to Chrome.
@@ -995,15 +1008,15 @@ impl CdpBackend {
             BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => match waf_vendor {
                 Some(vendor) => {
                     let (browser_vendor, strategy) = browser_waf_config(vendor);
-                    let timeout_ms = (strategy.challenge_settle_timeout_ms as f64)
-                        .min(CLOUDFLARE_SOLVE_TIMEOUT_MS);
+                    let timeout_ms =
+                        (strategy.challenge_settle_timeout_ms as f64).min(solve_budget_ms);
                     client
                         .get_solving_waf(url, options, browser_vendor, strategy, timeout_ms)
                         .await
                 }
                 None => {
                     client
-                        .get_solving_cloudflare(url, options, CLOUDFLARE_SOLVE_TIMEOUT_MS)
+                        .get_solving_cloudflare(url, options, solve_budget_ms)
                         .await
                 }
             },
@@ -1045,6 +1058,7 @@ impl CdpBackend {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
         };
@@ -1069,6 +1083,7 @@ impl CdpBackend {
                     attempts: Vec::new(),
                     waf_vendor: Some(still_waf),
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
         }
@@ -1119,6 +1134,7 @@ impl CdpBackend {
                     attempts: Vec::new(),
                     waf_vendor: None,
                     retry_after_s: None,
+                    deadline: None,
                 });
             }
         }
@@ -1130,6 +1146,7 @@ impl CdpBackend {
             warnings: Vec::new(),
             degraded: None,
             attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+            tier_attempts: Vec::new(),
             status,
             final_url: response.final_url,
             headers: headers_vec,
@@ -1160,6 +1177,60 @@ impl CdpBackend {
     }
 }
 
+impl BrowserBackend for CdpBackend {
+    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.fetch_with_waf(url, headed, None, DEFAULT_NAVIGATION_TIMEOUT)
+                .await
+        })
+    }
+
+    fn fetch_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move { self.fetch_with_waf(url, headed, None, timeout).await })
+    }
+
+    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        self.fetch_waf(url, headed, WafVendor::Cloudflare)
+    }
+
+    fn fetch_cloudflare_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.fetch_with_waf(url, headed, Some(WafVendor::Cloudflare), timeout)
+                .await
+        })
+    }
+
+    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.fetch_with_waf(url, headed, Some(vendor), DEFAULT_NAVIGATION_TIMEOUT)
+                .await
+        })
+    }
+
+    fn fetch_waf_with_timeout<'a>(
+        &'a self,
+        url: &'a str,
+        headed: bool,
+        vendor: WafVendor,
+        timeout: std::time::Duration,
+    ) -> BrowserFuture<'a> {
+        Box::pin(async move {
+            self.fetch_with_waf(url, headed, Some(vendor), timeout)
+                .await
+        })
+    }
+}
+
 fn waf_blocked_error(
     vendor: rustscrapling_fetch::WafVendor,
     status: Option<u16>,
@@ -1180,6 +1251,7 @@ fn waf_blocked_error(
         attempts: Vec::new(),
         waf_vendor: Some(vendor),
         retry_after_s: None,
+        deadline: None,
     }
 }
 
@@ -1221,6 +1293,7 @@ async fn classify_cdp_error(
                 attempts: Vec::new(),
                 waf_vendor,
                 retry_after_s: None,
+                deadline: None,
             }
         }
         rustscrapling_browser::BrowserError::Disconnected
@@ -1241,6 +1314,17 @@ async fn classify_cdp_error(
             }
             failed(&format!("CDP navigation failed: {error}"))
         }
+        rustscrapling_browser::BrowserError::Timeout(detail) => FetchError {
+            kind: FetchErrorKind::Timeout,
+            message: format!("CDP navigation timed out: {detail}"),
+            hint: "Increase --timeout or retry later".into(),
+            status: None,
+            final_url: None,
+            attempts: Vec::new(),
+            waf_vendor: None,
+            retry_after_s: None,
+            deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
+        },
         other => failed(&format!("CDP navigation failed: {other}")),
     }
 }
@@ -1273,20 +1357,6 @@ fn infer_waf_vendor_from_message(message: &str) -> Option<WafVendor> {
         .find(|vendor| lower.contains(vendor.as_str()))
 }
 
-impl BrowserBackend for CdpBackend {
-    fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
-        Box::pin(async move { self.fetch_with_waf(url, headed, None).await })
-    }
-
-    fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
-        self.fetch_waf(url, headed, WafVendor::Cloudflare)
-    }
-
-    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
-        Box::pin(async move { self.fetch_with_waf(url, headed, Some(vendor)).await })
-    }
-}
-
 /// Recognized WAF clearance cookies `client` holds for `page_url`, with the
 /// agent of the page they were issued on and the normalized egress identity.
 /// A failed read only costs the replay (#130).
@@ -1309,8 +1379,9 @@ async fn browser_clearance(
         .map(|clearance| clearance.with_egress(proxy))
 }
 
-/// Upstream `solve_cloudflare` uses the page timeout (30 s by default).
-const CLOUDFLARE_SOLVE_TIMEOUT_MS: f64 = 30_000.0;
+/// Fallback navigation budget when a caller invokes `BrowserBackend::fetch`
+/// without an explicit per-request timeout.
+const DEFAULT_NAVIGATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUSTSCRAPLING_CHROME_PATH") {
@@ -1911,6 +1982,7 @@ mod tests {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
                 })
             })
         }
@@ -1938,6 +2010,7 @@ mod tests {
                     warnings: Vec::new(),
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
+                    tier_attempts: Vec::new(),
                 })
             })
         }
@@ -2028,5 +2101,18 @@ mod tests {
                 Some(vendor)
             );
         }
+    }
+
+    #[test]
+    fn get_options_scales_navigation_timeout_beyond_30s() {
+        let backend = CdpBackend::with_pool(
+            BrowserSource::Endpoint("ws://127.0.0.1:9222/devtools/browser/test".into()),
+            None,
+            None,
+            PageWait::default(),
+            1,
+        );
+        let opts = backend.get_options(false, std::time::Duration::from_secs(120));
+        assert_eq!(opts.navigation_timeout, std::time::Duration::from_secs(120));
     }
 }
