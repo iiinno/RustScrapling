@@ -1194,6 +1194,12 @@ fn tokenize_cmap(input: &str) -> Vec<String> {
             {
                 i += 1;
             }
+            if i == start {
+                // A stray `>` (the second one of `>>` closing `/CIDSystemInfo << ... >>`)
+                // matches no branch; skip it or this loop never advances.
+                i += 1;
+                continue;
+            }
             tokens.push(input[start..i].to_owned());
         }
     }
@@ -2064,6 +2070,19 @@ mod tests {
         assert!(extracted.text.contains("Hello RustScrapling PDF!"));
         assert!(extracted.text.contains("Second Page Body"));
         assert!(extracted.markdown.starts_with("# Annual Report 2026\n\n"));
+    }
+
+    #[test]
+    fn tokenize_cmap_skips_dictionary_close_and_terminates() {
+        let cmap = "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+1 beginbfchar\n<0001> <0041>\nendbfchar\n>";
+        let tokens = tokenize_cmap(cmap);
+        assert!(tokens.len() < 32, "{tokens:?}");
+        assert!(tokens.iter().all(|t| !t.is_empty()));
+        assert_eq!(
+            ToUnicodeCMap::parse(cmap.as_bytes()).decode(&[0x00, 0x01]),
+            "A"
+        );
     }
 
     #[test]
