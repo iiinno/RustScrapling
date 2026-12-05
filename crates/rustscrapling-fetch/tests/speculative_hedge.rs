@@ -151,6 +151,7 @@ impl BrowserBackend for TrackingBrowser {
                 frames: Vec::new(),
                 warnings: Vec::new(),
                 degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }
@@ -172,6 +173,7 @@ impl BrowserBackend for TrackingBrowser {
                 frames: Vec::new(),
                 warnings: Vec::new(),
                 degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

@@ -35,6 +35,7 @@ pub mod login_wall;
 pub mod playbook;
 pub mod plugins;
 mod private_file;
+pub mod rate_limit;
 pub mod response;
 pub mod vault;
 pub mod waf;
@@ -59,6 +60,9 @@ pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSou
 pub use plugins::{
     PlaybookScrollSpec, PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest,
     PluginResponse, PLUGIN_CONTRACT_VERSION,
+};
+pub use rate_limit::{
+    parse_retry_after, parse_retry_after_value, AimdConfig, HostAimdSnapshot, HostRateController,
 };
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
@@ -148,6 +152,27 @@ pub struct DegradedInfo {
     pub tier_tried: String,
 }
 
+/// Summary of acquisition attempts and rate-limit waits recorded on a fetch (#134).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttemptMetadata {
+    /// Total number of attempts performed (1 for a first-try success).
+    pub total: u32,
+    /// Number of waits performed due to `Retry-After` or AIMD pacing.
+    pub rate_limit_waits: u32,
+    /// Cumulative milliseconds spent waiting due to `Retry-After` or AIMD pacing.
+    pub rate_limit_wait_ms: u64,
+}
+
+impl Default for AttemptMetadata {
+    fn default() -> Self {
+        Self {
+            total: 1,
+            rate_limit_waits: 0,
+            rate_limit_wait_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FetchResponse {
     pub status: u16,
@@ -182,6 +207,9 @@ pub struct FetchResponse {
     /// lower-tier response was carried over (#124).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<DegradedInfo>,
+    /// Attempt count and rate-limit wait metadata for this response (#134).
+    #[serde(default)]
+    pub attempt_metadata: AttemptMetadata,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -226,6 +254,11 @@ impl From<HttpResponse> for FetchResponse {
             frames: Vec::new(),
             warnings: Vec::new(),
             degraded: None,
+            attempt_metadata: AttemptMetadata {
+                total: r.attempts.max(1),
+                rate_limit_waits: 0,
+                rate_limit_wait_ms: 0,
+            },
         }
     }
 }
@@ -243,6 +276,7 @@ pub enum FetchErrorKind {
     UnexpectedEof,
     Proxy,
     Blocked,
+    RateLimited,
     HttpStatus,
     BodyTooLarge,
     BrowserUnavailable,
@@ -272,6 +306,7 @@ impl FetchErrorKind {
             Self::ConnectionReset => "connection_reset",
             Self::UnexpectedEof => "unexpected_eof",
             Self::Blocked => "source_refused",
+            Self::RateLimited => "rate_limited",
             Self::HttpStatus => "source_http",
             Self::BodyTooLarge => "output_too_large",
             Self::BrowserUnavailable => "unavailable",
@@ -308,6 +343,8 @@ pub struct FetchError {
     pub attempts: Vec<TierAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf_vendor: Option<WafVendor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -358,6 +395,7 @@ impl From<HttpError> for FetchError {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         }
     }
 }
@@ -370,6 +408,13 @@ pub struct FetchOptions {
     /// unresponsive browser before the caller's overall deadline and carry
     /// over a usable HTTP result with `degraded` metadata (#124).
     pub browser_timeout: Option<Duration>,
+    /// Overall deadline budget for a fetch (including `Retry-After` waits).
+    /// Defaults to the HTTP client's configured `timeout` when `None`.
+    pub request_budget: Option<Duration>,
+    /// Maximum rate-limit (429/503) retries per HTTP fetch attempt.
+    pub max_rate_limit_retries: u32,
+    /// Per-host AIMD concurrency and pacing configuration.
+    pub aimd: AimdConfig,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -378,6 +423,9 @@ impl Default for FetchOptions {
             detect_blocks: true,
             max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
             browser_timeout: None,
+            request_budget: None,
+            max_rate_limit_retries: 3,
+            aimd: AimdConfig::default(),
         }
     }
 }
@@ -422,12 +470,14 @@ pub struct Fetcher {
     /// Per-IP-family pooled HTTP clients built lazily when a host learns an IPv4/IPv6 preference (Issue #135).
     ip_family_clients: Arc<std::sync::Mutex<HashMap<IpFamily, HttpClient>>>,
     speculative_permits: Arc<tokio::sync::Semaphore>,
+    rate_limiter: HostRateController,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
         let max_hedges = options.max_speculative_hedges;
+        let rate_limiter = HostRateController::new(options.aimd.clone());
         Self {
-            http,
+            http: http.without_rate_limit_retries(),
             browser: None,
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
@@ -440,7 +490,11 @@ impl Fetcher {
             proxy_clients: None,
             ip_family_clients: Arc::default(),
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
+            rate_limiter,
         }
+    }
+    pub fn rate_limiter(&self) -> &HostRateController {
+        &self.rate_limiter
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
         self.browser = Some(backend);
@@ -893,6 +947,7 @@ impl Fetcher {
                     final_url: Some(resp.final_url.clone()),
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
                 if let Some(alt) = self
                     .try_playbook_alternates(
@@ -1081,7 +1136,11 @@ impl Fetcher {
                 }
             }
         }
-        let client = self.http.with_proxy(proxy).map_err(FetchError::from)?;
+        let client = self
+            .http
+            .with_proxy(proxy)
+            .map_err(FetchError::from)?
+            .without_rate_limit_retries();
         if let Some(cache) = &self.proxy_clients {
             if let Ok(mut map) = cache.lock() {
                 map.entry(proxy.to_owned())
@@ -1129,7 +1188,7 @@ impl Fetcher {
         Ok(FetchResponse::from(resp))
     }
 
-    async fn http_request(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
+    async fn http_request_once(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
         let Some(lb) = &self.limitbreak else {
             return self.send_direct_http(req).await;
         };
@@ -1194,7 +1253,125 @@ impl Fetcher {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         }))
+    }
+
+    async fn http_request(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
+        let host = domain(&req.url)?;
+        let budget = self
+            .options
+            .request_budget
+            .unwrap_or_else(|| self.http.options().timeout);
+        let deadline = Instant::now() + budget;
+        let retry_allowed = self.http.options().retry_non_idempotent
+            || matches!(
+                req.method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE"
+            );
+        let max_retries = self.options.max_rate_limit_retries;
+
+        let mut total_attempts: u32 = 0;
+        let mut rate_limit_waits: u32 = 0;
+        let mut rate_limit_wait_ms: u64 = 0;
+
+        for rl_attempt in 0..=max_retries {
+            let (permit, pace_waits, pace_wait_ms) = self
+                .rate_limiter
+                .acquire(&host, deadline)
+                .await
+                .map_err(|exceeded| {
+                    rate_limited_error(
+                        None,
+                        Some(rate_limit::duration_to_retry_after_secs(
+                            exceeded.required_wait,
+                        )),
+                        "rate-limit wait exceeds remaining request deadline",
+                    )
+                })?;
+            rate_limit_waits = rate_limit_waits.saturating_add(pace_waits);
+            rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(pace_wait_ms);
+
+            let result = self.http_request_once(req).await;
+            drop(permit);
+
+            let mut resp = result?;
+            total_attempts = total_attempts.saturating_add(resp.attempt_metadata.total.max(1));
+
+            if matches!(resp.status, 429 | 503) {
+                // Keep WAF-triggered 429/503 responses classified as Blocked
+                // with `waf_vendor` rather than treating them as plain rate limits.
+                if waf::classify_waf(resp.status, &resp.headers, &resp.body).is_some() {
+                    resp.attempt_metadata = AttemptMetadata {
+                        total: total_attempts,
+                        rate_limit_waits,
+                        rate_limit_wait_ms,
+                    };
+                    return Ok(resp);
+                }
+
+                let retry_after = rate_limit::parse_retry_after(&resp.headers);
+                let retry_after_s = retry_after.map(rate_limit::duration_to_retry_after_secs);
+                let aimd_wait = self.rate_limiter.record_rate_limited(&host, retry_after);
+                let required_wait = retry_after.unwrap_or(aimd_wait);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+
+                if required_wait > remaining {
+                    return Err(rate_limited_error(
+                        Some(resp.status),
+                        retry_after_s,
+                        format!(
+                            "HTTP {} Retry-After ({}s) exceeds remaining request deadline",
+                            resp.status,
+                            rate_limit::duration_to_retry_after_secs(required_wait)
+                        ),
+                    ));
+                }
+
+                if rl_attempt < max_retries && retry_allowed {
+                    if !required_wait.is_zero() {
+                        let wait_started = Instant::now();
+                        tokio::time::sleep(required_wait).await;
+                        let waited =
+                            wait_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(waited);
+                    }
+                    rate_limit_waits = rate_limit_waits.saturating_add(1);
+                    continue;
+                }
+
+                if resp.status == 429 || retry_after.is_some() {
+                    return Err(rate_limited_error(
+                        Some(resp.status),
+                        retry_after_s,
+                        format!("Source rate-limited the request (HTTP {})", resp.status),
+                    ));
+                }
+
+                resp.attempt_metadata = AttemptMetadata {
+                    total: total_attempts,
+                    rate_limit_waits,
+                    rate_limit_wait_ms,
+                };
+                return Ok(resp);
+            }
+
+            if (200..400).contains(&resp.status) {
+                self.rate_limiter.record_success(&host);
+            }
+            resp.attempt_metadata = AttemptMetadata {
+                total: total_attempts,
+                rate_limit_waits,
+                rate_limit_wait_ms,
+            };
+            return Ok(resp);
+        }
+
+        Err(rate_limited_error(
+            Some(429),
+            None,
+            "Source rate-limited the request after retries",
+        ))
     }
 
     /// Follow immediate/short-delay `<meta http-equiv="refresh">` and trivial
@@ -1255,6 +1432,7 @@ impl Fetcher {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
             }
             if hop >= MAX_CLIENT_REDIRECT_HOPS {
@@ -1268,6 +1446,7 @@ impl Fetcher {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
             }
             let next_norm = strip_fragment(&next);
@@ -1280,6 +1459,7 @@ impl Fetcher {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 });
             }
             self.check_client_redirect_target(&next).await?;
@@ -1316,6 +1496,7 @@ impl Fetcher {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         })?;
         let host = raw_host
             .trim_start_matches('[')
@@ -1337,6 +1518,7 @@ impl Fetcher {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         };
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             if !allowed && rustscrapling_http::is_internal_address(ip) {
@@ -1362,6 +1544,7 @@ impl Fetcher {
                         final_url: None,
                         attempts: Vec::new(),
                         waf_vendor: None,
+                        retry_after_s: None,
                     })?
                     .collect()
             };
@@ -1374,6 +1557,7 @@ impl Fetcher {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             });
         }
         if !allowed
@@ -1415,6 +1599,7 @@ impl Fetcher {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         })?
         .map_err(FetchError::from)?;
         let Some(resolution) = resolution else {
@@ -1446,6 +1631,7 @@ impl Fetcher {
                 frames: Vec::new(),
                 warnings: Vec::new(),
                 degraded: None,
+                attempt_metadata: response.attempt_metadata,
             }));
         }
         Ok(None)
@@ -1756,6 +1942,7 @@ impl Fetcher {
             final_url: last_url,
             attempts,
             waf_vendor: None,
+            retry_after_s: None,
         });
         if let Ok(host) = domain(&request.url) {
             if let Some(alt) = self
@@ -1875,6 +2062,7 @@ impl Fetcher {
                         final_url: None,
                         attempts: Vec::new(),
                         waf_vendor: None,
+                        retry_after_s: None,
                     });
                 }
                 let browser = self.browser.as_ref().ok_or_else(|| FetchError {
@@ -1885,6 +2073,7 @@ impl Fetcher {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
                 let browser_fut = async {
@@ -1908,6 +2097,7 @@ impl Fetcher {
                             final_url: None,
                             attempts: Vec::new(),
                             waf_vendor: None,
+                            retry_after_s: None,
                         })?
                 } else {
                     browser_fut.await
@@ -2064,6 +2254,22 @@ fn is_tls_certificate_error(message: &str) -> bool {
         || lower.contains("trusted root certificates")
 }
 
+fn rate_limited_error(
+    status: Option<u16>,
+    retry_after_s: Option<u64>,
+    message: impl Into<String>,
+) -> FetchError {
+    FetchError {
+        kind: FetchErrorKind::RateLimited,
+        message: message.into(),
+        hint: "Wait for Retry-After or lower request rate".into(),
+        status,
+        final_url: None,
+        attempts: Vec::new(),
+        waf_vendor: None,
+        retry_after_s,
+    }
+}
 fn escalatable(error: &FetchError, detect_blocks: bool) -> bool {
     match error.kind {
         FetchErrorKind::Blocked => {
@@ -2526,6 +2732,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
         final_url: None,
         attempts: Vec::new(),
         waf_vendor: None,
+        retry_after_s: None,
     })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(FetchError {
@@ -2536,6 +2743,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         });
     }
     parsed
@@ -2549,6 +2757,7 @@ fn domain(input: &str) -> Result<String, FetchError> {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         })
 }
 
@@ -2782,6 +2991,7 @@ mod tests {
                     frames: Vec::new(),
                     warnings: Vec::new(),
                     degraded: None,
+                    attempt_metadata: AttemptMetadata::default(),
                 })
             })
         }
@@ -2819,6 +3029,7 @@ mod tests {
                     frames: Vec::new(),
                     warnings: Vec::new(),
                     degraded: None,
+                    attempt_metadata: AttemptMetadata::default(),
                 })
             })
         }
@@ -2844,6 +3055,7 @@ mod tests {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         }
     }
     #[test]
@@ -2862,6 +3074,7 @@ mod tests {
             frames: Vec::new(),
             warnings: Vec::new(),
             degraded: None,
+            attempt_metadata: AttemptMetadata::default(),
         };
         assert_eq!(
             content_defect(
@@ -2892,6 +3105,7 @@ mod tests {
             frames: Vec::new(),
             warnings: Vec::new(),
             degraded: None,
+            attempt_metadata: AttemptMetadata::default(),
         };
         assert!(response.success());
     }
@@ -3250,6 +3464,7 @@ mod tests {
                     final_url: None,
                     attempts: Vec::new(),
                     waf_vendor: None,
+                    retry_after_s: None,
                 })
             })
         }
@@ -3270,6 +3485,7 @@ mod tests {
                     frames: Vec::new(),
                     warnings: Vec::new(),
                     degraded: None,
+                    attempt_metadata: AttemptMetadata::default(),
                 })
             })
         }
@@ -3444,6 +3660,7 @@ mod tests {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: Some(WafVendor::Cloudflare),
+            retry_after_s: None,
         }));
         let chrome = Arc::new(Routes {
             plain: Arc::new(Mutex::new(0)),
@@ -3479,6 +3696,7 @@ mod tests {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: Some(WafVendor::Google),
+            retry_after_s: None,
         }));
         let chrome = Arc::new(Routes {
             plain: Arc::new(Mutex::new(0)),

@@ -222,6 +222,9 @@ pub(crate) fn fetch_error(err: FetchError) -> String {
     if let Some(vendor) = err.waf_vendor {
         document["error"]["waf_vendor"] = json!(vendor.as_str());
     }
+    if let Some(retry_after_s) = err.retry_after_s {
+        document["error"]["retry_after_s"] = json!(retry_after_s);
+    }
     document.to_string()
 }
 
@@ -269,6 +272,7 @@ pub(crate) fn validate_extracted_content(
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         }));
     }
     Ok(())
@@ -401,7 +405,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                     headers: resp.headers,
                     body: resp.body,
                     http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
-                    attempts: 1,
+                    attempts: resp.attempt_metadata.total.max(resp.attempts.len() as u32),
                     http3_attempted: false,
                     ip_family: None,
                     ip_family_failed_over: false,
@@ -554,11 +558,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 frames: Vec::new(),
                 warnings: Vec::new(),
                 degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             });
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        let mut policy = FetchPolicy::default();
+        let mut policy = FetchPolicy {
+            request_budget: Some(Duration::from_secs(options.timeout)),
+            ..FetchPolicy::default()
+        };
         if tier == FetchTier::Auto {
             let total = Duration::from_secs(options.timeout);
             let margin = Duration::from_secs(3).min(total / 4);
@@ -609,13 +617,14 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             .map_err(fetch_error)
     })?;
     let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())?;
+    let attempt_meta = response.attempt_metadata;
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,
         headers: response.headers,
         body: response.body,
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
-        attempts: response.attempts.len().max(1) as u32,
+        attempts: attempt_meta.total.max(response.attempts.len() as u32),
         http3_attempted: false,
         ip_family: None,
         ip_family_failed_over: false,
@@ -626,6 +635,10 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         decoded.extracted.as_ref(),
         decoded.binary.as_ref(),
     );
+    if attempt_meta.rate_limit_waits > 0 {
+        document["rate_limit_waits"] = json!(attempt_meta.rate_limit_waits);
+        document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);
+    }
     let mut warnings = response.warnings;
     for warning in decoded.warnings {
         if !warnings.contains(&warning) {

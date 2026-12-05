@@ -717,6 +717,7 @@ fn convert_response_parts_build_a_parse_ready_selector() {
         frames: Vec::new(),
         warnings: Vec::new(),
         degraded: None,
+        attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
     };
     // `Response.url`, `.status`, `.headers` and `.body`, then `.encoding`.
     assert_eq!(response.final_url, "http://example.com/page");

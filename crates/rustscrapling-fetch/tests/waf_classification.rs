@@ -44,6 +44,7 @@ impl RecordingBrowser {
                     frames: Vec::new(),
                     warnings: Vec::new(),
                     degraded: None,
+                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                 })
             }),
         })
@@ -68,6 +69,7 @@ impl RecordingBrowser {
                     frames: Vec::new(),
                     warnings: Vec::new(),
                     degraded: None,
+                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                 })
             }),
         })
@@ -96,6 +98,7 @@ impl BrowserBackend for RecordingBrowser {
                 frames: Vec::new(),
                 warnings: Vec::new(),
                 degraded: None,
+                attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             })
         })
     }

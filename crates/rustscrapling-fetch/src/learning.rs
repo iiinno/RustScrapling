@@ -1781,6 +1781,7 @@ mod tests {
             frames: Vec::new(),
             warnings: Vec::new(),
             degraded: None,
+            attempt_metadata: crate::AttemptMetadata::default(),
         };
         let preserved_ok = fetcher
             .observe_fetch_result(
@@ -1803,6 +1804,7 @@ mod tests {
             final_url: None,
             attempts: Vec::new(),
             waf_vendor: None,
+            retry_after_s: None,
         };
         let preserved_err = fetcher
             .observe_fetch_result(

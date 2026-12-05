@@ -187,6 +187,7 @@ impl From<LimitBreakError> for FetchError {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
             LimitBreakError::Proxy(message) => FetchError {
                 kind: FetchErrorKind::Proxy,
@@ -196,6 +197,7 @@ impl From<LimitBreakError> for FetchError {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
             LimitBreakError::ChallengeHook(message) => FetchError {
                 kind: FetchErrorKind::Plugin,
@@ -205,6 +207,7 @@ impl From<LimitBreakError> for FetchError {
                 final_url: None,
                 attempts: Vec::new(),
                 waf_vendor: None,
+                retry_after_s: None,
             },
         }
     }
