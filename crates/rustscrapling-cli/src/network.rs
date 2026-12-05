@@ -342,6 +342,10 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 rustscrapling_http::ErrorKind::Tls => {
                     "Check CA trust; do not disable certificate verification"
                 }
+                rustscrapling_http::ErrorKind::TlsHandshake
+                | rustscrapling_http::ErrorKind::ConnectionRefused
+                | rustscrapling_http::ErrorKind::ConnectionReset
+                | rustscrapling_http::ErrorKind::UnexpectedEof => err.hint(),
                 _ => "Inspect the URL and retry using another acquisition tier",
             };
             error(err.kind.as_str(), &err.message, hint)
