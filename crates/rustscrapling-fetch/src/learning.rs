@@ -168,6 +168,7 @@ impl BlockKind {
                 }
             }
             FetchErrorKind::NeedsRendering
+            | FetchErrorKind::ThinContent
             | FetchErrorKind::Empty
             | FetchErrorKind::RenderFailed => Self::ThinContent,
             FetchErrorKind::Timeout => Self::Timeout,

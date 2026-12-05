@@ -76,7 +76,7 @@ fn trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RUSTSCRAPLING_TRACE_CDP_METHODS").is_some())
 }
 
-fn trace(message: std::fmt::Arguments<'_>) {
+pub(crate) fn trace(message: std::fmt::Arguments<'_>) {
     if trace_enabled() {
         eprintln!("CDP t={}ms {message}", trace_start().elapsed().as_millis());
     }

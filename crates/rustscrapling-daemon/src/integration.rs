@@ -46,7 +46,9 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::BrowserSandboxUnavailable => {
                         "Run as a non-root user with user namespaces enabled, or opt in with --chrome-no-sandbox or RUSTSCRAPLING_CHROME_NO_SANDBOX=1".into()
                     }
-                    FetchErrorKind::Empty | FetchErrorKind::NeedsRendering => {
+                    FetchErrorKind::Empty
+                    | FetchErrorKind::NeedsRendering
+                    | FetchErrorKind::ThinContent => {
                         "Use a browser tier or inspect the source content".into()
                     }
                     FetchErrorKind::RenderFailed => {

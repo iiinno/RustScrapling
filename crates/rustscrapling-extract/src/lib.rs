@@ -139,19 +139,21 @@ pub fn extract_dom_with_structured(
 ) -> Result<ExtractedPage, String> {
     let mut page = extract_dom(dom, options)?;
     let data = structured::extract_structured(dom);
-    if structured::non_whitespace_chars(&page.text) < structured::ARTICLE_BODY_MIN_CHARS
-        && let Some(body) = data.article_body.as_ref()
-        && structured::non_whitespace_chars(body) >= structured::ARTICLE_BODY_MIN_CHARS
-    {
-        let raw_paragraphs: Vec<String> = body
-            .split("\n\n")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        page.text = body.clone();
-        page.markdown = body.clone();
-        page.paragraphs = rank::rank_paragraphs(&raw_paragraphs, options.query.unwrap_or_default());
+    if structured::non_whitespace_chars(&page.text) < structured::ARTICLE_BODY_MIN_CHARS {
+        if let Some(body) = data.article_body.as_ref() {
+            if structured::non_whitespace_chars(body) >= structured::ARTICLE_BODY_MIN_CHARS {
+                let raw_paragraphs: Vec<String> = body
+                    .split("\n\n")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                page.text = body.clone();
+                page.markdown = body.clone();
+                page.paragraphs =
+                    rank::rank_paragraphs(&raw_paragraphs, options.query.unwrap_or_default());
+            }
+        }
     }
     if data.has_data() {
         page.structured = Some(data);
