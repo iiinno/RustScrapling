@@ -1014,19 +1014,28 @@ fn eval_steps_from_bases(
             // '//' expands to descendant-or-self::node() before the step.
             let mut expanded = Vec::new();
             for n in &current {
-                expanded.extend(axis_nodes(dom, *n, Axis::DescendantOrSelf));
+                push_descendants_or_self_xnodes(dom, *n, &mut expanded);
             }
             sort_document_order(&mut expanded);
             current = expanded;
         }
         let mut next: Vec<XNode> = Vec::new();
-        for n in &current {
-            let axis_list: Vec<XNode> = axis_nodes(dom, *n, step.axis)
-                .into_iter()
-                .filter(|c| node_test_matches(dom, *c, &step.test))
-                .collect();
-            let filtered = apply_predicates(dom, axis_list, &step.predicates, ctx)?;
-            next.extend(filtered);
+        if step.predicates.is_empty() {
+            for n in &current {
+                push_axis_matching(dom, *n, step.axis, &step.test, &mut next);
+            }
+        } else {
+            let mut axis_list: Vec<XNode> = Vec::new();
+            for n in &current {
+                axis_list.clear();
+                push_axis_matching(dom, *n, step.axis, &step.test, &mut axis_list);
+                if axis_list.is_empty() {
+                    continue;
+                }
+                let filtered =
+                    apply_predicates(dom, std::mem::take(&mut axis_list), &step.predicates, ctx)?;
+                next.extend(filtered);
+            }
         }
         sort_document_order(&mut next);
         current = next;
@@ -1062,100 +1071,176 @@ fn apply_predicates(
     Ok(nodes)
 }
 
-fn axis_nodes(dom: &Dom, base: XNode, axis: Axis) -> Vec<XNode> {
+fn push_descendants_or_self_xnodes(dom: &Dom, base: XNode, out: &mut Vec<XNode>) {
+    let XNode::Node(id) = base else {
+        return;
+    };
+    fn walk(dom: &Dom, id: NodeId, out: &mut Vec<XNode>) {
+        out.push(XNode::Node(id));
+        for &child in dom.children(id) {
+            walk(dom, child, out);
+        }
+    }
+    walk(dom, id, out);
+}
+
+fn push_axis_matching(dom: &Dom, base: XNode, axis: Axis, test: &NodeTest, out: &mut Vec<XNode>) {
     let id = match base {
         XNode::Node(id) => id,
         XNode::Attr(owner, _) => {
-            // Axes from an attribute node: only parent/self are meaningful
-            // for our purposes.
-            return match axis {
-                Axis::Parent | Axis::Ancestor => {
-                    let mut out = vec![XNode::Node(owner)];
-                    if axis == Axis::Ancestor {
-                        out.extend(dom.ancestors(owner).into_iter().map(XNode::Node));
+            match axis {
+                Axis::Parent => {
+                    let cand = XNode::Node(owner);
+                    if node_test_matches(dom, cand, test) {
+                        out.push(cand);
                     }
-                    out
                 }
-                Axis::Current => vec![base],
-                _ => Vec::new(),
-            };
+                Axis::Ancestor => {
+                    let mut cur = Some(owner);
+                    while let Some(a) = cur {
+                        let cand = XNode::Node(a);
+                        if node_test_matches(dom, cand, test) {
+                            out.push(cand);
+                        }
+                        cur = dom.parent(a);
+                    }
+                }
+                Axis::Current if node_test_matches(dom, base, test) => {
+                    out.push(base);
+                }
+                _ => {}
+            }
+            return;
         }
     };
     match axis {
-        Axis::Current => vec![XNode::Node(id)],
-        Axis::Parent => dom
-            .parent(id)
-            .map(|p| vec![XNode::Node(p)])
-            .unwrap_or_default(),
-        Axis::Child => dom.children(id).iter().map(|&c| XNode::Node(c)).collect(),
-        Axis::Descendant => {
-            let mut all = dom.descendants_or_self(id);
-            all.remove(0);
-            all.into_iter().map(XNode::Node).collect()
+        Axis::Current => {
+            let cand = XNode::Node(id);
+            if node_test_matches(dom, cand, test) {
+                out.push(cand);
+            }
         }
-        Axis::DescendantOrSelf => dom
-            .descendants_or_self(id)
-            .into_iter()
-            .map(XNode::Node)
-            .collect(),
+        Axis::Parent => {
+            if let Some(p) = dom.parent(id) {
+                let cand = XNode::Node(p);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+            }
+        }
+        Axis::Child => {
+            for &c in dom.children(id) {
+                let cand = XNode::Node(c);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+            }
+        }
+        Axis::Descendant => {
+            fn walk(dom: &Dom, id: NodeId, test: &NodeTest, out: &mut Vec<XNode>) {
+                for &child in dom.children(id) {
+                    let cand = XNode::Node(child);
+                    if node_test_matches(dom, cand, test) {
+                        out.push(cand);
+                    }
+                    walk(dom, child, test, out);
+                }
+            }
+            walk(dom, id, test, out);
+        }
+        Axis::DescendantOrSelf => {
+            fn walk(dom: &Dom, id: NodeId, test: &NodeTest, out: &mut Vec<XNode>) {
+                let cand = XNode::Node(id);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+                for &child in dom.children(id) {
+                    walk(dom, child, test, out);
+                }
+            }
+            walk(dom, id, test, out);
+        }
         Axis::Ancestor => {
-            // Reverse axis: nearest first.
-            dom.ancestors(id).into_iter().map(XNode::Node).collect()
+            let mut cur = dom.parent(id);
+            while let Some(a) = cur {
+                let cand = XNode::Node(a);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+                cur = dom.parent(a);
+            }
         }
         Axis::AncestorOrSelf => {
-            let mut out = vec![XNode::Node(id)];
-            out.extend(dom.ancestors(id).into_iter().map(XNode::Node));
-            out
+            let mut cur = Some(id);
+            while let Some(a) = cur {
+                let cand = XNode::Node(a);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+                cur = dom.parent(a);
+            }
         }
-        Axis::FollowingSibling => match dom.parent(id) {
-            Some(p) => {
+        Axis::FollowingSibling => {
+            if let Some(p) = dom.parent(id) {
                 let sibs = dom.children(p);
-                let pos = sibs.iter().position(|&s| s == id).unwrap_or(sibs.len());
-                sibs.iter().skip(pos + 1).map(|&s| XNode::Node(s)).collect()
+                if let Some(pos) = sibs.iter().position(|&s| s == id) {
+                    for &s in &sibs[pos + 1..] {
+                        let cand = XNode::Node(s);
+                        if node_test_matches(dom, cand, test) {
+                            out.push(cand);
+                        }
+                    }
+                }
             }
-            None => Vec::new(),
-        },
-        Axis::PrecedingSibling => match dom.parent(id) {
-            Some(p) => {
+        }
+        Axis::PrecedingSibling => {
+            if let Some(p) = dom.parent(id) {
                 let sibs = dom.children(p);
-                let pos = sibs.iter().position(|&s| s == id).unwrap_or(0);
-                // Reverse axis: nearest first.
-                sibs.iter()
-                    .take(pos)
-                    .rev()
-                    .map(|&s| XNode::Node(s))
-                    .collect()
+                if let Some(pos) = sibs.iter().position(|&s| s == id) {
+                    for &s in sibs[..pos].iter().rev() {
+                        let cand = XNode::Node(s);
+                        if node_test_matches(dom, cand, test) {
+                            out.push(cand);
+                        }
+                    }
+                }
             }
-            None => Vec::new(),
-        },
+        }
         Axis::Following => {
-            // All nodes after this node's subtree in document order.
-            let subtree: Vec<NodeId> = dom.descendants_or_self(id);
-            let last = *subtree.last().unwrap_or(&id);
-            dom.nodes
-                .iter()
-                .enumerate()
-                .skip(last as usize + 1)
-                .map(|(i, _)| XNode::Node(i as NodeId))
-                .collect()
+            fn last_descendant(dom: &Dom, mut id: NodeId) -> NodeId {
+                while let Some(&last) = dom.children(id).last() {
+                    id = last;
+                }
+                id
+            }
+            let last = last_descendant(dom, id);
+            for i in (last as usize + 1)..dom.nodes.len() {
+                let cand = XNode::Node(i as NodeId);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+            }
         }
         Axis::Preceding => {
-            // All nodes before this node, excluding ancestors; nearest first.
-            let ancestors: Vec<NodeId> = dom.ancestors(id);
-            (0..id)
-                .rev()
-                .filter(|n| !ancestors.contains(n))
-                .map(XNode::Node)
-                .collect()
+            let ancestors = dom.ancestors(id);
+            for n in (0..id).rev() {
+                if !ancestors.contains(&n) {
+                    let cand = XNode::Node(n);
+                    if node_test_matches(dom, cand, test) {
+                        out.push(cand);
+                    }
+                }
+            }
         }
-        Axis::Attribute => dom
-            .node(id)
-            .attrs
-            .iter()
-            .enumerate()
-            .map(|(i, _)| XNode::Attr(id, i))
-            .collect(),
-        Axis::Namespace => Vec::new(),
+        Axis::Attribute => {
+            for i in 0..dom.node(id).attrs.len() {
+                let cand = XNode::Attr(id, i);
+                if node_test_matches(dom, cand, test) {
+                    out.push(cand);
+                }
+            }
+        }
+        Axis::Namespace => {}
     }
 }
 

@@ -80,7 +80,7 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
             ) && !sanitize::has_excluded_ancestor(dom, &excluded, id, root)
         })
-        .map(|id| sanitize::normalize(&sanitize::visible_text(dom, &excluded, id)))
+        .map(|id| sanitize::visible_text(dom, &excluded, id))
         .filter(|s| !s.is_empty())
         .collect();
     let paragraphs = rank::rank_paragraphs(
@@ -215,19 +215,20 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
             continue;
         }
         let density = metrics.link_chars as f64 / len.max(1) as f64;
-        let identifiers = format!(
-            "{} {}",
-            dom.attr(id, "id").unwrap_or_default(),
-            dom.attr(id, "class").unwrap_or_default()
-        );
-        let named_content = identifiers
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|token| {
-                matches!(
-                    token.to_ascii_lowercase().as_str(),
-                    "article" | "content" | "entry" | "story" | "post" | "main" | "body"
-                )
-            });
+        let has_content_token = |val: &str| {
+            val.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|token| {
+                    token.eq_ignore_ascii_case("article")
+                        || token.eq_ignore_ascii_case("content")
+                        || token.eq_ignore_ascii_case("entry")
+                        || token.eq_ignore_ascii_case("story")
+                        || token.eq_ignore_ascii_case("post")
+                        || token.eq_ignore_ascii_case("main")
+                        || token.eq_ignore_ascii_case("body")
+                })
+        };
+        let named_content = dom.attr(id, "id").is_some_and(has_content_token)
+            || dom.attr(id, "class").is_some_and(has_content_token);
         let structural_bonus = match node.tag.as_ref() {
             "article" => 440.0,
             "main" => 350.0,
@@ -309,6 +310,20 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
     }
 }
 
+fn has_paragraph_ancestor(dom: &Dom, id: NodeId, root: NodeId) -> bool {
+    let mut cur = dom.parent(id);
+    while let Some(a) = cur {
+        if a == root {
+            return false;
+        }
+        if matches!(dom.node(a).tag.as_ref(), "p" | "li" | "blockquote") {
+            return true;
+        }
+        cur = dom.parent(a);
+    }
+    false
+}
+
 fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) -> Vec<String> {
     let paragraphs: Vec<_> = dom
         .descendants_or_self(root)
@@ -317,10 +332,9 @@ fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) 
             matches!(dom.node(id).tag.as_ref(), "p" | "li" | "blockquote")
                 && !sanitize::has_excluded_ancestor(dom, excluded, id, root)
                 // Don't duplicate nested list items and quoted paragraphs.
-                && !dom.ancestors(id).iter().take_while(|&&a| a != root)
-                    .any(|&a| matches!(dom.node(a).tag.as_ref(), "p" | "li" | "blockquote"))
+                && !has_paragraph_ancestor(dom, id, root)
         })
-        .map(|id| sanitize::normalize(&sanitize::visible_text(dom, excluded, id)))
+        .map(|id| sanitize::visible_text(dom, excluded, id))
         .filter(|value| !value.is_empty())
         .collect();
     if !paragraphs.is_empty() {

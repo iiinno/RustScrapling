@@ -482,33 +482,7 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool) -> bool {
         return true;
     }
     if let Some(style) = dom.attr(id, "style") {
-        let declarations: Vec<String> = style
-            .to_ascii_lowercase()
-            .split(';')
-            .map(|d| d.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-            .map(|d| d.trim_end_matches("!important").to_owned())
-            .collect();
-        if declarations.iter().any(|s| {
-            matches!(
-                s.as_str(),
-                "display:none"
-                    | "visibility:hidden"
-                    | "content-visibility:hidden"
-                    | "opacity:0"
-                    | "font-size:0"
-            )
-        }) {
-            return true;
-        }
-        if declarations
-            .iter()
-            .any(|s| s == "position:absolute" || s == "position:fixed")
-            && declarations.iter().any(|s| {
-                s.starts_with("left:-9999")
-                    || s.starts_with("top:-9999")
-                    || s.starts_with("clip:rect(0")
-            })
-        {
+        if inline_style_excludes(style) {
             return true;
         }
     }
@@ -630,11 +604,18 @@ pub(crate) fn visible_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> Stri
 }
 
 pub(crate) fn normalize(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(256);
     fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
         if excluded.contains(id) {
             return;
@@ -654,28 +635,118 @@ pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String
         }
     }
     walk(dom, excluded, id, &mut result);
-    let mut lines = Vec::new();
+    let mut out = String::with_capacity(result.len());
     for line in result.lines() {
-        let line = normalize(line);
-        if !line.is_empty() {
-            lines.push(line);
+        let mut first_word = true;
+        for word in line.split_whitespace() {
+            if first_word {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                first_word = false;
+            } else {
+                out.push(' ');
+            }
+            out.push_str(word);
         }
     }
-    lines.join("\n")
+    out
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn push_escaped_html(text: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, b) in text.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&text[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&text[last..]);
+}
+
+/// Zero-allocation check matching `sanitize::excluded`'s inline `style` rules.
+fn inline_style_excludes(style: &str) -> bool {
+    let mut has_abs_or_fixed = false;
+    let mut has_offscreen_or_clip = false;
+    for decl in style.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim();
+        let mut val_trimmed = raw_val.trim();
+        // Strip trailing `!important` (allowing spaces before/after `!` after whitespace removal).
+        if val_trimmed.len() >= 10
+            && val_trimmed[val_trimmed.len() - 9..].eq_ignore_ascii_case("important")
+        {
+            let before = val_trimmed[..val_trimmed.len() - 9].trim_end();
+            if let Some(before_bang) = before.strip_suffix('!') {
+                val_trimmed = before_bang.trim_end();
+            }
+        }
+        let prop_eq = |target: &str| {
+            let mut it = prop.chars().filter(|c| !c.is_whitespace());
+            target
+                .chars()
+                .all(|t| it.next().is_some_and(|c| c.eq_ignore_ascii_case(&t)))
+                && it.next().is_none()
+        };
+        let val_eq = |target: &str| {
+            let mut it = val_trimmed.chars().filter(|c| !c.is_whitespace());
+            target
+                .chars()
+                .all(|t| it.next().is_some_and(|c| c.eq_ignore_ascii_case(&t)))
+                && it.next().is_none()
+        };
+        let val_starts = |prefix: &str| {
+            let mut it = val_trimmed.chars().filter(|c| !c.is_whitespace());
+            prefix
+                .chars()
+                .all(|t| it.next().is_some_and(|c| c.eq_ignore_ascii_case(&t)))
+        };
+
+        if (prop_eq("display") && val_eq("none"))
+            || (prop_eq("visibility") && val_eq("hidden"))
+            || (prop_eq("content-visibility") && val_eq("hidden"))
+            || (prop_eq("opacity") && val_eq("0"))
+            || (prop_eq("font-size") && val_eq("0"))
+        {
+            return true;
+        }
+        if prop_eq("position") && (val_eq("absolute") || val_eq("fixed")) {
+            has_abs_or_fixed = true;
+            if has_offscreen_or_clip {
+                return true;
+            }
+        } else if ((prop_eq("left") || prop_eq("top")) && val_starts("-9999"))
+            || (prop_eq("clip") && val_starts("rect(0"))
+        {
+            has_offscreen_or_clip = true;
+            if has_abs_or_fixed {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Accept only http(s) URLs, fragments and ordinary relative references.
 /// Reject active schemes and malformed control-byte URLs even when the
 /// original page supplied them as attributes or entity-escaped values.
 pub(crate) fn safe_url(raw: &str, page_url: Option<&str>) -> Option<String> {
+    let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
+        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
+    });
+    safe_url_with_base(raw, parsed_base.as_ref())
+}
+
+fn safe_url_with_base(raw: &str, base: Option<&Url>) -> Option<String> {
     let raw = raw.trim();
     // Browsers normalize backslashes into separators for special schemes.
     // Do not let a seemingly relative URL turn into an authority-bearing URL.
@@ -702,9 +773,7 @@ pub(crate) fn safe_url(raw: &str, page_url: Option<&str>) -> Option<String> {
     if first_part.contains(':') {
         return None;
     }
-    if let Some(base) = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
-        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
-    }) {
+    if let Some(base) = base {
         return base
             .join(raw)
             .ok()
@@ -760,7 +829,7 @@ fn is_badge_url(raw: &str) -> bool {
 }
 
 /// True when an `<img>` element is a decorative status badge or tracking pixel.
-fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, page_url: Option<&str>) -> bool {
+fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, base_url: Option<&Url>) -> bool {
     if ["width", "height"].iter().any(|k| {
         dom.attr(id, k)
             .is_some_and(|v| v.trim() == "0" || v.trim() == "1")
@@ -776,7 +845,7 @@ fn is_badge_or_tracking_img(dom: &Dom, id: NodeId, page_url: Option<&str>) -> bo
         if is_badge_url(src) {
             return true;
         }
-        if let Some(resolved) = safe_url(src, page_url) {
+        if let Some(resolved) = safe_url_with_base(src, base_url) {
             if is_badge_url(&resolved) {
                 return true;
             }
@@ -791,31 +860,43 @@ fn is_badge_only_link(
     dom: &Dom,
     excluded: &Exclusions,
     id: NodeId,
-    page_url: Option<&str>,
+    base_url: Option<&Url>,
 ) -> bool {
-    let mut saw_badge_img = false;
-    for desc in dom.descendants_or_self(id) {
-        if desc == id || excluded.contains(desc) {
-            continue;
-        }
-        let node = dom.node(desc);
-        match node.kind {
-            NodeKind::Text => {
-                if node.data.chars().any(|c| !c.is_whitespace()) {
+    fn walk(
+        dom: &Dom,
+        excluded: &Exclusions,
+        id: NodeId,
+        base_url: Option<&Url>,
+        saw_badge: &mut bool,
+    ) -> bool {
+        for &child in dom.children(id) {
+            if excluded.contains(child) {
+                continue;
+            }
+            let node = dom.node(child);
+            match node.kind {
+                NodeKind::Text => {
+                    if node.data.chars().any(|c| !c.is_whitespace()) {
+                        return false;
+                    }
+                }
+                NodeKind::Element if node.tag == "img" => {
+                    if is_badge_or_tracking_img(dom, child, base_url) {
+                        *saw_badge = true;
+                    } else {
+                        return false;
+                    }
+                }
+                NodeKind::Element if !walk(dom, excluded, child, base_url, saw_badge) => {
                     return false;
                 }
+                _ => {}
             }
-            NodeKind::Element if node.tag == "img" => {
-                if is_badge_or_tracking_img(dom, desc, page_url) {
-                    saw_badge_img = true;
-                } else {
-                    return false;
-                }
-            }
-            _ => {}
         }
+        true
     }
-    saw_badge_img
+    let mut saw_badge_img = false;
+    walk(dom, excluded, id, base_url, &mut saw_badge_img) && saw_badge_img
 }
 
 /// Extract a clean language token (e.g. `language-rust` -> `rust`) from `<pre>`
@@ -900,12 +981,15 @@ pub(crate) fn sanitized_html(
     id: NodeId,
     page_url: Option<&str>,
 ) -> String {
-    let mut output = String::new();
+    let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
+        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
+    });
+    let mut output = String::with_capacity(512);
     fn write(
         dom: &Dom,
         excluded: &Exclusions,
         id: NodeId,
-        page_url: Option<&str>,
+        base_url: Option<&Url>,
         out: &mut String,
     ) {
         if excluded.contains(id) {
@@ -914,7 +998,7 @@ pub(crate) fn sanitized_html(
         let node = dom.node(id);
         match node.kind {
             NodeKind::Text => {
-                out.push_str(&escape_html(&node.data));
+                push_escaped_html(&node.data, out);
                 return;
             }
             NodeKind::Element => {}
@@ -929,19 +1013,19 @@ pub(crate) fn sanitized_html(
                 out.push_str("<pre><code");
                 if let Some(lang) = code_language(dom, id) {
                     out.push_str(" class=\"language-");
-                    out.push_str(&escape_html(&lang));
+                    push_escaped_html(&lang, out);
                     out.push('"');
                 }
                 out.push('>');
-                out.push_str(&escape_html(&code));
+                push_escaped_html(&code, out);
                 out.push_str("</code></pre>");
             }
             return;
         }
-        if tag == "img" && is_badge_or_tracking_img(dom, id, page_url) {
+        if tag == "img" && is_badge_or_tracking_img(dom, id, base_url) {
             return;
         }
-        if tag == "a" && is_badge_only_link(dom, excluded, id, page_url) {
+        if tag == "a" && is_badge_only_link(dom, excluded, id, base_url) {
             return;
         }
         let allowed = matches!(
@@ -1005,16 +1089,20 @@ pub(crate) fn sanitized_html(
             out.push('<');
             out.push_str(tag);
             for (name, value) in &node.attrs {
-                let safe_value = match (tag, name.as_ref()) {
-                    ("a", "href") | ("img", "src") => safe_url(value, page_url),
-                    ("img", "alt") | (_, "title") | (_, "lang") => Some(value.to_string()),
+                let safe_value: Option<std::borrow::Cow<'_, str>> = match (tag, name.as_ref()) {
+                    ("a", "href") | ("img", "src") => {
+                        safe_url_with_base(value, base_url).map(std::borrow::Cow::Owned)
+                    }
+                    ("img", "alt") | (_, "title") | (_, "lang") => {
+                        Some(std::borrow::Cow::Borrowed(value.as_str()))
+                    }
                     _ => None,
                 };
                 if let Some(value) = safe_value {
                     out.push(' ');
                     out.push_str(name);
                     out.push_str("=\"");
-                    out.push_str(&escape_html(&value));
+                    push_escaped_html(&value, out);
                     out.push('"');
                 }
             }
@@ -1022,7 +1110,7 @@ pub(crate) fn sanitized_html(
         }
         if !matches!(tag, "br" | "hr" | "img") {
             for &child in dom.children(id) {
-                write(dom, excluded, child, page_url, out);
+                write(dom, excluded, child, base_url, out);
             }
             if allowed {
                 out.push_str("</");
@@ -1031,7 +1119,7 @@ pub(crate) fn sanitized_html(
             }
         }
     }
-    write(dom, excluded, id, page_url, &mut output);
+    write(dom, excluded, id, parsed_base.as_ref(), &mut output);
     output
 }
 

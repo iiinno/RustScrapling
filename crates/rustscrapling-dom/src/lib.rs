@@ -147,17 +147,23 @@ impl Dom {
         let parent = self.nodes[sibling as usize]
             .parent
             .expect("insert_text_before: sibling has no parent");
-        let siblings = self.nodes[parent as usize].children.clone();
-        let pos = siblings
-            .iter()
-            .position(|&s| s == sibling)
-            .expect("insert_text_before: sibling not in parent");
-        if pos > 0 {
-            let prev = siblings[pos - 1];
-            if self.nodes[prev as usize].kind == NodeKind::Text {
-                self.nodes[prev as usize].data.push_str(data);
-                return;
-            }
+        let (pos, prev_text) = {
+            let siblings = &self.nodes[parent as usize].children;
+            let pos = siblings
+                .iter()
+                .position(|&s| s == sibling)
+                .expect("insert_text_before: sibling not in parent");
+            let prev_text = if pos > 0 {
+                let prev = siblings[pos - 1];
+                (self.nodes[prev as usize].kind == NodeKind::Text).then_some(prev)
+            } else {
+                None
+            };
+            (pos, prev_text)
+        };
+        if let Some(prev) = prev_text {
+            self.nodes[prev as usize].data.push_str(data);
+            return;
         }
         let mut node = Node::new(NodeKind::Text);
         node.data = DomStr::from_str_slice(data);
@@ -236,15 +242,24 @@ impl Dom {
     }
 
     pub fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let sibs = self.element_siblings(id);
+        let parent = self.parent(id)?;
+        let sibs = self.children(parent);
         let pos = sibs.iter().position(|&s| s == id)?;
-        sibs.get(pos + 1).copied()
+        sibs[pos + 1..]
+            .iter()
+            .copied()
+            .find(|&s| self.node(s).is_element())
     }
 
     pub fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
-        let sibs = self.element_siblings(id);
+        let parent = self.parent(id)?;
+        let sibs = self.children(parent);
         let pos = sibs.iter().position(|&s| s == id)?;
-        pos.checked_sub(1).map(|p| sibs[p])
+        sibs[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| self.node(s).is_element())
     }
 
     /// lxml `.text`: content of the first child when it is a text node.
@@ -327,9 +342,13 @@ impl Dom {
         if !node.is_element() {
             return 0;
         }
+        let Some(parent) = self.parent(id) else {
+            return 1;
+        };
         let mut idx = 0;
-        for sib in self.element_siblings(id) {
-            if self.node(sib).tag == node.tag {
+        for &sib in self.children(parent) {
+            let snode = self.node(sib);
+            if snode.is_element() && snode.tag == node.tag {
                 idx += 1;
             }
             if sib == id {
@@ -349,13 +368,24 @@ impl Dom {
         while let Some(n) = cur {
             let node = self.node(n);
             if node.is_element() {
-                let same: Vec<NodeId> = self
-                    .element_siblings(n)
-                    .into_iter()
-                    .filter(|&s| self.node(s).tag == node.tag)
-                    .collect();
-                if same.len() > 1 {
-                    parts.push(format!("{}[{}]", node.tag, self.same_tag_index(n)));
+                let mut total = 0usize;
+                let mut idx = 0usize;
+                if let Some(parent) = self.parent(n) {
+                    for &s in self.children(parent) {
+                        let snode = self.node(s);
+                        if snode.is_element() && snode.tag == node.tag {
+                            total += 1;
+                            if s == n {
+                                idx = total;
+                            }
+                        }
+                    }
+                } else {
+                    total = 1;
+                    idx = 1;
+                }
+                if total > 1 {
+                    parts.push(format!("{}[{}]", node.tag, idx));
                 } else {
                     parts.push(node.tag.to_string());
                 }

@@ -216,7 +216,9 @@ fn matches_compound(dom: &Dom, el: NodeId, comp: &Compound) -> bool {
             (AttrOp::Eq, Some(v)) => v == cond.value,
             (AttrOp::Includes, Some(v)) => v.split_whitespace().any(|w| w == cond.value),
             (AttrOp::DashMatch, Some(v)) => {
-                v == cond.value || v.starts_with(&format!("{}-", cond.value))
+                v == cond.value
+                    || v.strip_prefix(cond.value.as_str())
+                        .is_some_and(|rest| rest.starts_with('-'))
             }
             (AttrOp::Prefix, Some(v)) => !cond.value.is_empty() && v.starts_with(&cond.value),
             (AttrOp::Suffix, Some(v)) => !cond.value.is_empty() && v.ends_with(&cond.value),
@@ -235,18 +237,34 @@ fn matches_compound(dom: &Dom, el: NodeId, comp: &Compound) -> bool {
 }
 
 fn sibling_index(dom: &Dom, el: NodeId, of_type: bool, last: bool) -> Option<(usize, usize)> {
-    let sibs: Vec<NodeId> = if of_type {
-        let tag = &dom.node(el).tag;
-        dom.element_siblings(el)
-            .into_iter()
-            .filter(|&s| &dom.node(s).tag == tag)
-            .collect()
-    } else {
-        dom.element_siblings(el)
+    let Some(parent) = dom.parent(el) else {
+        return Some((1, 1));
     };
-    let pos = sibs.iter().position(|&s| s == el)?;
-    let idx = if last { sibs.len() - pos } else { pos + 1 };
-    Some((idx, sibs.len()))
+    let tag = if of_type {
+        Some(dom.node(el).tag.as_ref())
+    } else {
+        None
+    };
+    let mut total = 0usize;
+    let mut pos = None;
+    for &s in dom.children(parent) {
+        let snode = dom.node(s);
+        if !snode.is_element() {
+            continue;
+        }
+        if let Some(t) = tag {
+            if snode.tag.as_ref() != t {
+                continue;
+            }
+        }
+        if s == el {
+            pos = Some(total);
+        }
+        total += 1;
+    }
+    let pos = pos?;
+    let idx = if last { total - pos } else { pos + 1 };
+    Some((idx, total))
 }
 
 fn nth_matches(a: i64, b: i64, idx: usize) -> bool {
@@ -282,21 +300,7 @@ fn matches_pseudo(dom: &Dom, el: NodeId, pseudo: &PseudoClass) -> bool {
         PseudoClass::Root => dom.document_element() == Some(el),
         PseudoClass::Not(groups) => !groups.iter().any(|g| matches_complex(dom, el, g)),
         PseudoClass::Has(sels) => sels.iter().any(|(comb, g)| {
-            let pool: Vec<NodeId> = match comb {
-                Combinator::Child => dom.element_children(el),
-                Combinator::Adjacent => dom.next_element_sibling(el).into_iter().collect(),
-                Combinator::Sibling => {
-                    let sibs = dom.element_siblings(el);
-                    let pos = sibs.iter().position(|&s| s == el).unwrap_or(0);
-                    sibs.into_iter().skip(pos + 1).collect()
-                }
-                Combinator::Descendant => dom
-                    .descendants_or_self(el)
-                    .into_iter()
-                    .filter(|&n| n != el && dom.node(n).is_element())
-                    .collect(),
-            };
-            pool.iter().any(|&cand| {
+            let check = |cand: NodeId| -> bool {
                 // The relative selector's leftmost compound anchors at the
                 // scope element; remaining parts match from the candidate.
                 if g.parts.len() == 1 {
@@ -304,14 +308,38 @@ fn matches_pseudo(dom: &Dom, el: NodeId, pseudo: &PseudoClass) -> bool {
                 } else {
                     matches_complex(dom, cand, g)
                 }
-            })
+            };
+            match comb {
+                Combinator::Child => dom
+                    .children(el)
+                    .iter()
+                    .copied()
+                    .filter(|&c| dom.node(c).is_element())
+                    .any(check),
+                Combinator::Adjacent => dom.next_element_sibling(el).is_some_and(check),
+                Combinator::Sibling => {
+                    let Some(parent) = dom.parent(el) else {
+                        return false;
+                    };
+                    let sibs = dom.children(parent);
+                    let pos = sibs.iter().position(|&s| s == el).unwrap_or(sibs.len());
+                    sibs[pos + 1..]
+                        .iter()
+                        .copied()
+                        .filter(|&s| dom.node(s).is_element())
+                        .any(check)
+                }
+                Combinator::Descendant => any_descendant_element(dom, el, &check),
+            }
         }),
         PseudoClass::Contains(text) => dom.text_content(el).contains(text.as_str()),
         PseudoClass::Lang(lang) => {
             let mut cur = Some(el);
             while let Some(n) = cur {
                 if let Some(v) = dom.attr(n, "lang").or_else(|| dom.attr(n, "xml:lang")) {
-                    return v == lang || v.starts_with(&format!("{}-", lang));
+                    return v == lang
+                        || v.strip_prefix(lang.as_str())
+                            .is_some_and(|rest| rest.starts_with('-'));
                 }
                 cur = dom.parent(n).filter(|&p| dom.node(p).is_element());
             }
@@ -338,6 +366,21 @@ fn matches_pseudo(dom: &Dom, el: NodeId, pseudo: &PseudoClass) -> bool {
                 && dom.attr(el, "href").is_some()
         }
     }
+}
+
+fn any_descendant_element(dom: &Dom, id: NodeId, pred: &impl Fn(NodeId) -> bool) -> bool {
+    for &child in dom.children(id) {
+        if dom.node(child).is_element() {
+            if pred(child) || any_descendant_element(dom, child, pred) {
+                return true;
+            }
+        } else if dom.node(child).kind == NodeKind::Document
+            && any_descendant_element(dom, child, pred)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------- parser ----------
