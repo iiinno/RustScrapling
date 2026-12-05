@@ -74,13 +74,21 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
     let metadata =
         metadata::extract_metadata(dom, &excluded, options.page_url, options.content_language);
     let selection = select_content_node(dom, &excluded);
-    let (root, mut stats) = (selection.root.unwrap_or(dom.root), selection.stats);
+    let (mut root, mut stats) = (selection.root.unwrap_or(dom.root), selection.stats);
     let removed_chrome = excluded.filter_unmarked_chrome(dom, root);
     stats.removed_chrome_blocks = removed_chrome.removed_blocks;
     stats.removed_chrome_reasons = removed_chrome.reasons;
+    let mut text = sanitize::plain_text(dom, &excluded, root);
+    if structured::non_whitespace_chars(&text) == 0 {
+        if let Some(toc_root) = excluded.recover_standalone_toc(dom) {
+            root = toc_root;
+            text = sanitize::plain_text(dom, &excluded, root);
+            let recovered_chars = structured::non_whitespace_chars(&text);
+            stats = build_stats(recovered_chars, recovered_chars, true);
+        }
+    }
     let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
     let mut markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
-    let mut text = sanitize::plain_text(dom, &excluded, root);
     let headings = dom
         .descendants_or_self(root)
         .into_iter()
@@ -477,5 +485,62 @@ mod extraction_coverage_tests {
         assert!(page.stats.retained_ratio > 0.90, "stats={:?}", page.stats);
         assert!(page.stats.page_chars > 500);
         assert_eq!(page.stats.extracted_chars, page.stats.page_chars);
+    }
+
+    #[test]
+    fn standalone_toc_class_page_is_recovered_without_header_chrome() {
+        // Regression for #224 (WHATWG HTML Standard multipage index shape):
+        // `<header>` + `<h2 class="no-num no-toc">` + `<ol class="toc">` with
+        // `<li id="toc-...">` items.
+        let items: String = (1..=30)
+            .map(|i| {
+                format!(
+                    "<li id=\"toc-sec-{i}\"><a href=\"sec-{i}.html\">{i} Specification chapter detailing syntax and semantics</a></li>"
+                )
+            })
+            .collect();
+        let html = format!(
+            "<html><body><header><h1>HTML Living Standard</h1><nav><a href=\"/issues\">Issues</a></nav></header>\
+             <h2 id=\"table-of-contents\" class=\"no-num no-toc\">Table of contents</h2>\
+             <ol class=\"toc\">{items}</ol><script>ignoredScript()</script></body></html>"
+        );
+        let page = extract(&html, ExtractOptions::default()).expect("extract");
+        assert!(page.stats.used_full_page_fallback, "stats={:?}", page.stats);
+        assert!(
+            page.stats.extracted_chars >= 1_000,
+            "stats={:?}",
+            page.stats
+        );
+        assert!(page.text.contains("Table of contents"));
+        assert!(page.text.contains("Specification chapter detailing syntax"));
+        assert!(!page.text.contains("ignoredScript"));
+        assert!(!page.text.contains("Issues"));
+    }
+
+    #[test]
+    fn standalone_large_nav_toc_is_recovered_while_small_nav_shell_stays_empty() {
+        // Large standalone `<nav>` outside `<header>`/`<footer>` (W3C TOC shape).
+        let items: String = (1..=50)
+            .map(|i| {
+                format!(
+                    "<li id=\"toc-{i}\"><a href=\"#s{i}\">Section {i}: Complete normative grammar and processing rules</a></li>"
+                )
+            })
+            .collect();
+        let big = format!(
+            "<html><body><header>Banner</header><nav id=\"toc\"><ol class=\"toc\">{items}</ol><script>skip()</script></nav></body></html>"
+        );
+        let big_page = extract(&big, ExtractOptions::default()).expect("extract big nav");
+        assert!(big_page.stats.used_full_page_fallback);
+        assert!(big_page.stats.extracted_chars >= 1_500);
+        assert!(big_page.text.contains("Section 1:"));
+        assert!(!big_page.text.contains("skip()"));
+        assert!(!big_page.text.contains("Banner"));
+
+        // Small `<nav>` JS app shell must still produce 0 extracted chars (#123).
+        let small = "<html><body><header><nav><a href=\"/\">Home</a> <a href=\"/login\">Login</a></nav></header><div id=\"app\"></div><footer>Copyright</footer></body></html>";
+        let small_page = extract(small, ExtractOptions::default()).expect("extract small nav");
+        assert_eq!(small_page.stats.extracted_chars, 0);
+        assert!(small_page.text.trim().is_empty());
     }
 }

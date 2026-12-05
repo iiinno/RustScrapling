@@ -50,8 +50,22 @@ pub(crate) struct RemovedChromeSummary {
     pub(crate) reasons: Vec<String>,
 }
 
+/// Minimum non-whitespace characters required to recover a page whose only
+/// body content was excluded because of `"toc"` class/id tokens (e.g. WHATWG
+/// HTML Standard multipage index).
+const STANDALONE_TOC_MIN_CHARS: usize = 400;
+
+/// Minimum non-whitespace characters required to recover a standalone `<nav>`
+/// (or `role="navigation"`) outside `<header>`/`<footer>` when the page has no
+/// other visible body text (e.g. W3C spec TOC pages).
+const STANDALONE_NAV_TOC_MIN_CHARS: usize = 1_500;
+
 impl Exclusions {
     pub(crate) fn new(dom: &Dom) -> Self {
+        Self::build(dom, true)
+    }
+
+    fn build(dom: &Dom, exclude_toc: bool) -> Self {
         let mut wraps = vec![false; dom.nodes.len()];
         for &id in dom.descendants_or_self(dom.root).iter().rev() {
             let own = matches!(dom.node(id).tag.as_ref(), "article" | "main")
@@ -60,7 +74,7 @@ impl Exclusions {
         }
         Self(
             (0..dom.nodes.len())
-                .map(|index| excluded(dom, index as NodeId, wraps[index]))
+                .map(|index| excluded(dom, index as NodeId, wraps[index], exclude_toc))
                 .collect(),
         )
     }
@@ -306,6 +320,70 @@ impl Exclusions {
         }
         summary
     }
+
+    /// Recover standalone table-of-contents pages that would otherwise extract
+    /// 0 visible characters because their body is marked with `"toc"` class/id
+    /// tokens (such as the WHATWG HTML Standard multipage index) or lives in a
+    /// large standalone `<nav>` outside `<header>`/`<footer>` (#224).
+    ///
+    /// Returns `None` for small chrome-only JS app shells so `empty` / `thin`
+    /// classification stays intact (#123).
+    pub(crate) fn recover_standalone_toc(&mut self, dom: &Dom) -> Option<NodeId> {
+        let mut without_toc = Self::build(dom, false);
+        let body_id = dom
+            .descendants_or_self(dom.root)
+            .into_iter()
+            .find(|&id| dom.node(id).is_element() && dom.node(id).tag == "body")
+            .unwrap_or(dom.root);
+
+        let toc_chars = non_ws_chars(&plain_text(dom, &without_toc, body_id));
+        if toc_chars >= STANDALONE_TOC_MIN_CHARS {
+            *self = without_toc;
+            return Some(body_id);
+        }
+
+        let mut best_nav: Option<(NodeId, usize)> = None;
+        for id in dom.descendants_or_self(body_id) {
+            if id == body_id {
+                continue;
+            }
+            let node = dom.node(id);
+            if node.kind != NodeKind::Element {
+                continue;
+            }
+            let is_nav = node.tag == "nav"
+                || dom
+                    .attr(id, "role")
+                    .is_some_and(|role| role.eq_ignore_ascii_case("navigation"));
+            if !is_nav
+                || is_hidden_element(dom, id)
+                || chrome_names(dom, id, false)
+                || dom
+                    .parent(id)
+                    .is_some_and(|p| has_excluded_ancestor(dom, &without_toc, p, body_id))
+            {
+                continue;
+            }
+            without_toc.0[id as usize] = false;
+            let chars = non_ws_chars(&plain_text(dom, &without_toc, id));
+            without_toc.0[id as usize] = true;
+            if chars >= STANDALONE_NAV_TOC_MIN_CHARS
+                && best_nav.is_none_or(|(_, best)| chars > best)
+            {
+                best_nav = Some((id, chars));
+            }
+        }
+        if let Some((nav_id, _)) = best_nav {
+            without_toc.0[nav_id as usize] = false;
+            *self = without_toc;
+            return Some(nav_id);
+        }
+        None
+    }
+}
+
+fn non_ws_chars(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 fn contains_ascii_phrase(haystack_lower: &str, phrase: &str) -> bool {
@@ -424,10 +502,35 @@ fn block_has_cta_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> bool {
     false
 }
 
+fn is_hidden_element(dom: &Dom, id: NodeId) -> bool {
+    let node = dom.node(id);
+    if dom.attr(id, "hidden").is_some() || dom.attr(id, "inert").is_some() {
+        return true;
+    }
+    // Closed <details> bodies are not visible to the reader. Dropping them
+    // also avoids carrying instructions hidden behind collapsed UI
+    // (docs/DECISIONS.md D-018).
+    if node.tag == "details" && dom.attr(id, "open").is_none() {
+        return true;
+    }
+    if dom
+        .attr(id, "aria-hidden")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = dom.attr(id, "style") {
+        if inline_style_excludes(style) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `wraps_main` says whether the node is or contains an `<article>`, a
 /// `<main>` or a `role="main"` region: the explicit content signals that
 /// outrank a name.
-fn excluded(dom: &Dom, id: NodeId, wraps_main: bool) -> bool {
+fn excluded(dom: &Dom, id: NodeId, wraps_main: bool, exclude_toc: bool) -> bool {
     let node = dom.node(id);
     if node.kind != NodeKind::Element {
         return false;
@@ -469,19 +572,7 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool) -> bool {
     if node.tag == "aside" && !wraps_main {
         return true;
     }
-    if dom.attr(id, "hidden").is_some() || dom.attr(id, "inert").is_some() {
-        return true;
-    }
-    // Closed <details> bodies are not visible to the reader. Dropping them
-    // also avoids carrying instructions hidden behind collapsed UI
-    // (docs/DECISIONS.md D-018).
-    if node.tag == "details" && dom.attr(id, "open").is_none() {
-        return true;
-    }
-    if dom
-        .attr(id, "aria-hidden")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    {
+    if is_hidden_element(dom, id) {
         return true;
     }
     if dom.attr(id, "role").is_some_and(|role| {
@@ -495,17 +586,12 @@ fn excluded(dom: &Dom, id: NodeId, wraps_main: bool) -> bool {
     }) {
         return true;
     }
-    if let Some(style) = dom.attr(id, "style") {
-        if inline_style_excludes(style) {
-            return true;
-        }
-    }
     // Class and id words are a guess; an element that wraps the page's
     // <article> or <main> is the layout around the content, not chrome.
     // Tailwind names its grid templates after their columns
     // (`lg:grid-cols-sidebar-content` on react.dev), and pages wrap the
     // article in `with-sidebar` containers.
-    chrome_names(dom, id) && !wraps_main
+    chrome_names(dom, id, exclude_toc) && !wraps_main
 }
 
 /// Class or id parts that mark site chrome. Every hyphen/underscore separated
@@ -549,18 +635,21 @@ const CHROME_WORDS: &[&str] = &[
 /// the field label is hidden.
 const CHROME_CLASSES: &[&str] = &["hidden", "related"];
 
-fn has_chrome_word(value: &str) -> bool {
+fn has_chrome_word(value: &str, exclude_toc: bool) -> bool {
     value
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|token| {
             CHROME_WORDS
                 .iter()
-                .any(|word| token.eq_ignore_ascii_case(word))
+                .any(|word| (exclude_toc || *word != "toc") && token.eq_ignore_ascii_case(word))
         })
 }
 
-fn chrome_names(dom: &Dom, id: NodeId) -> bool {
-    if dom.attr(id, "id").is_some_and(has_chrome_word) {
+fn chrome_names(dom: &Dom, id: NodeId, exclude_toc: bool) -> bool {
+    if dom
+        .attr(id, "id")
+        .is_some_and(|v| has_chrome_word(v, exclude_toc))
+    {
         return true;
     }
     dom.attr(id, "class").is_some_and(|value| {
@@ -568,7 +657,7 @@ fn chrome_names(dom: &Dom, id: NodeId) -> bool {
             CHROME_CLASSES
                 .iter()
                 .any(|word| name.eq_ignore_ascii_case(word))
-                || has_chrome_word(name)
+                || has_chrome_word(name, exclude_toc)
         })
     })
 }
