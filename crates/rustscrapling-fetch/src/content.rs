@@ -272,10 +272,9 @@ impl<'a> ContentInput<'a> {
             if !self.browser_dom() {
                 if let Some(binary) = detect_binary_info(Some(self.content_type()), self.body) {
                     if self.body.is_empty() {
-                        return Err(self.failure(
-                            FetchErrorKind::Empty,
-                            "Source has no usable content",
-                        ));
+                        return Err(
+                            self.failure(FetchErrorKind::Empty, "Source has no usable content")
+                        );
                     }
                     return Ok(DecodedContent {
                         source: String::new(),

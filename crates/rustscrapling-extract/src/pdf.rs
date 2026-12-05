@@ -934,10 +934,8 @@ impl PdfDoc {
                                             let decoded = decode_text_bytes(bytes, current_font);
                                             out.push_str(&decoded);
                                         }
-                                        ContentToken::Num(kern) => {
-                                            if *kern <= -180.0 {
-                                                push_space_if_needed(&mut out);
-                                            }
+                                        ContentToken::Num(kern) if *kern <= -180.0 => {
+                                            push_space_if_needed(&mut out);
                                         }
                                         _ => {}
                                     }
@@ -1256,7 +1254,7 @@ fn decode_text_bytes(bytes: &[u8], font: Option<&FontDecoder>) -> String {
         if let Some(ref cmap) = decoder.cmap {
             return cmap.decode(bytes);
         }
-        if decoder.identity_2byte && bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        if decoder.identity_2byte && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
             return decode_utf16be(bytes);
         }
         if !decoder.differences.is_empty() {
@@ -1291,16 +1289,20 @@ pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> String {
 
 fn decode_utf16be(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_be_bytes(c))
         .collect();
     String::from_utf16_lossy(&units)
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     String::from_utf16_lossy(&units)
 }
