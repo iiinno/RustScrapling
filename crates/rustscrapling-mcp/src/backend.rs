@@ -2806,6 +2806,7 @@ fn render_http(
                 | rustscrapling_fetch::FetchErrorKind::LoginRequired
                 | rustscrapling_fetch::FetchErrorKind::Empty
                 | rustscrapling_fetch::FetchErrorKind::NeedsRendering
+                | rustscrapling_fetch::FetchErrorKind::ThinContent
         ) {
             return Err(BackendError::from_fetch_error(err));
         }

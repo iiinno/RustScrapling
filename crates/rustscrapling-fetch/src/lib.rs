@@ -73,8 +73,8 @@ pub use limitbreak::{
 pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
 pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSource};
 pub use plugins::{
-    PlaybookScrollSpec, PlaybookSpec, PluginKind, PluginManifest, PluginRegistry, PluginRequest,
-    PluginResponse, PLUGIN_CONTRACT_VERSION,
+    PlaybookScrollSpec, PlaybookSpec, PluginKind, PluginManifest, PluginProtocol, PluginRegistry,
+    PluginRequest, PluginResponse, PLUGIN_CONTRACT_VERSION,
 };
 pub use rate_limit::{
     parse_retry_after, parse_retry_after_value, AimdConfig, HostAimdSnapshot, HostRateController,
@@ -1620,6 +1620,15 @@ impl Fetcher {
                         deadline: err.deadline.clone(),
                         elapsed_ms: ms,
                     });
+                    if err.kind == FetchErrorKind::ThinContent {
+                        self.record_outcome(&request.url, choice, false, ms).await;
+                        let mut err = err;
+                        if err.final_url.is_none() {
+                            err.final_url = last_url;
+                        }
+                        err.attempts = attempts;
+                        return Err(err);
+                    }
                     if !escalatable(&err, self.options.detect_blocks) {
                         if let Ok(host) = domain(&request.url) {
                             if let Some(alt) = self

@@ -399,6 +399,9 @@ impl<'a> ContentInput<'a> {
             {
                 return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
+            if let Some(err) = self.thin_scripted_browser_defect(&source, page.stats.page_chars) {
+                return Err(err);
+            }
             let warnings = self.warnings();
             return Ok(DecodedContent {
                 source,
@@ -896,6 +899,88 @@ fn skip_tag(bytes: &[u8]) -> usize {
 /// Minimum effective text score required before an HTTP HTML page is trusted
 /// without browser escalation for Latin-script pages.
 pub(crate) const MIN_USEFUL_TEXT_LATIN: usize = 200;
+
+/// Minimum extracted main text for a scripted browser-rendered page (#98).
+const MIN_BROWSER_SCRIPTED_TEXT: usize = 120;
+
+impl<'a> ContentInput<'a> {
+    /// A scripted page that was already rendered by a browser but still
+    /// shows an unrendered loading shell under [`MIN_BROWSER_SCRIPTED_TEXT`]
+    /// characters is a typed `thin` failure rather than a fake success (#98).
+    fn thin_scripted_browser_defect(&self, source: &str, page_chars: usize) -> Option<FetchError> {
+        if !(self.browser_dom()
+            && page_chars < MIN_BROWSER_SCRIPTED_TEXT
+            && has_executable_script(source)
+            && is_unrendered_loading_shell(source))
+        {
+            return None;
+        }
+        Some(self.failure(
+            FetchErrorKind::ThinContent,
+            "Browser rendered page remained too thin after waiting for scripts",
+        ))
+    }
+}
+
+/// Whether `body` (already lowercased) contains a generic `loading <label>...`
+/// placeholder phrase without matching site-specific literals.
+fn has_loading_ellipsis(body: &str) -> bool {
+    let mut rest = body;
+    while let Some(pos) = rest.find("loading") {
+        let after = &rest[pos + "loading".len()..];
+        let trimmed = after.trim_start_matches(' ');
+        if trimmed.starts_with("...") || trimmed.starts_with('\u{2026}') {
+            return true;
+        }
+        // Generic `loading <short noun phrase>...` (up to 24 ASCII letters/spaces).
+        let mut word_len = 0usize;
+        for ch in trimmed.chars() {
+            if (ch.is_ascii_alphabetic() || ch == ' ') && word_len < 24 {
+                word_len += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if word_len > 0 {
+            let tail = &trimmed[word_len..];
+            if tail.starts_with("...") || tail.starts_with('\u{2026}') {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Whether a thin browser-rendered HTML document still carries an unrendered
+/// loading placeholder, spinner, or busy indicator (#98).
+fn is_unrendered_loading_shell(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let has_loading_attr = lower.contains("aria-busy=\"true\"")
+        || lower.contains("aria-busy='true'")
+        || lower.contains("role=\"progressbar\"")
+        || lower.contains("role='progressbar'")
+        || lower.contains("class=\"spinner\"")
+        || lower.contains("class=\"loading\"")
+        || lower.contains("class=\"skeleton\"");
+    if has_loading_attr {
+        return true;
+    }
+    let body = match lower.find("<body") {
+        Some(idx) => &lower[idx..],
+        None => &lower,
+    };
+    has_loading_ellipsis(body)
+        || [
+            "loading the application",
+            "now loading",
+            "please wait",
+            "読み込み中",
+            "読込中",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker))
+}
 
 /// Calibrated minimum effective text score for CJK-heavy pages (Japanese,
 /// Chinese, Korean). With 2.5x per-character weighting, a concise ~60-char

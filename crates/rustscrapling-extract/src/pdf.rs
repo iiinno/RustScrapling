@@ -239,6 +239,7 @@ pub fn extract_pdf_page(
         headings,
         paragraphs,
         stats,
+        structured: None,
     })
 }
 
