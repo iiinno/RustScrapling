@@ -272,8 +272,13 @@ impl<'a> ContentInput<'a> {
         query: Option<&str>,
         pdf_options: Option<PdfExtractOptions>,
     ) -> Result<DecodedContent, FetchError> {
-        if let Some(err) = self.waf_defect() {
-            return Err(err);
+        let is_raw_2xx_pdf = (200..300).contains(&self.status)
+            && !self.browser_dom()
+            && self.body.starts_with(b"%PDF-");
+        if !is_raw_2xx_pdf {
+            if let Some(err) = self.waf_defect() {
+                return Err(err);
+            }
         }
         if self.status == 429 && !is_challenge(self.body) {
             let retry_after_s = crate::rate_limit::parse_retry_after(self.headers)
@@ -290,7 +295,7 @@ impl<'a> ContentInput<'a> {
                 deadline: None,
             });
         }
-        if blocked_page(self.status, self.body) {
+        if !is_raw_2xx_pdf && blocked_page(self.status, self.body) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
         if !(200..300).contains(&self.status) && self.status != 304 {
@@ -340,6 +345,9 @@ impl<'a> ContentInput<'a> {
             if self.body.is_empty() {
                 return Err(self.failure(FetchErrorKind::Empty, "Source has no usable content"));
             }
+            // Still reject explicitly declared unsupported `charset=` header
+            // values (O(1) header-only check, never scans binary body bytes).
+            let _ = self.source_encoding()?;
             return Ok(DecodedContent {
                 source: String::new(),
                 extracted: None,

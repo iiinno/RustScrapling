@@ -842,7 +842,7 @@ fn empty_placeholder_mount_with_inline_script_returns_typed_thin_error() {
     // label leave an empty placeholder container beside a sizable inline script.
     let script_payload = "var items = [".to_owned() + &"\"item\",".repeat(60) + "];";
     let html = format!(
-        "<html><body><header><h1>Catalog</h1><a href=\"/login\">Login</a></header>\
+        "<html><body><div class=\"header-box\"><h1>Catalog</h1><p><a href=\"/login\">Login</a></p></div>\
          <script>setTimeout(function(){{{script_payload}}}, 10000);</script>\
          <div id=\"itemsPlaceholder\"></div></body></html>"
     );
