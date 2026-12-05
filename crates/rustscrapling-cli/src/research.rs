@@ -1,17 +1,23 @@
 //! `rustscrapling research` (§4.4): pluggable search provider (native RustXNG / SearXNG
-//! HTTP JSON or external CLI plugin) -> concurrent bounded fetch -> URL canonicalization
-//! & SHA-256 content deduplication -> optional WARC archive -> mechanically cited
-//! Markdown / JSONL output from §4.1 provenance.
+//! HTTP JSON, external CLI plugin, or built-in keyless HTML search engines with sequential
+//! fallback) -> concurrent bounded fetch -> URL canonicalization & SHA-256 content
+//! deduplication -> optional WARC archive -> mechanically cited Markdown / JSONL output
+//! from §4.1 provenance.
 
 use clap::{Args, ValueEnum};
+use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
+use rustscrapling_dom::{Dom, NodeId};
 use rustscrapling_extract::{
     extract_with_provenance, sha256_digest, ProvenanceDocument, ProvenanceMeta, WarcRecord,
     WarcWriter,
 };
 use rustscrapling_fetch::{ContentInput, FetchOptions, FetchTier, Fetcher};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
+use rustscrapling_select::css::css;
+use rustscrapling_select::Selection;
 use serde_json::json;
 use std::collections::HashSet;
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use std::sync::Arc;
@@ -36,6 +42,67 @@ pub enum ResearchTier {
     Auto,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum SearchEngineChoice {
+    /// Try built-in keyless engines in order (ddg -> mojeek -> bing).
+    #[default]
+    Auto,
+    /// DuckDuckGo HTML endpoint.
+    Ddg,
+    /// Mojeek HTML endpoint.
+    Mojeek,
+    /// Bing HTML endpoint.
+    Bing,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinSearchEngine {
+    Ddg,
+    Mojeek,
+    Bing,
+}
+
+impl BuiltinSearchEngine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ddg => "ddg",
+            Self::Mojeek => "mojeek",
+            Self::Bing => "bing",
+        }
+    }
+
+    pub fn default_endpoint(&self) -> &'static str {
+        match self {
+            Self::Ddg => "https://html.duckduckgo.com/html/",
+            Self::Mojeek => "https://www.mojeek.com/search",
+            Self::Bing => "https://www.bing.com/search",
+        }
+    }
+
+    fn override_env_var(&self) -> &'static str {
+        match self {
+            Self::Ddg => "RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL",
+            Self::Mojeek => "RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL",
+            Self::Bing => "RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL",
+        }
+    }
+}
+
+impl SearchEngineChoice {
+    pub fn engines(&self) -> Vec<BuiltinSearchEngine> {
+        match self {
+            Self::Auto => vec![
+                BuiltinSearchEngine::Ddg,
+                BuiltinSearchEngine::Mojeek,
+                BuiltinSearchEngine::Bing,
+            ],
+            Self::Ddg => vec![BuiltinSearchEngine::Ddg],
+            Self::Mojeek => vec![BuiltinSearchEngine::Mojeek],
+            Self::Bing => vec![BuiltinSearchEngine::Bing],
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct ResearchArgs {
     /// Research question / query passed to the search provider and BM25 ranker.
@@ -48,6 +115,10 @@ pub struct ResearchArgs {
     /// RustXNG / SearXNG or generic JSON search endpoint (or set RUSTXNG_ENDPOINT / RUSTSCRAPLING_SEARCH_PROVIDER_URL).
     #[arg(long)]
     pub provider_url: Option<String>,
+    /// Built-in keyless search engine to use when no external provider is configured
+    /// (default: auto, which tries ddg -> mojeek -> bing in order).
+    #[arg(long, value_enum)]
+    pub search_engine: Option<SearchEngineChoice>,
     /// Optional search categories passed to RustXNG/SearXNG (e.g. "general,it,science").
     #[arg(long)]
     pub categories: Option<String>,
@@ -83,10 +154,129 @@ pub struct ResearchArgs {
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub url: String,
+    pub title: String,
+    pub snippet: String,
 }
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SearchAttemptOutcome {
+    Ok,
+    Blocked,
+    HttpStatus,
+    NetworkError,
+    DecodeError,
+    ParseError,
+    EmptyResults,
+}
+
+impl SearchAttemptOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Blocked => "blocked",
+            Self::HttpStatus => "http_status",
+            Self::NetworkError => "network_error",
+            Self::DecodeError => "decode_error",
+            Self::ParseError => "parse_error",
+            Self::EmptyResults => "empty_results",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchAttempt {
+    pub engine: String,
+    pub outcome: SearchAttemptOutcome,
+    pub status: Option<u16>,
+    pub hits: usize,
+    pub reason: Option<String>,
+}
+
+impl SearchAttempt {
+    pub fn to_json(&self) -> serde_json::Value {
+        json!({
+            "engine": self.engine,
+            "outcome": self.outcome.as_str(),
+            "status": self.status,
+            "hits": self.hits,
+            "reason": self.reason,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMetadata {
+    pub engine: Option<String>,
+    pub attempts: Vec<SearchAttempt>,
+}
+
+impl SearchMetadata {
+    pub fn to_json(&self) -> serde_json::Value {
+        json!({
+            "engine": self.engine,
+            "attempts": self.attempts.iter().map(SearchAttempt::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinEngineSpec {
+    pub engine: BuiltinSearchEngine,
+    pub endpoint: String,
+}
+
+impl BuiltinEngineSpec {
+    pub fn default_for(choice: SearchEngineChoice) -> Vec<Self> {
+        choice
+            .engines()
+            .into_iter()
+            .map(|engine| {
+                let endpoint = std::env::var(engine.override_env_var())
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| engine.default_endpoint().to_string());
+                Self { engine, endpoint }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinSearchResult {
+    pub engine: BuiltinSearchEngine,
+    pub hits: Vec<SearchHit>,
+    pub attempts: Vec<SearchAttempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinSearchError {
+    pub attempts: Vec<SearchAttempt>,
+}
+
+impl fmt::Display for BuiltinSearchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "all built-in search engines failed: ")?;
+        for (i, attempt) in self.attempts.iter().enumerate() {
+            if i > 0 {
+                write!(f, "; ")?;
+            }
+            let detail = attempt.reason.as_deref().unwrap_or("unknown failure");
+            write!(
+                f,
+                "{} ({}: {})",
+                attempt.engine,
+                attempt.outcome.as_str(),
+                detail
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BuiltinSearchError {}
 
 pub trait SearchProvider {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, String>;
@@ -148,13 +338,423 @@ pub fn parse_provider_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, St
     };
     for item in arr {
         if let Some(u) = item.as_str() {
-            hits.push(SearchHit { url: u.to_string() });
+            hits.push(SearchHit {
+                url: u.to_string(),
+                title: String::new(),
+                snippet: String::new(),
+            });
         } else if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
-            hits.push(SearchHit { url: u.to_string() });
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let snippet = item
+                .get("snippet")
+                .or_else(|| item.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            hits.push(SearchHit {
+                url: u.to_string(),
+                title,
+                snippet,
+            });
         }
     }
     hits.truncate(limit);
     Ok(hits)
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_base64url(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Unwrap search engine redirect wrappers (such as DuckDuckGo `/l/?uddg=...`
+/// and Bing `/ck/a?...&u=a1...`) to their clean HTTP(S) target URL.
+pub fn unwrap_search_redirect_url(engine: BuiltinSearchEngine, raw_href: &str) -> Option<String> {
+    let trimmed = raw_href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("javascript:") {
+        return None;
+    }
+
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    let base = Url::parse(engine.default_endpoint()).ok()?;
+    let parsed = Url::parse(&normalized)
+        .or_else(|_| base.join(&normalized))
+        .ok()?;
+
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path();
+
+    // DuckDuckGo redirect wrapper: /l/?uddg=<percent-encoded-url>
+    if (engine == BuiltinSearchEngine::Ddg
+        || host == "duckduckgo.com"
+        || host.ends_with(".duckduckgo.com"))
+        && (path == "/l/" || path == "/l")
+    {
+        let target = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "uddg")
+            .map(|(_, v)| v.into_owned())?;
+        let target_url = Url::parse(&target).ok()?;
+        return matches!(target_url.scheme(), "http" | "https").then(|| target_url.to_string());
+    }
+
+    // Skip DuckDuckGo ad redirects.
+    if (host == "duckduckgo.com" || host.ends_with(".duckduckgo.com")) && path == "/y.js" {
+        return None;
+    }
+
+    // Bing click redirect wrapper: /ck/a?...&u=a1<base64url>
+    if (engine == BuiltinSearchEngine::Bing || host == "bing.com" || host.ends_with(".bing.com"))
+        && path.starts_with("/ck/a")
+    {
+        let u_val = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "u")
+            .map(|(_, v)| v.into_owned())?;
+        let decoded = if let Some(b64) = u_val.strip_prefix("a1") {
+            decode_base64url(b64)?
+        } else {
+            u_val
+        };
+        let target_url = Url::parse(&decoded).ok()?;
+        return matches!(target_url.scheme(), "http" | "https").then(|| target_url.to_string());
+    }
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+
+    Some(parsed.to_string())
+}
+
+fn select_elements(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
+    let matches =
+        css(dom, scope, selector).map_err(|e| format!("CSS selector '{selector}': {e}"))?;
+    Ok(matches
+        .into_iter()
+        .filter_map(|sel| match sel {
+            Selection::Element(id) => Some(id),
+            Selection::Text(_) => None,
+        })
+        .collect())
+}
+
+fn select_first_element(
+    dom: &Dom,
+    scope: NodeId,
+    selectors: &[&str],
+) -> Result<Option<NodeId>, String> {
+    for selector in selectors {
+        let elems = select_elements(dom, scope, selector)?;
+        if let Some(first) = elems.into_iter().next() {
+            return Ok(Some(first));
+        }
+    }
+    Ok(None)
+}
+
+/// Extract `(url, title, snippet)` search hits from a built-in engine's HTML
+/// response using `rustscrapling-select` CSS selectors.
+pub fn parse_builtin_search_html(
+    engine: BuiltinSearchEngine,
+    html: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let dom = parse_html5(html, &Html5Options::default())?;
+    let Some(root) = dom.document_element() else {
+        return Ok(Vec::new());
+    };
+
+    let (container_selectors, link_selectors, snippet_selectors): (&[&str], &[&str], &[&str]) =
+        match engine {
+            BuiltinSearchEngine::Ddg => (
+                &[".result"],
+                &["a.result__a", ".result__title a"],
+                &[".result__snippet", ".result__body"],
+            ),
+            BuiltinSearchEngine::Mojeek => (
+                &[
+                    "ul.results-standard > li",
+                    ".results-standard li",
+                    "li.result",
+                ],
+                &["a.title", "h2 a", "a.ob"],
+                &["p.s", ".s", "p"],
+            ),
+            BuiltinSearchEngine::Bing => (
+                &["li.b_algo"],
+                &["h2 a", ".b_title a", "a"],
+                &[
+                    ".b_caption p",
+                    "p.b_lineclamp2",
+                    "p.b_lineclamp3",
+                    "p.b_lineclamp4",
+                    ".b_snippet",
+                    "p",
+                ],
+            ),
+        };
+
+    let mut containers = Vec::new();
+    for sel in container_selectors {
+        let found = select_elements(&dom, root, sel)?;
+        if !found.is_empty() {
+            containers = found;
+            break;
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    for container in containers {
+        if engine == BuiltinSearchEngine::Ddg {
+            if let Some(classes) = dom.attr(container, "class") {
+                if classes
+                    .split_whitespace()
+                    .any(|tok| tok == "result--ad" || tok == "result--more")
+                {
+                    continue;
+                }
+            }
+        }
+
+        let Some(link_id) = select_first_element(&dom, container, link_selectors)? else {
+            continue;
+        };
+        let Some(raw_href) = dom.attr(link_id, "href") else {
+            continue;
+        };
+        let Some(url) = unwrap_search_redirect_url(engine, raw_href) else {
+            continue;
+        };
+        let key = canonicalize_url(&url);
+        if !seen.insert(key) {
+            continue;
+        }
+
+        let title = normalize_ws(&dom.text_content(link_id));
+        let snippet = match select_first_element(&dom, container, snippet_selectors)? {
+            Some(snip_id) => normalize_ws(&dom.text_content(snip_id)),
+            None => String::new(),
+        };
+
+        hits.push(SearchHit {
+            url,
+            title,
+            snippet,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(hits)
+}
+
+pub fn build_builtin_search_url(endpoint: &str, query: &str) -> Result<String, String> {
+    let mut parsed = Url::parse(endpoint)
+        .map_err(|e| format!("invalid built-in search endpoint '{endpoint}': {e}"))?;
+    parsed.query_pairs_mut().append_pair("q", query);
+    Ok(parsed.to_string())
+}
+
+fn detect_block_reason(status: u16, html: &str) -> Option<String> {
+    if status == 202 {
+        return Some("HTTP 202 anti-bot challenge".to_string());
+    }
+    let lower = html.to_ascii_lowercase();
+    let markers = [
+        ("anomaly.js", "anti-bot anomaly challenge"),
+        ("bots use duckduckgo", "DuckDuckGo bot challenge"),
+        ("please complete the following challenge", "bot challenge"),
+        ("g-recaptcha", "reCAPTCHA challenge"),
+        ("h-captcha", "hCaptcha challenge"),
+        ("cf-chl-", "Cloudflare challenge"),
+        ("verify you are human", "human verification challenge"),
+        ("unusual traffic", "unusual traffic block"),
+        ("are you a robot", "robot verification challenge"),
+        ("captcha", "CAPTCHA challenge"),
+        ("access denied", "access denied"),
+    ];
+    for (needle, label) in markers {
+        if lower.contains(needle) {
+            return Some(format!("{label} detected"));
+        }
+    }
+    None
+}
+
+/// Query built-in keyless HTML search engines sequentially, falling back on
+/// blocks, HTTP/network/parse errors, or empty results. Never returns empty
+/// results as success.
+pub async fn search_builtin_engines(
+    http: &HttpClient,
+    specs: &[BuiltinEngineSpec],
+    query: &str,
+    language: Option<&str>,
+    limit: usize,
+) -> Result<BuiltinSearchResult, BuiltinSearchError> {
+    let mut attempts = Vec::with_capacity(specs.len());
+    let accept_lang = language
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("en-US,en;q=0.9");
+
+    for spec in specs {
+        let engine_name = spec.engine.as_str().to_string();
+        let search_url = match build_builtin_search_url(&spec.endpoint, query) {
+            Ok(u) => u,
+            Err(e) => {
+                attempts.push(SearchAttempt {
+                    engine: engine_name,
+                    outcome: SearchAttemptOutcome::ParseError,
+                    status: None,
+                    hits: 0,
+                    reason: Some(e),
+                });
+                continue;
+            }
+        };
+
+        let req = HttpRequest::get(search_url)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", accept_lang);
+
+        let resp = match http.request(req).await {
+            Ok(r) => r,
+            Err(e) => {
+                attempts.push(SearchAttempt {
+                    engine: engine_name,
+                    outcome: SearchAttemptOutcome::NetworkError,
+                    status: None,
+                    hits: 0,
+                    reason: Some(e.to_string()),
+                });
+                continue;
+            }
+        };
+
+        if resp.status == 403 || resp.status == 429 {
+            attempts.push(SearchAttempt {
+                engine: engine_name,
+                outcome: SearchAttemptOutcome::Blocked,
+                status: Some(resp.status),
+                hits: 0,
+                reason: Some(format!("HTTP {} (blocked or rate-limited)", resp.status)),
+            });
+            continue;
+        }
+
+        if !(200..300).contains(&resp.status) {
+            attempts.push(SearchAttempt {
+                engine: engine_name,
+                outcome: SearchAttemptOutcome::HttpStatus,
+                status: Some(resp.status),
+                hits: 0,
+                reason: Some(format!("HTTP {}", resp.status)),
+            });
+            continue;
+        }
+
+        let html = match ContentInput::from(&resp).decode_source() {
+            Ok(s) => s,
+            Err(e) => {
+                attempts.push(SearchAttempt {
+                    engine: engine_name,
+                    outcome: SearchAttemptOutcome::DecodeError,
+                    status: Some(resp.status),
+                    hits: 0,
+                    reason: Some(e.message),
+                });
+                continue;
+            }
+        };
+
+        let hits = match parse_builtin_search_html(spec.engine, &html, limit.max(1)) {
+            Ok(h) => h,
+            Err(e) => {
+                attempts.push(SearchAttempt {
+                    engine: engine_name,
+                    outcome: SearchAttemptOutcome::ParseError,
+                    status: Some(resp.status),
+                    hits: 0,
+                    reason: Some(e),
+                });
+                continue;
+            }
+        };
+
+        if !hits.is_empty() {
+            attempts.push(SearchAttempt {
+                engine: engine_name,
+                outcome: SearchAttemptOutcome::Ok,
+                status: Some(resp.status),
+                hits: hits.len(),
+                reason: None,
+            });
+            return Ok(BuiltinSearchResult {
+                engine: spec.engine,
+                hits,
+                attempts,
+            });
+        }
+
+        if let Some(block_reason) = detect_block_reason(resp.status, &html) {
+            attempts.push(SearchAttempt {
+                engine: engine_name,
+                outcome: SearchAttemptOutcome::Blocked,
+                status: Some(resp.status),
+                hits: 0,
+                reason: Some(block_reason),
+            });
+        } else {
+            attempts.push(SearchAttempt {
+                engine: engine_name,
+                outcome: SearchAttemptOutcome::EmptyResults,
+                status: Some(resp.status),
+                hits: 0,
+                reason: Some("no search results extracted".to_string()),
+            });
+        }
+    }
+
+    Err(BuiltinSearchError { attempts })
 }
 
 /// Canonicalize URL by removing fragments, common tracking params (`utm_*`, `fbclid`, `gclid`),
@@ -331,11 +931,24 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             .or_else(|| std::env::var("RUSTXNG_ENDPOINT").ok())
             .or_else(|| std::env::var("RUSTSCRAPLING_SEARCH_PROVIDER_URL").ok());
 
+        let mut search_meta = SearchMetadata {
+            engine: None,
+            attempts: Vec::new(),
+        };
+
         if let Some(cmd) = &provider_cmd {
             let provider = CommandSearchProvider {
                 cmd_template: cmd.clone(),
             };
             let hits = provider.search(&args.query, args.max_urls)?;
+            search_meta.engine = Some("provider_cmd".to_string());
+            search_meta.attempts.push(SearchAttempt {
+                engine: "provider_cmd".to_string(),
+                outcome: SearchAttemptOutcome::Ok,
+                status: None,
+                hits: hits.len(),
+                reason: None,
+            });
             candidate_urls.extend(hits.into_iter().map(|h| h.url));
         }
 
@@ -367,10 +980,61 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             }
             let raw = String::from_utf8_lossy(&resp.body);
             let hits = parse_provider_json(&raw, args.max_urls)?;
+            search_meta.engine = Some("provider_url".to_string());
+            search_meta.attempts.push(SearchAttempt {
+                engine: "provider_url".to_string(),
+                outcome: SearchAttemptOutcome::Ok,
+                status: Some(resp.status),
+                hits: hits.len(),
+                reason: None,
+            });
             candidate_urls.extend(hits.into_iter().map(|h| h.url));
         }
 
+        // Priority: external providers (--provider-url / RUSTXNG_ENDPOINT / --provider-cmd)
+        // keep their exact existing behavior. Otherwise, when no explicit --url seeds are
+        // supplied (or --search-engine is explicitly requested), use built-in keyless search.
+        if provider_cmd.is_none() && provider_url.is_none() {
+            if candidate_urls.is_empty() || args.search_engine.is_some() {
+                let choice = args.search_engine.unwrap_or_default();
+                let specs = BuiltinEngineSpec::default_for(choice);
+                match search_builtin_engines(
+                    &http,
+                    &specs,
+                    &args.query,
+                    args.language.as_deref(),
+                    args.max_urls,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        search_meta.engine = Some(res.engine.as_str().to_string());
+                        search_meta.attempts = res.attempts;
+                        candidate_urls.extend(res.hits.into_iter().map(|h| h.url));
+                    }
+                    Err(err) => {
+                        search_meta.attempts = err.attempts.clone();
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "schema_version": 1,
+                                "event": "research_summary",
+                                "search": search_meta.to_json(),
+                                "urls_total": 0,
+                                "urls_emitted": 0,
+                                "urls_skipped": 0,
+                            })
+                        );
+                        return Err(err.to_string());
+                    }
+                }
+            } else {
+                search_meta.engine = Some("urls".to_string());
+            }
+        }
+
         let urls = deduplicate_urls(candidate_urls, args.max_urls);
+        let total_urls = urls.len();
         if urls.is_empty() {
             return Err("no URLs from search provider or --url; specify --provider-url (or RUSTXNG_ENDPOINT), --provider-cmd, or --url".into());
         }
@@ -458,6 +1122,17 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 ResearchFormat::Md => println!("{}", item.doc.to_footnote_markdown()),
             }
         }
+        eprintln!(
+            "{}",
+            json!({
+                "schema_version": 1,
+                "event": "research_summary",
+                "search": search_meta.to_json(),
+                "urls_total": total_urls,
+                "urls_emitted": emitted,
+                "urls_skipped": failures.len(),
+            })
+        );
         if failures.iter().any(|f| f.kind == "warc_write_failed") {
             return Err("the WARC archive is incomplete; see the research_skipped lines".into());
         }
@@ -563,5 +1238,266 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn extracts_ddg_html_results_and_unwraps_redirects() {
+        let html = r#"
+        <html><body>
+          <div class="results">
+            <div class="result result--ad">
+              <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=example.com">Sponsored</a>
+              <a class="result__snippet">Ad snippet</a>
+            </div>
+            <div class="result results_links web-result">
+              <h2 class="result__title">
+                <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Ftokio%2Flatest%3Fq%3D1&amp;rut=abc">Tokio   Docs</a>
+              </h2>
+              <a class="result__snippet">Async runtime for   Rust.</a>
+            </div>
+            <div class="result results_links web-result">
+              <h2 class="result__title">
+                <a class="result__a" href="/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F">Rust Programming Language</a>
+              </h2>
+              <div class="result__snippet">Systems language empowering everyone.</div>
+            </div>
+          </div>
+        </body></html>
+        "#;
+
+        let hits = parse_builtin_search_html(BuiltinSearchEngine::Ddg, html, 10).unwrap();
+        assert_eq!(
+            hits,
+            vec![
+                SearchHit {
+                    url: "https://docs.rs/tokio/latest?q=1".to_string(),
+                    title: "Tokio Docs".to_string(),
+                    snippet: "Async runtime for Rust.".to_string(),
+                },
+                SearchHit {
+                    url: "https://www.rust-lang.org/".to_string(),
+                    title: "Rust Programming Language".to_string(),
+                    snippet: "Systems language empowering everyone.".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_mojeek_html_results() {
+        let html = r#"
+        <html><body>
+          <ul class="results-standard">
+            <li>
+              <a class="title" href="https://example.org/rust">Rust Guide</a>
+              <p class="s">Independent search result snippet.</p>
+            </li>
+            <li>
+              <a class="title" href="https://example.net/async">Async Patterns</a>
+              <p class="s">Structured concurrency in Rust.</p>
+            </li>
+          </ul>
+        </body></html>
+        "#;
+
+        let hits = parse_builtin_search_html(BuiltinSearchEngine::Mojeek, html, 10).unwrap();
+        assert_eq!(
+            hits,
+            vec![
+                SearchHit {
+                    url: "https://example.org/rust".to_string(),
+                    title: "Rust Guide".to_string(),
+                    snippet: "Independent search result snippet.".to_string(),
+                },
+                SearchHit {
+                    url: "https://example.net/async".to_string(),
+                    title: "Async Patterns".to_string(),
+                    snippet: "Structured concurrency in Rust.".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_bing_html_results_and_unwraps_ck_a_base64url() {
+        // "https://example.com/path?x=1&y=2" -> base64url: "aHR0cHM6Ly9leGFtcGxlLmNvbS9wYXRoP3g9MSZ5PTI"
+        let html = r#"
+        <html><body>
+          <ol id="b_results">
+            <li class="b_algo">
+              <h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9wYXRoP3g9MSZ5PTI&amp;ntb=1">Example Bing Hit</a></h2>
+              <div class="b_caption"><p>Decoded from Bing redirect.</p></div>
+            </li>
+            <li class="b_algo">
+              <h2><a href="https://rustscrapling.dev/docs">Direct Bing Hit</a></h2>
+              <div class="b_caption"><p>Direct link without wrapper.</p></div>
+            </li>
+          </ol>
+        </body></html>
+        "#;
+
+        let hits = parse_builtin_search_html(BuiltinSearchEngine::Bing, html, 10).unwrap();
+        assert_eq!(
+            hits,
+            vec![
+                SearchHit {
+                    url: "https://example.com/path?x=1&y=2".to_string(),
+                    title: "Example Bing Hit".to_string(),
+                    snippet: "Decoded from Bing redirect.".to_string(),
+                },
+                SearchHit {
+                    url: "https://rustscrapling.dev/docs".to_string(),
+                    title: "Direct Bing Hit".to_string(),
+                    snippet: "Direct link without wrapper.".to_string(),
+                },
+            ]
+        );
+    }
+
+    fn spawn_mock_search_server(routes: Vec<(String, String, String)>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _)| path.starts_with(prefix.as_str()))
+                    .map(|(_, s, b)| (s.as_str(), b.as_str()))
+                    .unwrap_or(("404 Not Found", "not found"));
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.read(&mut [0u8; 1]);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn sequential_fallback_recovers_from_blocked_engine_to_next_engine() {
+        let base = spawn_mock_search_server(vec![
+            (
+                "/ddg".to_string(),
+                "403 Forbidden".to_string(),
+                "<html><body>Access Denied</body></html>".to_string(),
+            ),
+            (
+                "/mojeek".to_string(),
+                "200 OK".to_string(),
+                r#"<html><body><ul class="results-standard"><li><a class="title" href="https://example.org/fallback">Fallback Hit</a><p class="s">Served by Mojeek.</p></li></ul></body></html>"#.to_string(),
+            ),
+        ]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = HttpClient::new(HttpOptions {
+            direct: true,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let specs = vec![
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Ddg,
+                endpoint: format!("{base}/ddg"),
+            },
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Mojeek,
+                endpoint: format!("{base}/mojeek"),
+            },
+        ];
+
+        let res = rt
+            .block_on(search_builtin_engines(&http, &specs, "rust", None, 5))
+            .unwrap();
+        assert_eq!(res.engine, BuiltinSearchEngine::Mojeek);
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].url, "https://example.org/fallback");
+        assert_eq!(res.attempts.len(), 2);
+        assert_eq!(res.attempts[0].engine, "ddg");
+        assert_eq!(res.attempts[0].outcome, SearchAttemptOutcome::Blocked);
+        assert_eq!(res.attempts[0].status, Some(403));
+        assert_eq!(res.attempts[1].engine, "mojeek");
+        assert_eq!(res.attempts[1].outcome, SearchAttemptOutcome::Ok);
+        assert_eq!(res.attempts[1].hits, 1);
+    }
+
+    #[test]
+    fn all_engines_failing_returns_typed_error_with_per_engine_reasons() {
+        let base = spawn_mock_search_server(vec![
+            (
+                "/ddg".to_string(),
+                "202 Accepted".to_string(),
+                "<html><body>Bots use DuckDuckGo too, please complete the following challenge</body></html>".to_string(),
+            ),
+            (
+                "/mojeek".to_string(),
+                "503 Service Unavailable".to_string(),
+                "<html><body>overloaded</body></html>".to_string(),
+            ),
+            (
+                "/bing".to_string(),
+                "200 OK".to_string(),
+                "<html><body><ol id=\"b_results\"></ol></body></html>".to_string(),
+            ),
+        ]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = HttpClient::new(HttpOptions {
+            direct: true,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let specs = vec![
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Ddg,
+                endpoint: format!("{base}/ddg"),
+            },
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Mojeek,
+                endpoint: format!("{base}/mojeek"),
+            },
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Bing,
+                endpoint: format!("{base}/bing"),
+            },
+        ];
+
+        let err = rt
+            .block_on(search_builtin_engines(&http, &specs, "rust", None, 5))
+            .unwrap_err();
+        assert_eq!(err.attempts.len(), 3);
+        assert_eq!(err.attempts[0].engine, "ddg");
+        assert_eq!(err.attempts[0].outcome, SearchAttemptOutcome::Blocked);
+        assert_eq!(err.attempts[1].engine, "mojeek");
+        assert_eq!(err.attempts[1].outcome, SearchAttemptOutcome::HttpStatus);
+        assert_eq!(err.attempts[2].engine, "bing");
+        assert_eq!(err.attempts[2].outcome, SearchAttemptOutcome::EmptyResults);
+
+        let msg = err.to_string();
+        assert!(msg.contains("ddg (blocked:"), "{msg}");
+        assert!(msg.contains("mojeek (http_status: HTTP 503)"), "{msg}");
+        assert!(msg.contains("bing (empty_results:"), "{msg}");
     }
 }
