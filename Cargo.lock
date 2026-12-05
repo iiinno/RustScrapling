@@ -2508,6 +2508,7 @@ dependencies = [
 name = "rustscrapling-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "getrandom 0.3.4",
  "rusqlite",
  "rustscrapling-fetch",
