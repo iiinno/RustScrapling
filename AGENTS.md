@@ -33,3 +33,36 @@ the repository, the deployment and the measured results is in
 - For each change report: branch/commit SHA, files, commands, exit codes,
   evidence, remaining acceptance IDs, known risks and next step. Prefer a
   reviewable PR against `main` rather than direct production changes.
+
+## Pull request contract (dev-efficiency, #190)
+
+Many agents open PRs at once; most integration failures on 2026-12-05 came
+from stale bases, hand-edited generated files and several PRs rewriting the
+same hot files. Every PR must follow these rules:
+
+- **Branch from the latest `origin/main`**, and rebase onto it again right
+  before opening the PR. The pre-check bot comments when a PR is 20 or more
+  commits behind.
+- **One issue per PR.** Put `Closes #N` in the body. Do not bundle unrelated
+  fixes; open another PR.
+- **Never hand-edit generated files.** `docs/compat/PARITY_AUDIT.json` and
+  `docs/compat/PARITY_MATRIX.md` come from `python3 oracle/audit_parity.py`.
+  Run `scripts/setup-git.sh` once per clone so merges regenerate them.
+- **Run `scripts/pre_pr.sh` before opening the PR** when you have a shell
+  (it runs cargo through `scripts/cargo-safe`, which enforces the memory
+  limit on this PC). Agents without a shell (for example GitHub MCP only)
+  must say so in the PR and rely on CI.
+- **List the hot files you touched** in the PR template. Hot files are
+  `crates/rustscrapling-fetch/src/lib.rs`, `crates/rustscrapling-fetch/src/learning.rs`,
+  `crates/rustscrapling-cli/src/network.rs` and
+  `crates/rustscrapling-cli/src/browser_adapter.rs`. Keep changes there as
+  small as possible, and prefer constructors over struct literals for
+  `FetchError` / `FetchResponse` so a new field does not break other PRs.
+- **Heavy CI runs only on integration PRs** (`integrate/*`), on `main` and
+  with the `full-ci` label. A normal PR is green when parity, RustSec and the
+  `linux` job pass. Real-Chrome failures surface in the integration train,
+  which drops the PR and labels it `needs-rebase`.
+- Labels: `ready` (reviewed; may join the next integration train),
+  `needs-rebase`, `full-ci`, `windows`, and the lanes `lane:fetch`,
+  `lane:browser`, `lane:cli`, `lane:extract`, `lane:mcp`. Aim for at most one
+  open PR per lane at a time.
