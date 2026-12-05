@@ -156,6 +156,7 @@ impl BrowserBackend for Chrome {
                 body: self.rendered.clone(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                attempts: Vec::new(),
                 clearance: Clearance::from_cdp_cookies(&[cookie], url, AGENT),
             })
         })

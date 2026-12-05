@@ -379,6 +379,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                     DaemonTier::Headed => FetchTier::Headed,
                 },
                 protocol: result.protocol,
+                attempts: Vec::new(),
                 clearance: None,
             });
         }
@@ -432,7 +433,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         headers: response.headers,
         body: response.body,
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
-        attempts: 1,
+        attempts: response.attempts.len().max(1) as u32,
         http3_attempted: false,
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());

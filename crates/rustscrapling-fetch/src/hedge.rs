@@ -198,7 +198,7 @@ impl Fetcher {
         let browser_started = Instant::now();
         let mut http_fut = Box::pin(async {
             let mut cf = false;
-            let res = self.attempt(request, FetchTier::Http, &mut cf).await;
+            let res = self.attempt_http_with_warmup(request, &mut cf).await;
             (res, cf, http_started.elapsed().as_millis() as u64)
         });
         let initial_browser_cf = *cloudflare;
