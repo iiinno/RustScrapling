@@ -166,6 +166,7 @@ impl BrowserBackend for CountingBrowser {
                 actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
+                warnings: Vec::new(),
             })
         })
     }

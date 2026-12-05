@@ -287,6 +287,9 @@ pub struct BrowserResponse {
     /// Pre-extraction interactions performed before DOM capture (#133).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<PerformedAction>,
+    /// Uncaught JS exceptions captured passively via `Runtime.exceptionThrown`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub js_exceptions: Vec<String>,
 }
 
 /// Last observed top-level document response from CDP network events, retained
@@ -1224,6 +1227,7 @@ impl BrowserClient {
         let headers = response
             .map(|entry| entry.headers.clone())
             .unwrap_or_default();
+        let js_exceptions = tab.take_js_exceptions().await;
         let blocked = detect_block(&body, status, &headers);
         Ok(BrowserResponse {
             status,
@@ -1233,6 +1237,7 @@ impl BrowserClient {
             blocked,
             network,
             actions,
+            js_exceptions,
         })
     }
 
@@ -1827,6 +1832,12 @@ impl BrowserPage {
 
     pub(crate) async fn snapshot_in_flight(&self) -> HashMap<String, InFlightResource> {
         self.network.lock().await.in_flight.clone()
+    }
+
+    /// Drain uncaught JS exceptions captured via `Runtime.exceptionThrown`.
+    pub async fn take_js_exceptions(&self) -> Vec<String> {
+        let mut state = self.network.lock().await;
+        std::mem::take(&mut state.js_exceptions)
     }
 
     pub(crate) fn main_loader_id(&self) -> Option<String> {

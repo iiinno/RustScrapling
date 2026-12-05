@@ -383,6 +383,7 @@ impl Shell {
                     | rustscrapling_fetch::FetchErrorKind::ConnectionRefused
                     | rustscrapling_fetch::FetchErrorKind::ConnectionReset
                     | rustscrapling_fetch::FetchErrorKind::UnexpectedEof => e.kind.as_str(),
+                    rustscrapling_fetch::FetchErrorKind::RenderFailed => "render_failed",
                     _ => "transport",
                 };
                 ShellError {

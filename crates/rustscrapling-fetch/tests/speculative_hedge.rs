@@ -149,6 +149,7 @@ impl BrowserBackend for TrackingBrowser {
                 actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
+                warnings: Vec::new(),
             })
         })
     }
@@ -168,6 +169,7 @@ impl BrowserBackend for TrackingBrowser {
                 actions: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
+                warnings: Vec::new(),
             })
         })
     }
