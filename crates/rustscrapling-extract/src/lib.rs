@@ -5,15 +5,22 @@
 //! filtering can remove invisible instructions and active content, but cannot
 //! determine whether visible article prose is an instruction to an LLM.
 
+pub mod binary;
 pub mod compat;
 mod markdownify;
 mod metadata;
+pub mod pdf;
 pub mod provenance;
 mod rank;
 mod sanitize;
 pub mod warc;
 
+pub use binary::{detect_binary_info, is_non_text_binary, sniff_binary_media_type, BinaryInfo};
 pub use metadata::Metadata;
+pub use pdf::{
+    extract_pdf, extract_pdf_page, is_pdf, ExtractedPdf, PdfError, PdfExtractOptions, PdfMetadata,
+    DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PAGES, DEFAULT_MAX_PDF_BYTES,
+};
 pub use provenance::{
     deterministic_hash, extract_with_provenance, sha256_digest, ProvenanceBlock,
     ProvenanceDocument, ProvenanceMeta,

@@ -47,6 +47,11 @@ impl FetchBackend for FetcherBackend {
                         "Use a browser tier or inspect the source content".into()
                     }
                     FetchErrorKind::DecodeFailed => "Inspect the declared charset".into(),
+                    FetchErrorKind::PdfEncrypted => "Provide an unencrypted PDF".into(),
+                    FetchErrorKind::PdfImageOnly => "Run OCR on the image-only PDF".into(),
+                    FetchErrorKind::UnsupportedContent => {
+                        "Inspect the response content type and payload".into()
+                    }
                     FetchErrorKind::Proxy => "Check proxy configuration".into(),
                     FetchErrorKind::Plugin => {
                         "Check the configured LimitBreak plugin or hook".into()

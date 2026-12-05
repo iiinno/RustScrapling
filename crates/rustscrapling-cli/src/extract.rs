@@ -509,6 +509,48 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
         })
         .unwrap_or_default();
     let text = chunks.join(separator);
+    let status = document["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .filter(|&s| s != 0)
+        .unwrap_or(200);
+    let url = document["url"].as_str().unwrap_or("");
+    let (method, tier, has_css_selector) = match &args.command {
+        ExtractCommand::Get(a) => (
+            "GET",
+            rustscrapling_fetch::FetchTier::Http,
+            a.css_selector.is_some(),
+        ),
+        ExtractCommand::Post(a) => (
+            "POST",
+            rustscrapling_fetch::FetchTier::Http,
+            a.css_selector.is_some(),
+        ),
+        ExtractCommand::Put(a) => (
+            "PUT",
+            rustscrapling_fetch::FetchTier::Http,
+            a.css_selector.is_some(),
+        ),
+        ExtractCommand::Delete(a) => (
+            "DELETE",
+            rustscrapling_fetch::FetchTier::Http,
+            a.css_selector.is_some(),
+        ),
+        ExtractCommand::Fetch(a) => (
+            "GET",
+            rustscrapling_fetch::FetchTier::Browser,
+            a.css_selector.is_some(),
+        ),
+    };
+    crate::network::validate_extracted_content(
+        method,
+        status,
+        &text,
+        format,
+        tier,
+        url,
+        has_css_selector,
+    )?;
     let path = if output.is_absolute() {
         output
     } else {

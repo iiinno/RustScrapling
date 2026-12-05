@@ -197,14 +197,8 @@ async fn unicode_whitespace_is_not_success_or_learned() {
 }
 
 #[tokio::test]
-async fn no_content_status_is_not_success_or_learned() {
-    check_content(
-        204,
-        "text/plain; charset=utf-8",
-        b"",
-        Some(FetchErrorKind::Empty),
-    )
-    .await;
+async fn no_content_status_is_accepted_as_bodyless_success() {
+    check_content(204, "text/plain; charset=utf-8", b"", None).await;
 }
 
 #[tokio::test]

@@ -58,9 +58,13 @@ fn ipv6_internal_ranges_are_refused() {
         // IPv4-compatible `::/96`, including an embedded loopback.
         "::127.0.0.1",
         "::10.0.0.1",
-        // IPv4-mapped addresses keep their verdict.
+        // IPv4-mapped `::ffff:0:0/96` is strictly rejected under D-042
+        // (both private and public embedded IPv4 addresses).
+        "::ffff:0:0",
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
+        "::ffff:93.184.216.34",
+        "::ffff:8.8.8.8",
         // NAT64 `64:ff9b::/96` with an embedded internal IPv4.
         "64:ff9b::7f00:1",
         "64:ff9b::a00:1",
@@ -72,7 +76,9 @@ fn ipv6_internal_ranges_are_refused() {
         "fec0::1",
         "fc00::1",
         "fd12:3456:789a::1",
+        "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
         "fe80::1",
+        "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
         "ff02::1",
     ] {
         assert!(

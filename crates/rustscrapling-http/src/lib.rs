@@ -57,6 +57,58 @@ pub enum Protocol {
     Http3Only,
 }
 
+/// Network IP address family for dual-stack resolution and failover (Issue #135).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl IpFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ipv4" | "v4" | "4" => Some(Self::Ipv4),
+            "ipv6" | "v6" | "6" => Some(Self::Ipv6),
+            _ => None,
+        }
+    }
+
+    pub fn from_ip(ip: std::net::IpAddr) -> Self {
+        match ip {
+            std::net::IpAddr::V4(_) => Self::Ipv4,
+            std::net::IpAddr::V6(_) => Self::Ipv6,
+        }
+    }
+
+    pub fn alternate(self) -> Self {
+        match self {
+            Self::Ipv4 => Self::Ipv6,
+            Self::Ipv6 => Self::Ipv4,
+        }
+    }
+
+    pub fn matches_ip(self, ip: std::net::IpAddr) -> bool {
+        matches!(
+            (self, ip),
+            (Self::Ipv4, std::net::IpAddr::V4(_)) | (Self::Ipv6, std::net::IpAddr::V6(_))
+        )
+    }
+}
+
+impl fmt::Display for IpFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -438,6 +490,13 @@ pub struct HttpOptions {
     /// bootstrapped by the system resolver once, as browsers do. Cannot be
     /// combined with `destination_resolver`.
     pub dns_over_https: Option<String>,
+    /// Pin connections to a specific IP address family (IPv4 or IPv6).
+    /// `None` uses the resolver's natural dual-stack order.
+    pub ip_family: Option<IpFamily>,
+    /// Automatically retry once on the alternate IP family (IPv4 <-> IPv6)
+    /// when a direct request encounters a WAF/IP-reputation block (403/429)
+    /// and the target host resolves to both A and AAAA records (Issue #135).
+    pub ip_family_failover: bool,
 }
 
 impl Default for HttpOptions {
@@ -470,6 +529,8 @@ impl Default for HttpOptions {
             allowed_internal_hosts: Vec::new(),
             destination_resolver: None,
             dns_over_https: None,
+            ip_family: None,
+            ip_family_failover: true,
         }
     }
 }
@@ -537,8 +598,10 @@ pub fn internal_address_category(address: std::net::IpAddr) -> Option<&'static s
         }
         std::net::IpAddr::V6(v6) => {
             let segments = v6.segments();
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return internal_address_category(std::net::IpAddr::V4(v4));
+            // D-042: reject the entire IPv4-mapped IPv6 range (`::ffff:0:0/96`)
+            // so IPv6 resolution or failover can never smuggle IPv4 destinations.
+            if v6.to_ipv4_mapped().is_some() {
+                return Some("IPv4-mapped IPv6 ::ffff:0:0/96");
             }
             if v6.is_unspecified() {
                 return Some("unspecified ::/128");
@@ -655,6 +718,12 @@ pub struct HttpResponse {
     pub attempts: u32,
     /// True only when a genuine HTTP/3 connection was attempted.
     pub http3_attempted: bool,
+    /// IP address family used for the final response, when known (Issue #135).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_family: Option<IpFamily>,
+    /// True when the response succeeded after automatic IPv4 <-> IPv6 failover (Issue #135).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ip_family_failed_over: bool,
 }
 
 impl HttpResponse {
@@ -802,12 +871,11 @@ impl HttpClient {
         }
         // Redirect hops are walked by `request` whenever a hop needs the
         // destination check; otherwise the transport follows them itself.
-        // A DoH endpoint turns every hop into a checked hop: the pin table is
-        // what makes DoH answers the addresses actually dialled, including
-        // HTTP/3, and a redirect must not reopen a system lookup.
+        // A DoH endpoint or pinned IP family turns every hop into a checked hop.
         let guarded = options.safe_redirects
             || options.block_internal_destinations
-            || options.dns_over_https.is_some();
+            || options.dns_over_https.is_some()
+            || options.ip_family.is_some();
         for url in urls {
             let mut builder = Client::builder()
                 .timeout(options.timeout)
@@ -911,6 +979,15 @@ impl HttpClient {
         Self::new(options)
     }
 
+    /// Build a sibling client sharing this client's options, resolver, and
+    /// cookie jar, pinned to `family` (IPv4 or IPv6) with its own connection
+    /// pool so connections never cross-contaminate across IP families (Issue #135).
+    pub fn with_ip_family(&self, family: IpFamily) -> Result<Self, HttpError> {
+        let mut options = self.options.clone();
+        options.ip_family = Some(family);
+        Self::new(options)
+    }
+
     /// The resolver the destination check uses.
     fn resolver(&self) -> &dyn DestinationResolver {
         self.resolver.as_ref()
@@ -1002,12 +1079,16 @@ impl HttpClient {
     async fn check_hop(&self, url: &Url, redirect: bool) -> Result<(), HttpError> {
         let policy = self.options.block_internal_destinations;
         let safe_redirect = redirect && self.options.safe_redirects;
-        if !policy && !safe_redirect && self.options.dns_over_https.is_none() {
+        if !policy
+            && !safe_redirect
+            && self.options.dns_over_https.is_none()
+            && self.options.ip_family.is_none()
+        {
             return Ok(());
         }
-        // DoH needs this hop resolved and pinned even when the internal-address
-        // policy is off; the refusal below belongs only to the policy and to
-        // safe redirects.
+        // DoH and IP-family pinning need this hop resolved and pinned even when
+        // the internal-address policy is off; the refusal below belongs only to
+        // the policy and to safe redirects.
         let enforce = policy || safe_redirect;
         let host = guard::normalize_host(
             url.host_str()
@@ -1042,6 +1123,17 @@ impl HttpClient {
             if enforce && !allowed {
                 if let Some(category) = internal_address_category(address) {
                     return Err(refusal(address, category, true));
+                }
+            }
+            if let Some(family) = self.options.ip_family {
+                if !family.matches_ip(address) {
+                    return Err(HttpError::new(
+                        ErrorKind::Dns,
+                        format!(
+                            "{host} does not match requested IP family {}",
+                            family.as_str()
+                        ),
+                    ));
                 }
             }
             return Ok(());
@@ -1085,7 +1177,21 @@ impl HttpClient {
                 return Err(refusal(ip, category, false));
             }
         }
-        self.pins.pin(&host, &addresses);
+        if let Some(family) = self.options.ip_family {
+            let filtered: Vec<std::net::SocketAddr> = addresses
+                .into_iter()
+                .filter(|address| family.matches_ip(address.ip()))
+                .collect();
+            if filtered.is_empty() {
+                return Err(HttpError::new(
+                    ErrorKind::Dns,
+                    format!("could not resolve {host} for {}", family.as_str()),
+                ));
+            }
+            self.pins.pin(&host, &filtered);
+        } else {
+            self.pins.pin(&host, &addresses);
+        }
         Ok(())
     }
 
@@ -1094,23 +1200,138 @@ impl HttpClient {
     }
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let response = self.request_inner(request.clone(), false).await?;
+        if self.options.ip_family_failover && matches!(response.status, 403 | 429) {
+            return self.try_ip_family_failover(&request, response).await;
+        }
+        Ok(response)
+    }
+
+    async fn try_ip_family_failover(
+        &self,
+        request: &HttpRequest,
+        response: HttpResponse,
+    ) -> Result<HttpResponse, HttpError> {
+        // Explicit proxies resolve the target remotely, so local IPv4/IPv6 failover does not apply.
+        if self.options.proxy.is_some()
+            || !self.options.proxies.is_empty()
+            || self.options.proxy_rotator.is_some()
+        {
+            return Ok(response);
+        }
+        let Ok(method) = Method::from_bytes(request.method.as_bytes()) else {
+            return Ok(response);
+        };
+        let retry_allowed = self.options.retry_non_idempotent
+            || matches!(
+                method,
+                Method::GET
+                    | Method::HEAD
+                    | Method::OPTIONS
+                    | Method::TRACE
+                    | Method::PUT
+                    | Method::DELETE
+            );
+        if !retry_allowed {
+            return Ok(response);
+        }
+        let Some(used_family) = response.ip_family.or(self.options.ip_family) else {
+            return Ok(response);
+        };
+        let target_url = Url::parse(&response.final_url)
+            .or_else(|_| Url::parse(&request.url))
+            .ok();
+        let Some(url) = target_url else {
+            return Ok(response);
+        };
+        let Some(raw_host) = url.host_str() else {
+            return Ok(response);
+        };
+        let host = guard::normalize_host(raw_host);
+        // Literal IP destinations have only one family.
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return Ok(response);
+        }
+        let alt_family = used_family.alternate();
+        let port = url.port_or_known_default().unwrap_or(443);
+
+        // Reuse pinned dual-stack addresses when available (D-023); otherwise resolve.
+        let addresses = match (self.options.ip_family, self.pins.pinned(&host)) {
+            (None, Some(pinned)) => (*pinned).clone(),
+            _ => match self.resolver().resolve(&host, port).await {
+                Ok(addrs) => addrs,
+                Err(_) => return Ok(response),
+            },
+        };
+
+        // Strictly enforce D-042 SSRF protection on all resolved addresses during failover.
+        if self.options.block_internal_destinations
+            && !self.internal_host_allowed(&host)
+            && addresses.iter().any(|addr| is_internal_address(addr.ip()))
+        {
+            return Err(HttpError::new(
+                ErrorKind::Blocked,
+                format!(
+                    "{host} is a loopback/private/internal address and this client refuses internal destinations"
+                ),
+            ));
+        }
+
+        let alt_addrs: Vec<std::net::SocketAddr> = addresses
+            .into_iter()
+            .filter(|addr| alt_family.matches_ip(addr.ip()))
+            .collect();
+        if alt_addrs.is_empty() {
+            return Ok(response);
+        }
+
+        let mut alt_options = self.options.clone();
+        alt_options.ip_family = Some(alt_family);
+        alt_options.ip_family_failover = false;
+        alt_options.retries = 0;
+        let Ok(alt_client) = Self::new(alt_options) else {
+            return Ok(response);
+        };
+        alt_client.pins.pin(&host, &alt_addrs);
+
+        let mut retry_req = request.clone();
+        retry_req.url = url.to_string();
+        match alt_client.request_inner(retry_req, true).await {
+            Ok(mut alt_resp) if !matches!(alt_resp.status, 403 | 429) => {
+                alt_resp.attempts = response.attempts.saturating_add(alt_resp.attempts);
+                alt_resp.ip_family = Some(alt_family);
+                alt_resp.ip_family_failed_over = true;
+                Ok(alt_resp)
+            }
+            _ => Ok(response),
+        }
+    }
+
+    async fn request_inner(
+        &self,
+        request: HttpRequest,
+        first_hop_checked: bool,
+    ) -> Result<HttpResponse, HttpError> {
         // A client that must refuse internal destinations validates every hop,
         // so it has to walk redirects itself even when only the first request is
         // covered by the policy (`follow_redirects=true` acts like `safe`).
-        // DoH also needs every hop resolved and pinned, so it walks them too.
+        // DoH and IP-family pinning also need every hop resolved and pinned.
         let guarded = self.options.safe_redirects
             || self.options.block_internal_destinations
-            || self.options.dns_over_https.is_some();
+            || self.options.dns_over_https.is_some()
+            || self.options.ip_family.is_some();
         if !(self.options.follow_redirects && guarded) {
-            return self.request_hop(request, false).await;
+            return self.request_hop(request, first_hop_checked).await;
         }
         let limit = self.options.max_redirects.unwrap_or(100).min(100);
         let mut request = request;
         let origin = Url::parse(&request.url).ok();
         for hop in 0.. {
-            // The first URL is checked by `request_hop`; every later hop was
-            // checked by the walker below, so it is never resolved twice.
-            let response = self.request_hop(request.clone(), hop > 0).await?;
+            // The first URL is checked by `request_hop` unless already pre-checked;
+            // every later hop was checked by the walker below, so it is never resolved twice.
+            let response = self
+                .request_hop(request.clone(), first_hop_checked || hop > 0)
+                .await?;
             let location = response
                 .headers
                 .iter()
@@ -1366,6 +1587,9 @@ impl HttpClient {
                             connect_ms: None,
                         });
                     }
+                    let ip_family = remote
+                        .map(|addr| IpFamily::from_ip(addr.ip()))
+                        .or(self.options.ip_family);
                     return Ok(HttpResponse {
                         status,
                         final_url,
@@ -1374,6 +1598,8 @@ impl HttpClient {
                         http_version,
                         attempts: attempt,
                         http3_attempted,
+                        ip_family,
+                        ip_family_failed_over: false,
                     });
                 }
                 Err(err) => {

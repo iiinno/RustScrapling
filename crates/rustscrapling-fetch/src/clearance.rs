@@ -19,7 +19,7 @@
 
 use crate::handoff::{HandoffCookie, SessionHandoff};
 use crate::waf::WafVendor;
-use rustscrapling_http::HttpRequest;
+use rustscrapling_http::{HttpRequest, IpFamily};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -156,6 +156,7 @@ pub fn normalize_egress(proxy_or_label: Option<&str>) -> String {
 struct ClearanceKey {
     host: String,
     egress: String,
+    ip_family: Option<IpFamily>,
     vendor: WafVendor,
 }
 
@@ -169,6 +170,8 @@ pub struct Clearance {
     user_agent: String,
     chrome_version: Option<String>,
     egress: String,
+    /// Optional IP address family (`ipv4` / `ipv6`) this clearance is bound to (Issue #135).
+    ip_family: Option<IpFamily>,
     expires_unix_s: u64,
     /// A replay with it was accepted once. Its later refusal is the
     /// clearance running out; a refusal before that is the replay itself
@@ -185,6 +188,7 @@ impl fmt::Debug for Clearance {
             .field("vendor", &self.vendor)
             .field("host", &self.host)
             .field("egress", &self.egress)
+            .field("ip_family", &self.ip_family)
             .field("chrome_version", &self.chrome_version)
             .field("cookie_names", &cookie_names)
             .field("cookie_values", &REDACTED)
@@ -357,6 +361,7 @@ impl Clearance {
                 user_agent: user_agent.to_owned(),
                 chrome_version: chrome_version.clone(),
                 egress: DIRECT_EGRESS.to_owned(),
+                ip_family: None,
                 expires_unix_s,
                 worked: false,
             });
@@ -379,6 +384,13 @@ impl Clearance {
     /// Lowercase host the clearance was captured on.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Tag this clearance with the IP address family (`ipv4` / `ipv6`) on
+    /// which the challenge was cleared (Issue #135).
+    pub fn with_ip_family(mut self, family: IpFamily) -> Self {
+        self.ip_family = Some(family);
+        self
     }
 
     /// Credential-free egress identity this clearance is bound to.
@@ -414,8 +426,14 @@ impl Clearance {
         self.cookies.len()
     }
 
-    fn applies_to(&self, url: &Url, egress: &str, now: u64) -> bool {
+    /// IP address family this clearance is bound to, if known (Issue #135).
+    pub fn ip_family(&self) -> Option<IpFamily> {
+        self.ip_family
+    }
+
+    fn applies_to(&self, url: &Url, egress: &str, ip_family: Option<IpFamily>, now: u64) -> bool {
         self.egress == egress
+            && self.ip_family == ip_family
             && self.expires_unix_s > now
             && self
                 .cookies
@@ -427,6 +445,7 @@ impl Clearance {
         ClearanceKey {
             host: self.host.clone(),
             egress: self.egress.clone(),
+            ip_family: self.ip_family,
             vendor: self.vendor,
         }
     }
@@ -493,13 +512,13 @@ impl Clearance {
     }
 }
 
-/// Clearances keyed by `(host, egress, vendor)`, `(host, egress)` pairs whose
-/// replay was refused, and how much text the browser read on each page it read
-/// with a clearance (#69, #130).
+/// Clearances keyed by `(host, egress, ip_family, vendor)`,
+/// `(host, egress, ip_family)` tuples whose replay was refused, and how much
+/// text the browser read on each page it read with a clearance (#69, #130, #135).
 #[derive(Default)]
 pub(crate) struct ClearanceStore {
     clearances: HashMap<ClearanceKey, Clearance>,
-    refused: HashMap<(String, String), Instant>,
+    refused: HashMap<(String, String, Option<IpFamily>), Instant>,
     /// Text the browser read, by page (D-048's measure). A replay of that
     /// page that reads as much is the same page, however short it is. The
     /// measure belongs to one page: another page of the host may need
@@ -542,21 +561,33 @@ impl ClearanceStore {
     }
 
     /// `request` with the direct-egress clearance that applies to it, if any.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn prepare(
         &mut self,
         request: &HttpRequest,
     ) -> Option<(HttpRequest, Option<usize>, WafVendor)> {
-        self.prepare_for_egress(request, None)
+        self.prepare_for_egress_and_family(request, None, None)
     }
 
     /// `request` with the clearance that applies to it for `proxy_or_label`, if
     /// any, the text the browser read on that page, and the clearance's WAF
     /// vendor. A clearance from a different egress is never replayed (#69, #130).
+    #[allow(dead_code)]
     pub(crate) fn prepare_for_egress(
         &mut self,
         request: &HttpRequest,
         proxy_or_label: Option<&str>,
+    ) -> Option<(HttpRequest, Option<usize>, WafVendor)> {
+        self.prepare_for_egress_and_family(request, proxy_or_label, None)
+    }
+
+    /// `request` with the clearance that applies to it for `(proxy_or_label, ip_family)`,
+    /// if any. Clearances tied to one IP family never collide with the other (Issue #135).
+    pub(crate) fn prepare_for_egress_and_family(
+        &mut self,
+        request: &HttpRequest,
+        proxy_or_label: Option<&str>,
+        ip_family: Option<IpFamily>,
     ) -> Option<(HttpRequest, Option<usize>, WafVendor)> {
         if request.method != "GET" || request.body.is_some() {
             return None;
@@ -569,7 +600,7 @@ impl ClearanceStore {
         let url = Url::parse(&request.url).ok()?;
         let host = url.host_str()?.to_ascii_lowercase();
         let egress = normalize_egress(proxy_or_label);
-        let refused_key = (host.clone(), egress.clone());
+        let refused_key = (host.clone(), egress.clone(), ip_family);
         if let Some(refused_at) = self.refused.get(&refused_key) {
             if refused_at.elapsed() < REFUSED_REPLAY_TTL {
                 return None;
@@ -581,11 +612,11 @@ impl ClearanceStore {
         let clearance = self
             .clearances
             .values()
-            .find(|c| c.host == host && c.applies_to(&url, &egress, now))
+            .find(|c| c.host == host && c.applies_to(&url, &egress, ip_family, now))
             .or_else(|| {
                 self.clearances
                     .values()
-                    .find(|c| c.applies_to(&url, &egress, now))
+                    .find(|c| c.applies_to(&url, &egress, ip_family, now))
             })?;
         let mut prepared = request.clone();
         if !clearance.apply(&url, now, &mut prepared) {
@@ -596,35 +627,59 @@ impl ClearanceStore {
     }
 
     /// The direct-egress replay to `url` was accepted.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn confirm(&mut self, url: &str) {
-        self.confirm_for_egress(url, None);
+        self.confirm_for_egress_and_family(url, None, None);
     }
 
     /// The replay to `url` on `proxy_or_label` was accepted (#69).
+    #[allow(dead_code)]
     pub(crate) fn confirm_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
+        self.confirm_for_egress_and_family(url, proxy_or_label, None);
+    }
+
+    /// The replay to `url` on `(proxy_or_label, ip_family)` was accepted (#69, #135).
+    pub(crate) fn confirm_for_egress_and_family(
+        &mut self,
+        url: &str,
+        proxy_or_label: Option<&str>,
+        ip_family: Option<IpFamily>,
+    ) {
         let Ok(url) = Url::parse(url) else {
             return;
         };
         let egress = normalize_egress(proxy_or_label);
         let now = now_unix_s();
         for clearance in self.clearances.values_mut() {
-            if clearance.applies_to(&url, &egress, now) {
+            if clearance.applies_to(&url, &egress, ip_family, now) {
                 clearance.worked = true;
             }
         }
     }
 
     /// The direct-egress replay to `url` was refused.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn refuse(&mut self, url: &str) {
-        self.refuse_for_egress(url, None);
+        self.refuse_for_egress_and_family(url, None, None);
     }
 
     /// The replay to `url` on `proxy_or_label` was refused: its clearance for
     /// that egress is immediately evicted. One that never worked rests only
     /// `(host, egress)` without affecting other egresses (#69, #130).
+    #[allow(dead_code)]
     pub(crate) fn refuse_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
+        self.refuse_for_egress_and_family(url, proxy_or_label, None);
+    }
+
+    /// The replay to `url` on `(proxy_or_label, ip_family)` was refused: its
+    /// clearance for that `(egress, ip_family)` is dropped and only
+    /// `(host, egress, ip_family)` is rested (#69, #135).
+    pub(crate) fn refuse_for_egress_and_family(
+        &mut self,
+        url: &str,
+        proxy_or_label: Option<&str>,
+        ip_family: Option<IpFamily>,
+    ) {
         let Ok(url) = Url::parse(url) else {
             return;
         };
@@ -632,7 +687,7 @@ impl ClearanceStore {
         let now = now_unix_s();
         let mut ran_out = false;
         self.clearances.retain(|_, clearance| {
-            let applies = clearance.applies_to(&url, &egress, now);
+            let applies = clearance.applies_to(&url, &egress, ip_family, now);
             ran_out |= applies && clearance.worked;
             !applies
         });
@@ -644,8 +699,10 @@ impl ClearanceStore {
                 self.refused
                     .retain(|_, at| at.elapsed() < REFUSED_REPLAY_TTL);
             }
-            self.refused
-                .insert((host.to_ascii_lowercase(), egress), Instant::now());
+            self.refused.insert(
+                (host.to_ascii_lowercase(), egress, ip_family),
+                Instant::now(),
+            );
         }
     }
 
@@ -1097,5 +1154,56 @@ mod tests {
         assert!(store
             .prepare_for_egress(&req, Some("http://proxy-b.example:8080"))
             .is_some());
+    }
+
+    #[test]
+    fn clearances_are_isolated_by_ip_family_for_same_host_and_egress() {
+        let mut store = ClearanceStore::default();
+        let mut cookie_v4 = cdp_cookie(CLEARANCE_COOKIE, ".example.com");
+        cookie_v4["value"] = json!("token-ipv4");
+        let mut cookie_v6 = cdp_cookie(CLEARANCE_COOKIE, ".example.com");
+        cookie_v6["value"] = json!("token-ipv6");
+
+        let clearance_v4 = Clearance::from_cdp_cookies(&[cookie_v4], "https://example.com/", UA)
+            .unwrap()
+            .with_ip_family(IpFamily::Ipv4);
+        let clearance_v6 = Clearance::from_cdp_cookies(&[cookie_v6], "https://example.com/", UA)
+            .unwrap()
+            .with_ip_family(IpFamily::Ipv6);
+
+        assert_eq!(clearance_v4.ip_family(), Some(IpFamily::Ipv4));
+        assert_eq!(clearance_v6.ip_family(), Some(IpFamily::Ipv6));
+
+        store.store(clearance_v4, "https://example.com/", 0);
+        store.store(clearance_v6, "https://example.com/", 0);
+        assert_eq!(store.len(), 2);
+
+        let req = HttpRequest::get("https://example.com/page");
+        // Unscoped lookup does not collide with family-scoped clearances.
+        assert!(store.prepare(&req).is_none());
+
+        let prep_v4 = store
+            .prepare_for_egress_and_family(&req, None, Some(IpFamily::Ipv4))
+            .unwrap()
+            .0;
+        assert_eq!(prep_v4.headers["Cookie"], "cf_clearance=token-ipv4");
+
+        let prep_v6 = store
+            .prepare_for_egress_and_family(&req, None, Some(IpFamily::Ipv6))
+            .unwrap()
+            .0;
+        assert_eq!(prep_v6.headers["Cookie"], "cf_clearance=token-ipv6");
+
+        // Refusing IPv4 rests only (example.com, direct, ipv4) and keeps IPv6 intact.
+        store.refuse_for_egress_and_family("https://example.com/page", None, Some(IpFamily::Ipv4));
+        assert_eq!(store.len(), 1);
+        assert!(store
+            .prepare_for_egress_and_family(&req, None, Some(IpFamily::Ipv4))
+            .is_none());
+        let still_v6 = store
+            .prepare_for_egress_and_family(&req, None, Some(IpFamily::Ipv6))
+            .unwrap()
+            .0;
+        assert_eq!(still_v6.headers["Cookie"], "cf_clearance=token-ipv6");
     }
 }
