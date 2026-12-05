@@ -16,6 +16,7 @@ mod net_guard;
 pub mod network;
 mod options;
 pub mod proxy;
+pub mod sandbox;
 mod settings;
 mod state;
 mod transport;
@@ -39,6 +40,11 @@ pub use options::{
     SUPPORTED_ADDITIONAL_ARGS, UNSUPPORTED_ADDITIONAL_ARGS,
 };
 pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
+pub use sandbox::{
+    check_sandbox_availability, chrome_no_sandbox_from_env, evaluate_sandbox_status,
+    is_sandbox_launch_failure, parse_env_opt_in, SandboxCheck, CHROME_NO_SANDBOX_ENV,
+    CHROME_SANDBOX_DISABLED_WARNING, CHROME_SANDBOX_HINT,
+};
 pub use settings::{
     fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
     DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
@@ -89,6 +95,9 @@ pub struct LaunchOptions {
     /// Upstream `init_script`: a JavaScript file run in every new document
     /// before the document's own scripts.
     pub init_script: Option<InitScript>,
+    /// Explicitly opt in to passing `--no-sandbox` to Chrome (off by default;
+    /// see DECISIONS D-011 and Issue #148).
+    pub no_sandbox: bool,
 }
 
 impl LaunchOptions {
@@ -101,8 +110,37 @@ impl LaunchOptions {
             extra_args: Vec::new(),
             net_guard: None,
             init_script: None,
+            no_sandbox: false,
         }
     }
+}
+
+/// Build the Chromium command-line arguments for a [`LaunchOptions`] launch
+/// (excluding destination-guard switches appended right after). `--no-sandbox`
+/// is never added unless `options.no_sandbox` is explicitly `true` (D-011).
+pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile.display()),
+        "--remote-debugging-port=0".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-networking".to_owned(),
+        window_size_switch().to_owned(),
+        "about:blank".to_owned(),
+    ];
+    if options.headless {
+        args.push("--headless=new".to_owned());
+    }
+    if let Some(proxy) = &options.proxy {
+        args.push(format!("--proxy-server={proxy}"));
+    }
+    for arg in merge_feature_switches(&options.extra_args) {
+        args.push(arg);
+    }
+    if options.no_sandbox && !args.iter().any(|a| a == "--no-sandbox") {
+        args.push("--no-sandbox".to_owned());
+    }
+    args
 }
 
 /// Options for launching an Obscura (`obscura serve`) CDP server.
@@ -598,25 +636,12 @@ impl BrowserClient {
         let mut profile_guard = ProfileCleanupGuard(Some(private_temp_dir().await?));
         let profile = profile_guard.path().to_path_buf();
         let mut cmd = Command::new(&options.chrome_path);
-        cmd.arg(format!("--user-data-dir={}", profile.display()))
-            .arg("--remote-debugging-port=0")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-networking")
-            .arg(window_size_switch())
-            .arg("about:blank")
-            .kill_on_drop(true);
-        if options.headless {
-            cmd.arg("--headless=new");
-        }
-        if let Some(proxy) = &options.proxy {
-            cmd.arg(format!("--proxy-server={proxy}"));
-        }
+        cmd.kill_on_drop(true);
         // Extra switches go here and the guard's switches after them: Chrome
         // keeps the last occurrence of a switch, so the guard wins a duplicate.
         // `guard_overriding_switch` already refused the switches that would
         // replace the proxy outright (D-027 review).
-        for arg in merge_feature_switches(&options.extra_args) {
+        for arg in chrome_launch_args(&options, &profile) {
             cmd.arg(arg);
         }
         if let Some(guard) = &net_guard {
@@ -3244,21 +3269,37 @@ impl StderrTail {
             tail.iter().copied().collect()
         };
         let text = String::from_utf8_lossy(&bytes);
-        let text = text.trim();
-        if text.is_empty() {
-            return error;
-        }
-        let with = |message: String| {
-            format!(
-                "{message}; Chrome stderr (last {} bytes): {text}",
-                bytes.len()
-            )
+        classify_launch_stderr(error, &text)
+    }
+}
+
+/// Annotate a Chrome launch error with captured stderr, upgrading sandbox
+/// refusal diagnostics (`Running as root without --no-sandbox` / `No usable
+/// sandbox`) into [`BrowserError::SandboxUnavailable`] (Issue #148).
+pub fn classify_launch_stderr(error: BrowserError, stderr: &str) -> BrowserError {
+    let text = stderr.trim();
+    if text.is_empty() {
+        return error;
+    }
+    let with = |message: String| {
+        format!(
+            "{message}; Chrome stderr (last {} bytes): {text}",
+            stderr.len()
+        )
+    };
+    if is_sandbox_launch_failure(text) {
+        let base = match error {
+            BrowserError::Timeout(message)
+            | BrowserError::Io(message)
+            | BrowserError::SandboxUnavailable(message) => message,
+            other => other.to_string(),
         };
-        match error {
-            BrowserError::Timeout(message) => BrowserError::Timeout(with(message)),
-            BrowserError::Io(message) => BrowserError::Io(with(message)),
-            other => other,
-        }
+        return BrowserError::SandboxUnavailable(with(base));
+    }
+    match error {
+        BrowserError::Timeout(message) => BrowserError::Timeout(with(message)),
+        BrowserError::Io(message) => BrowserError::Io(with(message)),
+        other => other,
     }
 }
 
@@ -4064,5 +4105,59 @@ mod solved_page_wait_tests {
         let body = page.source().await.unwrap();
         client.shutdown().await.unwrap();
         assert!(body.contains("Rendered after the load"), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod sandbox_launch_tests {
+    use super::{
+        chrome_launch_args, classify_launch_stderr, upstream_launch_args, BrowserError,
+        LaunchOptions,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn default_launch_args_never_include_no_sandbox() {
+        let mut options = LaunchOptions::new("/usr/bin/chromium");
+        options.extra_args = upstream_launch_args(true);
+        assert!(!options.no_sandbox);
+        let args = chrome_launch_args(&options, Path::new("/tmp/profile"));
+        assert!(!args.iter().any(|a| a == "--no-sandbox"));
+    }
+
+    #[test]
+    fn explicit_no_sandbox_opt_in_adds_flag_once() {
+        let mut options = LaunchOptions::new("/usr/bin/chromium");
+        options.extra_args = upstream_launch_args(true);
+        options.no_sandbox = true;
+        let args = chrome_launch_args(&options, Path::new("/tmp/profile"));
+        assert_eq!(
+            args.iter().filter(|a| a.as_str() == "--no-sandbox").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn classify_launch_stderr_maps_sandbox_failures() {
+        let root_err = classify_launch_stderr(
+            BrowserError::Io("Chrome exited before opening a CDP port".into()),
+            "ERROR:zygote_host_impl_linux.cc(100)] Running as root without --no-sandbox is not supported.",
+        );
+        assert!(matches!(root_err, BrowserError::SandboxUnavailable(_)));
+        assert!(root_err
+            .to_string()
+            .contains("Running as root without --no-sandbox"));
+
+        let no_ns_err = classify_launch_stderr(
+            BrowserError::Timeout("Chrome DevToolsActivePort after 30.0 s".into()),
+            "FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox!",
+        );
+        assert!(matches!(no_ns_err, BrowserError::SandboxUnavailable(_)));
+
+        let other_err = classify_launch_stderr(
+            BrowserError::Io("Chrome exited before opening a CDP port".into()),
+            "libnss3.so: cannot open shared object file",
+        );
+        assert!(matches!(other_err, BrowserError::Io(_)));
     }
 }

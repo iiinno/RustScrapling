@@ -81,6 +81,14 @@ pub fn validate_args(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), 
         }
     }
     for (name, value) in arguments {
+        if name == "no_sandbox"
+            && matches!(tool.name.as_ref(), "browser_open" | "browser_fetch_once")
+        {
+            if !value.is_boolean() && !value.is_null() {
+                return Err("invalid value for argument 'no_sandbox'".into());
+            }
+            continue;
+        }
         let Some(schema) = fields.get(name) else {
             return Err(format!("unknown argument '{name}'"));
         };

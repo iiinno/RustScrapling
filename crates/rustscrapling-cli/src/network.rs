@@ -95,6 +95,9 @@ pub struct RequestOptions {
     /// Wait for a CSS selector to become visible in browser tiers.
     #[arg(long, value_name = "CSS")]
     pub wait_selector: Option<String>,
+    /// Launch Chrome with `--no-sandbox` (unsafe; only for root or containers without a usable sandbox).
+    #[arg(long)]
+    pub chrome_no_sandbox: bool,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
@@ -209,6 +212,7 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.network_idle
         && options.wait.is_none()
         && options.wait_selector.is_none()
+        && !options.chrome_no_sandbox
 }
 
 async fn request_via_daemon(
@@ -400,13 +404,16 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             wait_ms: options.wait,
             wait_selector: effective_wait_selector,
         };
-        let lane = BrowserLane::open_with_wait(
+        let chrome_no_sandbox =
+            options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
+        let lane = BrowserLane::open_with_options(
             options.chrome_path.clone(),
             options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
             init_script,
             wait_policy,
+            chrome_no_sandbox,
         );
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
@@ -439,6 +446,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
+    if options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env() {
+        document["warnings"] = json!([rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING]);
+    }
     emit_output(document, options, decoded.extracted.as_ref())
 }
 

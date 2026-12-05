@@ -1941,7 +1941,8 @@ fn action_message(error: BrowserError) -> String {
         | BrowserError::Timeout(message)
         | BrowserError::Protocol(message)
         | BrowserError::Io(message)
-        | BrowserError::Blocked(message) => message,
+        | BrowserError::Blocked(message)
+        | BrowserError::SandboxUnavailable(message) => message,
         BrowserError::Disconnected => "Target page, context or browser has been closed".into(),
     }
 }

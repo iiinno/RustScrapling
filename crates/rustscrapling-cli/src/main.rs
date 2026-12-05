@@ -95,6 +95,9 @@ struct McpArgs {
     /// --host (repeatable).
     #[arg(long = "allow-internal-host")]
     allow_internal_host: Vec<String>,
+    /// Launch Chrome with `--no-sandbox` (unsafe; only for root or containers without a usable sandbox).
+    #[arg(long)]
+    chrome_no_sandbox: bool,
     #[command(flatten)]
     limitbreak: limitbreak::LimitBreakArgs,
 }
@@ -133,7 +136,9 @@ fn run_mcp(args: McpArgs) -> Result<(), String> {
         allowed_internal_hosts: args.allow_internal_host.clone(),
     });
     let server = rustscrapling_mcp::RustScraplingMcp::with_backend(std::sync::Arc::new(
-        rustscrapling_mcp::RuntimeBackend::with_policy(policy).with_limitbreak(lb),
+        rustscrapling_mcp::RuntimeBackend::with_policy(policy)
+            .with_limitbreak(lb)
+            .with_chrome_no_sandbox(args.chrome_no_sandbox),
     ));
     if !args.http {
         if token.is_some() {
@@ -191,6 +196,8 @@ enum Command {
     Extract(extract::ExtractArgs),
     /// Install Chrome for Testing (default) or Obscura with SHA-256 verification.
     Install(install::InstallArgs),
+    /// Check browser binaries, shared libraries, and Chrome sandbox availability.
+    Doctor,
     /// Interactive scraping console (upstream `scrapling shell`).
     Shell(shell::ShellArgs),
     /// Search recent daemon-managed upstream requests.
@@ -721,6 +728,7 @@ fn run() -> Result<(), String> {
         Command::Network(args) => sessions::run_network(args),
         Command::Shell(args) => shell::run(args),
         Command::Install(args) => install::run(args),
+        Command::Doctor => install::run_doctor(),
         Command::Extract(args) => extract::run(args),
         Command::Get { url, options } => network::run_request("GET", &url, &options),
         Command::Auto { url, options } => {
