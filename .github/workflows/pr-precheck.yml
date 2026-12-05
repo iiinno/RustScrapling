@@ -1,0 +1,115 @@
+name: PR pre-check
+
+# 人が PR を読む前に、統合でつまずく原因を 1 件のコメントで知らせる（#190）。
+#   1. 基点が main から 20 コミット以上遅れている
+#   2. 互換監査の生成物（docs/compat/PARITY_*）だけを変え、元になるコードを変えていない
+#   3. 中心のファイルを触っている（同じファイルを触る、開いた PR の番号も出す）
+# PR のコードは実行しない。git の履歴と GitHub の API だけを読む。
+# フォークからの PR ではトークンに書き込みの権限がないので、コメントは書かずにログに残す。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-precheck-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  precheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build the report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          hot='crates/rustscrapling-fetch/src/lib.rs
+          crates/rustscrapling-fetch/src/learning.rs
+          crates/rustscrapling-cli/src/network.rs
+          crates/rustscrapling-cli/src/browser_adapter.rs'
+          git fetch -q origin "$BASE_REF"
+          base_tip="$(git rev-parse "origin/$BASE_REF")"
+          fork_point="$(git merge-base "$HEAD_SHA" "$base_tip")"
+          behind="$(git rev-list --count "$HEAD_SHA..$base_tip")"
+          changed="$(git diff --name-only "$fork_point" "$HEAD_SHA")"
+          notes=()
+
+          if [ "$behind" -ge 20 ]; then
+            notes+=("- **基点が古い**: main より ${behind} コミット遅れています。\`git rebase origin/main\` で追従してください。")
+          fi
+
+          if printf '%s\n' "$changed" | grep -qE '^docs/compat/PARITY_(AUDIT\.json|MATRIX\.md)$' \
+             && ! printf '%s\n' "$changed" | grep -qE '^(crates/|oracle/|docs/compat/(UPSTREAM|MCP)_)'; then
+            notes+=("- **生成物だけを変えている**: \`docs/compat/PARITY_*\` は \`python3 oracle/audit_parity.py\` の出力です。元になるコードを変えずに書き換えないでください。")
+          fi
+
+          touched=()
+          while read -r file; do
+            [ -n "$file" ] || continue
+            printf '%s\n' "$changed" | grep -qxF "$file" && touched+=("$file")
+          done < <(printf '%s\n' "$hot" | sed 's/^ *//')
+          if [ "${#touched[@]}" -gt 0 ]; then
+            others="$(gh pr list -R "$REPO" --state open --limit 100 --json number -q '.[].number' | grep -vx "$PR" || true)"
+            declare -A users=()
+            for n in $others; do
+              files="$(gh api "repos/$REPO/pulls/$n/files?per_page=100" --paginate -q '.[].filename')"
+              for file in "${touched[@]}"; do
+                if printf '%s\n' "$files" | grep -qxF "$file"; then users[$file]+=" #$n"; fi
+              done
+            done
+            lines=()
+            for file in "${touched[@]}"; do
+              if [ -n "${users[$file]:-}" ]; then
+                lines+=("  - \`$file\`: ほかに${users[$file]} が触っています")
+              else
+                lines+=("  - \`$file\`")
+              fi
+            done
+            notes+=("- **中心のファイルを触っている**: 変更は小さく保ち、同じファイルを触る PR とは入れる順番を決めてください。" "${lines[@]}")
+          fi
+
+          {
+            echo '<!-- pr-precheck -->'
+            echo '### PR の事前検査'
+            echo
+            if [ "${#notes[@]}" -eq 0 ]; then
+              echo "気になる点はありません（基点の遅れ: ${behind} コミット）。"
+            else
+              printf '%s\n' "${notes[@]}"
+            fi
+            echo
+            echo "<sub>検査した head: \`${HEAD_SHA:0:7}\`。AGENTS.md の「Pull request contract」も見てください。</sub>"
+          } > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md"
+          echo "notes=${#notes[@]}" >> "$GITHUB_OUTPUT"
+        id: report
+      - name: Post or update the comment
+        # 指摘がなく、まだコメントもないときは書かない。
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          NOTES: ${{ steps.report.outputs.notes }}
+        run: |
+          set -euo pipefail
+          existing="$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" --paginate \
+            -q '.[] | select(.body | startswith("<!-- pr-precheck -->")) | .id' | head -n1)"
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@"$RUNNER_TEMP/report.md" >/dev/null
+          elif [ "$NOTES" != 0 ]; then
+            gh pr comment "$PR" -R "$REPO" --body-file "$RUNNER_TEMP/report.md"
+          fi
