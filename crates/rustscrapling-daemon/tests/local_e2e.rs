@@ -1,6 +1,6 @@
 use rustscrapling_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonServer, FetchBackend, FetchFuture, FetchRequest,
-    FetchResult, FetchTier,
+    FetchResult, FetchTier, ToolFuture, ToolHost,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -526,4 +526,146 @@ async fn existing_shared_directory_is_not_chmodded() {
         before
     );
     assert!(!state.exists());
+}
+
+struct ScriptedToolHost;
+
+impl ToolHost for ScriptedToolHost {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let mode = arguments
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ok");
+            match mode {
+                "daemon_err" => Err(DaemonError::new("transport", format!("{name} failed"))),
+                "tool_err" => Ok(serde_json::json!({
+                    "isError": true,
+                    "content": [{"type": "text", "text": "{\"error\":{\"kind\":\"blocked\"}}"}]
+                })),
+                _ => Ok(serde_json::json!({
+                    "isError": false,
+                    "structuredContent": {"tool": name, "ok": true}
+                })),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn session_requests_and_errors_are_counted_per_route_without_affecting_fetch_counters() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rustscrapling-session-counters-{}-{stamp}",
+        std::process::id()
+    ));
+    let config = DaemonConfig {
+        state_file: dir.join("state.json"),
+        site_interval: Duration::ZERO,
+        learning_ttl: Duration::from_secs(5),
+        request_timeout: Duration::from_secs(5),
+        public_only: false,
+        ..DaemonConfig::default()
+    };
+    let server = DaemonServer::start_with_tools(
+        config.clone(),
+        Arc::new(FixtureBackend::default()),
+        Some(Arc::new(ScriptedToolHost)),
+    )
+    .await
+    .unwrap();
+    let client = DaemonClient::from_state_file(&config.state_file).unwrap();
+
+    // Session lifecycle tools must not increment request route counters.
+    client
+        .tool("open_request_session", serde_json::Map::new())
+        .await
+        .unwrap();
+    client
+        .tool("list_sessions", serde_json::Map::new())
+        .await
+        .unwrap();
+
+    // Two HTTP session requests increment `session_http` to 2 while `fetch` counters stay 0.
+    client
+        .tool("session_make_request", serde_json::Map::new())
+        .await
+        .unwrap();
+    client
+        .tool("session_make_request", serde_json::Map::new())
+        .await
+        .unwrap();
+    let status = client.status().await.unwrap();
+    assert_eq!(status.session_http, 2);
+    assert_eq!(status.session_http_errors, 0);
+    assert_eq!(status.session_browser, 0);
+    assert_eq!(status.session_browser_errors, 0);
+    assert_eq!(status.requests, 0);
+    assert_eq!(status.upstream_requests, 0);
+    assert_eq!(status.coalesced_requests, 0);
+    assert_eq!(status.fetch_errors, 0);
+
+    // Tool-level `isError: true` failure counts as a session HTTP error.
+    let mut tool_err_args = serde_json::Map::new();
+    tool_err_args.insert("mode".into(), serde_json::json!("tool_err"));
+    let reply = client
+        .tool("session_make_request", tool_err_args)
+        .await
+        .unwrap();
+    assert_eq!(reply.get("isError"), Some(&serde_json::json!(true)));
+
+    // Browser session requests count separately, including DaemonError failures.
+    client
+        .tool("browser_fetch", serde_json::Map::new())
+        .await
+        .unwrap();
+    let mut daemon_err_args = serde_json::Map::new();
+    daemon_err_args.insert("mode".into(), serde_json::json!("daemon_err"));
+    assert_eq!(
+        client
+            .tool("browser_fetch", daemon_err_args)
+            .await
+            .unwrap_err()
+            .kind,
+        "transport"
+    );
+
+    // Fetch route preserves existing semantics and tracks `fetch_errors`.
+    assert_eq!(
+        client
+            .fetch(FetchRequest::get("http://127.0.0.1:18888/a"))
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        client
+            .fetch(FetchRequest::get("file:///etc/passwd"))
+            .await
+            .unwrap_err()
+            .kind,
+        "invalid_request"
+    );
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.session_http, 3);
+    assert_eq!(status.session_http_errors, 1);
+    assert_eq!(status.session_browser, 2);
+    assert_eq!(status.session_browser_errors, 1);
+    assert_eq!(status.requests, 1);
+    assert_eq!(status.upstream_requests, 1);
+    assert_eq!(status.coalesced_requests, 0);
+    assert_eq!(status.fetch_errors, 1);
+
+    client.stop().await.unwrap();
+    server.wait().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
