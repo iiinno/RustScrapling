@@ -6,8 +6,8 @@
 //! first usable result and cancelling the other in-flight request.
 
 use crate::{
-    content, content_defect, content_text_len, domain, escalatable, note_failure, FetchError,
-    FetchErrorKind, FetchResponse, FetchTier, Fetcher, TierStats, MIN_USEFUL_TEXT,
+    content, content_defect, content_metrics, domain, escalatable, note_failure, FetchError,
+    FetchErrorKind, FetchResponse, FetchTier, Fetcher, TierStats,
 };
 use rustscrapling_http::HttpRequest;
 use std::time::Instant;
@@ -118,16 +118,17 @@ impl Fetcher {
                     &response.final_url,
                 ) else {
                     let is_2xx = (200..300).contains(&response.status);
-                    let content = content_text_len(&response.body);
+                    let metrics =
+                        content_metrics(&response.headers, &response.body, &response.final_url);
                     let thin = is_2xx
                         && self.options.detect_blocks
-                        && content.is_some_and(|visible| visible < MIN_USEFUL_TEXT);
+                        && metrics.is_some_and(|(visible, threshold)| visible < threshold);
                     if thin
                         && choice == FetchTier::Http
                         && self.browser.is_some()
                         && content::has_executable_script(&String::from_utf8_lossy(&response.body))
                     {
-                        let visible = content.unwrap_or_default();
+                        let visible = metrics.map_or(0, |(v, _)| v);
                         return TierOutcome::ThinHttp {
                             visible,
                             response,
@@ -135,7 +136,7 @@ impl Fetcher {
                         };
                     }
                     if thin {
-                        let visible = content.unwrap_or_default();
+                        let visible = metrics.map_or(0, |(v, _)| v);
                         return TierOutcome::ThinBrowser {
                             visible,
                             response,
