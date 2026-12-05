@@ -1,16 +1,26 @@
-//! Cloudflare clearance reused over HTTP (D-049, #69).
+//! Multi-WAF clearance reused over HTTP (D-049, #69, #130).
 //!
-//! Chrome that cleared a Cloudflare challenge holds a `cf_clearance` cookie
-//! issued to its User-Agent and egress address. Sent with that same agent and
-//! egress, the HTTP tier reads the host's later pages in a fraction of a
-//! second instead of a browser navigation. Only that one cookie is taken: no
+//! A browser that cleared a WAF challenge holds vendor-specific clearance
+//! cookies issued to its User-Agent / Chrome version and egress address:
+//! - Cloudflare: `cf_clearance`
+//! - Akamai: `_abck`, `bm_sz`, `ak_bmsc`, `bm_sv`
+//! - DataDome: `datadome`
+//! - PerimeterX: `_px3`, `_pxvid`, `_pxhd`
+//! - AWS WAF: `aws-waf-token`
+//! - Incapsula / Imperva: `reese84`, `incap_ses_*`, `visid_incap_*`
+//!
+//! Sent with that same User-Agent / Chrome version alignment and egress, the
+//! HTTP tier reads the host's later pages in a fraction of a second instead of
+//! a browser navigation. Only recognized WAF clearance cookies are taken: no
 //! login or tracking cookie of the page leaves the browser. Clearances are
-//! scoped by `(host, egress)` so changing egress never replays a mismatched
-//! clearance, live in memory only, and never serialize or log cookie values
-//! or proxy credentials.
+//! scoped by `(host, egress, vendor)` so changing egress never replays a
+//! mismatched clearance, live in memory only, and never serialize, display, or
+//! log raw cookie values or proxy credentials.
 
 use crate::handoff::{HandoffCookie, SessionHandoff};
+use crate::waf::WafVendor;
 use rustscrapling_http::HttpRequest;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -21,6 +31,8 @@ use url::Url;
 pub const CLEARANCE_COOKIE: &str = "cf_clearance";
 /// Canonical egress label for direct (non-proxied) connections.
 pub const DIRECT_EGRESS: &str = "direct";
+/// Placeholder emitted whenever clearance secrets would otherwise be formatted.
+const REDACTED: &str = "[REDACTED]";
 
 /// Lifetime given to a clearance whose cookie carries no expiry.
 const SESSION_CLEARANCE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -30,6 +42,82 @@ const MAX_CLEARANCES: usize = 1024;
 /// browser only. A clearance tied to another egress address (a rotating proxy)
 /// would otherwise cost one refused HTTP request on every page.
 const REFUSED_REPLAY_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Canonical vendor priority order when extracting bundles from a cookie jar.
+const VENDOR_ORDER: [WafVendor; 6] = [
+    WafVendor::Cloudflare,
+    WafVendor::Akamai,
+    WafVendor::DataDome,
+    WafVendor::PerimeterX,
+    WafVendor::AwsWaf,
+    WafVendor::Incapsula,
+];
+
+/// Map a cookie name to its WAF vendor if it is a recognized clearance cookie (#130).
+pub fn clearance_cookie_vendor(name: &str) -> Option<WafVendor> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "cf_clearance" => Some(WafVendor::Cloudflare),
+        "_abck" | "bm_sz" | "ak_bmsc" | "bm_sv" => Some(WafVendor::Akamai),
+        "datadome" => Some(WafVendor::DataDome),
+        "_px3" | "_pxvid" | "_pxhd" => Some(WafVendor::PerimeterX),
+        "aws-waf-token" => Some(WafVendor::AwsWaf),
+        "reese84" => Some(WafVendor::Incapsula),
+        _ if lower.starts_with("incap_ses_") && lower.len() > "incap_ses_".len() => {
+            Some(WafVendor::Incapsula)
+        }
+        _ if lower.starts_with("visid_incap_") && lower.len() > "visid_incap_".len() => {
+            Some(WafVendor::Incapsula)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `name` is a recognized WAF clearance cookie (#130).
+pub fn is_clearance_cookie(name: &str) -> bool {
+    clearance_cookie_vendor(name).is_some()
+}
+
+/// Extract the Chrome/Chromium version string (e.g. `156.0.0.0`) from a User-Agent.
+pub fn extract_chrome_version(user_agent: &str) -> Option<String> {
+    for token in ["Chrome/", "Chromium/", "CriOS/"] {
+        if let Some(pos) = user_agent.find(token) {
+            let rest = &user_agent[pos + token.len()..];
+            let version: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+                .collect();
+            if version
+                .split('.')
+                .next()
+                .is_some_and(|major| !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()))
+            {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+/// Extract the Chrome major version (e.g. `156`) from a User-Agent.
+pub fn extract_chrome_major(user_agent: &str) -> Option<String> {
+    extract_chrome_version(user_agent)
+        .and_then(|version| version.split('.').next().map(str::to_owned))
+}
+
+fn sec_ch_ua_platform(user_agent: &str) -> Option<&'static str> {
+    if user_agent.contains("Windows") {
+        Some("\"Windows\"")
+    } else if user_agent.contains("Android") {
+        Some("\"Android\"")
+    } else if user_agent.contains("Macintosh") || user_agent.contains("Mac OS X") {
+        Some("\"macOS\"")
+    } else if user_agent.contains("Linux") {
+        Some("\"Linux\"")
+    } else {
+        None
+    }
+}
 
 /// Normalize an optional proxy URL or egress label into a credential-free
 /// egress key suitable for scoping clearances and diagnostics (#69).
@@ -63,12 +151,23 @@ pub fn normalize_egress(proxy_or_label: Option<&str>) -> String {
     }
 }
 
-/// One host's Cloudflare clearance, the agent it was issued to, and the
-/// credential-free egress identity it belongs to.
+/// Key scoping a clearance bundle in [`ClearanceStore`]: `(host, egress, vendor)`.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+struct ClearanceKey {
+    host: String,
+    egress: String,
+    vendor: WafVendor,
+}
+
+/// One host's WAF clearance bundle, the browser agent / Chrome version it was
+/// issued to, and the credential-free egress identity it belongs to (#69, #130).
 #[derive(Clone)]
 pub struct Clearance {
-    cookie: HandoffCookie,
+    vendor: WafVendor,
+    host: String,
+    cookies: Vec<HandoffCookie>,
     user_agent: String,
+    chrome_version: Option<String>,
     egress: String,
     expires_unix_s: u64,
     /// A replay with it was accepted once. Its later refusal is the
@@ -78,43 +177,127 @@ pub struct Clearance {
 }
 
 impl fmt::Debug for Clearance {
-    // The cookie value is a credential for the site; it never reaches a log.
+    // Cookie values are credentials for the site; they never reach logs or debug output.
     // `egress` is always credential-free via `normalize_egress`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cookie_names = self.cookie_names();
         f.debug_struct("Clearance")
-            .field("domain", &self.cookie.domain)
+            .field("vendor", &self.vendor)
+            .field("host", &self.host)
             .field("egress", &self.egress)
+            .field("chrome_version", &self.chrome_version)
+            .field("cookie_names", &cookie_names)
+            .field("cookie_values", &REDACTED)
             .field("expires_unix_s", &self.expires_unix_s)
             .finish_non_exhaustive()
     }
 }
 
-impl Clearance {
-    /// The `cf_clearance` cookie among `cookies` (CDP `Storage.getCookies`
-    /// entries) that `page_url` would be sent. Cloudflare issues it
-    /// partitioned (CHIPS): one partitioned under the page's own site is the
-    /// page's, one under another site belongs to an embedding page.
-    pub fn from_cdp_cookies(cookies: &[Value], page_url: &str, user_agent: &str) -> Option<Self> {
-        let url = Url::parse(page_url).ok()?;
-        let now = now_unix_s();
-        if user_agent.trim().is_empty() {
-            return None;
+impl fmt::Display for Clearance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self.cookie_names().join(",");
+        write!(
+            f,
+            "Clearance(vendor={}, host={}, egress={}, cookies=[{}], values={}, expires_unix_s={})",
+            self.vendor, self.host, self.egress, names, REDACTED, self.expires_unix_s
+        )
+    }
+}
+
+impl Serialize for Clearance {
+    // Strictly redacted JSON representation: never emits raw cookie values.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct RedactedClearance<'a> {
+            vendor: WafVendor,
+            host: &'a str,
+            egress: &'a str,
+            chrome_version: Option<&'a str>,
+            cookie_names: Vec<&'a str>,
+            cookie_count: usize,
+            cookie_values: &'static str,
+            expires_unix_s: u64,
         }
-        cookies.iter().find_map(|entry| {
-            if entry.get("name").and_then(Value::as_str) != Some(CLEARANCE_COOKIE)
-                || !first_party_partition(entry.get("partitionKey"), &url)
-            {
-                return None;
+
+        RedactedClearance {
+            vendor: self.vendor,
+            host: &self.host,
+            egress: &self.egress,
+            chrome_version: self.chrome_version.as_deref(),
+            cookie_names: self.cookie_names(),
+            cookie_count: self.cookies.len(),
+            cookie_values: REDACTED,
+            expires_unix_s: self.expires_unix_s,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Clearance {
+    /// Extract the primary WAF clearance bundle among `cookies` (CDP
+    /// `Storage.getCookies` entries) that `page_url` would be sent.
+    ///
+    /// Supports Cloudflare (`cf_clearance`), Akamai (`_abck`, `bm_sz`,
+    /// `ak_bmsc`, `bm_sv`), DataDome (`datadome`), PerimeterX (`_px3`,
+    /// `_pxvid`, `_pxhd`), AWS WAF (`aws-waf-token`), and Incapsula / Imperva
+    /// (`reese84`, `incap_ses_*`, `visid_incap_*`).
+    ///
+    /// Partitioned cookies (CHIPS) are accepted only when partitioned under the
+    /// page's own site.
+    pub fn from_cdp_cookies(cookies: &[Value], page_url: &str, user_agent: &str) -> Option<Self> {
+        Self::from_cdp_cookies_by_vendor(cookies, page_url, user_agent)
+            .into_iter()
+            .next()
+    }
+
+    /// Extract all per-vendor WAF clearance bundles among `cookies` matching
+    /// `page_url`.
+    pub fn from_cdp_cookies_by_vendor(
+        cookies: &[Value],
+        page_url: &str,
+        user_agent: &str,
+    ) -> Vec<Self> {
+        let Ok(url) = Url::parse(page_url) else {
+            return Vec::new();
+        };
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return Vec::new();
+        };
+        if user_agent.trim().is_empty() {
+            return Vec::new();
+        }
+        let now = now_unix_s();
+        let chrome_version = extract_chrome_version(user_agent);
+        let mut grouped: HashMap<WafVendor, Vec<HandoffCookie>> = HashMap::new();
+
+        for entry in cookies {
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(vendor) = clearance_cookie_vendor(name) else {
+                continue;
+            };
+            if !first_party_partition(entry.get("partitionKey"), &url) {
+                continue;
             }
+            let Some(value) = entry.get("value").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(domain) = entry.get("domain").and_then(Value::as_str) else {
+                continue;
+            };
             let expires = entry
                 .get("expires")
                 .and_then(Value::as_f64)
                 .filter(|seconds| *seconds > 0.0)
                 .map(|seconds| seconds as u64);
             let cookie = HandoffCookie {
-                name: CLEARANCE_COOKIE.to_owned(),
-                value: entry.get("value")?.as_str()?.to_owned(),
-                domain: entry.get("domain")?.as_str()?.to_owned(),
+                name: name.to_owned(),
+                value: value.to_owned(),
+                domain: domain.to_owned(),
                 path: entry
                     .get("path")
                     .and_then(Value::as_str)
@@ -131,17 +314,54 @@ impl Clearance {
                 expires_unix_s: expires,
             };
             if cookie.value.is_empty() || !SessionHandoff::cookie_matches_url(&cookie, &url, now) {
-                return None;
+                continue;
             }
-            let expires_unix_s = expires.unwrap_or(now + SESSION_CLEARANCE_TTL.as_secs());
-            Some(Self {
-                cookie,
+            grouped.entry(vendor).or_default().push(cookie);
+        }
+
+        let mut bundles = Vec::new();
+        for vendor in VENDOR_ORDER {
+            let Some(raw_cookies) = grouped.remove(&vendor) else {
+                continue;
+            };
+            // Deduplicate by (name_lower, domain_lower, path), keeping the latest entry.
+            let mut deduped: HashMap<(String, String, String), HandoffCookie> = HashMap::new();
+            for cookie in raw_cookies {
+                let key = (
+                    cookie.name.to_ascii_lowercase(),
+                    cookie.domain.to_ascii_lowercase(),
+                    cookie.path.clone(),
+                );
+                deduped.insert(key, cookie);
+            }
+            let mut bundle_cookies: Vec<HandoffCookie> = deduped.into_values().collect();
+            bundle_cookies.sort_by(|a, b| {
+                a.name
+                    .cmp(&b.name)
+                    .then_with(|| a.domain.cmp(&b.domain))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let expires_unix_s = bundle_cookies
+                .iter()
+                .map(|c| {
+                    c.expires_unix_s
+                        .unwrap_or(now + SESSION_CLEARANCE_TTL.as_secs())
+                })
+                .min()
+                .unwrap_or(now + SESSION_CLEARANCE_TTL.as_secs());
+
+            bundles.push(Self {
+                vendor,
+                host: host.clone(),
+                cookies: bundle_cookies,
                 user_agent: user_agent.to_owned(),
+                chrome_version: chrome_version.clone(),
                 egress: DIRECT_EGRESS.to_owned(),
                 expires_unix_s,
                 worked: false,
-            })
-        })
+            });
+        }
+        bundles
     }
 
     /// Tag this clearance with the normalized egress identity (proxy URL or
@@ -151,47 +371,134 @@ impl Clearance {
         self
     }
 
+    /// WAF vendor this clearance bundle belongs to.
+    pub fn vendor(&self) -> WafVendor {
+        self.vendor
+    }
+
+    /// Lowercase host the clearance was captured on.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     /// Credential-free egress identity this clearance is bound to.
     pub fn egress(&self) -> &str {
         &self.egress
     }
 
+    /// Exact browser User-Agent this clearance was issued to.
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    /// Parsed Chrome/Chromium version (e.g. `"156.0.0.0"`), if present in `user_agent`.
+    pub fn chrome_version(&self) -> Option<&str> {
+        self.chrome_version.as_deref()
+    }
+
+    /// Parsed Chrome/Chromium major version (e.g. `"156"`), if present in `user_agent`.
+    pub fn chrome_major_version(&self) -> Option<&str> {
+        self.chrome_version
+            .as_deref()
+            .and_then(|v| v.split('.').next())
+            .filter(|major| !major.is_empty())
+    }
+
+    /// Names of the clearance cookies held in this bundle (never values).
+    pub fn cookie_names(&self) -> Vec<&str> {
+        self.cookies.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// Number of clearance cookies in this bundle.
+    pub fn cookie_count(&self) -> usize {
+        self.cookies.len()
+    }
+
     fn applies_to(&self, url: &Url, egress: &str, now: u64) -> bool {
         self.egress == egress
             && self.expires_unix_s > now
-            && SessionHandoff::cookie_matches_url(&self.cookie, url, now)
+            && self
+                .cookies
+                .iter()
+                .any(|cookie| SessionHandoff::cookie_matches_url(cookie, url, now))
     }
 
-    fn key(&self) -> (String, String) {
-        (
-            self.egress.clone(),
-            format!(
-                "{}{}",
-                self.cookie.domain.to_ascii_lowercase(),
-                self.cookie.path
-            ),
-        )
+    fn key(&self) -> ClearanceKey {
+        ClearanceKey {
+            host: self.host.clone(),
+            egress: self.egress.clone(),
+            vendor: self.vendor,
+        }
     }
 
-    /// The request as Chrome would send it: the clearance next to the
-    /// agent it was issued to. Cloudflare refuses it under any other agent.
-    fn apply(&self, request: &mut HttpRequest) {
-        request.headers.insert(
-            "Cookie".to_owned(),
-            format!("{}={}", self.cookie.name, self.cookie.value),
-        );
+    /// Apply the clearance bundle and aligned User-Agent / Chrome Client Hints
+    /// to `request` so HTTP replay matches the browser that solved the challenge.
+    fn apply(&self, url: &Url, now: u64, request: &mut HttpRequest) -> bool {
+        let pairs: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|cookie| SessionHandoff::cookie_matches_url(cookie, url, now))
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect();
+        if pairs.is_empty() {
+            return false;
+        }
+        request
+            .headers
+            .insert("Cookie".to_owned(), pairs.join("; "));
         request
             .headers
             .insert("User-Agent".to_owned(), self.user_agent.clone());
+
+        if let Some(major) = self.chrome_major_version() {
+            if !request
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("sec-ch-ua"))
+            {
+                request.headers.insert(
+                    "Sec-CH-UA".to_owned(),
+                    format!(
+                        "\"Chromium\";v=\"{major}\", \"Google Chrome\";v=\"{major}\", \"Not-A.Brand\";v=\"99\""
+                    ),
+                );
+            }
+            if !request
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("sec-ch-ua-mobile"))
+            {
+                let mobile = if self.user_agent.contains("Mobile") {
+                    "?1"
+                } else {
+                    "?0"
+                };
+                request
+                    .headers
+                    .insert("Sec-CH-UA-Mobile".to_owned(), mobile.to_owned());
+            }
+            if let Some(platform) = sec_ch_ua_platform(&self.user_agent) {
+                if !request
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("sec-ch-ua-platform"))
+                {
+                    request
+                        .headers
+                        .insert("Sec-CH-UA-Platform".to_owned(), platform.to_owned());
+                }
+            }
+        }
+        true
     }
 }
 
-/// Clearances keyed by `(egress, cookie domain+path)`, `(host, egress)` pairs
-/// whose replay was refused, and how much text the browser read on each page
-/// it read with a clearance (#69).
+/// Clearances keyed by `(host, egress, vendor)`, `(host, egress)` pairs whose
+/// replay was refused, and how much text the browser read on each page it read
+/// with a clearance (#69, #130).
 #[derive(Default)]
 pub(crate) struct ClearanceStore {
-    clearances: HashMap<(String, String), Clearance>,
+    clearances: HashMap<ClearanceKey, Clearance>,
     refused: HashMap<(String, String), Instant>,
     /// Text the browser read, by page (D-048's measure). A replay of that
     /// page that reads as much is the same page, however short it is. The
@@ -212,8 +519,6 @@ impl ClearanceStore {
     pub(crate) fn store(&mut self, clearance: Clearance, page_url: &str, rendered_text: usize) {
         if let Some(page) = page_key(page_url) {
             if self.rendered.len() >= MAX_CLEARANCES && !self.rendered.contains_key(&page) {
-                // Unordered; any page may go. It only costs that page a replay
-                // judged by the general threshold.
                 if let Some(other) = self.rendered.keys().next().cloned() {
                     self.rendered.remove(&other);
                 }
@@ -237,21 +542,22 @@ impl ClearanceStore {
     }
 
     /// `request` with the direct-egress clearance that applies to it, if any.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &mut self,
         request: &HttpRequest,
-    ) -> Option<(HttpRequest, Option<usize>)> {
+    ) -> Option<(HttpRequest, Option<usize>, WafVendor)> {
         self.prepare_for_egress(request, None)
     }
 
     /// `request` with the clearance that applies to it for `proxy_or_label`, if
-    /// any, and the text the browser read on that page, when it read it. A
-    /// clearance from a different egress is never replayed (#69).
+    /// any, the text the browser read on that page, and the clearance's WAF
+    /// vendor. A clearance from a different egress is never replayed (#69, #130).
     pub(crate) fn prepare_for_egress(
         &mut self,
         request: &HttpRequest,
         proxy_or_label: Option<&str>,
-    ) -> Option<(HttpRequest, Option<usize>)> {
+    ) -> Option<(HttpRequest, Option<usize>, WafVendor)> {
         if request.method != "GET" || request.body.is_some() {
             return None;
         }
@@ -263,7 +569,7 @@ impl ClearanceStore {
         let url = Url::parse(&request.url).ok()?;
         let host = url.host_str()?.to_ascii_lowercase();
         let egress = normalize_egress(proxy_or_label);
-        let refused_key = (host, egress.clone());
+        let refused_key = (host.clone(), egress.clone());
         if let Some(refused_at) = self.refused.get(&refused_key) {
             if refused_at.elapsed() < REFUSED_REPLAY_TTL {
                 return None;
@@ -271,17 +577,26 @@ impl ClearanceStore {
             self.refused.remove(&refused_key);
         }
         let now = now_unix_s();
+        // Prefer an exact-host match first, then fall back to any domain-matching clearance.
         let clearance = self
             .clearances
             .values()
-            .find(|clearance| clearance.applies_to(&url, &egress, now))?;
+            .find(|c| c.host == host && c.applies_to(&url, &egress, now))
+            .or_else(|| {
+                self.clearances
+                    .values()
+                    .find(|c| c.applies_to(&url, &egress, now))
+            })?;
         let mut prepared = request.clone();
-        clearance.apply(&mut prepared);
+        if !clearance.apply(&url, now, &mut prepared) {
+            return None;
+        }
         let rendered = page_key(&request.url).and_then(|page| self.rendered.get(&page).copied());
-        Some((prepared, rendered))
+        Some((prepared, rendered, clearance.vendor))
     }
 
     /// The direct-egress replay to `url` was accepted.
+    #[cfg(test)]
     pub(crate) fn confirm(&mut self, url: &str) {
         self.confirm_for_egress(url, None);
     }
@@ -301,13 +616,14 @@ impl ClearanceStore {
     }
 
     /// The direct-egress replay to `url` was refused.
+    #[cfg(test)]
     pub(crate) fn refuse(&mut self, url: &str) {
         self.refuse_for_egress(url, None);
     }
 
     /// The replay to `url` on `proxy_or_label` was refused: its clearance for
-    /// that egress is dropped. One that never worked rests only `(host, egress)`
-    /// without affecting other egresses (#69).
+    /// that egress is immediately evicted. One that never worked rests only
+    /// `(host, egress)` without affecting other egresses (#69, #130).
     pub(crate) fn refuse_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
         let Ok(url) = Url::parse(url) else {
             return;
@@ -380,8 +696,42 @@ mod tests {
     const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) Chrome/156.0.0.0 Safari/537.36";
 
     fn cdp_cookie(name: &str, domain: &str) -> Value {
-        json!({"name": name, "value": "secret-value", "domain": domain, "path": "/",
+        cdp_cookie_val(name, "secret-value", domain)
+    }
+
+    fn cdp_cookie_val(name: &str, value: &str, domain: &str) -> Value {
+        json!({"name": name, "value": value, "domain": domain, "path": "/",
                "expires": (now_unix_s() + 3600) as f64, "secure": true, "httpOnly": true})
+    }
+
+    #[test]
+    fn recognizes_all_supported_waf_clearance_cookie_names() {
+        assert_eq!(
+            clearance_cookie_vendor("cf_clearance"),
+            Some(WafVendor::Cloudflare)
+        );
+        for name in ["_abck", "bm_sz", "ak_bmsc", "bm_sv"] {
+            assert_eq!(clearance_cookie_vendor(name), Some(WafVendor::Akamai));
+            assert!(is_clearance_cookie(name));
+        }
+        assert_eq!(
+            clearance_cookie_vendor("datadome"),
+            Some(WafVendor::DataDome)
+        );
+        for name in ["_px3", "_pxvid", "_pxhd"] {
+            assert_eq!(clearance_cookie_vendor(name), Some(WafVendor::PerimeterX));
+        }
+        assert_eq!(
+            clearance_cookie_vendor("aws-waf-token"),
+            Some(WafVendor::AwsWaf)
+        );
+        for name in ["reese84", "incap_ses_1234_567890", "visid_incap_567890"] {
+            assert_eq!(clearance_cookie_vendor(name), Some(WafVendor::Incapsula));
+        }
+        for non_clearance in ["session", "PHPSESSID", "_ga", "incap_ses_", "visid_incap_"] {
+            assert_eq!(clearance_cookie_vendor(non_clearance), None);
+            assert!(!is_clearance_cookie(non_clearance));
+        }
     }
 
     #[test]
@@ -393,15 +743,23 @@ mod tests {
         ];
         let clearance =
             Clearance::from_cdp_cookies(&cookies, "https://www.example.com/a", UA).unwrap();
-        assert_eq!(clearance.cookie.domain, ".example.com");
+        assert_eq!(clearance.vendor(), WafVendor::Cloudflare);
+        assert_eq!(clearance.host(), "www.example.com");
+        assert_eq!(clearance.cookie_names(), vec!["cf_clearance"]);
         let mut store = ClearanceStore::default();
         store.store(clearance, "https://www.example.com/a", 0);
-        let prepared = store
+        let (prepared, _, vendor) = store
             .prepare(&HttpRequest::get("https://www.example.com/b"))
-            .unwrap()
-            .0;
+            .unwrap();
+        assert_eq!(vendor, WafVendor::Cloudflare);
         assert_eq!(prepared.headers["Cookie"], "cf_clearance=secret-value");
         assert_eq!(prepared.headers["User-Agent"], UA);
+        assert_eq!(
+            prepared.headers["Sec-CH-UA"],
+            "\"Chromium\";v=\"156\", \"Google Chrome\";v=\"156\", \"Not-A.Brand\";v=\"99\""
+        );
+        assert_eq!(prepared.headers["Sec-CH-UA-Platform"], "\"Linux\"");
+        assert_eq!(prepared.headers["Sec-CH-UA-Mobile"], "?0");
         assert!(store
             .prepare(&HttpRequest::get("https://other.com/"))
             .is_none());
@@ -409,6 +767,134 @@ mod tests {
         assert!(store
             .prepare(&HttpRequest::get("http://www.example.com/"))
             .is_none());
+    }
+
+    #[test]
+    fn multi_cookie_bundles_are_captured_and_replayed_for_all_non_cloudflare_wafs() {
+        // Akamai multi-cookie bundle
+        let akamai_cookies = [
+            cdp_cookie_val("session_id", "ignore-me", ".shop.example"),
+            cdp_cookie_val("_abck", "abck-tok", ".shop.example"),
+            cdp_cookie_val("bm_sz", "bmsz-tok", ".shop.example"),
+            cdp_cookie_val("ak_bmsc", "akbmsc-tok", ".shop.example"),
+            cdp_cookie_val("bm_sv", "bmsv-tok", ".shop.example"),
+        ];
+        let akamai =
+            Clearance::from_cdp_cookies(&akamai_cookies, "https://www.shop.example/p", UA).unwrap();
+        assert_eq!(akamai.vendor(), WafVendor::Akamai);
+        assert_eq!(
+            akamai.cookie_names(),
+            vec!["_abck", "ak_bmsc", "bm_sv", "bm_sz"]
+        );
+
+        // DataDome
+        let dd_cookies = [cdp_cookie_val("datadome", "dd-tok", ".dd.example")];
+        let dd = Clearance::from_cdp_cookies(&dd_cookies, "https://dd.example/", UA).unwrap();
+        assert_eq!(dd.vendor(), WafVendor::DataDome);
+
+        // PerimeterX multi-cookie bundle
+        let px_cookies = [
+            cdp_cookie_val("_px3", "px3-tok", ".px.example"),
+            cdp_cookie_val("_pxvid", "pxvid-tok", ".px.example"),
+            cdp_cookie_val("_pxhd", "pxhd-tok", ".px.example"),
+        ];
+        let px = Clearance::from_cdp_cookies(&px_cookies, "https://px.example/", UA).unwrap();
+        assert_eq!(px.vendor(), WafVendor::PerimeterX);
+        assert_eq!(px.cookie_names(), vec!["_px3", "_pxhd", "_pxvid"]);
+
+        // AWS WAF
+        let aws_cookies = [cdp_cookie_val("aws-waf-token", "aws-tok", ".aws.example")];
+        let aws = Clearance::from_cdp_cookies(&aws_cookies, "https://aws.example/", UA).unwrap();
+        assert_eq!(aws.vendor(), WafVendor::AwsWaf);
+
+        // Incapsula / Imperva multi-cookie bundle
+        let inc_cookies = [
+            cdp_cookie_val("reese84", "reese-tok", ".inc.example"),
+            cdp_cookie_val("incap_ses_100_200", "ses-tok", ".inc.example"),
+            cdp_cookie_val("visid_incap_200", "visid-tok", ".inc.example"),
+        ];
+        let inc = Clearance::from_cdp_cookies(&inc_cookies, "https://inc.example/", UA).unwrap();
+        assert_eq!(inc.vendor(), WafVendor::Incapsula);
+        assert_eq!(
+            inc.cookie_names(),
+            vec!["incap_ses_100_200", "reese84", "visid_incap_200"]
+        );
+
+        let mut store = ClearanceStore::default();
+        store.store(akamai, "https://www.shop.example/p", 0);
+        store.store(dd, "https://dd.example/", 0);
+        store.store(px, "https://px.example/", 0);
+        store.store(aws, "https://aws.example/", 0);
+        store.store(inc, "https://inc.example/", 0);
+        assert_eq!(store.len(), 5);
+
+        let (req_ak, _, v_ak) = store
+            .prepare(&HttpRequest::get("https://www.shop.example/next"))
+            .unwrap();
+        assert_eq!(v_ak, WafVendor::Akamai);
+        assert_eq!(
+            req_ak.headers["Cookie"],
+            "_abck=abck-tok; ak_bmsc=akbmsc-tok; bm_sv=bmsv-tok; bm_sz=bmsz-tok"
+        );
+        assert!(!req_ak.headers["Cookie"].contains("ignore-me"));
+
+        let (req_dd, _, v_dd) = store
+            .prepare(&HttpRequest::get("https://dd.example/next"))
+            .unwrap();
+        assert_eq!(v_dd, WafVendor::DataDome);
+        assert_eq!(req_dd.headers["Cookie"], "datadome=dd-tok");
+
+        let (req_px, _, v_px) = store
+            .prepare(&HttpRequest::get("https://px.example/next"))
+            .unwrap();
+        assert_eq!(v_px, WafVendor::PerimeterX);
+        assert_eq!(
+            req_px.headers["Cookie"],
+            "_px3=px3-tok; _pxhd=pxhd-tok; _pxvid=pxvid-tok"
+        );
+
+        let (req_aws, _, v_aws) = store
+            .prepare(&HttpRequest::get("https://aws.example/next"))
+            .unwrap();
+        assert_eq!(v_aws, WafVendor::AwsWaf);
+        assert_eq!(req_aws.headers["Cookie"], "aws-waf-token=aws-tok");
+
+        let (req_inc, _, v_inc) = store
+            .prepare(&HttpRequest::get("https://inc.example/next"))
+            .unwrap();
+        assert_eq!(v_inc, WafVendor::Incapsula);
+        assert_eq!(
+            req_inc.headers["Cookie"],
+            "incap_ses_100_200=ses-tok; reese84=reese-tok; visid_incap_200=visid-tok"
+        );
+    }
+
+    #[test]
+    fn ua_and_chrome_version_alignment_extracts_version_and_sets_client_hints() {
+        let mac_ua =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/142.0.7444.59 Safari/537.36";
+        let clearance = Clearance::from_cdp_cookies(
+            &[cdp_cookie_val("datadome", "dd-secret", ".example.com")],
+            "https://example.com/",
+            mac_ua,
+        )
+        .unwrap();
+        assert_eq!(clearance.chrome_version(), Some("142.0.7444.59"));
+        assert_eq!(clearance.chrome_major_version(), Some("142"));
+        assert_eq!(clearance.user_agent(), mac_ua);
+
+        let mut store = ClearanceStore::default();
+        store.store(clearance, "https://example.com/", 0);
+        let (prepared, _, _) = store
+            .prepare(&HttpRequest::get("https://example.com/item"))
+            .unwrap();
+        assert_eq!(prepared.headers["User-Agent"], mac_ua);
+        assert_eq!(
+            prepared.headers["Sec-CH-UA"],
+            "\"Chromium\";v=\"142\", \"Google Chrome\";v=\"142\", \"Not-A.Brand\";v=\"99\""
+        );
+        assert_eq!(prepared.headers["Sec-CH-UA-Platform"], "\"macOS\"");
+        assert_eq!(prepared.headers["Sec-CH-UA-Mobile"], "?0");
     }
 
     #[test]
@@ -509,9 +995,12 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_never_shows_the_cookie_value_or_proxy_credentials() {
+    fn debug_display_and_json_strictly_redact_cookie_values_and_proxy_credentials() {
         let clearance = Clearance::from_cdp_cookies(
-            &[cdp_cookie(CLEARANCE_COOKIE, ".example.com")],
+            &[
+                cdp_cookie_val("_abck", "SUPER_SECRET_ABCK_TOKEN_123", ".example.com"),
+                cdp_cookie_val("bm_sz", "SUPER_SECRET_BMSZ_TOKEN_456", ".example.com"),
+            ],
             "https://example.com/",
             UA,
         )
@@ -520,11 +1009,41 @@ mod tests {
             "http://alice:top-secret-pw@proxy-a.example:8080/path?token=xyz",
         ));
         assert_eq!(clearance.egress(), "http://proxy-a.example:8080");
-        let shown = format!("{clearance:?}");
-        assert!(!shown.contains("secret-value"), "{shown}");
-        assert!(!shown.contains("alice"), "{shown}");
-        assert!(!shown.contains("top-secret-pw"), "{shown}");
-        assert!(!shown.contains("token=xyz"), "{shown}");
+
+        let debug_out = format!("{clearance:?}");
+        let display_out = format!("{clearance}");
+        let json_out = serde_json::to_string(&clearance).unwrap();
+
+        for (label, rendered) in [
+            ("Debug", &debug_out),
+            ("Display", &display_out),
+            ("JSON", &json_out),
+        ] {
+            assert!(
+                !rendered.contains("SUPER_SECRET_ABCK_TOKEN_123"),
+                "{label} leaked _abck value: {rendered}"
+            );
+            assert!(
+                !rendered.contains("SUPER_SECRET_BMSZ_TOKEN_456"),
+                "{label} leaked bm_sz value: {rendered}"
+            );
+            assert!(
+                !rendered.contains("alice"),
+                "{label} leaked proxy user: {rendered}"
+            );
+            assert!(
+                !rendered.contains("top-secret-pw"),
+                "{label} leaked proxy password: {rendered}"
+            );
+            assert!(
+                !rendered.contains("token=xyz"),
+                "{label} leaked proxy query: {rendered}"
+            );
+            assert!(
+                rendered.contains(REDACTED),
+                "{label} should explicitly indicate redaction: {rendered}"
+            );
+        }
     }
 
     #[test]
