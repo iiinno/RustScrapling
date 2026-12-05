@@ -65,3 +65,48 @@ fn max_chars_trims_paragraphs_and_keeps_metadata() {
         .unwrap()
         .starts_with("line 0"));
 }
+
+#[test]
+fn md_decodes_non_utf8_local_html_files() {
+    // Regression for #219: Shift-JIS and malformed UTF-8 local HTML must not
+    // fail with an `io` invalid UTF-8 error.
+    let mut sjis = b"<html><head><meta charset=\"shift_jis\"></head><body><p>".to_vec();
+    // "日本語テスト" in Shift-JIS
+    sjis.extend_from_slice(&[
+        0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67,
+    ]);
+    sjis.extend_from_slice(b"</p></body></html>");
+    let path = std::env::temp_dir().join(format!("rs_sjis_{}.html", std::process::id()));
+    std::fs::write(&path, &sjis).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args(["md", path.to_str().unwrap(), "--format", "text"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("日本語テスト"), "unexpected text: {text}");
+
+    let bad = b"<html><body><p>Hello \xff\xfe world</p></body></html>";
+    let bad_path = std::env::temp_dir().join(format!("rs_badutf8_{}.html", std::process::id()));
+    std::fs::write(&bad_path, bad).unwrap();
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args(["md", bad_path.to_str().unwrap(), "--format", "text"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&bad_path);
+    assert!(
+        bad_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    let bad_text = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        bad_text.contains("Hello"),
+        "unexpected bad_text: {bad_text}"
+    );
+}

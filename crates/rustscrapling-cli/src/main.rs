@@ -549,11 +549,12 @@ fn read_secret_line(path: &std::path::Path) -> Result<String, String> {
 }
 
 fn load_dom(target: &str, parser: &str) -> Result<Dom, String> {
-    let content = if target == "-" {
+    let raw = if target == "-" {
         use std::io::Read;
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         std::io::stdin()
-            .read_to_string(&mut buf)
+            .take(32 * 1024 * 1024)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("reading stdin: {e}"))?;
         buf
     } else if target.starts_with("http://") || target.starts_with("https://") {
@@ -562,8 +563,9 @@ fn load_dom(target: &str, parser: &str) -> Result<Dom, String> {
                 .into(),
         );
     } else {
-        std::fs::read_to_string(target).map_err(|e| format!("reading {target}: {e}"))?
+        std::fs::read(target).map_err(|e| format!("reading {target}: {e}"))?
     };
+    let (content, _) = rustscrapling_http::decode_body_owned(&[], raw, target);
     match parser {
         "compat" => parse_libxml(&content, &CompatOptions::default()),
         "html5" => parse_html5(&content, &Html5Options::default()),
