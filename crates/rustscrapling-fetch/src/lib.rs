@@ -49,6 +49,7 @@ pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
+pub use rustscrapling_http::IpFamily;
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{classify_waf, WafVendor};
 
@@ -252,6 +253,7 @@ pub struct Fetcher {
     browser: Option<Arc<dyn BrowserBackend>>,
     options: FetchOptions,
     learned: Arc<Mutex<HashMap<String, Learned>>>,
+    learned_ip_families: Arc<Mutex<HashMap<String, IpFamily>>>,
     learning_db: Option<Arc<std::sync::Mutex<LearningStore>>>,
     clearances: Arc<std::sync::Mutex<clearance::ClearanceStore>>,
     /// Opt-in LimitBreak runtime (D-060). `None` by default for zero overhead.
@@ -259,6 +261,8 @@ pub struct Fetcher {
     /// Per-proxy pooled HTTP clients built lazily only when LimitBreak proxy
     /// rotation is active.
     proxy_clients: Option<Arc<std::sync::Mutex<HashMap<String, HttpClient>>>>,
+    /// Per-IP-family pooled HTTP clients built lazily when a host learns an IPv4/IPv6 preference (Issue #135).
+    ip_family_clients: Arc<std::sync::Mutex<HashMap<IpFamily, HttpClient>>>,
     speculative_permits: Arc<tokio::sync::Semaphore>,
 }
 impl Fetcher {
@@ -269,10 +273,12 @@ impl Fetcher {
             browser: None,
             options,
             learned: Arc::new(Mutex::new(HashMap::new())),
+            learned_ip_families: Arc::new(Mutex::new(HashMap::new())),
             learning_db: None,
             clearances: Arc::default(),
             limitbreak: None,
             proxy_clients: None,
+            ip_family_clients: Arc::default(),
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
         }
     }
@@ -314,6 +320,14 @@ impl Fetcher {
                 );
             }
         }
+        {
+            let mut families = self.learned_ip_families.try_lock().map_err(|_| {
+                "ip family learning is in use; attach the database before fetching".to_string()
+            })?;
+            for (dom, family) in export.ip_families {
+                families.insert(dom, family);
+            }
+        }
         self.learning_db = Some(Arc::new(std::sync::Mutex::new(store)));
         Ok(self)
     }
@@ -336,6 +350,25 @@ impl Fetcher {
                 None
             }
             None => None,
+        }
+    }
+    /// Return the learned preferred IP address family (`ipv4` / `ipv6`) for `url`'s host (Issue #135).
+    pub async fn learned_ip_family(&self, url: &str) -> Option<IpFamily> {
+        let dom = domain(url).ok()?;
+        self.learned_ip_families.lock().await.get(&dom).copied()
+    }
+    /// Record and persist the working IP address family (`ipv4` / `ipv6`) for `url`'s host (Issue #135).
+    pub async fn record_ip_family(&self, url: &str, family: IpFamily) {
+        if let Ok(dom) = domain(url) {
+            self.learned_ip_families
+                .lock()
+                .await
+                .insert(dom.clone(), family);
+            if let Some(store) = &self.learning_db {
+                if let Ok(store) = store.lock() {
+                    let _ = store.upsert_ip_family(&dom, family, learning::now_unix_ms());
+                }
+            }
         }
     }
     pub async fn record_outcome(&self, url: &str, tier: FetchTier, success: bool, elapsed_ms: u64) {
@@ -390,9 +423,18 @@ impl Fetcher {
             .filter(|(_, v)| v.expires > now)
             .map(|(k, v)| (k.clone(), v.tiers.clone()))
             .collect();
+        drop(map);
+        let ip_families = self
+            .learned_ip_families
+            .lock()
+            .await
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
         LearnedExport {
             schema_version: 1,
             domains,
+            ip_families,
         }
     }
     pub async fn export_learning_json(&self) -> Result<String, String> {
@@ -411,6 +453,12 @@ impl Fetcher {
                         expires: now + self.options.learning_ttl,
                     },
                 );
+            }
+        }
+        {
+            let mut families = self.learned_ip_families.lock().await;
+            for (domain, &family) in &export.ip_families {
+                families.insert(domain.clone(), family);
             }
         }
         if let Some(store) = &self.learning_db {
@@ -525,14 +573,47 @@ impl Fetcher {
         Ok(client)
     }
 
+    fn http_client_for_ip_family(&self, family: IpFamily) -> Result<HttpClient, FetchError> {
+        if let Ok(map) = self.ip_family_clients.lock() {
+            if let Some(client) = map.get(&family) {
+                return Ok(client.clone());
+            }
+        }
+        let client = self.http.with_ip_family(family).map_err(FetchError::from)?;
+        if let Ok(mut map) = self.ip_family_clients.lock() {
+            map.entry(family).or_insert_with(|| client.clone());
+        }
+        Ok(client)
+    }
+
+    async fn send_direct_http(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
+        let opts = self.http.options();
+        let has_proxy =
+            opts.proxy.is_some() || !opts.proxies.is_empty() || opts.proxy_rotator.is_some();
+        let preferred = if !has_proxy && opts.ip_family.is_none() {
+            self.learned_ip_family(&req.url).await
+        } else {
+            None
+        };
+        let client = match preferred {
+            Some(family) => self.http_client_for_ip_family(family)?,
+            None => self.http.clone(),
+        };
+        let resp = client
+            .request(req.clone())
+            .await
+            .map_err(FetchError::from)?;
+        if resp.ip_family_failed_over {
+            if let Some(working) = resp.ip_family {
+                self.record_ip_family(&req.url, working).await;
+            }
+        }
+        Ok(FetchResponse::from(resp))
+    }
+
     async fn http_request(&self, req: &HttpRequest) -> Result<FetchResponse, FetchError> {
         let Some(lb) = &self.limitbreak else {
-            return self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from);
+            return self.send_direct_http(req).await;
         };
         let opts = self.http.options();
         if lb.proxies().is_empty()
@@ -540,20 +621,10 @@ impl Fetcher {
             || opts.block_internal_destinations
             || opts.proxy.is_some()
         {
-            return self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from);
+            return self.send_direct_http(req).await;
         }
         let Some(selection) = lb.select_proxy().map_err(FetchError::from)? else {
-            return self
-                .http
-                .request(req.clone())
-                .await
-                .map(FetchResponse::from)
-                .map_err(FetchError::from);
+            return self.send_direct_http(req).await;
         };
         let max_attempts = lb.profile_spec().max_blocked_retries.unwrap_or(1).max(1) as usize;
         let candidates = &selection.ranked[..selection.ranked.len().min(max_attempts)];
@@ -845,12 +916,17 @@ impl Fetcher {
     /// drops the clearance. A page the browser rendered more of keeps it: the
     /// clearance worked, the page needs the browser.
     async fn replay_clearance(&self, request: &HttpRequest) -> Option<Replay> {
+        let ip_family = self.learned_ip_family(&request.url).await;
         let (prepared, rendered_text) = self
             .clearances
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prepare(request)?;
-        let (outcome, accepted) = match self.http.request(prepared).await {
+            .prepare_for_egress_and_family(request, None, ip_family)?;
+        let client = match ip_family {
+            Some(family) => self.http_client_for_ip_family(family).ok()?,
+            None => self.http.clone(),
+        };
+        let (outcome, accepted) = match client.request(prepared).await {
             Ok(response) => {
                 let response = FetchResponse::from(response);
                 let defect = content_defect(
@@ -884,9 +960,9 @@ impl Fetcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if accepted {
-            clearances.confirm(&request.url);
+            clearances.confirm_for_egress_and_family(&request.url, None, ip_family);
         } else {
-            clearances.refuse(&request.url);
+            clearances.refuse_for_egress_and_family(&request.url, None, ip_family);
         }
         Some(outcome)
     }

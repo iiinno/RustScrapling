@@ -264,6 +264,8 @@ pub(super) async fn fetch(
             http_version: "HTTP/3".into(),
             attempts: 1,
             http3_attempted: true,
+            ip_family: Some(super::IpFamily::from_ip(addr.ip())),
+            ip_family_failed_over: false,
         })
     }
     .await;

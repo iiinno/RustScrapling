@@ -570,6 +570,8 @@ impl FetcherConfig {
             allowed_internal_hosts: Vec::new(),
             destination_resolver: None,
             dns_over_https: None,
+            ip_family: None,
+            ip_family_failover: true,
         })
     }
 }

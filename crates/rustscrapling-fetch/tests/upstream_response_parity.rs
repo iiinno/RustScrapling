@@ -518,6 +518,8 @@ fn the_declared_charset_decodes_accented_text() {
         http_version: "HTTP/1.1".into(),
         attempts: 1,
         http3_attempted: false,
+        ip_family: None,
+        ip_family_failed_over: false,
     };
     let response = Response::from_http("GET", &body, Vec::new(), &ParserConfig::default()).unwrap();
     assert_eq!(response.encoding, "iso-8859-15");
@@ -537,6 +539,8 @@ fn cookies_come_from_set_cookie_headers() {
         http_version: "HTTP/1.1".into(),
         attempts: 1,
         http3_attempted: false,
+        ip_family: None,
+        ip_family_failed_over: false,
     };
     let response = Response::from_http("GET", &body, Vec::new(), &ParserConfig::default()).unwrap();
     assert_eq!(

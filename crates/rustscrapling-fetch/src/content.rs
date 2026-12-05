@@ -521,6 +521,8 @@ mod tests {
             http_version: "HTTP/1.1".into(),
             attempts: 1,
             http3_attempted: false,
+            ip_family: None,
+            ip_family_failed_over: false,
         }
     }
 
