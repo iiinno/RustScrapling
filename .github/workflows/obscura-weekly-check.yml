@@ -1,0 +1,250 @@
+name: Obscura Weekly Release Check
+
+on:
+  schedule:
+    # Run every Monday at 03:00 UTC.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      force_test:
+        description: "Run validation tests even when the pinned version is already latest"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    name: Check latest Obscura release vs pinned version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      pinned_version: ${{ steps.compare.outputs.pinned_version }}
+      latest_tag: ${{ steps.compare.outputs.latest_tag }}
+      latest_version: ${{ steps.compare.outputs.latest_version }}
+      release_url: ${{ steps.compare.outputs.release_url }}
+      has_update: ${{ steps.compare.outputs.has_update }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compare pinned Obscura version against latest upstream release
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          with open("crates/rustscrapling-cli/src/install/obscura.rs", "r", encoding="utf-8") as f:
+              src = f.read()
+
+          ver_match = re.search(r'const\s+VERSION:\s*&str\s*=\s*"([^"]+)"', src)
+          if not ver_match:
+              sys.exit("Could not find VERSION in crates/rustscrapling-cli/src/install/obscura.rs")
+          pinned_version = ver_match.group(1)
+
+          # Verify pinned checksums & sizes match the upstream pinned release.
+          pin_entries = re.findall(
+              r'Pin\s*\{\s*platform:\s*"([^"]+)",\s*asset:\s*"([^"]+)",\s*sha256:\s*"([0-9a-f]{64})",\s*size:\s*([0-9_]+),?\s*\}',
+              src,
+          )
+          pinned_release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/h4ckf0r0day/obscura/releases/tags/v{pinned_version}"],
+                  text=True,
+              )
+          )
+          pinned_assets = {a["name"]: a for a in pinned_release.get("assets", [])}
+          for platform, asset, sha256, size_str in pin_entries:
+              size = int(size_str.replace("_", ""))
+              meta = pinned_assets.get(asset)
+              if not meta:
+                  sys.exit(f"Pinned asset missing upstream in v{pinned_version}: {asset}")
+              if meta.get("size") != size:
+                  sys.exit(f"Size mismatch for {asset}: pinned={size}, upstream={meta.get('size')}")
+              digest = (meta.get("digest") or "").removeprefix("sha256:")
+              if digest and digest != sha256:
+                  sys.exit(f"SHA-256 mismatch for {asset}: pinned={sha256}, upstream={digest}")
+
+          latest = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", "repos/h4ckf0r0day/obscura/releases/latest"],
+                  text=True,
+              )
+          )
+          latest_tag = latest["tag_name"]
+          latest_version = latest_tag.lstrip("v")
+          release_url = latest["html_url"]
+          has_update = "true" if latest_version != pinned_version else "false"
+
+          print(f"Pinned version : v{pinned_version} (checksums & sizes verified)")
+          print(f"Latest release : {latest_tag} ({release_url})")
+          print(f"Update needed  : {has_update}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"pinned_version={pinned_version}\n")
+              out.write(f"latest_tag={latest_tag}\n")
+              out.write(f"latest_version={latest_version}\n")
+              out.write(f"release_url={release_url}\n")
+              out.write(f"has_update={has_update}\n")
+          PY
+
+  validate:
+    name: Validate candidate Obscura release
+    needs: check
+    if: needs.check.outputs.has_update == 'true' || inputs.force_test == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+      OBSCURA_TAG: ${{ needs.check.outputs.latest_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev \
+            pkg-config libxml2-dev nasm
+
+      - name: Download and verify candidate Obscura release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/obscura"
+          gh release download "$OBSCURA_TAG" -R h4ckf0r0day/obscura \
+            -p 'obscura-x86_64-linux-stealth.tar.gz' -D "$RUNNER_TEMP/obscura"
+          if gh release download "$OBSCURA_TAG" -R h4ckf0r0day/obscura \
+            -p 'SHA256SUMS' -D "$RUNNER_TEMP/obscura" 2>/dev/null; then
+            (cd "$RUNNER_TEMP/obscura" && grep 'obscura-x86_64-linux-stealth.tar.gz' SHA256SUMS | sha256sum -c -)
+          fi
+          tar -xzf "$RUNNER_TEMP/obscura/obscura-x86_64-linux-stealth.tar.gz" \
+            -C "$RUNNER_TEMP/obscura"
+          bin="$(find "$RUNNER_TEMP/obscura" -type f -name obscura -perm -u+x | head -n1)"
+          test -n "$bin"
+          "$bin" --version
+          echo "RUSTSCRAPLING_OBSCURA_PATH=$bin" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Run mocked workspace tests
+        id: workspace_tests
+        continue-on-error: true
+        run: cargo +stable test --workspace --lib --tests --locked
+
+      - name: Run Obscura CDP E2E tests
+        id: obscura_e2e
+        continue-on-error: true
+        run: |
+          test -x "$RUSTSCRAPLING_OBSCURA_PATH"
+          cargo +stable test -p rustscrapling-mcp --test obscura_cdp_e2e --locked -- --nocapture
+
+      - name: Run Obscura localhost fetch smoke test
+        id: obscura_smoke
+        continue-on-error: true
+        run: |
+          cargo +stable build -p rustscrapling-cli --locked
+          mkdir -p "$RUNNER_TEMP/site"
+          printf '<html><body><main><h1>Obscura Weekly Check</h1><p id="js"></p><script>document.getElementById("js").textContent="rendered-by-js"</script></main></body></html>' > "$RUNNER_TEMP/site/index.html"
+          python3 -m http.server 18766 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          sleep 1
+          out="$(timeout 120 target/debug/rustscrapling fetch http://127.0.0.1:18766/ --obscura-path "$RUSTSCRAPLING_OBSCURA_PATH" --format md)"
+          echo "$out"
+          echo "$out" | grep -q "Obscura Weekly Check"
+          echo "$out" | grep -q "rendered-by-js"
+
+      - name: Open tracking issue for new Obscura release
+        if: needs.check.outputs.has_update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_VERSION: ${{ needs.check.outputs.pinned_version }}
+          LATEST_TAG: ${{ needs.check.outputs.latest_tag }}
+          RELEASE_URL: ${{ needs.check.outputs.release_url }}
+          WORKSPACE_OUTCOME: ${{ steps.workspace_tests.outcome }}
+          E2E_OUTCOME: ${{ steps.obscura_e2e.outcome }}
+          SMOKE_OUTCOME: ${{ steps.obscura_smoke.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          latest_tag = os.environ["LATEST_TAG"]
+          pinned = os.environ["PINNED_VERSION"]
+          title = f"chore(obscura): Obscura {latest_tag} がリリースされました（現在: v{pinned}）"
+
+          existing = json.loads(
+              subprocess.check_output(
+                  ["gh", "issue", "list", "--state", "open", "--search", f'"{latest_tag}" in:title', "--json", "number,title"],
+                  text=True,
+              )
+          )
+          if any(latest_tag in item["title"] for item in existing):
+              print(f"Open issue for {latest_tag} already exists; skipping creation.")
+              raise SystemExit(0)
+
+          release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/h4ckf0r0day/obscura/releases/tags/{latest_tag}"],
+                  text=True,
+              )
+          )
+          target_assets = [
+              ("linux64", "obscura-x86_64-linux-stealth.tar.gz"),
+              ("linux-arm64", "obscura-aarch64-linux-stealth.tar.gz"),
+              ("mac-x64", "obscura-x86_64-macos-stealth.tar.gz"),
+              ("mac-arm64", "obscura-aarch64-macos-stealth.tar.gz"),
+              ("win64", "obscura-x86_64-windows-stealth.zip"),
+          ]
+          by_name = {a["name"]: a for a in release.get("assets", [])}
+          rows = []
+          for platform, name in target_assets:
+              meta = by_name.get(name, {})
+              sha = (meta.get("digest") or "unknown").removeprefix("sha256:")
+              size = meta.get("size", "unknown")
+              rows.append(f"| `{platform}` | `{name}` | `{sha}` | `{size}` |")
+
+          body = "\n".join([
+              f"新しい Obscura リリース **{latest_tag}** が検出されました（現在のピン留め: `v{pinned}`）。",
+              "",
+              f"- リリース: {os.environ['RELEASE_URL']}",
+              f"- 検証ラン: {os.environ['RUN_URL']}",
+              "",
+              "## 自動検証結果",
+              "",
+              f"- Workspace mocked tests: `{os.environ['WORKSPACE_OUTCOME']}`",
+              f"- Obscura CDP E2E (`obscura_cdp_e2e`): `{os.environ['E2E_OUTCOME']}`",
+              f"- Obscura localhost fetch smoke: `{os.environ['SMOKE_OUTCOME']}`",
+              "",
+              "## Stealth アセット一覧（`obscura.rs` 更新用）",
+              "",
+              "| Platform | Asset | SHA-256 | Size |",
+              "|---|---|---|---|",
+              *rows,
+          ])
+
+          subprocess.check_call(["gh", "issue", "create", "--title", title, "--body", body])
+          PY
+
+      - name: Fail job if any validation test failed
+        if: |
+          steps.workspace_tests.outcome != 'success' ||
+          steps.obscura_e2e.outcome != 'success' ||
+          steps.obscura_smoke.outcome != 'success'
+        run: exit 1

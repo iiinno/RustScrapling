@@ -97,3 +97,50 @@ async fn the_page_detaching_stops_the_page_monitor() {
         "events after the page's own detach must not be applied"
     );
 }
+
+#[tokio::test]
+async fn network_almost_idle_satisfies_network_idle_wait() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Target.createTarget" => json!({"targetId": TARGET}),
+                "Target.attachToTarget" => json!({"sessionId": SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled" => json!({}),
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            ws.send(Message::Text(
+                json!({"id": request["id"], "result": result})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            if method == "Page.enable" {
+                let event = json!({
+                    "method": "Page.lifecycleEvent",
+                    "sessionId": SESSION,
+                    "params": {
+                        "frameId": TARGET,
+                        "loaderId": "loader",
+                        "name": "networkAlmostIdle"
+                    }
+                });
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    assert!(
+        network_idle_within(&endpoint, 5_000.0).await,
+        "networkAlmostIdle must satisfy LoadState::NetworkIdle"
+    );
+}

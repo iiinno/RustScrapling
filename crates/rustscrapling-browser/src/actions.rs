@@ -80,6 +80,23 @@ impl LoadState {
             Self::NetworkIdle => "networkIdle",
         }
     }
+
+    /// Returns whether the observed main-frame CDP lifecycle events satisfy
+    /// this load state.
+    ///
+    /// Both Chrome and Obscura v0.2.8+ emit `networkAlmostIdle` alongside
+    /// `networkIdle`. Accepting either for [`LoadState::NetworkIdle`] avoids
+    /// stalling on persistent background connections while staying compatible
+    /// with servers that only emit `networkIdle`.
+    fn is_satisfied_by(self, lifecycle: &HashSet<String>) -> bool {
+        match self {
+            Self::DomContentLoaded => lifecycle.contains("DOMContentLoaded"),
+            Self::Load => lifecycle.contains("load"),
+            Self::NetworkIdle => {
+                lifecycle.contains("networkIdle") || lifecycle.contains("networkAlmostIdle")
+            }
+        }
+    }
 }
 
 /// An element selector (Playwright syntax or `aria-ref=<ref>`) or a
@@ -1508,7 +1525,7 @@ impl BrowserPage {
                 let notified = self.monitor.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.monitor.lock().lifecycle.contains(wanted) {
+                if state.is_satisfied_by(&self.monitor.lock().lifecycle) {
                     return Ok(());
                 }
                 // Lifecycle events can predate this page monitor (e.g. an
