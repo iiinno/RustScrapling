@@ -24,7 +24,11 @@ echo "help OK for $count subcommands"
 python3 tests/e2e_local.py "$binary"
 printf 'load %s\ncss h1::text\n' "$PWD/fixtures/oracle/convertor/markdown.html" \
   | "$binary" shell >/dev/null
-"$binary" install --dry-run --dir "$outdir/browsers" >/dev/null
+"$binary" install obscura --dry-run --dir "$outdir/browsers" >/dev/null
+case "$(uname -s)/$(uname -m)" in
+  Linux/aarch64|Linux/arm64) ;;
+  *) "$binary" install --dry-run --dir "$outdir/browsers" >/dev/null ;;
+esac
 cp "$binary" "$outdir/rustscrapling"
 (cd "$outdir" && sha256sum rustscrapling > SHA256SUMS && cat SHA256SUMS)
 python3 - "$outdir" "$binary" <<'PY'

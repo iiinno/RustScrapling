@@ -18,7 +18,7 @@
 - daemon は取得の段と要求ごとのテレメトリをホストごとに覚え（#68、#120）、再起動の直後と 10 分ごとに HTTP から試し直します（D-050）。待機中のブラウザはアイドル時間超過で自動回収し、`status` に回収・再起動回数を出します（#109、#117）。大きい応答ボディは base64 符号化で 48 MiB まで返せます（#204、#214）。
 - PDF 抽出は pure-Rust で R2–R6 空パスワード復号・CMap/Flate/サイクル耐性・64 KiB `chardetng` 上限を備え、`md` / `get` とも型付きエラー（`pdf_encrypted` / `pdf_image_only` / `output_too_large`）を返します（#202、#211、#212、#218、#223）。
 - 抽出系は反復走査と深さ上限（`MAX_HTML_NESTING_DEPTH = 128`）、GitHub blob `rawLines` 抽出（#213）、独立仕様書 TOC 救済（#224）、`--max-chars` の `paragraphs`/`headings` 双方の切り詰め（#222）、オプトイン Tier 0 構造データ抽出（#67、#115、#215）を備えます。
-- LimitBreak（`extensions/limitbreak/`）を同梱（#106、#112、D-060）。`FetchError` / `FetchResponse` は `#[non_exhaustive]` かつビルダー生成に統一済み（#184、PR #227）。
+- playbook・`low-load`/`reliability`/`research` プロファイル・`RUSTSCRAPLING_PROXIES` 切替を標準化し、LimitBreak は `speed` と challenge hook に限定（#121、PR #230、D-062）。`FetchError` / `FetchResponse` は `#[non_exhaustive]` かつビルダー生成に統一済み（#184、PR #227）、`fetch/src/lib.rs` は役割別モジュールへ分割済み（2,289 → 227 行、#187、PR #229）。
 
 ## 配備
 
@@ -60,7 +60,6 @@
 
 ## 主な開いている issue
 
-- リファクタリング・UX: #121（playbook / profile / proxy 切替の標準化）、#187（`fetch/src/lib.rs` の役割別分割）。
 - 機能提案: #122（`auth login` と SSO 自動化）。
 - 性能・運用: #85（Obscura 側の再計算調査）、#96（リサーチスタックでの実運用比較）、#110（`nowsecure.nl` cold 取得時間の継続確認）。
 
