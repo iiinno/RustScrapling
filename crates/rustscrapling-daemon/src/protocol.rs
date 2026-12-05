@@ -61,11 +61,52 @@ pub struct FetchResult {
     pub status: u16,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
+    #[serde(with = "body_base64")]
     pub body: Vec<u8>,
     pub tier: FetchTier,
     pub protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<PerformedAction>,
+}
+
+/// `FetchResult::body` travels as a base64 string. As a JSON array of numbers
+/// it took up to four bytes per body byte, so a PDF of about 5 MB no longer
+/// fit in one IPC frame. Arrays written by an older daemon or kept in an older
+/// response cache still load.
+mod body_base64 {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(body))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        deserializer.deserialize_any(BodyVisitor)
+    }
+
+    struct BodyVisitor;
+
+    impl<'de> Visitor<'de> for BodyVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a base64 string or an array of bytes")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<u8>, E> {
+            STANDARD.decode(value).map_err(E::custom)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut body = Vec::new();
+            while let Some(byte) = seq.next_element()? {
+                body.push(byte);
+            }
+            Ok(body)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +227,36 @@ impl std::error::Error for DaemonError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fetch_result(body: Vec<u8>) -> FetchResult {
+        FetchResult {
+            status: 200,
+            final_url: "https://example.com/a.pdf".into(),
+            headers: vec![("content-type".into(), "application/pdf".into())],
+            body,
+            tier: FetchTier::Http,
+            protocol: None,
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fetch_body_travels_as_base64_and_legacy_arrays_still_load() {
+        let body: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
+        let encoded = serde_json::to_vec(&fetch_result(body.clone())).unwrap();
+        assert!(
+            encoded.len() < body.len() * 4 / 3 + 400,
+            "{}",
+            encoded.len()
+        );
+        let decoded: FetchResult = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.body, body);
+
+        let mut legacy = serde_json::to_value(fetch_result(Vec::new())).unwrap();
+        legacy["body"] = serde_json::json!([37, 80, 68, 70]);
+        let decoded: FetchResult = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.body, b"%PDF");
+    }
 
     #[test]
     fn source_status_preserves_legacy_error_wire() {
