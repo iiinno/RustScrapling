@@ -185,6 +185,26 @@ pub fn classify_waf_with_url(
     None
 }
 
+/// Classify a WAF block from a partial or mid-response browser observation
+/// (e.g., when Obscura/CDP disconnects or returns EOF after receiving challenge
+/// response headers but before the DOM body can be read, #149).
+pub fn classify_waf_mid_response(
+    status: Option<u16>,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<WafVendor> {
+    if let Some(vendor) = classify_waf(status.unwrap_or(0), headers, body) {
+        return Some(vendor);
+    }
+    if body.is_empty()
+        && matches!(status, Some(403 | 429 | 503))
+        && (has_header_containing(headers, "server", "cloudflare") || has_header(headers, "cf-ray"))
+    {
+        return Some(WafVendor::Cloudflare);
+    }
+    None
+}
+
 fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers
         .iter()
