@@ -595,25 +595,34 @@ pub(crate) fn has_excluded_ancestor(
 
 pub(crate) fn visible_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
     let mut result = String::new();
-    fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
-        if excluded.contains(id) {
-            return;
-        }
-        let node = dom.node(id);
-        if node.kind == NodeKind::Text {
-            out.push_str(&node.data);
-        }
-        if node.tag == "br" {
-            out.push(' ');
-        }
-        for &child in dom.children(id) {
-            walk(dom, excluded, child, out);
-        }
-        if BLOCK_TAGS.contains(&node.tag.as_ref()) {
-            out.push(' ');
+    enum Frame {
+        Enter(NodeId),
+        Space,
+    }
+    let mut stack = vec![Frame::Enter(id)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Space => result.push(' '),
+            Frame::Enter(cur) => {
+                if excluded.contains(cur) {
+                    continue;
+                }
+                let node = dom.node(cur);
+                if node.kind == NodeKind::Text {
+                    result.push_str(&node.data);
+                }
+                if node.tag == "br" {
+                    result.push(' ');
+                }
+                if BLOCK_TAGS.contains(&node.tag.as_ref()) {
+                    stack.push(Frame::Space);
+                }
+                for &child in dom.children(cur).iter().rev() {
+                    stack.push(Frame::Enter(child));
+                }
+            }
         }
     }
-    walk(dom, excluded, id, &mut result);
     normalize(&result)
 }
 
@@ -630,25 +639,34 @@ pub(crate) fn normalize(text: &str) -> String {
 
 pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
     let mut result = String::with_capacity(256);
-    fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
-        if excluded.contains(id) {
-            return;
-        }
-        let node = dom.node(id);
-        if node.kind == NodeKind::Text {
-            out.push_str(&node.data);
-        }
-        if node.tag == "br" {
-            out.push('\n');
-        }
-        for &child in dom.children(id) {
-            walk(dom, excluded, child, out);
-        }
-        if BLOCK_TAGS.contains(&node.tag.as_ref()) {
-            out.push('\n');
+    enum Frame {
+        Enter(NodeId),
+        Newline,
+    }
+    let mut stack = vec![Frame::Enter(id)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Newline => result.push('\n'),
+            Frame::Enter(cur) => {
+                if excluded.contains(cur) {
+                    continue;
+                }
+                let node = dom.node(cur);
+                if node.kind == NodeKind::Text {
+                    result.push_str(&node.data);
+                }
+                if node.tag == "br" {
+                    result.push('\n');
+                }
+                if BLOCK_TAGS.contains(&node.tag.as_ref()) {
+                    stack.push(Frame::Newline);
+                }
+                for &child in dom.children(cur).iter().rev() {
+                    stack.push(Frame::Enter(child));
+                }
+            }
         }
     }
-    walk(dom, excluded, id, &mut result);
     let mut out = String::with_capacity(result.len());
     for line in result.lines() {
         let mut first_word = true;
@@ -876,41 +894,35 @@ fn is_badge_only_link(
     id: NodeId,
     base_url: Option<&Url>,
 ) -> bool {
-    fn walk(
-        dom: &Dom,
-        excluded: &Exclusions,
-        id: NodeId,
-        base_url: Option<&Url>,
-        saw_badge: &mut bool,
-    ) -> bool {
-        for &child in dom.children(id) {
-            if excluded.contains(child) {
-                continue;
-            }
-            let node = dom.node(child);
-            match node.kind {
-                NodeKind::Text => {
-                    if node.data.chars().any(|c| !c.is_whitespace()) {
-                        return false;
-                    }
-                }
-                NodeKind::Element if node.tag == "img" => {
-                    if is_badge_or_tracking_img(dom, child, base_url) {
-                        *saw_badge = true;
-                    } else {
-                        return false;
-                    }
-                }
-                NodeKind::Element if !walk(dom, excluded, child, base_url, saw_badge) => {
+    let mut saw_badge_img = false;
+    let mut stack: Vec<NodeId> = dom.children(id).iter().rev().copied().collect();
+    while let Some(child) = stack.pop() {
+        if excluded.contains(child) {
+            continue;
+        }
+        let node = dom.node(child);
+        match node.kind {
+            NodeKind::Text => {
+                if node.data.chars().any(|c| !c.is_whitespace()) {
                     return false;
                 }
-                _ => {}
             }
+            NodeKind::Element if node.tag == "img" => {
+                if is_badge_or_tracking_img(dom, child, base_url) {
+                    saw_badge_img = true;
+                } else {
+                    return false;
+                }
+            }
+            NodeKind::Element => {
+                for &grandchild in dom.children(child).iter().rev() {
+                    stack.push(grandchild);
+                }
+            }
+            _ => {}
         }
-        true
     }
-    let mut saw_badge_img = false;
-    walk(dom, excluded, id, base_url, &mut saw_badge_img) && saw_badge_img
+    saw_badge_img
 }
 
 /// Extract a clean language token (e.g. `language-rust` -> `rust`) from `<pre>`
@@ -951,43 +963,64 @@ fn code_language(dom: &Dom, id: NodeId) -> Option<String> {
 /// (`<div class="cm-line">`, `<span class="line">`, `<br>`) do not turn into
 /// blank lines and trailing double-space hard breaks during HTML->Markdown.
 fn flatten_pre_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    fn walk(dom: &Dom, excluded: &Exclusions, id: NodeId, out: &mut String) {
-        if excluded.contains(id) {
-            return;
-        }
-        let node = dom.node(id);
-        match node.kind {
-            NodeKind::Text => {
-                out.push_str(&node.data);
-            }
-            NodeKind::Element => {
-                let tag = node.tag.as_ref();
-                if tag == "br" {
-                    out.push('\n');
-                    return;
-                }
-                let is_line_block = matches!(tag, "div" | "p" | "li" | "tr");
-                let before = out.len();
-                if is_line_block && !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                for &child in dom.children(id) {
-                    walk(dom, excluded, child, out);
-                }
-                if is_line_block && out.len() > before && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            _ => {}
-        }
+    enum Frame {
+        Enter(NodeId),
+        CloseLineBlock(usize),
     }
     let mut raw = String::new();
-    for &child in dom.children(id) {
-        walk(dom, excluded, child, &mut raw);
+    let mut stack: Vec<Frame> = dom
+        .children(id)
+        .iter()
+        .rev()
+        .copied()
+        .map(Frame::Enter)
+        .collect();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::CloseLineBlock(before) => {
+                if raw.len() > before && !raw.ends_with('\n') {
+                    raw.push('\n');
+                }
+            }
+            Frame::Enter(cur) => {
+                if excluded.contains(cur) {
+                    continue;
+                }
+                let node = dom.node(cur);
+                match node.kind {
+                    NodeKind::Text => raw.push_str(&node.data),
+                    NodeKind::Element => {
+                        let tag = node.tag.as_ref();
+                        if tag == "br" {
+                            raw.push('\n');
+                            continue;
+                        }
+                        let is_line_block = matches!(tag, "div" | "p" | "li" | "tr");
+                        let before = raw.len();
+                        if is_line_block && !raw.is_empty() && !raw.ends_with('\n') {
+                            raw.push('\n');
+                        }
+                        if is_line_block {
+                            stack.push(Frame::CloseLineBlock(before));
+                        }
+                        for &child in dom.children(cur).iter().rev() {
+                            stack.push(Frame::Enter(child));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     normalized.trim_matches('\n').to_owned()
 }
+
+/// Maximum open element nesting depth emitted by [`sanitized_html`] so
+/// recursive downstream converters (`htmd::convert`) cannot overflow the stack
+/// on adversarial HTML trees (#217). Inner text past this depth is preserved
+/// flattened without wrapper tags.
+const MAX_HTML_NESTING_DEPTH: usize = 128;
 
 pub(crate) fn sanitized_html(
     dom: &Dom,
@@ -998,142 +1031,156 @@ pub(crate) fn sanitized_html(
     let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
         matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
     });
+    let base_url = parsed_base.as_ref();
     let mut output = String::with_capacity(512);
-    fn write(
-        dom: &Dom,
-        excluded: &Exclusions,
-        id: NodeId,
-        base_url: Option<&Url>,
-        out: &mut String,
-    ) {
-        if excluded.contains(id) {
-            return;
-        }
-        let node = dom.node(id);
-        match node.kind {
-            NodeKind::Text => {
-                push_escaped_html(&node.data, out);
-                return;
+    enum Frame<'a> {
+        Enter(NodeId, usize),
+        Close(&'a str),
+    }
+    let mut stack = vec![Frame::Enter(id, 0)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Close(tag) => {
+                output.push_str("</");
+                output.push_str(tag);
+                output.push('>');
             }
-            NodeKind::Element => {}
-            _ => return,
-        }
-        // Limit renderable tags to HTML prose/formatting so a malformed DOM
-        // cannot smuggle SVG/XML, foreign content, or custom active elements.
-        let tag = node.tag.as_ref();
-        if tag == "pre" {
-            let code = flatten_pre_text(dom, excluded, id);
-            if !code.is_empty() {
-                out.push_str("<pre><code");
-                if let Some(lang) = code_language(dom, id) {
-                    out.push_str(" class=\"language-");
-                    push_escaped_html(&lang, out);
-                    out.push('"');
+            Frame::Enter(cur, depth) => {
+                if excluded.contains(cur) {
+                    continue;
                 }
-                out.push('>');
-                push_escaped_html(&code, out);
-                out.push_str("</code></pre>");
-            }
-            return;
-        }
-        if tag == "img" && is_badge_or_tracking_img(dom, id, base_url) {
-            return;
-        }
-        if tag == "a" && is_badge_only_link(dom, excluded, id, base_url) {
-            return;
-        }
-        let allowed = matches!(
-            tag,
-            "a" | "abbr"
-                | "article"
-                | "b"
-                | "blockquote"
-                | "br"
-                | "caption"
-                | "code"
-                | "dd"
-                | "del"
-                | "details"
-                | "div"
-                | "dl"
-                | "dt"
-                | "em"
-                | "figcaption"
-                | "figure"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "hr"
-                | "i"
-                | "img"
-                | "ins"
-                | "kbd"
-                | "li"
-                | "main"
-                | "mark"
-                | "ol"
-                | "p"
-                | "pre"
-                | "q"
-                | "s"
-                | "samp"
-                | "section"
-                | "small"
-                | "span"
-                | "strong"
-                | "sub"
-                | "summary"
-                | "sup"
-                | "table"
-                | "tbody"
-                | "td"
-                | "tfoot"
-                | "th"
-                | "thead"
-                | "time"
-                | "tr"
-                | "u"
-                | "ul"
-                | "var"
-        );
-        if allowed {
-            out.push('<');
-            out.push_str(tag);
-            for (name, value) in &node.attrs {
-                let safe_value: Option<std::borrow::Cow<'_, str>> = match (tag, name.as_ref()) {
-                    ("a", "href") | ("img", "src") => {
-                        safe_url_with_base(value, base_url).map(std::borrow::Cow::Owned)
+                let node = dom.node(cur);
+                match node.kind {
+                    NodeKind::Text => {
+                        push_escaped_html(&node.data, &mut output);
+                        continue;
                     }
-                    ("img", "alt") | (_, "title") | (_, "lang") => {
-                        Some(std::borrow::Cow::Borrowed(value.as_str()))
-                    }
-                    _ => None,
-                };
-                if let Some(value) = safe_value {
-                    out.push(' ');
-                    out.push_str(name);
-                    out.push_str("=\"");
-                    push_escaped_html(&value, out);
-                    out.push('"');
+                    NodeKind::Element => {}
+                    _ => continue,
                 }
-            }
-            out.push('>');
-        }
-        if !matches!(tag, "br" | "hr" | "img") {
-            for &child in dom.children(id) {
-                write(dom, excluded, child, base_url, out);
-            }
-            if allowed {
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
+                // Limit renderable tags to HTML prose/formatting so a malformed DOM
+                // cannot smuggle SVG/XML, foreign content, or custom active elements.
+                let tag = node.tag.as_ref();
+                if tag == "pre" {
+                    let code = flatten_pre_text(dom, excluded, cur);
+                    if !code.is_empty() {
+                        if depth < MAX_HTML_NESTING_DEPTH {
+                            output.push_str("<pre><code");
+                            if let Some(lang) = code_language(dom, cur) {
+                                output.push_str(" class=\"language-");
+                                push_escaped_html(&lang, &mut output);
+                                output.push('"');
+                            }
+                            output.push('>');
+                            push_escaped_html(&code, &mut output);
+                            output.push_str("</code></pre>");
+                        } else {
+                            push_escaped_html(&code, &mut output);
+                        }
+                    }
+                    continue;
+                }
+                if tag == "img" && is_badge_or_tracking_img(dom, cur, base_url) {
+                    continue;
+                }
+                if tag == "a" && is_badge_only_link(dom, excluded, cur, base_url) {
+                    continue;
+                }
+                let allowed = matches!(
+                    tag,
+                    "a" | "abbr"
+                        | "article"
+                        | "b"
+                        | "blockquote"
+                        | "br"
+                        | "caption"
+                        | "code"
+                        | "dd"
+                        | "del"
+                        | "details"
+                        | "div"
+                        | "dl"
+                        | "dt"
+                        | "em"
+                        | "figcaption"
+                        | "figure"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "hr"
+                        | "i"
+                        | "img"
+                        | "ins"
+                        | "kbd"
+                        | "li"
+                        | "main"
+                        | "mark"
+                        | "ol"
+                        | "p"
+                        | "pre"
+                        | "q"
+                        | "s"
+                        | "samp"
+                        | "section"
+                        | "small"
+                        | "span"
+                        | "strong"
+                        | "sub"
+                        | "summary"
+                        | "sup"
+                        | "table"
+                        | "tbody"
+                        | "td"
+                        | "tfoot"
+                        | "th"
+                        | "thead"
+                        | "time"
+                        | "tr"
+                        | "u"
+                        | "ul"
+                        | "var"
+                );
+                let is_void = matches!(tag, "br" | "hr" | "img");
+                let emit_tag = allowed && (depth < MAX_HTML_NESTING_DEPTH || is_void);
+                if emit_tag {
+                    output.push('<');
+                    output.push_str(tag);
+                    for (name, value) in &node.attrs {
+                        let safe_value: Option<std::borrow::Cow<'_, str>> =
+                            match (tag, name.as_ref()) {
+                                ("a", "href") | ("img", "src") => {
+                                    safe_url_with_base(value, base_url).map(std::borrow::Cow::Owned)
+                                }
+                                ("img", "alt") | (_, "title") | (_, "lang") => {
+                                    Some(std::borrow::Cow::Borrowed(value.as_str()))
+                                }
+                                _ => None,
+                            };
+                        if let Some(value) = safe_value {
+                            output.push(' ');
+                            output.push_str(name);
+                            output.push_str("=\"");
+                            push_escaped_html(&value, &mut output);
+                            output.push('"');
+                        }
+                    }
+                    output.push('>');
+                }
+                if !is_void {
+                    let child_depth = if emit_tag { depth + 1 } else { depth };
+                    if emit_tag {
+                        stack.push(Frame::Close(tag));
+                    }
+                    for &child in dom.children(cur).iter().rev() {
+                        stack.push(Frame::Enter(child, child_depth));
+                    }
+                }
             }
         }
     }
-    write(dom, excluded, id, parsed_base.as_ref(), &mut output);
     output
 }
 
@@ -1344,6 +1391,32 @@ mod markdown_cleanup_tests {
         assert!(
             !json.contains("removed_chrome_blocks") && !json.contains("removed_chrome_reasons"),
             "zero chrome removal fields should be omitted from JSON: {json}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_html_does_not_stack_overflow_and_preserves_text() {
+        let depth = 6000;
+        let mut html = String::with_capacity(depth * 11 + 64);
+        html.push_str("<!doctype html><html><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("<p>deep leaf prose preserved safely</p>");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let page = extract(&html, ExtractOptions::default()).expect("extract deeply nested HTML");
+        assert!(
+            page.text.contains("deep leaf prose preserved safely"),
+            "missing text: {}",
+            page.text
+        );
+        assert!(
+            page.markdown.contains("deep leaf prose preserved safely"),
+            "missing markdown: {}",
+            page.markdown
         );
     }
 }
