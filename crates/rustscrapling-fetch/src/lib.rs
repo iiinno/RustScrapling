@@ -1377,6 +1377,8 @@ impl Fetcher {
                     &mut waf_vendor,
                     &mut first_error,
                     &mut later_errors,
+                    &mut attempts,
+                    &mut tier_attempts,
                     &mut best_thin,
                     force_hedge,
                     overall_budget,

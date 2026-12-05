@@ -483,3 +483,145 @@ async fn fifty_url_comparison_hedged_vs_sequential_p90() {
         "expected hedged p90 ({hedged_p90}ms) to be <= 65% of sequential p90 ({seq_p90}ms)"
     );
 }
+
+struct FailingSlotBrowser {
+    active: Arc<AtomicUsize>,
+    fail_mode: Arc<std::sync::atomic::AtomicBool>,
+    delay: Duration,
+}
+
+impl BrowserBackend for FailingSlotBrowser {
+    fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        let active = Arc::clone(&self.active);
+        let fail_mode = Arc::clone(&self.fail_mode);
+        let delay = self.delay;
+        let url = url.to_owned();
+        Box::pin(async move {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            let _guard = Guard(active);
+            tokio::time::sleep(delay).await;
+            if fail_mode.load(Ordering::SeqCst) {
+                Err(rustscrapling_fetch::FetchError::new(
+                    rustscrapling_fetch::FetchErrorKind::Transport,
+                    "simulated browser slot error",
+                    "retry",
+                ))
+            } else {
+                Ok(FetchResponse::new(
+                    200,
+                    url,
+                    vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                    full_article(),
+                    FetchTier::Browser,
+                ))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn hedged_browser_failure_records_both_http_and_browser_attempts() {
+    let base = spawn_http_server(|_| {
+        (
+            200,
+            vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            b"<html><body><script>render();</script></body></html>".to_vec(),
+            Duration::from_millis(5),
+        )
+    })
+    .await;
+    let active = Arc::new(AtomicUsize::new(0));
+    let browser = Arc::new(FailingSlotBrowser {
+        active: Arc::clone(&active),
+        fail_mode: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        delay: Duration::from_millis(25),
+    });
+    let fetcher = Fetcher::new(client(), FetchOptions::default()).with_browser(browser);
+    let err = fetcher
+        .fetch_from_hedged(
+            HttpRequest::get(format!("{base}/app")),
+            FetchTier::Http,
+            true,
+        )
+        .await
+        .expect_err("both http and browser failed");
+    assert_eq!(
+        err.kind,
+        rustscrapling_fetch::FetchErrorKind::NeedsRendering
+    );
+    assert!(
+        err.attempts
+            .iter()
+            .any(|a| a.tier == "http" && a.kind == "needs_rendering"),
+        "expected http attempt in {:?}",
+        err.attempts
+    );
+    assert!(
+        err.attempts
+            .iter()
+            .any(|a| a.tier == "browser" && a.kind == "transport"),
+        "expected browser attempt in {:?}",
+        err.attempts
+    );
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn hedged_timeout_cancellation_releases_permit_and_browser_slot() {
+    let base = spawn_http_server(|_| {
+        (
+            200,
+            vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            thin_js_shell(),
+            Duration::from_millis(5),
+        )
+    })
+    .await;
+    let active = Arc::new(AtomicUsize::new(0));
+    let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let browser = Arc::new(FailingSlotBrowser {
+        active: Arc::clone(&active),
+        fail_mode: Arc::clone(&fail_mode),
+        delay: Duration::from_millis(400),
+    });
+    let options = FetchOptions {
+        max_speculative_hedges: 1,
+        ..Default::default()
+    };
+    let fetcher = Fetcher::new(client(), options).with_browser(browser);
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(60),
+        fetcher.fetch_from_hedged(
+            HttpRequest::get(format!("{base}/slow")),
+            FetchTier::Http,
+            true,
+        ),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "first request should be cancelled by stage_timeout"
+    );
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        0,
+        "browser slot must be released immediately after timeout drop"
+    );
+    // Next hedged request with cap=1 must acquire the released permit and succeed.
+    let ok = fetcher
+        .fetch_from_hedged(
+            HttpRequest::get(format!("{base}/next")),
+            FetchTier::Http,
+            true,
+        )
+        .await
+        .expect("subsequent hedged request should succeed after slot release");
+    assert_eq!(ok.tier, FetchTier::Browser);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+}

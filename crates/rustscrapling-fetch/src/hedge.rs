@@ -7,8 +7,8 @@
 
 use crate::{
     auto_http_tier_budget, content, content_defect, content_metrics, domain, escalatable,
-    note_failure, overall_timeout_error, FetchError, FetchErrorKind, FetchResponse, FetchTier,
-    Fetcher, TierStats, WafVendor, DEADLINE_TIER_HTTP,
+    note_failure, overall_timeout_error, tier_name, FetchError, FetchErrorKind, FetchResponse,
+    FetchTier, Fetcher, TierAttempt, TierAttemptTrace, TierStats, WafVendor, DEADLINE_TIER_HTTP,
 };
 use rustscrapling_http::HttpRequest;
 use std::time::{Duration, Instant};
@@ -33,11 +33,35 @@ pub(crate) enum TierOutcome {
         ms: u64,
     },
     DefinitiveNon2xx(FetchResponse),
-    Fatal(FetchError),
+    Fatal {
+        error: FetchError,
+        ms: u64,
+    },
     Escalatable {
         error: FetchError,
         ms: u64,
     },
+}
+
+fn push_attempt(
+    attempts: &mut Vec<TierAttempt>,
+    tier_attempts: &mut Vec<TierAttemptTrace>,
+    tier: FetchTier,
+    ms: u64,
+    kind: &str,
+    deadline: Option<&str>,
+) {
+    attempts.push(TierAttempt {
+        tier: tier_name(tier).into(),
+        ms,
+        kind: kind.into(),
+    });
+    tier_attempts.push(TierAttemptTrace {
+        tier,
+        outcome: kind.into(),
+        deadline: deadline.map(str::to_owned),
+        elapsed_ms: ms,
+    });
 }
 
 pub(crate) enum HedgeResult {
@@ -161,13 +185,13 @@ impl Fetcher {
                     };
                 }
                 if !escalatable(&error, self.options.detect_blocks) {
-                    return TierOutcome::Fatal(error);
+                    return TierOutcome::Fatal { error, ms };
                 }
                 TierOutcome::Escalatable { error, ms }
             }
             Err(err) => {
                 if !escalatable(&err, self.options.detect_blocks) {
-                    return TierOutcome::Fatal(err);
+                    return TierOutcome::Fatal { error: err, ms };
                 }
                 TierOutcome::Escalatable { error: err, ms }
             }
@@ -181,6 +205,8 @@ impl Fetcher {
         waf_vendor: &mut Option<WafVendor>,
         first_error: &mut Option<FetchError>,
         later_errors: &mut Vec<String>,
+        attempts: &mut Vec<TierAttempt>,
+        tier_attempts: &mut Vec<TierAttemptTrace>,
         best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
         force_hedge: bool,
         overall_budget: Duration,
@@ -282,8 +308,17 @@ impl Fetcher {
                         TierOutcome::DefinitiveNon2xx(response) => {
                             return Some(HedgeResult::Finished(Box::new(Ok(response))));
                         }
-                        TierOutcome::Fatal(err) => {
-                            return Some(HedgeResult::Finished(Box::new(Err(err))))
+                        TierOutcome::Fatal { mut error, ms } => {
+                            push_attempt(
+                                attempts,
+                                tier_attempts,
+                                FetchTier::Http,
+                                ms,
+                                error.kind.as_str(),
+                                error.deadline.as_deref(),
+                            );
+                            error.attempts = attempts.clone();
+                            return Some(HedgeResult::Finished(Box::new(Err(error))));
                         }
                         TierOutcome::ThinHttp {
                             visible,
@@ -295,9 +330,25 @@ impl Fetcher {
                             response,
                             ms,
                         } => {
+                            push_attempt(
+                                attempts,
+                                tier_attempts,
+                                FetchTier::Http,
+                                ms,
+                                "thin",
+                                None,
+                            );
                             *best_thin = Some((visible, response, FetchTier::Http, ms));
                         }
                         TierOutcome::Escalatable { error, ms } => {
+                            push_attempt(
+                                attempts,
+                                tier_attempts,
+                                FetchTier::Http,
+                                ms,
+                                error.kind.as_str(),
+                                error.deadline.as_deref(),
+                            );
                             self.record_outcome(&request.url, FetchTier::Http, false, ms)
                                 .await;
                             note_failure(first_error, later_errors, FetchTier::Http, error);
@@ -327,10 +378,19 @@ impl Fetcher {
                         drop(permit);
                         return Some(HedgeResult::Finished(Box::new(Ok(response))));
                     }
-                    TierOutcome::Fatal(err) => {
+                    TierOutcome::Fatal { mut error, ms } => {
                         drop(browser_fut);
                         drop(permit);
-                        return Some(HedgeResult::Finished(Box::new(Err(err))));
+                        push_attempt(
+                            attempts,
+                            tier_attempts,
+                            FetchTier::Http,
+                            ms,
+                            error.kind.as_str(),
+                            error.deadline.as_deref(),
+                        );
+                        error.attempts = attempts.clone();
+                        return Some(HedgeResult::Finished(Box::new(Err(error))));
                     }
                     TierOutcome::ThinBrowser { response, ms, .. } => {
                         drop(browser_fut);
@@ -344,9 +404,18 @@ impl Fetcher {
                         response,
                         ms,
                     } => {
+                        push_attempt(attempts, tier_attempts, FetchTier::Http, ms, "thin", None);
                         *best_thin = Some((visible, response, FetchTier::Http, ms));
                     }
                     TierOutcome::Escalatable { error, ms } => {
+                        push_attempt(
+                            attempts,
+                            tier_attempts,
+                            FetchTier::Http,
+                            ms,
+                            error.kind.as_str(),
+                            error.deadline.as_deref(),
+                        );
                         self.record_outcome(&request.url, FetchTier::Http, false, ms)
                             .await;
                         note_failure(first_error, later_errors, FetchTier::Http, error);
@@ -366,6 +435,8 @@ impl Fetcher {
                         browser_outcome,
                         first_error,
                         later_errors,
+                        attempts,
+                        tier_attempts,
                         best_thin,
                     )
                     .await,
@@ -412,8 +483,17 @@ impl Fetcher {
                     TierOutcome::DefinitiveNon2xx(response) => {
                         return Some(HedgeResult::Finished(Box::new(Ok(response))));
                     }
-                    TierOutcome::Fatal(err) => {
-                        return Some(HedgeResult::Finished(Box::new(Err(err))))
+                    TierOutcome::Fatal { mut error, ms } => {
+                        push_attempt(
+                            attempts,
+                            tier_attempts,
+                            FetchTier::Http,
+                            ms,
+                            error.kind.as_str(),
+                            error.deadline.as_deref(),
+                        );
+                        error.attempts = attempts.clone();
+                        return Some(HedgeResult::Finished(Box::new(Err(error))));
                     }
                     TierOutcome::ThinBrowser { response, ms, .. } => {
                         self.record_outcome(&request.url, FetchTier::Http, true, ms)
@@ -425,9 +505,18 @@ impl Fetcher {
                         response,
                         ms,
                     } => {
+                        push_attempt(attempts, tier_attempts, FetchTier::Http, ms, "thin", None);
                         *best_thin = Some((visible, response, FetchTier::Http, ms));
                     }
                     TierOutcome::Escalatable { error, ms } => {
+                        push_attempt(
+                            attempts,
+                            tier_attempts,
+                            FetchTier::Http,
+                            ms,
+                            error.kind.as_str(),
+                            error.deadline.as_deref(),
+                        );
                         self.record_outcome(&request.url, FetchTier::Http, false, ms)
                             .await;
                         note_failure(first_error, later_errors, FetchTier::Http, error);
@@ -444,6 +533,8 @@ impl Fetcher {
                         browser_outcome,
                         first_error,
                         later_errors,
+                        attempts,
+                        tier_attempts,
                         best_thin,
                     )
                     .await,
@@ -452,12 +543,15 @@ impl Fetcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_browser_outcome(
         &self,
         request: &HttpRequest,
         outcome: TierOutcome,
         first_error: &mut Option<FetchError>,
         later_errors: &mut Vec<String>,
+        attempts: &mut Vec<TierAttempt>,
+        tier_attempts: &mut Vec<TierAttemptTrace>,
         best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
     ) -> HedgeResult {
         match outcome {
@@ -506,19 +600,45 @@ impl Fetcher {
                     .await;
                 HedgeResult::Finished(Box::new(Ok(response)))
             }
-            TierOutcome::Fatal(err) => HedgeResult::Finished(Box::new(
-                best_thin
-                    .take()
-                    .map(|(_, mut thin, ..)| {
-                        thin.degraded = Some(crate::DegradedInfo {
-                            reason: crate::degraded_reason_for(&err),
-                            tier_tried: "browser".into(),
-                        });
-                        thin
-                    })
-                    .ok_or(err),
-            )),
+            TierOutcome::Fatal { mut error, ms } => {
+                push_attempt(
+                    attempts,
+                    tier_attempts,
+                    FetchTier::Browser,
+                    ms,
+                    error.kind.as_str(),
+                    error.deadline.as_deref(),
+                );
+                if error.kind == FetchErrorKind::ThinContent {
+                    self.record_outcome(&request.url, FetchTier::Browser, false, ms)
+                        .await;
+                    error.attempts = attempts.clone();
+                    return HedgeResult::Finished(Box::new(Err(error)));
+                }
+                error.attempts = attempts.clone();
+                HedgeResult::Finished(Box::new(
+                    best_thin
+                        .take()
+                        .map(|(_, mut thin, ..)| {
+                            thin.degraded = Some(crate::DegradedInfo {
+                                reason: crate::degraded_reason_for(&error),
+                                tier_tried: "browser".into(),
+                            });
+                            thin.tier_attempts = tier_attempts.clone();
+                            thin
+                        })
+                        .ok_or(error),
+                ))
+            }
             TierOutcome::Escalatable { error, ms } => {
+                push_attempt(
+                    attempts,
+                    tier_attempts,
+                    FetchTier::Browser,
+                    ms,
+                    error.kind.as_str(),
+                    error.deadline.as_deref(),
+                );
                 self.record_outcome(&request.url, FetchTier::Browser, false, ms)
                     .await;
                 note_failure(first_error, later_errors, FetchTier::Browser, error);
