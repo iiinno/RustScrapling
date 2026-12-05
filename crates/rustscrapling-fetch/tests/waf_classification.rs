@@ -10,11 +10,13 @@ use std::sync::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+type ResponseFactory =
+    Arc<dyn Fn(&str, WafVendor) -> Result<FetchResponse, FetchError> + Send + Sync>;
+
 struct RecordingBrowser {
     plain_calls: Arc<AtomicUsize>,
     waf_calls: Arc<Mutex<Vec<(WafVendor, bool)>>>,
-    response_factory:
-        Arc<dyn Fn(&str, WafVendor) -> Result<FetchResponse, FetchError> + Send + Sync>,
+    response_factory: ResponseFactory,
 }
 
 impl RecordingBrowser {
@@ -35,7 +37,9 @@ impl RecordingBrowser {
                     .into_bytes(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    attempts: Vec::new(),
                     clearance: None,
+                    frames: Vec::new(),
                 })
             }),
         })
@@ -53,7 +57,9 @@ impl RecordingBrowser {
                     body: body.clone(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    attempts: Vec::new(),
                     clearance: None,
+                    frames: Vec::new(),
                 })
             }),
         })

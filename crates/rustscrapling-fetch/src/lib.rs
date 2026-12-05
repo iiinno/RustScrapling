@@ -61,7 +61,9 @@ pub use response::{
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
-pub use waf::{classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor};
+pub use waf::{
+    classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor,
+};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
@@ -785,6 +787,7 @@ impl Fetcher {
                             .into(),
                     hint: "respect the source access restrictions".into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 });
             }
@@ -796,6 +799,7 @@ impl Fetcher {
                     ),
                     hint: "Check for a client-side redirect loop".into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 });
             }
@@ -806,6 +810,7 @@ impl Fetcher {
                     message: "client-side redirect loop detected".into(),
                     hint: "Check for a circular meta refresh or JavaScript redirect".into(),
                     status: None,
+                    final_url: None,
                     waf_vendor: None,
                 });
             }
@@ -840,6 +845,7 @@ impl Fetcher {
             message: "URL has no host".into(),
             hint: "provide an absolute HTTP(S) URL".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         })?;
         let host = raw_host
@@ -859,6 +865,7 @@ impl Fetcher {
                     .into(),
             hint: "respect the source access restrictions".into(),
             status: None,
+            final_url: None,
             waf_vendor: None,
         };
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -882,6 +889,7 @@ impl Fetcher {
                         message: format!("could not resolve {host}"),
                         hint: "check request and network".into(),
                         status: None,
+                        final_url: None,
                         waf_vendor: None,
                     })?
                     .collect()
@@ -892,6 +900,7 @@ impl Fetcher {
                 message: format!("could not resolve {host}"),
                 hint: "check request and network".into(),
                 status: None,
+                final_url: None,
                 waf_vendor: None,
             });
         }
@@ -2631,6 +2640,7 @@ mod tests {
             message: "WAF block (cloudflare) detected on mid-response CDP drop".into(),
             hint: String::new(),
             status: Some(403),
+            final_url: None,
             waf_vendor: Some(WafVendor::Cloudflare),
         }));
         let chrome = Arc::new(Routes {
@@ -2658,13 +2668,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_cloudflare_waf_error_does_not_fall_back_to_chrome() {
+    async fn non_bypassable_waf_error_does_not_fall_back_to_chrome() {
         let primary = Scripted::new(Err(FetchError {
             kind: FetchErrorKind::Blocked,
-            message: "WAF block (datadome) detected on mid-response CDP drop".into(),
+            message: "WAF block (google) detected on mid-response CDP drop".into(),
             hint: String::new(),
-            status: Some(403),
-            waf_vendor: Some(WafVendor::DataDome),
+            status: Some(429),
+            final_url: None,
+            waf_vendor: Some(WafVendor::Google),
         }));
         let chrome = Arc::new(Routes {
             plain: Arc::new(Mutex::new(0)),
@@ -2675,9 +2686,9 @@ mod tests {
         let error = ladder
             .fetch("https://example.com/protected", false)
             .await
-            .expect_err("non-Cloudflare WAF must not fall back to Chrome");
+            .expect_err("non-bypassable WAF must not fall back to Chrome");
         assert_eq!(error.kind, FetchErrorKind::Blocked);
-        assert_eq!(error.waf_vendor, Some(WafVendor::DataDome));
+        assert_eq!(error.waf_vendor, Some(WafVendor::Google));
         assert_eq!(*chrome.plain.lock().await, 0);
         assert_eq!(*chrome.cloudflare.lock().await, 0);
     }

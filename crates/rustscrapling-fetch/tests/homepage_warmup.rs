@@ -421,9 +421,11 @@ async fn root_url_never_triggers_homepage_warmup() {
     assert_eq!(err.kind, FetchErrorKind::Blocked);
 
     // Exactly 1 request was sent — zero warmup requests, no infinite loop.
-    let recorded = log.lock().unwrap();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].path, "/");
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].path, "/");
+    }
     assert_eq!(
         fetcher.warmup_preference(&root_url).await,
         WarmupPreference::Unknown

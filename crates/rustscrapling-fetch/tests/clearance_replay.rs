@@ -444,7 +444,9 @@ impl BrowserBackend for MultiWafBrowser {
                 body: article(),
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
+                attempts: Vec::new(),
                 clearance: Clearance::from_cdp_cookies(&cookies, url, AGENT),
+                frames: Vec::new(),
             })
         })
     }

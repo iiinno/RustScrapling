@@ -10,7 +10,7 @@
 
 use crate::{
     content_defect, domain, learning, FetchAttempt, FetchAttemptKind, FetchError, FetchErrorKind,
-    FetchResponse, FetchTier, Fetcher, Learned, WarmupPreference, WarmupStats,
+    FetchResponse, FetchTier, Fetcher, Learned, WafVendor, WarmupPreference, WarmupStats,
 };
 use rustscrapling_http::HttpRequest;
 use std::collections::BTreeMap;
@@ -458,8 +458,11 @@ impl Fetcher {
             None,
         );
 
-        let trigger =
-            warmup_trigger_reason(&initial_res, self.options.detect_blocks, waf_vendor.is_some());
+        let trigger = warmup_trigger_reason(
+            &initial_res,
+            self.options.detect_blocks,
+            waf_vendor.is_some(),
+        );
         if let (Some(reason), Some(home_url)) = (trigger, home_url) {
             if pref != WarmupPreference::SkipWarmup {
                 let warmup_req = build_warmup_request(req, &home_url);

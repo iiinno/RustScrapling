@@ -956,11 +956,9 @@ impl CdpBackend {
         let status = match response.status {
             Some(status) => status,
             None => {
-                if let Some(vendor) = rustscrapling_fetch::classify_waf_mid_response(
-                    None,
-                    &headers_vec,
-                    &body_bytes,
-                ) {
+                if let Some(vendor) =
+                    rustscrapling_fetch::classify_waf_mid_response(None, &headers_vec, &body_bytes)
+                {
                     return Err(waf_blocked_error(
                         vendor,
                         None,
@@ -1122,6 +1120,7 @@ fn browser_waf_config(vendor: WafVendor) -> (WafChallengeVendor, WafSolveStrateg
         WafVendor::PerimeterX => WafChallengeVendor::PerimeterX,
         WafVendor::AwsWaf => WafChallengeVendor::AwsWaf,
         WafVendor::Incapsula => WafChallengeVendor::Incapsula,
+        WafVendor::Google => WafChallengeVendor::Cloudflare,
     };
     let fetch_strategy = vendor.strategy();
     let strategy = WafSolveStrategy {
@@ -1606,7 +1605,6 @@ mod tests {
         backend.shutdown().await;
     }
 
-<<<<<<< HEAD
     async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> Option<String> {
         use tokio::io::AsyncReadExt;
         let mut head = [0u8; 2];
@@ -1772,7 +1770,9 @@ mod tests {
                     .into_bytes(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    attempts: Vec::new(),
                     clearance: None,
+                    frames: Vec::new(),
                 })
             })
         }
@@ -1792,7 +1792,9 @@ mod tests {
                     .into_bytes(),
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
+                    attempts: Vec::new(),
                     clearance: None,
+                    frames: Vec::new(),
                 })
             })
         }
@@ -1856,7 +1858,7 @@ mod tests {
         );
         obscura_sim.shutdown().await;
     }
-=======
+
     #[test]
     fn browser_waf_config_maps_all_six_vendors_to_per_vendor_strategies() {
         for vendor in WafVendor::ALL {
@@ -1884,5 +1886,4 @@ mod tests {
             );
         }
     }
->>>>>>> origin/feat/issue-129-multi-waf-chrome-bypass
 }

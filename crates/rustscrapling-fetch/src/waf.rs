@@ -115,6 +115,14 @@ impl WafVendor {
                 passive_wait_ms: 1_500,
                 max_settle_cycles: 2,
             },
+            Self::Google => WafStrategy {
+                browser_bypassable: false,
+                allow_headed: false,
+                run_cloudflare_solver: false,
+                challenge_settle_timeout_ms: 0,
+                passive_wait_ms: 0,
+                max_settle_cycles: 0,
+            },
         }
     }
 
