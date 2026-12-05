@@ -36,7 +36,7 @@ from inventory_upstream import (  # noqa: E402
     typed_dict_classes,
     verify_source_tree,
 )
-from rust_api_index import PUBLIC_FUNCTION, index_rust_functions, same_name_candidates  # noqa: E402
+from rust_api_index import PUBLIC_FUNCTION, candidate_label, index_rust_functions, same_name_candidates  # noqa: E402
 
 
 class InventoryAstTests(unittest.TestCase):
@@ -89,9 +89,24 @@ class InventoryAstTests(unittest.TestCase):
     def test_rust_function_scan_is_only_an_unverified_candidate(self) -> None:
         example = 'pub fn css(input: &str) -> String { todo!() }\n pub(crate) async fn get() {}\nfn hidden() {}\npub async fn fetch<T>(x: T) {}'
         self.assertEqual(PUBLIC_FUNCTION.findall(example), ["css", "get", "fetch"])
-        symbols = {"css": [{"crate": "rustscrapling-select", "source": "src/x.rs", "line": 3}]}
+        symbols = {"css": [{"crate": "rustscrapling-select", "source": "src/x.rs", "symbol": "css", "occurrence": 1}]}
         self.assertEqual(len(same_name_candidates({"id": "Selector.css"}, symbols, "rustscrapling-select")), 1)
         self.assertEqual(same_name_candidates({"id": "Selector.other"}, symbols, None), [])
+
+    def test_rust_candidates_ignore_line_shifts(self) -> None:
+        # #186: an unrelated line added above a function must not change the
+        # generated audit, or every pull request conflicts on it.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "crates" / "rustscrapling-x" / "src"
+            src.mkdir(parents=True)
+            body = "pub fn css() {}\nimpl A {\n    pub fn css(&self) {}\n}\n"
+            (src / "lib.rs").write_text(body, encoding="utf-8")
+            before = index_rust_functions(Path(tmp))
+            (src / "lib.rs").write_text("// added\n\n" + body, encoding="utf-8")
+            self.assertEqual(index_rust_functions(Path(tmp)), before)
+            self.assertEqual([candidate_label(r) for r in before["css"]],
+                             ["crates/rustscrapling-x/src/lib.rs::css", "crates/rustscrapling-x/src/lib.rs::css#2"])
 
     def test_preserves_argument_kinds_defaults_and_unpack(self) -> None:
         fn = ast.parse("def f(a, /, b: int = 2, *args, flag=False, **kw: Unpack[Opts]): pass").body[0]

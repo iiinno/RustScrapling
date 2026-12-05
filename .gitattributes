@@ -1,2 +1,7 @@
 docs/DECISIONS.md merge=union
 docs/RESULTS.md merge=union
+# 互換監査の生成物。手で直さず `python3 oracle/audit_parity.py` で作り直す。
+# `scripts/setup-git.sh` を実行した clone では、マージの時にこの 2 つで衝突を
+# 起こさず、マージの後に作り直す（#186）。未設定の clone では普通のマージになる。
+docs/compat/PARITY_AUDIT.json merge=parity-generated
+docs/compat/PARITY_MATRIX.md merge=parity-generated
