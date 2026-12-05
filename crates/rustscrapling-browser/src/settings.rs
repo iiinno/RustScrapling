@@ -579,6 +579,11 @@ fn client_hints_for(user_agent: &str) -> Option<ClientHints> {
 pub struct PageSettings {
     pub locale: Option<String>,
     pub timezone_id: Option<String>,
+    /// Explicit HTTP `Accept-Language` value passed to
+    /// `Emulation.setUserAgentOverride` (`acceptLanguage`), aligning the
+    /// request header with `navigator.language` and `navigator.languages`.
+    /// When `None`, falls back to `locale`.
+    pub accept_language: Option<String>,
     /// Explicit User-Agent; otherwise headless Chrome's UA has its
     /// `HeadlessChrome` token replaced, as upstream never exposes it.
     pub user_agent: Option<String>,
@@ -588,6 +593,20 @@ pub struct PageSettings {
     pub cookies: Vec<Value>,
     /// Viewport and screen size (upstream uses 1920x1080).
     pub viewport: Option<(u32, u32)>,
+}
+
+/// Derive the ordered `navigator.languages` list that Chromium constructs from
+/// an `Emulation.setUserAgentOverride` `acceptLanguage` string (stripping
+/// `;q=...` quality parameters and deduplicating).
+pub fn navigator_languages_for_accept_language(accept_language: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in accept_language.split(',') {
+        let tag = item.split(';').next().unwrap_or("").trim();
+        if !tag.is_empty() && tag != "*" && !out.iter().any(|existing| existing == tag) {
+            out.push(tag.to_owned());
+        }
+    }
+    out
 }
 
 impl BrowserPage {
@@ -645,7 +664,11 @@ impl BrowserPage {
             }
             None => None,
         };
-        if user_agent.is_some() || settings.locale.is_some() {
+        let effective_accept_language = settings
+            .accept_language
+            .as_deref()
+            .or(settings.locale.as_deref());
+        if user_agent.is_some() || effective_accept_language.is_some() {
             let agent = match user_agent {
                 Some(agent) => agent,
                 None => self
@@ -658,8 +681,8 @@ impl BrowserPage {
                     .to_owned(),
             };
             let mut params = json!({ "userAgent": agent });
-            if let Some(locale) = &settings.locale {
-                params["acceptLanguage"] = locale.clone().into();
+            if let Some(accept_language) = effective_accept_language {
+                params["acceptLanguage"] = accept_language.into();
             }
             if let Some(platform) = navigator_platform(&agent) {
                 params["platform"] = platform.into();

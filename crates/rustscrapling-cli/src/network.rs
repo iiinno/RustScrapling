@@ -17,6 +17,7 @@ use rustscrapling_daemon::{
 use rustscrapling_extract::{extract, ExtractOptions, ExtractedPage};
 use rustscrapling_fetch::{
     ContentInput, FetchError, FetchErrorKind, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+    FingerprintOverrides, FingerprintProfile,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
@@ -95,8 +96,35 @@ pub struct RequestOptions {
     /// Wait for a CSS selector to become visible in browser tiers.
     #[arg(long, value_name = "CSS")]
     pub wait_selector: Option<String>,
+    /// Override IANA timezone ID (e.g. Asia/Tokyo, America/New_York) across HTTP and browser tiers.
+    #[arg(long, value_name = "IANA_TZ")]
+    pub timezone: Option<String>,
+    /// Override BCP 47 locale (e.g. ja-JP, en-US) across HTTP and browser tiers.
+    #[arg(long, value_name = "BCP47")]
+    pub locale: Option<String>,
+    /// Override HTTP Accept-Language header (and browser navigator.languages).
+    #[arg(long, value_name = "VALUE")]
+    pub accept_language: Option<String>,
+    /// Local offline GeoIP CSV database path (overrides RUSTSCRAPLING_GEOIP_DB).
+    #[arg(long, value_name = "PATH")]
+    pub geoip_db: Option<PathBuf>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
+}
+
+fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
+    let overrides = FingerprintOverrides {
+        timezone: options.timezone.clone(),
+        locale: options.locale.clone(),
+        accept_language: options.accept_language.clone(),
+        geoip_db_path: options.geoip_db.clone(),
+    };
+    let proxy = if options.direct {
+        None
+    } else {
+        options.proxy.as_deref()
+    };
+    FingerprintProfile::resolve(proxy, &overrides)
 }
 
 /// Validate `--init-script` before a browser is started, so a bad path is an
@@ -209,6 +237,10 @@ fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.network_idle
         && options.wait.is_none()
         && options.wait_selector.is_none()
+        && options.timezone.is_none()
+        && options.locale.is_none()
+        && options.accept_language.is_none()
+        && options.geoip_db.is_none()
 }
 
 async fn request_via_daemon(
@@ -258,6 +290,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             "Set --timeout to a positive number",
         ));
     }
+    let fingerprint = resolve_fingerprint(options);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -286,11 +319,13 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             )
         })?;
         let mut request = HttpRequest::new(method, target);
+        fingerprint.apply_to_http_request(&mut request);
         if let Some(data) = &options.data {
             request = request.body(data.as_bytes().to_vec());
         }
         if let Some(lb_runtime) = &lb {
             let fetcher = Fetcher::new(client, FetchPolicy::default())
+                .with_fingerprint(fingerprint.clone())
                 .with_limitbreak(std::sync::Arc::clone(lb_runtime));
             let resp = fetcher
                 .fetch(request, FetchTier::Http)
@@ -325,6 +360,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
     let mut document = response_document(&response, &decoded.source, decoded.extracted.as_ref());
+    document["fingerprint"] = json!(fingerprint.metadata());
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
@@ -344,6 +380,8 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     // Upstream validates `init_script` while the config is built, so a bad path
     // fails before any browser starts.
     let init_script = browser_init_script(options)?;
+    let fingerprint = resolve_fingerprint(options);
+    let explicit_timezone = options.timezone.is_some();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -380,11 +418,13 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                 },
                 protocol: result.protocol,
                 clearance: None,
+                fingerprint: Some(fingerprint.metadata()),
             });
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        let mut fetcher = Fetcher::new(client, FetchPolicy::default());
+        let mut fetcher =
+            Fetcher::new(client, FetchPolicy::default()).with_fingerprint(fingerprint.clone());
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
         }
@@ -400,13 +440,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
             wait_ms: options.wait,
             wait_selector: effective_wait_selector,
         };
-        let lane = BrowserLane::open_with_wait(
+        let lane = BrowserLane::open_with_fingerprint(
             options.chrome_path.clone(),
             options.obscura_path.clone(),
             options.cdp_url.clone(),
             options.proxy.clone(),
             init_script,
             wait_policy,
+            Some(fingerprint.clone()),
+            explicit_timezone,
         );
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
@@ -426,6 +468,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     let decoded = ContentInput::from(&response)
         .extract(options.query.as_deref())
         .map_err(fetch_error)?;
+    let fp_meta = response
+        .fingerprint
+        .unwrap_or_else(|| fingerprint.metadata());
     let proxy = rustscrapling_http::HttpResponse {
         status: response.status,
         final_url: response.final_url,
@@ -437,6 +482,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
+    document["fingerprint"] = json!(fp_meta);
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &proxy.final_url, &decoded.source)?;
     emit_output(document, options, decoded.extracted.as_ref())
@@ -646,5 +692,35 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&s).is_ok());
         assert_eq!(doc["content"]["text"], "漢字");
         assert_eq!(doc["truncated"], true);
+    }
+
+    #[test]
+    fn fingerprint_cli_overrides_disable_daemon_and_take_precedence() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            opts: RequestOptions,
+        }
+
+        let parsed = Wrapper::parse_from([
+            "test",
+            "--proxy",
+            "http://78.46.0.1:8080",
+            "--timezone",
+            "Asia/Tokyo",
+            "--locale",
+            "ja-JP",
+        ]);
+        assert!(!daemon_compatible(&parsed.opts));
+        let fp = resolve_fingerprint(&parsed.opts);
+        assert_eq!(fp.timezone, "Asia/Tokyo");
+        assert_eq!(fp.locale, "ja-JP");
+        assert_eq!(fp.accept_language, "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7");
+        assert_eq!(fp.egress_country.as_deref(), Some("DE"));
+
+        let tz_only = Wrapper::parse_from(["test", "--timezone", "UTC"]);
+        assert!(!daemon_compatible(&tz_only.opts));
     }
 }

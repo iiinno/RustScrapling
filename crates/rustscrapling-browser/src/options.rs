@@ -283,6 +283,7 @@ impl BrowserPage {
         let overrides = PageSettings {
             locale: args.locale.clone(),
             timezone_id: args.timezone_id.clone(),
+            accept_language: None,
             user_agent: args.user_agent.clone(),
             headless: false,
             cookies: Vec::new(),

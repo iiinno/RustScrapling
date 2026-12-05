@@ -1307,6 +1307,7 @@ impl RuntimeBackend {
         let settings = PageSettings {
             locale: opt_str(args, "locale")?.map(str::to_owned),
             timezone_id: opt_str(args, "timezone_id")?.map(str::to_owned),
+            accept_language: None,
             user_agent: opt_str(args, "useragent")?.map(str::to_owned),
             // The headless UA fix applies only to browsers launched here;
             // an external CDP browser keeps its own identity.

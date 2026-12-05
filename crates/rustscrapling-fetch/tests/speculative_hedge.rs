@@ -145,6 +145,7 @@ impl BrowserBackend for TrackingBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 clearance: None,
+                fingerprint: None,
             })
         })
     }
@@ -160,6 +161,7 @@ impl BrowserBackend for TrackingBrowser {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP; fallback=chrome; reason=blocked".into()),
                 clearance: None,
+                fingerprint: None,
             })
         })
     }

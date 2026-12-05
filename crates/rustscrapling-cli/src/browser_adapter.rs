@@ -152,17 +152,50 @@ impl BrowserLane {
         init_script: Option<InitScript>,
         wait: PageWait,
     ) -> Option<Arc<Self>> {
+        Self::open_with_fingerprint(
+            chrome_path,
+            obscura_path,
+            endpoint,
+            proxy,
+            init_script,
+            wait,
+            None,
+            false,
+        )
+    }
+
+    /// [`Self::open_with_wait`] with an aligned geo-locale fingerprint profile (#137).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_fingerprint(
+        chrome_path: Option<PathBuf>,
+        obscura_path: Option<PathBuf>,
+        endpoint: Option<String>,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+        wait: PageWait,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
+    ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
         let primary = CdpBackend::with_source(
             lane.primary.clone(),
             proxy.clone(),
             init_script.clone(),
             wait.clone(),
+            fingerprint.clone(),
+            explicit_timezone,
         );
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
             Some(source) => {
-                let fallback = CdpBackend::with_source(source.clone(), proxy, init_script, wait);
+                let fallback = CdpBackend::with_source(
+                    source.clone(),
+                    proxy,
+                    init_script,
+                    wait,
+                    fingerprint,
+                    explicit_timezone,
+                );
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
                     primary,
@@ -270,6 +303,12 @@ pub struct CdpBackend {
     init_script: Option<InitScript>,
     /// Upstream post-load waits for every page this engine reads.
     wait: PageWait,
+    /// Resolved geo-locale fingerprint aligned with the HTTP tier (#137).
+    fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+    /// True when the caller explicitly requested `--timezone` (so engines that
+    /// cannot honour `Emulation.setTimezoneOverride`, like Obscura v0.2.7,
+    /// report the error honestly rather than silently skipping it).
+    explicit_timezone: bool,
     /// Headless browsers, each with its own process, guard and serialized
     /// default page; requests run in parallel across them (#41). They are
     /// launched only when that many requests overlap.
@@ -356,8 +395,18 @@ impl CdpBackend {
         proxy: Option<String>,
         init_script: Option<InitScript>,
         wait: PageWait,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
     ) -> Arc<Self> {
-        Self::with_pool(source, proxy, init_script, wait, pool_size())
+        Self::with_pool(
+            source,
+            proxy,
+            init_script,
+            wait,
+            fingerprint,
+            explicit_timezone,
+            pool_size(),
+        )
     }
 
     fn with_pool(
@@ -365,6 +414,8 @@ impl CdpBackend {
         proxy: Option<String>,
         init_script: Option<InitScript>,
         wait: PageWait,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
         size: usize,
     ) -> Arc<Self> {
         let idle_ms = idle_timeout_ms_for(&source);
@@ -374,6 +425,8 @@ impl CdpBackend {
             proxy,
             init_script,
             wait,
+            fingerprint,
+            explicit_timezone,
             headless: (0..size)
                 .map(|_| Mutex::new(BrowserSlot::empty()))
                 .collect(),
@@ -818,10 +871,42 @@ impl CdpBackend {
     fn get_options(&self, headed: bool) -> BrowserGetOptions {
         let settings = match self.source {
             BrowserSource::Endpoint(_) => None,
-            BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
+            BrowserSource::Obscura(_) => {
+                let (locale, accept_language, timezone_id) = match &self.fingerprint {
+                    Some(fp) => (
+                        Some(fp.locale.clone()),
+                        Some(fp.accept_language.clone()),
+                        // Obscura v0.2.7 ignores Emulation.setTimezoneOverride;
+                        // only forward timezone_id when explicitly requested so
+                        // auto-derived timezones do not fail Obscura launches.
+                        self.explicit_timezone.then(|| fp.timezone.clone()),
+                    ),
+                    None => (None, None, None),
+                };
                 Some(rustscrapling_browser::PageSettings {
                     headless: !headed,
                     viewport: Some((1920, 1080)),
+                    locale,
+                    timezone_id,
+                    accept_language,
+                    ..Default::default()
+                })
+            }
+            BrowserSource::Chrome(_) => {
+                let (locale, accept_language, timezone_id) = match &self.fingerprint {
+                    Some(fp) => (
+                        Some(fp.locale.clone()),
+                        Some(fp.accept_language.clone()),
+                        Some(fp.timezone.clone()),
+                    ),
+                    None => (None, None, None),
+                };
+                Some(rustscrapling_browser::PageSettings {
+                    headless: !headed,
+                    viewport: Some((1920, 1080)),
+                    locale,
+                    timezone_id,
+                    accept_language,
                     ..Default::default()
                 })
             }
@@ -900,6 +985,7 @@ impl BrowserBackend for CdpBackend {
             // its status; the fetch policy judges it (`content_defect`).
             Ok(FetchResponse {
                 clearance,
+                fingerprint: self.fingerprint.as_ref().map(|fp| fp.metadata()),
                 status,
                 final_url: response.final_url,
                 headers: response.headers.into_iter().collect(),
@@ -1071,6 +1157,8 @@ mod tests {
                 None,
                 None,
                 PageWait::default(),
+                None,
+                false,
                 size,
             );
             let fetches: Vec<_> = (0..3)
@@ -1123,6 +1211,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         let pid = || async {
@@ -1178,6 +1268,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             2,
         );
         backend.warm_up_chrome();
@@ -1324,6 +1416,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         backend

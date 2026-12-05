@@ -40,9 +40,10 @@ pub use options::{
 };
 pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
 pub use settings::{
-    fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
-    DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
-    PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT,
+    fingerprint_for, merge_feature_switches, navigator_languages_for_accept_language,
+    upstream_launch_args, Fingerprint, PageSettings, DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG,
+    FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES, PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS,
+    UPSTREAM_VIEWPORT,
 };
 pub use state::{
     canonical_origin, parse_state, read_state_file, validate_state, write_state_file,

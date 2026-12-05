@@ -1393,6 +1393,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: Some("HTTP/2".into()),
             clearance: None,
+            fingerprint: None,
         };
         let preserved_ok = fetcher
             .observe_fetch_result(

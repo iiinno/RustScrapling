@@ -24,6 +24,7 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod fingerprint;
 pub mod handoff;
 pub mod learning;
 pub mod limitbreak;
@@ -34,6 +35,10 @@ pub mod vault;
 pub mod waf;
 
 pub use clearance::Clearance;
+pub use fingerprint::{
+    FingerprintMetadata, FingerprintOverrides, FingerprintProfile, OfflineGeoIp, OsEnvironment,
+    ResolvedGeoIp, GEOIP_DB_ENV,
+};
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{LearnedExport, LearningStore, TierStats};
 pub use limitbreak::{
@@ -86,6 +91,9 @@ pub struct FetchResponse {
     /// handed back.
     #[serde(skip)]
     pub clearance: Option<Clearance>,
+    /// Resolved geo-locale fingerprint metadata applied to this fetch (#137).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<FingerprintMetadata>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -124,6 +132,7 @@ impl From<HttpResponse> for FetchResponse {
             tier: FetchTier::Http,
             protocol: Some(r.http_version),
             clearance: None,
+            fingerprint: None,
         }
     }
 }
@@ -216,6 +225,9 @@ pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
     pub max_speculative_hedges: usize,
+    /// Optional resolved geo-locale fingerprint applied to HTTP requests and
+    /// attached to [`FetchResponse::fingerprint`] (#137).
+    pub fingerprint: Option<FingerprintProfile>,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -223,6 +235,7 @@ impl Default for FetchOptions {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
             max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
+            fingerprint: None,
         }
     }
 }
@@ -292,6 +305,29 @@ impl Fetcher {
     }
     pub fn limitbreak(&self) -> Option<&Arc<LimitBreakRuntime>> {
         self.limitbreak.as_ref()
+    }
+    /// Attach an explicit resolved geo-locale fingerprint profile (#137).
+    pub fn with_fingerprint(mut self, profile: FingerprintProfile) -> Self {
+        self.options.fingerprint = Some(profile);
+        self
+    }
+    /// Return the configured fingerprint profile, if any.
+    pub fn fingerprint(&self) -> Option<&FingerprintProfile> {
+        self.options.fingerprint.as_ref()
+    }
+    /// Resolve the effective fingerprint profile for this fetcher's current HTTP
+    /// transport (configured profile if set, otherwise derived from proxy/OS).
+    fn effective_fingerprint(&self) -> FingerprintProfile {
+        if let Some(profile) = &self.options.fingerprint {
+            return profile.clone();
+        }
+        let opts = self.http.options();
+        let proxy = if opts.direct {
+            None
+        } else {
+            opts.proxy.as_deref()
+        };
+        FingerprintProfile::resolve(proxy, &FingerprintOverrides::default())
     }
     /// Attach a SQLite database for persistent tier learning (§4.3).
     /// Fails when the database cannot be opened or read.
@@ -456,18 +492,25 @@ impl Fetcher {
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
         let host = domain(&request.url)?;
+        let fingerprint = self.effective_fingerprint();
+        fingerprint.apply_to_http_request(&mut request);
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
-        if tier != FetchTier::Auto {
-            return self.attempt(&request, tier, &mut false).await;
-        }
-        let start = match playbook_tier {
-            Some(preferred) if preferred != FetchTier::Auto => preferred,
-            _ => self
-                .learned_tier(&request.url)
-                .await
-                .unwrap_or(FetchTier::Http),
+        let mut response = if tier != FetchTier::Auto {
+            self.attempt(&request, tier, &mut false).await?
+        } else {
+            let start = match playbook_tier {
+                Some(preferred) if preferred != FetchTier::Auto => preferred,
+                _ => self
+                    .learned_tier(&request.url)
+                    .await
+                    .unwrap_or(FetchTier::Http),
+            };
+            self.fetch_auto(request, start).await?
         };
-        self.fetch_auto(request, start).await
+        if response.fingerprint.is_none() {
+            response.fingerprint = Some(fingerprint.metadata());
+        }
+        Ok(response)
     }
 
     /// The automatic ladder from `start` rather than from the tier this
@@ -482,8 +525,14 @@ impl Fetcher {
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
         }
+        let fingerprint = self.effective_fingerprint();
+        fingerprint.apply_to_http_request(&mut request);
         let _ = self.apply_limitbreak_playbook(&host, &mut request);
-        self.fetch_auto(request, start).await
+        let mut response = self.fetch_auto(request, start).await?;
+        if response.fingerprint.is_none() {
+            response.fingerprint = Some(fingerprint.metadata());
+        }
+        Ok(response)
     }
 
     /// Apply matched LimitBreak playbook headers and return its `preferred_tier`
@@ -655,6 +704,7 @@ impl Fetcher {
                 tier,
                 protocol: Some(format!("challenge_hook:{}", resolution.plugin_id)),
                 clearance: None,
+                fingerprint: None,
             }));
         }
         Ok(None)
@@ -1560,6 +1610,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: None,
                     clearance: None,
+                    fingerprint: None,
                 })
             })
         }
@@ -1591,6 +1642,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    fingerprint: None,
                 })
             })
         }
@@ -1626,6 +1678,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            fingerprint: None,
         };
         assert_eq!(
             content_defect(
@@ -1650,6 +1703,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             clearance: None,
+            fingerprint: None,
         };
         assert!(response.success());
     }
@@ -2004,6 +2058,7 @@ mod tests {
                     tier: FetchTier::Browser,
                     protocol: Some("CDP".into()),
                     clearance: None,
+                    fingerprint: None,
                 })
             })
         }
