@@ -107,24 +107,46 @@ impl HttpError {
     }
 
     fn from_wreq(error: wreq::Error) -> Self {
-        let description = error.to_string();
-        let lower = description.to_ascii_lowercase();
+        let mut chain = error.to_string();
+        let mut src = std::error::Error::source(&error);
+        while let Some(inner) = src {
+            chain.push(' ');
+            chain.push_str(&inner.to_string());
+            src = inner.source();
+        }
+        let lower = chain.to_ascii_lowercase();
+        let is_conn_refused = lower.contains("connection refused")
+            || lower.contains("econnrefused")
+            || lower.contains("os error 111")
+            || lower.contains("os error 61");
         let kind = if error.is_timeout() {
             ErrorKind::Timeout
         } else if error.is_proxy_connect() || lower.contains("proxy") {
             ErrorKind::Proxy
-        } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        } else if lower.contains("certificate")
+            || lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("unknown issuer")
+        {
             ErrorKind::Tls
-        } else if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
+        } else if lower.contains("dns")
+            || lower.contains("lookup")
+            || lower.contains("resolve")
+            || lower.contains("name or service not known")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no such host")
+        {
             ErrorKind::Dns
         } else {
             ErrorKind::Transport
         };
         // Avoid accidentally exposing credentials in proxy/request URLs from library errors.
-        Self::new(
-            kind,
-            format!("HTTP transport failed ({})", error_class_name(kind)),
-        )
+        let message = if is_conn_refused && kind == ErrorKind::Transport {
+            "HTTP transport failed (connection refused)".to_owned()
+        } else {
+            format!("HTTP transport failed ({})", error_class_name(kind))
+        };
+        Self::new(kind, message)
     }
 
     /// The upstream `is_proxy_error(str(error))` verdict for this client's own
@@ -139,18 +161,30 @@ impl HttpError {
         self.kind == ErrorKind::Proxy
     }
 
+    /// Whether this error represents a direct TCP connection refusal.
+    pub fn is_connection_refused(&self) -> bool {
+        self.kind == ErrorKind::Transport
+            && self
+                .message
+                .to_ascii_lowercase()
+                .contains("connection refused")
+    }
+
     /// Recovery guidance for machine-readable `error.hint` output.
     pub fn hint(&self) -> &'static str {
         match self.kind {
             ErrorKind::InvalidRequest => "Fix the URL, method, headers, or request options",
             ErrorKind::Timeout => "Increase timeout or retry later",
-            ErrorKind::Dns => "Check DNS resolution and proxy settings",
+            ErrorKind::Dns => "Check DNS resolution and hostname",
             ErrorKind::Tls => "Check the server certificate and trusted CA bundle",
             ErrorKind::Proxy => "Verify proxy URL, credentials, and connectivity",
             ErrorKind::HttpStatus => "Inspect the HTTP status and response body",
             ErrorKind::Blocked => "Respect the source access restrictions",
             ErrorKind::BodyTooLarge => "Increase max_body_bytes or select a smaller resource",
             ErrorKind::UnsupportedProtocol => "Try HTTP/2 or HTTP/1.1",
+            ErrorKind::Transport if self.is_connection_refused() => {
+                "Check that the target host and port are reachable and accepting connections"
+            }
             ErrorKind::Transport => "Check connectivity or retry with another proxy",
         }
     }
@@ -1124,13 +1158,17 @@ impl HttpClient {
                             connect_ms: None,
                         });
                     }
-                    let retry = matches!(
-                        error.kind,
-                        ErrorKind::Timeout
-                            | ErrorKind::Dns
-                            | ErrorKind::Proxy
-                            | ErrorKind::Transport
-                    );
+                    let no_proxy = self.options.proxy.is_none()
+                        && self.options.proxies.is_empty()
+                        && self.options.proxy_rotator.is_none();
+                    let retry = !(no_proxy && error.is_connection_refused())
+                        && matches!(
+                            error.kind,
+                            ErrorKind::Timeout
+                                | ErrorKind::Dns
+                                | ErrorKind::Proxy
+                                | ErrorKind::Transport
+                        );
                     if attempt == max_attempts || !retry {
                         return Err(error);
                     }

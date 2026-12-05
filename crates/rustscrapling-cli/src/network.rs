@@ -158,15 +158,28 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
 }
 
 fn error(kind: &str, description: &str, hint: &str) -> String {
-    failure(kind, description, hint, None)
+    failure(kind, description, hint, None, None, &[])
 }
 
-fn failure(kind: &str, description: &str, hint: &str, status: Option<u16>) -> String {
+fn failure(
+    kind: &str,
+    description: &str,
+    hint: &str,
+    status: Option<u16>,
+    final_url: Option<&str>,
+    attempts: &[rustscrapling_fetch::TierAttempt],
+) -> String {
     let mut document = json!({ "schema_version": 1, "error": {
         "kind": kind, "message": description, "hint": hint
     }});
     if let Some(status) = status {
         document["error"]["status"] = json!(status);
+    }
+    if let Some(final_url) = final_url {
+        document["error"]["final_url"] = json!(final_url);
+    }
+    if !attempts.is_empty() {
+        document["error"]["attempts"] = json!(attempts);
     }
     document.to_string()
 }
@@ -180,11 +193,20 @@ fn over_budget(options: &RequestOptions) -> String {
         ),
         "Increase --timeout or retry later",
         None,
+        None,
+        &[],
     )
 }
 
 fn fetch_error(err: FetchError) -> String {
-    failure(err.kind.as_str(), &err.message, &err.hint, err.status)
+    failure(
+        err.kind.as_str(),
+        &err.message,
+        &err.hint,
+        err.status,
+        err.final_url.as_deref(),
+        &err.attempts,
+    )
 }
 
 /// Do not silently ignore transport/profile options that the daemon cannot
@@ -307,16 +329,20 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
             });
         }
         client.request(request).await.map_err(|err| {
-            let hint = match err.kind {
-                rustscrapling_http::ErrorKind::Proxy => {
-                    "Check the configured proxy and credentials"
+            let hint = if err.is_connection_refused() {
+                "Check that the target host and port are reachable and accepting connections"
+            } else {
+                match err.kind {
+                    rustscrapling_http::ErrorKind::Proxy => {
+                        "Check the configured proxy and credentials"
+                    }
+                    rustscrapling_http::ErrorKind::Dns => "Check DNS and hostname",
+                    rustscrapling_http::ErrorKind::Timeout => "Increase --timeout or retry later",
+                    rustscrapling_http::ErrorKind::Tls => {
+                        "Check CA trust; do not disable certificate verification"
+                    }
+                    _ => "Inspect the URL and retry using another acquisition tier",
                 }
-                rustscrapling_http::ErrorKind::Dns => "Check DNS and hostname",
-                rustscrapling_http::ErrorKind::Timeout => "Increase --timeout or retry later",
-                rustscrapling_http::ErrorKind::Tls => {
-                    "Check CA trust; do not disable certificate verification"
-                }
-                _ => "Inspect the URL and retry using another acquisition tier",
             };
             error(err.kind.as_str(), &err.message, hint)
         })
@@ -586,29 +612,52 @@ fn emit_output(
                             .to_owned()
                     })
                     .collect();
-                let mut low = 0usize;
-                let mut high = originals
-                    .iter()
-                    .map(|s| s.chars().count())
-                    .max()
-                    .unwrap_or(0);
-                while low < high {
-                    let mid = low + (high - low).div_ceil(2);
-                    let mut probe = document.clone();
-                    shrink_contents(&mut probe, &originals, mid);
-                    if format_document(&probe, options.format)?.chars().count() <= limit {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
+                let fit_content = |doc: &mut Value| -> Result<String, String> {
+                    let mut low = 0usize;
+                    let mut high = originals
+                        .iter()
+                        .map(|s| s.chars().count())
+                        .max()
+                        .unwrap_or(0);
+                    while low < high {
+                        let mid = low + (high - low).div_ceil(2);
+                        let mut probe = doc.clone();
+                        shrink_contents(&mut probe, &originals, mid);
+                        if format_document(&probe, options.format)?.chars().count() <= limit {
+                            low = mid;
+                        } else {
+                            high = mid - 1;
+                        }
                     }
-                }
-                shrink_contents(&mut document, &originals, low);
-                let bounded = format_document(&document, options.format)?;
+                    shrink_contents(doc, &originals, low);
+                    format_document(doc, options.format)
+                };
+                let mut bounded = fit_content(&mut document)?;
                 if bounded.chars().count() > limit {
+                    // Compact secondary fields so small `--max-chars` values
+                    // still return a valid truncated JSON envelope (down to 0-char body).
+                    if let Some(obj) = document.as_object_mut() {
+                        for key in [
+                            "headers",
+                            "paragraphs",
+                            "headings",
+                            "metadata",
+                            "extraction",
+                            "limitbreak",
+                        ] {
+                            obj.remove(key);
+                        }
+                    }
+                    bounded = fit_content(&mut document)?;
+                }
+                let actual = bounded.chars().count();
+                if actual > limit {
                     return Err(error(
                         "invalid_request",
-                        "--max-chars too small for JSON envelope",
-                        "Increase --max-chars or use --out",
+                        &format!(
+                            "--max-chars {limit} too small for minimal JSON envelope (minimum required: {actual} chars)"
+                        ),
+                        &format!("Set --max-chars to at least {actual} or use --out"),
                     ));
                 }
                 print!("{bounded}");

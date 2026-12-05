@@ -1412,6 +1412,8 @@ mod tests {
             message: "Source returned a challenge".into(),
             hint: "retry".into(),
             status: Some(403),
+            final_url: None,
+            attempts: Vec::new(),
             waf_vendor: None,
         };
         let preserved_err = fetcher

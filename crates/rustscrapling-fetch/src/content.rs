@@ -57,6 +57,8 @@ impl<'a> ContentInput<'a> {
             message: message.into(),
             hint: "Inspect the source response and its declared encoding".into(),
             status: Some(self.status),
+            final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
+            attempts: Vec::new(),
             waf_vendor: None,
         }
     }
@@ -230,6 +232,8 @@ impl<'a> ContentInput<'a> {
             message: format!("Source refused the request (WAF: {vendor})"),
             hint: hint.into(),
             status: Some(self.status),
+            final_url: (!self.url.is_empty()).then(|| self.url.to_owned()),
+            attempts: Vec::new(),
             waf_vendor: Some(vendor),
         })
     }
