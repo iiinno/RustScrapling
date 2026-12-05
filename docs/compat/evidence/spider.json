@@ -263,8 +263,8 @@
         "crates/rustscrapling-spider/src/logging.rs::the_logger_level_filters_records_before_the_handlers",
         "crates/rustscrapling-spider/src/logging.rs::the_file_handler_appends_the_same_record",
         "crates/rustscrapling-spider/src/logging.rs::level_names_and_severities_match_python_logging",
-        "crates/rustscrapling-spider/src/lib.rs::the_checkpoint_interval_defaults_to_300_and_0_disables_it",
-        "crates/rustscrapling-spider/src/lib.rs::logging_settings_are_validated_and_stay_out_of_the_spec_hash",
+        "crates/rustscrapling-spider/src/tests.rs::the_checkpoint_interval_defaults_to_300_and_0_disables_it",
+        "crates/rustscrapling-spider/src/tests.rs::logging_settings_are_validated_and_stay_out_of_the_spec_hash",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::spider_init_requires_a_name_and_registers_sessions",
         "crates/rustscrapling-spider/tests/upstream_spider_parity.rs::crawl_spec_initialization_configures_bounds_and_checkpoints",
         "crates/rustscrapling-spider/tests/upstream_templates_parity.rs::inherited_init_and_configure_sessions"

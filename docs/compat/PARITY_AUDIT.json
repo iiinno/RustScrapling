@@ -2867,14 +2867,14 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "text"
         },
         {
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/response.rs",
+          "source": "crates/rustscrapling-fetch/src/types.rs",
           "symbol": "text"
         },
         {
@@ -6801,14 +6801,14 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/lib.rs",
+          "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "text"
         },
         {
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-fetch/src/response.rs",
+          "source": "crates/rustscrapling-fetch/src/types.rs",
           "symbol": "text"
         },
         {
@@ -11375,7 +11375,7 @@
           "crate": "rustscrapling-http",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
-          "source": "crates/rustscrapling-http/src/lib.rs",
+          "source": "crates/rustscrapling-http/src/error.rs",
           "symbol": "is_proxy_error"
         },
         {
@@ -11447,7 +11447,7 @@
       "test_ids": []
     }
   ],
-  "rust_backend_sha256": "309e972097d4e3c3a373bcbb82dd37b7780250a65d44209b7bf569f0459ef912",
+  "rust_backend_sha256": "f246d3812e7173fe560f828421102e58966d49b96878dc4478c8ec81c2c51d33",
   "rust_catalog_sha256": "e0eebf4fc8388e22903f11a0963b0bdd09b6dd6f91f3f1b5972b1fd35fbbca3c",
   "schema_version": 1,
   "unrecognized_executor_action_branches": [],

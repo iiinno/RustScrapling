@@ -147,7 +147,7 @@
 | `Selector.__getitem__` | `scrapling/parser.py:191` | `rustscrapling-select` | — | 未検証 |
 | `Selector.__contains__` | `scrapling/parser.py:196` | `rustscrapling-select` | — | 未検証 |
 | `Selector.tag` | `scrapling/parser.py:265` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs::tag`, `crates/rustscrapling-fetch/src/response.rs::tag` | 未検証 |
-| `Selector.text` | `scrapling/parser.py:274` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs::text`, `crates/rustscrapling-dom/src/lib.rs::text`, `crates/rustscrapling-fetch/src/lib.rs::text` (ほか) | 未検証 |
+| `Selector.text` | `scrapling/parser.py:274` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs::text`, `crates/rustscrapling-dom/src/lib.rs::text`, `crates/rustscrapling-fetch/src/response.rs::text` (ほか) | 未検証 |
 | `Selector.get_all_text` | `scrapling/parser.py:284` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs::get_all_text`, `crates/rustscrapling-fetch/src/response.rs::get_all_text` | 未検証 |
 | `Selector.urljoin` | `scrapling/parser.py:334` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs::urljoin`, `crates/rustscrapling-select/src/public_selector.rs::urljoin#2`, `crates/rustscrapling-fetch/src/response.rs::urljoin` | 未検証 |
 | `Selector.attrib` | `scrapling/parser.py:339` | `rustscrapling-select` | `crates/rustscrapling-select/src/public_selector.rs::attrib`, `crates/rustscrapling-fetch/src/response.rs::attrib` | 未検証 |

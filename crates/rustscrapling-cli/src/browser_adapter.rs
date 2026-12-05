@@ -117,6 +117,34 @@ fn lane_for(
 ///
 /// The ladder decision itself lives in `rustscrapling-fetch`; this type only
 /// owns the launched engines so a command can close them inside its runtime.
+/// Configuration for opening a [`BrowserLane`] without long positional parameter lists.
+#[derive(Clone, Default)]
+pub struct BrowserLaneOptions {
+    pub chrome_path: Option<PathBuf>,
+    pub obscura_path: Option<PathBuf>,
+    pub endpoint: Option<String>,
+    pub proxy: Option<String>,
+    pub init_script: Option<InitScript>,
+    pub wait: PageWait,
+    pub chrome_no_sandbox: bool,
+    pub pre_extract: PreExtractOptions,
+    pub limitbreak: Option<Arc<LimitBreakRuntime>>,
+    pub fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+    pub explicit_timezone: bool,
+}
+
+#[derive(Clone, Default)]
+struct CdpBackendOptions {
+    proxy: Option<String>,
+    init_script: Option<InitScript>,
+    wait: PageWait,
+    chrome_no_sandbox: bool,
+    pre_extract: PreExtractOptions,
+    limitbreak: Option<Arc<LimitBreakRuntime>>,
+    fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+    explicit_timezone: bool,
+}
+
 pub struct BrowserLane {
     backend: Arc<dyn BrowserBackend>,
     launched: Vec<Arc<CdpBackend>>,
@@ -155,90 +183,37 @@ impl BrowserLane {
         init_script: Option<InitScript>,
         wait: PageWait,
     ) -> Option<Arc<Self>> {
-        Self::open_with_options(
+        Self::open_configured(BrowserLaneOptions {
             chrome_path,
             obscura_path,
             endpoint,
             proxy,
             init_script,
             wait,
-            rustscrapling_browser::chrome_no_sandbox_from_env(),
-            PreExtractOptions::default(),
-            None,
-        )
+            chrome_no_sandbox: rustscrapling_browser::chrome_no_sandbox_from_env(),
+            ..BrowserLaneOptions::default()
+        })
     }
 
-    /// [`Self::open_with_wait`] with explicit Chrome `--no-sandbox` opt-in
-    /// (Issue #148; off by default per D-011), pre-extraction interaction options,
-    /// and an optional LimitBreak runtime for per-URL playbook selector lookup (#133).
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_options(
-        chrome_path: Option<PathBuf>,
-        obscura_path: Option<PathBuf>,
-        endpoint: Option<String>,
-        proxy: Option<String>,
-        init_script: Option<InitScript>,
-        wait: PageWait,
-        chrome_no_sandbox: bool,
-        pre_extract: PreExtractOptions,
-        limitbreak: Option<Arc<LimitBreakRuntime>>,
-    ) -> Option<Arc<Self>> {
-        Self::open_with_full_options(
-            chrome_path,
-            obscura_path,
-            endpoint,
-            proxy,
-            init_script,
-            wait,
-            chrome_no_sandbox,
-            pre_extract,
-            limitbreak,
-            None,
-            false,
-        )
-    }
-
-    /// [`Self::open_with_options`] with an aligned geo-locale fingerprint profile (#137).
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_full_options(
-        chrome_path: Option<PathBuf>,
-        obscura_path: Option<PathBuf>,
-        endpoint: Option<String>,
-        proxy: Option<String>,
-        init_script: Option<InitScript>,
-        wait: PageWait,
-        chrome_no_sandbox: bool,
-        pre_extract: PreExtractOptions,
-        limitbreak: Option<Arc<LimitBreakRuntime>>,
-        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
-        explicit_timezone: bool,
-    ) -> Option<Arc<Self>> {
-        let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
-        let primary = CdpBackend::with_source_options(
-            lane.primary.clone(),
-            proxy.clone(),
-            init_script.clone(),
-            wait.clone(),
-            chrome_no_sandbox,
-            pre_extract.clone(),
-            limitbreak.clone(),
-            fingerprint.clone(),
-            explicit_timezone,
-        );
+    /// Build the configured browsers from a structured [`BrowserLaneOptions`] record.
+    pub fn open_configured(options: BrowserLaneOptions) -> Option<Arc<Self>> {
+        let lane = lane_sources(options.chrome_path, options.obscura_path, options.endpoint)?;
+        let backend_opts = CdpBackendOptions {
+            proxy: options.proxy,
+            init_script: options.init_script,
+            wait: options.wait,
+            chrome_no_sandbox: options.chrome_no_sandbox,
+            pre_extract: options.pre_extract,
+            limitbreak: options.limitbreak,
+            fingerprint: options.fingerprint,
+            explicit_timezone: options.explicit_timezone,
+        };
+        let primary =
+            CdpBackend::with_options(lane.primary.clone(), pool_size(), backend_opts.clone());
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
             Some(source) => {
-                let fallback = CdpBackend::with_source_options(
-                    source.clone(),
-                    proxy,
-                    init_script,
-                    wait,
-                    chrome_no_sandbox,
-                    pre_extract,
-                    limitbreak,
-                    fingerprint,
-                    explicit_timezone,
-                );
+                let fallback = CdpBackend::with_options(source.clone(), pool_size(), backend_opts);
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
                     primary,
@@ -439,32 +414,6 @@ pub fn set_default_pool_size(size: usize) {
 }
 
 impl CdpBackend {
-    #[allow(clippy::too_many_arguments)]
-    fn with_source_options(
-        source: BrowserSource,
-        proxy: Option<String>,
-        init_script: Option<InitScript>,
-        wait: PageWait,
-        chrome_no_sandbox: bool,
-        pre_extract: PreExtractOptions,
-        limitbreak: Option<Arc<LimitBreakRuntime>>,
-        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
-        explicit_timezone: bool,
-    ) -> Arc<Self> {
-        Self::with_pool_options(
-            source,
-            proxy,
-            init_script,
-            wait,
-            pool_size(),
-            chrome_no_sandbox,
-            pre_extract,
-            limitbreak,
-            fingerprint,
-            explicit_timezone,
-        )
-    }
-
     #[cfg(test)]
     fn with_pool(
         source: BrowserSource,
@@ -475,45 +424,33 @@ impl CdpBackend {
         explicit_timezone: bool,
         size: usize,
     ) -> Arc<Self> {
-        Self::with_pool_options(
+        Self::with_options(
             source,
-            proxy,
-            init_script,
-            wait,
             size,
-            false,
-            PreExtractOptions::default(),
-            None,
-            fingerprint,
-            explicit_timezone,
+            CdpBackendOptions {
+                proxy,
+                init_script,
+                wait,
+                fingerprint,
+                explicit_timezone,
+                ..CdpBackendOptions::default()
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_pool_options(
-        source: BrowserSource,
-        proxy: Option<String>,
-        init_script: Option<InitScript>,
-        wait: PageWait,
-        size: usize,
-        chrome_no_sandbox: bool,
-        pre_extract: PreExtractOptions,
-        limitbreak: Option<Arc<LimitBreakRuntime>>,
-        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
-        explicit_timezone: bool,
-    ) -> Arc<Self> {
+    fn with_options(source: BrowserSource, size: usize, options: CdpBackendOptions) -> Arc<Self> {
         let idle_ms = idle_timeout_ms_for(&source);
         Arc::new(Self {
             source,
             public_only: crate::policy::public_only(),
-            proxy,
-            init_script,
-            wait,
-            chrome_no_sandbox,
-            pre_extract,
-            limitbreak,
-            fingerprint,
-            explicit_timezone,
+            proxy: options.proxy,
+            init_script: options.init_script,
+            wait: options.wait,
+            chrome_no_sandbox: options.chrome_no_sandbox,
+            pre_extract: options.pre_extract,
+            limitbreak: options.limitbreak,
+            fingerprint: options.fingerprint,
+            explicit_timezone: options.explicit_timezone,
             headless: (0..size)
                 .map(|_| Mutex::new(BrowserSlot::empty()))
                 .collect(),
@@ -789,17 +726,13 @@ impl CdpBackend {
                 }
             }
             .map_err(|e| match e {
-                rustscrapling_browser::BrowserError::SandboxUnavailable(message) => FetchError {
-                    kind: FetchErrorKind::BrowserSandboxUnavailable,
-                    message: format!("Could not initialize CDP browser: {message}"),
-                    hint: rustscrapling_browser::CHROME_SANDBOX_HINT.into(),
-                    status: None,
-                    final_url: None,
-                    attempts: Vec::new(),
-                    waf_vendor: None,
-                    retry_after_s: None,
-                    deadline: None,
-                },
+                rustscrapling_browser::BrowserError::SandboxUnavailable(message) => {
+                    FetchError::new(
+                        FetchErrorKind::BrowserSandboxUnavailable,
+                        format!("Could not initialize CDP browser: {message}"),
+                        rustscrapling_browser::CHROME_SANDBOX_HINT,
+                    )
+                }
                 e => FetchError {
                     // An engine that cannot start is the one failure the ladder
                     // hands to the other engine (D-041).
@@ -945,32 +878,19 @@ fn public_net_guard() -> rustscrapling_browser::NetGuard {
 /// A refusal under `RUSTSCRAPLING_PUBLIC_ONLY`. It is a policy answer, not a
 /// page defect, so no other tier or engine retries it.
 fn public_only_refusal(detail: &str) -> FetchError {
-    FetchError {
-        kind: FetchErrorKind::InvalidRequest,
-        message: format!("RUSTSCRAPLING_PUBLIC_ONLY: {detail}"),
-        hint: "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set".into(),
-        status: None,
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: None,
-        retry_after_s: None,
-        deadline: None,
-    }
+    FetchError::new(
+        FetchErrorKind::InvalidRequest,
+        format!("RUSTSCRAPLING_PUBLIC_ONLY: {detail}"),
+        "Only public destinations are fetched while RUSTSCRAPLING_PUBLIC_ONLY is set",
+    )
 }
 
 fn failed(message: &str) -> FetchError {
-    FetchError {
-        kind: FetchErrorKind::Browser,
-        message: message.into(),
-        hint: "Check --obscura-path, --chrome-path, --cdp-url, proxy, and browser permissions"
-            .into(),
-        status: None,
-        final_url: None,
-        attempts: Vec::new(),
-        waf_vendor: None,
-        retry_after_s: None,
-        deadline: None,
-    }
+    FetchError::new(
+        FetchErrorKind::Browser,
+        message,
+        "Check --obscura-path, --chrome-path, --cdp-url, proxy, and browser permissions",
+    )
 }
 
 impl CdpBackend {
@@ -1133,17 +1053,11 @@ impl CdpBackend {
                         "CDP did not supply an HTTP status before WAF challenge",
                     ));
                 }
-                return Err(FetchError {
-                    kind: FetchErrorKind::Transport,
-                    message: "CDP did not supply an HTTP status for this navigation".into(),
-                    hint: "Enable network capture or inspect the page".into(),
-                    status: None,
-                    final_url: None,
-                    attempts: Vec::new(),
-                    waf_vendor: None,
-                    retry_after_s: None,
-                    deadline: None,
-                });
+                return Err(FetchError::new(
+                    FetchErrorKind::Transport,
+                    "CDP did not supply an HTTP status for this navigation",
+                    "Enable network capture or inspect the page",
+                ));
             }
         };
         // Strictly verify rendered content after Chrome finishes (#129): if
@@ -1498,722 +1412,4 @@ pub(crate) fn chrome_executable() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn path(name: &str) -> Option<PathBuf> {
-        Some(PathBuf::from(name))
-    }
-
-    #[test]
-    fn a_pinned_engine_is_used_alone() {
-        for lane in [
-            lane_for(
-                None,
-                None,
-                Some("ws://127.0.0.1:9222/devtools/browser/x".into()),
-                path("/obscura"),
-                path("/chrome"),
-            ),
-            lane_for(
-                path("/chrome"),
-                None,
-                None,
-                path("/obscura"),
-                path("/chrome"),
-            ),
-            lane_for(
-                None,
-                path("/obscura"),
-                None,
-                path("/obscura"),
-                path("/chrome"),
-            ),
-        ] {
-            let lane = lane.expect("an explicit engine is a lane");
-            assert!(lane.fallback.is_none(), "{lane:?}");
-        }
-    }
-
-    #[test]
-    fn the_default_lane_ladders_obscura_onto_chrome() {
-        let lane = lane_for(None, None, None, path("/obscura"), path("/chrome"))
-            .expect("both engines are installed");
-        assert_eq!(lane.primary.label(), "obscura");
-        assert_eq!(
-            lane.fallback.as_ref().map(BrowserSource::label),
-            Some("chrome")
-        );
-        let single = lane_for(None, None, None, None, path("/chrome"))
-            .expect("Chrome alone is still a lane");
-        assert_eq!(single.primary.label(), "chrome");
-        assert!(single.fallback.is_none());
-        assert!(lane_for(None, None, None, None, None).is_none());
-    }
-
-    /// A local page that answers after `delay`, counting overlapping requests.
-    async fn slow_site(
-        delay: std::time::Duration,
-    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = Arc::clone(&peak);
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let (peak, active) = (Arc::clone(&seen), Arc::clone(&active));
-                tokio::spawn(async move {
-                    let mut buffer = [0u8; 2048];
-                    let read = socket.read(&mut buffer).await.unwrap_or(0);
-                    let page = String::from_utf8_lossy(&buffer[..read]).starts_with("GET /page");
-                    let body = if page {
-                        use std::sync::atomic::Ordering::SeqCst;
-                        let now = active.fetch_add(1, SeqCst) + 1;
-                        peak.fetch_max(now, SeqCst);
-                        tokio::time::sleep(delay).await;
-                        active.fetch_sub(1, SeqCst);
-                        format!(
-                            "<html><body><article><p>{}</p></article></body></html>",
-                            "A page served slowly to measure overlap. ".repeat(10)
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                });
-            }
-        });
-        (base, peak)
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
-    async fn a_browser_pool_serves_overlapping_requests_in_parallel() {
-        let chrome = PathBuf::from(
-            std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
-                .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary"),
-        );
-        let delay = std::time::Duration::from_millis(1500);
-        for (size, expected_peak) in [(1, 1), (3, 3)] {
-            let (base, peak) = slow_site(delay).await;
-            let backend = CdpBackend::with_pool(
-                BrowserSource::Chrome(chrome.clone()),
-                None,
-                None,
-                PageWait::default(),
-                None,
-                false,
-                size,
-            );
-            let fetches: Vec<_> = (0..3)
-                .map(|index| {
-                    let backend = Arc::clone(&backend);
-                    let url = format!("{base}/page{index}");
-                    tokio::spawn(async move { backend.fetch(&url, false).await })
-                })
-                .collect();
-            for fetch in fetches {
-                let page = fetch.await.unwrap().expect("every request gets its page");
-                assert_eq!(page.status, 200);
-            }
-            assert_eq!(
-                peak.load(std::sync::atomic::Ordering::SeqCst),
-                expected_peak,
-                "pool of {size}"
-            );
-            backend.shutdown().await;
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_process_tree_counts_children_memory() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
-        let alone = process_tree_rss(child.id()).unwrap();
-        let tree = process_tree_rss(std::process::id()).unwrap();
-        child.kill().unwrap();
-        let _ = child.wait();
-        assert!(alone > 0, "a live child has resident memory");
-        // This process's tree holds the child as well as itself.
-        assert!(tree > alone);
-        assert_eq!(process_tree_rss(u32::MAX), Some(0));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
-    async fn a_browser_over_the_memory_limit_is_replaced_before_the_next_request() {
-        let chrome = PathBuf::from(
-            std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
-                .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary"),
-        );
-        let (base, _) = slow_site(std::time::Duration::ZERO).await;
-        let backend = CdpBackend::with_pool(
-            BrowserSource::Chrome(chrome),
-            None,
-            None,
-            PageWait::default(),
-            None,
-            false,
-            1,
-        );
-        let pid = || async {
-            backend.headless[0]
-                .lock()
-                .await
-                .client
-                .as_ref()
-                .and_then(BrowserClient::process_id)
-        };
-        backend
-            .fetch(&format!("{base}/page1"), false)
-            .await
-            .unwrap();
-        let first = pid().await.expect("a launched browser");
-        backend
-            .fetch(&format!("{base}/page2"), false)
-            .await
-            .unwrap();
-        assert_eq!(
-            pid().await,
-            Some(first),
-            "under the limit the browser stays"
-        );
-        // Any running Chrome is over one byte.
-        backend
-            .recycle_bytes
-            .store(1, std::sync::atomic::Ordering::Relaxed);
-        let page = backend
-            .fetch(&format!("{base}/page3"), false)
-            .await
-            .unwrap();
-        assert_eq!(page.status, 200);
-        let second = pid().await.expect("a relaunched browser");
-        assert_ne!(second, first, "the grown browser was replaced");
-        assert!(
-            !std::path::Path::new(&format!("/proc/{first}")).exists(),
-            "the replaced browser exited"
-        );
-        backend.shutdown().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires an explicitly configured Chrome for Testing binary"]
-    async fn a_prewarmed_chrome_is_reused_without_launching_a_second_process() {
-        let chrome = PathBuf::from(
-            std::env::var_os("RUSTSCRAPLING_CHROME_FOR_TESTING")
-                .expect("set RUSTSCRAPLING_CHROME_FOR_TESTING to an existing Chrome binary"),
-        );
-        let (base, _) = slow_site(std::time::Duration::ZERO).await;
-        let backend = CdpBackend::with_pool(
-            BrowserSource::Chrome(chrome),
-            None,
-            None,
-            PageWait::default(),
-            None,
-            false,
-            2,
-        );
-        backend.warm_up_chrome();
-        // A fetch arriving while warmup is still launching slot 0 must wait
-        // for slot 0 instead of spawning a duplicate Chrome in slot 1.
-        let page = backend
-            .fetch(&format!("{base}/page1"), false)
-            .await
-            .unwrap();
-        assert_eq!(page.status, 200);
-        assert!(
-            backend.headless[0].lock().await.client.is_some(),
-            "slot 0 should hold the pre-warmed Chrome"
-        );
-        assert!(
-            backend.headless[1].lock().await.client.is_none(),
-            "a second Chrome must not have launched while slot 0 was warming"
-        );
-        backend.shutdown().await;
-    }
-
-    fn sha1_digest(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-        let mut msg = data.to_vec();
-        let bit_len = (data.len() as u64) * 8;
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.as_chunks::<64>().0 {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[4 * i],
-                    chunk[4 * i + 1],
-                    chunk[4 * i + 2],
-                    chunk[4 * i + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, word) in h.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    fn base64_encode(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        for chunk in input.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-            let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((triple >> 6) & 0x3F) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(triple & 0x3F) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
-    async fn mock_cdp_ws_server(connections: Arc<std::sync::atomic::AtomicUsize>) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let connections = Arc::clone(&connections);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let key = req
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("sec-websocket-key")
-                                .then(|| v.trim().to_owned())
-                        })
-                        .unwrap_or_default();
-                    let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                    let accept = base64_encode(&sha1_digest(accept_input.as_bytes()));
-                    let resp = format!(
-                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                    );
-                    if stream.write_all(resp.as_bytes()).await.is_ok() {
-                        connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        // Hold connection open until peer closes.
-                        let mut drain = [0u8; 256];
-                        while matches!(stream.read(&mut drain).await, Ok(n) if n > 0) {}
-                    }
-                });
-            }
-        });
-        format!("ws://{addr}/devtools/browser/mock")
-    }
-
-    #[tokio::test]
-    async fn idle_browser_is_reaped_and_relaunched_on_next_request() {
-        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let endpoint = mock_cdp_ws_server(Arc::clone(&connections)).await;
-        let backend = CdpBackend::with_pool(
-            BrowserSource::Endpoint(endpoint),
-            None,
-            None,
-            PageWait::default(),
-            None,
-            false,
-            1,
-        );
-        backend
-            .idle_timeout_ms
-            .store(80, std::sync::atomic::Ordering::Relaxed);
-
-        // First lease connects and occupies slot 0.
-        {
-            let lease = backend.lease(false).await.expect("initial lease");
-            assert!(lease.is_some());
-        }
-        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(backend.headless[0].lock().await.client.is_some());
-        assert_eq!(backend.idle_stats(), (0, 0));
-
-        // Before idle timeout expires, reap_idle does nothing.
-        assert_eq!(backend.reap_idle().await, 0);
-
-        // After idle timeout expires, reap_idle closes the idle browser.
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        assert_eq!(backend.reap_idle().await, 1);
-        assert!(backend.headless[0].lock().await.client.is_none());
-        assert_eq!(backend.idle_stats(), (1, 0));
-
-        // Next request relaunches transparently and records the idle relaunch.
-        {
-            let lease = backend.lease(false).await.expect("relaunch lease");
-            assert!(lease.is_some());
-        }
-        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(backend.idle_stats(), (1, 1));
-        backend.shutdown().await;
-    }
-
-    async fn read_ws_text_frame(stream: &mut tokio::net::TcpStream) -> Option<String> {
-        use tokio::io::AsyncReadExt;
-        let mut head = [0u8; 2];
-        stream.read_exact(&mut head).await.ok()?;
-        let opcode = head[0] & 0x0F;
-        if opcode == 0x8 {
-            return None;
-        }
-        let masked = (head[1] & 0x80) != 0;
-        let mut len = (head[1] & 0x7F) as usize;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            stream.read_exact(&mut ext).await.ok()?;
-            len = u16::from_be_bytes(ext) as usize;
-        } else if len == 127 {
-            let mut ext = [0u8; 8];
-            stream.read_exact(&mut ext).await.ok()?;
-            len = u64::from_be_bytes(ext) as usize;
-        }
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            stream.read_exact(&mut m).await.ok()?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload).await.ok()?;
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i % 4];
-            }
-        }
-        String::from_utf8(payload).ok()
-    }
-
-    async fn write_ws_text_frame(stream: &mut tokio::net::TcpStream, text: &str) {
-        use tokio::io::AsyncWriteExt;
-        let bytes = text.as_bytes();
-        let mut frame = Vec::with_capacity(bytes.len() + 4);
-        frame.push(0x81);
-        if bytes.len() < 126 {
-            frame.push(bytes.len() as u8);
-        } else {
-            frame.push(126);
-            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        }
-        frame.extend_from_slice(bytes);
-        let _ = stream.write_all(&frame).await;
-    }
-
-    /// Mock CDP WebSocket server that emits a Cloudflare 403 challenge
-    /// `Network.responseReceived` event on `Page.navigate` and immediately
-    /// drops the connection mid-response (simulating Obscura EOF/crash, #149).
-    async fn mock_cdp_cf_disconnect_server() -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let key = req
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("sec-websocket-key")
-                                .then(|| v.trim().to_owned())
-                        })
-                        .unwrap_or_default();
-                    let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                    let accept = base64_encode(&sha1_digest(accept_input.as_bytes()));
-                    let resp = format!(
-                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                    );
-                    if stream.write_all(resp.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    while let Some(text) = read_ws_text_frame(&mut stream).await {
-                        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
-                            continue;
-                        };
-                        let id = msg.get("id").and_then(serde_json::Value::as_u64);
-                        let method = msg
-                            .get("method")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default();
-                        match method {
-                            "Target.createTarget" => {
-                                let reply = serde_json::json!({
-                                    "id": id,
-                                    "result": {"targetId": "target-cf-1"}
-                                });
-                                write_ws_text_frame(&mut stream, &reply.to_string()).await;
-                            }
-                            "Target.attachToTarget" => {
-                                let reply = serde_json::json!({
-                                    "id": id,
-                                    "result": {"sessionId": "session-cf-1"}
-                                });
-                                write_ws_text_frame(&mut stream, &reply.to_string()).await;
-                            }
-                            "Page.navigate" => {
-                                let url = msg
-                                    .pointer("/params/url")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("https://stackoverflow.com/");
-                                let event = serde_json::json!({
-                                    "method": "Network.responseReceived",
-                                    "sessionId": "session-cf-1",
-                                    "params": {
-                                        "requestId": "req-cf-1",
-                                        "type": "Document",
-                                        "response": {
-                                            "url": url,
-                                            "status": 403,
-                                            "headers": {
-                                                "server": "cloudflare",
-                                                "cf-mitigated": "challenge",
-                                                "cf-ray": "8abc1234-NRT",
-                                                "content-type": "text/html"
-                                            }
-                                        }
-                                    }
-                                });
-                                write_ws_text_frame(&mut stream, &event.to_string()).await;
-                                // Drop connection abruptly mid-response without answering Page.navigate.
-                                let _ = stream.shutdown().await;
-                                return;
-                            }
-                            _ => {
-                                let reply = serde_json::json!({"id": id, "result": {}});
-                                write_ws_text_frame(&mut stream, &reply.to_string()).await;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        format!("ws://{addr}/devtools/browser/mock-cf-drop")
-    }
-
-    struct MockChromeBackend {
-        cloudflare_calls: Arc<std::sync::atomic::AtomicUsize>,
-        plain_calls: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl BrowserBackend for MockChromeBackend {
-        fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
-            Box::pin(async move {
-                self.plain_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(FetchResponse {
-                    status: 200,
-                    final_url: url.to_owned(),
-                    headers: vec![("content-type".into(), "text/html".into())],
-                    body: format!(
-                        "<html><body><main>{}</main></body></html>",
-                        "Plain fallback content. ".repeat(15)
-                    )
-                    .into_bytes(),
-                    tier: FetchTier::Browser,
-                    protocol: Some("CDP".into()),
-                    attempts: Vec::new(),
-                    source: None,
-                    actions: Vec::new(),
-                    clearance: None,
-                    frames: Vec::new(),
-                    warnings: Vec::new(),
-                    degraded: None,
-                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                    tier_attempts: Vec::new(),
-                    fingerprint: None,
-                })
-            })
-        }
-
-        fn fetch_cloudflare<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
-            Box::pin(async move {
-                self.cloudflare_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(FetchResponse {
-                    status: 200,
-                    final_url: url.to_owned(),
-                    headers: vec![("content-type".into(), "text/html".into())],
-                    body: format!(
-                        "<html><body><main>{}</main></body></html>",
-                        "Chrome cleared Cloudflare challenge on Stack Overflow. ".repeat(12)
-                    )
-                    .into_bytes(),
-                    tier: FetchTier::Browser,
-                    protocol: Some("CDP".into()),
-                    attempts: Vec::new(),
-                    source: None,
-                    actions: Vec::new(),
-                    clearance: None,
-                    frames: Vec::new(),
-                    warnings: Vec::new(),
-                    degraded: None,
-                    attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
-                    tier_attempts: Vec::new(),
-                    fingerprint: None,
-                })
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn mid_challenge_cdp_disconnect_classifies_as_cloudflare_waf_and_falls_back_to_chrome() {
-        let endpoint = mock_cdp_cf_disconnect_server().await;
-        let url = "https://stackoverflow.com/questions/149";
-
-        // (a) Single CdpBackend classifies the mid-challenge disconnect as Blocked(Cloudflare).
-        let primary = CdpBackend::with_pool(
-            BrowserSource::Endpoint(endpoint.clone()),
-            None,
-            None,
-            PageWait::default(),
-            None,
-            false,
-            1,
-        );
-        let err = primary
-            .fetch(url, false)
-            .await
-            .expect_err("mid-challenge disconnect must return typed Blocked error");
-        assert_eq!(err.kind, FetchErrorKind::Blocked, "got: {err:?}");
-        assert_eq!(err.status, Some(403), "got: {err:?}");
-        assert_eq!(
-            err.waf_vendor,
-            Some(rustscrapling_fetch::WafVendor::Cloudflare),
-            "got: {err:?}"
-        );
-        primary.shutdown().await;
-
-        // (b) BrowserLadder falls back to Chrome via fetch_cloudflare when available.
-        let obscura_sim = CdpBackend::with_pool(
-            BrowserSource::Endpoint(endpoint),
-            None,
-            None,
-            PageWait::default(),
-            None,
-            false,
-            1,
-        );
-        let cf_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let plain_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let chrome = Arc::new(MockChromeBackend {
-            cloudflare_calls: Arc::clone(&cf_calls),
-            plain_calls: Arc::clone(&plain_calls),
-        });
-        let ladder = BrowserLadder::with_fallback(obscura_sim.clone(), "obscura", chrome, "chrome");
-        let page = ladder
-            .fetch(url, false)
-            .await
-            .expect("BrowserLadder must fall back to Chrome on Cloudflare mid-response drop");
-        assert_eq!(page.status, 200);
-        assert_eq!(
-            cf_calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "Chrome must be invoked via fetch_cloudflare"
-        );
-        assert_eq!(plain_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(
-            page.protocol.as_deref(),
-            Some("CDP; fallback=chrome; reason=blocked; status=403")
-        );
-        obscura_sim.shutdown().await;
-    }
-
-    #[test]
-    fn browser_waf_config_maps_all_six_vendors_to_per_vendor_strategies() {
-        for vendor in WafVendor::ALL {
-            let (browser_vendor, strategy) = browser_waf_config(vendor);
-            assert_eq!(browser_vendor.as_str(), vendor.as_str());
-            assert_eq!(
-                strategy.run_cloudflare_solver,
-                vendor == WafVendor::Cloudflare
-            );
-            assert_eq!(
-                strategy.challenge_settle_timeout_ms,
-                vendor.strategy().challenge_settle_timeout_ms
-            );
-            assert_eq!(strategy.passive_wait_ms, vendor.strategy().passive_wait_ms);
-            assert_eq!(
-                strategy.max_settle_cycles,
-                vendor.strategy().max_settle_cycles
-            );
-            assert_eq!(
-                infer_waf_vendor_from_message(&format!(
-                    "{} WAF challenge/block remained unresolved",
-                    vendor.as_str()
-                )),
-                Some(vendor)
-            );
-        }
-    }
-
-    #[test]
-    fn get_options_scales_navigation_timeout_beyond_30s() {
-        let backend = CdpBackend::with_pool(
-            BrowserSource::Endpoint("ws://127.0.0.1:9222/devtools/browser/test".into()),
-            None,
-            None,
-            PageWait::default(),
-            None,
-            false,
-            1,
-        );
-        let opts = backend.get_options(false, std::time::Duration::from_secs(120));
-        assert_eq!(opts.navigation_timeout, std::time::Duration::from_secs(120));
-    }
-}
+mod tests;

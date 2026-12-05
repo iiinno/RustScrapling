@@ -1,0 +1,142 @@
+use super::*;
+
+#[test]
+fn json_is_never_sliced_mid_record() {
+    let mut doc = json!({"schema_version":1,"content":{"text":"漢字とemoji🦀","markdown":"あいう", "html":"<p>こんにちは</p>"},"truncated":false});
+    let originals = vec![
+        "漢字とemoji🦀".into(),
+        "あいう".into(),
+        "<p>こんにちは</p>".into(),
+    ];
+    shrink_contents(&mut doc, &originals, 2);
+    let s = format_document(&doc, OutputFormat::Json).unwrap();
+    assert!(serde_json::from_str::<Value>(&s).is_ok());
+    assert_eq!(doc["content"]["text"], "漢字");
+    assert_eq!(doc["truncated"], true);
+}
+
+#[test]
+fn timeout_error_json_includes_deadline_name() {
+    let nav_err = FetchError {
+        kind: FetchErrorKind::Timeout,
+        message: "CDP navigation timed out: Page.navigate".into(),
+        hint: "Increase --timeout".into(),
+        status: None,
+        waf_vendor: None,
+        deadline: Some(rustscrapling_fetch::DEADLINE_NAVIGATION.to_owned()),
+        retry_after_s: None,
+        final_url: None,
+        attempts: Vec::new(),
+    };
+    let nav_json: Value = serde_json::from_str(&fetch_error(nav_err)).unwrap();
+    assert_eq!(nav_json["error"]["kind"], "stage_timeout");
+    assert_eq!(nav_json["error"]["deadline"], "navigation");
+
+    let http_err = FetchError {
+        kind: FetchErrorKind::Timeout,
+        message: "HTTP tier timed out".into(),
+        hint: "Increase --timeout".into(),
+        status: None,
+        waf_vendor: None,
+        deadline: Some(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
+        retry_after_s: None,
+        final_url: None,
+        attempts: Vec::new(),
+    };
+    let http_json: Value = serde_json::from_str(&fetch_error(http_err)).unwrap();
+    assert_eq!(http_json["error"]["deadline"], "tier_http");
+
+    let non_timeout = FetchError {
+        kind: FetchErrorKind::Transport,
+        message: "connection refused".into(),
+        hint: "check host".into(),
+        status: None,
+        waf_vendor: None,
+        deadline: None,
+        retry_after_s: None,
+        final_url: None,
+        attempts: Vec::new(),
+    };
+    let non_timeout_json: Value = serde_json::from_str(&fetch_error(non_timeout)).unwrap();
+    assert!(non_timeout_json["error"].get("deadline").is_none());
+
+    let overall_json: Value = serde_json::from_str(&failure(
+        FetchErrorKind::Timeout.as_str(),
+        "overall expired",
+        "Increase --timeout",
+        None,
+        None,
+        &[],
+        Some(rustscrapling_fetch::DEADLINE_OVERALL),
+    ))
+    .unwrap();
+    assert_eq!(overall_json["error"]["deadline"], "overall");
+}
+
+#[test]
+fn transport_options_scales_read_timeout_with_flag() {
+    let args = RequestOptions {
+        format: OutputFormat::Json,
+        out: None,
+        max_chars: None,
+        query: None,
+        impersonate: None,
+        proxy: None,
+        retries: 2,
+        timeout: 120,
+        http3: false,
+        no_redirects: false,
+        direct: true,
+        ca_bundle: None,
+        data: None,
+        chrome_path: None,
+        chrome_no_sandbox: false,
+        timezone: None,
+        locale: None,
+        accept_language: None,
+        geoip_db: None,
+        obscura_path: None,
+        cdp_url: None,
+        init_script: None,
+        network_idle: false,
+        wait: None,
+        wait_selector: None,
+        limitbreak: crate::limitbreak::LimitBreakArgs {
+            limitbreak: false,
+            profile: None,
+        },
+    };
+    let opts = transport_options(&args);
+    assert_eq!(opts.timeout, Duration::from_secs(120));
+    assert_eq!(opts.read_timeout, Duration::from_secs(120));
+}
+
+#[test]
+fn fingerprint_cli_overrides_disable_daemon_and_take_precedence() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+
+    let parsed = Wrapper::parse_from([
+        "test",
+        "--proxy",
+        "http://78.46.0.1:8080",
+        "--timezone",
+        "Asia/Tokyo",
+        "--locale",
+        "ja-JP",
+    ]);
+    assert!(!daemon_compatible(&parsed.opts));
+    let fp = resolve_fingerprint(&parsed.opts);
+    assert_eq!(fp.timezone, "Asia/Tokyo");
+    assert_eq!(fp.locale, "ja-JP");
+    assert_eq!(fp.accept_language, "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7");
+    assert_eq!(fp.egress_country.as_deref(), Some("DE"));
+
+    let tz_only = Wrapper::parse_from(["test", "--timezone", "UTC"]);
+    assert!(!daemon_compatible(&tz_only.opts));
+}
