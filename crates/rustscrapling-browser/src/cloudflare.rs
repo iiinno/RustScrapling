@@ -585,7 +585,10 @@ async fn solve_embedded(page: &BrowserPage, timeout_ms: f64) -> Result<(), Brows
 /// `document.readyState` in `interactive`/`complete`). Avoids waiting for
 /// `load`, which ad-heavy landing pages (Stack Overflow) can hold for 25+ s
 /// while the document is already readable (D-058, D-059).
-async fn wait_for_parsed(page: &BrowserPage, timeout_ms: f64) -> Result<(), BrowserError> {
+pub(crate) async fn wait_for_parsed(
+    page: &BrowserPage,
+    timeout_ms: f64,
+) -> Result<(), BrowserError> {
     let budget = Duration::try_from_secs_f64((timeout_ms / 1000.0).max(0.0))
         .unwrap_or(Duration::from_secs(30));
     let deadline = Instant::now() + budget;

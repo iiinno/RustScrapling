@@ -7,7 +7,7 @@
 
 use crate::{
     content, content_defect, content_metrics, domain, escalatable, note_failure, FetchError,
-    FetchErrorKind, FetchResponse, FetchTier, Fetcher, TierStats,
+    FetchErrorKind, FetchResponse, FetchTier, Fetcher, TierStats, WafVendor,
 };
 use rustscrapling_http::HttpRequest;
 use std::time::Instant;
@@ -176,7 +176,7 @@ impl Fetcher {
     pub(crate) async fn try_hedged_http_browser(
         &self,
         request: &HttpRequest,
-        cloudflare: &mut bool,
+        waf_vendor: &mut Option<WafVendor>,
         first_error: &mut Option<FetchError>,
         later_errors: &mut Vec<String>,
         best_thin: &mut Option<(usize, FetchResponse, FetchTier, u64)>,
@@ -198,35 +198,35 @@ impl Fetcher {
         let http_started = Instant::now();
         let browser_started = Instant::now();
         let mut http_fut = Box::pin(async {
-            let mut cf = false;
-            let res = self.attempt_http_with_warmup(request, &mut cf).await;
-            (res, cf, http_started.elapsed().as_millis() as u64)
+            let mut waf = None;
+            let res = self.attempt_http_with_warmup(request, &mut waf).await;
+            (res, waf, http_started.elapsed().as_millis() as u64)
         });
-        let initial_browser_cf = *cloudflare;
+        let initial_browser_waf = *waf_vendor;
         let mut browser_fut = Box::pin(async {
-            let mut cf = initial_browser_cf;
-            let res = self.attempt(request, FetchTier::Browser, &mut cf).await;
-            (res, cf, browser_started.elapsed().as_millis() as u64)
+            let mut waf = initial_browser_waf;
+            let res = self.attempt(request, FetchTier::Browser, &mut waf).await;
+            (res, waf, browser_started.elapsed().as_millis() as u64)
         });
 
         enum FirstDone {
-            Http(Result<FetchResponse, FetchError>, bool, u64),
-            Browser(Result<FetchResponse, FetchError>, bool, u64),
+            Http(Result<FetchResponse, FetchError>, Option<WafVendor>, u64),
+            Browser(Result<FetchResponse, FetchError>, Option<WafVendor>, u64),
         }
 
         let first = tokio::select! {
-            (res, cf, ms) = &mut http_fut => FirstDone::Http(res, cf, ms),
-            (res, cf, ms) = &mut browser_fut => FirstDone::Browser(res, cf, ms),
+            (res, waf, ms) = &mut http_fut => FirstDone::Http(res, waf, ms),
+            (res, waf, ms) = &mut browser_fut => FirstDone::Browser(res, waf, ms),
         };
 
         match first {
-            FirstDone::Http(http_res, http_cf, http_ms) => {
-                if http_cf {
-                    *cloudflare = true;
+            FirstDone::Http(http_res, http_waf, http_ms) => {
+                if let Some(vendor) = http_waf {
+                    *waf_vendor = Some(vendor);
                 }
                 let http_outcome =
                     self.classify_attempt(request, FetchTier::Http, http_ms, http_res);
-                if http_cf && !initial_browser_cf {
+                if http_waf.is_some() && initial_browser_waf.is_none() {
                     drop(browser_fut);
                     drop(permit);
                     match http_outcome {
@@ -315,10 +315,10 @@ impl Fetcher {
                     }
                 }
 
-                let (browser_res, browser_cf, browser_ms) = browser_fut.await;
+                let (browser_res, browser_waf, browser_ms) = browser_fut.await;
                 drop(permit);
-                if browser_cf {
-                    *cloudflare = true;
+                if let Some(vendor) = browser_waf {
+                    *waf_vendor = Some(vendor);
                 }
                 let browser_outcome =
                     self.classify_attempt(request, FetchTier::Browser, browser_ms, browser_res);
@@ -333,9 +333,9 @@ impl Fetcher {
                     .await,
                 )
             }
-            FirstDone::Browser(browser_res, browser_cf, browser_ms) => {
-                if browser_cf {
-                    *cloudflare = true;
+            FirstDone::Browser(browser_res, browser_waf, browser_ms) => {
+                if let Some(vendor) = browser_waf {
+                    *waf_vendor = Some(vendor);
                 }
                 let browser_outcome =
                     self.classify_attempt(request, FetchTier::Browser, browser_ms, browser_res);
@@ -352,10 +352,10 @@ impl Fetcher {
                     return Some(HedgeResult::Finished(Box::new(Ok(response))));
                 }
 
-                let (http_res, http_cf, http_ms) = http_fut.await;
+                let (http_res, http_waf, http_ms) = http_fut.await;
                 drop(permit);
-                if http_cf {
-                    *cloudflare = true;
+                if let Some(vendor) = http_waf {
+                    *waf_vendor = Some(vendor);
                 }
                 let http_outcome =
                     self.classify_attempt(request, FetchTier::Http, http_ms, http_res);
@@ -395,7 +395,7 @@ impl Fetcher {
                         note_failure(first_error, later_errors, FetchTier::Http, error);
                     }
                 }
-                if http_cf && !initial_browser_cf {
+                if http_waf.is_some() && initial_browser_waf.is_none() {
                     return Some(HedgeResult::Continue(
                         &[FetchTier::Browser, FetchTier::Headed][..],
                     ));

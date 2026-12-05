@@ -852,3 +852,15 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
   - 出力の JSON に、LimitBreak が有効かどうかと選んだプロファイルを記録する。
 - 試験: `fetch/tests/limitbreak_runtime.rs` と `cli/tests/limitbreak_cli.rs` で、無効のとき挙動が変わらないこと、playbook の照合、proxy の選択と報告、hook がチャレンジのときだけ動き失敗が型付きのエラーになることを確かめる。
 - 互換影響: 無効のときは挙動を変えない。`FetchErrorKind` に `plugin` を加える。別リポジトリは、取り込みのマージ後にアーカイブするかを利用者が決める。
+
+## D-061 全 6 WAF ベンダーをベンダー別戦略で Chrome 段へエスカレーションし、描画後本文で厳密検証する（#129、2026-12-05、`feat/issue-129-multi-waf-chrome-bypass`）
+
+- 問題: D-041・D-044 では Chrome へのエスカレーション対象を Cloudflare のみに限定し、DataDome / Akamai / PerimeterX / AWS WAF / Incapsula は HTTP 段で即座に `Blocked` を返していた。しかし実際には、HTTP クライアントでは JS センサー・トークン発行・リダイレクト検証を通過できないページでも、実 Chrome の JS 実行と適切な待機によって取得できるケースがある。一方で「偽の成功を作らない」原則（`docs/PRINCIPLES.md`）は崩せず、Chrome で突破できなかった WAF ブロック画面を `Ok` で返してはならない。
+- 決定:
+  - `rustscrapling-fetch` の `WafVendor` にベンダー別戦略表 `WafStrategy`（`browser_bypassable`・`allow_headed`・`run_cloudflare_solver`・`challenge_settle_timeout_ms`・`passive_wait_ms`・`max_settle_cycles`）を導入し、全 6 ベンダー（Cloudflare / DataDome / Akamai / PerimeterX / AWS WAF / Incapsula）を Chrome エスカレーション対象とする。
+  - `BrowserBackend::fetch_waf(url, headed, vendor)` を追加し（既定実装は `fetch_cloudflare` へ委譲して既存実装との後方互換を維持）、`Fetcher` と `BrowserLadder` が検出した `WafVendor` を保持して Obscura を経由せず Chrome へ直行させ、ホスト単位でベンダーを記憶する（TTL 24 時間、上限 4096 件）。Headed 段の解放条件も `vendor.strategy().allow_headed` に基づかせる（WAF マーカーの無い素の 403 では引き続き Headed を開かない）。
+  - `rustscrapling-browser` に `waf` モジュール（`WafChallengeVendor` / `WafSolveStrategy` / `detect_waf_body` / `solve_waf_challenge`）と `BrowserClient::get_solving_waf` を追加する。Cloudflare は既存の Turnstile ソルバを使い、DataDome / Akamai / PerimeterX / AWS WAF / Incapsula は CDP イベント駆動のナビゲーション/リロード完了待ちと有界なパッシブ JS センサー待機サイクルを実行する。
+  - 突破の成否は Chrome 完了後の描画済み本文（および `CdpBackend` 側の `classify_waf`）で厳密に検証し、依然として WAF ブロック／チャレンジに一致する場合は必ず型付き `FetchErrorKind::Blocked` と `waf_vendor: Some(...)` を返す。
+- 試験: `rustscrapling-fetch` の `waf::tests`・`tests/waf_classification.rs`、`rustscrapling-browser` の `waf::tests`・`tests/waf_strategy_mock.rs`、`rustscrapling-cli` の `browser_adapter::tests` で、全 6 ベンダーのエスカレーション、ベンダー別戦略の選択、未突破ページが必ず `Blocked` + `waf_vendor` を返すことを決定論的モック／localhost 試験で検証する。
+- 互換影響: 通常ページは引き続き Obscura で処理する。DataDome / Akamai / PerimeterX / AWS WAF / Incapsula を検出した場合に Chrome へエスカレーションするようになるが、未突破時は従来どおり `FetchErrorKind::Blocked` + `waf_vendor: Some(...)` を返す。
+- 戻し方: `WafVendor::strategy` で非 Cloudflare ベンダーの `browser_bypassable` を `false` に戻せば、即座に D-041 の Cloudflare 限定挙動へ戻せる。

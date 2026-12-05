@@ -370,7 +370,7 @@ impl Fetcher {
     pub(crate) async fn attempt_http_with_warmup(
         &self,
         req: &HttpRequest,
-        cloudflare: &mut bool,
+        waf_vendor: &mut Option<WafVendor>,
     ) -> Result<FetchResponse, FetchError> {
         let home_url = (req.method == "GET" && req.body.is_none())
             .then(|| homepage_warmup_url(&req.url))
@@ -405,7 +405,7 @@ impl Fetcher {
                             !has_jar,
                         );
                         let mut retry_res =
-                            self.attempt(&warmed_req, FetchTier::Http, cloudflare).await;
+                            self.attempt(&warmed_req, FetchTier::Http, waf_vendor).await;
                         let usable = attempt_is_usable(&retry_res);
                         record_attempt_entry(
                             &mut attempts,
@@ -431,7 +431,7 @@ impl Fetcher {
                         });
                         self.record_warmup_outcome(&req.url, false).await;
                         // Fall through to a single direct attempt without warming up again.
-                        let mut direct_res = self.attempt(req, FetchTier::Http, cloudflare).await;
+                        let mut direct_res = self.attempt(req, FetchTier::Http, waf_vendor).await;
                         record_attempt_entry(
                             &mut attempts,
                             FetchAttemptKind::Initial,
@@ -449,7 +449,7 @@ impl Fetcher {
         }
 
         // Standard / reactive path: fetch the target URL first.
-        let mut initial_res = self.attempt(req, FetchTier::Http, cloudflare).await;
+        let mut initial_res = self.attempt(req, FetchTier::Http, waf_vendor).await;
         record_attempt_entry(
             &mut attempts,
             FetchAttemptKind::Initial,
@@ -458,7 +458,8 @@ impl Fetcher {
             None,
         );
 
-        let trigger = warmup_trigger_reason(&initial_res, self.options.detect_blocks, *cloudflare);
+        let trigger =
+            warmup_trigger_reason(&initial_res, self.options.detect_blocks, waf_vendor.is_some());
         if let (Some(reason), Some(home_url)) = (trigger, home_url) {
             if pref != WarmupPreference::SkipWarmup {
                 let warmup_req = build_warmup_request(req, &home_url);
@@ -479,10 +480,10 @@ impl Fetcher {
                             &warmup_resp.headers,
                             !has_jar,
                         );
-                        let prev_cf = *cloudflare;
-                        let mut retry_cf = false;
+                        let prev_waf = *waf_vendor;
+                        let mut retry_waf = None;
                         let mut retry_res = self
-                            .attempt(&retry_req, FetchTier::Http, &mut retry_cf)
+                            .attempt(&retry_req, FetchTier::Http, &mut retry_waf)
                             .await;
                         let usable = attempt_is_usable(&retry_res);
                         record_attempt_entry(
@@ -494,13 +495,13 @@ impl Fetcher {
                         );
                         self.record_warmup_outcome(&req.url, usable).await;
                         if usable {
-                            *cloudflare = retry_cf;
+                            *waf_vendor = retry_waf;
                             if let Ok(ref mut resp) = retry_res {
                                 resp.attempts = attempts;
                             }
                             return retry_res;
                         }
-                        *cloudflare = prev_cf || retry_cf;
+                        *waf_vendor = retry_waf.or(prev_waf);
                         if let Ok(ref mut resp) = retry_res {
                             resp.attempts = attempts;
                         }

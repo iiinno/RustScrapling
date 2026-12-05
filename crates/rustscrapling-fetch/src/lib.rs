@@ -61,7 +61,7 @@ pub use response::{
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
-pub use waf::{classify_waf, classify_waf_mid_response, classify_waf_with_url, WafVendor};
+pub use waf::{classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor};
 
 /// A CDP backend can implement this without owning the fetch policy.
 pub trait BrowserBackend: Send + Sync {
@@ -72,6 +72,15 @@ pub trait BrowserBackend: Send + Sync {
     /// challenge (D-041); a single engine fetches it as any other page.
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         self.fetch(url, headed)
+    }
+
+    /// Fetch a page already seen behind a specific WAF vendor (#129). A backend
+    /// with several engines routes it straight to Chrome with the vendor's
+    /// challenge-settle strategy; single-engine or legacy backends fall back to
+    /// [`Self::fetch_cloudflare`].
+    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
+        let _ = vendor;
+        self.fetch_cloudflare(url, headed)
     }
 }
 
@@ -570,9 +579,9 @@ impl Fetcher {
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
         if tier != FetchTier::Auto {
             if tier == FetchTier::Http {
-                return self.attempt_http_with_warmup(&request, &mut false).await;
+                return self.attempt_http_with_warmup(&request, &mut None).await;
             }
-            return self.attempt(&request, tier, &mut false).await;
+            return self.attempt(&request, tier, &mut None).await;
         }
         let start = match playbook_tier {
             Some(preferred) if preferred != FetchTier::Auto => preferred,
@@ -970,9 +979,9 @@ impl Fetcher {
         mut initial: FetchTier,
         force_hedge: bool,
     ) -> Result<FetchResponse, FetchError> {
-        // Only a Cloudflare host is ever learned on the headed tier (D-044);
-        // without this a ladder that starts there would skip it.
-        let mut cloudflare = initial == FetchTier::Headed;
+        // A host learned on the headed tier starts with Cloudflare WAF routing
+        // (D-044, D-061); without this a ladder starting at Headed would skip it.
+        let mut waf_vendor = (initial == FetchTier::Headed).then_some(WafVendor::Cloudflare);
         // A host whose challenge a browser already cleared is read over HTTP
         // with that clearance first (D-049, #130). When that is not the page,
         // the plain HTTP tier would only be challenged: the ladder starts at
@@ -981,7 +990,7 @@ impl Fetcher {
             Some(Replay::Page(response)) => return Ok(*response),
             Some(Replay::NeedsBrowser { cloudflare: is_cf }) => {
                 if is_cf {
-                    cloudflare = true;
+                    waf_vendor = Some(WafVendor::Cloudflare);
                 }
                 if initial == FetchTier::Http {
                     initial = FetchTier::Browser;
@@ -1002,7 +1011,7 @@ impl Fetcher {
             if let Some(outcome) = self
                 .try_hedged_http_browser(
                     &request,
-                    &mut cloudflare,
+                    &mut waf_vendor,
                     &mut first_error,
                     &mut later_errors,
                     &mut best_thin,
@@ -1016,25 +1025,28 @@ impl Fetcher {
                 }
             }
         }
-        // `cloudflare` is set when a tier (or the clearance replay) answered
-        // with a Cloudflare challenge: the browser tier then goes straight to
-        // the engine that can clear it (D-041).
+        // `waf_vendor` is set when a tier (or clearance replay) answered with a
+        // recognized WAF challenge/block: the browser tier then goes straight
+        // to Chrome with the vendor's strategy (D-041, D-061).
         for &choice in candidates {
             if choice != FetchTier::Http && self.browser.is_none() {
                 break;
             }
-            // A headed window is Chrome's last try at a Cloudflare challenge
-            // (D-041, D-044). Any other failure, or a thin page already in
-            // hand, is not worth opening a window for.
-            if choice == FetchTier::Headed && (!cloudflare || best_thin.is_some()) {
+            // A headed window is Chrome's last try at a WAF challenge whose
+            // vendor strategy allows headed escalation (D-044, D-061). Any
+            // other failure, or a thin page already in hand, is not worth
+            // opening a window for.
+            if choice == FetchTier::Headed
+                && (!waf_vendor.is_some_and(|v| v.strategy().allow_headed) || best_thin.is_some())
+            {
                 break;
             }
             let started = Instant::now();
             let attempt_result = if choice == FetchTier::Http {
-                self.attempt_http_with_warmup(&request, &mut cloudflare)
+                self.attempt_http_with_warmup(&request, &mut waf_vendor)
                     .await
             } else {
-                self.attempt(&request, choice, &mut cloudflare).await
+                self.attempt(&request, choice, &mut waf_vendor).await
             };
             match attempt_result {
                 Ok(response) => {
@@ -1219,15 +1231,15 @@ impl Fetcher {
         Some(outcome)
     }
 
-    /// One tier's attempt. `cloudflare` carries what earlier tiers saw: when
-    /// set, the browser is asked through [`BrowserBackend::fetch_cloudflare`];
-    /// when this tier's own answer is a Cloudflare challenge, it is set for the
-    /// tiers after it.
+    /// One tier's attempt. `waf_vendor` carries what earlier tiers saw: when
+    /// set, the browser is asked through [`BrowserBackend::fetch_waf`]; when
+    /// this tier's own answer matches a WAF vendor, it is set for the tiers
+    /// after it.
     async fn attempt(
         &self,
         req: &HttpRequest,
         tier: FetchTier,
-        cloudflare: &mut bool,
+        waf_vendor: &mut Option<WafVendor>,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
             FetchTier::Http => self.http_request_following_client_redirects(req).await,
@@ -1251,11 +1263,17 @@ impl Fetcher {
                     waf_vendor: None,
                 })?;
                 let headed = tier == FetchTier::Headed;
-                let mut result = if *cloudflare {
-                    browser.fetch_cloudflare(&req.url, headed).await?
+                let fetched = if let Some(vendor) = *waf_vendor {
+                    browser.fetch_waf(&req.url, headed, vendor).await
                 } else {
-                    browser.fetch(&req.url, headed).await?
+                    browser.fetch(&req.url, headed).await
                 };
+                let mut result = fetched.map_err(|mut err| {
+                    if err.kind == FetchErrorKind::Blocked && err.waf_vendor.is_none() {
+                        err.waf_vendor = *waf_vendor;
+                    }
+                    err
+                })?;
                 result.tier = tier;
                 Ok(result)
             }
@@ -1264,9 +1282,11 @@ impl Fetcher {
         // The clearance stays with the fetcher, whatever the page (D-049).
         let mut response = response;
         let clearance = response.clearance.take();
-        let detected_challenge = challenge_detected(&response.headers, &response.body);
-        if cloudflare_challenge(&response.headers, &response.body) {
-            *cloudflare = true;
+        let detected_waf = classify_waf(response.status, &response.headers, &response.body);
+        let detected_challenge =
+            detected_waf.is_some() || challenge_detected(&response.headers, &response.body);
+        if let Some(vendor) = detected_waf {
+            *waf_vendor = Some(vendor);
         } else if let Some(clearance) = clearance {
             if (200..300).contains(&response.status)
                 && waf::classify_waf(response.status, &response.headers, &response.body).is_none()
@@ -1480,13 +1500,13 @@ pub fn fallback_note(response: &FetchResponse) -> Option<FallbackNote> {
 ///
 /// This is the rule [`BrowserLadder`] applies, exposed for callers that own the
 /// browser session themselves (the MCP executor navigates one long-lived page
-/// and cannot hand the ladder a [`BrowserBackend`]). Only a Cloudflare
-/// challenge escalates, as [`FallbackReason::Blocked`] (D-041): Chrome is the
-/// engine for Cloudflare, and every other page stays on the primary. The
-/// status is kept in the signature for the callers; a bare 403 is not a
-/// Cloudflare challenge.
-pub fn ladder_page_reason(_status: u16, body: &[u8]) -> Option<FallbackReason> {
-    is_challenge(body).then_some(FallbackReason::Blocked)
+/// and cannot hand the ladder a [`BrowserBackend`]). Any recognized WAF
+/// challenge/block escalates as [`FallbackReason::Blocked`] (D-041, D-061);
+/// a bare 403 without WAF markers stays on the primary.
+pub fn ladder_page_reason(status: u16, body: &[u8]) -> Option<FallbackReason> {
+    classify_waf(status, &[], body)
+        .filter(|vendor| vendor.browser_bypassable())
+        .map(|_| FallbackReason::Blocked)
 }
 
 /// Whether a response is a Cloudflare challenge: the interstitial's own
@@ -1512,27 +1532,28 @@ pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bo
 
 /// Two browsers in priority order, used as a single [`BrowserBackend`].
 ///
-/// The primary is asked first. The secondary is the Cloudflare engine (D-041):
-/// it is asked once when the primary answers with a Cloudflare challenge or
-/// cannot start, and its result is kept when it is at least as usable. A host
-/// seen behind Cloudflare is remembered, and its later pages go to the
-/// secondary directly. The switch is recorded on the response `protocol`
-/// ([`FALLBACK_PROTOCOL_KEY`]) so a caller can tell that the configured default
-/// browser did not produce the page. When the secondary is absent from the
-/// deployment, nothing changes: the primary's typed error is returned as it was.
+/// The primary is asked first. The secondary is the Chrome WAF engine (D-041,
+/// D-061): it is asked once when the primary answers with a recognized WAF
+/// challenge/block or cannot start, and its result is kept when it is at least
+/// as usable. A host seen behind a WAF vendor is remembered, and its later
+/// pages go to the secondary directly with that vendor's strategy. The switch
+/// is recorded on the response `protocol` ([`FALLBACK_PROTOCOL_KEY`]) so a
+/// caller can tell that the configured default browser did not produce the
+/// page. When the secondary is absent from the deployment, nothing changes: the
+/// primary's typed error is returned as it was.
 pub struct BrowserLadder {
     primary: Arc<dyn BrowserBackend>,
     secondary: Arc<dyn BrowserBackend>,
     primary_name: String,
     secondary_name: String,
-    /// Hosts seen behind Cloudflare, with when they were last seen.
-    cloudflare_hosts: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Hosts seen behind a WAF vendor, with the detected vendor and last-seen instant.
+    waf_hosts: std::sync::Mutex<HashMap<String, (WafVendor, Instant)>>,
 }
 
-/// How long a host stays on the Cloudflare engine after its last challenge.
-const CLOUDFLARE_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Bound on remembered Cloudflare hosts; the oldest is forgotten first.
-const MAX_CLOUDFLARE_HOSTS: usize = 4096;
+/// How long a host stays on the Chrome WAF engine after its last challenge.
+const WAF_HOST_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Bound on remembered WAF hosts; the oldest is forgotten first.
+const MAX_WAF_HOSTS: usize = 4096;
 
 impl BrowserLadder {
     /// Wrap a primary and a fallback backend under the labels used in the note.
@@ -1547,51 +1568,52 @@ impl BrowserLadder {
             secondary,
             primary_name: primary_name.to_owned(),
             secondary_name: secondary_name.to_owned(),
-            cloudflare_hosts: std::sync::Mutex::new(HashMap::new()),
+            waf_hosts: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
-    fn remember_cloudflare(&self, url: &str) {
+    fn remember_waf(&self, url: &str, vendor: WafVendor) {
         let Ok(host) = domain(url) else {
             return;
         };
         let mut hosts = self
-            .cloudflare_hosts
+            .waf_hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
-        hosts.retain(|_, seen| now.duration_since(*seen) < CLOUDFLARE_HOST_TTL);
-        if hosts.len() >= MAX_CLOUDFLARE_HOSTS && !hosts.contains_key(&host) {
+        hosts.retain(|_, (_, seen)| now.duration_since(*seen) < WAF_HOST_TTL);
+        if hosts.len() >= MAX_WAF_HOSTS && !hosts.contains_key(&host) {
             if let Some(oldest) = hosts
                 .iter()
-                .min_by_key(|(_, seen)| **seen)
+                .min_by_key(|(_, (_, seen))| *seen)
                 .map(|(host, _)| host.clone())
             {
                 hosts.remove(&oldest);
             }
         }
-        hosts.insert(host, now);
+        hosts.insert(host, (vendor, now));
     }
 
-    fn known_cloudflare(&self, url: &str) -> bool {
+    fn known_waf(&self, url: &str) -> Option<WafVendor> {
         let Ok(host) = domain(url) else {
-            return false;
+            return None;
         };
-        self.cloudflare_hosts
+        self.waf_hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&host)
-            .is_some_and(|seen| seen.elapsed() < CLOUDFLARE_HOST_TTL)
+            .and_then(|(vendor, seen)| (seen.elapsed() < WAF_HOST_TTL).then_some(*vendor))
     }
 
-    /// Fetch on the Cloudflare engine. If it cannot start, the primary still
+    /// Fetch on the Chrome WAF engine. If it cannot start, the primary still
     /// answers, so a deployment without Chrome keeps working as before.
     async fn fetch_on_secondary(
         &self,
         url: &str,
         headed: bool,
+        vendor: WafVendor,
     ) -> Result<FetchResponse, FetchError> {
-        match self.secondary.fetch_cloudflare(url, headed).await {
+        match self.secondary.fetch_waf(url, headed, vendor).await {
             Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => {
                 self.primary.fetch(url, headed).await
             }
@@ -1625,36 +1647,44 @@ impl BrowserLadder {
 
 impl BrowserBackend for BrowserLadder {
     fn fetch_cloudflare<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
+        self.fetch_waf(url, headed, WafVendor::Cloudflare)
+    }
+
+    fn fetch_waf<'a>(&'a self, url: &'a str, headed: bool, vendor: WafVendor) -> BrowserFuture<'a> {
         Box::pin(async move {
-            self.remember_cloudflare(url);
-            self.fetch_on_secondary(url, headed).await
+            self.remember_waf(url, vendor);
+            self.fetch_on_secondary(url, headed, vendor).await
         })
     }
 
     fn fetch<'a>(&'a self, url: &'a str, headed: bool) -> BrowserFuture<'a> {
         Box::pin(async move {
-            if self.known_cloudflare(url) {
-                return self.fetch_on_secondary(url, headed).await;
+            if let Some(vendor) = self.known_waf(url) {
+                return self.fetch_on_secondary(url, headed, vendor).await;
             }
             let primary = self.primary.fetch(url, headed).await;
-            let reason = match &primary {
-                Ok(response) => ladder_defect(response),
-                Err(error) => ladder_error_reason(error),
+            let (reason, detected_waf) = match &primary {
+                Ok(response) => match ladder_defect(response) {
+                    Some((reason, vendor)) => (reason, Some(vendor)),
+                    None => return primary,
+                },
+                Err(error) => match ladder_error_reason(error) {
+                    Some(reason) => (reason, error.waf_vendor),
+                    None => return primary,
+                },
             };
-            let Some(reason) = reason else {
-                return primary;
-            };
-            if reason == FallbackReason::Blocked {
-                self.remember_cloudflare(url);
+            if let Some(vendor) = detected_waf {
+                if reason == FallbackReason::Blocked {
+                    self.remember_waf(url, vendor);
+                }
             }
             let primary_status = match &primary {
                 Ok(response) => response.status.into(),
                 Err(error) => error.status,
             };
-            let secondary = if reason == FallbackReason::Blocked {
-                self.secondary.fetch_cloudflare(url, headed).await
-            } else {
-                self.secondary.fetch(url, headed).await
+            let secondary = match detected_waf {
+                Some(vendor) => self.secondary.fetch_waf(url, headed, vendor).await,
+                None => self.secondary.fetch(url, headed).await,
             };
             let note = self.switch_note(reason, primary_status);
             match (primary, secondary) {
@@ -1700,10 +1730,13 @@ impl BrowserBackend for BrowserLadder {
     }
 }
 
-/// The defect that makes a primary browser result worth a second engine: a
-/// Cloudflare challenge (D-041).
-fn ladder_defect(response: &FetchResponse) -> Option<FallbackReason> {
-    cloudflare_challenge(&response.headers, &response.body).then_some(FallbackReason::Blocked)
+/// The defect that makes a primary browser result worth a second engine: any
+/// recognized WAF vendor challenge/block eligible for Chrome escalation (D-041,
+/// D-061).
+fn ladder_defect(response: &FetchResponse) -> Option<(FallbackReason, WafVendor)> {
+    classify_waf(response.status, &response.headers, &response.body)
+        .filter(|vendor| vendor.browser_bypassable())
+        .map(|vendor| (FallbackReason::Blocked, vendor))
 }
 
 /// A page a caller can work with: not a refusal, and not a JavaScript shell.
@@ -1712,9 +1745,12 @@ fn usable_page(status: u16, body: &[u8]) -> bool {
         && visible_text_len(body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
 }
 
-/// A refusal: a 403/429 status or a challenge document.
+/// A refusal: a 403/429 status, a challenge document, or a recognized WAF block.
 fn blocked_page(status: u16, body: &[u8]) -> bool {
-    status == 403 || status == 429 || is_challenge(body)
+    status == 403
+        || status == 429
+        || is_challenge(body)
+        || classify_waf(status, &[], body).is_some()
 }
 
 /// A primary failure worth the second engine: an engine that cannot start, or

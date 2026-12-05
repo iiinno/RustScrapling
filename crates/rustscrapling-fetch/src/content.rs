@@ -254,9 +254,9 @@ impl<'a> ContentInput<'a> {
         let vendor =
             crate::waf::classify_waf_with_url(self.status, self.headers, self.body, self.url)?;
         let hint = if vendor.browser_bypassable() {
-            "Inspect the source response and its declared encoding"
+            "WAF challenge remained unresolved; escalate to Chrome or verify source access manually"
         } else {
-            "Non-Cloudflare WAF blocks are not bypassed automatically; respect source access restrictions"
+            "WAF blocks are not bypassed automatically; respect source access restrictions"
         };
         Some(FetchError {
             kind: FetchErrorKind::Blocked,
