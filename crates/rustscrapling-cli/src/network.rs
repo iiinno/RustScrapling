@@ -342,6 +342,10 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
                 rustscrapling_http::ErrorKind::Tls => {
                     "Check CA trust; do not disable certificate verification"
                 }
+                rustscrapling_http::ErrorKind::TlsHandshake
+                | rustscrapling_http::ErrorKind::ConnectionRefused
+                | rustscrapling_http::ErrorKind::ConnectionReset
+                | rustscrapling_http::ErrorKind::UnexpectedEof => err.hint(),
                 _ => "Inspect the URL and retry using another acquisition tier",
             };
             error(err.kind.as_str(), &err.message, hint)
@@ -426,6 +430,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
                     DaemonTier::Headed => FetchTier::Headed,
                 },
                 protocol: result.protocol,
+                attempts: Vec::new(),
                 clearance: None,
                 frames: Vec::new(),
             });
@@ -483,7 +488,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         headers: response.headers,
         body: response.body,
         http_version: response.protocol.unwrap_or_else(|| "CDP".into()),
-        attempts: 1,
+        attempts: response.attempts.len().max(1) as u32,
         http3_attempted: false,
     };
     let mut document = response_document(&proxy, &decoded.source, decoded.extracted.as_ref());

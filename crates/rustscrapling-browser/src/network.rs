@@ -606,10 +606,26 @@ pub(crate) fn record_network(event: &CdpEvent) -> NetworkRecord {
                 .filter_map(|(key, value)| {
                     // Never store Set-Cookie, Authorization, proxy auth or
                     // arbitrary application headers with credential values.
-                    if !["content-type", "content-length", "server"]
-                        .iter()
-                        .any(|allowed| key.eq_ignore_ascii_case(allowed))
-                    {
+                    // Keep non-credential WAF diagnostic headers so mid-response
+                    // drops during a challenge can still be classified (#149).
+                    let is_allowed = [
+                        "content-type",
+                        "content-length",
+                        "server",
+                        "cf-mitigated",
+                        "cf-ray",
+                        "x-datadome",
+                        "x-dd-b",
+                        "x-dd-type",
+                        "x-amzn-waf-action",
+                        "x-iinfo",
+                        "x-cdn",
+                    ]
+                    .iter()
+                    .any(|allowed| key.eq_ignore_ascii_case(allowed))
+                        || key.to_ascii_lowercase().starts_with("x-akamai-")
+                        || key.to_ascii_lowercase().starts_with("x-px-");
+                    if !is_allowed {
                         return None;
                     }
                     let value = value.as_str().filter(|value| value.len() <= 256)?;

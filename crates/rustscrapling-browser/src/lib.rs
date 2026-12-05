@@ -20,6 +20,7 @@ pub mod sandbox;
 mod settings;
 mod state;
 mod transport;
+pub mod waf;
 
 pub use actions::{
     ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
@@ -60,6 +61,7 @@ pub use state::{
     MAX_STATE_ORIGINS,
 };
 pub use transport::{BrowserError, CdpEvent};
+pub use waf::{detect_waf_body, solve_waf_challenge, WafChallengeVendor, WafSolveStrategy};
 
 pub(crate) use network::{
     classify_request_type, is_empty_response, redact_network_url, sanitized_api_body,
@@ -273,6 +275,17 @@ pub struct BrowserResponse {
     pub headers: BTreeMap<String, String>,
     pub blocked: Option<BlockKind>,
     pub network: Vec<NetworkRecord>,
+}
+
+/// Last observed top-level document response from CDP network events, retained
+/// even when navigation or DOM reading drops mid-response (#149).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservedDocument {
+    pub url: String,
+    pub status: Option<u16>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<String>,
+    pub failed: Option<String>,
 }
 
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 8 * 1024 * 1024;
@@ -1010,7 +1023,30 @@ impl BrowserClient {
         options: BrowserGetOptions,
         solve_timeout_ms: f64,
     ) -> Result<BrowserResponse, BrowserError> {
-        self.get_on_default_page(url, options, Some(solve_timeout_ms))
+        self.get_solving_waf(
+            url,
+            options,
+            WafChallengeVendor::Cloudflare,
+            WafChallengeVendor::Cloudflare.default_strategy(),
+            solve_timeout_ms,
+        )
+        .await
+    }
+
+    /// [`Self::get`] with a per-vendor Chrome WAF challenge strategy (#129).
+    ///
+    /// Runs the vendor's settle/interaction strategy on the same navigation
+    /// and strictly verifies the rendered DOM afterward: if the page still
+    /// matches a WAF block/challenge, returns [`BrowserError::Blocked`].
+    pub async fn get_solving_waf(
+        &self,
+        url: &str,
+        options: BrowserGetOptions,
+        vendor: WafChallengeVendor,
+        strategy: WafSolveStrategy,
+        solve_timeout_ms: f64,
+    ) -> Result<BrowserResponse, BrowserError> {
+        self.get_on_default_page(url, options, Some((vendor, strategy, solve_timeout_ms)))
             .await
     }
 
@@ -1029,6 +1065,37 @@ impl BrowserClient {
             .await?
             .as_str()
             .map(str::to_owned))
+    }
+
+    /// Last top-level document response observed on the default page for `url`,
+    /// including status/headers captured before a mid-response CDP disconnect or
+    /// EOF (#149). When the connection is still open and no body was captured,
+    /// attempts a short best-effort DOM read.
+    pub async fn last_observed_document(&self, url: &str) -> Option<ObservedDocument> {
+        let page = self.default_page.lock().await;
+        let tab = page.as_ref()?;
+        let mut observed = tab.last_observed_document(url).await;
+        if !self.is_disconnected() && observed.as_ref().is_none_or(|doc| doc.body.is_none()) {
+            if let Ok(Ok(html)) =
+                tokio::time::timeout(Duration::from_millis(250), tab.source()).await
+            {
+                if !html.is_empty() {
+                    match observed.as_mut() {
+                        Some(doc) => doc.body = Some(html),
+                        None => {
+                            observed = Some(ObservedDocument {
+                                url: redact_network_url(url),
+                                status: None,
+                                headers: BTreeMap::new(),
+                                body: Some(html),
+                                failed: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        observed
     }
 
     async fn ensure_default_page<'a>(
@@ -1066,7 +1133,7 @@ impl BrowserClient {
         &self,
         url: &str,
         options: BrowserGetOptions,
-        solve_timeout_ms: Option<f64>,
+        solve_waf: Option<(WafChallengeVendor, WafSolveStrategy, f64)>,
     ) -> Result<BrowserResponse, BrowserError> {
         let mut page = self.default_page.lock().await;
         let tab = self
@@ -1100,25 +1167,23 @@ impl BrowserClient {
             url,
             options.navigation_timeout,
             options.referrer.as_deref(),
-            solve_timeout_ms.is_none(),
+            solve_waf.is_none(),
         )
         .await?;
         let mut solved = false;
-        if let Some(timeout_ms) = solve_timeout_ms {
-            // Only an interstitial already in the document is solved: the
-            // solver's own detection polls for a while, which an ordinary page
-            // must not pay.
-            if let Some(challenge) =
-                cloudflare::detect_cloudflare(&tab.source_with_shadow(false).await?)
-            {
-                cloudflare::solve_detected_cloudflare(tab, challenge, timeout_ms).await?;
-                cloudflare::settle_after_solve(tab, timeout_ms).await?;
-                // A page that only loads Turnstile was not an interstitial.
-                solved = challenge != CloudflareChallenge::Embedded;
-            }
+        if let Some((vendor, strategy, timeout_ms)) = solve_waf {
+            solved = waf::solve_waf_challenge(tab, vendor, strategy, timeout_ms).await?;
         }
         wait_after_load(tab, &options.wait, solved).await?;
         let body = tab.source().await?;
+        if solve_waf.is_some() {
+            if let Some(still_waf) = waf::detect_waf_body(&body) {
+                return Err(BrowserError::Blocked(format!(
+                    "{} WAF challenge/block remained after Chrome render",
+                    still_waf.as_str()
+                )));
+            }
+        }
         let final_url = match tab.monitored_url() {
             Some(monitored) => monitored,
             None => tab.current_url().await.unwrap_or_else(|_| url.to_owned()),
@@ -1784,6 +1849,44 @@ impl BrowserPage {
             .find(|entry| entry.url == matching_url)
             .or_else(|| state.documents.back())
             .and_then(|entry| entry.status)
+    }
+
+    /// Inspect the most recent top-level document response captured by this
+    /// page's network feed without draining it (#149).
+    pub async fn last_observed_document(&self, url: &str) -> Option<ObservedDocument> {
+        let matching_url = redact_network_url(url);
+        self.wait_network_caught_up(Duration::from_millis(50)).await;
+        for attempt in 0..2 {
+            {
+                let state = self.network.lock().await;
+                let entry = state
+                    .documents
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.url == matching_url)
+                    .or_else(|| state.documents.back())
+                    .or_else(|| {
+                        state.records.iter().rev().find(|entry| {
+                            entry.resource_type.as_deref() == Some("Document")
+                                || entry.url == matching_url
+                        })
+                    });
+                if let Some(entry) = entry {
+                    return Some(ObservedDocument {
+                        url: entry.url.clone(),
+                        status: entry.status,
+                        headers: entry.headers.clone(),
+                        body: entry.body.clone(),
+                        failed: entry.failed.clone(),
+                    });
+                }
+            }
+            if attempt == 0 {
+                sleep(Duration::from_millis(5)).await;
+                self.wait_network_caught_up(Duration::from_millis(20)).await;
+            }
+        }
+        None
     }
 
     /// Interception counters for this page (D-027 measurement and the proxy
