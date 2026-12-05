@@ -340,3 +340,117 @@ fn the_policy_refuses_clients_with_a_proxy() {
     })
     .is_ok());
 }
+
+/// Issue #153: when a proxy is configured, `follow_redirects="safe"` must not
+/// fail on local DNS returning fake/reserved IPs (like `198.18.0.0/15`) for
+/// non-literal hostnames, while still rejecting literal internal IPs and
+/// keeping strict DNS checking (with IP + range in the error) in direct mode.
+#[tokio::test]
+async fn safe_redirects_allows_proxied_hostname_and_rejects_direct_internal_with_ip_and_range() {
+    // (a) Local HTTP proxy serving a same-host redirect on a public hostname
+    // and a redirect to a literal loopback IP.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = proxy_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let Ok(n) = socket.read(&mut buffer).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                let first_line = request.lines().next().unwrap_or("");
+                let response = if first_line.contains("/cookies/set") {
+                    "HTTP/1.1 302 Found\r\nLocation: /cookies\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.contains("/to-literal-loopback") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\": 1}"
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    // Local DNS returns a TUN/fake-IP benchmarking address (`198.18.0.1`).
+    let fake_ip_dns = RebindingDns::new(vec![socket("198.18.0.1", 80)]);
+    let proxied = HttpClient::new(HttpOptions {
+        direct: false,
+        proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+        impersonate: None,
+        retries: 0,
+        follow_redirects: true,
+        safe_redirects: true,
+        block_internal_destinations: false,
+        destination_resolver: Some(Arc::clone(&fake_ip_dns) as Arc<dyn DestinationResolver>),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+
+    let response = proxied
+        .get("http://httpbin.org/cookies/set?a=1")
+        .await
+        .expect("proxied same-host redirect on public hostname must succeed");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"{\"ok\": 1}");
+    assert_eq!(
+        fake_ip_dns.queries(),
+        0,
+        "local DNS must not be consulted for proxied hostname redirects"
+    );
+
+    // Literal internal IP redirects are still refused even in proxy mode.
+    let literal_err = proxied
+        .get("http://httpbin.org/to-literal-loopback")
+        .await
+        .expect_err("literal loopback redirect must still be refused via proxy");
+    assert_eq!(literal_err.kind, ErrorKind::Blocked);
+    let literal_msg = literal_err.to_string();
+    assert!(literal_msg.contains("127.0.0.1"), "{literal_msg}");
+    assert!(literal_msg.contains("127.0.0.0/8"), "{literal_msg}");
+
+    // (b) Direct mode still rejects a hostname resolving to a reserved/internal
+    // address, including both the resolved IP and matched range in the error.
+    let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector_port = redirector.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = redirector.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                if socket.read(&mut buffer).await.is_err() {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{HOST}/cookies\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let direct_dns = RebindingDns::new(vec![socket("198.18.0.1", 80)]);
+    let direct_client = HttpClient::new(HttpOptions {
+        direct: true,
+        impersonate: None,
+        retries: 0,
+        follow_redirects: true,
+        safe_redirects: true,
+        block_internal_destinations: false,
+        destination_resolver: Some(Arc::clone(&direct_dns) as Arc<dyn DestinationResolver>),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+
+    let direct_err = direct_client
+        .get(format!(
+            "http://127.0.0.1:{redirector_port}/cookies/set?a=1"
+        ))
+        .await
+        .expect_err("direct mode must reject redirect resolving to 198.18.0.1");
+    assert_eq!(direct_err.kind, ErrorKind::Blocked);
+    let direct_msg = direct_err.to_string();
+    assert!(direct_msg.contains("198.18.0.1"), "{direct_msg}");
+    assert!(direct_msg.contains("198.18.0.0/15"), "{direct_msg}");
+    assert!(direct_msg.contains("benchmarking"), "{direct_msg}");
+}

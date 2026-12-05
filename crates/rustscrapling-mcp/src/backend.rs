@@ -468,13 +468,16 @@ impl RuntimeBackend {
                 .map(|socket| socket.ip())
                 .collect(),
         };
-        if addresses.is_empty()
-            || addresses
-                .iter()
-                .any(|address| rustscrapling_http::is_internal_address(*address))
-        {
+        if addresses.is_empty() {
             return Err(Self::blocked(format!(
                 "{host} is a loopback/private/internal address; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
+            )));
+        }
+        if let Some((ip, category)) = addresses.iter().find_map(|address| {
+            rustscrapling_http::internal_address_category(*address).map(|cat| (*address, cat))
+        }) {
+            return Err(Self::blocked(format!(
+                "{host} resolved to {ip} ({category}), which is a loopback/private/internal address; this MCP server only fetches public destinations (start it with --allow-internal-host {host} or --allow-private-network to permit it)"
             )));
         }
         Ok(())

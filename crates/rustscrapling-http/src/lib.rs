@@ -324,7 +324,8 @@ fn embedded_ipv4(high: u16, low: u16) -> std::net::IpAddr {
     ))
 }
 
-/// Redirect target addresses that `safe_redirects` refuses.
+/// Classify an address as internal/private/reserved and return the matched
+/// category and CIDR range, or `None` for a public address.
 ///
 /// Covers loopback, private, link-local, CGNAT, unspecified, multicast,
 /// broadcast, documentation, reserved and benchmarking (`198.18.0.0/15`)
@@ -332,60 +333,102 @@ fn embedded_ipv4(high: u16, low: u16) -> std::net::IpAddr {
 /// (`::/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), unique-local,
 /// link-local, site-local, documentation (`2001:db8::/32`) and multicast
 /// ranges (D-024). Embedded IPv4 addresses are checked recursively.
-pub fn is_internal_address(address: std::net::IpAddr) -> bool {
+pub fn internal_address_category(address: std::net::IpAddr) -> Option<&'static str> {
     match address {
         std::net::IpAddr::V4(v4) => {
             let [a, b, c, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || a == 0
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                // RFC 2544 benchmarking; never a real destination.
-                || (a == 198 && (b == 18 || b == 19))
-                || a >= 240
+            if v4.is_unspecified() || a == 0 {
+                Some("unspecified 0.0.0.0/8")
+            } else if v4.is_loopback() {
+                Some("loopback 127.0.0.0/8")
+            } else if v4.is_private() {
+                match a {
+                    10 => Some("private 10.0.0.0/8"),
+                    172 => Some("private 172.16.0.0/12"),
+                    192 => Some("private 192.168.0.0/16"),
+                    _ => Some("private"),
+                }
+            } else if v4.is_link_local() {
+                Some("link-local 169.254.0.0/16")
+            } else if a == 100 && (64..=127).contains(&b) {
+                Some("CGNAT 100.64.0.0/10")
+            } else if a == 192 && b == 0 && c == 0 {
+                Some("IETF protocol assignments 192.0.0.0/24")
+            } else if v4.is_documentation() {
+                match a {
+                    192 => Some("documentation 192.0.2.0/24"),
+                    198 => Some("documentation 198.51.100.0/24"),
+                    203 => Some("documentation 203.0.113.0/24"),
+                    _ => Some("documentation"),
+                }
+            } else if a == 198 && (b == 18 || b == 19) {
+                // RFC 2544 benchmarking; never a real destination (also used
+                // by TUN/fake-IP proxies).
+                Some("benchmarking 198.18.0.0/15")
+            } else if v4.is_broadcast() {
+                Some("broadcast 255.255.255.255/32")
+            } else if v4.is_multicast() {
+                Some("multicast 224.0.0.0/4")
+            } else if a >= 240 {
+                Some("reserved 240.0.0.0/4")
+            } else {
+                None
+            }
         }
         std::net::IpAddr::V6(v6) => {
             let segments = v6.segments();
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_internal_address(std::net::IpAddr::V4(v4));
+                return internal_address_category(std::net::IpAddr::V4(v4));
             }
-            // `::/96` is the deprecated IPv4-compatible space. It contains
-            // `::` and `::1`, and nothing in it is a public destination.
+            if v6.is_unspecified() {
+                return Some("unspecified ::/128");
+            }
+            if v6.is_loopback() {
+                return Some("loopback ::1/128");
+            }
+            // `::/96` is the deprecated IPv4-compatible space. Nothing in it
+            // is a public destination.
             if segments[..6].iter().all(|segment| *segment == 0) {
-                return true;
+                return Some("IPv4-compatible ::/96");
             }
             // NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) carry an IPv4
             // address that a gateway would dial on the caller's behalf.
             if segments[0] == 0x0064
                 && segments[1] == 0xff9b
                 && segments[2..6].iter().all(|segment| *segment == 0)
-                && is_internal_address(embedded_ipv4(segments[6], segments[7]))
+                && internal_address_category(embedded_ipv4(segments[6], segments[7])).is_some()
             {
-                return true;
+                return Some("NAT64 64:ff9b::/96");
             }
-            if segments[0] == 0x2002 && is_internal_address(embedded_ipv4(segments[1], segments[2]))
+            if segments[0] == 0x2002
+                && internal_address_category(embedded_ipv4(segments[1], segments[2])).is_some()
             {
-                return true;
+                return Some("6to4 2002::/16");
             }
             let first = segments[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
+            if v6.is_multicast() {
+                Some("multicast ff00::/8")
+            } else if (first & 0xfe00) == 0xfc00 {
+                Some("unique-local fc00::/7")
+            } else if (first & 0xffc0) == 0xfe80 {
+                Some("link-local fe80::/10")
+            } else if (first & 0xffc0) == 0xfec0 {
                 // Deprecated site-local `fec0::/10`.
-                || (first & 0xffc0) == 0xfec0
+                Some("site-local fec0::/10")
+            } else if first == 0x2001 && segments[1] == 0x0db8 {
                 // Documentation `2001:db8::/32`, the IPv6 counterpart of
                 // `is_documentation` on the IPv4 side.
-                || (first == 0x2001 && segments[1] == 0x0db8)
+                Some("documentation 2001:db8::/32")
+            } else {
+                None
+            }
         }
     }
+}
+
+/// Redirect target addresses that `safe_redirects` refuses.
+pub fn is_internal_address(address: std::net::IpAddr) -> bool {
+    internal_address_category(address).is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -734,6 +777,35 @@ impl HttpClient {
         self.check_hop(&url, false).await
     }
 
+    /// Whether this client routes `url` through a configured or environment
+    /// proxy (respecting `direct` and `NO_PROXY`/`no_proxy`).
+    fn uses_proxy_for(&self, url: &Url) -> bool {
+        if self.options.direct {
+            return false;
+        }
+        let has_explicit_proxy = self.options.proxy.is_some()
+            || self.options.proxy_rotator.is_some()
+            || self.options.proxies.contains_key(url.scheme());
+        let has_env_proxy = || {
+            let keys: &[&str] = match url.scheme() {
+                "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+                "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+                _ => return false,
+            };
+            keys.iter()
+                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        };
+        if !(has_explicit_proxy || has_env_proxy()) {
+            return false;
+        }
+        if let Some(host) = url.host_str() {
+            if matches_no_proxy_env(host) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Resolve a URL's host once, apply the destination policy to the result and
     /// pin those addresses for the connection (D-014, D-023).
     ///
@@ -758,22 +830,44 @@ impl HttpClient {
                 .ok_or_else(|| HttpError::new(ErrorKind::InvalidRequest, "URL has no host"))?,
         );
         let allowed = self.internal_host_allowed(&host);
-        let refusal = || {
+        let refusal = |ip: std::net::IpAddr, category: &'static str, literal: bool| {
             let message = if policy && !redirect {
+                if literal {
+                    format!(
+                        "{host} ({category}) is a loopback/private/internal address and this client refuses internal destinations"
+                    )
+                } else {
+                    format!(
+                        "{host} resolved to {ip} ({category}), a loopback/private/internal address, and this client refuses internal destinations"
+                    )
+                }
+            } else if literal {
                 format!(
-                    "{host} is a loopback/private/internal address and this client refuses internal destinations"
+                    "redirect to internal or private address {ip} ({category}) was refused (follow_redirects=\"safe\")"
                 )
             } else {
-                "redirect to an internal or private address was refused (follow_redirects=\"safe\")"
-                    .to_owned()
+                format!(
+                    "redirect to {host} (resolved to {ip}, {category}) was refused as an internal or private address (follow_redirects=\"safe\")"
+                )
             };
             HttpError::new(ErrorKind::Blocked, message)
         };
-        // A literal address has nothing to re-resolve, so the check is final.
+        // A literal address has nothing to re-resolve, so the check is final
+        // even when a proxy is configured.
         if let Ok(address) = host.parse::<std::net::IpAddr>() {
-            if enforce && !allowed && is_internal_address(address) {
-                return Err(refusal());
+            if enforce && !allowed {
+                if let Some(category) = internal_address_category(address) {
+                    return Err(refusal(address, category, true));
+                }
             }
+            return Ok(());
+        }
+        // When routing through a proxy under `safe_redirects` (without
+        // `block_internal_destinations`), the proxy performs DNS resolution for
+        // non-literal hostnames; local DNS may return fake/reserved IPs (such
+        // as `198.18.0.0/15` under TUN/fake-IP proxies) or fail to resolve
+        // external names altogether.
+        if !policy && self.options.dns_over_https.is_none() && self.uses_proxy_for(url) {
             return Ok(());
         }
         let port = url.port_or_known_default().unwrap_or(443);
@@ -782,13 +876,12 @@ impl HttpClient {
             let message = format!("could not resolve {host}");
             return Err(HttpError::new(ErrorKind::Dns, message));
         }
-        if enforce
-            && !allowed
-            && addresses
-                .iter()
-                .any(|address| is_internal_address(address.ip()))
-        {
-            return Err(refusal());
+        if enforce && !allowed {
+            if let Some((ip, category)) = addresses.iter().find_map(|address| {
+                internal_address_category(address.ip()).map(|c| (address.ip(), c))
+            }) {
+                return Err(refusal(ip, category, false));
+            }
         }
         self.pins.pin(&host, &addresses);
         Ok(())
@@ -835,15 +928,7 @@ impl HttpClient {
             let next = current.join(location.trim()).map_err(|_| {
                 HttpError::new(ErrorKind::InvalidRequest, "invalid redirect Location")
             })?;
-            if !matches!(next.scheme(), "http" | "https")
-                || !next.username().is_empty()
-                || next.password().is_some()
-            {
-                return Err(HttpError::new(
-                    ErrorKind::Blocked,
-                    "redirect to a non-HTTP or credential-bearing URL was refused",
-                ));
-            }
+            validate_hop_url(&next, true)?;
             // Resolve the target once, apply the destination policy and pin the
             // checked addresses for this hop (D-023).
             self.check_hop(&next, true).await?;
@@ -878,18 +963,7 @@ impl HttpClient {
     ) -> Result<HttpResponse, HttpError> {
         let url = Url::parse(&request.url)
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
-        if url.scheme() != "http" && url.scheme() != "https" || url.host().is_none() {
-            return Err(HttpError::new(
-                ErrorKind::InvalidRequest,
-                "only HTTP and HTTPS URLs are accepted",
-            ));
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(HttpError::new(
-                ErrorKind::InvalidRequest,
-                "request URLs must not contain embedded credentials; use an explicit authorization header",
-            ));
-        }
+        validate_hop_url(&url, false)?;
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid HTTP method"))?;
         // Policy for servers reachable by other machines (D-014): resolve once,
@@ -1193,6 +1267,74 @@ fn emulation(profile: &str, headers: bool) -> Result<Emulation, HttpError> {
             format!("unsupported impersonate profile: {key}"),
         )),
     }
+}
+
+fn validate_hop_url(url: &Url, redirect: bool) -> Result<(), HttpError> {
+    let valid_scheme_and_host = matches!(url.scheme(), "http" | "https") && url.host().is_some();
+    let has_credentials = !url.username().is_empty() || url.password().is_some();
+    if redirect {
+        if !valid_scheme_and_host || has_credentials {
+            return Err(HttpError::new(
+                ErrorKind::Blocked,
+                "redirect to a non-HTTP or credential-bearing URL was refused",
+            ));
+        }
+        return Ok(());
+    }
+    if !valid_scheme_and_host {
+        return Err(HttpError::new(
+            ErrorKind::InvalidRequest,
+            "only HTTP and HTTPS URLs are accepted",
+        ));
+    }
+    if has_credentials {
+        return Err(HttpError::new(
+            ErrorKind::InvalidRequest,
+            "request URLs must not contain embedded credentials; use an explicit authorization header",
+        ));
+    }
+    Ok(())
+}
+
+fn matches_no_proxy_env(host: &str) -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return false;
+    }
+    let host = guard::normalize_host(host);
+    for entry in raw.split(',') {
+        let mut pattern = entry.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        if pattern == "*" {
+            return true;
+        }
+        if let Some(rest) = pattern.strip_prefix('[') {
+            if let Some((addr, _)) = rest.split_once(']') {
+                pattern = addr;
+            }
+        } else if pattern.matches(':').count() == 1 {
+            if let Some((name, _port)) = pattern.split_once(':') {
+                pattern = name;
+            }
+        }
+        let suffix = pattern.strip_prefix('.').unwrap_or(pattern);
+        let suffix = guard::normalize_host(suffix);
+        if suffix.is_empty() {
+            continue;
+        }
+        if host == suffix
+            || (host.len() > suffix.len()
+                && host.ends_with(&suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
