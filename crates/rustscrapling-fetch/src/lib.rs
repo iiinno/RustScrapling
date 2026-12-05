@@ -35,6 +35,7 @@ pub mod plugins;
 mod private_file;
 pub mod rate_limit;
 pub mod response;
+pub mod sticky_proxy;
 mod types;
 pub mod vault;
 pub mod waf;
@@ -63,7 +64,8 @@ pub use frameset::{
 };
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use learning::{
-    AlternateStats, LearnedExport, LearningStore, TierStats, WarmupPreference, WarmupStats,
+    AlternateStats, BanditRecommendation, LearnedExport, LearningStore, TierStats, Ucb1ArmScore,
+    WarmupPreference, WarmupStats,
 };
 pub use limitbreak::{
     ChallengeResolution, CompiledPlaybook, LimitBreakConfig, LimitBreakError, LimitBreakProfile,
@@ -84,6 +86,9 @@ pub use response::{
     ResponseError, ResponseInit, Selected, SimilarOptions,
 };
 pub use rustscrapling_http::IpFamily;
+pub use sticky_proxy::{
+    ProxyClass, StickyBindingInfo, StickyProxyRouter, DEFAULT_STICKY_TTL, STICKY_PROXIES_ENV,
+};
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{
     classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor,
@@ -168,7 +173,8 @@ impl Fetcher {
     /// Attach an opt-in LimitBreak runtime (D-060). When not called, the
     /// fetcher does zero playbook, proxy-rotator, or challenge-hook work.
     pub fn with_limitbreak(mut self, runtime: Arc<LimitBreakRuntime>) -> Self {
-        let needs_proxy_pool = !runtime.proxies().is_empty();
+        let needs_proxy_pool =
+            !runtime.proxies().is_empty() || runtime.sticky_router().is_configured();
         self.limitbreak = Some(runtime);
         if needs_proxy_pool {
             self.proxy_clients = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
