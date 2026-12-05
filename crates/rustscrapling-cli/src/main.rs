@@ -2,6 +2,7 @@
 //! Stage 2 adds the local selection commands: select, similar, relocate.
 //! Fetching commands arrive with the fetch crates in later stages.
 
+mod auth;
 mod browser_adapter;
 mod crawler;
 mod curl;
@@ -288,6 +289,11 @@ enum Command {
     Learning {
         #[command(subcommand)]
         action: LearningAction,
+    },
+    /// Manage dedicated auth browser profiles and explicit domain grants (#122).
+    Auth {
+        #[command(subcommand)]
+        action: auth::AuthAction,
     },
     /// Manage AEAD-encrypted local credentials and access audit logs (§5.3).
     Vault {
@@ -957,6 +963,7 @@ fn run() -> Result<(), String> {
                 Ok(())
             }
         },
+        Command::Auth { action } => auth::run(action),
         Command::Learning { action } => match action {
             LearningAction::Export { db, out } => {
                 let store = rustscrapling_fetch::LearningStore::open(&db)?;

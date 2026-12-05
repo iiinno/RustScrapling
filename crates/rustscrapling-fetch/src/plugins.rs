@@ -120,6 +120,9 @@ pub struct PlaybookSpec {
     /// Optional custom lazy-load scroll settings for this domain (#133).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll: Option<PlaybookScrollSpec>,
+    /// Optional authenticated acquisition hints and SSO selectors (#122 §3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<crate::auth::PlaybookAuthSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

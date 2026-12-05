@@ -248,6 +248,9 @@ pub struct FetchResponse {
     /// Dual-Path extraction (#67).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captured_json: Vec<rustscrapling_extract::CapturedJson>,
+    /// Cookie-value-free metadata emitted on authenticated fetches (#122 §4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<crate::auth::AuthMetadata>,
 }
 impl FetchResponse {
     /// Construct a [`FetchResponse`] with optional diagnostic/metadata fields
@@ -278,6 +281,7 @@ impl FetchResponse {
             tier_attempts: Vec::new(),
             fingerprint: None,
             captured_json: Vec::new(),
+            auth: None,
         }
     }
 
@@ -348,6 +352,11 @@ impl FetchResponse {
         self.captured_json = captured_json;
         self
     }
+
+    pub fn with_auth(mut self, auth: Option<crate::auth::AuthMetadata>) -> Self {
+        self.auth = auth;
+        self
+    }
     pub fn blocked(&self) -> bool {
         blocked_page(self.status, &self.body)
     }
@@ -416,6 +425,11 @@ pub enum FetchErrorKind {
     PdfImageOnly,
     UnsupportedContent,
     Plugin,
+    AuthRequired,
+    AuthConsentRequired,
+    AuthScope,
+    AuthBusy,
+    AuthStore,
 }
 impl FetchErrorKind {
     pub fn as_str(self) -> &'static str {
@@ -445,6 +459,11 @@ impl FetchErrorKind {
             Self::PdfImageOnly => "pdf_image_only",
             Self::UnsupportedContent => "unsupported_content",
             Self::Plugin => "plugin",
+            Self::AuthRequired => "auth_required",
+            Self::AuthConsentRequired => "auth_consent_required",
+            Self::AuthScope => "auth_scope",
+            Self::AuthBusy => "auth_busy",
+            Self::AuthStore => "auth_store",
         }
     }
 }

@@ -77,6 +77,21 @@ impl FetchBackend for FetcherBackend {
                     FetchErrorKind::Plugin => {
                         "Check the configured LimitBreak plugin or hook".into()
                     }
+                    FetchErrorKind::AuthRequired => {
+                        "Re-authenticate with `rustscrapling auth login` or `rustscrapling auth add <domain>`".into()
+                    }
+                    FetchErrorKind::AuthConsentRequired => {
+                        "Complete provider consent interactively or specify --account <email>".into()
+                    }
+                    FetchErrorKind::AuthScope => {
+                        "Grant the target domain explicitly with `rustscrapling auth add <domain>` (GET/HEAD only)".into()
+                    }
+                    FetchErrorKind::AuthBusy => {
+                        "Close the other process using this auth profile and retry".into()
+                    }
+                    FetchErrorKind::AuthStore => {
+                        "Check auth profile permissions (0700), grants.json (0600), and OS keyring".into()
+                    }
                     _ => "Inspect request parameters and retry".into(),
                 },
             }})

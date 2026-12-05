@@ -878,3 +878,20 @@ Plan.md の「判断済みの事項」は変えていない。ここには段階
 - 試験: `fetch` の単体試験で、`speed` だけが LimitBreak を要すること、標準の実行が調整を変えずに同梱の playbook を使うことを確かめる。`limitbreak_runtime.rs` で、標準の実行が利用者の playbook を読み、challenge hook を読まないことを確かめる。`limitbreak_cli.rs` で、既定の `auto` と MCP に playbook が効くこと、`--profile low-load` が単独で通り、`--profile speed` が単独では拒否されることを確かめる。
 - 互換影響: 既定の実行でも、docs.rs と github.com では playbook の `preferred_tier` とヘッダが効き、出力に `limitbreak.playbook` と `extracted` が入る。`RUSTSCRAPLING_PLUGIN_DIR` や `RUSTSCRAPLING_LIMITBREAK_DIR` に置いた playbook も既定で効くようになる。D-060 の「無効のときは挙動を変えない」は、LimitBreak 自体（`speed` と challenge hook）についての約束に狭める。
 - 戻し方: `LimitBreakConfig::from_flags_and_env` を D-060 の形（無効なら `None` を返す）に戻す。
+
+## D-063 認証付き取得（`auth` M1）の 4 つの既定方針（#122、2026-12-05、`feat/issue-122-auth-m1`）
+
+- 問題: ログインが必要なページを取得するために DevTools から Cookie を手作業で写す運用は手間が大きく漏洩リスクも高い。一方、認証付きブラウザの自動操作はプロンプトインジェクションによる権限外アクセス・意図しない更新操作・Cookie 値漏洩を防ぐ必要がある（#122 §8）。
+- 決定（#122 第 8 章の 4 項目をすべて推奨案で確定）:
+  1. **認証用ブラウザは Chrome for Testing に統一する**: バージョンと User-Agent を取得時と一致させ、利用者の普段の Chrome プロファイルには触れない。専用プロファイルは `$XDG_DATA_HOME/rustscrapling/auth/<session>/chrome/`（Unix `0700`、`/tmp` 拒否、symlink 拒否）に置く。`auth login` は `--remote-debugging-*`・`--headless`・自動操作スイッチを一切付けずに起動する。
+  2. **daemon の認証利用は既定で無効にする**: `RUSTSCRAPLING_AUTH_ENABLED=1` を明示したときだけ有効化する（`daemon_auth_enabled()`）。
+  3. **ドメイン許可は `auth add` の明示登録のみ**: SSO 経由で遷移できても自動許可しない。許可一覧は `grants.json`（`0600`、`private_file` による排他ロック＋原子的置換）に保存する。認証付き取得は `GET` / `HEAD` のみに限定し、provider（Google/Microsoft/Apple 等）の Cookie は HTTP 段へ絶対に持ち出さない。
+  4. **複数アカウント時は自動選択しない**: サインイン済みアカウントが 1 件のときのみ自動選択し、複数ある場合は `--account <email>` 未指定なら `auth_consent_required` で停止する。
+- 型と出力（M1 で先行導入）:
+  - `FetchErrorKind` に `auth_required` / `auth_consent_required` / `auth_scope` / `auth_busy` / `auth_store` の 5 種を追加。
+  - `FetchResponse::auth: Option<AuthMetadata>`（`session` / `domain` / `cookies_sent` / `refreshed` のみ、Cookie 値は非保持）。
+  - `PlaybookSpec::auth: Option<PlaybookAuthSpec>`（`login_url` / `sso` / `logged_in_check`）を追加。
+  - CLI に `rustscrapling auth <login|add|status|list|remove|logout>` を実装（`login --dry-run` 対応、`--password-store=basic` は `--allow-plain-store` 明示時のみ許可）。
+- 段階: M1 の基盤・CLI・安全ポリシー・型付きエラーを本変更で先行実装。M2（SSO ボタン自動押下・ヘッドレス再ログイン・daemon の認証 Chrome 管理）および M3（MCP `auth_status` / `auth_request`・elicitation）は後続 PR で進める。
+- 試験: `rustscrapling-fetch::auth::tests`（`0700`/`0600` 権限・GET/HEAD 制限・遷移スコープ・provider Cookie 除外・Cookie 値非出力・複数アカウント拒否・非 CDP 起動引数・プロファイル排他ロック `auth_busy`・ログイン壁 `auth_required`）および `crates/rustscrapling-cli/tests/auth_cli.rs`。
+- 戻し方: `auth` モジュールと `Command::Auth`、`FetchErrorKind::Auth*` を削除する（`grants.json` が無い通常実行への影響はゼロ）。

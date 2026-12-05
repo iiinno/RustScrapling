@@ -1194,6 +1194,7 @@ mod tests {
                 consent_selectors: Vec::new(),
                 expand_selectors: Vec::new(),
                 scroll: None,
+                auth: None,
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1207,6 +1208,7 @@ mod tests {
                 consent_selectors: Vec::new(),
                 expand_selectors: Vec::new(),
                 scroll: None,
+                auth: None,
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1220,6 +1222,7 @@ mod tests {
                 consent_selectors: Vec::new(),
                 expand_selectors: Vec::new(),
                 scroll: None,
+                auth: None,
             },
             PlaybookSpec {
                 contract_version: 1,
@@ -1233,6 +1236,7 @@ mod tests {
                 consent_selectors: Vec::new(),
                 expand_selectors: Vec::new(),
                 scroll: None,
+                auth: None,
             },
         ])
         .unwrap();
@@ -1296,6 +1300,7 @@ mod tests {
             consent_selectors: Vec::new(),
             expand_selectors: Vec::new(),
             scroll: None,
+            auth: None,
         };
         assert!(extract_playbook_selectors(&bad, html).is_err());
     }
