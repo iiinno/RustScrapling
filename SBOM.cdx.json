@@ -28,6 +28,23 @@
   },
   {
    "type": "library",
+   "name": "aes",
+   "version": "0.8.4",
+   "purl": "pkg:cargo/aes@0.8.4",
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "source",
+     "value": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ]
+  },
+  {
+   "type": "library",
    "name": "aho-corasick",
    "version": "1.1.5",
    "purl": "pkg:cargo/aho-corasick@1.1.5",
@@ -827,6 +844,23 @@
   },
   {
    "type": "library",
+   "name": "cipher",
+   "version": "0.4.4",
+   "purl": "pkg:cargo/cipher@0.4.4",
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "source",
+     "value": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ]
+  },
+  {
+   "type": "library",
    "name": "clang-sys",
    "version": "1.9.1",
    "purl": "pkg:cargo/clang-sys@1.9.1",
@@ -1581,6 +1615,23 @@
    "licenses": [
     {
      "expression": "Apache-2.0 OR MIT"
+    }
+   ],
+   "properties": [
+    {
+     "name": "source",
+     "value": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "filetime",
+   "version": "0.2.30",
+   "purl": "pkg:cargo/filetime@0.2.30",
+   "licenses": [
+    {
+     "expression": "MIT/Apache-2.0"
     }
    ],
    "properties": [
@@ -2476,6 +2527,23 @@
   },
   {
    "type": "library",
+   "name": "inout",
+   "version": "0.1.4",
+   "purl": "pkg:cargo/inout@0.1.4",
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "source",
+     "value": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ]
+  },
+  {
+   "type": "library",
    "name": "ipnet",
    "version": "2.12.2",
    "purl": "pkg:cargo/ipnet@2.12.2",
@@ -2952,6 +3020,23 @@
   },
   {
    "type": "library",
+   "name": "md-5",
+   "version": "0.10.6",
+   "purl": "pkg:cargo/md-5@0.10.6",
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "source",
+     "value": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ]
+  },
+  {
+   "type": "library",
    "name": "memchr",
    "version": "2.8.3",
    "purl": "pkg:cargo/memchr@2.8.3",
@@ -3378,8 +3463,8 @@
   {
    "type": "library",
    "name": "pin-project-lite",
-   "version": "0.2.17",
-   "purl": "pkg:cargo/pin-project-lite@0.2.17",
+   "version": "0.2.19",
+   "purl": "pkg:cargo/pin-project-lite@0.2.19",
    "licenses": [
     {
      "expression": "Apache-2.0 OR MIT"
@@ -4211,8 +4296,8 @@
   {
    "type": "library",
    "name": "rustscrapling-adaptive",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-adaptive@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-adaptive@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4228,8 +4313,8 @@
   {
    "type": "library",
    "name": "rustscrapling-browser",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-browser@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-browser@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4245,8 +4330,8 @@
   {
    "type": "application",
    "name": "rustscrapling-cli",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-cli@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-cli@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4262,8 +4347,8 @@
   {
    "type": "library",
    "name": "rustscrapling-daemon",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-daemon@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-daemon@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4279,8 +4364,8 @@
   {
    "type": "library",
    "name": "rustscrapling-dom",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-dom@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-dom@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4296,8 +4381,8 @@
   {
    "type": "library",
    "name": "rustscrapling-extract",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-extract@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-extract@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4313,8 +4398,8 @@
   {
    "type": "library",
    "name": "rustscrapling-fetch",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-fetch@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-fetch@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4330,8 +4415,8 @@
   {
    "type": "library",
    "name": "rustscrapling-http",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-http@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-http@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4347,8 +4432,8 @@
   {
    "type": "library",
    "name": "rustscrapling-mcp",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-mcp@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-mcp@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4364,8 +4449,8 @@
   {
    "type": "library",
    "name": "rustscrapling-select",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-select@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-select@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4381,8 +4466,8 @@
   {
    "type": "library",
    "name": "rustscrapling-spider",
-   "version": "0.1.0",
-   "purl": "pkg:cargo/rustscrapling-spider@0.1.0",
+   "version": "0.1.1",
+   "purl": "pkg:cargo/rustscrapling-spider@0.1.1",
    "licenses": [
     {
      "expression": "BSD-3-Clause"
@@ -4704,8 +4789,8 @@
   {
    "type": "library",
    "name": "sha2",
-   "version": "0.11.2",
-   "purl": "pkg:cargo/sha2@0.11.2",
+   "version": "0.11.3",
+   "purl": "pkg:cargo/sha2@0.11.3",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -5097,6 +5182,23 @@
    "name": "system-configuration-sys",
    "version": "0.6.0",
    "purl": "pkg:cargo/system-configuration-sys@0.6.0",
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "properties": [
+    {
+     "name": "source",
+     "value": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+   ]
+  },
+  {
+   "type": "library",
+   "name": "tar",
+   "version": "0.4.46",
+   "purl": "pkg:cargo/tar@0.4.46",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"

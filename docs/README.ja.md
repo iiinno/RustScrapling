@@ -32,44 +32,50 @@ RustScrapling は、リサーチ用のエージェント向けに作った、Rus
 
 ## 導入
 
-リリースのバイナリを入れる方法(推奨)と、ソースからビルドする方法があります。どちらの場合も、`rustscrapling install obscura` で既定のブラウザを入れます。
+最新リリース: **[v0.1.1](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.1)**
 
-### リリースのバイナリ: Linux x86_64(推奨)
-
-**まだリリースを公開していません。次の手順は v0.1.0 の公開後に使えます。** それまではソースからビルドしてください。
+### Linux / macOS（1 行インストーラ・推奨）
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh
 ```
 
-[scripts/install.sh](../scripts/install.sh) は、最新の GitHub Release からアーカイブを落とし、`SHA256SUMS` と照合し、そのマシンでバイナリが動くことを確かめてから `~/.local/bin` に置き、`rustscrapling install obscura` を実行します。`sudo` は使いません。版は `RUSTSCRAPLING_VERSION=v0.1.0`、置き場所は `RUSTSCRAPLING_INSTALL_DIR` で変えられます。
+用途に応じたオプション（`sudo` 不要）:
 
-Linux 版は Ubuntu 24.04 でビルドします。glibc 2.39 以上と `libxml2.so.2` が必要です(ないときは `sudo apt-get install libxml2`)。Debian 12(glibc が古い)と、`libxml2.so.16` しか配っていないディストリビューション(例: `libxml2-legacy` を入れていない Arch Linux)では動かないので、ソースからビルドしてください。macOS と ARM の Linux 向けのバイナリはありません。
+```sh
+# HTTP / PDF / MCP のみ利用する場合（Obscura 約 75 MB をスキップ）
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh -s -- --no-browser
 
-### リリースのバイナリ: Windows x86_64
+# Obscura（既定）と Chrome for Testing（Cloudflare 用）をまとめて導入
+curl -fsSL https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.sh | sh -s -- --with-chrome
+```
 
-**まだリリースを公開していません。次の手順は v0.1.0 の公開後に使えます。** PowerShell で実行します。
+[scripts/install.sh](../scripts/install.sh) は `SHA256SUMS` の検証と実行チェックを行い、`~/.local/bin/rustscrapling` へ配置します。環境変数 `RUSTSCRAPLING_VERSION=v0.1.1`（版指定）、`RUSTSCRAPLING_INSTALL_DIR`（配置先）、`RUSTSCRAPLING_SKIP_BROWSER=1`（ブラウザ省略）、`RUSTSCRAPLING_WITH_CHROME=1`（Chrome 同時導入）に対応しています。
+
+`main` のリリースワークフローでは、Linux（`x86_64`: Ubuntu 22.04 / glibc 2.35+、`aarch64`）および macOS Apple Silicon（`arm64`）のバイナリで `libxml2` 2.14.6 を静的リンク（`scripts/build_static_libxml2.sh`）するため、実行時の `libxml2.so` / `libicu` 依存はありません。なお公開済みの `v0.1.1` は `Linux x86_64`（Ubuntu 24.04 glibc 2.39 + `libxml2.so.2`）と `Windows x86_64` の配布で、静的リンク版・Linux `arm64`・macOS `arm64` は次回タグから同梱されます。
+
+### Windows x86_64（PowerShell）
 
 ```powershell
 irm https://raw.githubusercontent.com/iiinno/RustScrapling/main/scripts/install.ps1 | iex
 ```
 
-[scripts/install.ps1](../scripts/install.ps1) は同じ確認をしたうえで、`rustscrapling.exe` を `%LOCALAPPDATA%\rustscrapling\bin` に置き、`rustscrapling install obscura` を実行します。管理者権限は要りません。`PATH` は書き換えず、追加するためのコマンドを表示します。実行には Microsoft Visual C++ 2015-2022 の x64 ランタイムが必要です(多くの Windows には入っています)。
-
-Windows で自分でビルドするときは、vcpkg で `libxml2:x64-windows-static-md` を入れ、NASM と CMake を用意し、`VCPKG_ROOT` と `VCPKGRS_TRIPLET=x64-windows-static-md` を設定します。手順は [.github/workflows/windows-build.yml](../.github/workflows/windows-build.yml) と同じです。主に試験しているのは Linux です。Windows では CI が CLI をビルドし、Obscura を入れて localhost のページを描画します。
+[scripts/install.ps1](../scripts/install.ps1) は `SHA256SUMS` を検証して `%LOCALAPPDATA%\rustscrapling\bin\rustscrapling.exe` に配置し、管理者権限なしで Obscura まで導入します（`RUSTSCRAPLING_SKIP_BROWSER=1` で省略、`RUSTSCRAPLING_WITH_CHROME=1` で Chrome も同時導入）。
 
 ### ソースからビルドする
 
-Ubuntu 24.04 と Debian 12 での手順は、英語版 [README.md](../README.md) の「Install」にあります。CI がその手順をそのまま実行して確かめます。
+Ubuntu 24.04 / Debian 12 での手順は英語版 [README.md](../README.md) の「Install」を参照してください。`sh scripts/build_static_libxml2.sh` を併用すると `libxml2.so` なしの単一バイナリをローカルでもビルドできます。
 
-### ブラウザ
+### ブラウザ導入と診断
 
 ```sh
-rustscrapling install obscura   # Obscura 0.2.7(既定のブラウザ)
-rustscrapling install           # Chrome for Testing(Cloudflare の challenge 用)
+rustscrapling install obscura   # Obscura 0.2.8（既定のブラウザ）
+rustscrapling install chrome    # Chrome for Testing（Cloudflare 用）
+rustscrapling install all       # Obscura と Chrome for Testing を一括導入
+rustscrapling doctor            # ブラウザ・共有ライブラリ・sandbox の状態を確認
 ```
 
-どちらも固定した版を落とし、サイズと SHA-256 を確かめて、利用者ごとのディレクトリに展開します。場所は `RUSTSCRAPLING_BROWSERS_PATH` で指定でき、指定がなければ Linux は `~/.local/share/rustscrapling/browsers`、macOS は `~/Library/Application Support/rustscrapling/browsers`、Windows は `%LOCALAPPDATA%\rustscrapling\browsers` です。Obscura は別のプロジェクトなので、再配布するときはそのライセンスを確認してください。
+どちらも固定版のアーカイブをダウンロードし、サイズと SHA-256 を検証して利用者ごとのディレクトリ（`RUSTSCRAPLING_BROWSERS_PATH`、既定は Linux `~/.local/share/rustscrapling/browsers`、macOS `~/Library/Application Support/rustscrapling/browsers`、Windows `%LOCALAPPDATA%\rustscrapling\browsers`）へ展開します。Obscura は別ライセンスのプロジェクトです。
 
 使うブラウザは次の順で決まります。
 
