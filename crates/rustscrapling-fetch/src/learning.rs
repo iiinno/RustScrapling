@@ -1783,6 +1783,7 @@ mod tests {
             degraded: None,
             attempt_metadata: crate::AttemptMetadata::default(),
             tier_attempts: Vec::new(),
+            fingerprint: None,
         };
         let preserved_ok = fetcher
             .observe_fetch_result(

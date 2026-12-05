@@ -51,6 +51,7 @@ impl BrowserBackend for MockBrowser {
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                 tier_attempts: Vec::new(),
+                fingerprint: None,
             })
         })
     }

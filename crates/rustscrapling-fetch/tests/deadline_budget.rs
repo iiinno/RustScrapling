@@ -101,6 +101,7 @@ impl BrowserBackend for RecordingBrowser {
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                     tier_attempts: Vec::new(),
+                    fingerprint: None,
                 }),
                 Err(err) => Err(err.clone()),
             }

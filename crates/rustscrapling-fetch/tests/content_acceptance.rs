@@ -148,6 +148,7 @@ impl BrowserBackend for Browser {
                 degraded: None,
                 attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                 tier_attempts: Vec::new(),
+                fingerprint: None,
             })
         })
     }
@@ -342,6 +343,7 @@ async fn output_text_keeps_the_upstream_replacement_default() {
         degraded: None,
         attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
         tier_attempts: Vec::new(),
+        fingerprint: None,
     };
     assert!(!response.success());
     let (text, _) = response.text();

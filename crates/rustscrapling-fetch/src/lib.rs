@@ -31,6 +31,7 @@ use url::Url;
 pub type BrowserFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
 
+pub mod fingerprint;
 pub mod frameset;
 pub mod handoff;
 pub mod learning;
@@ -46,6 +47,10 @@ pub mod waf;
 mod warmup;
 
 pub use clearance::Clearance;
+pub use fingerprint::{
+    FingerprintMetadata, FingerprintOverrides, FingerprintProfile, OfflineGeoIp, OsEnvironment,
+    ResolvedGeoIp, GEOIP_DB_ENV,
+};
 pub use frameset::{
     extract_same_origin_frame_urls, fetch_frameset_html, FrameSummary, FramesetResult, MAX_FRAMES,
     MAX_FRAME_DEPTH,
@@ -294,6 +299,9 @@ pub struct FetchResponse {
     /// Ordered trace of tier attempts made to produce this response (#147).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tier_attempts: Vec<TierAttemptTrace>,
+    /// Resolved geo-locale fingerprint metadata applied to this fetch (#137).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<FingerprintMetadata>,
 }
 impl FetchResponse {
     pub fn blocked(&self) -> bool {
@@ -344,6 +352,7 @@ impl From<HttpResponse> for FetchResponse {
                 rate_limit_wait_ms: 0,
             },
             tier_attempts: Vec::new(),
+            fingerprint: None,
         }
     }
 }
@@ -514,6 +523,9 @@ pub struct FetchOptions {
     /// Overall deadline budget for a single `fetch` call (#147). When `None`,
     /// defaults to `request_budget` or the underlying `HttpClient`'s configured timeout.
     pub timeout: Option<Duration>,
+    /// Optional resolved geo-locale fingerprint applied to HTTP requests and
+    /// attached to [`FetchResponse::fingerprint`] (#137).
+    pub fingerprint: Option<FingerprintProfile>,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -526,6 +538,7 @@ impl Default for FetchOptions {
             max_rate_limit_retries: 3,
             aimd: AimdConfig::default(),
             timeout: None,
+            fingerprint: None,
         }
     }
 }
@@ -617,6 +630,29 @@ impl Fetcher {
     }
     pub fn limitbreak(&self) -> Option<&Arc<LimitBreakRuntime>> {
         self.limitbreak.as_ref()
+    }
+    /// Attach an explicit resolved geo-locale fingerprint profile (#137).
+    pub fn with_fingerprint(mut self, profile: FingerprintProfile) -> Self {
+        self.options.fingerprint = Some(profile);
+        self
+    }
+    /// Return the configured fingerprint profile, if any.
+    pub fn fingerprint(&self) -> Option<&FingerprintProfile> {
+        self.options.fingerprint.as_ref()
+    }
+    /// Resolve the effective fingerprint profile for this fetcher's current HTTP
+    /// transport (configured profile if set, otherwise derived from proxy/OS).
+    fn effective_fingerprint(&self) -> FingerprintProfile {
+        if let Some(profile) = &self.options.fingerprint {
+            return profile.clone();
+        }
+        let opts = self.http.options();
+        let proxy = if opts.direct {
+            None
+        } else {
+            opts.proxy.as_deref()
+        };
+        FingerprintProfile::resolve(proxy, &FingerprintOverrides::default())
     }
     /// Attach a SQLite database for persistent tier learning (§4.3).
     /// Fails when the database cannot be opened or read.
@@ -924,24 +960,28 @@ impl Fetcher {
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
         let host = domain(&request.url)?;
+        let fingerprint = self.effective_fingerprint();
+        fingerprint.apply_to_http_request(&mut request);
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
-
         // Learned-first alternate shortcut: when a host has a proven alternate,
         // try it directly before spending time on the primary URL (Issue #132).
         let mut tried_alternate: Option<String> = None;
         if request.method == "GET" && request.body.is_none() {
             if let Some(learned_id) = self.learned_alternate(&request.url).await {
-                if let Some(resp) = self
+                if let Some(mut resp) = self
                     .try_learned_alternate(&request, &host, &learned_id)
                     .await
                 {
+                    if resp.fingerprint.is_none() {
+                        resp.fingerprint = Some(fingerprint.metadata());
+                    }
                     return Ok(resp);
                 }
                 tried_alternate = Some(learned_id);
             }
         }
 
-        if tier != FetchTier::Auto {
+        let mut response = if tier != FetchTier::Auto {
             let budget = self.overall_budget();
             let deadline = tokio::time::Instant::now() + budget;
             let outcome = match tokio::time::timeout_at(deadline, async {
@@ -957,19 +997,23 @@ impl Fetcher {
                 Ok(result) => result,
                 Err(_) => Err(overall_timeout_error(budget)),
             };
-            return self
-                .maybe_fallback_alternates(&request, &host, outcome, tried_alternate.as_deref())
-                .await;
-        }
-        let start = match playbook_tier {
-            Some(preferred) if preferred != FetchTier::Auto => preferred,
-            _ => self
-                .learned_tier(&request.url)
-                .await
-                .unwrap_or(FetchTier::Http),
+            self.maybe_fallback_alternates(&request, &host, outcome, tried_alternate.as_deref())
+                .await?
+        } else {
+            let start = match playbook_tier {
+                Some(preferred) if preferred != FetchTier::Auto => preferred,
+                _ => self
+                    .learned_tier(&request.url)
+                    .await
+                    .unwrap_or(FetchTier::Http),
+            };
+            self.fetch_auto_internal(request, start, false, tried_alternate.as_deref())
+                .await?
         };
-        self.fetch_auto_internal(request, start, false, tried_alternate.as_deref())
-            .await
+        if response.fingerprint.is_none() {
+            response.fingerprint = Some(fingerprint.metadata());
+        }
+        Ok(response)
     }
 
     /// The automatic ladder from `start` rather than from the tier this
@@ -984,21 +1028,31 @@ impl Fetcher {
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
         }
+        let fingerprint = self.effective_fingerprint();
+        fingerprint.apply_to_http_request(&mut request);
         let _ = self.apply_limitbreak_playbook(&host, &mut request);
         let mut tried_alternate: Option<String> = None;
         if request.method == "GET" && request.body.is_none() {
             if let Some(learned_id) = self.learned_alternate(&request.url).await {
-                if let Some(resp) = self
+                if let Some(mut resp) = self
                     .try_learned_alternate(&request, &host, &learned_id)
                     .await
                 {
+                    if resp.fingerprint.is_none() {
+                        resp.fingerprint = Some(fingerprint.metadata());
+                    }
                     return Ok(resp);
                 }
                 tried_alternate = Some(learned_id);
             }
         }
-        self.fetch_auto_internal(request, start, false, tried_alternate.as_deref())
-            .await
+        let mut response = self
+            .fetch_auto_internal(request, start, false, tried_alternate.as_deref())
+            .await?;
+        if response.fingerprint.is_none() {
+            response.fingerprint = Some(fingerprint.metadata());
+        }
+        Ok(response)
     }
 
     /// Match a playbook for alternate resolution: LimitBreak playbooks take
@@ -1760,6 +1814,7 @@ impl Fetcher {
                 degraded: None,
                 attempt_metadata: response.attempt_metadata,
                 tier_attempts: Vec::new(),
+                fingerprint: None,
             }));
         }
         Ok(None)
@@ -3329,6 +3384,7 @@ mod tests {
                     degraded: None,
                     attempt_metadata: AttemptMetadata::default(),
                     tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             })
         }
@@ -3368,6 +3424,7 @@ mod tests {
                     degraded: None,
                     attempt_metadata: AttemptMetadata::default(),
                     tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             })
         }
@@ -3415,6 +3472,7 @@ mod tests {
             degraded: None,
             attempt_metadata: AttemptMetadata::default(),
             tier_attempts: Vec::new(),
+            fingerprint: None,
         };
         assert_eq!(
             content_defect(
@@ -3447,6 +3505,7 @@ mod tests {
             degraded: None,
             attempt_metadata: AttemptMetadata::default(),
             tier_attempts: Vec::new(),
+            fingerprint: None,
         };
         assert!(response.success());
     }
@@ -3829,6 +3888,7 @@ mod tests {
                     degraded: None,
                     attempt_metadata: AttemptMetadata::default(),
                     tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             })
         }

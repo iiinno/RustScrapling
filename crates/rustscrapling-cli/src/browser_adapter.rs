@@ -183,6 +183,36 @@ impl BrowserLane {
         pre_extract: PreExtractOptions,
         limitbreak: Option<Arc<LimitBreakRuntime>>,
     ) -> Option<Arc<Self>> {
+        Self::open_with_full_options(
+            chrome_path,
+            obscura_path,
+            endpoint,
+            proxy,
+            init_script,
+            wait,
+            chrome_no_sandbox,
+            pre_extract,
+            limitbreak,
+            None,
+            false,
+        )
+    }
+
+    /// [`Self::open_with_options`] with an aligned geo-locale fingerprint profile (#137).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_full_options(
+        chrome_path: Option<PathBuf>,
+        obscura_path: Option<PathBuf>,
+        endpoint: Option<String>,
+        proxy: Option<String>,
+        init_script: Option<InitScript>,
+        wait: PageWait,
+        chrome_no_sandbox: bool,
+        pre_extract: PreExtractOptions,
+        limitbreak: Option<Arc<LimitBreakRuntime>>,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
+    ) -> Option<Arc<Self>> {
         let lane = lane_sources(chrome_path, obscura_path, endpoint)?;
         let primary = CdpBackend::with_source_options(
             lane.primary.clone(),
@@ -192,6 +222,8 @@ impl BrowserLane {
             chrome_no_sandbox,
             pre_extract.clone(),
             limitbreak.clone(),
+            fingerprint.clone(),
+            explicit_timezone,
         );
         let mut launched = vec![Arc::clone(&primary)];
         let backend: Arc<dyn BrowserBackend> = match lane.fallback {
@@ -204,6 +236,8 @@ impl BrowserLane {
                     chrome_no_sandbox,
                     pre_extract,
                     limitbreak,
+                    fingerprint,
+                    explicit_timezone,
                 );
                 launched.push(Arc::clone(&fallback));
                 BrowserLadder::with_fallback(
@@ -318,6 +352,12 @@ pub struct CdpBackend {
     pre_extract: PreExtractOptions,
     /// Optional LimitBreak runtime for per-URL playbook consent/expand/scroll selectors (#133).
     limitbreak: Option<Arc<LimitBreakRuntime>>,
+    /// Resolved geo-locale fingerprint aligned with the HTTP tier (#137).
+    fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+    /// True when the caller explicitly requested `--timezone` (so engines that
+    /// cannot honour `Emulation.setTimezoneOverride`, like Obscura v0.2.7,
+    /// report the error honestly rather than silently skipping it).
+    explicit_timezone: bool,
     /// Headless browsers, each with its own process, guard and serialized
     /// default page; requests run in parallel across them (#41). They are
     /// launched only when that many requests overlap.
@@ -408,6 +448,8 @@ impl CdpBackend {
         chrome_no_sandbox: bool,
         pre_extract: PreExtractOptions,
         limitbreak: Option<Arc<LimitBreakRuntime>>,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
     ) -> Arc<Self> {
         Self::with_pool_options(
             source,
@@ -418,6 +460,8 @@ impl CdpBackend {
             chrome_no_sandbox,
             pre_extract,
             limitbreak,
+            fingerprint,
+            explicit_timezone,
         )
     }
 
@@ -427,6 +471,8 @@ impl CdpBackend {
         proxy: Option<String>,
         init_script: Option<InitScript>,
         wait: PageWait,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
         size: usize,
     ) -> Arc<Self> {
         Self::with_pool_options(
@@ -438,6 +484,8 @@ impl CdpBackend {
             false,
             PreExtractOptions::default(),
             None,
+            fingerprint,
+            explicit_timezone,
         )
     }
 
@@ -451,6 +499,8 @@ impl CdpBackend {
         chrome_no_sandbox: bool,
         pre_extract: PreExtractOptions,
         limitbreak: Option<Arc<LimitBreakRuntime>>,
+        fingerprint: Option<rustscrapling_fetch::FingerprintProfile>,
+        explicit_timezone: bool,
     ) -> Arc<Self> {
         let idle_ms = idle_timeout_ms_for(&source);
         Arc::new(Self {
@@ -462,6 +512,8 @@ impl CdpBackend {
             chrome_no_sandbox,
             pre_extract,
             limitbreak,
+            fingerprint,
+            explicit_timezone,
             headless: (0..size)
                 .map(|_| Mutex::new(BrowserSlot::empty()))
                 .collect(),
@@ -940,10 +992,42 @@ impl CdpBackend {
     ) -> BrowserGetOptions {
         let settings = match self.source {
             BrowserSource::Endpoint(_) => None,
-            BrowserSource::Obscura(_) | BrowserSource::Chrome(_) => {
+            BrowserSource::Obscura(_) => {
+                let (locale, accept_language, timezone_id) = match &self.fingerprint {
+                    Some(fp) => (
+                        Some(fp.locale.clone()),
+                        Some(fp.accept_language.clone()),
+                        // Obscura v0.2.7 ignores Emulation.setTimezoneOverride;
+                        // only forward timezone_id when explicitly requested so
+                        // auto-derived timezones do not fail Obscura launches.
+                        self.explicit_timezone.then(|| fp.timezone.clone()),
+                    ),
+                    None => (None, None, None),
+                };
                 Some(rustscrapling_browser::PageSettings {
                     headless: !headed,
                     viewport: Some((1920, 1080)),
+                    locale,
+                    timezone_id,
+                    accept_language,
+                    ..Default::default()
+                })
+            }
+            BrowserSource::Chrome(_) => {
+                let (locale, accept_language, timezone_id) = match &self.fingerprint {
+                    Some(fp) => (
+                        Some(fp.locale.clone()),
+                        Some(fp.accept_language.clone()),
+                        Some(fp.timezone.clone()),
+                    ),
+                    None => (None, None, None),
+                };
+                Some(rustscrapling_browser::PageSettings {
+                    headless: !headed,
+                    viewport: Some((1920, 1080)),
+                    locale,
+                    timezone_id,
+                    accept_language,
                     ..Default::default()
                 })
             }
@@ -1147,6 +1231,7 @@ impl CdpBackend {
             degraded: None,
             attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
             tier_attempts: Vec::new(),
+            fingerprint: self.fingerprint.as_ref().map(|fp| fp.metadata()),
             status,
             final_url: response.final_url,
             headers: headers_vec,
@@ -1522,6 +1607,8 @@ mod tests {
                 None,
                 None,
                 PageWait::default(),
+                None,
+                false,
                 size,
             );
             let fetches: Vec<_> = (0..3)
@@ -1574,6 +1661,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         let pid = || async {
@@ -1629,6 +1718,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             2,
         );
         backend.warm_up_chrome();
@@ -1775,6 +1866,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         backend
@@ -1983,6 +2076,7 @@ mod tests {
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                     tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             })
         }
@@ -2011,6 +2105,7 @@ mod tests {
                     degraded: None,
                     attempt_metadata: rustscrapling_fetch::AttemptMetadata::default(),
                     tier_attempts: Vec::new(),
+                    fingerprint: None,
                 })
             })
         }
@@ -2027,6 +2122,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         let err = primary
@@ -2048,6 +2145,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         let cf_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2110,6 +2209,8 @@ mod tests {
             None,
             None,
             PageWait::default(),
+            None,
+            false,
             1,
         );
         let opts = backend.get_options(false, std::time::Duration::from_secs(120));

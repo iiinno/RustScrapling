@@ -53,11 +53,11 @@ pub use sandbox::{
 };
 pub use settings::{
     fingerprint_for, host_matches_domain, is_tracker_url, is_waf_challenge_url,
-    merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings, SmartResourceFilter,
-    DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
-    PLAYWRIGHT_SWITCHES, TRACKER_BLOCKLIST_HOSTS, TRACKER_BLOCKLIST_HOST_PATHS,
-    UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT, WAF_ALLOWLIST_HOSTS, WAF_ALLOWLIST_HOST_PATHS,
-    WAF_ALLOWLIST_PATH_PREFIXES,
+    merge_feature_switches, navigator_languages_for_accept_language, upstream_launch_args,
+    Fingerprint, PageSettings, SmartResourceFilter, DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG,
+    FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES, PLAYWRIGHT_SWITCHES, TRACKER_BLOCKLIST_HOSTS,
+    TRACKER_BLOCKLIST_HOST_PATHS, UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT, WAF_ALLOWLIST_HOSTS,
+    WAF_ALLOWLIST_HOST_PATHS, WAF_ALLOWLIST_PATH_PREFIXES,
 };
 pub use state::{
     canonical_origin, parse_state, read_state_file, validate_state, write_state_file,
