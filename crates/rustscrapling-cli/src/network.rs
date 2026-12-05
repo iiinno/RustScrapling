@@ -15,7 +15,8 @@ use rustscrapling_daemon::{
     FetchTier as DaemonTier,
 };
 use rustscrapling_extract::{
-    extract, extract_pdf_page, is_pdf, BinaryInfo, ExtractOptions, ExtractedPage, PdfExtractOptions,
+    extract, extract_pdf_page, is_pdf, BinaryInfo, ExtractOptions, ExtractedPage, PdfError,
+    PdfExtractOptions,
 };
 use rustscrapling_fetch::{
     is_interstitial, ContentInput, DecodedContent, FetchError, FetchErrorKind,
@@ -780,13 +781,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
                     content_language: None,
                 },
             )
-            .map_err(|e| {
-                error(
-                    "unsupported_content",
-                    &e.to_string(),
-                    "Inspect the input PDF",
-                )
-            })?
+            .map_err(pdf_cli_error)?
         } else {
             let (html, _) = rustscrapling_http::decode_body_owned(&[], raw, "");
             extract(
@@ -812,13 +807,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
                     content_language: None,
                 },
             )
-            .map_err(|e| {
-                error(
-                    "unsupported_content",
-                    &e.to_string(),
-                    "Inspect the input PDF",
-                )
-            })?
+            .map_err(pdf_cli_error)?
         } else {
             let (html, _) = rustscrapling_http::decode_body_owned(&[], raw, target);
             extract(
@@ -847,6 +836,33 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "truncated": false,
     });
     emit_output(document, options, Some(&parsed), None)
+}
+
+fn pdf_cli_error(err: PdfError) -> String {
+    match err {
+        PdfError::Encrypted => error(
+            FetchErrorKind::PdfEncrypted.as_str(),
+            "PDF is encrypted and cannot be extracted without decryption",
+            "Provide an unencrypted PDF or download the raw bytes directly",
+        ),
+        PdfError::ImageOnly { page_count } => error(
+            FetchErrorKind::PdfImageOnly.as_str(),
+            &format!(
+                "PDF contains no extractable text ({page_count} page(s); likely scanned or image-only)"
+            ),
+            "Run OCR on the PDF or inspect the source document",
+        ),
+        PdfError::TooLarge { size, max_bytes } => error(
+            FetchErrorKind::BodyTooLarge.as_str(),
+            &format!("PDF size ({size} bytes) exceeds extraction limit ({max_bytes} bytes)"),
+            "Increase the PDF size cap or inspect the raw file directly",
+        ),
+        PdfError::Invalid(reason) => error(
+            FetchErrorKind::UnsupportedContent.as_str(),
+            &format!("PDF extraction failed: {reason}"),
+            "Verify the PDF is valid or inspect the input file",
+        ),
+    }
 }
 
 fn response_document(

@@ -188,3 +188,25 @@ fn headings_are_trimmed_to_the_same_budget_as_content() {
     assert!(serialized <= 250, "{serialized}");
     assert_eq!(doc["truncated"], true);
 }
+
+#[test]
+fn md_pdf_errors_use_typed_kinds_matching_get() {
+    // Regression for #223: `md` must map `PdfError` variants to the same typed
+    // CLI error kinds as `get` instead of collapsing them to `unsupported_content`.
+    let cases = [
+        (PdfError::Encrypted, "pdf_encrypted"),
+        (PdfError::ImageOnly { page_count: 3 }, "pdf_image_only"),
+        (
+            PdfError::TooLarge {
+                size: 40_000_000,
+                max_bytes: 33_554_432,
+            },
+            "output_too_large",
+        ),
+        (PdfError::Invalid("truncated".into()), "unsupported_content"),
+    ];
+    for (err, expected_kind) in cases {
+        let json: Value = serde_json::from_str(&pdf_cli_error(err)).unwrap();
+        assert_eq!(json["error"]["kind"], expected_kind);
+    }
+}
