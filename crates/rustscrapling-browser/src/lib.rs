@@ -46,9 +46,12 @@ pub use sandbox::{
     CHROME_SANDBOX_DISABLED_WARNING, CHROME_SANDBOX_HINT,
 };
 pub use settings::{
-    fingerprint_for, merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings,
+    fingerprint_for, host_matches_domain, is_tracker_url, is_waf_challenge_url,
+    merge_feature_switches, upstream_launch_args, Fingerprint, PageSettings, SmartResourceFilter,
     DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES,
-    PLAYWRIGHT_SWITCHES, UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT,
+    PLAYWRIGHT_SWITCHES, TRACKER_BLOCKLIST_HOSTS, TRACKER_BLOCKLIST_HOST_PATHS,
+    UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT, WAF_ALLOWLIST_HOSTS, WAF_ALLOWLIST_HOST_PATHS,
+    WAF_ALLOWLIST_PATH_PREFIXES,
 };
 pub use state::{
     canonical_origin, parse_state, read_state_file, validate_state, write_state_file,
@@ -201,6 +204,9 @@ pub struct BrowserGetOptions {
     /// What to wait for after the load (and after a Cloudflare solve) before
     /// the page is read: upstream `network_idle`, `wait` and `wait_selector`.
     pub wait: PageWait,
+    /// Opt-in WAF-safe resource and tracker filter for this navigation.
+    /// Defaults to disabled to preserve upstream parity.
+    pub resource_filter: SmartResourceFilter,
 }
 
 /// Upstream's post-load waits, applied on the page that was navigated.
@@ -246,6 +252,7 @@ impl Default for BrowserGetOptions {
             referrer: None,
             max_recorded_requests: UPSTREAM_MAX_RECORDED_REQUESTS,
             wait: PageWait::default(),
+            resource_filter: SmartResourceFilter::default(),
         }
     }
 }
@@ -1072,6 +1079,21 @@ impl BrowserClient {
         if options.capture_network && !tab.network_enabled {
             tab.raw("Network.enable", json!({})).await?;
         }
+        let effective_filter = SmartResourceFilter {
+            disable_resources: options.resource_filter.disable_resources
+                || options
+                    .settings
+                    .as_ref()
+                    .is_some_and(|s| s.resource_filter.disable_resources),
+            block_trackers: options.resource_filter.block_trackers
+                || options
+                    .settings
+                    .as_ref()
+                    .is_some_and(|s| s.resource_filter.block_trackers),
+        };
+        if tab.resource_filter() != effective_filter {
+            tab.set_resource_filter(effective_filter).await?;
+        }
         tab.set_max_recorded_requests(options.max_recorded_requests)
             .await?;
         tab.navigate_with_options(
@@ -1792,7 +1814,7 @@ impl BrowserPage {
         let (block, auth, local, was_enabled) = {
             let state = self.monitor.lock();
             (
-                state.block_paused_requests,
+                state.resource_filter.is_active(),
                 state.proxy_auth.is_some(),
                 state.local_documents,
                 state.fetch_enabled,
