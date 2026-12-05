@@ -6,16 +6,20 @@
 use encoding_rs::Encoding;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error as StdError;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
-use wreq::header::{HeaderMap, HeaderName, HeaderValue};
+use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
 use wreq::redirect::Policy;
-use wreq::{Client, Method, Proxy};
+use wreq::tls::AlpnProtocol;
+use wreq::{Client, IntoEmulation, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
 mod doh;
@@ -60,6 +64,10 @@ pub enum ErrorKind {
     Timeout,
     Dns,
     Tls,
+    TlsHandshake,
+    ConnectionRefused,
+    ConnectionReset,
+    UnexpectedEof,
     Proxy,
     HttpStatus,
     Blocked,
@@ -75,6 +83,10 @@ impl ErrorKind {
             Self::Timeout => "timeout",
             Self::Dns => "dns",
             Self::Tls => "tls",
+            Self::TlsHandshake => "tls_handshake",
+            Self::ConnectionRefused => "connection_refused",
+            Self::ConnectionReset => "connection_reset",
+            Self::UnexpectedEof => "unexpected_eof",
             Self::Proxy => "proxy",
             Self::HttpStatus => "http_status",
             Self::Blocked => "blocked",
@@ -82,6 +94,14 @@ impl ErrorKind {
             Self::UnsupportedProtocol => "unsupported_protocol",
             Self::Transport => "transport",
         }
+    }
+
+    /// Whether this error is a transport-layer failure (generic or classified).
+    pub fn is_transport(self) -> bool {
+        matches!(
+            self,
+            Self::Transport | Self::ConnectionRefused | Self::ConnectionReset | Self::UnexpectedEof
+        )
     }
 }
 
@@ -107,19 +127,7 @@ impl HttpError {
     }
 
     fn from_wreq(error: wreq::Error) -> Self {
-        let description = error.to_string();
-        let lower = description.to_ascii_lowercase();
-        let kind = if error.is_timeout() {
-            ErrorKind::Timeout
-        } else if error.is_proxy_connect() || lower.contains("proxy") {
-            ErrorKind::Proxy
-        } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
-            ErrorKind::Tls
-        } else if lower.contains("dns") || lower.contains("lookup") || lower.contains("resolve") {
-            ErrorKind::Dns
-        } else {
-            ErrorKind::Transport
-        };
+        let kind = classify_wreq_error(&error);
         // Avoid accidentally exposing credentials in proxy/request URLs from library errors.
         Self::new(
             kind,
@@ -146,6 +154,18 @@ impl HttpError {
             ErrorKind::Timeout => "Increase timeout or retry later",
             ErrorKind::Dns => "Check DNS resolution and proxy settings",
             ErrorKind::Tls => "Check the server certificate and trusted CA bundle",
+            ErrorKind::TlsHandshake => {
+                "TLS handshake failed; check CA trust, TLS/ALPN compatibility, or try another impersonate profile or browser tier"
+            }
+            ErrorKind::ConnectionRefused => {
+                "Target refused the TCP connection; verify host, port, firewall, or proxy settings"
+            }
+            ErrorKind::ConnectionReset => {
+                "Server reset the connection after handshake (TCP RST or HTTP/2 reset); retry with another impersonate profile, HTTP/1.1, proxy, or browser tier"
+            }
+            ErrorKind::UnexpectedEof => {
+                "Server closed the connection unexpectedly before completing the response; retry with another impersonate profile, HTTP/1.1, proxy, or browser tier"
+            }
             ErrorKind::Proxy => "Verify proxy URL, credentials, and connectivity",
             ErrorKind::HttpStatus => "Inspect the HTTP status and response body",
             ErrorKind::Blocked => "Respect the source access restrictions",
@@ -154,6 +174,146 @@ impl HttpError {
             ErrorKind::Transport => "Check connectivity or retry with another proxy",
         }
     }
+}
+
+fn classify_wreq_error(error: &wreq::Error) -> ErrorKind {
+    if error.is_timeout() {
+        return ErrorKind::Timeout;
+    }
+    if error.is_proxy_connect() {
+        return ErrorKind::Proxy;
+    }
+    if error.is_dns() {
+        return ErrorKind::Dns;
+    }
+
+    let is_connect = error.is_connect();
+    let is_https = error.uri().and_then(|u| u.scheme_str()) == Some("https");
+    let mut has_io_refused = false;
+    let mut has_io_reset = error.is_connection_reset();
+    let mut has_io_eof = false;
+    let mut has_other_io_error = false;
+    let mut has_proxy_text = false;
+    let mut has_dns_text = false;
+    let mut has_tls_text = error.is_tls();
+    let mut has_refused_text = false;
+    let mut has_reset_text = false;
+    let mut has_eof_text = false;
+
+    // Walk only `error.source()` (skipping the top-level `wreq::Error` Display
+    // which includes the request URI) so URL path segments never misclassify errors.
+    let mut current: Option<&(dyn StdError + 'static)> = error.source();
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            match io_err.kind() {
+                io::ErrorKind::ConnectionRefused => has_io_refused = true,
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe => has_io_reset = true,
+                io::ErrorKind::UnexpectedEof => has_io_eof = true,
+                io::ErrorKind::TimedOut => {}
+                _ => has_other_io_error = true,
+            }
+        }
+        let lower = err.to_string().to_ascii_lowercase();
+        if lower.contains("proxy") {
+            has_proxy_text = true;
+        }
+        if lower.contains("dns")
+            || lower.contains("failed to lookup address")
+            || lower.contains("name or service not known")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no such host")
+        {
+            has_dns_text = true;
+        }
+        if lower.contains("connection refused") {
+            has_refused_text = true;
+        }
+        if lower.contains("certificate")
+            || lower.contains("handshake")
+            || lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("openssl")
+            || lower.contains("boring")
+            || lower.contains("alpn")
+            || lower.contains("wrong version number")
+            || lower.contains("wrong_version_number")
+            || lower.contains("http_request")
+            || lower.contains("protocol_version")
+            || lower.contains("bad_record_mac")
+            || lower.contains("no_application_protocol")
+            || lower.contains("unrecognized_name")
+            || lower.contains("decrypt_error")
+            || lower.contains("tlsv1")
+            || lower.contains("sslv3")
+            || lower.contains("unknown protocol")
+            || lower.contains("close_notify")
+        {
+            has_tls_text = true;
+        }
+        if lower.contains("connection reset")
+            || lower.contains("reset by peer")
+            || lower.contains("connection aborted")
+            || lower.contains("broken pipe")
+            || lower.contains("stream reset")
+            || lower.contains("http2 error")
+            || lower.contains("goaway")
+            || lower.contains("refused_stream")
+            || lower.contains("protocol_error")
+            || lower.contains("enhance_your_calm")
+            || lower.contains("received a rst")
+        {
+            has_reset_text = true;
+        }
+        if lower.contains("unexpected eof")
+            || lower.contains("unexpected_eof")
+            || lower.contains("early eof")
+            || lower.contains("incomplete message")
+            || lower.contains("connection closed before message completed")
+            || lower.contains("channel closed")
+            || lower.contains("body write aborted")
+            || lower.contains("eof while reading")
+        {
+            has_eof_text = true;
+        }
+        current = err.source();
+    }
+
+    if has_proxy_text {
+        return ErrorKind::Proxy;
+    }
+    if has_dns_text {
+        return ErrorKind::Dns;
+    }
+    if has_io_refused || has_refused_text {
+        return ErrorKind::ConnectionRefused;
+    }
+    // Errors during the connect/TLS-handshake phase (before an HTTP stream is
+    // established) are TLS handshake failures rather than post-handshake drops.
+    if is_connect
+        && (has_tls_text
+            || has_io_eof
+            || has_eof_text
+            || has_io_reset
+            || has_reset_text
+            || (is_https && !has_other_io_error))
+    {
+        return ErrorKind::TlsHandshake;
+    }
+    // Post-handshake disconnects: prioritize reset / EOF before generic TLS/SSL
+    // mentions because BoringSSL wraps post-handshake unclean closes (e.g.
+    // UNEXPECTED_EOF_WHILE_READING or TCP RST on an established TLS stream).
+    if has_io_reset || has_reset_text {
+        return ErrorKind::ConnectionReset;
+    }
+    if has_io_eof || has_eof_text {
+        return ErrorKind::UnexpectedEof;
+    }
+    if has_tls_text {
+        return ErrorKind::TlsHandshake;
+    }
+    ErrorKind::Transport
 }
 
 fn error_class_name(kind: ErrorKind) -> &'static str {
@@ -616,7 +776,11 @@ impl HttpClient {
                 });
 
             if let Some(profile) = &options.impersonate {
-                builder = builder.emulation(emulation(profile, options.stealthy_headers)?);
+                builder = builder.emulation(emulation(
+                    profile,
+                    options.stealthy_headers,
+                    options.protocol,
+                )?);
             }
             if let Some(bundle) = options.ca_bundle.as_ref().or(env_ca_bundle.as_ref()) {
                 let pem = std::fs::read(bundle)
@@ -1129,6 +1293,9 @@ impl HttpClient {
                         ErrorKind::Timeout
                             | ErrorKind::Dns
                             | ErrorKind::Proxy
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::UnexpectedEof
                             | ErrorKind::Transport
                     );
                     if attempt == max_attempts || !retry {
@@ -1167,7 +1334,63 @@ fn profile_map() -> &'static HashMap<String, Profile> {
     })
 }
 
-fn emulation(profile: &str, headers: bool) -> Result<Emulation, HttpError> {
+fn canonical_header_order(profile_key: &str) -> &'static [&'static str] {
+    if profile_key.starts_with("firefox") {
+        &[
+            "user-agent",
+            "accept",
+            "accept-language",
+            "accept-encoding",
+            "referer",
+            "upgrade-insecure-requests",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+            "sec-fetch-user",
+            "priority",
+            "te",
+            "cookie",
+        ]
+    } else if profile_key.starts_with("safari") {
+        &[
+            "sec-fetch-dest",
+            "user-agent",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "referer",
+            "accept-language",
+            "priority",
+            "accept-encoding",
+            "cookie",
+        ]
+    } else {
+        // Chromium family (Chrome, Edge, Opera).
+        &[
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "referer",
+            "accept-encoding",
+            "accept-language",
+            "priority",
+            "cookie",
+        ]
+    }
+}
+
+fn emulation(
+    profile: &str,
+    headers: bool,
+    protocol: Protocol,
+) -> Result<wreq::Emulation, HttpError> {
     let trimmed = profile.trim();
     let mut normalized = String::with_capacity(trimmed.len());
     for b in trimmed.bytes() {
@@ -1183,16 +1406,50 @@ fn emulation(profile: &str, headers: bool) -> Result<Emulation, HttpError> {
         "opera" => "opera130",
         other => other,
     };
-    match profile_map().get(key) {
-        Some(&profile) => Ok(Emulation::builder()
-            .profile(profile)
-            .headers(headers)
-            .build()),
-        None => Err(HttpError::new(
+    let Some(&profile) = profile_map().get(key) else {
+        return Err(HttpError::new(
             ErrorKind::InvalidRequest,
             format!("unsupported impersonate profile: {key}"),
-        )),
+        ));
+    };
+
+    let mut emu = Emulation::builder()
+        .profile(profile)
+        .headers(headers)
+        .build()
+        .into_emulation();
+
+    // Reconcile ALPN/ALPS and HTTP/2 options with the explicit protocol policy.
+    // Without this, `Protocol::Http1` restricts ALPN to `http/1.1` while Chrome
+    // profiles still advertise ALPS for `h2` and attach HTTP/2 settings.
+    match protocol {
+        Protocol::Http1 => {
+            if let Some(tls) = emu.tls_options.as_mut() {
+                tls.alpn_protocols = Some(Cow::Borrowed(&[AlpnProtocol::HTTP1]));
+                tls.alps_protocols = None;
+            }
+            emu.http2_options = None;
+        }
+        Protocol::Http2 => {
+            if let Some(tls) = emu.tls_options.as_mut() {
+                tls.alpn_protocols = Some(Cow::Borrowed(&[AlpnProtocol::HTTP2]));
+            }
+        }
+        Protocol::Auto | Protocol::Http3Preferred | Protocol::Http3Only => {}
     }
+
+    // `wreq-util` populates `default_headers` in a hash-ordered `HeaderMap` but
+    // leaves `orig_headers` empty. Preserve canonical browser header order when
+    // browser headers are enabled (only headers present on a request are sent).
+    if headers && emu.orig_headers.is_empty() {
+        let mut order = OrigHeaderMap::new();
+        for name in canonical_header_order(key) {
+            order.insert(*name);
+        }
+        emu.orig_headers = order;
+    }
+
+    Ok(emu)
 }
 
 #[derive(Clone, Copy)]

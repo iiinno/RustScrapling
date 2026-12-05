@@ -171,6 +171,10 @@ impl BlockKind {
             FetchErrorKind::Timeout => Self::Timeout,
             FetchErrorKind::Dns
             | FetchErrorKind::Tls
+            | FetchErrorKind::TlsHandshake
+            | FetchErrorKind::ConnectionRefused
+            | FetchErrorKind::ConnectionReset
+            | FetchErrorKind::UnexpectedEof
             | FetchErrorKind::Proxy
             | FetchErrorKind::Transport
             | FetchErrorKind::Browser
