@@ -235,7 +235,7 @@ fn install_obscura(mirror: &str, dir: &Path, args: &[&str]) -> (i32, Value) {
 #[test]
 fn obscura_is_pinned_and_a_tampered_download_installs_nothing() {
     let dir = tempdir("obscura");
-    let path = "/v0.2.7/obscura-x86_64-linux-stealth.tar.gz";
+    let path = "/v0.2.8/obscura-x86_64-linux-stealth.tar.gz";
     let (base, seen) = mirror(vec![(path.into(), b"not the pinned archive".to_vec())]);
 
     let (code, plan) = install_obscura(&base, &dir, &["--dry-run"]);
