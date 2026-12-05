@@ -292,6 +292,7 @@ impl<'a> ContentInput<'a> {
                     source: page.text.clone(),
                     extracted: Some(page),
                     binary: None,
+                    warnings: Vec::new(),
                 });
             }
             if !self.browser_dom() {
@@ -305,6 +306,7 @@ impl<'a> ContentInput<'a> {
                         source: String::new(),
                         extracted: None,
                         binary: Some(binary),
+                        warnings: Vec::new(),
                     });
                 }
             }
@@ -318,6 +320,7 @@ impl<'a> ContentInput<'a> {
                 source: String::new(),
                 extracted: None,
                 binary: None,
+                warnings: Vec::new(),
             });
         }
         let source = self.decode_source()?;
@@ -971,21 +974,8 @@ pub(crate) fn detect_client_redirect(
         return None;
     }
     // Only follow client-side redirects on stub pages without substantive body text.
-    let mut body_sample = Vec::with_capacity(256);
-    let mut has_real_body = false;
-    walk_text(&source, |byte| {
-        if body_sample.len() >= 256 {
-            has_real_body = true;
-            return false;
-        }
-        body_sample.push(byte);
-        true
-    });
-    if has_real_body {
-        return None;
-    }
-    let body_text = String::from_utf8_lossy(&body_sample);
-    if effective_text_score(&body_text) > CLIENT_REDIRECT_MAX_BODY_SCORE {
+    let (body_text, has_real_body) = extract_collapsed_body_text(&source, 256);
+    if has_real_body || effective_text_score(&body_text) > CLIENT_REDIRECT_MAX_BODY_SCORE {
         return None;
     }
 
