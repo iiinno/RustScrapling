@@ -174,11 +174,72 @@ fn run_mcp(args: McpArgs) -> Result<(), String> {
         .map_err(|message| typed("mcp", message, "Check the host and port"))
 }
 
+const ROOT_HELP_TEMPLATE: &str = "\
+RustScrapling ({version}) — fast, single-binary web fetcher & extractor for humans and AI agents
+
+Usage: rustscrapling <COMMAND> [OPTIONS]
+Alias: rscr <COMMAND> [OPTIONS]  (installed alongside rustscrapling)
+
+Start here:
+  rustscrapling auto https://example.com --format md
+  rustscrapling auto https://example.com --out page.json --max-chars 4000
+
+Fetch (recommended default: auto):
+  auto          Fetch a page: start with fast HTTP and escalate to browser/WAF tier if needed
+  get           Fetch a page via plain HTTP only (fastest; no browser)
+  fetch         Render a JavaScript-heavy page in the headless browser (Obscura by default)
+  stealth       Render a page using the browser stealth path
+  post          Send an HTTP POST request with optional --data body
+  put           Send an HTTP PUT request with optional --data body
+  delete        Send an HTTP DELETE request
+
+Extract & Select (invisible prompt-injection text is stripped automatically):
+  md            Convert a local HTML file or URL into clean article Markdown / JSON
+  extract       Fetch a page and write HTML, Markdown, or text directly to a file
+  scrape        Return Firecrawl v1 /scrape-compatible JSON for a URL
+  select        Extract elements from a local HTML file (or stdin '-') via CSS, XPath, text, or regex
+  similar       Find sibling elements similar to one matched by --css or --xpath
+  relocate      Re-find an element saved with --id after the site's HTML structure changed
+  selector-gen  Generate stable CSS and XPath selectors for a matched element
+
+Crawl & Research:
+  research      Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL
+  crawl         Crawl a site from a bounded, resumable TOML spec (NDJSON/JSON/CSV/XML/WARC)
+  replay        Deterministically re-extract content from a saved WARC/1.1 archive
+
+Auth, Daemon & Sessions:
+  auth          Manage dedicated login browser profiles and explicit per-domain grants
+  daemon        Start, stop, or inspect the local daemon (reuses warm sessions & learned tiers)
+  session       Open, reuse, or persist named browser/HTTP sessions hosted by the daemon
+  network       Search recent upstream requests recorded by the daemon
+  learning      Inspect, export, or import per-domain tier learning stats (no URLs or bodies)
+
+AI & Integration:
+  mcp           Run the Scrapling-compatible MCP server (16 tools) over stdio or streamable HTTP
+  skills        Print the version-matched SKILL.md guide bundled for AI coding agents
+  shell         Open the interactive scraping console
+  plugin        List, validate, or invoke external plugins and domain playbooks
+  vault         Manage encrypted local credentials and access audit logs
+
+Setup & Diagnostics:
+  install       Install Obscura (default browser), Chrome for Testing (WAF tier), or both
+  doctor        Check installed browsers, shared libraries, and Chrome sandbox health
+  help          Print this help or help for a specific subcommand
+
+Options:
+{options}
+AI agent defaults:
+  stdout emits versioned JSON by default; errors are typed JSON on stderr (never fake success).
+  Use --out FILE to save full output and print a compact JSON receipt; --max-chars N bounds stdout.
+  Run `rustscrapling skills get` to print the bundled SKILL.md for agent system prompts.
+";
+
 #[derive(Parser)]
 #[command(
     name = "rustscrapling",
     version,
-    about = "RustScrapling: adaptive web scraping, Scrapling-compatible"
+    about = "Fast, single-binary web fetcher & extractor for humans and AI agents",
+    help_template = ROOT_HELP_TEMPLATE
 )]
 struct Cli {
     #[command(subcommand)]
@@ -187,23 +248,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Manage the authenticated local fetch daemon.
+    /// Start, stop, or inspect the local daemon (reuses warm sessions and learned tiers).
     Daemon(daemon::DaemonArgs),
-    /// Manage reusable browser/HTTP sessions hosted by the daemon.
+    /// Open, reuse, or persist named browser/HTTP sessions hosted by the daemon.
     Session(sessions::SessionArgs),
-    /// Serve the upstream-compatible MCP server (16 tools) over stdio or streamable HTTP.
+    /// Run the Scrapling-compatible MCP server (16 tools) over stdio or streamable HTTP.
     Mcp(McpArgs),
-    /// Fetch a page and save HTML/Markdown/text to a file (upstream `scrapling extract`).
+    /// Fetch a page and write HTML, Markdown, or text directly to a file.
     Extract(extract::ExtractArgs),
-    /// Install Chrome for Testing (default) or Obscura with SHA-256 verification.
+    /// Install Obscura (default browser), Chrome for Testing (WAF tier), or both with SHA-256 verification.
     Install(install::InstallArgs),
-    /// Check browser binaries, shared libraries, and Chrome sandbox availability.
+    /// Check installed browsers, shared libraries, and Chrome sandbox health.
     Doctor,
-    /// Interactive scraping console (upstream `scrapling shell`).
+    /// Open the interactive scraping console.
     Shell(shell::ShellArgs),
-    /// Search recent daemon-managed upstream requests.
+    /// Search recent upstream requests recorded by the daemon.
     Network(sessions::NetworkArgs),
-    /// HTTP GET and article extraction (no browser).
+    /// Fetch a page via plain HTTP only and extract clean article content (no browser).
     Get {
         url: String,
         #[command(flatten)]
@@ -253,12 +314,12 @@ enum Command {
     },
     /// Follow links according to a bounded TOML crawler specification.
     Crawl(crawler::CrawlArgs),
-    /// Emit version-matched AI agent skill definition (SKILL.md) bundled with this binary (§7).
+    /// Print the version-matched SKILL.md guide bundled for AI coding agents.
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Firecrawl v1 /scrape-compatible JSON output adapter (§7).
+    /// Return Firecrawl v1 /scrape-compatible JSON for a URL.
     Scrape {
         /// Target URL to scrape.
         url: String,
@@ -272,9 +333,9 @@ enum Command {
         #[arg(long, default_value_t = 15)]
         timeout: u64,
     },
-    /// Search via RustXNG/SearXNG or pluggable provider, fetch concurrently, deduplicate, and emit cited Markdown/JSONL.
+    /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
     Research(research::ResearchArgs),
-    /// Deterministically replay provenance extraction from a saved WARC/1.1 (.warc / .warc.gz) archive.
+    /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.
     Replay {
         /// Path to the WARC/1.1 archive file (.warc or .warc.gz).
         warc: std::path::PathBuf,
@@ -285,27 +346,27 @@ enum Command {
         #[arg(long, value_enum, default_value_t = research::ResearchFormat::Md)]
         format: research::ResearchFormat,
     },
-    /// Inspect, export, or import persistent domain-level acquisition tier learning statistics (§4.3).
+    /// Inspect, export, or import per-domain tier learning statistics (no URLs or bodies).
     Learning {
         #[command(subcommand)]
         action: LearningAction,
     },
-    /// Manage dedicated auth browser profiles and explicit domain grants (#122).
+    /// Manage dedicated login browser profiles and explicit per-domain grants.
     Auth {
         #[command(subcommand)]
         action: auth::AuthAction,
     },
-    /// Manage AEAD-encrypted local credentials and access audit logs (§5.3).
+    /// Manage encrypted local credentials and access audit logs.
     Vault {
         #[command(subcommand)]
         action: VaultAction,
     },
-    /// Inspect, validate, and invoke external plugins and site playbooks (§5.1–§5.2).
+    /// List, validate, or invoke external plugins and domain playbooks.
     Plugin {
         #[command(subcommand)]
         action: PluginAction,
     },
-    /// Generate stable CSS and XPath selectors for an element.
+    /// Generate stable CSS and XPath selectors for a matched element.
     SelectorGen {
         target: String,
         /// Select the element used as the reference.
@@ -322,7 +383,7 @@ enum Command {
         #[command(flatten)]
         output: OutputOptions,
     },
-    /// Select elements in a local HTML file (URLs are fetched from stage 3 on).
+    /// Extract elements from a local HTML file (or stdin '-') via CSS, XPath, text, or regex.
     Select {
         /// HTML file path, or "-" for stdin.
         target: String,
