@@ -589,7 +589,7 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
         "--allow-webgl",
         "--hide-canvas",
     ]);
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 2, "{stderr}");
     let error = error_envelope(&stderr);
     assert!(error["error"]["kind"].is_string(), "{error}");
     assert!(
@@ -609,7 +609,7 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
         "--executable-path",
         "/nonexistent/chrome-for-testing",
     ]);
-    assert_eq!(code, 1, "{flag}: {stderr}");
+    assert_eq!(code, 2, "{flag}: {stderr}");
     assert_ne!(
         error_envelope(&stderr)["error"]["kind"],
         "unsupported",
@@ -628,7 +628,7 @@ fn cli_fetch_matches_the_upstream_option_surface_and_typed_errors() {
         "--executable-path",
         "/nonexistent/chrome-for-testing",
     ]);
-    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(code, 2, "{stderr}");
     assert_ne!(
         error_envelope(&stderr)["error"]["kind"],
         "unsupported",

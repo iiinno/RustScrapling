@@ -154,7 +154,7 @@ fn extract_rejects_unknown_extensions_and_bodies_on_get_without_writing() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["error"]["kind"], kind, "{args:?}");
     }
@@ -171,7 +171,7 @@ fn extract_rejects_unknown_extensions_and_bodies_on_get_without_writing() {
             .current_dir(&dir)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{option}");
+        assert_eq!(output.status.code(), Some(2), "{option}");
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_ne!(error["error"]["kind"], "unsupported", "{option}: {error}");
     }
@@ -833,7 +833,7 @@ fn extract_fetch_solve_cloudflare_runs_the_browser_solver() {
         let (out, output, methods) = run(name, flags);
         assert_eq!(
             output.status.code(),
-            Some(1),
+            Some(4),
             "{name}: {}",
             String::from_utf8_lossy(&output.stdout)
         );
@@ -945,7 +945,7 @@ fn extract_fetch_solve_cloudflare_reports_an_unsolved_challenge_with_real_chrome
         .unwrap();
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(4),
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );

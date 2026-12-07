@@ -171,33 +171,7 @@ fn serialize_command(cmd: &clap::Command) -> Value {
 }
 
 fn error_kinds_catalog() -> Value {
-    json!([
-        {"kind": "invalid_request", "retryable": false, "suggested_action": "fix_arguments"},
-        {"kind": "invalid_arguments", "retryable": false, "suggested_action": "fix_arguments"},
-        {"kind": "timeout", "retryable": true, "suggested_action": "increase_timeout_or_retry"},
-        {"kind": "rate_limited", "retryable": true, "suggested_action": "wait_retry_after"},
-        {"kind": "source_refused", "retryable": false, "suggested_action": "escalate_browser_or_respect_block"},
-        {"kind": "login_required", "retryable": false, "suggested_action": "auth_login_or_add"},
-        {"kind": "auth_required", "retryable": false, "suggested_action": "auth_add"},
-        {"kind": "auth_consent_required", "retryable": false, "suggested_action": "interactive_auth_add"},
-        {"kind": "auth_scope", "retryable": false, "suggested_action": "grant_domain_with_auth_add"},
-        {"kind": "auth_busy", "retryable": true, "suggested_action": "retry_after_auth_lock"},
-        {"kind": "auth_store", "retryable": false, "suggested_action": "check_auth_store_permissions"},
-        {"kind": "empty", "retryable": false, "suggested_action": "escalate_browser"},
-        {"kind": "needs_rendering", "retryable": false, "suggested_action": "escalate_browser"},
-        {"kind": "render_failed", "retryable": true, "suggested_action": "retry_with_browser"},
-        {"kind": "browser_unavailable", "retryable": false, "suggested_action": "install_browser"},
-        {"kind": "http_status", "retryable": false, "suggested_action": "inspect_status"},
-        {"kind": "dns", "retryable": true, "suggested_action": "check_hostname_or_retry"},
-        {"kind": "connection_refused", "retryable": false, "suggested_action": "check_host_and_port"},
-        {"kind": "connection_reset", "retryable": true, "suggested_action": "retry"},
-        {"kind": "unexpected_eof", "retryable": true, "suggested_action": "retry"},
-        {"kind": "tls", "retryable": false, "suggested_action": "check_ca_trust"},
-        {"kind": "proxy", "retryable": true, "suggested_action": "check_proxy"},
-        {"kind": "body_too_large", "retryable": false, "suggested_action": "download_or_raise_limit"},
-        {"kind": "unsupported_content", "retryable": false, "suggested_action": "inspect_content_type"},
-        {"kind": "not_found", "retryable": false, "suggested_action": "check_selector_or_id"}
-    ])
+    crate::error_meta::error_kinds_catalog()
 }
 
 /// Build the machine-readable CLI schema JSON (`schema_version: 1`).
@@ -232,6 +206,7 @@ pub fn build_help_json(root: &clap::Command) -> Value {
             {"id": "setup", "label": "Setup & Diagnostics"}
         ],
         "commands": commands,
+        "exit_codes": crate::error_meta::exit_codes_catalog(),
         "error_kinds": error_kinds_catalog(),
     })
 }
@@ -259,6 +234,7 @@ pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
                     "-o": "--out"
                 },
                 "command": serialize_command(found),
+                "exit_codes": crate::error_meta::exit_codes_catalog(),
                 "error_kinds": error_kinds_catalog(),
             });
             println!("{payload}");
@@ -317,7 +293,11 @@ Both `rustscrapling` and the short alias `rscr` behave identically. **When in do
 - `rscr learning export|import|stats`\n\
 - `rscr vault set|list|delete` and `rscr plugin list|run`\n\
 - `rscr mcp` (16 upstream-compatible tools over stdio or `--http`)\n\
-- `rscr --help-json` (machine-readable schema for all commands & error kinds)\n\
-- `rscr skills get --compact` (minimal low-token prompt version)"
+- `rscr --help-json` (machine-readable schema for all commands, exit codes & error kinds)\n\
+- `rscr skills get --compact` (minimal low-token prompt version)\n\
+\n\
+## Structured Errors & Exit Codes\n\
+Errors emit `schema_version: 1` JSON on stderr with `retryable`, `suggested_action`, and optional secret-free `suggested_command`.\n\
+Exit codes: `0` ok, `1` other, `2` invalid arguments/request, `3` transient/retryable, `4` blocked/WAF, `5` auth/login required, `6` empty/insufficient render."
     )
 }
