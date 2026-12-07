@@ -41,7 +41,7 @@ const HISTORY: usize = 5;
 pub struct ShellArgs {
     /// Run these shell commands (one per line), print the results and exit.
     #[arg(short = 'c', long = "code")]
-    code: Option<String>,
+    pub(crate) code: Option<String>,
     /// Log level (default: debug).
     #[arg(
         short = 'L',

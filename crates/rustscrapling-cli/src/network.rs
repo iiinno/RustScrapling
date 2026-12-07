@@ -153,7 +153,7 @@ fn browser_init_script(options: &RequestOptions) -> Result<Option<InitScript>, S
 
 /// A browser-tier option has no meaning on an HTTP-only command; refusing it is
 /// better than returning a page the caller thinks was scripted.
-fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
+pub(crate) fn refuse_browser_only_options(options: &RequestOptions) -> Result<(), String> {
     if options.init_script.is_some() {
         return Err(error(
             "invalid_arguments",
@@ -321,7 +321,7 @@ pub(crate) fn validate_extracted_content(
 /// Do not silently ignore transport/profile options that the daemon cannot
 /// represent in its typed request. In those cases use the direct acquisition
 /// path, preserving the request's documented semantics.
-fn daemon_compatible(options: &RequestOptions) -> bool {
+pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
     !options.direct
         && options.proxy.is_none()
         && options.impersonate.is_none()
@@ -385,6 +385,29 @@ async fn request_via_daemon(
 }
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
+    let (document, decoded, body) = execute_request(method, target, options)?;
+    emit_output(
+        document,
+        options,
+        decoded.extracted.as_ref(),
+        decoded.binary.as_ref().map(|info| (info, body.as_slice())),
+    )
+}
+
+pub(crate) fn fetch_request_document(
+    method: &str,
+    target: &str,
+    options: &RequestOptions,
+) -> Result<Value, String> {
+    let (document, _, _) = execute_request(method, target, options)?;
+    bound_document_if_requested(document, options.max_chars)
+}
+
+fn execute_request(
+    method: &str,
+    target: &str,
+    options: &RequestOptions,
+) -> Result<(Value, DecodedContent, Vec<u8>), String> {
     refuse_browser_only_options(options)?;
     options.output_controls.check_options(options.format)?;
     let lb = options.limitbreak.resolve()?;
@@ -561,21 +584,39 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
-    emit_output(
-        document,
-        options,
-        decoded.extracted.as_ref(),
-        decoded
-            .binary
-            .as_ref()
-            .map(|info| (info, response.body.as_slice())),
-    )
+    Ok((document, decoded, response.body))
 }
 
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
+<<<<<<< HEAD
     options.output_controls.check_options(options.format)?;
+=======
+    let (document, decoded, body) = execute_tier(target, options, tier)?;
+    emit_output(
+        document,
+        options,
+        decoded.extracted.as_ref(),
+        decoded.binary.as_ref().map(|info| (info, body.as_slice())),
+    )
+}
+
+pub(crate) fn fetch_tier_document(
+    target: &str,
+    options: &RequestOptions,
+    tier: FetchTier,
+) -> Result<Value, String> {
+    let (document, _, _) = execute_tier(target, options, tier)?;
+    bound_document_if_requested(document, options.max_chars)
+}
+
+fn execute_tier(
+    target: &str,
+    options: &RequestOptions,
+    tier: FetchTier,
+) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+>>>>>>> 1ff5e47 (feat(cli): add batch --stdin NDJSON, --explain dry-run, and non-interactive fail-fast (#247))
     let lb = options.limitbreak.resolve()?;
     if options.timeout == 0 {
         return Err(error(
@@ -732,9 +773,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
         document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);
     }
     let mut warnings = response.warnings;
-    for warning in decoded.warnings {
-        if !warnings.contains(&warning) {
-            warnings.push(warning);
+    for warning in &decoded.warnings {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone());
         }
     }
     document["tier"] = serde_json::to_value(response.tier).unwrap_or_else(|_| json!("unknown"));
@@ -765,15 +806,47 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if !response.actions.is_empty() {
         document["actions"] = serde_json::to_value(&response.actions).unwrap_or_else(|_| json!([]));
     }
-    emit_output(
-        document,
-        options,
-        decoded.extracted.as_ref(),
-        decoded
-            .binary
-            .as_ref()
-            .map(|info| (info, proxy.body.as_slice())),
-    )
+    Ok((document, decoded, proxy.body))
+}
+
+fn bound_document_if_requested(
+    mut document: Value,
+    max_chars: Option<usize>,
+) -> Result<Value, String> {
+    let Some(limit) = max_chars else {
+        return Ok(document);
+    };
+    if document.to_string().chars().count() <= limit {
+        return Ok(document);
+    }
+    let originals: Vec<String> = ["text", "markdown", "html"]
+        .iter()
+        .map(|field| {
+            document
+                .pointer(&format!("/content/{field}"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let mut low = 0usize;
+    let mut high = originals
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let mut probe = document.clone();
+        shrink_contents(&mut probe, &originals, mid);
+        if probe.to_string().chars().count() <= limit {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    shrink_contents(&mut document, &originals, low);
+    Ok(document)
 }
 
 /// Accept a local file (or stdin) without a network round-trip, while

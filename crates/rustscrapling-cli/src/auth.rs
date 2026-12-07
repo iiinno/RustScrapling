@@ -90,7 +90,7 @@ fn resolve_cft_binary(override_path: Option<PathBuf>) -> Result<PathBuf, String>
     Err("Chrome for Testing is not installed (D-063). Run `rustscrapling install chrome` or pass --executable-path.".to_owned())
 }
 
-pub fn run(action: AuthAction) -> Result<(), String> {
+pub fn run(action: AuthAction, no_input: bool) -> Result<(), String> {
     let store =
         AuthStore::open_default().map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
     match action {
@@ -104,6 +104,13 @@ pub fn run(action: AuthAction) -> Result<(), String> {
         } => {
             let clean_session = normalize_session_name(&session)
                 .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
+            if !dry_run {
+                crate::batch_explain::require_interactive_auth_login(
+                    no_input,
+                    &target,
+                    &clean_session,
+                )?;
+            }
             let (provider_label, login_url) = match AuthProvider::parse(&target) {
                 Some(p) => (Some(p.as_str().to_owned()), p.login_url().to_owned()),
                 None => (None, target.clone()),
