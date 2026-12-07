@@ -84,10 +84,15 @@ fn run_cli(args: &[&str]) -> Output {
 }
 
 fn assert_structured_failure(output: &Output, expected_kind: &str, context: &str) {
+    let expected_code = match expected_kind {
+        "source_refused" | "blocked" => 4,
+        "empty" | "needs_rendering" | "render_failed" | "thin" => 6,
+        _ => 1,
+    };
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "{context}: expected exit code 1, got {:?}, stdout={}, stderr={}",
+        Some(expected_code),
+        "{context}: expected exit code {expected_code}, got {:?}, stdout={}, stderr={}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

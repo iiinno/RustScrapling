@@ -244,13 +244,13 @@ fn obscura_is_pinned_and_a_tampered_download_installs_nothing() {
     assert_eq!(plan["checksum_source"], "pinned");
     assert_eq!(plan["url"], format!("{base}{path}"));
 
-    for (args, kind) in [
-        (&["--version", "stable"][..], "unsupported"),
-        (&["--allow-unpinned"][..], "invalid_arguments"),
-        (&["--platform", "win32"][..], "invalid_arguments"),
+    for (args, kind, expected_code) in [
+        (&["--version", "stable"][..], "unsupported", 1),
+        (&["--allow-unpinned"][..], "invalid_arguments", 2),
+        (&["--platform", "win32"][..], "invalid_arguments", 2),
     ] {
         let (code, error) = install_obscura(&base, &dir, args);
-        assert_eq!(code, 1);
+        assert_eq!(code, expected_code, "{args:?}: {error}");
         assert_eq!(error["error"]["kind"], kind, "{args:?}: {error}");
     }
     assert!(

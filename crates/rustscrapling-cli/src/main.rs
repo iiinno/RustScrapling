@@ -8,6 +8,7 @@ mod browser_adapter;
 mod crawler;
 mod curl;
 mod daemon;
+mod error_meta;
 mod extract;
 mod install;
 mod limitbreak;
@@ -232,6 +233,7 @@ Options:
 AI agent defaults:
   stdout emits versioned JSON by default; errors are typed JSON on stderr (never fake success).
   Use --out FILE to save full output and print a compact JSON receipt; --max-chars N bounds stdout.
+  Exit codes: 0 ok | 1 other | 2 invalid args | 3 transient/retryable | 4 blocked/WAF | 5 auth | 6 empty/render.
   Run `rustscrapling skills get` to print the bundled SKILL.md for agent system prompts.
 ";
 
@@ -1411,43 +1413,6 @@ fn print_help_for_bare_invocation() -> bool {
     printed
 }
 
-fn error_details(message: &str) -> (&'static str, &'static str) {
-    if message.starts_with("reading ") || message.starts_with("writing ") {
-        (
-            "io",
-            "Check the input and output file paths and permissions",
-        )
-    } else if message.starts_with("opening storage")
-        || message.starts_with("retrieving from storage")
-        || message.starts_with("saving to storage")
-    {
-        ("storage", "Check the SQLite file and its permissions")
-    } else if message.starts_with("no element saved") || message == "reference element not found" {
-        (
-            "not_found",
-            "Check the selector or save an element with --id and --auto-save",
-        )
-    } else if message.starts_with("invalid regex")
-        || message.starts_with("unknown parser")
-        || message.contains("parse")
-    {
-        (
-            "parse",
-            "Check the input HTML, selector, and parser setting",
-        )
-    } else if message.starts_with("URL targets arrive") {
-        (
-            "unsupported",
-            "Use a local HTML file until HTTP fetching is available",
-        )
-    } else {
-        (
-            "invalid_arguments",
-            "Check arguments and input data; see --help",
-        )
-    }
-}
-
 fn main() -> ExitCode {
     // A one-shot command that died before its drop could remove a throwaway
     // Chrome profile leaves it behind; reclaiming at startup keeps repeated
@@ -1463,24 +1428,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // The acquisition module already returns an error with a typed,
-            // versioned envelope. Preserve it rather than double-encoding it.
-            if serde_json::from_str::<serde_json::Value>(&e)
-                .ok()
-                .is_some_and(|value| value.get("error").is_some())
-            {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-            let (kind, hint) = error_details(&e);
-            eprintln!(
-                "{}",
-                json!({
-                    "schema_version": 1,
-                    "error": {"kind": kind, "message": e, "hint": hint}
-                })
-            );
-            ExitCode::FAILURE
+            let (rendered, exit_code) = error_meta::format_cli_error(&e, &raw_args);
+            eprintln!("{rendered}");
+            exit_code
         }
     }
 }

@@ -98,7 +98,7 @@ fn mcp_streamable_http_requires_token_and_checks_hosts() {
         .env_remove("SCRAPLING_MCP_AUTH_TOKEN")
         .output()
         .unwrap();
-    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&refused.stderr)
         .contains("Refusing to serve the MCP server over HTTP without authentication"));
 
