@@ -341,3 +341,134 @@ async fn authenticated_proxy_rotation_uses_both_upstreams() {
                 .as_str()
         ));
 }
+
+#[tokio::test]
+async fn overall_timeout_caps_retries_and_does_not_multiply_elapsed_time() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+
+    let client = HttpClient::new(HttpOptions {
+        retries: 2,
+        timeout: Duration::from_millis(200),
+        connect_timeout: Duration::from_millis(200),
+        read_timeout: Duration::from_millis(200),
+        ..direct_options()
+    })
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let err = client
+        .get(format!("http://{addr}/hung"))
+        .await
+        .expect_err("hung server must time out");
+    let elapsed = started.elapsed();
+
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(
+        elapsed < Duration::from_millis(480),
+        "retries must not multiply the 200ms overall timeout; elapsed={elapsed:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "expired overall deadline must not start additional retry attempts"
+    );
+}
+
+#[tokio::test]
+async fn overall_timeout_caps_slow_redirect_chain_and_stalled_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Redirect hop 1 sleeps 110ms then 302 -> /hung (never responds).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /start ") {
+                tokio::time::sleep(Duration::from_millis(110)).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/hung\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            } else {
+                held.push(stream);
+            }
+        }
+    });
+
+    let client = HttpClient::new(HttpOptions {
+        retries: 2,
+        safe_redirects: true,
+        allowed_internal_hosts: vec!["127.0.0.1".to_owned()],
+        timeout: Duration::from_millis(220),
+        connect_timeout: Duration::from_millis(220),
+        read_timeout: Duration::from_millis(220),
+        ..direct_options()
+    })
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let err = client
+        .get(format!("http://{addr}/start"))
+        .await
+        .expect_err("slow redirect chain must time out within overall budget");
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(
+        elapsed < Duration::from_millis(480),
+        "redirect chain exceeded 220ms overall timeout budget; elapsed={elapsed:?}"
+    );
+
+    // 2. Headers return immediately, body stalls mid-stream.
+    let body_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let body_addr = body_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = body_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .await;
+            let _ = stream.flush().await;
+            held.push(stream);
+        }
+    });
+
+    let body_client = HttpClient::new(HttpOptions {
+        retries: 2,
+        timeout: Duration::from_millis(180),
+        connect_timeout: Duration::from_millis(180),
+        read_timeout: Duration::from_secs(5),
+        ..direct_options()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let err = body_client
+        .get(format!("http://{body_addr}/stall"))
+        .await
+        .expect_err("stalled body stream must time out within overall budget");
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "stalled body exceeded 180ms overall timeout budget; elapsed={elapsed:?}"
+    );
+}

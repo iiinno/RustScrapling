@@ -298,3 +298,36 @@ async fn expired_deadline_name_is_included_in_timeout_errors() {
     let serialized = serde_json::to_value(&err).unwrap();
     assert_eq!(serialized["deadline"], "navigation");
 }
+
+#[tokio::test]
+async fn explicit_http_tier_with_retries_honors_overall_timeout_budget() {
+    let url = spawn_hung_http_server().await;
+    let client = HttpClient::new(HttpOptions {
+        direct: true,
+        retries: 2,
+        timeout: Duration::from_millis(220),
+        connect_timeout: Duration::from_millis(220),
+        read_timeout: Duration::from_millis(220),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+    let fetcher = Fetcher::new(
+        client,
+        FetchOptions {
+            timeout: Some(Duration::from_millis(220)),
+            request_budget: Some(Duration::from_millis(220)),
+            ..FetchOptions::default()
+        },
+    );
+    let started = Instant::now();
+    let err = fetcher
+        .fetch(HttpRequest::get(&url), FetchTier::Http)
+        .await
+        .expect_err("hung server on explicit HTTP tier must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(err.kind, FetchErrorKind::Timeout);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "HTTP tier with retries=2 must not multiply 220ms budget; elapsed={elapsed:?}"
+    );
+}

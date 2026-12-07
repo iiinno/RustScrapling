@@ -49,8 +49,27 @@ impl Fetcher {
                 Ok(result) => result,
                 Err(_) => Err(overall_timeout_error(budget)),
             };
-            self.maybe_fallback_alternates(&request, &host, outcome, tried_alternate.as_deref())
-                .await?
+            if deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                outcome?
+            } else {
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.maybe_fallback_alternates(
+                        &request,
+                        &host,
+                        outcome.clone(),
+                        tried_alternate.as_deref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res?,
+                    Err(_) => outcome?,
+                }
+            }
         } else {
             let start = match playbook_tier {
                 Some(preferred) if preferred != FetchTier::Auto => preferred,
@@ -683,7 +702,13 @@ impl Fetcher {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<FetchResponse, FetchError> {
         let response: FetchResponse = match tier {
-            FetchTier::Http => self.http_request_following_client_redirects(req).await,
+            FetchTier::Http => match deadline {
+                Some(d) => {
+                    self.http_request_following_client_redirects_until(req, d)
+                        .await
+                }
+                None => self.http_request_following_client_redirects(req).await,
+            },
             FetchTier::Browser | FetchTier::Headed => {
                 if req.method != "GET" || req.body.is_some() {
                     return Err(FetchError::new(
