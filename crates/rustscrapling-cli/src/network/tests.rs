@@ -89,6 +89,7 @@ fn transport_options_scales_read_timeout_with_flag() {
             limitbreak: false,
             profile: None,
         },
+        output_controls: crate::output_controls::OutputControlArgs::default(),
     };
     let opts = transport_options(&args);
     assert_eq!(opts.timeout, Duration::from_secs(120));

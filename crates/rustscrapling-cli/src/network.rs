@@ -116,6 +116,8 @@ pub struct RequestOptions {
     pub geoip_db: Option<PathBuf>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
+    #[command(flatten)]
+    pub output_controls: crate::output_controls::OutputControlArgs,
 }
 
 fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
@@ -384,6 +386,7 @@ async fn request_via_daemon(
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
     refuse_browser_only_options(options)?;
+    options.output_controls.check_options(options.format)?;
     let lb = options.limitbreak.resolve()?;
     if options.timeout == 0 {
         return Err(error(
@@ -572,6 +575,7 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
+    options.output_controls.check_options(options.format)?;
     let lb = options.limitbreak.resolve()?;
     if options.timeout == 0 {
         return Err(error(
@@ -776,6 +780,7 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
 /// keeping `md URL` on the exact same extraction and output contract.
 pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String> {
     refuse_browser_only_options(options)?;
+    options.output_controls.check_options(options.format)?;
     if target.starts_with("http://") || target.starts_with("https://") {
         return run_request("GET", target, options);
     }
@@ -979,7 +984,15 @@ fn emit_output(
         );
         return Ok(());
     }
-    let full = format_document(&document, options.format)?;
+    let formatted_override = if options.output_controls.is_active() {
+        crate::output_controls::apply(&mut document, &options.output_controls, options.format)?
+    } else {
+        None
+    };
+    let full = match formatted_override {
+        Some(rendered) => rendered,
+        None => format_document(&document, options.format)?,
+    };
     if let Some(path) = &options.out {
         std::fs::write(path, &full)
             .map_err(|err| error("io", &err.to_string(), "Check --out permissions and path"))?;
@@ -1014,7 +1027,12 @@ fn emit_output(
                         .iter()
                         .map(|s| s.chars().count())
                         .max()
-                        .unwrap_or(0);
+                        .unwrap_or(0)
+                        .max(
+                            doc.get("outline")
+                                .map(|v| v.to_string().chars().count())
+                                .unwrap_or(0),
+                        );
                     while low < high {
                         let mid = low + (high - low).div_ceil(2);
                         let mut probe = doc.clone();
@@ -1069,8 +1087,15 @@ fn emit_output(
 
 fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
     document["truncated"] = Value::Bool(true);
-    for (field, content) in ["text", "markdown", "html"].iter().zip(contents) {
-        document["content"][*field] = Value::String(content.chars().take(limit).collect());
+    if let Some(content_obj) = document.get_mut("content").and_then(Value::as_object_mut) {
+        for (field, content) in ["text", "markdown", "html"].iter().zip(contents) {
+            if content_obj.contains_key(*field) {
+                content_obj.insert(
+                    (*field).to_owned(),
+                    Value::String(content.chars().take(limit).collect()),
+                );
+            }
+        }
     }
     // `paragraphs` and `headings` can be far larger than the content itself
     // (a PDF yields one paragraph per line; news/portal pages carry dozens of
@@ -1079,6 +1104,7 @@ fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
     // passes the untrimmed document, so this only ever shortens the arrays.
     truncate_json_array(document, "paragraphs", limit);
     truncate_json_array(document, "headings", limit);
+    truncate_json_array(document, "outline", limit);
 }
 
 fn truncate_json_array(document: &mut Value, key: &str, limit: usize) {
