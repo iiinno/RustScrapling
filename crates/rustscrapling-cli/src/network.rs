@@ -135,6 +135,24 @@ fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
     FingerprintProfile::resolve(proxy, &overrides)
 }
 
+/// Only emit CDP geo-locale emulation overrides (`Emulation.setTimezoneOverride`,
+/// `Emulation.setLocaleOverride`, `Accept-Language`) when the caller requested a
+/// proxy or explicit fingerprint override (#261). For unproxied default runs,
+/// leaving `BrowserLaneOptions::fingerprint` as `None` (matching `daemon.rs`)
+/// lets Chrome keep its native OS timezone/locale consistently across the main
+/// frame, cross-origin Turnstile OOPIFs, and Workers.
+fn browser_lane_fingerprint(
+    options: &RequestOptions,
+    fingerprint: &FingerprintProfile,
+) -> Option<FingerprintProfile> {
+    let has_override = (!options.direct && options.proxy.is_some())
+        || options.timezone.is_some()
+        || options.locale.is_some()
+        || options.accept_language.is_some()
+        || options.geoip_db.is_some();
+    has_override.then(|| fingerprint.clone())
+}
+
 /// Validate `--init-script` before a browser is started, so a bad path is an
 /// argument error rather than a browser error (upstream
 /// `PlaywrightConfig.__post_init__` validates the same way).
@@ -721,7 +739,7 @@ fn execute_tier(
             wait: wait_policy,
             chrome_no_sandbox,
             limitbreak: lb.clone(),
-            fingerprint: Some(fingerprint.clone()),
+            fingerprint: browser_lane_fingerprint(options, &fingerprint),
             explicit_timezone,
             ..Default::default()
         });

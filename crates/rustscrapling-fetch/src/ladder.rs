@@ -257,13 +257,29 @@ impl BrowserLadder {
             None => self.secondary.fetch_waf(url, headed, vendor).await,
         };
         match secondary_res {
-            Err(error) if error.kind == FetchErrorKind::BrowserUnavailable => match deadline {
-                Some(d) => {
-                    let rem = d.saturating_duration_since(tokio::time::Instant::now());
-                    self.primary.fetch_with_timeout(url, headed, rem).await
+            Err(mut secondary_err) if secondary_err.kind == FetchErrorKind::BrowserUnavailable => {
+                let primary_res = match deadline {
+                    Some(d) => {
+                        let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                        self.primary.fetch_with_timeout(url, headed, rem).await
+                    }
+                    None => self.primary.fetch(url, headed).await,
+                };
+                match primary_res {
+                    Ok(page) => Ok(page),
+                    Err(primary_err) if headed => {
+                        // Preserve the secondary (Chrome) startup failure when
+                        // a headed fallback fails on a headless-only primary
+                        // such as Obscura ("Obscura has no headed mode", #261).
+                        secondary_err.message = format!(
+                            "{} [{}: {}]",
+                            secondary_err.message, self.primary_name, primary_err.message
+                        );
+                        Err(secondary_err)
+                    }
+                    Err(primary_err) => Err(primary_err),
                 }
-                None => self.primary.fetch(url, headed).await,
-            },
+            }
             Ok(mut page) => {
                 // The configured default browser did not produce this page.
                 let note = self.switch_note(FallbackReason::Blocked, None);

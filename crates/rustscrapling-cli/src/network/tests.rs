@@ -127,6 +127,40 @@ fn fingerprint_cli_overrides_disable_daemon_and_take_precedence() {
 }
 
 #[test]
+fn browser_lane_fingerprint_omits_unrequested_os_default_overrides() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+
+    let plain = Wrapper::parse_from(["test"]);
+    let plain_fp = resolve_fingerprint(&plain.opts);
+    assert!(browser_lane_fingerprint(&plain.opts, &plain_fp).is_none());
+
+    let direct = Wrapper::parse_from(["test", "--direct"]);
+    let direct_fp = resolve_fingerprint(&direct.opts);
+    assert!(browser_lane_fingerprint(&direct.opts, &direct_fp).is_none());
+
+    for argv in [
+        &["test", "--proxy", "http://78.46.0.1:8080"][..],
+        &["test", "--timezone", "Asia/Tokyo"][..],
+        &["test", "--locale", "ja-JP"][..],
+        &["test", "--accept-language", "ja-JP,ja;q=0.9"][..],
+        &["test", "--geoip-db", "/tmp/geoip.csv"][..],
+    ] {
+        let parsed = Wrapper::parse_from(argv);
+        let fp = resolve_fingerprint(&parsed.opts);
+        assert!(
+            browser_lane_fingerprint(&parsed.opts, &fp).is_some(),
+            "expected override for {argv:?}"
+        );
+    }
+}
+
+#[test]
 fn paragraphs_are_trimmed_to_the_same_budget_as_content() {
     let paragraphs: Vec<Value> = (0..1000)
         .map(|i| json!({"text": format!("line {i}"), "score": 0.0}))
