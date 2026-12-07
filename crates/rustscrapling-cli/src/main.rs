@@ -4,6 +4,7 @@
 
 mod ai_ergonomics;
 mod auth;
+mod batch_explain;
 mod browser_adapter;
 mod crawler;
 mod curl;
@@ -246,6 +247,9 @@ AI agent defaults:
     help_template = ROOT_HELP_TEMPLATE
 )]
 struct Cli {
+    /// Fail fast instead of waiting for interactive input or browser sign-in.
+    #[arg(long, global = true)]
+    no_input: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -270,13 +274,25 @@ enum Command {
     Network(sessions::NetworkArgs),
     /// Fetch a page via plain HTTP only and extract clean article content (no browser).
     Get {
-        url: String,
+        /// Target URL(s). Optional when --stdin is set; multiple URLs stream NDJSON.
+        #[arg(id = "url", value_name = "URL", required_unless_present = "stdin")]
+        urls: Vec<String>,
+        #[command(flatten)]
+        batch: batch_explain::BatchArgs,
+        #[command(flatten)]
+        explain: batch_explain::ExplainArgs,
         #[command(flatten)]
         options: network::RequestOptions,
     },
     /// Automatically choose HTTP or a configured CDP browser tier.
     Auto {
-        url: String,
+        /// Target URL(s). Optional when --stdin is set; multiple URLs stream NDJSON.
+        #[arg(id = "url", value_name = "URL", required_unless_present = "stdin")]
+        urls: Vec<String>,
+        #[command(flatten)]
+        batch: batch_explain::BatchArgs,
+        #[command(flatten)]
+        explain: batch_explain::ExplainArgs,
         #[command(flatten)]
         options: network::RequestOptions,
     },
@@ -284,11 +300,15 @@ enum Command {
     Fetch {
         url: String,
         #[command(flatten)]
+        explain: batch_explain::ExplainArgs,
+        #[command(flatten)]
         options: network::RequestOptions,
     },
     /// Fetch using the browser's stealth path (no unconditional Runtime.enable).
     Stealth {
         url: String,
+        #[command(flatten)]
+        explain: batch_explain::ExplainArgs,
         #[command(flatten)]
         options: network::RequestOptions,
     },
@@ -805,20 +825,59 @@ fn run() -> Result<(), String> {
         Command::Session(args) => sessions::run_session(args),
         Command::Mcp(args) => run_mcp(args),
         Command::Network(args) => sessions::run_network(args),
-        Command::Shell(args) => shell::run(args),
+        Command::Shell(args) => {
+            batch_explain::guard_no_input_shell(cli.no_input, args.code.is_some())?;
+            shell::run(args)
+        }
         Command::Install(args) => install::run(args),
         Command::Doctor => install::run_doctor(),
         Command::Extract(args) => extract::run(args),
-        Command::Get { url, options } => network::run_request("GET", &url, &options),
-        Command::Auto { url, options } => {
-            network::run_tier(&url, &options, rustscrapling_fetch::FetchTier::Auto)
-        }
-        Command::Fetch { url, options } => {
-            network::run_tier(&url, &options, rustscrapling_fetch::FetchTier::Browser)
-        }
-        Command::Stealth { url, options } => {
-            network::run_tier(&url, &options, rustscrapling_fetch::FetchTier::Browser)
-        }
+        Command::Get {
+            urls,
+            batch,
+            explain,
+            options,
+        } => batch_explain::dispatch_get_or_auto(
+            batch_explain::BatchMode::Get,
+            urls,
+            batch,
+            explain,
+            &options,
+            cli.no_input,
+        ),
+        Command::Auto {
+            urls,
+            batch,
+            explain,
+            options,
+        } => batch_explain::dispatch_get_or_auto(
+            batch_explain::BatchMode::Auto,
+            urls,
+            batch,
+            explain,
+            &options,
+            cli.no_input,
+        ),
+        Command::Fetch {
+            url,
+            explain,
+            options,
+        } => batch_explain::dispatch_browser_command(
+            batch_explain::ExplainCommand::Fetch,
+            &url,
+            explain,
+            &options,
+        ),
+        Command::Stealth {
+            url,
+            explain,
+            options,
+        } => batch_explain::dispatch_browser_command(
+            batch_explain::ExplainCommand::Stealth,
+            &url,
+            explain,
+            &options,
+        ),
         Command::Post { url, options } => network::run_request("POST", &url, &options),
         Command::Put { url, options } => network::run_request("PUT", &url, &options),
         Command::Delete { url, options } => network::run_request("DELETE", &url, &options),
@@ -945,6 +1004,12 @@ fn run() -> Result<(), String> {
                 let value = match value_file {
                     Some(path) => read_secret_line(&path)?,
                     None => {
+                        batch_explain::guard_no_input_stdin(
+                            cli.no_input,
+                            false,
+                            "vault set",
+                            "Pass --value-file <PATH> or pipe the secret on stdin",
+                        )?;
                         use std::io::Read;
                         let mut raw = String::new();
                         std::io::stdin()
@@ -1031,7 +1096,7 @@ fn run() -> Result<(), String> {
                 Ok(())
             }
         },
-        Command::Auth { action } => auth::run(action),
+        Command::Auth { action } => auth::run(action, cli.no_input),
         Command::Learning { action } => match action {
             LearningAction::Export { db, out } => {
                 let store = rustscrapling_fetch::LearningStore::open(&db)?;
