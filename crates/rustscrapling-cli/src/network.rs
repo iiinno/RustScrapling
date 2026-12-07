@@ -746,6 +746,14 @@ fn execute_tier(
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
         }
+        if let Some(auth_runtime) = crate::auth_cdp::runtime_for_url(
+            target,
+            options.chrome_path.clone(),
+            chrome_no_sandbox,
+            Duration::from_secs(options.timeout),
+        ) {
+            fetcher = fetcher.with_auth(auth_runtime);
+        }
         let outcome =
             tokio::time::timeout_at(deadline, fetcher.fetch(HttpRequest::get(target), tier)).await;
         // Close the browsers before the runtime goes away, so their throwaway

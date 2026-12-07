@@ -52,12 +52,12 @@ pub use sandbox::{
     CHROME_SANDBOX_DISABLED_WARNING, CHROME_SANDBOX_HINT,
 };
 pub use settings::{
-    fingerprint_for, host_matches_domain, is_tracker_url, is_waf_challenge_url,
-    merge_feature_switches, navigator_languages_for_accept_language, upstream_launch_args,
-    Fingerprint, PageSettings, SmartResourceFilter, DISABLED_RESOURCE_TYPES, DNS_OVER_HTTPS_FLAG,
-    FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES, PLAYWRIGHT_SWITCHES, TRACKER_BLOCKLIST_HOSTS,
-    TRACKER_BLOCKLIST_HOST_PATHS, UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT, WAF_ALLOWLIST_HOSTS,
-    WAF_ALLOWLIST_HOST_PATHS, WAF_ALLOWLIST_PATH_PREFIXES,
+    auth_chrome_launch_args, fingerprint_for, host_matches_domain, is_tracker_url,
+    is_waf_challenge_url, merge_feature_switches, navigator_languages_for_accept_language,
+    upstream_launch_args, Fingerprint, PageSettings, SmartResourceFilter, DISABLED_RESOURCE_TYPES,
+    DNS_OVER_HTTPS_FLAG, FINGERPRINTS, PLAYWRIGHT_HEADLESS_SWITCHES, PLAYWRIGHT_SWITCHES,
+    TRACKER_BLOCKLIST_HOSTS, TRACKER_BLOCKLIST_HOST_PATHS, UPSTREAM_LAUNCH_ARGS, UPSTREAM_VIEWPORT,
+    WAF_ALLOWLIST_HOSTS, WAF_ALLOWLIST_HOST_PATHS, WAF_ALLOWLIST_PATH_PREFIXES,
 };
 pub use state::{
     canonical_origin, parse_state, read_state_file, validate_state, write_state_file,
@@ -108,6 +108,15 @@ pub struct LaunchOptions {
     /// Explicitly opt in to passing `--no-sandbox` to Chrome (off by default;
     /// see DECISIONS D-011 and Issue #148).
     pub no_sandbox: bool,
+    /// Optional persistent Chromium profile directory (`--user-data-dir`).
+    /// When set, [`BrowserClient::launch`] uses this directory directly instead
+    /// of creating a `/tmp` throwaway profile, and sets `owned_profile: None`
+    /// so [`BrowserClient`] never deletes it on shutdown or drop (Issue #122 §3.1, D-063).
+    pub user_data_dir: Option<PathBuf>,
+    /// Explicitly permit `--password-store=basic` when [`Self::user_data_dir`]
+    /// is set. Defaults to `false` so persistent auth profiles use the OS
+    /// keyring unless the caller opts in (Issue #122 §3.1, D-063).
+    pub allow_plain_store: bool,
 }
 
 impl LaunchOptions {
@@ -121,6 +130,8 @@ impl LaunchOptions {
             net_guard: None,
             init_script: None,
             no_sandbox: false,
+            user_data_dir: None,
+            allow_plain_store: false,
         }
     }
 }
@@ -128,9 +139,16 @@ impl LaunchOptions {
 /// Build the Chromium command-line arguments for a [`LaunchOptions`] launch
 /// (excluding destination-guard switches appended right after). `--no-sandbox`
 /// is never added unless `options.no_sandbox` is explicitly `true` (D-011).
+///
+/// When `options.user_data_dir` is `Some(dir)`, `dir` is used directly as
+/// `--user-data-dir`, throwaway keychain bypass flags (`--use-mock-keychain`,
+/// `--disable-cookie-encryption`) are stripped, and `--password-store=basic` is
+/// filtered out unless `options.allow_plain_store` is explicitly `true` (D-063).
 pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String> {
+    let effective_profile = options.user_data_dir.as_deref().unwrap_or(profile);
+    let persistent = options.user_data_dir.is_some();
     let mut args = vec![
-        format!("--user-data-dir={}", profile.display()),
+        format!("--user-data-dir={}", effective_profile.display()),
         "--remote-debugging-port=0".to_owned(),
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
@@ -145,6 +163,14 @@ pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String
         args.push(format!("--proxy-server={proxy}"));
     }
     for arg in merge_feature_switches(&options.extra_args) {
+        if persistent {
+            if settings::is_throwaway_keychain_flag(&arg) {
+                continue;
+            }
+            if !options.allow_plain_store && settings::is_plain_password_store_flag(&arg) {
+                continue;
+            }
+        }
         args.push(arg);
     }
     if options.no_sandbox && !args.iter().any(|a| a == "--no-sandbox") {
@@ -724,15 +750,29 @@ impl BrowserClient {
             }
         }
         let net_guard = start_net_guard(&options.net_guard, options.proxy.as_deref()).await?;
-        let mut profile_guard = ProfileCleanupGuard(Some(private_temp_dir().await?));
-        let profile = profile_guard.path().to_path_buf();
+        let (mut profile_guard, profile) = match options.user_data_dir.clone() {
+            Some(dir) => {
+                // Clear any stale `DevToolsActivePort` left behind by a killed
+                // run on this persistent profile so we never dial an old port.
+                let _ = tokio::fs::remove_file(dir.join("DevToolsActivePort")).await;
+                (ProfileCleanupGuard(None), dir)
+            }
+            None => {
+                let dir = private_temp_dir().await?;
+                (ProfileCleanupGuard(Some(dir.clone())), dir)
+            }
+        };
         let mut cmd = Command::new(&options.chrome_path);
         cmd.kill_on_drop(true);
         // Extra switches go here and the guard's switches after them: Chrome
         // keeps the last occurrence of a switch, so the guard wins a duplicate.
         // `guard_overriding_switch` already refused the switches that would
         // replace the proxy outright (D-027 review).
-        for arg in chrome_launch_args(&options, &profile) {
+        let launch_args = chrome_launch_args(&options, &profile);
+        let uses_basic_store = launch_args
+            .iter()
+            .any(|arg| settings::is_plain_password_store_flag(arg));
+        for arg in launch_args {
             cmd.arg(arg);
         }
         if let Some(guard) = &net_guard {
@@ -754,9 +794,13 @@ impl BrowserClient {
         // With a session bus, Chrome moves itself into its own systemd scope
         // (`app-org.chromium.Chromium-<pid>.scope`) shortly after start. It
         // then leaves the caller's cgroup, so a service's MemoryMax no longer
-        // counts it and stopping the service does not stop it. Chrome needs no
-        // session bus here (`--password-store=basic`), so it gets none.
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+        // counts it and stopping the service does not stop it. Throwaway
+        // launches and explicit `--password-store=basic` runs need no session
+        // bus, so disable it there; persistent OS-keyring profiles keep it so
+        // libsecret / KWallet remain accessible (Issue #122 §3.1, D-063).
+        if options.user_data_dir.is_none() || uses_basic_store {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+        }
         die_with_parent(&mut cmd);
         // A spawn that never started leaves an unused profile behind; remove it
         // before returning, or repeated failures fill the temp directory with
@@ -1329,6 +1373,22 @@ impl BrowserClient {
         })
     }
 
+    /// Retrieve raw structured cookies from the browser profile via CDP
+    /// `Storage.getCookies` (Issue #122 §3.4). Cookie values are redacted in
+    /// [`CdpCookie`]'s [`std::fmt::Debug`] implementation.
+    pub async fn get_cookies(&self) -> Result<Vec<CdpCookie>, BrowserError> {
+        let result = self
+            .connection
+            .send("Storage.getCookies", json!({}), None)
+            .await?;
+        let cookies = result
+            .get("cookies")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_cdp_cookie).collect())
+            .unwrap_or_default();
+        Ok(cookies)
+    }
+
     /// Origins this client's pages committed, in visit order (upstream
     /// `context._origins`, which `storage_state` walks).
     pub async fn recorded_origins(&self) -> Vec<String> {
@@ -1639,7 +1699,24 @@ impl BrowserClient {
         // own a throwaway profile, and nesting the removal under the child check
         // left those behind.
         if let Some(mut child) = self.owned_child.take() {
-            let _ = child.kill().await;
+            if self.owned_profile.is_none() {
+                // Persistent profiles (Issue #122): request graceful close so
+                // Chrome flushes SQLite cookie/storage databases and clears
+                // `SingletonLock` before falling back to SIGKILL.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.connection.send("Browser.close", json!({}), None),
+                )
+                .await;
+                if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
+                }
+            } else {
+                let _ = child.kill().await;
+            }
         }
         if let Some(profile) = self.owned_profile.take() {
             discard_profile(&profile).await;
@@ -1688,6 +1765,67 @@ pub fn check_cdp_endpoint(endpoint: &str, allowed_hosts: Option<&str>) -> Result
             "cdp_url host {host} is not loopback; add it to RUSTSCRAPLING_CDP_ALLOWED_HOSTS to allow it"
         ))
     }
+}
+
+/// Structured cookie returned by CDP `Storage.getCookies`.
+///
+/// [`std::fmt::Debug`] always redacts `value` so cookie secrets cannot leak
+/// into logs, errors, or assertion diagnostics.
+#[derive(Clone, PartialEq)]
+pub struct CdpCookie {
+    pub domain: String,
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    pub secure: bool,
+    /// Expiration timestamp in Unix seconds, or `None` for session cookies.
+    pub expires: Option<f64>,
+}
+
+impl std::fmt::Debug for CdpCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdpCookie")
+            .field("domain", &self.domain)
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
+fn parse_cdp_cookie(raw: &Value) -> Option<CdpCookie> {
+    let domain = raw.get("domain").and_then(Value::as_str)?.to_owned();
+    let name = raw.get("name").and_then(Value::as_str)?.to_owned();
+    let value = raw
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let path = raw
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/")
+        .to_owned();
+    let secure = raw.get("secure").and_then(Value::as_bool).unwrap_or(false);
+    let is_session = raw.get("session").and_then(Value::as_bool).unwrap_or(false);
+    let expires = if is_session {
+        None
+    } else {
+        raw.get("expires")
+            .and_then(Value::as_f64)
+            .filter(|e| e.is_finite() && *e > 0.0)
+    };
+    Some(CdpCookie {
+        domain,
+        name,
+        value,
+        path,
+        secure,
+        expires,
+    })
 }
 
 /// Playwright's `Cookie` shape. CDP adds `size`, `session`, `priority`,
@@ -1745,10 +1883,6 @@ fn window_size_switch() -> String {
 struct ProfileCleanupGuard(Option<PathBuf>);
 
 impl ProfileCleanupGuard {
-    fn path(&self) -> &Path {
-        self.0.as_deref().expect("profile guard active")
-    }
-
     fn take(&mut self) -> Option<PathBuf> {
         self.0.take()
     }

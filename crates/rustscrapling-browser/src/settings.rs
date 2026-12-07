@@ -154,6 +154,55 @@ pub fn upstream_launch_args(headless: bool) -> Vec<String> {
     args
 }
 
+pub(crate) fn is_plain_password_store_flag(arg: &str) -> bool {
+    arg.strip_prefix("--password-store=")
+        .is_some_and(|val| val.trim().eq_ignore_ascii_case("basic"))
+}
+
+pub(crate) fn is_throwaway_keychain_flag(arg: &str) -> bool {
+    matches!(arg, "--use-mock-keychain" | "--disable-cookie-encryption")
+}
+
+/// Chromium launch switches for a persistent authenticated profile
+/// (Issue #122 §3.1, D-063).
+///
+/// Strips `--password-store=*`, `--use-mock-keychain`, and
+/// `--disable-cookie-encryption` from [`upstream_launch_args`] so persistent
+/// auth cookies stay encrypted with the OS keyring (matching non-CDP
+/// `auth login`). `--password-store=basic` is **only** emitted when
+/// `allow_plain_store` is explicitly `true`.
+pub fn auth_chrome_launch_args(
+    password_store: Option<&str>,
+    allow_plain_store: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = upstream_launch_args(true)
+        .into_iter()
+        .filter(|arg| !arg.starts_with("--password-store=") && !is_throwaway_keychain_flag(arg))
+        .collect();
+
+    let requested = password_store
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    match requested.as_deref() {
+        Some("basic") => {
+            if allow_plain_store {
+                args.push("--password-store=basic".to_owned());
+            }
+        }
+        Some(store) => {
+            args.push(format!("--password-store={store}"));
+        }
+        None if allow_plain_store => {
+            args.push("--password-store=basic".to_owned());
+        }
+        None => {}
+    }
+
+    args
+}
+
 /// Chrome keeps only the last `--enable-features`/`--disable-features`
 /// switch, so repeated lists (Playwright's and Scrapling's) are merged into
 /// one switch each, preserving first-seen order and dropping duplicates.
