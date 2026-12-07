@@ -403,6 +403,36 @@ async fn without_a_startable_chrome_the_hint_falls_back_to_the_primary() {
     assert_eq!(*obscura.calls.lock().await, 1);
 }
 
+#[tokio::test]
+async fn headed_unavailable_chrome_error_is_not_masked_by_primary_failure() {
+    let obscura = Scripted::new(Err(FetchError::new(
+        FetchErrorKind::Transport,
+        "Obscura has no headed mode",
+        "use Chrome",
+    )));
+    let chrome = Scripted::new(Err(FetchError::new(
+        FetchErrorKind::BrowserUnavailable,
+        "Could not initialize CDP browser: Missing X server or $DISPLAY",
+        "set DISPLAY",
+    )));
+    let ladder = BrowserLadder::with_fallback(obscura.clone(), "obscura", chrome.clone(), "chrome");
+    let err = ladder
+        .fetch_cloudflare("https://cf.example/", true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, FetchErrorKind::BrowserUnavailable);
+    assert!(
+        err.message.contains("Missing X server or $DISPLAY"),
+        "lost chrome root cause: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("Obscura has no headed mode"),
+        "expected primary context: {}",
+        err.message
+    );
+}
+
 /// One local HTTP answer: a Cloudflare challenge flagged by its header.
 async fn serve_cloudflare_challenge() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
