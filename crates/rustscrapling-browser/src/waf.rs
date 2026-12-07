@@ -194,16 +194,237 @@ pub fn detect_waf_body(html: &str) -> Option<WafChallengeVendor> {
     }
 
     // 6. Akamai Bot Manager / Kona Site Defender
-    if lower.contains("access denied")
+    if (lower.contains("access denied")
         && lower.contains("reference #")
         && (lower.contains("edgesuite.net")
             || lower.contains("akamaitechnologies")
-            || lower.contains("akamai"))
+            || lower.contains("akamai")))
+        || is_akamai_error_reference_html(html)
     {
         return Some(WafChallengeVendor::Akamai);
     }
 
     None
+}
+
+const AKAMAI_ERROR_MAX_TEXT: usize = 1_000;
+const AKAMAI_REF_ONLY_MAX_RESIDUAL_ALNUM: usize = 48;
+const AKAMAI_ERROR_PHRASES: &[&str] = &[
+    "access denied",
+    "you don't have permission to access",
+    "an error occurred while processing your request",
+    "service unavailable",
+    "the requested url could not be retrieved",
+    "invalid url",
+    "errors.edgesuite.net",
+    "akamaitechnologies",
+    "akamai",
+    "アクセスが拒否",
+    "アクセスできません",
+    "アクセスが制限",
+    "エラーが発生しました",
+    "表示できません",
+    "しばらく時間をおいて",
+];
+
+fn is_akamai_error_reference_html(html: &str) -> bool {
+    let Some(visible) = extract_visible_text_bounded(html, AKAMAI_ERROR_MAX_TEXT) else {
+        return false;
+    };
+    if visible.is_empty() {
+        return false;
+    }
+    let lower = visible
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+    if lower.contains("errors.edgesuite.net/") {
+        return true;
+    }
+    let Some((start, end)) = find_akamai_reference_span(&lower) else {
+        return false;
+    };
+    if AKAMAI_ERROR_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    let residual = lower[..start]
+        .chars()
+        .chain(lower[end..].chars())
+        .filter(|ch| ch.is_alphanumeric())
+        .count();
+    residual <= AKAMAI_REF_ONLY_MAX_RESIDUAL_ALNUM
+}
+
+fn find_akamai_reference_span(lower: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    for (pos, _) in lower.match_indices("reference") {
+        if pos > 0
+            && lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let mut cursor = pos + "reference".len();
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'#' {
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        let token_start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'.')
+        {
+            cursor += 1;
+        }
+        let mut token_end = cursor;
+        while token_end > token_start && bytes[token_end - 1] == b'.' {
+            token_end -= 1;
+        }
+        let token = &lower[token_start..token_end];
+        let mut parts = token.split('.');
+        let Some(seg1) = parts.next() else { continue };
+        let Some(seg2) = parts.next() else { continue };
+        let Some(seg3) = parts.next() else { continue };
+        let seg1_ok = (1..=4).contains(&seg1.len()) && seg1.bytes().all(|b| b.is_ascii_digit());
+        let seg2_ok = (4..=16).contains(&seg2.len()) && seg2.bytes().all(|b| b.is_ascii_hexdigit());
+        let seg3_ok = ((4..=16).contains(&seg3.len())
+            && seg3.bytes().all(|b| b.is_ascii_hexdigit()))
+            || seg3 == "edgesuite";
+        let rest_ok = parts.all(|p| !p.is_empty() && p.len() <= 24);
+        if seg1_ok && seg2_ok && seg3_ok && rest_ok {
+            return Some((pos, token_end));
+        }
+    }
+    None
+}
+
+/// Extract collapsed visible text outside `<head>`, `<title>`, `<script>`,
+/// `<style>`, comments, and tags. Returns `None` if text exceeds `max_chars`.
+fn extract_visible_text_bounded(source: &str, max_chars: usize) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    let mut out = String::new();
+    let mut count = 0usize;
+
+    let push_slice = |slice: &str, out: &mut String, count: &mut usize| -> bool {
+        for ch in slice.chars() {
+            if matches!(
+                ch,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
+            ) {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    if *count >= max_chars {
+                        return false;
+                    }
+                    out.push(' ');
+                    *count += 1;
+                }
+                continue;
+            }
+            if *count >= max_chars {
+                return false;
+            }
+            out.push(ch);
+            *count += 1;
+        }
+        true
+    };
+
+    let starts_tag = |rest: &[u8], name: &[u8]| {
+        rest.len() > name.len()
+            && rest[..name.len()].eq_ignore_ascii_case(name)
+            && matches!(rest[name.len()], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+    };
+    let skip_tag = |rest: &[u8]| {
+        let mut j = 0usize;
+        let mut quote = 0u8;
+        while j < rest.len() {
+            let b = rest[j];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                return j + 1;
+            }
+            j += 1;
+        }
+        rest.len()
+    };
+    let skip_until_close = |rest: &[u8], close: &[u8]| {
+        let mut j = 0usize;
+        while j + close.len() <= rest.len() {
+            if starts_tag(&rest[j..], close) {
+                return j + skip_tag(&rest[j..]);
+            }
+            j += 1;
+        }
+        rest.len()
+    };
+
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let skip = if rest.starts_with(b"<!--") {
+            let mut j = 4usize;
+            while j + 3 <= rest.len() && &rest[j..j + 3] != b"-->" {
+                j += 1;
+            }
+            Some(((j + 3).min(rest.len()), false))
+        } else if starts_tag(rest, b"<script") {
+            Some((skip_until_close(rest, b"</script"), false))
+        } else if starts_tag(rest, b"<style") {
+            Some((skip_until_close(rest, b"</style"), false))
+        } else if starts_tag(rest, b"<title") {
+            Some((skip_until_close(rest, b"</title"), false))
+        } else if starts_tag(rest, b"<head") {
+            let mut j = 0usize;
+            while j < rest.len() {
+                if starts_tag(&rest[j..], b"</head") || starts_tag(&rest[j..], b"<body") {
+                    j += skip_tag(&rest[j..]);
+                    break;
+                }
+                j += 1;
+            }
+            Some((j, false))
+        } else if rest[0] == b'<' {
+            Some((skip_tag(rest), true))
+        } else {
+            None
+        };
+        if let Some((adv, sep)) = skip {
+            if text_start < i && !push_slice(&source[text_start..i], &mut out, &mut count) {
+                return None;
+            }
+            if sep && !push_slice(" ", &mut out, &mut count) {
+                return None;
+            }
+            i += adv;
+            text_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if text_start < bytes.len() && !push_slice(&source[text_start..], &mut out, &mut count) {
+        return None;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    Some(out)
 }
 
 /// Run the per-vendor Chrome challenge strategy on the current page (#129).
@@ -416,6 +637,14 @@ mod tests {
             (
                 "<html><body>Request unsuccessful. Incapsula incident ID: 999</body></html>",
                 Some(WafChallengeVendor::Incapsula),
+            ),
+            (
+                "<html><body><p>Reference #18.30153b17.1764945123.1a2b3c4d</p></body></html>",
+                Some(WafChallengeVendor::Akamai),
+            ),
+            (
+                "<html><body><h1>Access Denied</h1><p>You don't have permission to access this server.</p><p>Reference #18.30153b17.1764945123.1a2b3c4d</p></body></html>",
+                Some(WafChallengeVendor::Akamai),
             ),
             (
                 "<html><body><main>Normal article content after challenge cleared.</main></body></html>",

@@ -225,17 +225,14 @@ pub fn classify_waf(status: u16, headers: &[(String, String)], body: &[u8]) -> O
     }
 
     // 6. Akamai Bot Manager / Kona Site Defender
+    let akamai_hdr = has_akamai_headers(headers);
     if (body_lower.contains("access denied")
         && body_lower.contains("reference #")
         && (body_lower.contains("edgesuite.net")
             || body_lower.contains("akamaitechnologies")
             || body_lower.contains("akamai")))
-        || (matches!(status, 403 | 429)
-            && (has_header_containing(headers, "server", "akamai")
-                || has_header_prefix(headers, "x-akamai-")
-                || has_set_cookie_containing(headers, "_abck=")
-                || has_set_cookie_containing(headers, "bm_sz=")
-                || has_set_cookie_containing(headers, "ak_bmsc=")))
+        || (matches!(status, 403 | 429) && akamai_hdr)
+        || is_akamai_error_reference_body(body, akamai_hdr)
     {
         return Some(WafVendor::Akamai);
     }
@@ -330,6 +327,137 @@ fn has_set_cookie_containing(headers: &[(String, String)], needle: &str) -> bool
     headers.iter().any(|(key, value)| {
         key.eq_ignore_ascii_case("set-cookie") && value.to_ascii_lowercase().contains(needle)
     })
+}
+
+/// Maximum collapsed visible body text length considered an Akamai error
+/// reference page rather than a full article quoting a reference ID (#236).
+const AKAMAI_ERROR_MAX_TEXT: usize = 1_000;
+
+/// Maximum remaining alphanumeric characters outside the Akamai `Reference #...`
+/// token for a bare reference-only body to be treated as a block page (#236).
+const AKAMAI_REF_ONLY_MAX_RESIDUAL_ALNUM: usize = 48;
+
+/// Maximum raw body bytes scanned directly by [`classify_waf`] when looking for
+/// an Akamai error reference hidden after large inline `<script>` / `<style>` blocks.
+const AKAMAI_BODY_SCAN_CAP: usize = 512 * 1024;
+
+const AKAMAI_ERROR_PHRASES: &[&str] = &[
+    "access denied",
+    "you don't have permission to access",
+    "an error occurred while processing your request",
+    "service unavailable",
+    "the requested url could not be retrieved",
+    "invalid url",
+    "errors.edgesuite.net",
+    "akamaitechnologies",
+    "akamai",
+    "アクセスが拒否",
+    "アクセスできません",
+    "アクセスが制限",
+    "エラーが発生しました",
+    "表示できません",
+    "しばらく時間をおいて",
+];
+
+pub(crate) fn has_akamai_headers(headers: &[(String, String)]) -> bool {
+    has_header_containing(headers, "server", "akamai")
+        || has_header_prefix(headers, "x-akamai-")
+        || has_set_cookie_containing(headers, "_abck=")
+        || has_set_cookie_containing(headers, "bm_sz=")
+        || has_set_cookie_containing(headers, "ak_bmsc=")
+}
+
+fn is_akamai_error_reference_body(body: &[u8], has_akamai_hdr: bool) -> bool {
+    let slice = &body[..body.len().min(AKAMAI_BODY_SCAN_CAP)];
+    let source = String::from_utf8_lossy(slice);
+    is_akamai_error_reference_source(&source, has_akamai_hdr)
+}
+
+/// Returns `true` when `source` (HTML or plain text) is an Akamai edge block /
+/// error reference page such as `Reference #18.30153b17.1764945123.1a2b3c4d`
+/// rather than a genuine content page (#236).
+pub(crate) fn is_akamai_error_reference_source(source: &str, has_akamai_hdr: bool) -> bool {
+    let (visible, too_long) =
+        crate::content::extract_collapsed_body_text(source, AKAMAI_ERROR_MAX_TEXT);
+    if too_long || visible.is_empty() {
+        return false;
+    }
+    let lower = visible
+        .to_ascii_lowercase()
+        .replace('\u{2019}', "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+    if lower.contains("errors.edgesuite.net/") {
+        return true;
+    }
+    let Some((ref_start, ref_end)) = find_akamai_reference_span(&lower) else {
+        return false;
+    };
+    if has_akamai_hdr
+        || AKAMAI_ERROR_PHRASES
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
+    let residual_alnum = lower[..ref_start]
+        .chars()
+        .chain(lower[ref_end..].chars())
+        .filter(|ch| ch.is_alphanumeric())
+        .count();
+    residual_alnum <= AKAMAI_REF_ONLY_MAX_RESIDUAL_ALNUM
+}
+
+/// Find a lowercase `reference #<digits>.<hex4+>.<hex4+|edgesuite>(.<alnum>)*`
+/// byte span inside `lower`.
+fn find_akamai_reference_span(lower: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    for (pos, _) in lower.match_indices("reference") {
+        if pos > 0
+            && lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let mut cursor = pos + "reference".len();
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'#' {
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        let token_start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'.')
+        {
+            cursor += 1;
+        }
+        let mut token_end = cursor;
+        while token_end > token_start && bytes[token_end - 1] == b'.' {
+            token_end -= 1;
+        }
+        let token = &lower[token_start..token_end];
+        let mut parts = token.split('.');
+        let Some(seg1) = parts.next() else { continue };
+        let Some(seg2) = parts.next() else { continue };
+        let Some(seg3) = parts.next() else { continue };
+        let seg1_ok = (1..=4).contains(&seg1.len()) && seg1.bytes().all(|b| b.is_ascii_digit());
+        let seg2_ok = (4..=16).contains(&seg2.len()) && seg2.bytes().all(|b| b.is_ascii_hexdigit());
+        let seg3_ok = ((4..=16).contains(&seg3.len())
+            && seg3.bytes().all(|b| b.is_ascii_hexdigit()))
+            || seg3 == "edgesuite";
+        let rest_ok = parts.all(|p| !p.is_empty() && p.len() <= 24);
+        if seg1_ok && seg2_ok && seg3_ok && rest_ok {
+            return Some((pos, token_end));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -452,5 +580,73 @@ mod tests {
         }
         assert_eq!(WafVendor::ALL.len(), 6);
         assert!(WafVendor::ALL.iter().all(|v| v.browser_bypassable()));
+    }
+
+    #[test]
+    fn detects_akamai_error_reference_pages_even_on_http_200_without_edgesuite_text() {
+        // Bare reference-only HTML (Rakuten-style #236 false success).
+        let bare = b"<html><head><title>Error</title></head><body><p>Reference #18.30153b17.1764945123.1a2b3c4d</p></body></html>";
+        assert_eq!(classify_waf(200, &[], bare), Some(WafVendor::Akamai));
+        let err = crate::content::content_defect(
+            200,
+            &hdrs(&[("content-type", "text/html; charset=utf-8")]),
+            bare,
+            crate::FetchTier::Http,
+            "https://www.rakuten.co.jp/",
+        )
+        .expect("bare Akamai reference page must not succeed");
+        assert_eq!(err.kind, crate::FetchErrorKind::Blocked);
+        assert_eq!(err.kind.as_str(), "source_refused");
+        assert_eq!(err.waf_vendor, Some(WafVendor::Akamai));
+
+        // Access Denied + Reference # without `edgesuite.net` or `akamai` substring.
+        let access_denied = b"<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>You don't have permission to access \"https://www.rakuten.co.jp/\" on this server.</p><p>Reference #18.30153b17.1764945123.1a2b3c4d</p></body></html>";
+        assert_eq!(
+            classify_waf(200, &[], access_denied),
+            Some(WafVendor::Akamai)
+        );
+
+        // Generic Akamai edge processing error.
+        let edge_err = b"<html><body>An error occurred while processing your request.<p>Reference #30.30153b17.1764945123.abcdef01</p></body></html>";
+        assert_eq!(classify_waf(200, &[], edge_err), Some(WafVendor::Akamai));
+
+        // Plain-text reference-only response.
+        assert_eq!(
+            classify_waf(200, &[], b"Reference #18.30153b17.1764945123.1a2b3c4d"),
+            Some(WafVendor::Akamai)
+        );
+
+        // Reference hidden after > 32 KiB inline script block.
+        let mut scripted = format!(
+            "<html><head><script>{}</script></head><body><p>Reference #18.30153b17.1764945123.1a2b3c4d</p></body></html>",
+            "var x = 1;\n".repeat(4_000)
+        )
+        .into_bytes();
+        assert!(scripted.len() > 32 * 1024);
+        assert_eq!(classify_waf(200, &[], &scripted), Some(WafVendor::Akamai));
+        scripted.clear();
+
+        // Short Japanese custom error page with Akamai reference.
+        let jp_err = "<html><body><p>現在アクセスできません。しばらく時間をおいて再度お試しください。</p><p>Reference #18.30153b17.1764945123.1a2b3c4d</p></body></html>".as_bytes();
+        assert_eq!(classify_waf(200, &[], jp_err), Some(WafVendor::Akamai));
+
+        // Long technical article quoting an Akamai Reference # must NOT be flagged.
+        let filler = "This engineering postmortem explains how CDN edge diagnostics correlate log entries across distributed caches. ".repeat(14);
+        let article = format!(
+            "<html><body><article><h1>Debugging Access Denied errors</h1><p>{filler}</p><p>Example token: Reference #18.30153b17.1764945123.1a2b3c4d</p></article></body></html>"
+        );
+        assert_eq!(
+            classify_waf(200, &hdrs(&[("server", "AkamaiGHost")]), article.as_bytes(),),
+            None
+        );
+
+        // Ordinary prose with a non-Akamai reference number must NOT be flagged.
+        let non_akamai =
+            b"<html><body><p>See Reference #1.2 for the latest catalog.</p></body></html>";
+        assert_eq!(classify_waf(200, &[], non_akamai), None);
+
+        // Medium prose mentioning a reference ID without error phrasing or Akamai headers must NOT be flagged.
+        let prose = b"<html><body><p>We recorded incident Reference #18.30153b17.1764945123.1a2b3c4d during our Tuesday morning migration rehearsal with the infrastructure engineering team.</p></body></html>";
+        assert_eq!(classify_waf(200, &[], prose), None);
     }
 }
