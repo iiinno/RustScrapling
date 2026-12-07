@@ -5,7 +5,7 @@ use crate::clearance::Clearance;
 use crate::content::content_defect;
 use crate::fingerprint::{FingerprintMetadata, FingerprintProfile};
 use crate::frameset::FrameSummary;
-use crate::hedge::DEFAULT_MAX_SPECULATIVE_HEDGES;
+use crate::hedge::env_max_speculative_hedges;
 use crate::playbook::ResponseSource;
 use crate::rate_limit::AimdConfig;
 use crate::waf::WafVendor;
@@ -648,7 +648,7 @@ impl Default for FetchOptions {
         Self {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
-            max_speculative_hedges: DEFAULT_MAX_SPECULATIVE_HEDGES,
+            max_speculative_hedges: env_max_speculative_hedges(),
             browser_timeout: None,
             request_budget: None,
             max_rate_limit_retries: 3,

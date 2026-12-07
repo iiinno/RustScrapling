@@ -16,6 +16,42 @@ use std::time::{Duration, Instant};
 /// Default cap on concurrent speculative HTTP + Browser hedged requests (#93).
 pub const DEFAULT_MAX_SPECULATIVE_HEDGES: usize = 2;
 
+/// Environment variable overriding `FetchOptions::max_speculative_hedges` for
+/// runtime A/B hedging comparisons (#93).
+pub const MAX_SPECULATIVE_HEDGES_ENV: &str = "RUSTSCRAPLING_MAX_SPECULATIVE_HEDGES";
+
+/// Upper bound applied when parsing [`MAX_SPECULATIVE_HEDGES_ENV`] to avoid
+/// allocating an excessive number of semaphore permits (#93).
+pub const MAX_SPECULATIVE_HEDGES_CAP: usize = 16;
+
+/// Parse a raw [`MAX_SPECULATIVE_HEDGES_ENV`] value into a bounded hedge limit (#93).
+///
+/// - `None`, empty/whitespace, or unparseable values fall back to
+///   [`DEFAULT_MAX_SPECULATIVE_HEDGES`].
+/// - `"0"`, `"false"`, `"off"`, or `"no"` (case-insensitive) return `0`
+///   (disables speculative HTTP + Browser hedging).
+/// - Valid `usize` values are clamped to [`MAX_SPECULATIVE_HEDGES_CAP`].
+pub fn parse_max_speculative_hedges(raw: Option<&str>) -> usize {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MAX_SPECULATIVE_HEDGES;
+    };
+    if trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) => n.min(MAX_SPECULATIVE_HEDGES_CAP),
+        Err(_) => DEFAULT_MAX_SPECULATIVE_HEDGES,
+    }
+}
+
+/// Read [`MAX_SPECULATIVE_HEDGES_ENV`] and return the resolved speculative hedge cap (#93).
+pub fn env_max_speculative_hedges() -> usize {
+    parse_max_speculative_hedges(std::env::var(MAX_SPECULATIVE_HEDGES_ENV).ok().as_deref())
+}
+
 pub(crate) enum TierOutcome {
     Done {
         response: FetchResponse,
@@ -639,6 +675,66 @@ impl Fetcher {
                 note_failure(first_error, later_errors, FetchTier::Browser, error);
                 HedgeResult::Continue(&[FetchTier::Headed][..])
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_speculative_hedges_defaults_on_missing_or_empty() {
+        assert_eq!(
+            parse_max_speculative_hedges(None),
+            DEFAULT_MAX_SPECULATIVE_HEDGES
+        );
+        assert_eq!(
+            parse_max_speculative_hedges(Some("")),
+            DEFAULT_MAX_SPECULATIVE_HEDGES
+        );
+        assert_eq!(
+            parse_max_speculative_hedges(Some("   \t\n ")),
+            DEFAULT_MAX_SPECULATIVE_HEDGES
+        );
+    }
+
+    #[test]
+    fn parse_max_speculative_hedges_disables_on_zero_and_falsy_words() {
+        for raw in [
+            "0", " 0 ", "false", "FALSE", "False", "off", "OFF", "no", "NO", "\toff\n",
+        ] {
+            assert_eq!(parse_max_speculative_hedges(Some(raw)), 0, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_max_speculative_hedges_clamps_valid_values() {
+        assert_eq!(parse_max_speculative_hedges(Some("1")), 1);
+        assert_eq!(parse_max_speculative_hedges(Some("2")), 2);
+        assert_eq!(parse_max_speculative_hedges(Some(" 8 ")), 8);
+        assert_eq!(
+            parse_max_speculative_hedges(Some("16")),
+            MAX_SPECULATIVE_HEDGES_CAP
+        );
+        assert_eq!(
+            parse_max_speculative_hedges(Some("17")),
+            MAX_SPECULATIVE_HEDGES_CAP
+        );
+        assert_eq!(
+            parse_max_speculative_hedges(Some("9999")),
+            MAX_SPECULATIVE_HEDGES_CAP
+        );
+    }
+
+    #[test]
+    fn parse_max_speculative_hedges_falls_back_on_invalid_strings() {
+        for raw in ["abc", "-1", "1.5", "true", "on", "yes", "2x"] {
+            assert_eq!(
+                parse_max_speculative_hedges(Some(raw)),
+                DEFAULT_MAX_SPECULATIVE_HEDGES,
+                "raw={raw:?}"
+            );
         }
     }
 }
