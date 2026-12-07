@@ -12,6 +12,14 @@ impl Fetcher {
         tier: FetchTier,
     ) -> Result<FetchResponse, FetchError> {
         let host = domain(&request.url)?;
+        if let Some(auth_runtime) = self.auth.clone() {
+            if let Some(grant) = auth_runtime.store().grant_for_url(&request.url)? {
+                let allow_escalation = tier != FetchTier::Http;
+                return self
+                    .fetch_authenticated(request, tier, allow_escalation, auth_runtime, grant)
+                    .await;
+            }
+        }
         let fingerprint = self.effective_fingerprint();
         fingerprint.apply_to_http_request(&mut request);
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
@@ -98,6 +106,13 @@ impl Fetcher {
         let host = domain(&request.url)?;
         if start == FetchTier::Auto {
             return self.fetch(request, FetchTier::Auto).await;
+        }
+        if let Some(auth_runtime) = self.auth.clone() {
+            if let Some(grant) = auth_runtime.store().grant_for_url(&request.url)? {
+                return self
+                    .fetch_authenticated(request, start, true, auth_runtime, grant)
+                    .await;
+            }
         }
         let fingerprint = self.effective_fingerprint();
         fingerprint.apply_to_http_request(&mut request);

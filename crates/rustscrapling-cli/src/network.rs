@@ -803,6 +803,9 @@ fn execute_tier(
     if !response.actions.is_empty() {
         document["actions"] = serde_json::to_value(&response.actions).unwrap_or_else(|_| json!([]));
     }
+    if let Some(auth) = &response.auth {
+        document["auth"] = json!(auth);
+    }
     Ok((document, decoded, proxy.body))
 }
 
