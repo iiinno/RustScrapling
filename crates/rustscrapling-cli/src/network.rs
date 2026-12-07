@@ -590,9 +590,6 @@ fn execute_request(
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
-<<<<<<< HEAD
-    options.output_controls.check_options(options.format)?;
-=======
     let (document, decoded, body) = execute_tier(target, options, tier)?;
     emit_output(
         document,
@@ -616,7 +613,7 @@ fn execute_tier(
     options: &RequestOptions,
     tier: FetchTier,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
->>>>>>> 1ff5e47 (feat(cli): add batch --stdin NDJSON, --explain dry-run, and non-interactive fail-fast (#247))
+    options.output_controls.check_options(options.format)?;
     let lb = options.limitbreak.resolve()?;
     if options.timeout == 0 {
         return Err(error(
