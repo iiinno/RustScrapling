@@ -63,6 +63,11 @@ TOOLS = {
                            "desc": "RustScrapling CLI `auto --direct`。毎回起動、daemon なし"},
     "rustscrapling_warm": {"script": "rustscrapling_warm.py", "rs": True, "state": "warm", "daemon": True,
                            "desc": "RustScrapling CLI `auto` + 専用 daemon (run.py が起動・停止)"},
+    "rustscrapling_warm_nohedge": {
+        "script": "rustscrapling_warm_nohedge.py", "rs": True, "state": "warm", "daemon": True,
+        "daemon_env": {"RUSTSCRAPLING_MAX_SPECULATIVE_HEDGES": "0"},
+        "desc": "RustScrapling CLI `auto` + 専用 daemon (投機的並走なし: RUSTSCRAPLING_MAX_SPECULATIVE_HEDGES=0)",
+    },
     "scrapling_fetcher": {"script": "scrapling_fetcher.py", "state": "cold",
                           "desc": "本家 Scrapling v0.5 Fetcher"},
     "scrapling_stealthy": {"script": "scrapling_stealthy.py", "state": "cold", "browser": True,
@@ -189,12 +194,14 @@ def base_env(venv: Path, tool: dict, tmp: str) -> dict:
 class Daemon:
     """自分専用の state ファイル (mode 700 のディレクトリ) で別の daemon を起動し、自分の PID だけを止める。"""
 
-    def __init__(self, venv: Path):
+    def __init__(self, venv: Path, extra_env: dict[str, str] | None = None):
         self.dir = tempfile.mkdtemp(prefix="bench-fair-daemon-")  # mkdtemp は 0700
         self.state = os.path.join(self.dir, "state.json")
         self.pid: int | None = None
+        self.extra_env = dict(extra_env or {})
         self.env = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
                     "RUSTSCRAPLING_OBSCURA_PATH": RS_OBSCURA, "RUSTSCRAPLING_CHROME_PATH": RS_CHROME}
+        self.env.update(self.extra_env)
 
     def start(self):
         p = subprocess.run([RS_BIN, "daemon", "--state-file", self.state, "start", "--direct"], env=self.env,
@@ -205,6 +212,7 @@ class Daemon:
 
     def stop(self):
         if self.pid is None:
+            shutil.rmtree(self.dir, ignore_errors=True)
             return
         try:
             subprocess.run([RS_BIN, "daemon", "--state-file", self.state, "stop"], env=self.env,
@@ -372,16 +380,29 @@ def main(argv=None):
     meta_path = out.with_suffix(".meta.json")
     py = str(venv / "bin" / "python")
 
-    daemon = None
-    if any(TOOLS[t].get("daemon") for t in tools):
-        daemon = Daemon(venv)
-        meta["warm_daemon"] = daemon.start()
-        print(f"daemon 起動 pid={daemon.pid} (専用 state: {daemon.state})", file=sys.stderr)
-
+    daemons: dict[str, Daemon] = {}
+    warm_daemons_meta: dict[str, dict] = {}
     seq = 0
     warm_count = {t: 0 for t in tools}
     n = len(tools)
     try:
+        for t in tools:
+            if not TOOLS[t].get("daemon"):
+                continue
+            extra_env = TOOLS[t].get("daemon_env")
+            d_proc = Daemon(venv, extra_env=extra_env)
+            daemons[t] = d_proc
+            started = d_proc.start()
+            warm_daemons_meta[t] = {**started, "env": dict(extra_env)} if extra_env else started
+            env_note = f", env={extra_env}" if extra_env else ""
+            print(f"daemon 起動 [{t}] pid={d_proc.pid} (専用 state: {d_proc.state}{env_note})", file=sys.stderr)
+        if warm_daemons_meta:
+            meta["warm_daemons"] = warm_daemons_meta
+            if "rustscrapling_warm" in warm_daemons_meta:
+                meta["warm_daemon"] = warm_daemons_meta["rustscrapling_warm"]
+            elif len(warm_daemons_meta) == 1:
+                meta["warm_daemon"] = next(iter(warm_daemons_meta.values()))
+
         with open(out, "w", encoding="utf-8") as fo, open(fail_dir / (out.stem + ".failures.jsonl"), "w",
                                                           encoding="utf-8") as ff:
             for ui, e in enumerate(entries):
@@ -395,17 +416,18 @@ def main(argv=None):
                     for k in range(n):
                         name = tools[(k + ui + trial) % n]
                         tool = TOOLS[name]
+                        tool_daemon = daemons.get(name)
                         tmp = tempfile.mkdtemp(prefix="bench-fair-")
                         env = base_env(venv, tool, tmp)
-                        if tool.get("daemon"):
-                            env["RUSTSCRAPLING_DAEMON_STATE_FILE"] = daemon.state
+                        if tool_daemon:
+                            env["RUSTSCRAPLING_DAEMON_STATE_FILE"] = tool_daemon.state
                         argv_ = [py, str(ADAPTERS / tool["script"]), "--url", e["url"],
                                  "--timeout", str(max(1.0, args.timeout - 2))]
                         if tool.get("rs"):  # RustScrapling は自分の既定 timeout=30 で動かす (daemon 利用の条件)
                             argv_ = [py, str(ADAPTERS / tool["script"]), "--url", e["url"],
                                      "--timeout", str(args.timeout)]
                         try:
-                            m = run_trial(argv_, env, args.timeout, tmp, daemon.pid if tool.get("daemon") else None)
+                            m = run_trial(argv_, env, args.timeout, tmp, tool_daemon.pid if tool_daemon else None)
                         finally:
                             shutil.rmtree(tmp, ignore_errors=True)
                         res = m["result"]
@@ -438,14 +460,14 @@ def main(argv=None):
                                                  "text_head": ((res or {}).get("text") or "")[:400],
                                                  "stderr_tail": m["stderr_tail"]}, ensure_ascii=False) + "\n")
                             ff.flush()
-                        print(f'[{seq}] {name:19} {e["id"]} #{trial} {d["verdict"]:8} {m["elapsed_s"]:6.2f}s '
+                        print(f'[{seq}] {name:26} {e["id"]} #{trial} {d["verdict"]:8} {m["elapsed_s"]:6.2f}s '
                               f'rss={m["peak_rss_mb"]:.0f}MB', file=sys.stderr)
                         time.sleep(args.delay)
         meta["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         meta["trials"] = seq
     finally:
-        if daemon:
-            daemon.stop()
+        for d_proc in daemons.values():
+            d_proc.stop()
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"記録: {out}\n条件: {meta_path}", file=sys.stderr)
     return 0
