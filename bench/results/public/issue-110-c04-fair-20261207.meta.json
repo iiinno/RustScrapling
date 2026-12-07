@@ -1,0 +1,57 @@
+{
+  "schema": "rustscrapling-bench-fair/1",
+  "started_at": "2026-12-07T15:13:04+00:00",
+  "git_commit": "5b885f5f1f019b44a4e1abf2d5693ff3025786f2",
+  "git_dirty": true,
+  "git_branch": "perf/issue-110-cloudflare-stage-timing",
+  "urls_version": 2,
+  "tools": [
+    "rustscrapling_cold",
+    "playwright"
+  ],
+  "iterations": 5,
+  "trial_timeout_s": 30.0,
+  "inter_trial_delay_s": 1.0,
+  "concurrency": 1,
+  "order": "URL ごとにシャッフル (seed 固定)、試行ごとにツール順を回転",
+  "proxy": "なし",
+  "network_note": "",
+  "rustscrapling": {
+    "bin": "/home/inouemasaki/.cache/rs-target/gemini-110/release/rustscrapling",
+    "sha256": "41d972b537677d37f811aad06696234e5a56a814651b38f2eb55c3e0c1b59399",
+    "version": "rustscrapling 0.1.2",
+    "chrome": "Google Chrome for Testing 156.0.8078.80",
+    "chrome_path": "/home/inouemasaki/services/research-stack/chrome/chrome-156.0.8078.80-linux64/chrome-linux64/chrome",
+    "obscura_sha256": "547f9d8a60048983f0e45c310f160d1239575af062af28e4f6755e361f8abcbf"
+  },
+  "python": "3.12.16",
+  "packages": {
+    "scrapling": "0.5",
+    "patchright": "1.64.4",
+    "playwright": "1.62.0",
+    "curl_cffi": "0.17.0",
+    "camoufox": "0.5.9",
+    "crawl4ai": "0.9.5",
+    "psutil": "7.2.2"
+  },
+  "camoufox_browser": [
+    "camoufox/browsers/official/158.0.1-beta.41-3f2eb1d0"
+  ],
+  "playwright_browsers": [
+    "chromium-1234",
+    "chromium-1248",
+    "chromium_headless_shell-1234",
+    "chromium_headless_shell-1248"
+  ],
+  "os": "Linux-6.18.64-1-lts-x86_64-with-glibc2.44",
+  "kernel": "6.18.64-1-lts",
+  "cpu_model": "AMD Ryzen 7 7735HS with Radeon Graphics",
+  "cpu_count": 16,
+  "mem_total_mb": 30837,
+  "resource_scope": "ピーク RSS = adapter 子プロセスのツリー (warm は daemon のツリーを加える) の RSS 合計の最大値 (20 ms 間隔)。CPU 時間 = wait4 の rusage (待たれた子孫を含む) + warm は daemon ツリーの増分。親が別になったプロセスは含まない。",
+  "urls_excluded_by_terms": 0,
+  "urls_count": 1,
+  "venv": "bench-venv",
+  "finished_at": "2026-12-07T15:14:18+00:00",
+  "trials": 10
+}

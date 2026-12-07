@@ -29,8 +29,9 @@ def main(warm: bool) -> None:
     except subprocess.TimeoutExpired:
         emit(error={"kind": "timeout", "message": "rustscrapling CLI が時間内に終わらなかった"})
         return
+    raw_json = p.stdout.strip() or p.stderr.strip()
     try:
-        d = json.loads(p.stdout)
+        d = json.loads(raw_json)
     except json.JSONDecodeError:
         emit(error={"kind": "other", "message": f"JSON でない出力 rc={p.returncode}: {p.stderr[-200:]}"})
         return

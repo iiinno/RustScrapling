@@ -381,7 +381,8 @@ pub struct BrowserClient {
 
 mod content_wait;
 use content_wait::{
-    extension_reason, page_activity_snapshot, ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS,
+    extension_reason, page_activity_snapshot, should_stop_embedded_turnstile_wait,
+    ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS,
 };
 
 fn remaining_until(deadline: tokio::time::Instant) -> Duration {
@@ -433,14 +434,17 @@ async fn wait_after_load(
         }
     } else if !wait.is_requested() {
         let initial = page_activity_snapshot(page).await;
-        let is_interstitial = if after_solve {
-            false
+        let initial_challenge = if after_solve {
+            None
         } else {
-            matches!(
-                cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?),
-                Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
-            )
+            cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?)
         };
+        let is_interstitial = matches!(
+            initial_challenge,
+            Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
+        );
+        let embedded_turnstile =
+            initial_challenge == Some(cloudflare::CloudflareChallenge::Embedded);
         if initial.text.is_none_or(|len| len < THIN_PAGE_TEXT) && !is_interstitial {
             // Wait for the content itself rather than for the network: Obscura
             // reports idle before an app's data request lands, and a page's
@@ -480,11 +484,24 @@ async fn wait_after_load(
                     stillness.mark_active();
                 }
                 let quiet = stillness.still_for(snap.text);
+                let in_flight = stillness.is_in_flight();
                 if after_solve && quiet >= SOLVED_PAGE_QUIET {
                     break;
                 }
+                if should_stop_embedded_turnstile_wait(
+                    embedded_turnstile,
+                    snap.text,
+                    in_flight,
+                    quiet,
+                ) {
+                    transport::trace(format_args!(
+                        "content_wait stopped early reason=embedded_turnstile_quiet elapsed={}ms quiet={}ms",
+                        started.elapsed().as_millis(),
+                        quiet.as_millis()
+                    ));
+                    break;
+                }
                 let elapsed = started.elapsed();
-                let in_flight = stillness.is_in_flight();
                 if !should_extend_wait(elapsed, in_flight, quiet) {
                     break;
                 }
