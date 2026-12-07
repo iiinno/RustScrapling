@@ -956,9 +956,12 @@ impl HttpClient {
     }
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let response = self.request_inner(request.clone(), false).await?;
+        let deadline = tokio::time::Instant::now() + self.options.timeout;
+        let response = self.request_inner(request.clone(), false, deadline).await?;
         if self.options.ip_family_failover && matches!(response.status, 403 | 429) {
-            return self.try_ip_family_failover(&request, response).await;
+            return self
+                .try_ip_family_failover(&request, response, deadline)
+                .await;
         }
         Ok(response)
     }
@@ -967,6 +970,7 @@ impl HttpClient {
         &self,
         request: &HttpRequest,
         response: HttpResponse,
+        deadline: tokio::time::Instant,
     ) -> Result<HttpResponse, HttpError> {
         // Explicit proxies resolve the target remotely, so local IPv4/IPv6 failover does not apply.
         if self.options.proxy.is_some()
@@ -1041,10 +1045,18 @@ impl HttpClient {
             return Ok(response);
         }
 
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(response);
+        }
         let mut alt_options = self.options.clone();
         alt_options.ip_family = Some(alt_family);
         alt_options.ip_family_failover = false;
         alt_options.retries = 0;
+        alt_options.timeout = alt_options.timeout.min(remaining);
+        alt_options.connect_timeout = alt_options.connect_timeout.min(remaining);
+        alt_options.read_timeout = alt_options.read_timeout.min(remaining);
+        alt_options.http3_probe_timeout = alt_options.http3_probe_timeout.min(remaining);
         let Ok(alt_client) = Self::new(alt_options) else {
             return Ok(response);
         };
@@ -1052,8 +1064,13 @@ impl HttpClient {
 
         let mut retry_req = request.clone();
         retry_req.url = url.to_string();
-        match alt_client.request_inner(retry_req, true).await {
-            Ok(mut alt_resp) if !matches!(alt_resp.status, 403 | 429) => {
+        match tokio::time::timeout_at(
+            deadline,
+            alt_client.request_inner(retry_req, true, deadline),
+        )
+        .await
+        {
+            Ok(Ok(mut alt_resp)) if !matches!(alt_resp.status, 403 | 429) => {
                 alt_resp.attempts = response.attempts.saturating_add(alt_resp.attempts);
                 alt_resp.ip_family = Some(alt_family);
                 alt_resp.ip_family_failed_over = true;
@@ -1067,6 +1084,7 @@ impl HttpClient {
         &self,
         request: HttpRequest,
         first_hop_checked: bool,
+        deadline: tokio::time::Instant,
     ) -> Result<HttpResponse, HttpError> {
         // A client that must refuse internal destinations validates every hop,
         // so it has to walk redirects itself even when only the first request is
@@ -1077,16 +1095,17 @@ impl HttpClient {
             || self.options.dns_over_https.is_some()
             || self.options.ip_family.is_some();
         if !(self.options.follow_redirects && guarded) {
-            return self.request_hop(request, first_hop_checked).await;
+            return self.request_hop(request, first_hop_checked, deadline).await;
         }
         let limit = self.options.max_redirects.unwrap_or(100).min(100);
         let mut request = request;
         let origin = Url::parse(&request.url).ok();
         for hop in 0.. {
+            remaining_until(deadline)?;
             // The first URL is checked by `request_hop` unless already pre-checked;
             // every later hop was checked by the walker below, so it is never resolved twice.
             let response = self
-                .request_hop(request.clone(), first_hop_checked || hop > 0)
+                .request_hop(request.clone(), first_hop_checked || hop > 0, deadline)
                 .await?;
             let location = response
                 .headers
@@ -1110,7 +1129,9 @@ impl HttpClient {
             validate_hop_url(&next, true)?;
             // Resolve the target once, apply the destination policy and pin the
             // checked addresses for this hop (D-023).
-            self.check_hop(&next, true).await?;
+            tokio::time::timeout_at(deadline, self.check_hop(&next, true))
+                .await
+                .map_err(|_| deadline_timeout_error())??;
             // 303 (and 301/302 for POST) switch to GET without a body.
             let method = request.method.to_ascii_uppercase();
             if response.status == 303 && method != "HEAD"
@@ -1139,6 +1160,7 @@ impl HttpClient {
         &self,
         request: HttpRequest,
         destination_checked: bool,
+        deadline: tokio::time::Instant,
     ) -> Result<HttpResponse, HttpError> {
         let url = Url::parse(&request.url)
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
@@ -1150,7 +1172,9 @@ impl HttpClient {
         // and every redirect hop (D-023). A hop the walker already checked is
         // not resolved again (D-024).
         if !destination_checked {
-            self.check_hop(&url, false).await?;
+            tokio::time::timeout_at(deadline, self.check_hop(&url, false))
+                .await
+                .map_err(|_| deadline_timeout_error())??;
         }
         let pinned = url.host_str().and_then(|host| self.pins.pinned_ips(host));
         let mut headers = HeaderMap::with_capacity(request.headers.len());
@@ -1193,7 +1217,8 @@ impl HttpClient {
         ) && quic::can_attempt(&self.options, &url)
         {
             http3_attempted = true;
-            let timeout = self.options.http3_probe_timeout.min(self.options.timeout);
+            let remaining = remaining_until(deadline)?;
+            let timeout = self.options.http3_probe_timeout.min(remaining);
             let result = tokio::time::timeout(
                 timeout,
                 quic::fetch(
@@ -1246,6 +1271,7 @@ impl HttpClient {
             (host, port, sent_headers)
         });
         for attempt in 1..=max_attempts {
+            let remaining = remaining_until(deadline)?;
             let index = self
                 .options
                 .proxy_rotator
@@ -1253,7 +1279,8 @@ impl HttpClient {
                 .map_or(0, ProxyRotator::next_index);
             let mut builder = self.clients[index]
                 .request(method.clone(), url.as_str())
-                .headers(headers.clone());
+                .headers(headers.clone())
+                .timeout(remaining);
             if let Some(ref body) = request.body {
                 builder = builder.body(body.clone());
             }
@@ -1262,13 +1289,22 @@ impl HttpClient {
             // next to the request instead of inside it. Opt-in only.
             let probe = match (&self.trace, &trace_meta) {
                 (Some(trace), Some((host, port, _))) if trace.probes() => {
-                    trace.probe(host, *port).await
+                    tokio::time::timeout_at(deadline, trace.probe(host, *port))
+                        .await
+                        .ok()
+                        .flatten()
                 }
                 _ => None,
             };
             let sent = Instant::now();
 
-            match builder.send().await {
+            let send_outcome = match tokio::time::timeout_at(deadline, builder.send()).await {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(err)) => Err(HttpError::from_wreq(err)),
+                Err(_) => Err(deadline_timeout_error()),
+            };
+
+            match send_outcome {
                 Ok(response) => {
                     let headers_at = Instant::now();
                     let status = response.status().as_u16();
@@ -1276,8 +1312,12 @@ impl HttpClient {
                         && attempt < max_attempts
                         && self.is_retryable_status(status)
                     {
-                        tokio::time::sleep(self.retry_delay(attempt)).await;
-                        continue;
+                        let delay = self.retry_delay(attempt);
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if delay < left {
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
                     }
                     let final_url = response.uri().to_string();
                     let http_version = match response.version() {
@@ -1311,7 +1351,11 @@ impl HttpClient {
                             .min(1024 * 1024) as usize,
                     );
                     let mut stream = response.bytes_stream();
-                    while let Some(chunk) = stream.next().await {
+                    while let Some(chunk) =
+                        tokio::time::timeout_at(deadline, stream.next())
+                            .await
+                            .map_err(|_| deadline_timeout_error().with_status(status))?
+                    {
                         let chunk = chunk
                             .map_err(|error| HttpError::from_wreq(error).with_status(status))?;
                         if chunk.len() > self.options.max_body_bytes.saturating_sub(body.len()) {
@@ -1358,8 +1402,7 @@ impl HttpClient {
                         ip_family_failed_over: false,
                     });
                 }
-                Err(err) => {
-                    let error = HttpError::from_wreq(err);
+                Err(error) => {
                     if let Some(trace) = &self.trace {
                         trace.request(metrics::Attempt {
                             method: request.method.as_str(),
@@ -1394,16 +1437,38 @@ impl HttpClient {
                                 | ErrorKind::UnexpectedEof
                                 | ErrorKind::Transport
                         );
-                    if attempt == max_attempts || !retry {
+                    let delay = self.retry_delay(attempt);
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if attempt == max_attempts
+                        || !retry
+                        || remaining.is_zero()
+                        || delay >= remaining
+                    {
                         return Err(error);
                     }
                     last_error = Some(error);
-                    tokio::time::sleep(self.retry_delay(attempt)).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
         Err(last_error
             .unwrap_or_else(|| HttpError::new(ErrorKind::Transport, "no HTTP attempts ran")))
+    }
+}
+
+fn deadline_timeout_error() -> HttpError {
+    HttpError::new(
+        ErrorKind::Timeout,
+        "request exceeded overall timeout deadline",
+    )
+}
+
+fn remaining_until(deadline: tokio::time::Instant) -> Result<Duration, HttpError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        Err(deadline_timeout_error())
+    } else {
+        Ok(remaining)
     }
 }
 

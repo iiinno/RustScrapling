@@ -397,117 +397,144 @@ pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Resu
         .enable_all()
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
+    let total = Duration::from_secs(options.timeout);
     let (response, frames, response_source): (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
         Option<rustscrapling_fetch::ResponseSource>,
     ) = runtime.block_on(async {
-        if method == "GET" {
-            if let Some(result) =
-                request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
-            {
-                return Ok::<_, String>((
+        let deadline = tokio::time::Instant::now() + total;
+        let run_future = async {
+            if method == "GET" {
+                if let Some(result) =
+                    request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
+                {
+                    return Ok::<_, String>((
+                        rustscrapling_http::HttpResponse {
+                            status: result.status,
+                            final_url: result.final_url,
+                            headers: result.headers,
+                            body: result.body,
+                            http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
+                            attempts: 1,
+                            http3_attempted: false,
+                            ip_family: None,
+                            ip_family_failed_over: false,
+                        },
+                        Vec::new(),
+                        None,
+                    ));
+                }
+            }
+            let client = HttpClient::new(transport_options(options)).map_err(|err| {
+                error(
+                    err.kind.as_str(),
+                    &err.message,
+                    "Check network/proxy/TLS settings",
+                )
+            })?;
+            let mut request = HttpRequest::new(method, target);
+            fingerprint.apply_to_http_request(&mut request);
+            if let Some(data) = &options.data {
+                request = request.body(data.as_bytes().to_vec());
+            }
+            if let Some(lb_runtime) = &lb {
+                let policy = FetchPolicy {
+                    timeout: Some(total),
+                    request_budget: Some(total),
+                    ..FetchPolicy::default()
+                };
+                let fetcher = Fetcher::new(client, policy)
+                    .with_fingerprint(fingerprint.clone())
+                    .with_limitbreak(std::sync::Arc::clone(lb_runtime));
+                let resp = fetcher
+                    .fetch(request, FetchTier::Http)
+                    .await
+                    .map_err(fetch_error)?;
+                return Ok((
                     rustscrapling_http::HttpResponse {
-                        status: result.status,
-                        final_url: result.final_url,
-                        headers: result.headers,
-                        body: result.body,
-                        http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
-                        attempts: 1,
+                        status: resp.status,
+                        final_url: resp.final_url,
+                        headers: resp.headers,
+                        body: resp.body,
+                        http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
+                        attempts: resp.attempt_metadata.total.max(resp.attempts.len() as u32),
                         http3_attempted: false,
                         ip_family: None,
                         ip_family_failed_over: false,
                     },
-                    Vec::new(),
-                    None,
+                    resp.frames,
+                    resp.source,
                 ));
             }
-        }
-        let client = HttpClient::new(transport_options(options)).map_err(|err| {
-            error(
-                err.kind.as_str(),
-                &err.message,
-                "Check network/proxy/TLS settings",
-            )
-        })?;
-        let mut request = HttpRequest::new(method, target);
-        fingerprint.apply_to_http_request(&mut request);
-        if let Some(data) = &options.data {
-            request = request.body(data.as_bytes().to_vec());
-        }
-        if let Some(lb_runtime) = &lb {
-            let fetcher = Fetcher::new(client, FetchPolicy::default())
-                .with_fingerprint(fingerprint.clone())
-                .with_limitbreak(std::sync::Arc::clone(lb_runtime));
-            let resp = fetcher
-                .fetch(request, FetchTier::Http)
-                .await
-                .map_err(fetch_error)?;
-            return Ok((
-                rustscrapling_http::HttpResponse {
-                    status: resp.status,
-                    final_url: resp.final_url,
-                    headers: resp.headers,
-                    body: resp.body,
-                    http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
-                    attempts: resp.attempt_metadata.total.max(resp.attempts.len() as u32),
-                    http3_attempted: false,
-                    ip_family: None,
-                    ip_family_failed_over: false,
-                },
-                resp.frames,
-                resp.source,
-            ));
-        }
-        let mut resp = client.request(request).await.map_err(|err| {
-            let hint = if err.is_connection_refused() {
-                "Check that the target host and port are reachable and accepting connections"
-            } else {
-                match err.kind {
-                    rustscrapling_http::ErrorKind::Proxy => {
-                        "Check the configured proxy and credentials"
+            let mut resp = client.request(request).await.map_err(|err| {
+                let hint = if err.is_connection_refused() {
+                    "Check that the target host and port are reachable and accepting connections"
+                } else {
+                    match err.kind {
+                        rustscrapling_http::ErrorKind::Proxy => {
+                            "Check the configured proxy and credentials"
+                        }
+                        rustscrapling_http::ErrorKind::Dns => "Check DNS and hostname",
+                        rustscrapling_http::ErrorKind::Timeout => {
+                            "Increase --timeout or retry later"
+                        }
+                        rustscrapling_http::ErrorKind::Tls => {
+                            "Check CA trust; do not disable certificate verification"
+                        }
+                        rustscrapling_http::ErrorKind::TlsHandshake
+                        | rustscrapling_http::ErrorKind::ConnectionRefused
+                        | rustscrapling_http::ErrorKind::ConnectionReset
+                        | rustscrapling_http::ErrorKind::UnexpectedEof => err.hint(),
+                        _ => "Inspect the URL and retry using another acquisition tier",
                     }
-                    rustscrapling_http::ErrorKind::Dns => "Check DNS and hostname",
-                    rustscrapling_http::ErrorKind::Timeout => "Increase --timeout or retry later",
-                    rustscrapling_http::ErrorKind::Tls => {
-                        "Check CA trust; do not disable certificate verification"
+                };
+                let deadline = (err.kind == rustscrapling_http::ErrorKind::Timeout)
+                    .then_some(rustscrapling_fetch::DEADLINE_TIER_HTTP);
+                failure(
+                    err.kind.as_str(),
+                    &err.message,
+                    hint,
+                    err.status,
+                    None,
+                    &[],
+                    deadline,
+                )
+            })?;
+            let mut frames = Vec::new();
+            if (200..300).contains(&resp.status) {
+                if let Ok(decoded) = ContentInput::from(&resp).decode_source() {
+                    if let Some(fs) =
+                        rustscrapling_fetch::fetch_frameset_html(&client, &decoded, &resp.final_url)
+                            .await
+                    {
+                        resp.body = fs.combined_html.into_bytes();
+                        resp.headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                        resp.headers
+                            .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
+                        frames = fs.frames;
                     }
-                    rustscrapling_http::ErrorKind::TlsHandshake
-                    | rustscrapling_http::ErrorKind::ConnectionRefused
-                    | rustscrapling_http::ErrorKind::ConnectionReset
-                    | rustscrapling_http::ErrorKind::UnexpectedEof => err.hint(),
-                    _ => "Inspect the URL and retry using another acquisition tier",
-                }
-            };
-            let deadline = (err.kind == rustscrapling_http::ErrorKind::Timeout)
-                .then_some(rustscrapling_fetch::DEADLINE_TIER_HTTP);
-            failure(
-                err.kind.as_str(),
-                &err.message,
-                hint,
-                err.status,
-                None,
-                &[],
-                deadline,
-            )
-        })?;
-        let mut frames = Vec::new();
-        if (200..300).contains(&resp.status) {
-            if let Ok(decoded) = ContentInput::from(&resp).decode_source() {
-                if let Some(fs) =
-                    rustscrapling_fetch::fetch_frameset_html(&client, &decoded, &resp.final_url)
-                        .await
-                {
-                    resp.body = fs.combined_html.into_bytes();
-                    resp.headers
-                        .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-                    resp.headers
-                        .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
-                    frames = fs.frames;
                 }
             }
-        }
-        Ok((resp, frames, None))
+            Ok((resp, frames, None))
+        };
+        tokio::time::timeout_at(deadline, run_future)
+            .await
+            .unwrap_or_else(|_| {
+                Err(failure(
+                    FetchErrorKind::Timeout.as_str(),
+                    &format!(
+                        "The acquisition did not finish within --timeout {}s",
+                        options.timeout
+                    ),
+                    "Increase --timeout or retry later",
+                    None,
+                    None,
+                    &[],
+                    Some(rustscrapling_fetch::DEADLINE_TIER_HTTP),
+                ))
+            })
     })?;
     let decoded = validate_and_extract(
         ContentInput::from(&response).with_method(method),

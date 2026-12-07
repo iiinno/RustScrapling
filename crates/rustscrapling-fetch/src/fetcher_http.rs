@@ -418,12 +418,21 @@ impl Fetcher {
         &self,
         req: &HttpRequest,
     ) -> Result<FetchResponse, FetchError> {
-        let host = domain(&req.url)?;
         let budget = self
             .options
             .request_budget
             .unwrap_or_else(|| self.http.options().timeout);
-        let deadline = Instant::now() + budget;
+        let deadline = tokio::time::Instant::now() + budget;
+        self.http_request_until(req, deadline).await
+    }
+
+    pub(crate) async fn http_request_until(
+        &self,
+        req: &HttpRequest,
+        async_deadline: tokio::time::Instant,
+    ) -> Result<FetchResponse, FetchError> {
+        let host = domain(&req.url)?;
+        let deadline = async_deadline.into_std();
         let retry_allowed = self.http.options().retry_non_idempotent
             || matches!(
                 req.method.to_ascii_uppercase().as_str(),
@@ -436,6 +445,17 @@ impl Fetcher {
         let mut rate_limit_wait_ms: u64 = 0;
 
         for rl_attempt in 0..=max_retries {
+            if async_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                return Err(FetchError::new(
+                    FetchErrorKind::Timeout,
+                    "HTTP request exceeded remaining deadline",
+                    "Increase --timeout or retry later",
+                )
+                .with_deadline(DEADLINE_TIER_HTTP.to_owned()));
+            }
             let (permit, pace_waits, pace_wait_ms) = self
                 .rate_limiter
                 .acquire(&host, deadline)
@@ -452,7 +472,16 @@ impl Fetcher {
             rate_limit_waits = rate_limit_waits.saturating_add(pace_waits);
             rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(pace_wait_ms);
 
-            let result = self.http_request_once(req).await;
+            let result = tokio::time::timeout_at(async_deadline, self.http_request_once(req))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(FetchError::new(
+                        FetchErrorKind::Timeout,
+                        "HTTP request exceeded remaining deadline",
+                        "Increase --timeout or retry later",
+                    )
+                    .with_deadline(DEADLINE_TIER_HTTP.to_owned()))
+                });
             drop(permit);
 
             let mut resp = result?;
@@ -542,6 +571,20 @@ impl Fetcher {
         &self,
         req: &HttpRequest,
     ) -> Result<FetchResponse, FetchError> {
+        let budget = self
+            .options
+            .request_budget
+            .unwrap_or_else(|| self.http.options().timeout);
+        let deadline = tokio::time::Instant::now() + budget;
+        self.http_request_following_client_redirects_until(req, deadline)
+            .await
+    }
+
+    pub(crate) async fn http_request_following_client_redirects_until(
+        &self,
+        req: &HttpRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<FetchResponse, FetchError> {
         let mut current_req = req.clone();
         let origin = Url::parse(&req.url).ok();
         let mut visited = HashSet::new();
@@ -549,7 +592,7 @@ impl Fetcher {
             visited.insert(norm);
         }
 
-        let mut response = self.http_request(&current_req).await?;
+        let mut response = self.http_request_until(&current_req, deadline).await?;
         if !self.http.options().follow_redirects || !current_req.method.eq_ignore_ascii_case("GET")
         {
             return Ok(response);
@@ -603,7 +646,16 @@ impl Fetcher {
                     "Check for a circular meta refresh or JavaScript redirect",
                 ));
             }
-            self.check_client_redirect_target(&next).await?;
+            tokio::time::timeout_at(deadline, self.check_client_redirect_target(&next))
+                .await
+                .map_err(|_| {
+                    FetchError::new(
+                        FetchErrorKind::Timeout,
+                        "HTTP redirect check exceeded remaining deadline",
+                        "Increase --timeout or retry later",
+                    )
+                    .with_deadline(DEADLINE_TIER_HTTP.to_owned())
+                })??;
             if origin.as_ref().map(Url::origin) != Some(next.origin()) {
                 current_req.headers.retain(|name, _| {
                     !name.eq_ignore_ascii_case("authorization")
@@ -612,7 +664,7 @@ impl Fetcher {
             }
             visited.insert(next_norm);
             current_req.url = next.to_string();
-            response = self.http_request(&current_req).await?;
+            response = self.http_request_until(&current_req, deadline).await?;
         }
         Ok(response)
     }
