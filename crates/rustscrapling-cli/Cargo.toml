@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "The rustscrapling command-line tool"
 repository.workspace = true
+default-run = "rustscrapling"
 
 [[bin]]
 name = "rustscrapling"
 path = "src/main.rs"
+
+[[bin]]
+name = "rscr"
+path = "src/bin/rscr.rs"
 
 [dependencies]
 rustscrapling-dom = { path = "../rustscrapling-dom" }
