@@ -7,6 +7,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod auth;
+pub mod auth_runtime;
+pub mod auth_sso;
 pub mod clearance;
 mod content;
 pub use content::{
@@ -57,6 +59,15 @@ pub use types::{
 pub use auth::{
     AuthCookie, AuthGrant, AuthMetadata, AuthProfileLock, AuthProvider, AuthStore,
     PlaybookAuthSpec, AUTH_DIR_ENV, AUTH_ENABLED_ENV, DEFAULT_AUTH_SESSION,
+};
+pub use auth_runtime::{
+    auth_learning_key, build_cookie_header, AuthBrowserProvider, AuthCookiesFuture,
+    AuthFetchFuture, AuthRuntime, AuthRuntimeConfig, AuthSsoFuture, SsoAttemptOutcome,
+    DEFAULT_AUTH_MAX_CONCURRENT, DEFAULT_AUTH_MIN_INTERVAL,
+};
+pub use auth_sso::{
+    classify_provider_page, extract_sso_action_url, sso_button_candidates, sso_outcome_for_page,
+    ProviderPageState, SsoButtonCandidate, SsoCandidateSource,
 };
 pub use clearance::Clearance;
 pub use fingerprint::{
@@ -141,6 +152,8 @@ pub struct Fetcher {
     ip_family_clients: Arc<std::sync::Mutex<HashMap<IpFamily, HttpClient>>>,
     speculative_permits: Arc<tokio::sync::Semaphore>,
     rate_limiter: HostRateController,
+    /// Opt-in authenticated acquisition runtime (#122 M1/M2). `None` by default.
+    auth: Option<Arc<AuthRuntime>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -161,6 +174,7 @@ impl Fetcher {
             ip_family_clients: Arc::default(),
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
             rate_limiter,
+            auth: None,
         }
     }
     pub fn rate_limiter(&self) -> &HostRateController {
@@ -188,6 +202,15 @@ impl Fetcher {
     }
     pub fn limitbreak(&self) -> Option<&Arc<LimitBreakRuntime>> {
         self.limitbreak.as_ref()
+    }
+    /// Attach an opt-in authenticated acquisition runtime (#122 M1/M2).
+    /// Ungranted domains bypass it completely with zero overhead.
+    pub fn with_auth(mut self, runtime: Arc<AuthRuntime>) -> Self {
+        self.auth = Some(runtime);
+        self
+    }
+    pub fn auth_runtime(&self) -> Option<&Arc<AuthRuntime>> {
+        self.auth.as_ref()
     }
     /// Attach an explicit resolved geo-locale fingerprint profile (#137).
     pub fn with_fingerprint(mut self, profile: FingerprintProfile) -> Self {
