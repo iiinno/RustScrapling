@@ -17,6 +17,28 @@ use std::time::Duration;
 pub(crate) const MAX_ACTIVE_CONTENT_WAIT_MS: u64 = 18_000;
 /// Grace period after the base 8 s wait while recent DOM/network activity settles.
 pub(crate) const ACTIVE_EXTENSION_GRACE: Duration = Duration::from_millis(2_500);
+/// Minimum non-whitespace rendered text on an embedded-Turnstile landing page
+/// before allowing early exit ahead of the 8 s `CONTENT_WAIT_MS` window (#110).
+/// Keeps empty SPA shells (`<div id="root"></div>`) on the full 8 s wait.
+pub(crate) const EMBEDDED_TURNSTILE_MIN_TEXT: u64 = 20;
+/// Quiet period (no in-flight requests, no DOM node changes, no text changes,
+/// no main-frame navigation) required to finish early on a settled, non-empty
+/// embedded-Turnstile page such as `nowsecure.nl` (#110).
+pub(crate) const EMBEDDED_TURNSTILE_QUIET: Duration = Duration::from_millis(2_500);
+
+/// Pure gate for early exit on a settled, non-empty embedded-Turnstile page (#110).
+/// Generic pages without an embedded Turnstile script keep the full D-048 window.
+pub(crate) fn should_stop_embedded_turnstile_wait(
+    embedded_turnstile: bool,
+    text_len: Option<u64>,
+    in_flight: bool,
+    quiet: Duration,
+) -> bool {
+    embedded_turnstile
+        && !in_flight
+        && text_len.is_some_and(|len| len >= EMBEDDED_TURNSTILE_MIN_TEXT)
+        && quiet >= EMBEDDED_TURNSTILE_QUIET
+}
 
 /// Rendered text length of the page's main region (`<main>` or `role=main`),
 /// or of the body when it has none, paired with total element node count so
@@ -119,6 +141,50 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn embedded_turnstile_stops_only_when_non_empty_idle_and_quiet() {
+        // Generic non-Turnstile pages keep the full D-048 base wait.
+        assert!(!should_stop_embedded_turnstile_wait(
+            false,
+            Some(43),
+            false,
+            EMBEDDED_TURNSTILE_QUIET
+        ));
+        // Empty SPA shells keep waiting even with Turnstile embedded.
+        assert!(!should_stop_embedded_turnstile_wait(
+            true,
+            Some(EMBEDDED_TURNSTILE_MIN_TEXT - 1),
+            false,
+            EMBEDDED_TURNSTILE_QUIET
+        ));
+        assert!(!should_stop_embedded_turnstile_wait(
+            true,
+            None,
+            false,
+            EMBEDDED_TURNSTILE_QUIET
+        ));
+        // Active requests or insufficient quiet window keep waiting.
+        assert!(!should_stop_embedded_turnstile_wait(
+            true,
+            Some(43),
+            true,
+            EMBEDDED_TURNSTILE_QUIET
+        ));
+        assert!(!should_stop_embedded_turnstile_wait(
+            true,
+            Some(43),
+            false,
+            EMBEDDED_TURNSTILE_QUIET - Duration::from_millis(1)
+        ));
+        // Settled, non-empty embedded-Turnstile landing page finishes early.
+        assert!(should_stop_embedded_turnstile_wait(
+            true,
+            Some(43),
+            false,
+            EMBEDDED_TURNSTILE_QUIET
+        ));
     }
 
     #[test]

@@ -1,0 +1,143 @@
+[
+  {
+    "url": "https://nowsecure.nl/",
+    "ok": true,
+    "rc": 0,
+    "status": 200,
+    "tier": "browser",
+    "text_chars": 43,
+    "expected_found": true,
+    "wall_ms": 12927,
+    "http_ms": 1303,
+    "browser_ms": 11588,
+    "chrome_boot_and_teardown_est_ms": 99,
+    "cli_overhead_est_ms": 36,
+    "tiers": [
+      {
+        "tier": "http",
+        "outcome": "thin",
+        "start_ms": 0,
+        "end_ms": 1303,
+        "elapsed_ms": 1303,
+        "deadline": null
+      },
+      {
+        "tier": "browser",
+        "outcome": "ok",
+        "start_ms": 1303,
+        "end_ms": 12891,
+        "elapsed_ms": 11588,
+        "deadline": null
+      }
+    ],
+    "cdp": {
+      "event_count": 154,
+      "first_cdp_ms": 0,
+      "last_cdp_ms": 11489,
+      "runtime_evaluate_count": 36,
+      "content_wait_notes": [],
+      "solver_notes": [],
+      "phases": {
+        "cdp_span_ms": 11489,
+        "to_first_navigate_ms": 11,
+        "to_first_click_ms": null,
+        "click_span_ms": null,
+        "post_last_click_to_end_ms": null
+      }
+    }
+  },
+  {
+    "url": "https://nowsecure.nl/",
+    "ok": true,
+    "rc": 0,
+    "status": 200,
+    "tier": "browser",
+    "text_chars": 43,
+    "expected_found": true,
+    "wall_ms": 11743,
+    "http_ms": 845,
+    "browser_ms": 10859,
+    "chrome_boot_and_teardown_est_ms": 58,
+    "cli_overhead_est_ms": 39,
+    "tiers": [
+      {
+        "tier": "http",
+        "outcome": "thin",
+        "start_ms": 0,
+        "end_ms": 845,
+        "elapsed_ms": 845,
+        "deadline": null
+      },
+      {
+        "tier": "browser",
+        "outcome": "ok",
+        "start_ms": 845,
+        "end_ms": 11704,
+        "elapsed_ms": 10859,
+        "deadline": null
+      }
+    ],
+    "cdp": {
+      "event_count": 154,
+      "first_cdp_ms": 0,
+      "last_cdp_ms": 10801,
+      "runtime_evaluate_count": 36,
+      "content_wait_notes": [],
+      "solver_notes": [],
+      "phases": {
+        "cdp_span_ms": 10801,
+        "to_first_navigate_ms": 12,
+        "to_first_click_ms": null,
+        "click_span_ms": null,
+        "post_last_click_to_end_ms": null
+      }
+    }
+  },
+  {
+    "url": "https://nowsecure.nl/",
+    "ok": true,
+    "rc": 0,
+    "status": 200,
+    "tier": "browser",
+    "text_chars": 43,
+    "expected_found": true,
+    "wall_ms": 12004,
+    "http_ms": 1429,
+    "browser_ms": 10526,
+    "chrome_boot_and_teardown_est_ms": 72,
+    "cli_overhead_est_ms": 49,
+    "tiers": [
+      {
+        "tier": "http",
+        "outcome": "thin",
+        "start_ms": 0,
+        "end_ms": 1429,
+        "elapsed_ms": 1429,
+        "deadline": null
+      },
+      {
+        "tier": "browser",
+        "outcome": "ok",
+        "start_ms": 1429,
+        "end_ms": 11955,
+        "elapsed_ms": 10526,
+        "deadline": null
+      }
+    ],
+    "cdp": {
+      "event_count": 152,
+      "first_cdp_ms": 0,
+      "last_cdp_ms": 10454,
+      "runtime_evaluate_count": 35,
+      "content_wait_notes": [],
+      "solver_notes": [],
+      "phases": {
+        "cdp_span_ms": 10454,
+        "to_first_navigate_ms": 9,
+        "to_first_click_ms": null,
+        "click_span_ms": null,
+        "post_last_click_to_end_ms": null
+      }
+    }
+  }
+]
