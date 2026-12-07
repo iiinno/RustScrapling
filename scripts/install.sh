@@ -67,7 +67,7 @@ print_path_hint() {
   esac
   shell_name=$(basename "${SHELL:-sh}")
   echo ""
-  echo "Add $dir to your PATH to run \`rustscrapling\`:"
+  echo "Add $dir to your PATH to run \`rustscrapling\` (or short alias \`rscr\`):"
   case "$shell_name" in
     zsh)
       echo "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.zshrc && . ~/.zshrc"
@@ -194,6 +194,14 @@ main() {
   chmod 0755 "$directory/.rustscrapling.new"
   mv -f "$directory/.rustscrapling.new" "$directory/rustscrapling"
   echo "Installed $(cat "$work/version") to $directory/rustscrapling"
+  if [ -e "$directory/rscr" ] && [ ! -L "$directory/rscr" ]; then
+    echo "Note: $directory/rscr already exists and is not a symlink; keeping existing file." >&2
+  else
+    rm -f "$directory/.rscr.new"
+    ln -s rustscrapling "$directory/.rscr.new"
+    mv -f "$directory/.rscr.new" "$directory/rscr"
+    echo "Installed short alias $directory/rscr -> rustscrapling"
+  fi
 
   if [ "$skip_browser" -eq 0 ]; then
     "$directory/rustscrapling" install obscura ||
@@ -210,8 +218,8 @@ main() {
   print_path_hint "$directory"
   echo ""
   echo "Quick check:"
-  echo "  rustscrapling doctor"
-  echo "  rustscrapling auto https://example.com --format md"
+  echo "  rustscrapling doctor   # or: rscr doctor"
+  echo "  rscr auto https://example.com --format md"
 }
 
 main "$@"

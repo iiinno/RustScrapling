@@ -77,8 +77,10 @@
         $directory = if ($env:RUSTSCRAPLING_INSTALL_DIR) { $env:RUSTSCRAPLING_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "rustscrapling\bin" }
         New-Item -ItemType Directory -Force -Path $directory | Out-Null
         $installed = Join-Path $directory "rustscrapling.exe"
+        $aliasExe = Join-Path $directory "rscr.exe"
         Copy-Item -LiteralPath $exe -Destination $installed -Force
-        Write-Host "Installed $reported to $installed"
+        Copy-Item -LiteralPath $exe -Destination $aliasExe -Force
+        Write-Host "Installed $reported to $installed (short alias: $aliasExe)"
 
         if (-not $skipBrowser) {
             & $installed install obscura
@@ -98,13 +100,13 @@
 
         if (($env:Path -split ";") -notcontains $directory) {
             Write-Host ""
-            Write-Host "Add $directory to your PATH to run rustscrapling:"
+            Write-Host "Add $directory to your PATH to run rustscrapling (or short alias rscr):"
             Write-Host "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';$directory', 'User')"
         }
         Write-Host ""
         Write-Host "Quick check:"
-        Write-Host "  rustscrapling doctor"
-        Write-Host "  rustscrapling auto https://example.com --format md"
+        Write-Host "  rustscrapling doctor   # or: rscr doctor"
+        Write-Host "  rscr auto https://example.com --format md"
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
