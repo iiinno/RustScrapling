@@ -2,6 +2,7 @@
 //! Stage 2 adds the local selection commands: select, similar, relocate.
 //! Fetching commands arrive with the fetch crates in later stages.
 
+mod ai_ergonomics;
 mod auth;
 mod browser_adapter;
 mod crawler;
@@ -573,7 +574,12 @@ enum PluginAction {
 #[derive(Subcommand)]
 enum SkillsAction {
     /// Print the version-matched SKILL.md for AI coding agents.
-    Get,
+    #[command(alias = "print")]
+    Get {
+        /// Emit a minimal low-token version suited for agent system prompts.
+        #[arg(long)]
+        compact: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -789,7 +795,8 @@ fn element_ids(selections: Vec<Selection>) -> Vec<NodeId> {
 }
 
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    let args = ai_ergonomics::preprocess_args(std::env::args_os().collect())?;
+    let cli = Cli::parse_from(args);
     match cli.command {
         Command::Daemon(args) => daemon::run(args),
         Command::Session(args) => sessions::run_session(args),
@@ -815,11 +822,8 @@ fn run() -> Result<(), String> {
         Command::Md { target, options } => network::run_markdown(&target, &options),
         Command::Crawl(args) => crawler::run(args),
         Command::Skills { action } => match action {
-            SkillsAction::Get => {
-                let ver = env!("CARGO_PKG_VERSION");
-                println!(
-                    "---\nname: rustscrapling\nversion: {ver}\ndescription: High-performance Rust web acquisition, provenance extraction, adaptive relocation, and RustXNG research CLI.\n---\n\n# RustScrapling CLI (v{ver})\n\n## Core Acquisition & Extraction\n- `rustscrapling get <URL> --format md|json`\n- `rustscrapling auto <URL>`\n- `rustscrapling scrape <URL>` (Firecrawl v1 `/scrape` compatible JSON)\n- `rustscrapling crawl <spec.toml> --warc <out.warc.gz>`\n\n## Provenance, Replay & RustXNG Research\n- `rustscrapling research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n- `rustscrapling replay <file.warc.gz> --format md|jsonl`\n\n## Adaptive Selection & Calibration\n- `rustscrapling select <HTML> --css <SEL> --id <ID> --auto-save`\n- `rustscrapling relocate <HTML> --id <ID> --report --min-confidence 0.5 --audit-log audit.jsonl`\n\n## Tier Learning, Vault & Plugins\n- `rustscrapling learning export|import|stats`\n- `rustscrapling vault set|list|delete`\n- `rustscrapling plugin list|run`\n- `rustscrapling mcp`"
-                );
+            SkillsAction::Get { compact } => {
+                println!("{}", ai_ergonomics::render_skill_md(compact));
                 Ok(())
             }
         },
@@ -1449,6 +1453,10 @@ fn main() -> ExitCode {
     // Chrome profile leaves it behind; reclaiming at startup keeps repeated
     // command runs from accumulating them.
     rustscrapling_daemon::sweep_stale_profiles();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if ai_ergonomics::maybe_print_help_json(&raw_args, &Cli::command()) {
+        return ExitCode::SUCCESS;
+    }
     if print_help_for_bare_invocation() {
         return ExitCode::SUCCESS;
     }
