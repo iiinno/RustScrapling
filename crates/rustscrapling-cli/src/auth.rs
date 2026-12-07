@@ -74,7 +74,7 @@ pub enum AuthAction {
     },
 }
 
-fn resolve_cft_binary(override_path: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_cft_binary(override_path: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(path) = override_path {
         return Ok(path);
     }

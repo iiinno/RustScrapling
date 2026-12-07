@@ -283,6 +283,13 @@ async fn serve(
     if let Some(browser) = &browser_lane {
         fetcher = fetcher.with_browser(browser.backend());
     }
+    if rustscrapling_fetch::auth::daemon_auth_enabled() {
+        if let Some(auth_runtime) =
+            crate::auth_cdp::runtime_for_daemon(rustscrapling_browser::chrome_no_sandbox_from_env())
+        {
+            fetcher = fetcher.with_auth(auth_runtime);
+        }
+    }
     // Host the MCP executor so browser/HTTP sessions opened by one CLI call
     // stay alive for the next (the same core the MCP server runs).
     let tools: std::sync::Arc<dyn rustscrapling_daemon::ToolHost> =

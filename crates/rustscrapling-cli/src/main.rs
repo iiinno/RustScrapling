@@ -4,6 +4,7 @@
 
 mod ai_ergonomics;
 mod auth;
+mod auth_cdp;
 mod batch_explain;
 mod browser_adapter;
 mod crawler;

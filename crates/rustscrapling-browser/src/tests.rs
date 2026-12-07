@@ -830,3 +830,129 @@ mod sandbox_launch_tests {
         assert!(matches!(other_err, BrowserError::Io(_)));
     }
 }
+
+#[cfg(test)]
+mod persistent_profile_and_cookie_tests {
+    use super::{
+        auth_chrome_launch_args, chrome_launch_args, parse_cdp_cookie, upstream_launch_args,
+        CdpCookie, LaunchOptions,
+    };
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn user_data_dir_is_preserved_and_strips_basic_store_unless_opted_in() {
+        let persistent_dir =
+            PathBuf::from("/home/user/.local/share/rustscrapling/auth/default/chrome");
+        let mut options = LaunchOptions::new("/usr/bin/chromium");
+        assert!(options.user_data_dir.is_none());
+        assert!(!options.allow_plain_store);
+
+        // Ephemeral profile retains `--password-store=basic`.
+        options.extra_args = upstream_launch_args(true);
+        let ephemeral_args = chrome_launch_args(&options, Path::new("/tmp/ephemeral"));
+        assert!(ephemeral_args.iter().any(|a| a == "--password-store=basic"));
+        assert!(ephemeral_args
+            .iter()
+            .any(|a| a == "--user-data-dir=/tmp/ephemeral"));
+
+        // Persistent profile keeps its own directory and drops `--password-store=basic`,
+        // `--use-mock-keychain`, and `--disable-cookie-encryption` by default.
+        options.user_data_dir = Some(persistent_dir.clone());
+        let persistent_args = chrome_launch_args(&options, Path::new("/tmp/ignored"));
+        assert!(persistent_args
+            .iter()
+            .any(|a| a == &format!("--user-data-dir={}", persistent_dir.display())));
+        assert!(!persistent_args
+            .iter()
+            .any(|a| a == "--password-store=basic"));
+        assert!(!persistent_args.iter().any(|a| a == "--use-mock-keychain"));
+        assert!(!persistent_args
+            .iter()
+            .any(|a| a == "--disable-cookie-encryption"));
+
+        // Explicit opt-in permits `--password-store=basic` while still stripping
+        // throwaway keychain bypass flags so encryption matches `auth login`.
+        options.allow_plain_store = true;
+        let opted_in_args = chrome_launch_args(&options, Path::new("/tmp/ignored"));
+        assert!(opted_in_args.iter().any(|a| a == "--password-store=basic"));
+        assert!(!opted_in_args.iter().any(|a| a == "--use-mock-keychain"));
+        assert!(!opted_in_args
+            .iter()
+            .any(|a| a == "--disable-cookie-encryption"));
+    }
+
+    #[test]
+    fn auth_chrome_launch_args_respects_password_store_policy() {
+        let default_args = auth_chrome_launch_args(None, false);
+        assert!(!default_args
+            .iter()
+            .any(|a| a.starts_with("--password-store=")));
+        assert!(!default_args.iter().any(|a| a == "--use-mock-keychain"));
+        assert!(!default_args
+            .iter()
+            .any(|a| a == "--disable-cookie-encryption"));
+
+        let refused_basic = auth_chrome_launch_args(Some("basic"), false);
+        assert!(!refused_basic
+            .iter()
+            .any(|a| a.starts_with("--password-store=")));
+
+        let keyring_args = auth_chrome_launch_args(Some("gnome-libsecret"), false);
+        assert!(keyring_args
+            .iter()
+            .any(|a| a == "--password-store=gnome-libsecret"));
+
+        let allowed_basic = auth_chrome_launch_args(Some("basic"), true);
+        assert!(allowed_basic.iter().any(|a| a == "--password-store=basic"));
+
+        let implicit_basic = auth_chrome_launch_args(None, true);
+        assert!(implicit_basic.iter().any(|a| a == "--password-store=basic"));
+    }
+
+    #[test]
+    fn cdp_cookie_debug_redacts_value_and_parses_expiry() {
+        let secret = "SUPER_SECRET_COOKIE_VALUE_42";
+        let cookie = CdpCookie {
+            domain: ".example.com".to_owned(),
+            name: "sid".to_owned(),
+            value: secret.to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            expires: Some(1_900_000_000.5),
+        };
+        let rendered = format!("{cookie:?}");
+        assert!(
+            !rendered.contains(secret),
+            "secret leaked in Debug: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("sid"));
+        assert!(rendered.contains(".example.com"));
+
+        let parsed = parse_cdp_cookie(&json!({
+            "domain": "127.0.0.1",
+            "name": "session",
+            "value": secret,
+            "path": "/app",
+            "secure": false,
+            "session": false,
+            "expires": 1_900_000_000.25
+        }))
+        .expect("parse persistent cookie");
+        assert_eq!(parsed.domain, "127.0.0.1");
+        assert_eq!(parsed.path, "/app");
+        assert_eq!(parsed.expires, Some(1_900_000_000.25));
+
+        let session_cookie = parse_cdp_cookie(&json!({
+            "domain": "127.0.0.1",
+            "name": "tmp",
+            "value": "x",
+            "session": true,
+            "expires": -1
+        }))
+        .expect("parse session cookie");
+        assert_eq!(session_cookie.path, "/");
+        assert_eq!(session_cookie.expires, None);
+    }
+}
