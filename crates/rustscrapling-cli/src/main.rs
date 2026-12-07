@@ -15,6 +15,7 @@ mod limitbreak;
 mod logging;
 mod network;
 mod open_browser;
+mod output_controls;
 mod policy;
 mod research;
 mod sessions;
