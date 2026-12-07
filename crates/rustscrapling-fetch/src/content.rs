@@ -344,6 +344,14 @@ impl<'a> ContentInput<'a> {
             });
         }
         let source = self.decode_source()?;
+        if !is_raw_2xx_pdf
+            && crate::waf::is_akamai_error_reference_source(
+                &source,
+                crate::waf::has_akamai_headers(self.headers),
+            )
+        {
+            return Err(self.waf_error(crate::waf::WafVendor::Akamai));
+        }
         if is_challenge(source.as_bytes()) {
             return Err(self.failure(FetchErrorKind::Blocked, "Source returned a challenge"));
         }
@@ -451,21 +459,23 @@ impl<'a> ContentInput<'a> {
     fn waf_defect(&self) -> Option<FetchError> {
         let vendor =
             crate::waf::classify_waf_with_url(self.status, self.headers, self.body, self.url)?;
+        Some(self.waf_error(vendor))
+    }
+
+    fn waf_error(&self, vendor: crate::waf::WafVendor) -> FetchError {
         let hint = if vendor.browser_bypassable() {
             "WAF challenge remained unresolved; escalate to Chrome or verify source access manually"
         } else {
             "WAF blocks are not bypassed automatically; respect source access restrictions"
         };
-        Some(
-            FetchError::new(
-                FetchErrorKind::Blocked,
-                format!("Source refused the request (WAF: {vendor})"),
-                hint,
-            )
-            .with_status(self.status)
-            .with_optional_final_url((!self.url.is_empty()).then(|| self.url.to_owned()))
-            .with_waf_vendor(vendor),
+        FetchError::new(
+            FetchErrorKind::Blocked,
+            format!("Source refused the request (WAF: {vendor})"),
+            hint,
         )
+        .with_status(self.status)
+        .with_optional_final_url((!self.url.is_empty()).then(|| self.url.to_owned()))
+        .with_waf_vendor(vendor)
     }
 }
 
@@ -641,7 +651,7 @@ fn walk_text_slices<'a>(source: &'a str, mut visit: impl FnMut(&'a str) -> bool)
 /// Extract collapsed visible body text (stripping zero-width chars and
 /// collapsing whitespace to single spaces), bounded by `max_chars`.
 /// Returns `(text, truncated_because_too_long)`.
-fn extract_collapsed_body_text(source: &str, max_chars: usize) -> (String, bool) {
+pub(crate) fn extract_collapsed_body_text(source: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::with_capacity(max_chars.min(512));
     let mut chars = 0usize;
     let mut too_long = false;
