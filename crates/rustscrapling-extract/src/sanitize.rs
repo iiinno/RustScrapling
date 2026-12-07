@@ -803,12 +803,16 @@ fn inline_style_excludes(style: &str) -> bool {
         let prop = raw_prop.trim();
         let mut val_trimmed = raw_val.trim();
         // Strip trailing `!important` (allowing spaces before/after `!` after whitespace removal).
-        if val_trimmed.len() >= 10
-            && val_trimmed[val_trimmed.len() - 9..].eq_ignore_ascii_case("important")
-        {
-            let before = val_trimmed[..val_trimmed.len() - 9].trim_end();
-            if let Some(before_bang) = before.strip_suffix('!') {
-                val_trimmed = before_bang.trim_end();
+        if let Some(split_at) = val_trimmed.len().checked_sub(9) {
+            if split_at >= 1
+                && val_trimmed
+                    .get(split_at..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case("important"))
+            {
+                let before = val_trimmed[..split_at].trim_end();
+                if let Some(before_bang) = before.strip_suffix('!') {
+                    val_trimmed = before_bang.trim_end();
+                }
             }
         }
         let prop_eq = |target: &str| {
@@ -1507,5 +1511,53 @@ mod markdown_cleanup_tests {
             "missing markdown: {}",
             page.markdown
         );
+    }
+
+    #[test]
+    fn inline_style_with_multibyte_char_at_important_offset_does_not_panic() {
+        // Minimal repro from #235: `ab朝日cdef` is 12 bytes; byte offset 3 falls inside '朝' (bytes 2..5).
+        let html = r#"<!doctype html><html><head><title>repro</title></head><body>
+<div style="display:ab朝日cdef">hello</div>
+<div style="font-family: '朝日新聞明朝', sans-serif">japanese font text</div>
+<div style="display: none !important">hidden text</div>
+<div style="display: none ! IMPORTANT">hidden upper</div>
+<p>some text here</p>
+</body></html>"#;
+        let page = extract(html, ExtractOptions::default()).expect("extract must not panic");
+        assert!(page.text.contains("hello"), "text={}", page.text);
+        assert!(
+            page.text.contains("japanese font text"),
+            "text={}",
+            page.text
+        );
+        assert!(page.text.contains("some text here"), "text={}", page.text);
+        assert!(
+            page.markdown.contains("some text here"),
+            "md={}",
+            page.markdown
+        );
+        assert!(
+            !page.text.contains("hidden text"),
+            "display:none !important must stay excluded: {}",
+            page.text
+        );
+        assert!(
+            !page.text.contains("hidden upper"),
+            "display:none ! IMPORTANT must stay excluded: {}",
+            page.text
+        );
+
+        // Sweep every alignment where `len - 9` lands inside a 2-, 3-, or 4-byte UTF-8 char.
+        for pad in 0..8 {
+            for sample in ["é", "朝", "𠮟"] {
+                let tail = "x".repeat(pad);
+                let style = format!("font-family:a{sample}{tail}");
+                assert!(!super::inline_style_excludes(&style), "style={style}");
+            }
+        }
+        assert!(super::inline_style_excludes(
+            "visibility: hidden ! important"
+        ));
+        assert!(!super::inline_style_excludes("display: 朝日 !important"));
     }
 }
