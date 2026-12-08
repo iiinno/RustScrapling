@@ -124,7 +124,14 @@ pub struct DeduplicatedUrls {
 /// When a batch caller explicitly requests `--md` (`OutputFormat::Md`) or
 /// `--format text`, emit a compact per-URL payload instead of repeating raw
 /// HTTP headers, HTML, paragraphs, and extraction diagnostics on every line.
-fn compact_batch_result(doc: Value, request_url: &str, format: OutputFormat) -> Value {
+/// Any `--max-chars` budget is applied directly to the extracted `markdown` or
+/// `text` body so large HTTP headers/HTML never zero out the body.
+fn compact_batch_result(
+    doc: Value,
+    request_url: &str,
+    format: OutputFormat,
+    max_chars: Option<usize>,
+) -> Value {
     match format {
         OutputFormat::Md | OutputFormat::Text => {
             let mut out = serde_json::Map::new();
@@ -151,12 +158,29 @@ fn compact_batch_result(doc: Value, request_url: &str, format: OutputFormat) -> 
             if let Some(section) = doc.get("section") {
                 out.insert("section".to_owned(), section.clone());
             }
+            if let Some(sections) = doc.get("sections") {
+                out.insert("sections".to_owned(), sections.clone());
+            }
             let field = if matches!(format, OutputFormat::Md) {
                 "markdown"
             } else {
                 "text"
             };
-            let body_val = doc.pointer(&format!("/content/{field}")).cloned();
+            let mut truncated = doc.get("truncated").and_then(Value::as_bool) == Some(true);
+            let body_val = doc
+                .pointer(&format!("/content/{field}"))
+                .cloned()
+                .map(|val| {
+                    if let (Some(limit), Some(s)) = (max_chars, val.as_str()) {
+                        let mut chars = s.chars();
+                        let prefix: String = chars.by_ref().take(limit).collect();
+                        if chars.next().is_some() {
+                            truncated = true;
+                            return json!(prefix);
+                        }
+                    }
+                    val
+                });
             if let Some(title) = title_val {
                 let redundant = title
                     .as_str()
@@ -172,7 +196,7 @@ fn compact_batch_result(doc: Value, request_url: &str, format: OutputFormat) -> 
             if let Some(body) = body_val {
                 out.insert(field.to_owned(), body);
             }
-            if doc.get("truncated").and_then(Value::as_bool) == Some(true) {
+            if truncated {
                 out.insert("truncated".to_owned(), json!(true));
             }
             Value::Object(out)
@@ -524,7 +548,8 @@ fn run_batch(
                 let record = match outcome {
                     Ok(doc) => {
                         succeeded.fetch_add(1, Ordering::Relaxed);
-                        let compact = compact_batch_result(doc, &url, options.format);
+                        let compact =
+                            compact_batch_result(doc, &url, options.format, options.max_chars);
                         json!({
                             "schema_version": 1,
                             "index": index,

@@ -11,6 +11,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 RSCR_BINARIES = {"rscr", "rustscrapling"}
 TRACKED_FLAGS = {
@@ -329,6 +330,12 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
         "web_fetch_audit": {
             "total_url_requests": len(fetched_url_requests),
             "unique_urls_fetched": len(unique_fetched_urls),
+            "unique_domains_fetched": len(
+                {urlparse(u).netloc.lower() for u in unique_fetched_urls if urlparse(u).netloc}
+            ),
+            "domains": sorted(
+                {urlparse(u).netloc.lower() for u in unique_fetched_urls if urlparse(u).netloc}
+            ),
             "duplicate_url_fetches": max(0, len(fetched_url_requests) - len(unique_fetched_urls)),
             "research_calls": research_calls,
             "fetch_error_count": len(fetch_error_events),
@@ -468,7 +475,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 "",
                 "## 4. Web Fetch Audit (Pages, Errors & Waste)",
                 "",
-                f"- **Unique Pages Fetched**: `{wfa.get('unique_urls_fetched', 0)}` (total URL requests: `{wfa.get('total_url_requests', 0)}`, duplicate fetches: `{wfa.get('duplicate_url_fetches', 0)}`)",
+                f"- **Unique Pages Fetched**: `{wfa.get('unique_urls_fetched', 0)}` across **`{wfa.get('unique_domains_fetched', 0)}` domains** (total URL requests: `{wfa.get('total_url_requests', 0)}`, duplicate fetches: `{wfa.get('duplicate_url_fetches', 0)}`)",
+                f"- **Domains**: `{json.dumps(wfa.get('domains', []), ensure_ascii=False)}`",
                 f"- **Fetch Errors / Partial Failures**: `{wfa.get('fetch_error_count', 0)}` | **`rscr research` calls**: `{wfa.get('research_calls', 0)}`",
                 f"- **Token Efficiency**: `{wfa.get('tokens_per_unique_page', 0.0):,.1f}` tokens / unique fetched page",
             ]
@@ -505,6 +513,7 @@ def render_ab_markdown(comparison: dict[str, Any]) -> str:
         f"| Wasted Turns | {comparison['baseline']['tool_usage']['wasted_turns']} | {comparison['candidate']['tool_usage']['wasted_turns']} | {d['wasted_turns_delta']:+d} |",
         f"| Fallbacks (`curl`/`py`) | {comparison['baseline']['tool_usage']['fallback_total']} | {comparison['candidate']['tool_usage']['fallback_total']} | {d['fallback_delta']:+d} |",
         f"| Unique Pages Fetched | {comparison['baseline'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0):+d} |",
+        f"| Unique Domains | {comparison['baseline'].get('web_fetch_audit', {}).get('unique_domains_fetched', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('unique_domains_fetched', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('unique_domains_fetched', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('unique_domains_fetched', 0):+d} |",
         f"| Duplicate URL Fetches | {comparison['baseline'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0):+d} |",
         f"| Fetch Errors | {comparison['baseline'].get('web_fetch_audit', {}).get('fetch_error_count', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('fetch_error_count', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('fetch_error_count', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('fetch_error_count', 0):+d} |",
         f"| Tokens / Unique Page | {comparison['baseline'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0):,.1f} | {comparison['candidate'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0):,.1f} | {comparison['candidate'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0) - comparison['baseline'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0):+,.1f} |",
