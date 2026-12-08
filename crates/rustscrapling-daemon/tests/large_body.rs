@@ -38,6 +38,7 @@ impl FetchBackend for LargePdf {
                 tier: FetchTier::Http,
                 protocol: None,
                 actions: Vec::new(),
+                auth: None,
             })
         })
     }

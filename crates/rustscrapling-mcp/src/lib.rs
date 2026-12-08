@@ -17,10 +17,12 @@ use serde_json::{json, Map, Value};
 
 mod backend;
 mod browser_state;
+mod extensions;
 pub mod http_transport;
 pub mod session_manager;
 mod validate;
 pub use backend::{BackendError, CallLimits, NetworkPolicy, RuntimeBackend};
+pub use extensions::extension_tools;
 pub use session_manager::{
     AddOptions, SessionLifecycle, SessionManager, SessionManagerError, StartReport,
 };
@@ -63,6 +65,17 @@ pub fn tools() -> &'static [Tool] {
                 tool
             })
             .collect()
+    })
+}
+
+/// Full MCP tool catalog exposed by the server: upstream's 16 pinned tools
+/// followed by RustScrapling-native extension tools.
+pub fn all_tools() -> &'static [Tool] {
+    static ALL: OnceLock<Vec<Tool>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut combined = tools().to_vec();
+        combined.extend(extension_tools().iter().cloned());
+        combined
     })
 }
 
@@ -304,7 +317,7 @@ impl RustScraplingMcp {
         name: &str,
         arguments: Map<String, Value>,
     ) -> Result<CallToolResult, McpError> {
-        let Some(tool) = tools().iter().find(|tool| tool.name == name) else {
+        let Some(tool) = all_tools().iter().find(|tool| tool.name == name) else {
             return Err(McpError::invalid_params(
                 format!("unknown MCP tool '{name}'"),
                 None,
@@ -370,11 +383,11 @@ impl ServerHandler for RustScraplingMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(tools().to_vec()))
+        Ok(ListToolsResult::with_all_items(all_tools().to_vec()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().iter().find(|tool| tool.name == name).cloned()
+        all_tools().iter().find(|tool| tool.name == name).cloned()
     }
 
     async fn call_tool(

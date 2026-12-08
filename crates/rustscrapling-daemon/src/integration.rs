@@ -114,6 +114,12 @@ impl FetchBackend for FetcherBackend {
                     target: a.target,
                 })
                 .collect();
+            let auth = response.auth.map(|a| crate::protocol::AuthMetadata {
+                session: a.session,
+                domain: a.domain,
+                cookies_sent: a.cookies_sent,
+                refreshed: a.refreshed,
+            });
             Ok(FetchResult {
                 status: response.status,
                 final_url: response.final_url,
@@ -122,6 +128,7 @@ impl FetchBackend for FetcherBackend {
                 tier,
                 protocol: response.protocol,
                 actions,
+                auth,
             })
         })
     }

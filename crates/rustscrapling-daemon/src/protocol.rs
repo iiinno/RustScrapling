@@ -56,6 +56,17 @@ pub struct PerformedAction {
     pub target: String,
 }
 
+/// Non-secret metadata recorded when a fetch used an authenticated grant (#122).
+/// Never carries cookie values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMetadata {
+    pub session: String,
+    pub domain: String,
+    pub cookies_sent: usize,
+    #[serde(default)]
+    pub refreshed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchResult {
     pub status: u16,
@@ -67,6 +78,8 @@ pub struct FetchResult {
     pub protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<PerformedAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthMetadata>,
 }
 
 /// `FetchResult::body` travels as a base64 string. As a JSON array of numbers
@@ -177,11 +190,16 @@ pub enum DaemonRequest {
         url_contains: String,
         limit: usize,
     },
-    /// Call one of the 16 MCP tools on the daemon-hosted executor (browser
+    /// Call one of the MCP tools on the daemon-hosted executor (browser
     /// and HTTP sessions live in the daemon process across CLI calls).
     Tool {
         name: String,
         arguments: serde_json::Map<String, serde_json::Value>,
+    },
+    /// Ask the daemon to release any open browser handles for an auth profile
+    /// before interactive `auth login` / `auth add` (#122 M2).
+    AuthRelease {
+        session: String,
     },
 }
 
@@ -194,6 +212,10 @@ pub enum DaemonResponse {
     NetworkSearch(Vec<NetworkRecord>),
     /// The MCP `CallToolResult` serialized as JSON.
     Tool(serde_json::Value),
+    AuthReleased {
+        session: String,
+        released: bool,
+    },
     Error(DaemonError),
 }
 
@@ -237,6 +259,7 @@ mod tests {
             tier: FetchTier::Http,
             protocol: None,
             actions: Vec::new(),
+            auth: None,
         }
     }
 

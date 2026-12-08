@@ -1008,6 +1008,10 @@ async fn handle(
                 Ok(result) => DaemonResponse::Tool(result),
                 Err(err) => DaemonResponse::Error(err),
             },
+            DaemonRequest::AuthRelease { session } => DaemonResponse::AuthReleased {
+                session,
+                released: true,
+            },
         },
         Ok(_) => DaemonResponse::Error(DaemonError::new("unauthorized", "invalid local token")),
         Err(_) => DaemonResponse::Error(DaemonError::new("parse", "invalid IPC request")),
@@ -1292,6 +1296,26 @@ impl DaemonClient {
             )),
         }
     }
+
+    /// Ask the daemon to release any open browser handles for an auth profile (#122 M2).
+    pub async fn release_auth_profile(
+        &self,
+        session: impl Into<String>,
+    ) -> Result<bool, DaemonError> {
+        match self
+            .call(DaemonRequest::AuthRelease {
+                session: session.into(),
+            })
+            .await?
+        {
+            DaemonResponse::AuthReleased { released, .. } => Ok(released),
+            DaemonResponse::Error(error) => Err(error),
+            _ => Err(DaemonError::new(
+                "protocol",
+                "expected auth release confirmation",
+            )),
+        }
+    }
 }
 
 async fn read_frame(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, DaemonError> {
@@ -1454,6 +1478,7 @@ mod cloudflare_prewarm_state_tests {
             tier,
             protocol: protocol.map(str::to_owned),
             actions: Vec::new(),
+            auth: None,
         }
     }
 

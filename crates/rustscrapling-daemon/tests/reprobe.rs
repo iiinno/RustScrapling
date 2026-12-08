@@ -35,6 +35,7 @@ impl FetchBackend for BrowserPage {
                 tier: FetchTier::Browser,
                 protocol: Some("CDP".into()),
                 actions: Vec::new(),
+                auth: None,
             })
         })
     }

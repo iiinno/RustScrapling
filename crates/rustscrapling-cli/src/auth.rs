@@ -159,6 +159,7 @@ pub fn run(action: AuthAction, no_input: bool) -> Result<(), String> {
                 return Ok(());
             }
 
+            let _ = crate::daemon::try_release_auth_profile(&clean_session);
             let _lock = store
                 .try_lock_profile(&clean_session)
                 .map_err(|e| format!("{}: {} ({})", e.kind.as_str(), e.message, e.hint))?;
@@ -196,6 +197,7 @@ pub fn run(action: AuthAction, no_input: bool) -> Result<(), String> {
                 })?),
                 None => None,
             };
+            let _ = crate::daemon::try_release_auth_profile(&session);
             store
                 .ensure_profile_dir(&session)
                 .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
