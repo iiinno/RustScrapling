@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-const DEFAULT_PREVIEW_CHARS: usize = 120;
+const DEFAULT_PREVIEW_CHARS: usize = 60;
 
 /// A parsed Markdown section including its full slice and byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]

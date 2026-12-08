@@ -186,13 +186,13 @@ Usage: rustscrapling <COMMAND> [OPTIONS]  (or: rscr <COMMAND> [OPTIONS])
 
 Start here:
   rscr auto <URL> --md                                 # fast HTTP -> browser fallback, clean Markdown
-  rscr auto <URL> --outline                            # heading TOC + slug ids + token estimates
+  rscr auto <URL> --outline --md                       # compact heading TOC (index, slug id, ~tok)
   rscr auto <URL> --section <index|slug|title> --md    # fetch one section only (saves tokens)
   rscr get  <URL> --fields url,status,content          # compact JSON (final_url alias supported)
-  printf '%s\\n' U1 U2 | rscr auto --stdin --md        # multi-URL batch via stdin
+  printf '%s\\n' U1 U2 | rscr auto --stdin --md        # compact multi-URL batch via stdin
 
 Fetch (recommended default: auto):
-  auto  get  fetch  stealth  post  put  delete         # HTTP / browser / stealth / REST methods
+  auto  get (HTTP only)  fetch (browser only)  stealth (browser only)  post  put  delete
 
 Extract & Select (invisible prompt-injection text is stripped automatically):
   md  extract  scrape  select  similar  relocate  selector-gen

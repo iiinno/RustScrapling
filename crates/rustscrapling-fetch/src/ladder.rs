@@ -58,7 +58,7 @@ pub const FALLBACK_PROTOCOL_KEY: &str = "fallback=";
 
 /// Shown when a browser tier is asked for and no browser was found.
 pub(crate) const NO_BROWSER_HINT: &str =
-    "run `rustscrapling install obscura`, or pass --obscura-path, --chrome-path or --cdp-url";
+    "use `rscr auto <URL> --md` or `rscr get <URL> --md` for HTTP fetching without a browser, or run `rustscrapling install obscura` / pass --obscura-path, --chrome-path or --cdp-url";
 
 impl FallbackNote {
     /// Read the note back out of a response's `protocol` value.
