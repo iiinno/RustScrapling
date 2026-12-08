@@ -158,8 +158,8 @@ fn render_outline_bullets(sections: &[MarkdownSection]) -> String {
         .map(|s| {
             let indent = "  ".repeat(usize::from(s.level.saturating_sub(1)));
             format!(
-                "{indent}- [{}] {} (H{}, {} chars)",
-                s.index, s.title, s.level, s.chars
+                "{indent}- [{}] {} (H{}, id={}, ~{} tok)",
+                s.index, s.title, s.level, s.id, s.estimated_tokens
             )
         })
         .collect::<Vec<_>>()

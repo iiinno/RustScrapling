@@ -22,7 +22,7 @@ use rustscrapling_fetch::{FetchTier, LimitBreakRuntime};
 use serde_json::{json, Value};
 use url::{Host, Url};
 
-use crate::network::{self, RequestOptions};
+use crate::network::{self, OutputFormat, RequestOptions};
 use crate::{daemon, policy};
 
 /// Default worker concurrency in batch mode.
@@ -119,6 +119,50 @@ impl BatchMode {
 pub struct DeduplicatedUrls {
     pub urls: Vec<String>,
     pub deduplicated: usize,
+}
+
+/// When a batch caller explicitly requests `--md` (`OutputFormat::Md`) or
+/// `--format text`, emit a compact per-URL payload instead of repeating raw
+/// HTTP headers, HTML, paragraphs, and extraction diagnostics on every line.
+fn compact_batch_result(doc: Value, format: OutputFormat) -> Value {
+    match format {
+        OutputFormat::Md | OutputFormat::Text => {
+            let mut out = serde_json::Map::new();
+            if let Some(url) = doc.get("url") {
+                out.insert("url".to_owned(), url.clone());
+            }
+            if let Some(status) = doc.get("status") {
+                out.insert("status".to_owned(), status.clone());
+            }
+            if let Some(title) = doc
+                .pointer("/metadata/title")
+                .or_else(|| doc.get("title"))
+                .filter(|v| !v.is_null())
+            {
+                out.insert("title".to_owned(), title.clone());
+            }
+            if let Some(outline) = doc.get("outline") {
+                out.insert("outline".to_owned(), outline.clone());
+                return Value::Object(out);
+            }
+            if let Some(section) = doc.get("section") {
+                out.insert("section".to_owned(), section.clone());
+            }
+            let field = if matches!(format, OutputFormat::Md) {
+                "markdown"
+            } else {
+                "text"
+            };
+            if let Some(body) = doc.pointer(&format!("/content/{field}")) {
+                out.insert(field.to_owned(), body.clone());
+            }
+            if doc.get("truncated").and_then(Value::as_bool) == Some(true) {
+                out.insert("truncated".to_owned(), json!(true));
+            }
+            Value::Object(out)
+        }
+        _ => doc,
+    }
 }
 
 fn typed_error(kind: &str, message: &str, hint: &str) -> String {
@@ -464,12 +508,13 @@ fn run_batch(
                 let record = match outcome {
                     Ok(doc) => {
                         succeeded.fetch_add(1, Ordering::Relaxed);
+                        let compact = compact_batch_result(doc, options.format);
                         json!({
                             "schema_version": 1,
                             "index": index,
                             "url": url,
                             "ok": true,
-                            "result": doc,
+                            "result": compact,
                         })
                     }
                     Err(err) => {
