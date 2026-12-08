@@ -10,6 +10,7 @@ pub mod compat;
 pub mod dual_path;
 mod markdownify;
 mod metadata;
+pub mod outline;
 pub mod pdf;
 pub mod provenance;
 mod rank;
@@ -22,6 +23,10 @@ pub use dual_path::{
     extract_dual_path_text, extract_feed_items, CapturedJson, DualPathResult, FeedItem,
 };
 pub use metadata::Metadata;
+pub use outline::{
+    estimate_tokens, extract_outline, parse_markdown_sections, select_section, slugify_heading,
+    DocumentOutline, MarkdownSection, OutlineSection, SectionSelectError,
+};
 pub use pdf::{
     extract_pdf, extract_pdf_page, is_pdf, ExtractedPdf, PdfError, PdfExtractOptions, PdfMetadata,
     DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PAGES, DEFAULT_MAX_PDF_BYTES,
