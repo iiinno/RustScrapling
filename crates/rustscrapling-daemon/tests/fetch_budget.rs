@@ -47,6 +47,7 @@ impl FetchBackend for Slow {
                 },
                 protocol: None,
                 actions: Vec::new(),
+                auth: None,
             })
         })
     }

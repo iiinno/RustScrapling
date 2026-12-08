@@ -38,6 +38,7 @@ impl FetchBackend for Backend {
                 },
                 protocol: None,
                 actions: Vec::new(),
+                auth: None,
             })
         })
     }

@@ -632,6 +632,8 @@ impl RuntimeBackend {
             "browser_save_state" => self.browser_save_state(&args).await,
             "browser_load_state" => self.browser_load_state(&args).await,
             "browser_screenshot" => self.browser_screenshot(&args).await,
+            "auth_status" => crate::extensions::handle_auth_status(&args),
+            "auth_request" => crate::extensions::handle_auth_request(&args),
             _ => Err(BackendError::new(
                 "unknown_tool",
                 format!("Unknown tool '{name}'"),
@@ -1922,6 +1924,7 @@ impl RuntimeBackend {
         if last_url.is_none() {
             return Err(BackendError::new("no_page", "Call browser_fetch first"));
         }
+        crate::extensions::guard_authenticated_mutation(last_url.as_deref(), "browser_evaluate")?;
         client.take_blocked_destinations();
         let value = page.evaluate_expression(expression, arg, isolated).await?;
         // D-027: `fetch()`/`location=` from page script cannot reach an
@@ -1971,6 +1974,7 @@ impl RuntimeBackend {
         if last_url.is_none() {
             return Err(BackendError::new("no_page", "Call browser_fetch first"));
         }
+        crate::extensions::guard_authenticated_mutation(last_url.as_deref(), "browser_actions")?;
         client.take_blocked_destinations();
         page.run_actions(&actions, slowly).await.map_err(|error| {
             BackendError::new(
@@ -1991,12 +1995,19 @@ impl RuntimeBackend {
         let path = state_file_path(required(args, "path")?)?;
         let session = self.session(required(args, "session_id")?).await?;
         let session = session.lock().await;
-        let Engine::Browser { client, page, .. } = &session.engine else {
+        let Engine::Browser {
+            client,
+            page,
+            last_url,
+            ..
+        } = &session.engine
+        else {
             return Err(BackendError::new(
                 "session_type",
                 "Expected browser session",
             ));
         };
+        crate::extensions::guard_authenticated_mutation(last_url.as_deref(), "browser_save_state")?;
         let (state, local_storage_via) = match client.save_state_for_page(page).await {
             Ok(state) => (state, "cdp"),
             Err(error) if browser_state::storage_domain_unavailable(&error) => {
@@ -2038,12 +2049,19 @@ impl RuntimeBackend {
         let path = state_file_path(required(args, "path")?)?;
         let session = self.session(required(args, "session_id")?).await?;
         let session = session.lock().await;
-        let Engine::Browser { client, page, .. } = &session.engine else {
+        let Engine::Browser {
+            client,
+            page,
+            last_url,
+            ..
+        } = &session.engine
+        else {
             return Err(BackendError::new(
                 "session_type",
                 "Expected browser session",
             ));
         };
+        crate::extensions::guard_authenticated_mutation(last_url.as_deref(), "browser_load_state")?;
         // Read and validate once: the same state is reported and restored.
         let state = rustscrapling_browser::read_state_file(&path)
             .await

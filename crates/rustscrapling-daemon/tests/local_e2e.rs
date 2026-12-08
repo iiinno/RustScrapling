@@ -37,6 +37,7 @@ impl FetchBackend for FixtureBackend {
                 tier: FetchTier::Http,
                 protocol: Some("HTTP/1.1".into()),
                 actions: Vec::new(),
+                auth: None,
             })
         })
     }
@@ -64,6 +65,7 @@ impl FetchBackend for Private304Backend {
                 tier: FetchTier::Http,
                 protocol: Some("HTTP/1.1".into()),
                 actions: Vec::new(),
+                auth: None,
             })
         })
     }

@@ -214,6 +214,28 @@ async fn start(
     Err(json!({"schema_version":1,"error":{"kind":"timeout","message":"Daemon did not become ready","hint":"Check daemon status and state directory permissions"}}).to_string())
 }
 
+/// Best-effort IPC call asking a running daemon to release any auth browser
+/// profile handles before `auth login` / `auth add` (#122 M2).
+pub fn try_release_auth_profile(session: &str) -> bool {
+    let state_file = DaemonConfig::default().state_file;
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    let session_owned = session.to_owned();
+    rt.block_on(async move {
+        let Ok(Some(client)) = DaemonClient::discover(&state_file).await else {
+            return false;
+        };
+        client
+            .release_auth_profile(session_owned)
+            .await
+            .unwrap_or(false)
+    })
+}
+
 const DAEMON_BROWSER_POOL: usize = 3;
 const BROWSER_PREWARM_ENV: &str = "RUSTSCRAPLING_BROWSER_PREWARM";
 
