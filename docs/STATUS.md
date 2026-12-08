@@ -1,10 +1,10 @@
-# RustScrapling の現在地（2026-12-05）
+# RustScrapling の現在地（2026-12-08）
 
 この文書は、リポジトリと配備の今の状態を 1 か所にまとめたものです。方針は `docs/PRINCIPLES.md`、決定の経緯は `docs/DECISIONS.md` にあります。`docs/archive/HANDOFF.md`（2026-11-03）と `docs/archive/IMPLEMENTATION_STATUS.md`（2026-11-03）は当時の記録で、内容は古くなっています。
 
 ## リポジトリ・リリース
 
-- 最新公開リリースは **[v0.1.2](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.2)**（2026-12-05、静的リンク `libxml2 2.14.6`・4 プラットフォーム配布・`install.sh`/`install.ps1` 刷新・`install all`・extensions 標準化 D-062・`#[non_exhaustive]` 統一・`fetch` モジュール分割を同梱）です。
+- 最新リリース準備版は **[v0.1.3](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.3)**（2026-12-08、`rscr` 別名・AI-Native 出力制御 `--outline`/`--section`/`--fields`/`--wrap-untrusted`・`--stdin` バッチ NDJSON・MCP `auto_fetch` / `auth_*`・Loop 1–5 トークン最適化 [標準 -75.3% / 実サイト横断リサーチ -43.1%〜-57.4%] を同梱。ベンチマーク詳細は [`docs/AGENT_EVAL_REPORT_v0.1.3.md`](AGENT_EVAL_REPORT_v0.1.3.md)）です。
 - 開発は `main` だけで行います。変更は作業ごとのブランチとワークツリーで作り、PR を `main` へマージします。マージ済みのブランチは消します。
 - 公式サイト（概要 `/` と技術レポート `/report/`）は `site/` と `.github/workflows/pages.yml` にあります（#116）。
 - バージョン・edition・ライセンスはルート `Cargo.toml` の `[workspace.package]` で一元管理し、リリースワークフローでは `scripts/build_static_libxml2.sh` で `libxml2` 2.14.6 を静的リンクします。
