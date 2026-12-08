@@ -285,6 +285,9 @@ pub(crate) fn fetch_error(err: FetchError) -> String {
     if let Some(deadline) = err.deadline.as_deref() {
         document["error"]["deadline"] = json!(deadline);
     }
+    if let Some(excerpt) = err.body_excerpt.as_deref() {
+        document["error"]["body_excerpt"] = json!(excerpt);
+    }
     document.to_string()
 }
 

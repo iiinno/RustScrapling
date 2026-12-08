@@ -180,64 +180,42 @@ fn run_mcp(args: McpArgs) -> Result<(), String> {
 }
 
 const ROOT_HELP_TEMPLATE: &str = "\
-RustScrapling ({version}) — fast, single-binary web fetcher & extractor for humans and AI agents
+RustScrapling ({version}) — fast, single-binary web fetcher & extractor (alias: rscr)
 
-Usage: rustscrapling <COMMAND> [OPTIONS]
-Alias: rscr <COMMAND> [OPTIONS]  (installed alongside rustscrapling)
+Usage: rustscrapling <COMMAND> [OPTIONS]  (or: rscr <COMMAND> [OPTIONS])
 
 Start here:
-  rustscrapling auto https://example.com --format md
-  rustscrapling auto https://example.com --out page.json --max-chars 4000
+  rscr auto <URL> --md                                 # fast HTTP -> browser fallback, clean Markdown
+  rscr auto <URL> --outline                            # heading TOC + slug ids + token estimates
+  rscr auto <URL> --section <index|slug|title> --md    # fetch one section only (saves tokens)
+  rscr get  <URL> --fields url,status,content          # compact JSON (final_url alias supported)
+  printf '%s\\n' U1 U2 | rscr auto --stdin --md        # multi-URL batch via stdin
 
 Fetch (recommended default: auto):
-  auto          Fetch a page: start with fast HTTP and escalate to browser/WAF tier if needed
-  get           Fetch a page via plain HTTP only (fastest; no browser)
-  fetch         Render a JavaScript-heavy page in the headless browser (Obscura by default)
-  stealth       Render a page using the browser stealth path
-  post          Send an HTTP POST request with optional --data body
-  put           Send an HTTP PUT request with optional --data body
-  delete        Send an HTTP DELETE request
+  auto  get  fetch  stealth  post  put  delete         # HTTP / browser / stealth / REST methods
 
 Extract & Select (invisible prompt-injection text is stripped automatically):
-  md            Convert a local HTML file or URL into clean article Markdown / JSON
-  extract       Fetch a page and write HTML, Markdown, or text directly to a file
-  scrape        Return Firecrawl v1 /scrape-compatible JSON for a URL
-  select        Extract elements from a local HTML file (or stdin '-') via CSS, XPath, text, or regex
-  similar       Find sibling elements similar to one matched by --css or --xpath
-  relocate      Re-find an element saved with --id after the site's HTML structure changed
-  selector-gen  Generate stable CSS and XPath selectors for a matched element
+  md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research      Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL
-  crawl         Crawl a site from a bounded, resumable TOML spec (NDJSON/JSON/CSV/XML/WARC)
-  replay        Deterministically re-extract content from a saved WARC/1.1 archive
+  research  crawl  replay
 
 Auth, Daemon & Sessions:
-  auth          Manage dedicated login browser profiles and explicit per-domain grants
-  daemon        Start, stop, or inspect the local daemon (reuses warm sessions & learned tiers)
-  session       Open, reuse, or persist named browser/HTTP sessions hosted by the daemon
-  network       Search recent upstream requests recorded by the daemon
-  learning      Inspect, export, or import per-domain tier learning stats (no URLs or bodies)
+  auth  daemon  session  network  learning
 
 AI & Integration:
-  mcp           Run the Scrapling-compatible MCP server (16 tools) over stdio or streamable HTTP
-  skills        Print the version-matched SKILL.md guide bundled for AI coding agents
-  shell         Open the interactive scraping console
-  plugin        List, validate, or invoke external plugins and domain playbooks
-  vault         Manage encrypted local credentials and access audit logs
+  mcp  skills  shell  plugin  vault
 
 Setup & Diagnostics:
-  install       Install Obscura (default browser), Chrome for Testing (WAF tier), or both
-  doctor        Check installed browsers, shared libraries, and Chrome sandbox health
-  help          Print this help or help for a specific subcommand
+  install  doctor  help
 
 Options:
 {options}
 AI agent defaults:
-  stdout emits versioned JSON by default; errors are typed JSON on stderr (never fake success).
-  Use --out FILE to save full output and print a compact JSON receipt; --max-chars N bounds stdout.
-  Exit codes: 0 ok | 1 other | 2 invalid args | 3 transient/retryable | 4 blocked/WAF | 5 auth | 6 empty/render.
-  Run `rustscrapling skills get` to print the bundled SKILL.md for agent system prompts.
+  JSON stdout (`schema_version: 1`); typed JSON errors on stderr (4xx/5xx include `body_excerpt`).
+  Flags on auto/get/md: `--md` / `--format json|md|text|html`, `--outline`, `--section Q`, `--fields K`, `--max-chars N`, `--out FILE`, `--wrap-untrusted`, `--stdin`.
+  Exit codes: 0 ok | 1 other | 2 args | 3 retryable | 4 blocked | 5 auth | 6 empty.
+  Run `rscr skills get --compact` for a compact agent guide.
 ";
 
 #[derive(Parser)]
