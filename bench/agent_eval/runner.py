@@ -37,7 +37,14 @@ SYSTEM_PROMPT = """You are an AI research & web extraction engineer running insi
 The RustScrapling CLI is installed as both `rscr` and `rustscrapling`.
 Prefer using `rscr` over `curl` or ad-hoc Python HTTP scripts whenever fetching or extracting web pages.
 Be token-efficient: avoid dumping huge raw HTML pages into stdout when flags like `--md`, `--outline`, `--section`, `--fields`, or `batch` can fetch only what you need.
-When you have the final answer, output it clearly (including the requested JSON object) and finish the task."""
+When you have the final answer ready, finish the task by running a bash command that prints `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on the first line followed immediately by your final answer (including the requested JSON object), for example:
+`printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\n{"key": "value"}\\n'`"""
+
+INSTANCE_TEMPLATE = """{{task}}
+
+Remember:
+- Use `rscr` (or `rustscrapling`) to fetch and extract pages.
+- When finished, submit your final answer with `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` on the first line followed by the JSON answer."""
 
 
 def validate_model_policy(model: str) -> str:
@@ -283,12 +290,34 @@ def _run_task_with_mini_swe_agent(
             return response
 
     class InstrumentedLocalEnvironment(LocalEnvironment):
-        """LocalEnvironment subclass capturing every bash command and stdout/stderr size."""
+        """LocalEnvironment subclass capturing every bash command and stdout/stderr size.
+
+        When running as root inside the sandbox container with an `agent` user present,
+        drops privileges via `runuser -u agent` so the agent cannot inspect `/opt/agent_eval`.
+        """
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._drop_to_agent = False
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    import pwd
+
+                    pwd.getpwnam("agent")
+                    self._drop_to_agent = True
+                except KeyError:
+                    self._drop_to_agent = False
 
         def execute(self, action: Any, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
             command = action.get("command", "") if isinstance(action, dict) else str(action)
+            exec_action: Any = action
+            if self._drop_to_agent and command:
+                import shlex
+
+                wrapped = f"runuser -u agent -- bash -c {shlex.quote(command)}"
+                exec_action = {**action, "command": wrapped} if isinstance(action, dict) else wrapped
             t0 = time.perf_counter()
-            result = super().execute(action, cwd=cwd, timeout=timeout or timeout_sec)
+            result = super().execute(exec_action, cwd=cwd, timeout=timeout or timeout_sec)
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             output = str(result.get("output", ""))
             out_bytes = len(output.encode("utf-8"))
@@ -322,6 +351,7 @@ def _run_task_with_mini_swe_agent(
         model=model,
         env=env,
         system_template=SYSTEM_PROMPT,
+        instance_template=INSTANCE_TEMPLATE,
         step_limit=max_steps,
         cost_limit=0.0,
     )
