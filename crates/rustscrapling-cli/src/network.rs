@@ -423,8 +423,22 @@ pub(crate) fn fetch_request_document(
     target: &str,
     options: &RequestOptions,
 ) -> Result<Value, String> {
-    let (document, _, _) = execute_request(method, target, options)?;
-    bound_document_if_requested(document, options.max_chars)
+    let (mut document, decoded, body) = execute_request(method, target, options)?;
+    if options.output_controls.wants_links() && decoded.binary.is_none() {
+        inject_page_links(&mut document, &body);
+    }
+    if options.output_controls.is_active() {
+        let _ = crate::output_controls::apply(
+            &mut document,
+            &options.output_controls,
+            OutputFormat::Json,
+        )?;
+    }
+    if matches!(options.format, OutputFormat::Md | OutputFormat::Text) {
+        Ok(document)
+    } else {
+        bound_document_if_requested(document, options.max_chars)
+    }
 }
 
 fn execute_request(
@@ -631,8 +645,22 @@ pub(crate) fn fetch_tier_document(
     options: &RequestOptions,
     tier: FetchTier,
 ) -> Result<Value, String> {
-    let (document, _, _) = execute_tier(target, options, tier)?;
-    bound_document_if_requested(document, options.max_chars)
+    let (mut document, decoded, body) = execute_tier(target, options, tier)?;
+    if options.output_controls.wants_links() && decoded.binary.is_none() {
+        inject_page_links(&mut document, &body);
+    }
+    if options.output_controls.is_active() {
+        let _ = crate::output_controls::apply(
+            &mut document,
+            &options.output_controls,
+            OutputFormat::Json,
+        )?;
+    }
+    if matches!(options.format, OutputFormat::Md | OutputFormat::Text) {
+        Ok(document)
+    } else {
+        bound_document_if_requested(document, options.max_chars)
+    }
 }
 
 fn execute_tier(
