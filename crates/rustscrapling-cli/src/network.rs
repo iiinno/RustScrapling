@@ -1098,12 +1098,31 @@ fn emit_output(
     if let Some(path) = &options.out {
         std::fs::write(path, &full)
             .map_err(|err| error("io", &err.to_string(), "Check --out permissions and path"))?;
+        let line_count = full.lines().count();
+        let preview = {
+            let joined: String = full
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .take(6)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut chars = joined.chars();
+            let snippet: String = chars.by_ref().take(320).collect();
+            if chars.next().is_some() {
+                format!("{snippet}...")
+            } else {
+                snippet
+            }
+        };
         println!(
             "{}",
             json!({
-                "schema_version": 1, "saved_to": path.to_string_lossy(),
+                "schema_version": 1,
+                "saved_to": path.to_string_lossy(),
                 "chars": full.chars().count(),
-                "headings": extracted.map(|page| page.headings.clone()).unwrap_or_default()
+                "lines": line_count,
+                "headings": extracted.map(|page| page.headings.clone()).unwrap_or_default(),
+                "preview": preview,
             })
         );
         return Ok(());

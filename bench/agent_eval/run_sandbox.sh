@@ -16,6 +16,7 @@ DO_BUILD=0
 DO_SMOKE=0
 DO_ANALYZE=1
 DRY_RUN=0
+WITH_SKILL=0
 TASKS=""
 RUN_NAME=""
 COMPARE_BASELINE=""
@@ -33,6 +34,7 @@ Options:
   --binary <path>         Path to compiled rustscrapling binary (read-only mount)
   --magpie-url <url>      Magpie OpenAI-compatible base URL (default: http://127.0.0.1:3425/v1)
   --max-steps <n>         Max agent turns per task (default: 15)
+  --with-skill            Preload `rscr skills get --compact` into agent system prompt
   --no-analyze            Skip running analyze.py after benchmark completion
   --compare <dir>         After run, compare against baseline run directory
   --dry-run               Validate fixture server & grader inside container without LLM calls
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --binary) RSCR_BINARY="$2"; shift 2 ;;
     --magpie-url) MAGPIE_URL="$2"; shift 2 ;;
     --max-steps) MAX_STEPS="$2"; shift 2 ;;
+    --with-skill) WITH_SKILL=1; shift ;;
     --no-analyze) DO_ANALYZE=0; shift ;;
     --compare) COMPARE_BASELINE="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -129,6 +132,9 @@ if [[ -n "$TASKS" ]]; then
 fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   RUNNER_ARGS+=(--dry-run-fixtures)
+fi
+if [[ "$WITH_SKILL" -eq 1 ]]; then
+  RUNNER_ARGS+=(--with-skill)
 fi
 
 echo "[sandbox] Running evaluation -> ${OUT_DIR}"

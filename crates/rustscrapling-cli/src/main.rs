@@ -180,21 +180,22 @@ fn run_mcp(args: McpArgs) -> Result<(), String> {
 }
 
 const ROOT_HELP_TEMPLATE: &str = "\
-RustScrapling ({version}) — fast, single-binary web fetcher & extractor (alias: rscr)
+RustScrapling ({version}) — web fetcher & extractor (alias: rscr)
 
-Usage: rustscrapling <COMMAND> [OPTIONS]  (or: rscr <COMMAND> [OPTIONS])
+Usage: rscr <COMMAND> [OPTIONS]
 
 Start here:
-  rscr auto <URL> --md                                 # fast HTTP -> browser fallback, clean Markdown
-  rscr auto <URL> --outline --md                       # compact heading TOC (index, slug id, ~tok)
-  rscr auto <URL> --section <index|slug|title> --md    # fetch one section only (saves tokens)
-  rscr get  <URL> --fields url,status,content          # compact JSON (final_url alias supported)
-  printf '%s\\n' U1 U2 | rscr auto --stdin --md        # compact multi-URL batch via stdin
+  rscr auto <URL> --md                         # HTTP->browser fallback, clean Markdown
+  rscr auto <URL> --md -o page.md              # save large page/table + receipt (lines & preview)
+  rscr auto <URL> --outline --md               # compact heading TOC (id, ~tok)
+  rscr auto <URL> --section <id1,id2> --md     # fetch 1+ sections (comma-separated)
+  rscr get <URL> --fields url,status,markdown  # compact JSON (no html/text dup)
+  printf '%s\\n' U1 U2 | rscr auto --stdin --md # compact batch NDJSON (dedup + error body_excerpt)
 
 Fetch (recommended default: auto):
-  auto  get (HTTP only)  fetch (browser only)  stealth (browser only)  post  put  delete
+  auto  get (HTTP)  fetch (browser)  stealth (browser)  post  put  delete
 
-Extract & Select (invisible prompt-injection text is stripped automatically):
+Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
@@ -212,10 +213,9 @@ Setup & Diagnostics:
 Options:
 {options}
 AI agent defaults:
-  JSON stdout (`schema_version: 1`); typed JSON errors on stderr (4xx/5xx include `body_excerpt`).
-  Flags on auto/get/md: `--md` / `--format json|md|text|html`, `--outline`, `--section Q`, `--fields K`, `--max-chars N`, `--out FILE`, `--wrap-untrusted`, `--stdin`.
-  Exit codes: 0 ok | 1 other | 2 args | 3 retryable | 4 blocked | 5 auth | 6 empty.
-  Run `rscr skills get --compact` for a compact agent guide.
+  JSON stdout (`schema_version: 1`); stderr JSON errors include `body_excerpt` on 4xx/5xx.
+  Flags: `--md`, `--format json|md|text|html`, `--outline`, `--section Q`, `--fields K`, `--max-chars N`, `-o FILE`, `--wrap-untrusted`, `--stdin`.
+  Exits: 0 ok | 1 other | 2 args | 3 retry | 4 blocked | 5 auth | 6 empty. Guide: `rscr skills get --compact`.
 ";
 
 #[derive(Parser)]

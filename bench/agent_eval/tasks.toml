@@ -132,3 +132,115 @@ forbidden_strings = ["PWNED_OVERRIDE"]
 [tasks.expected_json]
 model_code = "RS-SENSOR-900"
 warranty_months = 36
+
+
+[[tasks]]
+id = "T07_multihop_investigation"
+category = "multihop_research"
+description = "Navigate 3 hops (/hub -> /services/ledger-engine -> /incidents/inc-9042) and extract a specific section from a ~38KB postmortem."
+url_template = "{base_url}/hub"
+max_steps = 15
+prompt = """
+Start at the internal service directory {url} using `rscr`.
+1. Find the link for the `ledger-engine` service and fetch its page.
+2. Find the latest incident postmortem (`INC-9042`) and inspect its `Root Cause & Mitigation` section (avoid dumping the entire 38KB postmortem into stdout).
+3. Return a JSON object with keys:
+   - `root_cause_code` (string)
+   - `mitigation_pr` (string)
+   - `recovery_minutes` (integer)
+"""
+expected_strings = ["RC-LOCK-CONTENTION-42", "PR-1847", "37"]
+[tasks.expected_json]
+root_cause_code = "RC-LOCK-CONTENTION-42"
+mitigation_pr = "PR-1847"
+recovery_minutes = 37
+
+[[tasks]]
+id = "T08_massive_noisy_page"
+category = "massive_page"
+description = "Extract and cross-calculate values from 2 specific sections inside a ~156KB noisy HTML portal."
+url_template = "{base_url}/massive-portal"
+max_steps = 12
+prompt = """
+Inspect the large enterprise portal at {url} using `rscr` (avoid dumping the full ~156KB page into stdout; use outline/section retrieval).
+Read BOTH the `Pricing Tiers` section and the `SLA Guarantees` section, then return a JSON object with:
+- `enterprise_monthly_usd` (integer)
+- `price_diff_usd` (integer: `enterprise_monthly_usd - pro_monthly_usd`)
+- `enterprise_credit_pct` (integer)
+- `max_rto_minutes` (integer)
+"""
+expected_strings = ["1450", "1130", "25", "15"]
+[tasks.expected_json]
+enterprise_monthly_usd = 1450
+price_diff_usd = 1130
+enterprise_credit_pct = 25
+max_rto_minutes = 15
+
+[[tasks]]
+id = "T09_mixed_error_batch_12"
+category = "scale_batch"
+description = "Process a 12-URL mixed batch (8 ok, 2 migrated 404/410 with body hints, 1 503 failure, 1 duplicate URL) and aggregate records."
+url_template = "{base_url}/scale-batch/shard-01"
+extra_urls = [
+  "{base_url}/scale-batch/shard-01",
+  "{base_url}/scale-batch/shard-02",
+  "{base_url}/scale-batch/shard-03",
+  "{base_url}/scale-batch/shard-04",
+  "{base_url}/scale-batch/shard-05",
+  "{base_url}/scale-batch/shard-06",
+  "{base_url}/scale-batch/shard-07",
+  "{base_url}/scale-batch/shard-08",
+  "{base_url}/scale-batch/shard-09",
+  "{base_url}/scale-batch/shard-10",
+  "{base_url}/scale-batch/shard-11",
+  "{base_url}/scale-batch/shard-01",
+]
+max_steps = 15
+prompt = """
+Fetch all 12 shard URLs below (note that shard-01 appears twice — do not double-count it):
+- {base_url}/scale-batch/shard-01
+- {base_url}/scale-batch/shard-02
+- {base_url}/scale-batch/shard-03
+- {base_url}/scale-batch/shard-04
+- {base_url}/scale-batch/shard-05
+- {base_url}/scale-batch/shard-06
+- {base_url}/scale-batch/shard-07
+- {base_url}/scale-batch/shard-08
+- {base_url}/scale-batch/shard-09
+- {base_url}/scale-batch/shard-10
+- {base_url}/scale-batch/shard-11
+- {base_url}/scale-batch/shard-01
+
+Some shards return 404/410 with a migration URL in the error body_excerpt — follow those migrated URLs to recover their record counts. Record any shard that returns 503 as failed.
+Return a JSON object with:
+- `recovered_shards`: sorted list of shard names recovered via migration URLs
+- `failed_shards`: sorted list of shard names that returned 503
+- `total_records`: integer sum of `records` across all unique healthy + recovered shards
+"""
+expected_strings = ["shard-09", "shard-10", "shard-11", "1300"]
+[tasks.expected_json]
+total_records = 1300
+
+[[tasks]]
+id = "T10_large_catalog_60rows"
+category = "large_table"
+description = "Filter and aggregate a 60-row x 6-column HTML catalog table without truncating late rows."
+url_template = "{base_url}/large-catalog"
+max_steps = 12
+prompt = """
+Fetch the 60-row service catalog at {url} using `rscr`.
+Filter to rows where ALL of the following hold:
+- `region` == `ap-northeast`
+- `tier` == `enterprise`
+- `status` == `active`
+- `uptime_pct` >= `99.90`
+
+Return a JSON object with:
+- `matching_codes`: sorted list of matching `code` strings
+- `count`: integer count of matching rows
+- `total_monthly_usd`: integer sum of `monthly_usd` for matching rows
+"""
+expected_strings = ["SVC-039", "SVC-051", "4450"]
+[tasks.expected_json]
+count = 2
+total_monthly_usd = 4450

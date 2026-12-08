@@ -250,11 +250,14 @@ pub fn render_skill_md(compact: bool) -> String {
     if compact {
         return format!(
             "# RustScrapling (`rustscrapling` / `rscr`) v{ver}\n\
-Default: `rscr <URL>` (= `rscr auto <URL>`, escalates HTTP -> Obscura -> Chrome on 6 WAF vendors).\n\
-Flags: `--md` (`--format md`), `-o FILE` (save full output + print tiny JSON receipt), `--max-chars N`, `--timeout SEC`, `--query TEXT`.\n\
-Commands: `auto` (default) | `get` (HTTP) | `fetch` (JS) | `md <file|url>` | `select` / `relocate` | `research \"<q>\"` | `crawl <toml>` | `auth` | `daemon` | `mcp`.\n\
-Contracts: stdout is JSON (`schema_version: 1`) by default; hidden prompt-injection text is stripped automatically; errors are typed JSON on stderr (never fake success).\n\
-Schema: run `rscr --help-json` or `rscr <cmd> --help-json`."
+Default: `rscr auto <URL> --md` (HTTP -> browser fallback, clean Markdown; use `auto` or `get`, NOT `fetch` unless browser JS is required).\n\
+Large pages: `--outline --md` (compact TOC: `id=<slug>, ~<N> tok`) -> `--section <id1,id2> --md` (comma-separated multi-section).\n\
+Large tables/files: `-o FILE` (saves full output + prints compact JSON receipt with `lines` & `preview`; then parse with python/grep).\n\
+Multi-URL batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --md` (deduped compact NDJSON; 4xx/5xx errors include `body_excerpt`).\n\
+Flags: `--md`, `--fields url,status,markdown` (avoids html/text dup), `--max-chars N`, `--timeout SEC`, `--wrap-untrusted`.\n\
+Commands: `auto` | `get` (HTTP) | `fetch` (JS) | `md` | `select`/`relocate` | `research` | `crawl` | `auth` | `daemon` | `mcp`.\n\
+Contracts: JSON stdout (`schema_version: 1`) by default; hidden prompt-injection stripped; typed JSON errors on stderr.\n\
+Schema: `rscr --help-json`."
         );
     }
 
