@@ -68,7 +68,7 @@ rustscrapling select /tmp/demo.html --css 'article h1::text' --format text
 
 ## 導入
 
-最新リリース: **[v0.1.2](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.2)**
+最新リリース: **[v0.1.3](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.3)**（[v0.1.3 AI-Native ベンチマークレポート](AGENT_EVAL_REPORT_v0.1.3.md)）
 
 ### Linux / macOS（1 行インストーラ・推奨）
 

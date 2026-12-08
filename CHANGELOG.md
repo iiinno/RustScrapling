@@ -13,6 +13,36 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+## [0.1.3] - 2026-12-08
+
+### Added
+- **AI-Native CLI & Ergonomics Suite (#238, #239, #240, #244–#247, #264–#266; PRs #248–#253, #267–#275)**:
+  - Official short CLI alias **`rscr`** (`#239`, PR #248), direct URL shorthand (`rscr <URL>`), `--md`, `-o` / `--out`, `--help-json`, and `rscr skills get --compact` (`#244`, PR #250).
+  - Structured typed exit codes (`0` ok, `1` other, `2` args, `3` retryable, `4` blocked, `5` auth, `6` empty) with `retryable`, `suggested_action`, and `suggested_command` metadata (`#245`, PR #253).
+  - Progressive output controls (`#246`, PR #251; `#264`, PR #268): shared `rustscrapling-extract::outline` with `--outline` (slug `id`, `~tok` estimate, preview), single & comma-separated multi-section `--section <id1,id2>`, `--fields` (including `final_url`, `markdown`, `text`, and full-HTML nav/TOC `links` aliases), and collision-escaped `--wrap-untrusted`.
+  - Multi-URL batch acquisition (`--stdin` / positional URLs with URL deduplication, bounded concurrency, per-domain delay, NDJSON streaming), `--explain` dry-run planner, and `--no-input` non-interactive fail-fast (`#247`, PR #252).
+  - MCP **`auto_fetch`** tool (`#265`, PR #270) plus daemon `AuthRelease` IPC, `FetchResult.auth`, and MCP `auth_status` / `auth_request` (`#122`, PRs #233, #258, #263, #269).
+  - Reproducible **Agent Evaluation Sandbox & Loop-Engineering Benchmark Harness** (`bench/agent_eval/`, `#266`, PR #267; expanded to `T01`–`T12` with `web_fetch_audit` and `--with-skill` in PRs #273–#275). Full benchmark report in [`docs/AGENT_EVAL_REPORT_v0.1.3.md`](docs/AGENT_EVAL_REPORT_v0.1.3.md).
+- **Research & Hedge Benchmarking (#93, #96; PRs #256, #260)**:
+  - Added `RUSTSCRAPLING_MAX_SPECULATIVE_HEDGES` toggle with `bench/fair` A/B harness (`#93`, PR #256) and reproducible Scrapling v0.5 research-theme comparison (`#96`, PR #260).
+
+### Changed
+- **AI-Native Loop-Engineering Token Optimizations (Loop 1–5, PRs #271–#275)**:
+  - Standard suite (`T01`–`T06`): **`77,434 -> 19,108` tokens (`-75.3%`)** (`-61.9%` cold-start), `34 -> 15` turns, `0` fallbacks.
+  - Hard/scale suite (`T07`–`T10`): **`50,367 -> 31,292` tokens (`-37.9%`)** (`T09` `-51.8%`, `T10` `-53.8%` via enriched `-o` receipt with `lines`, capped `headings`, and `preview`).
+  - Live single-theme deep research (`T11`): **`58,536 -> 24,952` tokens (`-57.4%`)**, fetch errors `2 -> 0`, `5,321.5 -> 2,495.2` tok/page via `--fields url,links` and clean anchor-stripped outline slugs.
+  - Live cross-domain ultra-large research (`T12`, 9–10 domains): **`124,852 -> 71,066` tokens (`-43.1%`)**, duplicate fetches `12 -> 7` via batch `--stdin --md --max-chars` fix and batch `output_controls`.
+  - Compact `rscr research --md` output (`ProvenanceDocument::to_compact_markdown()`) with text-fingerprint deduplication (full per-block cryptographic provenance preserved in `--format jsonl`).
+- **HTTP & Browser Performance (#110, #237; PRs #243, #259)**:
+  - Tightened HTTP deadline budget (`#237`, PR #243) and shortened quiet post-load wait on settled embedded-Turnstile pages (`#110`, PR #259).
+
+### Fixed
+- **Batch `--stdin --md --max-chars` empty-markdown bug (PR #275)**: Apply `--max-chars` directly to extracted `markdown`/`text` in `compact_batch_result` instead of bounding the raw JSON envelope, preventing `"markdown": ""` on real web pages; wired `output_controls` into batch mode.
+- **Security & Extraction Robustness (#235, #236, #261, #85; PRs #241, #242, #255, #257, #262)**:
+  - Bumped `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, PR #255).
+  - Fixed multibyte UTF-8 slicing in sanitizer (`#235`, PR #241), Akamai reference block detection (`#236`, PR #242), early detection of unresponsive Obscura CDP during `Page.navigate` (`#85`, PR #257), and cold Cloudflare / headed error handling (`#261`, PR #262).
+  - Stripped Markdown anchor-link wrappers inside headings in `rustscrapling-extract::outline` (`# [Title](url#frag)` -> `Title`, PR #274).
+
 ## [0.1.2] - 2026-12-05
 
 ### Added
