@@ -1,0 +1,7 @@
+# Raw evaluation runs and large transcripts (keep git history clean)
+runs/
+*.traj.json
+*.jsonl
+__pycache__/
+*.pyc
+.pytest_cache/
