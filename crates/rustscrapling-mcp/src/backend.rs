@@ -634,6 +634,7 @@ impl RuntimeBackend {
             "browser_screenshot" => self.browser_screenshot(&args).await,
             "auth_status" => crate::extensions::handle_auth_status(&args),
             "auth_request" => crate::extensions::handle_auth_request(&args),
+            "auto_fetch" => self.auto_fetch(&args).await,
             _ => Err(BackendError::new(
                 "unknown_tool",
                 format!("Unknown tool '{name}'"),
@@ -843,6 +844,105 @@ impl RuntimeBackend {
     /// `FetcherSession` semantics): retries only after transport errors,
     /// for every method, with a fixed `retry_delay`; `follow_redirects`
     /// `"safe"` refuses redirects to internal addresses.
+    async fn auto_fetch(&self, args: &Map<String, Value>) -> Outcome {
+        let raw_url = required(args, "url")?;
+        self.check_destination(raw_url).await?;
+        let parsed = url::Url::parse(raw_url)
+            .map_err(|_| BackendError::new("invalid_arguments", "Invalid URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(BackendError::new(
+                "invalid_arguments",
+                "Only HTTP/HTTPS URLs are supported",
+            ));
+        }
+
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("markdown");
+        let section = args
+            .get("section")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let max_chars = args
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let wrap_untrusted = opt_bool(args, "wrap_untrusted", false)?;
+
+        let timeout_secs = self.hop_timeout(30.0);
+        let mut options = HttpOptions {
+            stealthy_headers: true,
+            timeout: Duration::from_secs_f64(timeout_secs),
+            read_timeout: Duration::from_secs_f64(timeout_secs),
+            connect_timeout: Duration::from_secs_f64(timeout_secs.min(30.0)),
+            follow_redirects: true,
+            safe_redirects: self.policy.block_private,
+            max_redirects: Some(10),
+            ..HttpOptions::default()
+        };
+        self.guard_options(&mut options);
+
+        let client = HttpClient::new(options)?;
+        let resp = client
+            .request(HttpRequest::new("GET", parsed.as_str()))
+            .await?;
+        let final_url = resp.final_url.clone();
+        let status = resp.status;
+        let (html, _) = decode_body(&resp.headers, &resp.body, &final_url);
+
+        if status == 401 || status == 403 {
+            let lower = html.to_ascii_lowercase();
+            if lower.contains("type=\"password\"")
+                || lower.contains("sign in")
+                || lower.contains("log in")
+            {
+                return Err(BackendError {
+                    kind: "auth_required".into(),
+                    message: format!("HTTP {status} authentication required for {final_url}"),
+                    hint: "Call auth_request for this domain so the user can authenticate via the local CLI".into(),
+                    status: Some(status),
+                    final_url: Some(final_url),
+                });
+            }
+        }
+
+        if challenge_detected(&resp.headers, &resp.body) {
+            return Err(BackendError {
+                kind: "challenge_detected".into(),
+                message: format!(
+                    "Anti-bot or JavaScript challenge detected at {final_url} (HTTP {status})"
+                ),
+                hint: "Escalate to browser_fetch_once for JavaScript and anti-bot rendering".into(),
+                status: Some(status),
+                final_url: Some(final_url),
+            });
+        }
+
+        let extracted = rustscrapling_extract::extract(
+            &html,
+            rustscrapling_extract::ExtractOptions {
+                page_url: Some(&final_url),
+                ..Default::default()
+            },
+        )
+        .map_err(|msg| BackendError::new("extract_failed", msg))?;
+
+        crate::extensions::format_auto_fetch_output(
+            raw_url,
+            &final_url,
+            status,
+            "http",
+            extracted.metadata.title.as_deref(),
+            &extracted.markdown,
+            mode,
+            section,
+            max_chars,
+            wrap_untrusted,
+        )
+    }
+
     async fn http_request(
         &self,
         args: &Map<String, Value>,

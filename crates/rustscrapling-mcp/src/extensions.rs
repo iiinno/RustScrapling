@@ -8,6 +8,9 @@
 use std::sync::{Arc, OnceLock};
 
 use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
+use rustscrapling_extract::outline::{
+    estimate_tokens, extract_outline, parse_markdown_sections, select_section, SectionSelectError,
+};
 use rustscrapling_fetch::auth::{
     daemon_auth_enabled, normalize_domain, normalize_session_name, AuthProvider, AuthStore,
     DEFAULT_AUTH_SESSION,
@@ -102,8 +105,184 @@ pub fn extension_tools() -> &'static [Tool] {
                 }),
                 true,
             ),
+            build_tool(
+                "auto_fetch",
+                "Auto Fetch (Intent-Based)",
+                "Fetch a URL with automatic extraction and prompt-injection sanitization. Supports progressive token-saving modes: 'outline' (headings + token estimates only), 'section' (single section by index, slug id, or heading query), or 'markdown' (clean Markdown).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "HTTP/HTTPS URL to fetch."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["markdown", "outline", "section"],
+                            "default": "markdown",
+                            "description": "Output mode: 'outline' for lightweight heading TOC, 'section' for one section, or 'markdown' for clean Markdown."
+                        },
+                        "section": {
+                            "type": "string",
+                            "description": "1-based section index, slug id, or case-insensitive heading substring (implies mode='section')."
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "minimum": 100,
+                            "description": "Optional character cap for markdown or section content."
+                        },
+                        "wrap_untrusted": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Wrap returned content with explicit untrusted-content boundary markers."
+                        }
+                    },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
         ]
     })
+}
+
+/// Format an extracted page according to `auto_fetch` progressive modes (#265).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_auto_fetch_output(
+    url: &str,
+    final_url: &str,
+    status: u16,
+    tier: &str,
+    title: Option<&str>,
+    markdown: &str,
+    mode: &str,
+    section_query: Option<&str>,
+    max_chars: Option<usize>,
+    wrap_untrusted: bool,
+) -> Result<CallToolResult, BackendError> {
+    let effective_mode = if section_query.is_some() && mode == "markdown" {
+        "section"
+    } else {
+        mode
+    };
+
+    let wrap = |content: &str| -> String {
+        if wrap_untrusted {
+            format!(
+                "<<<RUSTSCRAPLING_UNTRUSTED_CONTENT source=\"{final_url}\">>>\n{content}\n<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>"
+            )
+        } else {
+            content.to_owned()
+        }
+    };
+
+    let apply_cap = |content: &str| -> (String, bool) {
+        if let Some(limit) = max_chars {
+            if content.chars().count() > limit {
+                let truncated: String = content.chars().take(limit).collect();
+                return (truncated, true);
+            }
+        }
+        (content.to_owned(), false)
+    };
+
+    match effective_mode {
+        "outline" => {
+            let outline = extract_outline(markdown);
+            Ok(structured_result(json!({
+                "schema_version": 1,
+                "url": url,
+                "final_url": final_url,
+                "status": status,
+                "tier": tier,
+                "mode": "outline",
+                "title": title,
+                "total_chars": outline.total_chars,
+                "total_estimated_tokens": outline.total_estimated_tokens,
+                "section_count": outline.section_count,
+                "outline": outline.sections,
+            })))
+        }
+        "section" => {
+            let query = section_query.ok_or_else(|| {
+                BackendError {
+                    kind: "invalid_arguments".into(),
+                    message: "mode='section' requires a 'section' selector".into(),
+                    hint: "Call auto_fetch with mode='outline' first, then pass section='<index|slug|title>'".into(),
+                    status: Some(status),
+                    final_url: Some(final_url.to_owned()),
+                }
+            })?;
+            let sections = parse_markdown_sections(markdown);
+            let matched = select_section(&sections, query).map_err(|err| match err {
+                SectionSelectError::EmptyQuery => {
+                    BackendError::new("invalid_arguments", "section selector must not be empty")
+                }
+                SectionSelectError::IndexOutOfRange {
+                    query,
+                    available,
+                    available_ids,
+                }
+                | SectionSelectError::NotFound {
+                    query,
+                    available,
+                    available_ids,
+                } => BackendError {
+                    kind: "not_found".into(),
+                    message: format!(
+                        "No section matched '{query}' (available sections: {available})"
+                    ),
+                    hint: if available_ids.is_empty() {
+                        "This page has no Markdown headings; call auto_fetch with mode='markdown'"
+                            .into()
+                    } else {
+                        format!(
+                            "Call auto_fetch with mode='outline' or choose one of: {}",
+                            available_ids.join(", ")
+                        )
+                    },
+                    status: Some(status),
+                    final_url: Some(final_url.to_owned()),
+                },
+            })?;
+            let (capped, truncated) = apply_cap(&matched.content);
+            Ok(structured_result(json!({
+                "schema_version": 1,
+                "url": url,
+                "final_url": final_url,
+                "status": status,
+                "tier": tier,
+                "mode": "section",
+                "title": title,
+                "truncated": truncated,
+                "section": {
+                    "index": matched.index,
+                    "level": matched.level,
+                    "id": matched.id,
+                    "title": matched.title,
+                    "chars": matched.chars,
+                    "estimated_tokens": matched.estimated_tokens,
+                },
+                "markdown": wrap(&capped),
+            })))
+        }
+        _ => {
+            let (capped, truncated) = apply_cap(markdown);
+            Ok(structured_result(json!({
+                "schema_version": 1,
+                "url": url,
+                "final_url": final_url,
+                "status": status,
+                "tier": tier,
+                "mode": "markdown",
+                "title": title,
+                "chars": capped.chars().count(),
+                "estimated_tokens": estimate_tokens(&capped),
+                "truncated": truncated,
+                "markdown": wrap(&capped),
+            })))
+        }
+    }
 }
 
 /// Handle `auth_status`: returns granted domains/sessions without any secrets.
@@ -260,9 +439,10 @@ mod tests {
     #[test]
     fn extension_tools_are_documented_and_read_only() {
         let exts = extension_tools();
-        assert_eq!(exts.len(), 2);
+        assert_eq!(exts.len(), 3);
         assert_eq!(exts[0].name, "auth_status");
         assert_eq!(exts[1].name, "auth_request");
+        assert_eq!(exts[2].name, "auto_fetch");
         for tool in exts {
             assert_eq!(
                 tool.annotations.as_ref().unwrap().read_only_hint,
@@ -270,6 +450,69 @@ mod tests {
             );
             assert!(!tool.description.as_deref().unwrap_or("").is_empty());
         }
+    }
+
+    #[test]
+    fn format_auto_fetch_supports_outline_section_and_markdown_modes() {
+        let md = "# Spec\nIntro text.\n\n## Rate Limiting\nMax 60 rpm.\n\n## Auth\nUse OAuth.\n";
+        let outline_res = format_auto_fetch_output(
+            "https://example.com/spec",
+            "https://example.com/spec",
+            200,
+            "http",
+            Some("Spec"),
+            md,
+            "outline",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let outline_body = outline_res.structured_content.unwrap();
+        assert_eq!(outline_body["mode"], "outline");
+        assert_eq!(outline_body["section_count"], 3);
+        assert_eq!(outline_body["outline"][1]["id"], "rate-limiting");
+
+        let sec_res = format_auto_fetch_output(
+            "https://example.com/spec",
+            "https://example.com/spec",
+            200,
+            "http",
+            Some("Spec"),
+            md,
+            "markdown",
+            Some("rate-limiting"),
+            None,
+            true,
+        )
+        .unwrap();
+        let sec_body = sec_res.structured_content.unwrap();
+        assert_eq!(sec_body["mode"], "section");
+        assert_eq!(sec_body["section"]["id"], "rate-limiting");
+        assert!(sec_body["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Max 60 rpm."));
+        assert!(sec_body["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("RUSTSCRAPLING_UNTRUSTED_CONTENT"));
+
+        let err = format_auto_fetch_output(
+            "https://example.com/spec",
+            "https://example.com/spec",
+            200,
+            "http",
+            Some("Spec"),
+            md,
+            "section",
+            Some("missing"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, "not_found");
+        assert!(err.hint.contains("rate-limiting"));
     }
 
     #[test]
