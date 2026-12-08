@@ -23,6 +23,8 @@ class CompareResearchOpsTests(unittest.TestCase):
         self.assertAlmostEqual(q["dup_line_ratio"], 0.25, places=3)
         self.assertEqual(q["heading_count"], 2)
         self.assertEqual(q["noise_flags"], ["cookie_banner"])
+        self.assertGreater(q["est_tokens"], 0)
+        self.assertEqual(q["payload_bytes"], len(md.strip().encode("utf-8")))
 
     def test_summarize_and_render_markdown_excludes_route_errors(self) -> None:
         rows = [
@@ -97,6 +99,7 @@ class CompareResearchOpsTests(unittest.TestCase):
         self.assertEqual(rs["ok"], 1)
         self.assertEqual(rs["route_errors"], 1)
         self.assertEqual(rs["p50_s"], 0.4)
+        self.assertEqual(rs["median_est_tokens"], 500)
         up = summary["per_tool"]["scrapling_fetcher"]
         self.assertEqual(up["noise_ok_count"], 1)
 
@@ -171,6 +174,139 @@ class CompareResearchOpsTests(unittest.TestCase):
 
         to_row = ops._build_row(target, "rustscrapling_auto", 25.0, None, timed_out=True, markdown="", tier_attempts=[])
         self.assertEqual(to_row["verdict"], "timeout")
+
+    def test_title_expected_found_flags_header_stripped_empty(self) -> None:
+        target = ops.ResearchTarget(
+            id="R08",
+            category="jp_tech",
+            label="GIGAZINE Top",
+            url="https://gigazine.net/",
+            expected_text="GIGAZINE",
+            min_text_chars=50,
+        )
+        body = "記事本文のダミーテキスト。" * 10
+        row = ops._build_row(
+            target,
+            "rustscrapling_auto",
+            0.13,
+            {"status": 200, "final_url": "https://gigazine.net/", "text": body, "title": "GIGAZINE", "tier": "http"},
+            timed_out=False,
+            markdown=f"## 記事\n\n{body}",
+            tier_attempts=[],
+        )
+        self.assertEqual(row["verdict"], "empty")
+        self.assertTrue(row["title_expected_found"])
+        md = ops.render_markdown([row])
+        self.assertIn("`<header>` 除去により `expected_text` は title のみに存在", md)
+
+    def test_compare_jsonl_renders_deltas_and_transitions(self) -> None:
+        script = BENCH_DIR / "compare_research_ops.py"
+        base = [
+            {
+                "id": "R11",
+                "category": "bot",
+                "label": "ScrapingCourse CF Challenge",
+                "url": "https://www.scrapingcourse.com/cloudflare-challenge",
+                "tool": "rustscrapling_auto",
+                "verdict": "timeout",
+                "error_route": False,
+                "elapsed_s": 22.61,
+                "text_chars": 0,
+                "heading_count": 0,
+                "noise_flags": [],
+            },
+            {
+                "id": "R12",
+                "category": "bot",
+                "label": "nowsecure.nl",
+                "url": "https://nowsecure.nl/",
+                "tool": "rustscrapling_auto",
+                "verdict": "ok",
+                "error_route": False,
+                "elapsed_s": 12.21,
+                "text_chars": 43,
+                "heading_count": 4,
+                "noise_flags": [],
+            },
+        ]
+        cand = [
+            {
+                "id": "R11",
+                "category": "bot",
+                "label": "ScrapingCourse CF Challenge",
+                "url": "https://www.scrapingcourse.com/cloudflare-challenge",
+                "tool": "rustscrapling_auto",
+                "verdict": "ok",
+                "error_route": False,
+                "elapsed_s": 6.17,
+                "text_chars": 120,
+                "est_tokens": 30,
+                "heading_count": 1,
+                "noise_flags": [],
+            },
+            {
+                "id": "R12",
+                "category": "bot",
+                "label": "nowsecure.nl",
+                "url": "https://nowsecure.nl/",
+                "tool": "rustscrapling_auto",
+                "verdict": "ok",
+                "error_route": False,
+                "elapsed_s": 6.27,
+                "text_chars": 43,
+                "est_tokens": 11,
+                "heading_count": 4,
+                "noise_flags": [],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "v012.jsonl"
+            cpath = Path(tmp) / "v013.jsonl"
+            bpath.write_text("\n".join(json.dumps(r) for r in base) + "\n", encoding="utf-8")
+            cpath.write_text("\n".join(json.dumps(r) for r in cand) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(script), "--compare-jsonl", str(bpath), str(cpath)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("1/2 | 2/2", proc.stdout)
+            self.assertIn("`timeout` (22.61s) → `ok` (6.17s)", proc.stdout)
+            self.assertIn("12.21s", proc.stdout)
+
+    def test_cli_with_ai_native_dry_run_and_meta_schema(self) -> None:
+        script = BENCH_DIR / "compare_research_ops.py"
+        dry = subprocess.run(
+            [sys.executable, str(script), "--ids", "R01", "--with-ai-native", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Tools (5):", dry.stdout)
+        self.assertIn("rustscrapling_auto_md", dry.stdout)
+        self.assertIn("rustscrapling_outline", dry.stdout)
+
+        meta = ops.build_metadata(
+            tools=list(ops.ALL_TOOLS),
+            targets=list(ops.DEFAULT_TARGETS[:2]),
+            iterations=1,
+            timeout_s=28.0,
+            delay_s=0.5,
+            git_sha="85c946d",
+            measured_at="2026-12-09T00:00:00Z",
+        )
+        self.assertEqual(meta["schema"], ops.SCHEMA_META)
+        self.assertTrue(meta["research_stack_untouched"])
+        self.assertEqual(meta["targets_count"], 2)
+
+    def test_render_only_is_backward_compatible_with_20261207_jsonl(self) -> None:
+        legacy = BENCH_DIR / "results" / "public" / "research-ops-20261207.jsonl"
+        self.assertTrue(legacy.is_file())
+        rows = ops._load_jsonl(legacy)
+        md = ops.render_markdown(rows, git_sha="5b885f5", measured_at="2026-12-07T15:17:20Z")
+        self.assertIn("`rustscrapling_auto` | 10/12 (83.3%) | 0 | 0.61 / 2.84 | 3,516 |", md)
+        self.assertIn("`scrapling_fetcher` | 11/12 (91.7%) | 0 | 0.61 / 1.67 | 4,764 |", md)
+        self.assertIn("`scrapling_stealthy` | 8/12 (66.7%) | 0 | 7.92 / 12.71 | 8,976 |", md)
 
 
 if __name__ == "__main__":
