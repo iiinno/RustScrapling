@@ -7,6 +7,10 @@
 use std::collections::HashSet;
 
 use clap::Args;
+use rustscrapling_extract::outline::{
+    estimate_tokens, parse_markdown_sections, select_section as extract_select_section,
+    MarkdownSection, SectionSelectError,
+};
 use serde_json::{json, Map, Value};
 
 use crate::network::OutputFormat;
@@ -84,30 +88,6 @@ impl OutputControlArgs {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MarkdownSection {
-    index: usize,
-    level: u8,
-    title: String,
-    chars: usize,
-    content: String,
-    start_byte: usize,
-    end_byte: usize,
-}
-
-#[derive(Clone, Debug)]
-struct HeadingAnchor {
-    level: u8,
-    title: String,
-    start_byte: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Fence {
-    marker: u8,
-    len: usize,
-}
-
 fn typed_error(kind: &str, message: &str, hint: &str) -> String {
     json!({
         "schema_version": 1,
@@ -120,257 +100,56 @@ fn typed_error(kind: &str, message: &str, hint: &str) -> String {
     .to_string()
 }
 
-fn strip_line_ending(line: &str) -> &str {
-    let line = line.strip_suffix('\n').unwrap_or(line);
-    line.strip_suffix('\r').unwrap_or(line)
-}
-
-fn parse_fence_open(line: &str) -> Option<Fence> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
-    let first = *rest.as_bytes().first()?;
-    if first != b'`' && first != b'~' {
-        return None;
-    }
-    let len = rest.bytes().take_while(|&b| b == first).count();
-    if len < 3 {
-        return None;
-    }
-    let info = &rest[len..];
-    // Per CommonMark, backtick fence info strings may not contain backticks
-    // (prevents treating single-line inline code like ```foo``` as a fence).
-    if first == b'`' && info.as_bytes().contains(&b'`') {
-        return None;
-    }
-    Some(Fence { marker: first, len })
-}
-
-fn is_fence_close(line: &str, fence: Fence) -> bool {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return false;
-    }
-    let rest = &line[leading_spaces..];
-    let len = rest.bytes().take_while(|&b| b == fence.marker).count();
-    if len < fence.len {
-        return false;
-    }
-    rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
-}
-
-fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
-    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let after = &rest[hashes..];
-    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
-        return None;
-    }
-    let mut title = after.trim_matches([' ', '\t']);
-    let without_closing = title.trim_end_matches('#');
-    if without_closing.len() < title.len() {
-        if without_closing.is_empty() {
-            title = "";
-        } else if without_closing.ends_with(' ') || without_closing.ends_with('\t') {
-            title = without_closing.trim_end_matches([' ', '\t']);
-        }
-    }
-    if title.is_empty() {
-        return None;
-    }
-    Some((hashes as u8, title.to_owned()))
-}
-
-fn parse_setext_underline(line: &str) -> Option<u8> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let trimmed = line[leading_spaces..].trim_end_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.bytes().all(|b| b == b'=') {
-        Some(1)
-    } else if trimmed.bytes().all(|b| b == b'-') {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-fn is_setext_candidate(line: &str) -> bool {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return false;
-    }
-    let trimmed = line[leading_spaces..].trim_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    !trimmed.starts_with('>')
-        && !trimmed.starts_with("- ")
-        && !trimmed.starts_with("* ")
-        && !trimmed.starts_with("+ ")
-        && !trimmed.starts_with('|')
-        && !trimmed.starts_with('<')
-        && parse_setext_underline(line).is_none()
-}
-
-/// Extract ordered Markdown sections while ignoring `#` lines inside fenced
-/// code blocks (`` ``` `` / `~~~`) and indented code blocks (4+ spaces / tab).
-fn parse_markdown_sections(markdown: &str) -> Vec<MarkdownSection> {
-    let mut anchors: Vec<HeadingAnchor> = Vec::new();
-    let mut fence: Option<Fence> = None;
-    let mut prev_candidate: Option<(usize, String)> = None;
-    let mut in_yaml_frontmatter = false;
-    let mut offset = 0usize;
-
-    for (line_idx, raw_line) in markdown.split_inclusive('\n').enumerate() {
-        let line = strip_line_ending(raw_line);
-        let line_start = offset;
-        offset += raw_line.len();
-
-        if line_idx == 0 && line.trim_end_matches([' ', '\t']) == "---" {
-            in_yaml_frontmatter = true;
-            prev_candidate = None;
-            continue;
-        }
-        if in_yaml_frontmatter {
-            let trimmed = line.trim_end_matches([' ', '\t']);
-            if trimmed == "---" || trimmed == "..." {
-                in_yaml_frontmatter = false;
-            }
-            continue;
-        }
-
-        if let Some(active) = fence {
-            if is_fence_close(line, active) {
-                fence = None;
-            }
-            prev_candidate = None;
-            continue;
-        }
-
-        if let Some(opened) = parse_fence_open(line) {
-            fence = Some(opened);
-            prev_candidate = None;
-            continue;
-        }
-
-        if let Some((level, title)) = parse_atx_heading(line) {
-            anchors.push(HeadingAnchor {
-                level,
-                title,
-                start_byte: line_start,
-            });
-            prev_candidate = None;
-            continue;
-        }
-
-        if let Some((prev_start, prev_title)) = prev_candidate.take() {
-            if let Some(level) = parse_setext_underline(line) {
-                anchors.push(HeadingAnchor {
-                    level,
-                    title: prev_title,
-                    start_byte: prev_start,
-                });
-                continue;
-            }
-        }
-
-        if is_setext_candidate(line) {
-            let title = line.trim_matches([' ', '\t']).to_owned();
-            prev_candidate = Some((line_start, title));
-        }
-    }
-
-    anchors
-        .iter()
-        .enumerate()
-        .map(|(idx, anchor)| {
-            let end_byte = anchors[idx + 1..]
-                .iter()
-                .find(|next| next.level <= anchor.level)
-                .map_or(markdown.len(), |next| next.start_byte);
-            let slice = markdown[anchor.start_byte..end_byte].trim_end();
-            MarkdownSection {
-                index: idx + 1,
-                level: anchor.level,
-                title: anchor.title.clone(),
-                chars: slice.chars().count(),
-                content: slice.to_owned(),
-                start_byte: anchor.start_byte,
-                end_byte,
-            }
-        })
-        .collect()
-}
-
 fn select_section<'a>(
     sections: &'a [MarkdownSection],
     query: &str,
 ) -> Result<&'a MarkdownSection, String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(typed_error(
+    extract_select_section(sections, query).map_err(|err| match err {
+        SectionSelectError::EmptyQuery => typed_error(
             "invalid_arguments",
-            "--section requires a non-empty 1-based index or heading substring",
-            "Run with --outline first to inspect available section indices and titles",
-        ));
-    }
-
-    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        let index = trimmed.parse::<usize>().ok().unwrap_or(0);
-        if index >= 1 && index <= sections.len() {
-            return Ok(&sections[index - 1]);
-        }
-        let hint = if sections.is_empty() {
-            "This page has no Markdown headings; omit --section to fetch the full output".to_owned()
-        } else {
-            format!(
-                "Section indices are 1-based (valid range: 1..={}); run --outline to list headings",
-                sections.len()
-            )
-        };
-        return Err(typed_error(
-            "not_found",
-            &format!(
-                "Section index {trimmed} not found (available sections: {})",
-                sections.len()
-            ),
-            &hint,
-        ));
-    }
-
-    let needle = trimmed.to_lowercase();
-    if let Some(exact) = sections.iter().find(|s| s.title.to_lowercase() == needle) {
-        return Ok(exact);
-    }
-    if let Some(partial) = sections
-        .iter()
-        .find(|s| s.title.to_lowercase().contains(&needle))
-    {
-        return Ok(partial);
-    }
-
-    Err(typed_error(
-        "not_found",
-        &format!(
-            "No section heading matched '{trimmed}' (available sections: {})",
-            sections.len()
+            "--section requires a non-empty 1-based index, slug id, or heading substring",
+            "Run with --outline first to inspect available section indices, ids, and titles",
         ),
-        "Run with --outline to inspect available section indices and titles",
-    ))
+        SectionSelectError::IndexOutOfRange {
+            query,
+            available,
+            available_ids,
+        } => {
+            let hint = if available == 0 {
+                "This page has no Markdown headings; omit --section to fetch the full output"
+                    .to_owned()
+            } else {
+                format!(
+                    "Section indices are 1-based (valid range: 1..={available}; ids: {}); run --outline to list headings",
+                    available_ids.join(", ")
+                )
+            };
+            typed_error(
+                "not_found",
+                &format!("Section index {query} not found (available sections: {available})"),
+                &hint,
+            )
+        }
+        SectionSelectError::NotFound {
+            query,
+            available,
+            available_ids,
+        } => {
+            let hint = if available_ids.is_empty() {
+                "Run with --outline to inspect available section indices and titles".to_owned()
+            } else {
+                format!(
+                    "Run with --outline or pick one of: {}",
+                    available_ids.join(", ")
+                )
+            };
+            typed_error(
+                "not_found",
+                &format!("No section heading matched '{query}' (available sections: {available})"),
+                &hint,
+            )
+        }
+    })
 }
 
 fn render_outline_bullets(sections: &[MarkdownSection]) -> String {
@@ -614,8 +393,11 @@ pub fn apply(
                 json!({
                     "index": s.index,
                     "level": s.level,
+                    "id": s.id,
                     "title": s.title,
                     "chars": s.chars,
+                    "estimated_tokens": s.estimated_tokens,
+                    "preview": s.preview,
                 })
             })
             .collect();
@@ -630,6 +412,8 @@ pub fn apply(
             "tier": document.get("tier").cloned().unwrap_or(Value::Null),
             "title": title,
             "total_chars": markdown.chars().count(),
+            "total_estimated_tokens": estimate_tokens(&markdown),
+            "section_count": sections.len(),
             "outline": outline_json,
             "truncated": false,
         });
@@ -668,8 +452,10 @@ pub fn apply(
         document["section"] = json!({
             "index": matched.index,
             "level": matched.level,
+            "id": matched.id,
             "title": matched.title,
             "chars": matched.chars,
+            "estimated_tokens": matched.estimated_tokens,
         });
         document["headings"] = json!(scoped_headings);
         document["paragraphs"] = json!([]);

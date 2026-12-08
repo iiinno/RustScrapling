@@ -604,3 +604,56 @@ fn default_output_is_unchanged_and_help_json_exposes_new_flags() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn outline_includes_slug_tokens_preview_and_section_resolves_slug() {
+    let (dir, page) = write_temp_html("outline-slug-tokens", sample_article_html());
+
+    let out = bin_cmd()
+        .args(["md", page.to_str().unwrap(), "--outline"])
+        .output()
+        .expect("run md --outline");
+    let doc: Value = serde_json::from_str(&assert_ok(&out, "md --outline")).unwrap();
+    assert_eq!(doc["section_count"], 6);
+    assert!(doc["total_estimated_tokens"].as_u64().unwrap() > 0);
+
+    let outline = doc["outline"].as_array().unwrap();
+    assert_eq!(outline[3]["id"], "api-reference-overview");
+    assert!(outline[3]["estimated_tokens"].as_u64().unwrap() > 0);
+    assert!(outline[3]["preview"]
+        .as_str()
+        .unwrap()
+        .contains("DELTA-OVERVIEW-TOKEN"));
+
+    let sec_out = bin_cmd()
+        .args([
+            "md",
+            page.to_str().unwrap(),
+            "--section",
+            "api-reference-overview",
+        ])
+        .output()
+        .expect("run md --section slug");
+    let sec_doc: Value = serde_json::from_str(&assert_ok(&sec_out, "md --section slug")).unwrap();
+    assert_eq!(sec_doc["section"]["id"], "api-reference-overview");
+    assert!(sec_doc["section"]["estimated_tokens"].as_u64().unwrap() > 0);
+    assert!(sec_doc["content"]["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("DELTA-OVERVIEW-TOKEN"));
+
+    let miss = bin_cmd()
+        .args(["md", page.to_str().unwrap(), "--section", "does-not-exist"])
+        .output()
+        .expect("run missing section");
+    assert!(!miss.status.success());
+    let err_doc: Value =
+        serde_json::from_str(&String::from_utf8_lossy(&miss.stderr)).expect("typed error JSON");
+    assert_eq!(err_doc["error"]["kind"], "not_found");
+    assert!(err_doc["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("api-reference-overview"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
