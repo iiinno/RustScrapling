@@ -406,7 +406,10 @@ async fn request_via_daemon(
 }
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
-    let (document, decoded, body) = execute_request(method, target, options)?;
+    let (mut document, decoded, body) = execute_request(method, target, options)?;
+    if options.output_controls.wants_links() && decoded.binary.is_none() {
+        inject_page_links(&mut document, &body);
+    }
     emit_output(
         document,
         options,
@@ -611,7 +614,10 @@ fn execute_request(
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
-    let (document, decoded, body) = execute_tier(target, options, tier)?;
+    let (mut document, decoded, body) = execute_tier(target, options, tier)?;
+    if options.output_controls.wants_links() && decoded.binary.is_none() {
+        inject_page_links(&mut document, &body);
+    }
     emit_output(
         document,
         options,
@@ -1064,6 +1070,77 @@ fn format_document(document: &Value, format: OutputFormat) -> Result<String, Str
     Ok(format!("{formatted}\n"))
 }
 
+/// Extract deduplicated absolute `http(s)://` links from the full fetched HTML
+/// (including `<nav>` sidebars / TOCs stripped by main-content extraction) when
+/// a caller explicitly asks for `--fields links`.
+fn inject_page_links(document: &mut Value, raw_body: &[u8]) {
+    let base_url = document
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|u| url::Url::parse(u).ok());
+    let html = String::from_utf8_lossy(raw_body);
+    let mut links: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html.as_ref();
+    while let Some(pos) = rest.find("href=") {
+        rest = &rest[pos + 5..];
+        let quote = match rest.bytes().next() {
+            Some(b'"') => '"',
+            Some(b'\'') => '\'',
+            _ => continue,
+        };
+        rest = &rest[1..];
+        let Some(end) = rest.find(quote) else {
+            break;
+        };
+        let raw_href = rest[..end].trim();
+        rest = &rest[end + 1..];
+        if raw_href.is_empty()
+            || raw_href.starts_with('#')
+            || raw_href.starts_with("javascript:")
+            || raw_href.starts_with("mailto:")
+            || raw_href.starts_with("data:")
+        {
+            continue;
+        }
+        let resolved = match (&base_url, url::Url::parse(raw_href)) {
+            (_, Ok(mut abs)) => {
+                abs.set_fragment(None);
+                abs
+            }
+            (Some(base), Err(_)) => match base.join(raw_href) {
+                Ok(mut abs) => {
+                    abs.set_fragment(None);
+                    abs
+                }
+                Err(_) => continue,
+            },
+            (None, Err(_)) => continue,
+        };
+        if !matches!(resolved.scheme(), "http" | "https") {
+            continue;
+        }
+        let path_lower = resolved.path().to_ascii_lowercase();
+        if [
+            ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
+            ".woff", ".woff2", ".ttf", ".eot", ".map",
+        ]
+        .iter()
+        .any(|ext| path_lower.ends_with(ext))
+        {
+            continue;
+        }
+        let s = resolved.to_string();
+        if seen.insert(s.clone()) {
+            links.push(s);
+            if links.len() >= 250 {
+                break;
+            }
+        }
+    }
+    document["links"] = json!(links);
+}
+
 fn emit_output(
     mut document: Value,
     options: &RequestOptions,
@@ -1114,17 +1191,28 @@ fn emit_output(
                 snippet
             }
         };
-        println!(
-            "{}",
-            json!({
-                "schema_version": 1,
-                "saved_to": path.to_string_lossy(),
-                "chars": full.chars().count(),
-                "lines": line_count,
-                "headings": extracted.map(|page| page.headings.clone()).unwrap_or_default(),
-                "preview": preview,
+        let all_headings: Vec<String> = extracted
+            .map(|page| {
+                page.headings
+                    .iter()
+                    .map(|h| rustscrapling_extract::outline::strip_heading_links(h))
+                    .collect()
             })
-        );
+            .unwrap_or_default();
+        let headings_total = all_headings.len();
+        let headings_capped: Vec<String> = all_headings.into_iter().take(15).collect();
+        let mut receipt = json!({
+            "schema_version": 1,
+            "saved_to": path.to_string_lossy(),
+            "chars": full.chars().count(),
+            "lines": line_count,
+            "headings": headings_capped,
+            "preview": preview,
+        });
+        if headings_total > 15 {
+            receipt["headings_total"] = json!(headings_total);
+        }
+        println!("{receipt}");
         return Ok(());
     }
     if let Some(limit) = options.max_chars {

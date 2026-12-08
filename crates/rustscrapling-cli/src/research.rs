@@ -1111,15 +1111,27 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         }
 
         let mut seen_digests = HashSet::new();
+        let mut seen_text_fingerprints = HashSet::new();
         let mut emitted = 0usize;
         for item in fetched {
             if !seen_digests.insert(item.digest) {
                 continue;
             }
+            let text_fingerprint: String = item
+                .doc
+                .blocks
+                .iter()
+                .map(|b| b.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text_fingerprint.is_empty() && !seen_text_fingerprints.insert(text_fingerprint) {
+                continue;
+            }
             emitted += 1;
             match args.format {
                 ResearchFormat::Jsonl => print!("{}", item.doc.to_jsonl()?),
-                ResearchFormat::Md => println!("{}", item.doc.to_footnote_markdown()),
+                ResearchFormat::Md => println!("{}", item.doc.to_compact_markdown()),
             }
         }
         eprintln!(

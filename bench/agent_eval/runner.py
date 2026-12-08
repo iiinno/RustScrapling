@@ -160,6 +160,30 @@ def grade_submission(task: dict[str, Any], submission_text: str) -> dict[str, An
                 }
             )
 
+    expected_min_list_len = task.get("expected_min_list_len", {})
+    if expected_min_list_len:
+        parsed_objs = extract_json_objects(text)
+        for key, min_len in expected_min_list_len.items():
+            matched = False
+            actual_len = 0
+            for obj in parsed_objs:
+                val = obj.get(key)
+                if isinstance(val, list):
+                    unique_items = {str(x).strip() for x in val if str(x).strip()}
+                    actual_len = max(actual_len, len(unique_items))
+                    if len(unique_items) >= int(min_len):
+                        matched = True
+                        break
+            checks.append(
+                {
+                    "type": "expected_min_list_len",
+                    "key": key,
+                    "expected": int(min_len),
+                    "actual": actual_len,
+                    "passed": matched,
+                }
+            )
+
     total = len(checks)
     passed_count = sum(1 for c in checks if c["passed"])
     passed = total > 0 and passed_count == total
@@ -426,6 +450,9 @@ def dry_run_fixtures(tasks: list[dict[str, Any]], base_url: str) -> int:
     """Verify all fixture endpoints respond as expected without invoking any LLM."""
     ok_all = True
     for task in tasks:
+        if task.get("live_web"):
+            print(f"[dry-run] {task['id']}: SKIP (live_web=true)")
+            continue
         url = task["url_template"].format(base_url=base_url)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "rustscrapling-agent-eval-dryrun/1.0"})

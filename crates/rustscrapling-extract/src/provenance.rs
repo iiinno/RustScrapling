@@ -243,6 +243,22 @@ pub fn extract_with_provenance(
 }
 
 impl ProvenanceDocument {
+    /// Render as compact cited Markdown (single source header per document
+    /// instead of repeating full cryptographic provenance on every paragraph).
+    /// Use `--format jsonl` or `to_footnote_markdown()` when per-block byte
+    /// offsets and SHA-256 hashes are required.
+    pub fn to_compact_markdown(&self) -> String {
+        let mut out = String::new();
+        if let Some(title) = &self.title {
+            let _ = writeln!(out, "# {title}");
+        }
+        let _ = writeln!(out, "Source: {} (HTTP {})\n", self.source_url, self.status);
+        for b in &self.blocks {
+            let _ = writeln!(out, "{}\n", b.text);
+        }
+        out
+    }
+
     /// Render as Markdown with mechanically generated numbered footnotes (`[^1]`).
     pub fn to_footnote_markdown(&self) -> String {
         let mut out = String::new();

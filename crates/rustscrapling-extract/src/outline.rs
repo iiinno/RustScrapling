@@ -96,12 +96,40 @@ pub fn estimate_tokens(text: &str) -> usize {
     (ascii_tokens + non_ascii_tokens).max(1)
 }
 
+/// Strip Markdown link wrappers (`[Label](https://...)` -> `Label`) commonly
+/// emitted by documentation generators (mdBook, Sphinx, Docusaurus, GitHub)
+/// inside headings so outlines and `--section` slugs stay clean and short.
+pub fn strip_heading_links(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let bytes = title.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = title[i + 1..].find("](") {
+                let label_start = i + 1;
+                let label_end = label_start + rel_close;
+                let url_start = label_end + 2;
+                if let Some(rel_paren) = title[url_start..].find(')') {
+                    out.push_str(&title[label_start..label_end]);
+                    i = url_start + rel_paren + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = title[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.trim().to_owned()
+}
+
 /// Normalize a heading title into a URL/CLI-friendly slug preserving Unicode
 /// alphanumerics (including CJK).
 pub fn slugify_heading(title: &str) -> String {
+    let cleaned = strip_heading_links(title);
     let mut slug = String::new();
     let mut prev_dash = false;
-    for ch in title.chars() {
+    for ch in cleaned.chars() {
         if ch.is_alphanumeric() {
             for lower in ch.to_lowercase() {
                 slug.push(lower);
@@ -187,7 +215,11 @@ fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
     if title.is_empty() {
         return None;
     }
-    Some((hashes as u8, title.to_owned()))
+    let cleaned = strip_heading_links(title);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, cleaned))
 }
 
 fn parse_setext_underline(line: &str) -> Option<u8> {
