@@ -249,15 +249,14 @@ pub fn render_skill_md(compact: bool) -> String {
     let ver = env!("CARGO_PKG_VERSION");
     if compact {
         return format!(
-            "# RustScrapling (`rustscrapling` / `rscr`) v{ver}\n\
-Default: `rscr auto <URL> --md` (HTTP -> browser fallback, clean Markdown; use `auto` or `get`, NOT `fetch` unless browser JS is required).\n\
-Large pages: `--outline --md` (compact TOC: `id=<slug>, ~<N> tok`) -> `--section <id1,id2> --md` (comma-separated multi-section).\n\
-Large tables/files: `-o FILE` (saves full output + prints compact JSON receipt with `lines` & `preview`; then parse with python/grep).\n\
-Multi-URL batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --md` (deduped compact NDJSON; 4xx/5xx errors include `body_excerpt`).\n\
-Flags: `--md`, `--fields url,status,markdown` (avoids html/text dup), `--max-chars N`, `--timeout SEC`, `--wrap-untrusted`.\n\
-Commands: `auto` | `get` (HTTP) | `fetch` (JS) | `md` | `select`/`relocate` | `research` | `crawl` | `auth` | `daemon` | `mcp`.\n\
-Contracts: JSON stdout (`schema_version: 1`) by default; hidden prompt-injection stripped; typed JSON errors on stderr.\n\
-Schema: `rscr --help-json`."
+            "# RustScrapling (`rscr`) v{ver}\n\
+Fetch: `rscr auto <URL> --md` (HTTP->browser fallback; avoid `fetch` unless JS required).\n\
+Discover links: `rscr auto <URL> --fields url,links` (deduped page/nav URLs; never guess 404s).\n\
+Long pages: `--outline --md` (`id=<slug>, ~<N> tok`) -> `--section <id1,id2> --md` (e.g. `--section summary --md`).\n\
+Large tables: `-o FILE` (saves file + compact JSON receipt with `lines` & `preview`).\n\
+Batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --md` (deduped NDJSON; 4xx/5xx include `body_excerpt`).\n\
+Research: `rscr research \"<query>\" --max-urls N --md` (search + concurrent fetch + dedup + cited Markdown).\n\
+Flags: `--md`, `--fields url,status,markdown,links`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr --help-json`."
         );
     }
 

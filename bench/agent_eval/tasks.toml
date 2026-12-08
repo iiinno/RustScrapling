@@ -244,3 +244,38 @@ expected_strings = ["SVC-039", "SVC-051", "4450"]
 [tasks.expected_json]
 count = 2
 total_monthly_usd = 4450
+
+[[tasks]]
+id = "T11_live_rust2024_deep_research"
+category = "live_research"
+live_web = true
+description = "Practical large-scale live web research on Rust 2024 Edition across 6+ real documentation pages."
+url_template = "https://doc.rust-lang.org/edition-guide/rust-2024/index.html"
+max_steps = 20
+timeout_sec = 300
+prompt = """
+Conduct a practical, thorough technical research investigation on **Rust 2024 Edition** using `rscr` against live web pages.
+Start from the official Rust 2024 Edition Guide at {url} and fetch **at least 6 distinct live `https://` documentation pages** (you may also use `rscr research` or batch `rscr auto --stdin --md`) to verify every detail below from primary sources:
+
+1. Exact Rust release version that stabilized Rust 2024 (`rust_version`, e.g. `"1.85.0"`).
+2. New RPIT (return-position `impl Trait`) lifetime capture syntax introduced in Rust 2024 (`rpit_capture_syntax`, e.g. `"use<..>"`).
+3. Whether `gen` became a reserved keyword in Rust 2024 (`gen_reserved_keyword`: boolean).
+4. Whether `extern` blocks require `unsafe extern` in Rust 2024 (`unsafe_extern_blocks`: boolean).
+5. Whether `std::env::set_var` / `remove_var` became `unsafe` in Rust 2024 (`env_set_var_unsafe`: boolean).
+6. Default Cargo feature resolver version implied by `edition = "2024"` (`cargo_resolver_default`: integer).
+7. At least 2 attributes that require `unsafe(...)` in Rust 2024 (`unsafe_attributes`: array of attribute names, e.g. `["no_mangle", "export_name", "link_section"]`).
+8. `sources`: array of distinct `https://` URLs you actually fetched during this research (must contain at least 6 distinct URLs).
+9. `summary`: concise 2-3 sentence migration brief grounded in the fetched pages.
+
+Return a single JSON object containing all keys above (`rust_version`, `rpit_capture_syntax`, `gen_reserved_keyword`, `unsafe_extern_blocks`, `env_set_var_unsafe`, `cargo_resolver_default`, `unsafe_attributes`, `sources`, `summary`).
+"""
+expected_strings = ["1.85.0", "use<"]
+[tasks.expected_json]
+rust_version = "1.85.0"
+gen_reserved_keyword = true
+unsafe_extern_blocks = true
+env_set_var_unsafe = true
+cargo_resolver_default = 3
+[tasks.expected_min_list_len]
+sources = 6
+unsafe_attributes = 2

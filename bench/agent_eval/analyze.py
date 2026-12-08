@@ -41,6 +41,13 @@ FALLBACK_PATTERNS = [
     ("text_browser", re.compile(r"(?:^|[;&|]\s*)(?:lynx|w3m|links)\b")),
 ]
 HELP_PATTERN = re.compile(r"(?:--help-json|--help|\s-h(?:\s|$)|\bman\s+(?:rscr|rustscrapling))")
+URL_PATTERN = re.compile(r"https?://[^\s'\"<>\\|),;\]]+")
+FETCH_SUBCOMMANDS = {"auto", "get", "fetch", "stealth", "md", "research", "crawl"}
+
+
+def _normalize_audit_url(raw: str) -> str:
+    url = raw.rstrip(".,;:)")
+    return url.split("#", 1)[0]
 
 
 def load_transcripts(run_dir: Path) -> list[dict[str, Any]]:
@@ -124,6 +131,10 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
     help_cmd_count = 0
     wasted_turns_set: set[tuple[str, int]] = set()
     wasted_tokens = 0
+    fetched_url_requests: list[str] = []
+    unique_fetched_urls: set[str] = set()
+    fetch_error_events: list[dict[str, Any]] = []
+    research_calls = 0
 
     for rec in records:
         task_id = rec["task_id"]
@@ -194,11 +205,43 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
 
             invocations = _parse_rscr_invocations(cmd)
             total_rscr_calls += len(invocations)
+            has_fetch_cmd = False
+            has_research_cmd = False
             for inv in invocations:
                 subcommand_counts[inv["subcommand"]] += 1
+                if inv["subcommand"] in FETCH_SUBCOMMANDS or inv["subcommand"] == "<none>":
+                    has_fetch_cmd = True
+                if inv["subcommand"] == "research":
+                    has_research_cmd = True
+                    research_calls += 1
                 for flg in inv["flags"]:
                     if flg in TRACKED_FLAGS or flg.startswith("--"):
                         flag_counts[flg] += 1
+
+            out_preview = str(cmd_entry.get("output_preview", ""))
+            if has_fetch_cmd and not HELP_PATTERN.search(cmd):
+                cmd_urls = [_normalize_audit_url(u) for u in URL_PATTERN.findall(cmd)]
+                if cmd_urls:
+                    fetched_url_requests.extend(cmd_urls)
+                    unique_fetched_urls.update(cmd_urls)
+                elif has_research_cmd:
+                    res_urls = [_normalize_audit_url(u) for u in URL_PATTERN.findall(out_preview)]
+                    if res_urls:
+                        fetched_url_requests.extend(res_urls)
+                        unique_fetched_urls.update(res_urls)
+                if (
+                    rc != 0
+                    or '"ok":false' in out_preview
+                    or '"error":{' in out_preview
+                ):
+                    fetch_error_events.append(
+                        {
+                            "task_id": task_id,
+                            "turn": turn_idx,
+                            "returncode": rc,
+                            "command": cmd[:120],
+                        }
+                    )
 
             is_failed = rc != 0
             norm_cmd = re.sub(r"\s+", " ", cmd)
@@ -282,6 +325,18 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
             "fallback_total": sum(fallback_counts.values()),
             "fallback_by_tool": dict(fallback_counts.most_common()),
             "fallback_events": fallback_events,
+        },
+        "web_fetch_audit": {
+            "total_url_requests": len(fetched_url_requests),
+            "unique_urls_fetched": len(unique_fetched_urls),
+            "duplicate_url_fetches": max(0, len(fetched_url_requests) - len(unique_fetched_urls)),
+            "research_calls": research_calls,
+            "fetch_error_count": len(fetch_error_events),
+            "fetch_error_events": fetch_error_events,
+            "tokens_per_unique_page": round(agg_total / len(unique_fetched_urls), 1)
+            if unique_fetched_urls
+            else 0.0,
+            "unique_urls": sorted(unique_fetched_urls)[:50],
         },
         "top_stdout_commands": top_stdout_commands,
     }
@@ -406,6 +461,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"{cmd['output_bytes']:,} | {cmd['estimated_output_tokens']:,} | `{snippet}` |"
         )
 
+    wfa = report.get("web_fetch_audit", {})
+    if wfa:
+        lines.extend(
+            [
+                "",
+                "## 4. Web Fetch Audit (Pages, Errors & Waste)",
+                "",
+                f"- **Unique Pages Fetched**: `{wfa.get('unique_urls_fetched', 0)}` (total URL requests: `{wfa.get('total_url_requests', 0)}`, duplicate fetches: `{wfa.get('duplicate_url_fetches', 0)}`)",
+                f"- **Fetch Errors / Partial Failures**: `{wfa.get('fetch_error_count', 0)}` | **`rscr research` calls**: `{wfa.get('research_calls', 0)}`",
+                f"- **Token Efficiency**: `{wfa.get('tokens_per_unique_page', 0.0):,.1f}` tokens / unique fetched page",
+            ]
+        )
+
     return "\n".join(lines) + "\n"
 
 
@@ -436,6 +504,10 @@ def render_ab_markdown(comparison: dict[str, Any]) -> str:
         f"| Total Turns | {b_agg['total_turns']} | {c_agg['total_turns']} | {d['total_turns_delta']:+d} ({_fmt_pct(d['total_turns_delta_pct'])}) |",
         f"| Wasted Turns | {comparison['baseline']['tool_usage']['wasted_turns']} | {comparison['candidate']['tool_usage']['wasted_turns']} | {d['wasted_turns_delta']:+d} |",
         f"| Fallbacks (`curl`/`py`) | {comparison['baseline']['tool_usage']['fallback_total']} | {comparison['candidate']['tool_usage']['fallback_total']} | {d['fallback_delta']:+d} |",
+        f"| Unique Pages Fetched | {comparison['baseline'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('unique_urls_fetched', 0):+d} |",
+        f"| Duplicate URL Fetches | {comparison['baseline'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('duplicate_url_fetches', 0):+d} |",
+        f"| Fetch Errors | {comparison['baseline'].get('web_fetch_audit', {}).get('fetch_error_count', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('fetch_error_count', 0)} | {comparison['candidate'].get('web_fetch_audit', {}).get('fetch_error_count', 0) - comparison['baseline'].get('web_fetch_audit', {}).get('fetch_error_count', 0):+d} |",
+        f"| Tokens / Unique Page | {comparison['baseline'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0):,.1f} | {comparison['candidate'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0):,.1f} | {comparison['candidate'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0) - comparison['baseline'].get('web_fetch_audit', {}).get('tokens_per_unique_page', 0.0):+,.1f} |",
         f"| Duration (s) | {b_agg['total_duration_sec']:.2f} | {c_agg['total_duration_sec']:.2f} | {d['duration_sec_delta']:+.2f}s |",
         "",
         "## Per-Task Comparison",

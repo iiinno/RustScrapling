@@ -56,6 +56,13 @@ impl OutputControlArgs {
         self.outline || self.section.is_some() || self.fields.is_some() || self.wrap_untrusted
     }
 
+    /// Returns `true` when `--fields` explicitly requests `links`.
+    pub fn wants_links(&self) -> bool {
+        self.fields
+            .as_deref()
+            .is_some_and(|raw| raw.split(',').any(|k| k.trim() == "links"))
+    }
+
     /// Validate flag combinations and syntax before executing network or file I/O.
     pub(crate) fn check_options(&self, format: OutputFormat) -> Result<(), String> {
         if self.outline && self.section.is_some() {
