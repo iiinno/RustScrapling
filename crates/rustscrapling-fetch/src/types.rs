@@ -500,6 +500,11 @@ pub struct FetchError {
     /// or `"overall"` (#147).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<String>,
+    /// Short, sanitized plain-text excerpt of non-2xx HTTP error bodies (e.g.
+    /// 404/410 redirect hints) so AI agents can recover without falling back to
+    /// raw HTTP clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_excerpt: Option<String>,
 }
 impl FetchError {
     /// Construct a typed [`FetchError`] with optional diagnostic fields set to
@@ -515,7 +520,13 @@ impl FetchError {
             waf_vendor: None,
             retry_after_s: None,
             deadline: None,
+            body_excerpt: None,
         }
+    }
+
+    pub fn with_body_excerpt(mut self, excerpt: Option<String>) -> Self {
+        self.body_excerpt = excerpt.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn with_kind(mut self, kind: FetchErrorKind) -> Self {

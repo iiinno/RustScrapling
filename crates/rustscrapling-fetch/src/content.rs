@@ -287,10 +287,13 @@ impl<'a> ContentInput<'a> {
             return Err(self.failure(FetchErrorKind::Blocked, "Source refused the request"));
         }
         if !(200..300).contains(&self.status) && self.status != 304 {
-            return Err(self.failure(
-                FetchErrorKind::HttpStatus,
-                "Source returned a non-success status",
-            ));
+            let excerpt = sanitize_error_body_excerpt(self.body, 500);
+            return Err(self
+                .failure(
+                    FetchErrorKind::HttpStatus,
+                    "Source returned a non-success status",
+                )
+                .with_body_excerpt(excerpt));
         }
         if let Some(pdf_options) = pdf_options {
             if !self.browser_dom() && is_pdf(Some(self.content_type()), self.body) {
@@ -1373,6 +1376,59 @@ fn unescape_js_string(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Strip HTML tags and collapse whitespace from a non-2xx error body into a
+/// compact plain-text excerpt so AI agents can read 404/410 migration hints
+/// without falling back to external HTTP tools.
+fn sanitize_error_body_excerpt(body: &[u8], max_chars: usize) -> Option<String> {
+    if body.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let slice = &body[..body.len().min(16 * 1024)];
+    let raw = String::from_utf8_lossy(slice);
+    let mut out = String::with_capacity(max_chars.min(raw.len()));
+    let mut in_tag = false;
+    let mut prev_ws = true;
+    let mut chars_written = 0usize;
+    for ch in raw.chars() {
+        if ch == '<' {
+            in_tag = true;
+            if !prev_ws && chars_written < max_chars {
+                out.push(' ');
+                prev_ws = true;
+                chars_written += 1;
+            }
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if in_tag || (ch.is_control() && !ch.is_whitespace()) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws && chars_written < max_chars {
+                out.push(' ');
+                prev_ws = true;
+                chars_written += 1;
+            }
+        } else {
+            if chars_written >= max_chars {
+                break;
+            }
+            out.push(ch);
+            prev_ws = false;
+            chars_written += 1;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 #[cfg(test)]

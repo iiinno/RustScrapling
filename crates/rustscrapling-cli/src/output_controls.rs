@@ -317,7 +317,9 @@ fn filter_json_fields(
         .iter()
         .map(String::as_str)
         .filter(|key| {
+            let is_final_url_alias = *key == "final_url" && obj.contains_key("url");
             !obj.contains_key(*key)
+                && !is_final_url_alias
                 && !(allow_optional_http_keys && OPTIONAL_HTTP_RESPONSE_KEYS.contains(key))
         })
         .collect();
@@ -350,6 +352,11 @@ fn filter_json_fields(
     for (k, v) in obj {
         if k != "schema_version" && keep.contains(k.as_str()) {
             filtered.insert(k.clone(), v.clone());
+        }
+    }
+    if keep.contains("final_url") && !filtered.contains_key("final_url") {
+        if let Some(url_val) = obj.get("url") {
+            filtered.insert("final_url".to_owned(), url_val.clone());
         }
     }
     *document = Value::Object(filtered);
