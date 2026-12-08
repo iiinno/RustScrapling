@@ -247,6 +247,7 @@ def _run_task_with_mini_swe_agent(
     api_key: str,
     max_steps: int,
     timeout_sec: int,
+    skill_text: str = "",
 ) -> dict[str, Any]:
     """Execute a single task with instrumented mini-swe-agent v2 + LitellmModel."""
     try:
@@ -347,10 +348,16 @@ def _run_task_with_mini_swe_agent(
         },
     )
     env = InstrumentedLocalEnvironment(cwd="/workspace" if Path("/workspace").exists() else os.getcwd())
+    effective_system_prompt = SYSTEM_PROMPT
+    if skill_text.strip():
+        effective_system_prompt = (
+            f"{SYSTEM_PROMPT}\n\nTool reference (already loaded — no need to run `rscr --help`):\n"
+            f"{skill_text.strip()}"
+        )
     agent = DefaultAgent(
         model=model,
         env=env,
-        system_template=SYSTEM_PROMPT,
+        system_template=effective_system_prompt,
         instance_template=INSTANCE_TEMPLATE,
         step_limit=max_steps,
         cost_limit=0.0,
@@ -455,6 +462,11 @@ def main() -> int:
     parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", "magpie-local"))
     parser.add_argument("--max-steps", type=int, default=0, help="Override max steps per task (0 = task default)")
     parser.add_argument("--fixture-port", type=int, default=0, help="Port for local fixture server (0 = ephemeral)")
+    parser.add_argument(
+        "--with-skill",
+        action="store_true",
+        help="Preload `rscr skills get --compact` into the agent system prompt (zero-discovery mode)",
+    )
     parser.add_argument("--dry-run-fixtures", action="store_true", help="Check fixture server only without LLM calls")
     args = parser.parse_args()
 
@@ -472,10 +484,24 @@ def main() -> int:
         if args.dry_run_fixtures:
             return dry_run_fixtures(tasks, base_url)
 
+        skill_text = ""
+        if args.with_skill:
+            import subprocess
+
+            proc = subprocess.run(
+                ["rscr", "skills", "get", "--compact"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            skill_text = proc.stdout.strip()
+
         run_meta = {
             "suite": suite.get("name", "rustscrapling-agent-eval"),
             "model": canonical_model,
             "api_base": args.api_base,
+            "with_skill": bool(args.with_skill),
+            "skill_bytes": len(skill_text.encode("utf-8")),
             "started_at": datetime.now(timezone.utc).isoformat(),
             "task_ids": [t["id"] for t in tasks],
         }
@@ -497,6 +523,7 @@ def main() -> int:
                 api_key=args.api_key,
                 max_steps=max_steps,
                 timeout_sec=timeout_sec,
+                skill_text=skill_text,
             )
 
             transcript_path = transcripts_dir / f"{task['id']}.json"

@@ -313,13 +313,16 @@ fn filter_json_fields(
         return Ok(());
     };
 
+    let has_content_obj = obj.get("content").and_then(Value::as_object).is_some();
     let unknown: Vec<&str> = requested
         .iter()
         .map(String::as_str)
         .filter(|key| {
             let is_final_url_alias = *key == "final_url" && obj.contains_key("url");
+            let is_content_alias = has_content_obj && matches!(*key, "markdown" | "text");
             !obj.contains_key(*key)
                 && !is_final_url_alias
+                && !is_content_alias
                 && !(allow_optional_http_keys && OPTIONAL_HTTP_RESPONSE_KEYS.contains(key))
         })
         .collect();
@@ -357,6 +360,15 @@ fn filter_json_fields(
     if keep.contains("final_url") && !filtered.contains_key("final_url") {
         if let Some(url_val) = obj.get("url") {
             filtered.insert("final_url".to_owned(), url_val.clone());
+        }
+    }
+    if let Some(content_obj) = obj.get("content").and_then(Value::as_object) {
+        for field in ["markdown", "text"] {
+            if keep.contains(field) && !filtered.contains_key(field) {
+                if let Some(val) = content_obj.get(field) {
+                    filtered.insert(field.to_owned(), val.clone());
+                }
+            }
         }
     }
     *document = Value::Object(filtered);
@@ -450,27 +462,81 @@ pub fn apply(
         }
     } else if let Some(query) = &args.section {
         let sections = parse_markdown_sections(&markdown);
-        let matched = select_section(&sections, query)?;
-        let scoped_headings: Vec<String> = sections
-            .iter()
-            .filter(|s| s.start_byte >= matched.start_byte && s.start_byte < matched.end_byte)
-            .map(|s| s.title.clone())
-            .collect();
-        document["section"] = json!({
-            "index": matched.index,
-            "level": matched.level,
-            "id": matched.id,
-            "title": matched.title,
-            "chars": matched.chars,
-            "estimated_tokens": matched.estimated_tokens,
-        });
-        document["headings"] = json!(scoped_headings);
-        document["paragraphs"] = json!([]);
-        document["content"] = json!({
-            "markdown": matched.content,
-            "text": matched.content,
-            "html": "",
-        });
+        let matched_list: Vec<&MarkdownSection> = match select_section(&sections, query) {
+            Ok(single) => vec![single],
+            Err(single_err) if query.contains(',') => {
+                let mut picked = Vec::new();
+                let mut seen = HashSet::new();
+                for part in query.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let sec = select_section(&sections, trimmed)?;
+                    if seen.insert(sec.index) {
+                        picked.push(sec);
+                    }
+                }
+                if picked.is_empty() {
+                    return Err(single_err);
+                }
+                picked
+            }
+            Err(err) => return Err(err),
+        };
+
+        if matched_list.len() == 1 {
+            let matched = matched_list[0];
+            let scoped_headings: Vec<String> = sections
+                .iter()
+                .filter(|s| s.start_byte >= matched.start_byte && s.start_byte < matched.end_byte)
+                .map(|s| s.title.clone())
+                .collect();
+            document["section"] = json!({
+                "index": matched.index,
+                "level": matched.level,
+                "id": matched.id,
+                "title": matched.title,
+                "chars": matched.chars,
+                "estimated_tokens": matched.estimated_tokens,
+            });
+            document["headings"] = json!(scoped_headings);
+            document["paragraphs"] = json!([]);
+            document["content"] = json!({
+                "markdown": matched.content,
+                "text": matched.content,
+                "html": "",
+            });
+        } else {
+            let combined = matched_list
+                .iter()
+                .map(|s| s.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let meta: Vec<Value> = matched_list
+                .iter()
+                .map(|m| {
+                    json!({
+                        "index": m.index,
+                        "level": m.level,
+                        "id": m.id,
+                        "title": m.title,
+                        "chars": m.chars,
+                        "estimated_tokens": m.estimated_tokens,
+                    })
+                })
+                .collect();
+            let scoped_headings: Vec<String> =
+                matched_list.iter().map(|m| m.title.clone()).collect();
+            document["sections"] = json!(meta);
+            document["headings"] = json!(scoped_headings);
+            document["paragraphs"] = json!([]);
+            document["content"] = json!({
+                "markdown": combined,
+                "text": combined,
+                "html": "",
+            });
+        }
     }
 
     if args.wrap_untrusted && formatted_override.is_none() {

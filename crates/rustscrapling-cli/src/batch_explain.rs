@@ -124,24 +124,27 @@ pub struct DeduplicatedUrls {
 /// When a batch caller explicitly requests `--md` (`OutputFormat::Md`) or
 /// `--format text`, emit a compact per-URL payload instead of repeating raw
 /// HTTP headers, HTML, paragraphs, and extraction diagnostics on every line.
-fn compact_batch_result(doc: Value, format: OutputFormat) -> Value {
+fn compact_batch_result(doc: Value, request_url: &str, format: OutputFormat) -> Value {
     match format {
         OutputFormat::Md | OutputFormat::Text => {
             let mut out = serde_json::Map::new();
-            if let Some(url) = doc.get("url") {
-                out.insert("url".to_owned(), url.clone());
+            if let Some(final_url) = doc.get("url").and_then(Value::as_str) {
+                if final_url != request_url {
+                    out.insert("final_url".to_owned(), json!(final_url));
+                }
             }
             if let Some(status) = doc.get("status") {
                 out.insert("status".to_owned(), status.clone());
             }
-            if let Some(title) = doc
+            let title_val = doc
                 .pointer("/metadata/title")
                 .or_else(|| doc.get("title"))
                 .filter(|v| !v.is_null())
-            {
-                out.insert("title".to_owned(), title.clone());
-            }
+                .cloned();
             if let Some(outline) = doc.get("outline") {
+                if let Some(title) = title_val {
+                    out.insert("title".to_owned(), title);
+                }
                 out.insert("outline".to_owned(), outline.clone());
                 return Value::Object(out);
             }
@@ -153,8 +156,21 @@ fn compact_batch_result(doc: Value, format: OutputFormat) -> Value {
             } else {
                 "text"
             };
-            if let Some(body) = doc.pointer(&format!("/content/{field}")) {
-                out.insert(field.to_owned(), body.clone());
+            let body_val = doc.pointer(&format!("/content/{field}")).cloned();
+            if let Some(title) = title_val {
+                let redundant = title
+                    .as_str()
+                    .zip(body_val.as_ref().and_then(Value::as_str))
+                    .is_some_and(|(t, body)| {
+                        let first = body.lines().next().unwrap_or("").trim();
+                        first == format!("# {t}") || first == t
+                    });
+                if !redundant {
+                    out.insert("title".to_owned(), title);
+                }
+            }
+            if let Some(body) = body_val {
+                out.insert(field.to_owned(), body);
             }
             if doc.get("truncated").and_then(Value::as_bool) == Some(true) {
                 out.insert("truncated".to_owned(), json!(true));
@@ -508,7 +524,7 @@ fn run_batch(
                 let record = match outcome {
                     Ok(doc) => {
                         succeeded.fetch_add(1, Ordering::Relaxed);
-                        let compact = compact_batch_result(doc, options.format);
+                        let compact = compact_batch_result(doc, &url, options.format);
                         json!({
                             "schema_version": 1,
                             "index": index,

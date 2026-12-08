@@ -657,3 +657,43 @@ fn outline_includes_slug_tokens_preview_and_section_resolves_slug() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_section_and_fields_markdown_alias_reduce_payload_duplication() {
+    let (dir, page) = write_temp_html("multi-section-fields", sample_article_html());
+
+    // Fetch two sections in a single command via comma-separated slugs
+    let multi = bin_cmd()
+        .args([
+            "md",
+            page.to_str().unwrap(),
+            "--section",
+            "installation,api",
+            "--md",
+        ])
+        .output()
+        .expect("run multi-section");
+    let md_out = assert_ok(&multi, "multi-section --md");
+    assert!(md_out.contains("BETA-INSTALL-TOKEN"));
+    assert!(md_out.contains("EPSILON-API-TOKEN"));
+    assert!(!md_out.contains("ZETA-JA-TOKEN"));
+
+    // `--fields url,status,markdown` extracts markdown directly without content.html/text duplication
+    let fields = bin_cmd()
+        .args([
+            "md",
+            page.to_str().unwrap(),
+            "--fields",
+            "url,status,markdown",
+        ])
+        .output()
+        .expect("run --fields markdown alias");
+    let doc: Value = serde_json::from_str(&assert_ok(&fields, "--fields markdown")).unwrap();
+    assert!(doc.get("content").is_none());
+    assert!(doc["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("ALPHA-INTRO-TOKEN"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
