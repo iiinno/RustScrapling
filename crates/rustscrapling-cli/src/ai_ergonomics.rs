@@ -251,10 +251,10 @@ pub fn render_skill_md(compact: bool) -> String {
         return format!(
             "# RustScrapling (`rscr`) v{ver}\n\
 Fetch: `rscr auto <URL> --md` (HTTP->browser fallback; avoid `fetch` unless JS required).\n\
-Discover links: `rscr auto <URL> --fields url,links` (deduped page/nav URLs; never guess 404s).\n\
+Content+links (1 fetch): `rscr auto <URL> --fields url,markdown,links --max-chars 3000` (or `url,links`; never guess 404s).\n\
 Long pages/RFCs: `--query \"<terms>\" --md` (matching passages+headings in 1 turn) or `--outline --md` -> `--section <id1,id2> --md`.\n\
 Large tables: `-o FILE` (saves file + compact JSON receipt with `lines` & `preview`).\n\
-Batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --md --max-chars 1500` (deduped NDJSON; supports `--query`/`--outline`/`--section`; 4xx/5xx include `body_excerpt`).\n\
+Batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (batch follow-ups instead of single-URL loops; also `--outline`/`--section`).\n\
 Research: `rscr research \"<query>\" --max-urls N --md` (search + concurrent fetch + dedup + cited Markdown).\n\
 Flags: `--md`, `--query Q`, `--fields url,status,markdown,links`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr --help-json`."
         );

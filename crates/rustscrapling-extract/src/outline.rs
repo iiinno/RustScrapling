@@ -881,6 +881,220 @@ fn segment_markdown_blocks(markdown: &str) -> Vec<MarkdownBlock> {
 /// Filter a Markdown document to only the passages matching `query` terms,
 /// preserving each passage's section heading context and ranking highest
 /// multi-term overlap first so `--max-chars` never clips the best hits.
+/// Strip Markdown link/image URL targets (`[label](url)` -> `label`) for query
+/// scoring so URLs like `https://crates.io/crates/reqwest` do not cause false
+/// keyword matches.
+fn strip_markdown_link_urls(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            // Find matching closing `]` followed immediately by `(`.
+            if let Some(close_bracket_rel) = text[i + 1..].find(']') {
+                let close_bracket = i + 1 + close_bracket_rel;
+                if bytes.get(close_bracket + 1) == Some(&b'(') {
+                    // Find matching `)` (simple balanced depth for nested parens in URLs).
+                    let mut depth = 1usize;
+                    let mut j = close_bracket + 2;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            b'\n' => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        out.push_str(&text[i + 1..close_bracket]);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_query_stopword(term: &str) -> bool {
+    matches!(
+        term,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "into"
+            | "out"
+            | "are"
+            | "was"
+            | "not"
+            | "no"
+            | "new"
+            | "has"
+            | "have"
+            | "this"
+            | "that"
+            | "its"
+            | "can"
+            | "use"
+            | "all"
+            | "one"
+            | "more"
+            | "also"
+            | "when"
+            | "what"
+            | "how"
+            | "why"
+            | "who"
+            | "where"
+    )
+}
+
+fn is_high_signal_identifier(term: &str) -> bool {
+    term.bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+}
+
+/// Count occurrences of `term` in lowercase `haystack`. Short terms (`<= 3` chars
+/// without spaces) require alphanumeric word boundaries so `"out"` does not match
+/// `"about"`/`"without"` and `"no"` does not match `"known"`.
+fn count_term_matches(haystack: &str, term: &str) -> usize {
+    if term.is_empty() {
+        return 0;
+    }
+    let require_boundary = term.len() <= 3 && !term.contains(char::is_whitespace);
+    if !require_boundary {
+        return haystack.matches(term).count();
+    }
+    let mut count = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(term) {
+        let start = search_from + rel;
+        let end = start + term.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            count += 1;
+        }
+        search_from = end;
+    }
+    count
+}
+
+fn first_match_byte_offset(haystack_lower: &str, term: &str) -> Option<usize> {
+    if term.is_empty() {
+        return None;
+    }
+    let require_boundary = term.len() <= 3 && !term.contains(char::is_whitespace);
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack_lower[search_from..].find(term) {
+        let start = search_from + rel;
+        let end = start + term.len();
+        if !require_boundary {
+            return Some(start);
+        }
+        let before_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        search_from = end;
+    }
+    None
+}
+
+/// For long prose blocks (`> 700` chars, excluding Markdown tables and fenced
+/// code blocks), extract a clean word-bounded snippet window centered on the
+/// highest-weight matched term so giant paragraphs don't starve `--max-chars`.
+fn excerpt_long_matched_block(text: &str, weighted_terms: &[(String, f64)]) -> String {
+    const LONG_BLOCK_THRESHOLD: usize = 700;
+    const WINDOW_CHARS: usize = 560;
+
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= LONG_BLOCK_THRESHOLD
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with('|')
+    {
+        return text.to_owned();
+    }
+
+    let lower = trimmed.to_lowercase();
+    // Pick the highest-weight term that appears in the block (using character
+    // index so multi-byte UTF-8 case folding never misaligns byte slices).
+    let mut best_char_pos: Option<usize> = None;
+    let mut best_weight = -1.0f64;
+    for (term, weight) in weighted_terms {
+        if *weight > best_weight {
+            if let Some(byte_off) = first_match_byte_offset(&lower, term) {
+                best_weight = *weight;
+                best_char_pos = Some(lower[..byte_off].chars().count());
+            }
+        }
+    }
+
+    let Some(center_char) = best_char_pos else {
+        return text.to_owned();
+    };
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let total = chars.len();
+    let half = WINDOW_CHARS / 2;
+    let mut start = center_char.saturating_sub(half);
+    let mut end = (start + WINDOW_CHARS).min(total);
+    if end == total {
+        start = total.saturating_sub(WINDOW_CHARS);
+    }
+
+    // Snap start forward to whitespace boundary if we trimmed the prefix.
+    if start > 0 {
+        while start < center_char && !chars[start].is_whitespace() {
+            start += 1;
+        }
+        while start < center_char && chars[start].is_whitespace() {
+            start += 1;
+        }
+    }
+    // Snap end backward to whitespace boundary if we trimmed the suffix.
+    if end < total {
+        while end > center_char && !chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        while end > center_char && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+    }
+
+    let slice: String = chars[start..end].iter().collect();
+    let mut out = String::with_capacity(slice.len() + 8);
+    if start > 0 {
+        out.push_str("... ");
+    }
+    out.push_str(slice.trim());
+    if end < total {
+        out.push_str(" ...");
+    }
+    out
+}
+
 pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResult {
     let trimmed_query = query.trim().to_owned();
     let terms = parse_query_terms(&trimmed_query);
@@ -898,6 +1112,49 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
         };
     }
 
+    // Precompute URL-stripped lowercase text and heading per block, plus
+    // per-term document frequency for in-document IDF weighting.
+    let prepared: Vec<(String, String)> = blocks
+        .iter()
+        .map(|b| {
+            let body = strip_markdown_link_urls(&b.text).to_lowercase();
+            let heading = b
+                .heading
+                .as_deref()
+                .map(|h| strip_markdown_link_urls(h).to_lowercase())
+                .unwrap_or_default();
+            (body, heading)
+        })
+        .collect();
+
+    let mut doc_freq = vec![0usize; terms.len()];
+    for (body_lower, heading_lower) in &prepared {
+        for (idx, term) in terms.iter().enumerate() {
+            if count_term_matches(body_lower, term) > 0
+                || (!heading_lower.is_empty() && count_term_matches(heading_lower, term) > 0)
+            {
+                doc_freq[idx] += 1;
+            }
+        }
+    }
+
+    let n_docs = total_blocks.max(1) as f64;
+    let term_weights: Vec<f64> = terms
+        .iter()
+        .enumerate()
+        .map(|(idx, term)| {
+            let idf = ((n_docs + 1.0) / (doc_freq[idx] as f64 + 1.0)).ln() + 1.0;
+            let mult = if is_query_stopword(term) {
+                0.25
+            } else if is_high_signal_identifier(term) {
+                1.5
+            } else {
+                1.0
+            };
+            idf * mult
+        })
+        .collect();
+
     #[derive(Clone)]
     struct ScoredBlock<'a> {
         block: &'a MarkdownBlock,
@@ -906,41 +1163,38 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
     }
 
     let mut matched: Vec<ScoredBlock<'_>> = Vec::new();
-    for block in &blocks {
-        let body_lower = block.text.to_lowercase();
-        let heading_lower = block
-            .heading
-            .as_deref()
-            .map(str::to_lowercase)
-            .unwrap_or_default();
-
+    for (block, (body_lower, heading_lower)) in blocks.iter().zip(prepared.iter()) {
         let mut body_distinct = 0usize;
         let mut heading_distinct = 0usize;
         let mut combined_distinct = 0usize;
-        let mut occurrences = 0usize;
+        let mut weighted_score = 0.0f64;
 
-        for term in &terms {
-            let in_body = body_lower.contains(term.as_str());
-            let in_heading = !heading_lower.is_empty() && heading_lower.contains(term.as_str());
-            if in_body {
+        for (idx, term) in terms.iter().enumerate() {
+            let w = term_weights[idx];
+            let body_hits = count_term_matches(body_lower, term);
+            let heading_hits = if heading_lower.is_empty() {
+                0
+            } else {
+                count_term_matches(heading_lower, term)
+            };
+            if body_hits > 0 {
                 body_distinct += 1;
-                occurrences += body_lower.matches(term.as_str()).count().min(5);
+                weighted_score += w * (1.0 + 0.15 * (body_hits.min(5) as f64 - 1.0));
             }
-            if in_heading {
+            if heading_hits > 0 {
                 heading_distinct += 1;
+                weighted_score += w * 0.65;
             }
-            if in_body || in_heading {
+            if body_hits > 0 || heading_hits > 0 {
                 combined_distinct += 1;
             }
         }
 
         if body_distinct > 0 || (heading_distinct > 0 && block.is_first_in_section) {
-            let all_bonus = if combined_distinct == terms.len() {
-                30
-            } else {
-                0
-            };
-            let score = combined_distinct * 20 + body_distinct * 10 + occurrences + all_bonus;
+            if combined_distinct == terms.len() {
+                weighted_score += 2.5;
+            }
+            let score = (weighted_score * 100.0).round() as usize;
             matched.push(ScoredBlock {
                 block,
                 combined_distinct,
@@ -962,34 +1216,38 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
         };
     }
 
+    matched.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.combined_distinct.cmp(&a.combined_distinct))
+            .then_with(|| a.block.order.cmp(&b.block.order))
+    });
+
+    let max_score = matched.first().map(|m| m.score).unwrap_or(0);
     let max_distinct = matched
         .iter()
         .map(|m| m.combined_distinct)
         .max()
         .unwrap_or(0);
+    let min_keep_score = (max_score * 55) / 100;
 
-    // When multi-term queries have multi-term matches, focus on the
-    // highest-overlap tier (falling back to a few next-tier hits only when
-    // no block matched all terms and top-tier has < 3 passages) so common
-    // terms don't drown out specific hits.
-    let mut selected: Vec<ScoredBlock<'_>> = if max_distinct > 1 {
+    // If any block matched ALL query terms, keep only all-term matches so
+    // exact multi-term hits are never diluted by single-term noise. Otherwise
+    // keep passages within the top weighted IDF band (at least 3 if available).
+    let mut selected: Vec<ScoredBlock<'_>> = if terms.len() > 1 && max_distinct == terms.len() {
+        matched
+            .iter()
+            .filter(|m| m.combined_distinct == terms.len())
+            .cloned()
+            .collect()
+    } else if terms.len() > 1 && max_score > 0 {
         let mut top: Vec<ScoredBlock<'_>> = matched
             .iter()
-            .filter(|m| m.combined_distinct == max_distinct)
+            .filter(|m| m.score >= min_keep_score)
             .cloned()
             .collect();
-        if max_distinct < terms.len() && top.len() < 3 {
-            let mut secondary: Vec<ScoredBlock<'_>> = matched
-                .iter()
-                .filter(|m| m.combined_distinct + 1 == max_distinct)
-                .cloned()
-                .collect();
-            secondary.sort_by(|a, b| {
-                b.score
-                    .cmp(&a.score)
-                    .then_with(|| a.block.order.cmp(&b.block.order))
-            });
-            top.extend(secondary.into_iter().take(3 - top.len()));
+        if top.len() < 3 && matched.len() > top.len() {
+            top = matched.iter().take(3).cloned().collect();
         }
         top
     } else {
@@ -997,13 +1255,14 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
     };
 
     let total_matches = selected.len();
-    selected.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.block.order.cmp(&b.block.order))
-    });
     selected.truncate(MAX_QUERY_SHOWN_MATCHES);
     let shown_matches = selected.len();
+
+    let weighted_terms: Vec<(String, f64)> = terms
+        .iter()
+        .cloned()
+        .zip(term_weights.iter().copied())
+        .collect();
 
     // Group shown passages by heading, ordered by each group's top score
     // descending (preserving document order inside each heading group).
@@ -1026,7 +1285,7 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
             parts.push(heading);
         }
         for b in items {
-            parts.push(b.text.clone());
+            parts.push(excerpt_long_matched_block(&b.text, &weighted_terms));
         }
         rendered_groups.push(parts.join("\n\n"));
     }
@@ -1234,6 +1493,81 @@ Immediate close uses CONNECTION_CLOSE frames.
             !res.markdown.contains("boilerplate header line"),
             "giant <pre> header should be skipped: {}",
             res.markdown
+        );
+    }
+
+    #[test]
+    fn query_ignores_markdown_link_urls() {
+        let md = "\
+## Ecosystem
+
+Check out [reqwest](https://crates.io/crates/reqwest) and [axum](https://crates.io/crates/axum).
+
+## Utilities
+
+The `hyper-util` crate provides client and server utilities moved out of core hyper.
+";
+        let res = filter_markdown_by_query(md, "crate");
+        assert_eq!(res.shown_matches, 1);
+        assert!(res.markdown.contains("hyper-util"));
+        assert!(!res.markdown.contains("reqwest"));
+    }
+
+    #[test]
+    fn query_short_term_respects_word_boundaries() {
+        let md = "\
+## About Routing
+
+We know about routing without timeouts.
+
+## Protocol
+
+HTTP/3 uses \"h3\" ALPN and has no C code dependency.
+";
+        let res = filter_markdown_by_query(md, "no h3");
+        assert_eq!(res.shown_matches, 1);
+        assert!(res.markdown.contains("HTTP/3"));
+        assert!(!res.markdown.contains("About Routing"));
+    }
+
+    #[test]
+    fn query_idf_prioritizes_rare_identifier_over_generic_words() {
+        let md = "\
+## Intro
+
+This crate is a client and server crate moved out for 1.0.
+
+## Another
+
+Another client and server crate moved out in the ecosystem.
+
+## Companion
+
+The `hyper-util` companion crate holds legacy Client utilities.
+";
+        let res = filter_markdown_by_query(md, "hyper-util companion crate utilities moved out");
+        assert!(res.markdown.contains("## Companion"));
+        assert!(
+            res.markdown.find("## Companion").unwrap()
+                < res.markdown.find("## Intro").unwrap_or(usize::MAX),
+            "rare identifier hyper-util should rank first:\n{}",
+            res.markdown
+        );
+    }
+
+    #[test]
+    fn query_windows_long_prose_block_around_match() {
+        let prefix = "Generic background sentence about networking and systems. ".repeat(18);
+        let target = "The secret token is ALPHA-9942 for verification. ";
+        let suffix = "More trailing commentary about unrelated benchmarks. ".repeat(10);
+        let md = format!("## Long Section\n\n{prefix}{target}{suffix}\n");
+        let res = filter_markdown_by_query(&md, "ALPHA-9942");
+        assert_eq!(res.shown_matches, 1);
+        assert!(res.markdown.contains("ALPHA-9942"));
+        assert!(
+            res.markdown.len() < 750,
+            "expected compact window, got {}B",
+            res.markdown.len()
         );
     }
 }
