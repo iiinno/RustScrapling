@@ -13,6 +13,25 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+## [0.1.4] - 2026-12-09
+
+### Added
+- **AI-Native Research-First UX & Loop 6–15 Optimizations (PRs #280, #282)**:
+  - **Passage-level `--query` extraction & RFC section matching** (`rustscrapling-extract::outline`): IDF-weighted paragraph ranking with bibliography citation downweighting (`et al.`, `doi:`, `Title. Journal. Month DD, YYYY.`) and RFC section matching in single and batch modes.
+  - **Research-first Skill guidance & natural drill-down UX** (`rscr skills get` / `--compact` `< 1,024 B`): guides AI agents through `rscr research` (2–3 focused queries) -> `--stdin --query` batch drill-down -> `--outline` / `--section`, paired with nav-stub filtering, actionable drill-down truncation footers (`[... truncated; drill down: rscr auto "<url>" --query "<terms>" --md]`), and `## More search hits (not fetched)` in `rscr research --md`.
+  - **CJK token-aware per-source budget & domain diversity**: 2:1 non-ASCII:ASCII weighting in `to_compact_markdown_capped()` (`--max-chars-per-url 1200`, optional `--max-chars`) plus `select_diverse_urls(..., max_per_host=2)` so multi-source research avoids host clustering.
+  - **Auto-formatted SearXNG / RustXNG search JSON**: `rscr auto <search-url> --md` automatically renders `{"results":[...]}` payloads as clean numbered Markdown links.
+  - **Extraction & CLI ergonomics**: permalink/heading-anchor/`#cite_note` and Wikipedia `. Retrieved ...` cleanup, `<iframe toc.html>` link discovery, `--fields` + `--max-chars` trimming, and pretty-printed `--help-json`.
+  - **Real-world 3-trial RustXNG benchmark (Magpie DeepSeek)**: `962,776 -> 358,003` tokens (**`-62.82%`**), `3/3` PASS, `28` turns (`14` `rscr research` calls, `42/42` `--md`, `27` `--query`), `20` pages across `19` domains, fetch errors `8 -> 1` (`-87.5%`), cost `$0.03196 -> $0.01775` (`-44.5%`).
+
+### Changed
+- **Browser Readiness & Settlement Speed (#85, PR #279)**: Layout-free readiness probes and stable-loading early exit in `rustscrapling-browser` to eliminate unnecessary settle waits.
+- **Benchmark Harness Refresh (#96, PR #277)**: Refreshed Issue #96 comparison harness and v0.1.3 report.
+
+### Fixed
+- **Concurrent Browser Launch Temp-Dir Race (PR #278)**: Prevented temporary profile directory collisions on concurrent browser launches.
+- **CLI & CI Stability (PRs #281, #282)**: Updated yanked `serde 1.0.229`, handled `BrokenPipe` cleanly in `--help-json`, restored full exit-code labels in root `--help`, and synced MCP catalog test expectations (`19` tools) across `g02_matrix`, `mcp_command`, and `rustscrapling-mcp/tests/stdio`.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

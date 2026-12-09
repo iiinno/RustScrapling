@@ -4,7 +4,7 @@
 
 ## リポジトリ・リリース
 
-- 最新リリース準備版は **[v0.1.3](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.3)**（2026-12-08、`rscr` 別名・AI-Native 出力制御 `--outline`/`--section`/`--fields`/`--wrap-untrusted`・`--stdin` バッチ NDJSON・MCP `auto_fetch` / `auth_*`・Loop 1–5 トークン最適化 [標準 -75.3% / 実サイト横断リサーチ -43.1%〜-57.4%] を同梱。ベンチマーク詳細は [`docs/AGENT_EVAL_REPORT_v0.1.3.md`](AGENT_EVAL_REPORT_v0.1.3.md)）です。
+- 最新リリースは **[v0.1.4](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.4)**（2026-12-09、AI-Native Loop 6–15：IDF `--query` パッセージ抽出・Research-first な Skill 案内と自然なドリルダウン UX・CJK 2:1 トークン予算・ドメイン多様 URL 選定・SearXNG/RustXNG JSON 自動 Markdown 整形・ブラウザ準備完了プローブ高速化 #85 を同梱。実機 3 試行 RustXNG リサーチで `-62.82%` トークン削減・フェッチエラー `-87.5%`）です。
 - 開発は `main` だけで行います。変更は作業ごとのブランチとワークツリーで作り、PR を `main` へマージします。マージ済みのブランチは消します。
 - 公式サイト（概要 `/` と技術レポート `/report/`）は `site/` と `.github/workflows/pages.yml` にあります（#116）。
 - バージョン・edition・ライセンスはルート `Cargo.toml` の `[workspace.package]` で一元管理し、リリースワークフローでは `scripts/build_static_libxml2.sh` で `libxml2` 2.14.6 を静的リンクします。

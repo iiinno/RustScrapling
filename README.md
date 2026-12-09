@@ -68,7 +68,7 @@ rustscrapling select /tmp/demo.html --css 'article h1::text' --format text
 
 ## Install
 
-Latest release: **[v0.1.3](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.3)** ([日本語ガイド](docs/README.ja.md) | [v0.1.3 AI-Native Benchmark Report](docs/AGENT_EVAL_REPORT_v0.1.3.md)).
+Latest release: **[v0.1.4](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.4)** ([日本語ガイド](docs/README.ja.md) | [v0.1.3 AI-Native Benchmark Report](docs/AGENT_EVAL_REPORT_v0.1.3.md)).
 
 ### Linux & macOS (one-line installer, recommended)
 
