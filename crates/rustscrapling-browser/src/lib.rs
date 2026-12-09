@@ -460,85 +460,87 @@ async fn wait_after_load(
         }
     } else if !wait.is_requested() {
         let initial = page_activity_snapshot(page).await;
-        let initial_challenge = if after_solve {
-            None
-        } else {
-            cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?)
-        };
-        let is_interstitial = matches!(
-            initial_challenge,
-            Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
-        );
-        let embedded_turnstile =
-            initial_challenge == Some(cloudflare::CloudflareChallenge::Embedded);
-        if initial.text.is_none_or(|len| len < THIN_PAGE_TEXT) && !is_interstitial {
-            // Wait for the content itself rather than for the network: Obscura
-            // reports idle before an app's data request lands, and a page's
-            // navigation text alone made the whole body look rendered (note.com).
-            let started = tokio::time::Instant::now();
-            let max_deadline =
-                (started + Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS)).min(deadline);
-            let mut stillness = Stillness::new(page, initial.text).await;
-            let mut last_nodes = initial.nodes;
-            let mut logged_extension: Option<&'static str> = None;
-            let poll = if after_solve {
-                SOLVED_CONTENT_POLL
+        if initial.text.is_none_or(|len| len < THIN_PAGE_TEXT) {
+            let initial_challenge = if after_solve {
+                None
             } else {
-                CONTENT_POLL
+                cloudflare::detect_cloudflare(&page.source_with_shadow(false).await?)
             };
-            while tokio::time::Instant::now() < max_deadline {
-                sleep(poll.min(remaining_until(max_deadline))).await;
-                if page.is_main_navigating() {
-                    stillness.mark_active();
-                    if started.elapsed() >= Duration::from_millis(CONTENT_WAIT_MS)
-                        && logged_extension != Some("navigation")
-                    {
-                        logged_extension = Some("navigation");
-                        transport::trace(format_args!(
-                            "content_wait extended past {}ms reason=navigation",
-                            CONTENT_WAIT_MS
-                        ));
+            let is_interstitial = matches!(
+                initial_challenge,
+                Some(challenge) if challenge != cloudflare::CloudflareChallenge::Embedded
+            );
+            let embedded_turnstile =
+                initial_challenge == Some(cloudflare::CloudflareChallenge::Embedded);
+            if !is_interstitial {
+                // Wait for the content itself rather than for the network: Obscura
+                // reports idle before an app's data request lands, and a page's
+                // navigation text alone made the whole body look rendered (note.com).
+                let started = tokio::time::Instant::now();
+                let max_deadline =
+                    (started + Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS)).min(deadline);
+                let mut stillness = Stillness::new(page, initial.text).await;
+                let mut last_nodes = initial.nodes;
+                let mut logged_extension: Option<&'static str> = None;
+                let poll = if after_solve {
+                    SOLVED_CONTENT_POLL
+                } else {
+                    CONTENT_POLL
+                };
+                while tokio::time::Instant::now() < max_deadline {
+                    sleep(poll.min(remaining_until(max_deadline))).await;
+                    if page.is_main_navigating() {
+                        stillness.mark_active();
+                        if started.elapsed() >= Duration::from_millis(CONTENT_WAIT_MS)
+                            && logged_extension != Some("navigation")
+                        {
+                            logged_extension = Some("navigation");
+                            transport::trace(format_args!(
+                                "content_wait extended past {}ms reason=navigation",
+                                CONTENT_WAIT_MS
+                            ));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                let snap = page_activity_snapshot(page).await;
-                if snap.text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
-                    break;
-                }
-                if snap.nodes != last_nodes {
-                    last_nodes = snap.nodes;
-                    stillness.mark_active();
-                }
-                let quiet = stillness.still_for(snap.text);
-                let in_flight = stillness.is_in_flight();
-                if after_solve && quiet >= SOLVED_PAGE_QUIET {
-                    break;
-                }
-                if should_stop_embedded_turnstile_wait(
-                    embedded_turnstile,
-                    snap.text,
-                    in_flight,
-                    quiet,
-                ) {
-                    transport::trace(format_args!(
-                        "content_wait stopped early reason=embedded_turnstile_quiet elapsed={}ms quiet={}ms",
-                        started.elapsed().as_millis(),
-                        quiet.as_millis()
-                    ));
-                    break;
-                }
-                let elapsed = started.elapsed();
-                if !should_extend_wait(elapsed, in_flight, quiet) {
-                    break;
-                }
-                if let Some(reason) = extension_reason(elapsed, in_flight, quiet) {
-                    if logged_extension != Some(reason) {
-                        logged_extension = Some(reason);
+                    let snap = page_activity_snapshot(page).await;
+                    if snap.text.is_some_and(|len| len >= THIN_PAGE_TEXT) {
+                        break;
+                    }
+                    if snap.nodes != last_nodes {
+                        last_nodes = snap.nodes;
+                        stillness.mark_active();
+                    }
+                    let quiet = stillness.still_for(snap.text);
+                    let in_flight = stillness.is_in_flight();
+                    if after_solve && quiet >= SOLVED_PAGE_QUIET {
+                        break;
+                    }
+                    if should_stop_embedded_turnstile_wait(
+                        embedded_turnstile,
+                        snap.text,
+                        in_flight,
+                        quiet,
+                    ) {
                         transport::trace(format_args!(
-                            "content_wait extended past {}ms elapsed={}ms reason={reason}",
-                            CONTENT_WAIT_MS,
-                            elapsed.as_millis()
+                            "content_wait stopped early reason=embedded_turnstile_quiet elapsed={}ms quiet={}ms",
+                            started.elapsed().as_millis(),
+                            quiet.as_millis()
                         ));
+                        break;
+                    }
+                    let elapsed = started.elapsed();
+                    if !should_extend_wait(elapsed, in_flight, quiet) {
+                        break;
+                    }
+                    if let Some(reason) = extension_reason(elapsed, in_flight, quiet) {
+                        if logged_extension != Some(reason) {
+                            logged_extension = Some(reason);
+                            transport::trace(format_args!(
+                                "content_wait extended past {}ms elapsed={}ms reason={reason}",
+                                CONTENT_WAIT_MS,
+                                elapsed.as_millis()
+                            ));
+                        }
                     }
                 }
             }
@@ -2198,27 +2200,37 @@ impl BrowserPage {
             .await
     }
 
-    /// `document.readyState` with Runtime left disabled (D-007), for servers
-    /// that report the commit but never emit the main frame's `load`.
-    async fn ready_state(&self) -> Option<String> {
+    /// Post-commit readiness probe with Runtime left disabled (D-007), for
+    /// servers that report the commit but never emit the main frame's `load`
+    /// or stall in `loading` while substantial content has already stabilized
+    /// (#85). Accepts either a full [`nav_ready::NavProbe`] object or a bare
+    /// `document.readyState` string.
+    async fn probe_post_commit_readiness(
+        &self,
+        timeout: Duration,
+    ) -> Option<Result<nav_ready::NavProbe, String>> {
         let value = self
-            .raw(
+            .raw_within(
                 "Runtime.evaluate",
                 json!({
-                    "expression": "document.readyState",
+                    "expression": nav_ready::PROBE_EXPRESSION,
                     "returnByValue": true,
                     "awaitPromise": false
                 }),
+                timeout,
             )
             .await
             .ok()?;
         if value.get("exceptionDetails").is_some() {
             return None;
         }
+        if let Some(probe) = nav_ready::parse_nav_probe(&value) {
+            return Some(Ok(probe));
+        }
         value
             .pointer("/result/value")
             .and_then(Value::as_str)
-            .map(str::to_owned)
+            .map(|state| Err(state.to_owned()))
     }
 
     /// Navigate without injecting JavaScript or enabling Runtime.
@@ -2365,13 +2377,16 @@ impl BrowserPage {
             // event after a bounded grace so a minimal CDP server still works.
             let mut fallback: Option<tokio::time::Instant> = None;
             // A committed document whose main-frame `load` never arrives still
-            // has a readable DOM once the parser ended. `document.readyState`
-            // is polled from the commit onward (Runtime stays disabled, D-007):
-            // "complete" ends the wait, "interactive" twice confirms that the
-            // deferred scripts have run. The navigation deadline is unchanged,
-            // so a document stuck in "loading" still times out.
+            // has a readable DOM once the parser ended (or once substantial
+            // non-challenge text stabilizes while stuck in "loading", #85).
+            // Readiness is polled from the commit onward (Runtime stays
+            // disabled, D-007): "complete" ends the wait, "interactive" twice
+            // confirms that deferred scripts have run, and stable substantial
+            // text across consecutive "loading" probes exits early with a
+            // best-effort Page.stopLoading. A thin or unparsed document stuck
+            // in "loading" still times out at the caller's deadline.
             let mut ready_poll: Option<tokio::time::Instant> = None;
-            let mut saw_interactive = false;
+            let mut tracker = nav_ready::NavReadinessTracker::default();
             loop {
                 let received = {
                     let recv = receiver.recv();
@@ -2391,19 +2406,35 @@ impl BrowserPage {
                 let Some(received) = received else {
                     let now = tokio::time::Instant::now();
                     if ready_poll.is_some_and(|at| at <= now) {
-                        let state = self.ready_state().await;
-                        if state.as_deref() == Some("complete")
-                            || (saw_interactive && state.as_deref() == Some("interactive"))
-                        {
-                            return Ok(());
+                        let probe_budget = deadline
+                            .saturating_duration_since(now)
+                            .min(nav_ready::PENDING_NAV_PROBE_TIMEOUT);
+                        let readiness = match self.probe_post_commit_readiness(probe_budget).await {
+                            Some(Ok(probe)) => tracker.observe_post_commit(
+                                &probe,
+                                url,
+                                prior_url.as_deref(),
+                                nav_ready::STABLE_LOADING_PROBES,
+                            ),
+                            Some(Err(state)) => tracker.observe_ready_state_only(Some(&state)),
+                            None => {
+                                tracker.reset();
+                                nav_ready::PostCommitReadiness::NotReady
+                            }
+                        };
+                        match readiness {
+                            nav_ready::PostCommitReadiness::ReadyState => return Ok(false),
+                            nav_ready::PostCommitReadiness::StableLoading => return Ok(true),
+                            nav_ready::PostCommitReadiness::NotReady => {
+                                ready_poll =
+                                    Some(tokio::time::Instant::now() + READY_POLL_INTERVAL);
+                                continue;
+                            }
                         }
-                        saw_interactive = state.as_deref() == Some("interactive");
-                        ready_poll = Some(now + READY_POLL_INTERVAL);
-                        continue;
                     }
                     // The lifecycle grace expired: this server emits only the
                     // bare load event, which is its completion signal.
-                    return Ok(());
+                    return Ok(false);
                 };
                 match received {
                     Ok(event) if event.session_id.as_deref() == Some(&self.session_id) => {
@@ -2459,14 +2490,14 @@ impl BrowserPage {
                                         });
                                     }
                                     if committed && name == "load" {
-                                        return Ok(());
+                                        return Ok(false);
                                     }
                                 }
                             }
-                            "Page.navigatedWithinDocument" => return Ok(()),
+                            "Page.navigatedWithinDocument" => return Ok(false),
                             "Page.loadEventFired" if committed => {
                                 if !saw_lifecycle {
-                                    return Ok(());
+                                    return Ok(false);
                                 }
                                 fallback.get_or_insert_with(|| {
                                     tokio::time::Instant::now() + Duration::from_millis(300)
@@ -2484,9 +2515,19 @@ impl BrowserPage {
                 }
             }
         };
-        tokio::time::timeout_at(deadline, wait)
+        let exited_early_loading = tokio::time::timeout_at(deadline, wait)
             .await
             .map_err(|_| BrowserError::Timeout("Page.loadEventFired".into()))??;
+        if exited_early_loading {
+            let _ = self
+                .raw_within(
+                    "Page.stopLoading",
+                    json!({}),
+                    nav_ready::EARLY_STOP_LOADING_TIMEOUT,
+                )
+                .await;
+            return Ok(());
+        }
         if !settle_after_load {
             return Ok(());
         }

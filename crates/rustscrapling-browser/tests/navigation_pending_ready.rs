@@ -205,3 +205,69 @@ async fn synchronous_page_navigate_still_times_out_when_document_stays_thin() {
     assert!(probe_count.load(Ordering::SeqCst) >= 1);
     assert!(!stop_called.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn synchronous_page_navigate_exits_early_when_loading_content_stabilizes() {
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let endpoint = serve_stalled_navigate(
+        vec![
+            // Content is still growing while readyState stays "loading".
+            json!({
+                "href": "https://www.reddit.com/r/rust/",
+                "state": "loading",
+                "title": "r/rust",
+                "len": 600.0
+            }),
+            // Content reaches ~1500 chars and stabilizes across 4 consecutive probes
+            // (with tiny live-ticker jitter on probe 3).
+            json!({
+                "href": "https://www.reddit.com/r/rust/",
+                "state": "loading",
+                "title": "r/rust",
+                "len": 1500.0
+            }),
+            json!({
+                "href": "https://www.reddit.com/r/rust/",
+                "state": "loading",
+                "title": "r/rust",
+                "len": 1508.0
+            }),
+            json!({
+                "href": "https://www.reddit.com/r/rust/",
+                "state": "loading",
+                "title": "r/rust",
+                "len": 1500.0
+            }),
+            json!({
+                "href": "https://www.reddit.com/r/rust/",
+                "state": "loading",
+                "title": "r/rust",
+                "len": 1502.0
+            }),
+        ],
+        true,
+        stop_called.clone(),
+        probe_count.clone(),
+    )
+    .await;
+
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(false).await.unwrap();
+    let started = Instant::now();
+    page.navigate("https://www.reddit.com/r/rust/", Duration::from_secs(15))
+        .await
+        .expect("stable substantial content in loading state must unblock Page.navigate");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "stable-loading early exit took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(probe_count.load(Ordering::SeqCst), 5);
+    assert!(stop_called.load(Ordering::SeqCst));
+    assert!(page
+        .source()
+        .await
+        .unwrap()
+        .contains("Rendered Rust subreddit posts"));
+}

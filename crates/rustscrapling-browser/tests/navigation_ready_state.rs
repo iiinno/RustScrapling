@@ -214,3 +214,135 @@ async fn a_main_frame_commit_lifecycle_commits_without_a_matching_frame_event() 
     );
     assert!(page.source().await.unwrap().contains("challenged document"));
 }
+
+async fn serve_post_commit_probes(
+    probes_seq: Vec<Value>,
+    probes: Arc<AtomicUsize>,
+    stop_called: Arc<std::sync::atomic::AtomicBool>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Target.createTarget" => json!({"targetId":TARGET}),
+                "Target.attachToTarget" => json!({"sessionId":SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled" => json!({}),
+                "Page.stopLoading" => {
+                    stop_called.store(true, Ordering::SeqCst);
+                    json!({})
+                }
+                "Page.navigate" => json!({"frameId":TARGET,"loaderId":"nav-loader"}),
+                "Runtime.evaluate" => {
+                    let seen = probes.fetch_add(1, Ordering::SeqCst);
+                    let val = probes_seq
+                        .get(seen)
+                        .or_else(|| probes_seq.last())
+                        .cloned()
+                        .unwrap_or_else(
+                            || json!({"href":"http://example.test/ready","state":"loading","title":"","len":0}),
+                        );
+                    json!({"result":{"type":"object","value":val}})
+                }
+                "DOM.getDocument" => json!({"root":{
+                    "nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document",
+                    "localName":"","nodeValue":""
+                }}),
+                "DOM.getOuterHTML" => {
+                    json!({"outerHTML":"<html><body><main>Stable loading article body</main></body></html>"})
+                }
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            ws.send(Message::Text(
+                json!({"id":request["id"],"result":result})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            if method != "Page.navigate" {
+                continue;
+            }
+            for event in [
+                json!({"method":"Page.lifecycleEvent","sessionId":SESSION,
+                    "params":{"frameId":TARGET,"loaderId":"nav-loader","name":"init"}}),
+                json!({"method":"Page.frameNavigated","sessionId":SESSION,
+                    "params":{"frame":{"id":TARGET,"loaderId":"nav-loader",
+                        "url":"http://example.test/ready"}}}),
+                json!({"method":"Page.lifecycleEvent","sessionId":SESSION,
+                    "params":{"frameId":TARGET,"loaderId":"nav-loader","name":"commit"}}),
+            ] {
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    endpoint
+}
+
+#[tokio::test]
+async fn a_committed_document_stuck_in_loading_exits_early_when_content_stabilizes() {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let stop_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let endpoint = serve_post_commit_probes(
+        vec![json!({
+            "href": "http://example.test/ready",
+            "state": "loading",
+            "title": "Article",
+            "len": 1600.0
+        })],
+        probes.clone(),
+        stop_called.clone(),
+    )
+    .await;
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(false).await.unwrap();
+    let started = Instant::now();
+    page.navigate("http://example.test/ready", Duration::from_secs(10))
+        .await
+        .expect("committed page with stable substantial text must not burn the full deadline");
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "post-commit stable-loading exit took too long ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(probes.load(Ordering::SeqCst), 4);
+    assert!(stop_called.load(Ordering::SeqCst));
+    assert!(page
+        .source()
+        .await
+        .unwrap()
+        .contains("Stable loading article body"));
+}
+
+#[tokio::test]
+async fn a_committed_document_stuck_in_loading_with_thin_text_still_times_out() {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let stop_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let endpoint = serve_post_commit_probes(
+        vec![json!({
+            "href": "http://example.test/ready",
+            "state": "loading",
+            "title": "Loading...",
+            "len": 200.0
+        })],
+        probes.clone(),
+        stop_called.clone(),
+    )
+    .await;
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(false).await.unwrap();
+    let error = page
+        .navigate("http://example.test/ready", Duration::from_millis(1200))
+        .await
+        .expect_err("thin loading page below stability floor must still time out");
+    assert_eq!(error, BrowserError::Timeout("Page.loadEventFired".into()));
+    assert!(probes.load(Ordering::SeqCst) >= 1);
+}

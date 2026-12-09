@@ -58,6 +58,23 @@ pub(crate) const UNRESPONSIVE_TIMEOUT_REASON: &str = "Page.navigate (CDP unrespo
 /// navigation's body ready (aligned with D-048 `THIN_PAGE_TEXT`).
 pub(crate) const EARLY_READY_TEXT_MIN: u64 = THIN_PAGE_TEXT;
 
+/// Minimum non-whitespace rendered text length required before a page stuck in
+/// `document.readyState === "loading"` can exit early once its text length
+/// stabilizes across consecutive probes (#85). Higher than `EARLY_READY_TEXT_MIN`
+/// so bare navbars, skeletons, and loading spinners never trigger early exit.
+pub(crate) const STABLE_LOADING_TEXT_MIN: u64 = 400;
+
+/// Consecutive probes with stable substantial text on the same non-challenge
+/// `href` required to exit early while `document.readyState === "loading"` (#85).
+/// With `PENDING_NAV_PROBE_INTERVAL` (500 ms), 4 probes = 1.5 s of continuous
+/// stability (1.2 s in the post-commit 400 ms poll loop).
+pub(crate) const STABLE_LOADING_PROBES: u32 = 4;
+
+/// Minimum absolute character drift allowed around the stability anchor without
+/// resetting the stable-loading streak (tolerates minor live-ticker churn while
+/// resetting on genuine content growth).
+pub(crate) const STABLE_TEXT_MIN_TOLERANCE: u64 = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingNavTiming {
     pub probe_grace: Duration,
@@ -66,6 +83,7 @@ pub(crate) struct PendingNavTiming {
     pub probe_timeout: Duration,
     pub stop_loading_timeout: Duration,
     pub unresponsive_probe_limit: u32,
+    pub stable_loading_probes: u32,
 }
 
 impl PendingNavTiming {
@@ -76,6 +94,7 @@ impl PendingNavTiming {
         probe_timeout: PENDING_NAV_PROBE_TIMEOUT,
         stop_loading_timeout: EARLY_STOP_LOADING_TIMEOUT,
         unresponsive_probe_limit: UNRESPONSIVE_PROBE_LIMIT,
+        stable_loading_probes: STABLE_LOADING_PROBES,
     };
 }
 
@@ -102,13 +121,36 @@ pub(crate) fn classify_probe_result(result: Result<Value, BrowserError>) -> Prob
     }
 }
 
-const PROBE_EXPRESSION: &str = "(() => {\
+/// Layout-free readiness probe (#85): walks DOM text nodes directly instead of
+/// reading `innerText`, so polling every 500 ms never forces synchronous CSS
+/// style recalculation or layout reflow on engines like Obscura.
+pub(crate) const PROBE_EXPRESSION: &str = "(() => {\
   const href = String(location.href || '');\
   const state = String(document.readyState || '');\
   const title = String(document.title || '');\
-  const m = document.querySelector('main, [role=main]');\
-  const t = (m || document.body || {}).innerText || '';\
-  const len = t.replace(/\\s+/g, '').length;\
+  const root = document.querySelector('main, [role=main]') || document.body;\
+  let len = 0;\
+  if (root) {\
+    const skip = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, HEAD: 1 };\
+    const stack = [root];\
+    let visited = 0;\
+    while (stack.length && visited < 25000) {\
+      visited++;\
+      const n = stack.pop();\
+      if (!n) continue;\
+      if (n.nodeType === 3) {\
+        const v = n.nodeValue;\
+        if (v) len += v.replace(/\\s+/g, '').length;\
+      } else if (n.nodeType === 1) {\
+        const tag = String(n.tagName || '').toUpperCase();\
+        if (skip[tag] || n.hidden) continue;\
+        const st = n.getAttribute && n.getAttribute('style');\
+        if (st && /(?:^|;)\\s*display\\s*:\\s*none/i.test(st)) continue;\
+        const c = n.childNodes;\
+        if (c) for (let i = c.length - 1; i >= 0; i--) stack.push(c[i]);\
+      }\
+    }\
+  }\
   return { href, state, title, len };\
 })()";
 
@@ -160,52 +202,200 @@ fn is_challenge_probe(href: &str, title: &str) -> bool {
         || title_lower.contains("checking your browser")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostCommitReadiness {
+    NotReady,
+    /// Document reached `complete` or two consecutive `interactive` probes.
+    ReadyState,
+    /// Document stayed in `loading`, but substantial non-challenge DOM text
+    /// stabilized across consecutive probes (#85).
+    StableLoading,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct NavReadinessTracker {
+    consecutive_interactive: bool,
+    stable_loading_href: Option<String>,
+    stable_loading_anchor_len: u64,
+    stable_loading_streak: u32,
+}
+
+impl NavReadinessTracker {
+    pub(crate) fn reset(&mut self) {
+        self.consecutive_interactive = false;
+        self.reset_stable_loading();
+    }
+
+    fn reset_stable_loading(&mut self) {
+        self.stable_loading_href = None;
+        self.stable_loading_anchor_len = 0;
+        self.stable_loading_streak = 0;
+    }
+
+    fn is_within_stability_tolerance(anchor: u64, current: u64) -> bool {
+        let tolerance = (anchor / 20).max(STABLE_TEXT_MIN_TOLERANCE);
+        anchor.abs_diff(current) <= tolerance
+    }
+
+    fn check_loading_stability(&mut self, href: &str, text_len: u64, required_probes: u32) -> bool {
+        if required_probes == 0 || text_len < STABLE_LOADING_TEXT_MIN {
+            self.reset_stable_loading();
+            return false;
+        }
+        if self.stable_loading_href.as_deref() == Some(href)
+            && Self::is_within_stability_tolerance(self.stable_loading_anchor_len, text_len)
+        {
+            self.stable_loading_streak = self.stable_loading_streak.saturating_add(1);
+        } else {
+            self.stable_loading_href = Some(href.to_owned());
+            self.stable_loading_anchor_len = text_len;
+            self.stable_loading_streak = 1;
+        }
+        self.stable_loading_streak >= required_probes
+    }
+
+    /// Observe a probe while `Page.navigate` is still pending. Returns `true`
+    /// once the navigated target document has rendered usable, non-challenge
+    /// content (either `complete`, 2× `interactive`, or `stable_loading_probes`
+    /// consecutive stable `loading` probes with substantial text).
+    pub(crate) fn observe_pending(
+        &mut self,
+        probe: &NavProbe,
+        target_url: &str,
+        prior_url: Option<&str>,
+        stable_loading_probes: u32,
+    ) -> bool {
+        let href = probe.href.trim();
+        if !is_usable_target_href(href, target_url, prior_url, &probe.title)
+            || probe.text_len < EARLY_READY_TEXT_MIN
+        {
+            self.reset();
+            return false;
+        }
+        match probe.ready_state.as_str() {
+            "complete" => true,
+            "interactive" => {
+                self.reset_stable_loading();
+                if self.consecutive_interactive {
+                    true
+                } else {
+                    self.consecutive_interactive = true;
+                    false
+                }
+            }
+            "loading" => {
+                self.consecutive_interactive = false;
+                self.check_loading_stability(href, probe.text_len, stable_loading_probes)
+            }
+            _ => {
+                self.reset();
+                false
+            }
+        }
+    }
+
+    /// Observe a probe after `Page.navigate` has been acknowledged and the main
+    /// frame committed. Preserves standard `complete` / 2× `interactive` exit
+    /// regardless of text length, and additionally exits early with
+    /// [`PostCommitReadiness::StableLoading`] when a page stuck in `loading`
+    /// has rendered substantial, stable, non-challenge text.
+    pub(crate) fn observe_post_commit(
+        &mut self,
+        probe: &NavProbe,
+        target_url: &str,
+        prior_url: Option<&str>,
+        stable_loading_probes: u32,
+    ) -> PostCommitReadiness {
+        match probe.ready_state.as_str() {
+            "complete" => PostCommitReadiness::ReadyState,
+            "interactive" => {
+                self.reset_stable_loading();
+                if self.consecutive_interactive {
+                    PostCommitReadiness::ReadyState
+                } else {
+                    self.consecutive_interactive = true;
+                    PostCommitReadiness::NotReady
+                }
+            }
+            "loading" => {
+                self.consecutive_interactive = false;
+                let href = probe.href.trim();
+                if !is_usable_target_href(href, target_url, prior_url, &probe.title) {
+                    self.reset_stable_loading();
+                    return PostCommitReadiness::NotReady;
+                }
+                if self.check_loading_stability(href, probe.text_len, stable_loading_probes) {
+                    PostCommitReadiness::StableLoading
+                } else {
+                    PostCommitReadiness::NotReady
+                }
+            }
+            _ => {
+                self.reset();
+                PostCommitReadiness::NotReady
+            }
+        }
+    }
+
+    /// Observe a bare `document.readyState` string (for minimal CDP servers or
+    /// mocks that reply with a string rather than a `NavProbe` object).
+    pub(crate) fn observe_ready_state_only(&mut self, state: Option<&str>) -> PostCommitReadiness {
+        self.reset_stable_loading();
+        match state {
+            Some("complete") => PostCommitReadiness::ReadyState,
+            Some("interactive") => {
+                if self.consecutive_interactive {
+                    PostCommitReadiness::ReadyState
+                } else {
+                    self.consecutive_interactive = true;
+                    PostCommitReadiness::NotReady
+                }
+            }
+            _ => {
+                self.consecutive_interactive = false;
+                PostCommitReadiness::NotReady
+            }
+        }
+    }
+}
+
+fn is_usable_target_href(
+    href: &str,
+    target_url: &str,
+    prior_url: Option<&str>,
+    title: &str,
+) -> bool {
+    if href.is_empty()
+        || href.eq_ignore_ascii_case("about:blank")
+        || href.starts_with("chrome-error://")
+    {
+        return false;
+    }
+    // On a reused tab, never mistake the previous page for the new navigation.
+    if let Some(prior) = prior_url {
+        if prior != target_url && href == prior {
+            return false;
+        }
+    }
+    !is_challenge_probe(href, title)
+}
+
 /// Returns `true` when `probe` confirms the navigated target document has
 /// already rendered usable, non-challenge content.
+#[cfg(test)]
 pub(crate) fn probe_is_ready(
     probe: &NavProbe,
     target_url: &str,
     prior_url: Option<&str>,
     consecutive_interactive: &mut bool,
 ) -> bool {
-    let href = probe.href.trim();
-    if href.is_empty()
-        || href.eq_ignore_ascii_case("about:blank")
-        || href.starts_with("chrome-error://")
-    {
-        *consecutive_interactive = false;
-        return false;
-    }
-    // On a reused tab, never mistake the previous page for the new navigation.
-    if let Some(prior) = prior_url {
-        if prior != target_url && href == prior {
-            *consecutive_interactive = false;
-            return false;
-        }
-    }
-    if is_challenge_probe(href, &probe.title) {
-        *consecutive_interactive = false;
-        return false;
-    }
-    if probe.text_len < EARLY_READY_TEXT_MIN {
-        *consecutive_interactive = false;
-        return false;
-    }
-    match probe.ready_state.as_str() {
-        "complete" => true,
-        "interactive" => {
-            if *consecutive_interactive {
-                true
-            } else {
-                *consecutive_interactive = true;
-                false
-            }
-        }
-        _ => {
-            *consecutive_interactive = false;
-            false
-        }
-    }
+    let mut tracker = NavReadinessTracker {
+        consecutive_interactive: *consecutive_interactive,
+        ..NavReadinessTracker::default()
+    };
+    let ready = tracker.observe_pending(probe, target_url, prior_url, 0);
+    *consecutive_interactive = tracker.consecutive_interactive;
+    ready
 }
 
 fn handle_session_event(
@@ -294,7 +484,7 @@ impl BrowserPage {
             .await?;
 
         let mut next_probe = tokio::time::Instant::now() + timing.probe_grace;
-        let mut consecutive_interactive = false;
+        let mut tracker = NavReadinessTracker::default();
         let mut consecutive_probe_timeouts: u32 = 0;
 
         let outcome = tokio::time::timeout_at(deadline, async {
@@ -333,23 +523,27 @@ impl BrowserPage {
                             ProbeAttempt::Responded(maybe_probe) => {
                                 consecutive_probe_timeouts = 0;
                                 if let Some(probe) = maybe_probe {
-                                    if probe_is_ready(
+                                    if tracker.observe_pending(
                                         &probe,
                                         url,
                                         prior_url,
-                                        &mut consecutive_interactive,
+                                        timing.stable_loading_probes,
                                     ) {
                                         return Ok(PendingNavOutcome::EarlyReady);
                                     }
+                                } else {
+                                    tracker.reset();
                                 }
                             }
                             ProbeAttempt::OtherError => {
                                 consecutive_probe_timeouts = 0;
+                                tracker.reset();
                             }
                             ProbeAttempt::Disconnected => {
                                 return Err(BrowserError::Disconnected);
                             }
                             ProbeAttempt::TimedOut => {
+                                tracker.reset();
                                 // Check whether Page.navigate resolved while the probe was
                                 // in flight before draining buffered session events so load
                                 // events remain intact for the caller.
@@ -597,6 +791,7 @@ mod tests {
         probe_timeout: Duration::from_millis(50),
         stop_loading_timeout: Duration::from_millis(100),
         unresponsive_probe_limit: 3,
+        stable_loading_probes: 3,
     };
 
     const MOCK_TARGET: &str = "unit-nav-tab";
@@ -918,6 +1113,7 @@ mod tests {
             probe_timeout: Duration::from_millis(120),
             stop_loading_timeout: Duration::from_millis(100),
             unresponsive_probe_limit: 3,
+            stable_loading_probes: 3,
         };
         let count = Arc::new(AtomicUsize::new(0));
         let endpoint = spawn_mock_cdp(count, |_| MockProbe::Ignore).await;
@@ -931,5 +1127,186 @@ mod tests {
             .err()
             .expect("deadline expiry must time out");
         assert_eq!(err, BrowserError::Timeout("Page.navigate".into()));
+    }
+
+    #[test]
+    fn probe_expression_avoids_layout_forcing_apis() {
+        assert!(
+            !PROBE_EXPRESSION.contains("innerText"),
+            "PROBE_EXPRESSION must not read innerText (forces CSS style recalc on Obscura)"
+        );
+        assert!(!PROBE_EXPRESSION.contains("getComputedStyle"));
+        assert!(PROBE_EXPRESSION.contains("childNodes"));
+    }
+
+    #[test]
+    fn stable_loading_requires_substantial_text_and_consecutive_stability() {
+        let mut tracker = NavReadinessTracker::default();
+        let make = |href: &str, title: &str, text_len: u64| NavProbe {
+            href: href.into(),
+            ready_state: "loading".into(),
+            title: title.into(),
+            text_len,
+        };
+
+        // Below STABLE_LOADING_TEXT_MIN never triggers even after many probes.
+        for _ in 0..8 {
+            assert!(!tracker.observe_pending(
+                &make(
+                    "https://www.reddit.com/r/rust/",
+                    "r/rust",
+                    STABLE_LOADING_TEXT_MIN - 1
+                ),
+                "https://www.reddit.com/r/rust/",
+                None,
+                STABLE_LOADING_PROBES,
+            ));
+        }
+
+        // Challenge page with large text in loading state must be rejected.
+        for _ in 0..6 {
+            assert!(!tracker.observe_pending(
+                &make(
+                    "https://www.reddit.com/r/rust/?js_challenge=1",
+                    "Reddit",
+                    1500
+                ),
+                "https://www.reddit.com/r/rust/",
+                None,
+                STABLE_LOADING_PROBES,
+            ));
+        }
+
+        // Reused tab showing prior_url must be rejected.
+        for _ in 0..6 {
+            assert!(!tracker.observe_pending(
+                &make("https://old.example/", "Old", 1500),
+                "https://www.reddit.com/r/rust/",
+                Some("https://old.example/"),
+                STABLE_LOADING_PROBES,
+            ));
+        }
+
+        // Genuine content growth resets the streak until it stabilizes.
+        for len in [500, 900, 1400, 1800] {
+            assert!(!tracker.observe_pending(
+                &make("https://www.reddit.com/r/rust/", "r/rust", len),
+                "https://www.reddit.com/r/rust/",
+                None,
+                4,
+            ));
+        }
+        // Anchor is now 1800 (streak = 1). Three more stable probes (including
+        // minor live-ticker jitter within 5%) complete the 4-probe streak.
+        assert!(!tracker.observe_pending(
+            &make("https://www.reddit.com/r/rust/", "r/rust", 1806),
+            "https://www.reddit.com/r/rust/",
+            None,
+            4,
+        ));
+        assert!(!tracker.observe_pending(
+            &make("https://www.reddit.com/r/rust/", "r/rust", 1798),
+            "https://www.reddit.com/r/rust/",
+            None,
+            4,
+        ));
+        assert!(tracker.observe_pending(
+            &make("https://www.reddit.com/r/rust/", "r/rust", 1802),
+            "https://www.reddit.com/r/rust/",
+            None,
+            4,
+        ));
+    }
+
+    #[test]
+    fn stable_loading_resets_on_slow_monotonic_drift_and_href_change() {
+        let mut tracker = NavReadinessTracker::default();
+        let make = |href: &str, text_len: u64| NavProbe {
+            href: href.into(),
+            ready_state: "loading".into(),
+            title: "r/rust".into(),
+            text_len,
+        };
+
+        // Anchor 400 has tolerance max(400/20=20, 16) = 20.
+        // 400 (streak 1) -> 415 (streak 2) -> 430 (diff 30 > 20 -> resets to anchor 430, streak 1)
+        // -> 445 (streak 2): must NOT trigger at 4 probes.
+        for len in [400, 415, 430, 445] {
+            assert!(!tracker.observe_pending(
+                &make("https://www.reddit.com/r/rust/", len),
+                "https://www.reddit.com/r/rust/",
+                None,
+                4,
+            ));
+        }
+
+        // Href change resets the streak even with identical text_len.
+        let mut tracker2 = NavReadinessTracker::default();
+        assert!(!tracker2.observe_pending(
+            &make("https://www.reddit.com/r/rust/", 1200),
+            "https://www.reddit.com/r/rust/",
+            None,
+            3,
+        ));
+        assert!(!tracker2.observe_pending(
+            &make("https://www.reddit.com/r/rust/", 1200),
+            "https://www.reddit.com/r/rust/",
+            None,
+            3,
+        ));
+        assert!(!tracker2.observe_pending(
+            &make("https://www.reddit.com/r/rust/?feed=home", 1200),
+            "https://www.reddit.com/r/rust/",
+            None,
+            3,
+        ));
+        assert!(!tracker2.observe_pending(
+            &make("https://www.reddit.com/r/rust/?feed=home", 1200),
+            "https://www.reddit.com/r/rust/",
+            None,
+            3,
+        ));
+        assert!(tracker2.observe_pending(
+            &make("https://www.reddit.com/r/rust/?feed=home", 1200),
+            "https://www.reddit.com/r/rust/",
+            None,
+            3,
+        ));
+    }
+
+    #[tokio::test]
+    async fn fast_timing_stable_loading_exits_early_after_content_stabilizes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        // Probes 0..=1 show growing text; probes 2..=4 stabilize around 1500
+        // (FAST_TIMING.stable_loading_probes == 3) while readyState stays "loading".
+        let endpoint = spawn_mock_cdp(count.clone(), |idx| {
+            let len = match idx {
+                0 => 600,
+                1 => 1100,
+                2 => 1500,
+                3 => 1506,
+                _ => 1500,
+            };
+            MockProbe::Reply(json!({
+                "href": "https://example.test/",
+                "state": "loading",
+                "title": "Heavy SPA",
+                "len": len
+            }))
+        })
+        .await;
+        let client = crate::BrowserClient::connect(&endpoint).await.unwrap();
+        let page = client.open_page(false).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = run_with_timing(&page, Duration::from_secs(10), FAST_TIMING)
+            .await
+            .expect("stable substantial loading content must return early");
+        assert!(matches!(outcome, PendingNavOutcome::EarlyReady));
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
