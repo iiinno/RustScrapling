@@ -3544,16 +3544,27 @@ fn guard_overriding_switch(args: &[String]) -> Option<&str> {
 }
 
 async fn private_temp_dir() -> Result<PathBuf, BrowserError> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("rustscrapling-cdp-{}-{nanos}", std::process::id()));
-    tokio::fs::create_dir(&dir)
-        .await
-        .map_err(|e| BrowserError::Io(e.to_string()))?;
-    Ok(dir)
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("rustscrapling-cdp-{pid}-{nanos}-{seq}"));
+        match tokio::fs::create_dir(&dir).await {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(BrowserError::Io(error.to_string())),
+        }
+    }
+    Err(BrowserError::Io(
+        "failed to create a unique temporary browser profile directory".into(),
+    ))
 }
 
 /// `obscura serve --ready-file` atomically writes
