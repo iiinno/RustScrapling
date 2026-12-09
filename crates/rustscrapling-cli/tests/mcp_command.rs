@@ -1,4 +1,4 @@
-//! `rustscrapling mcp` serves the same 16-tool MCP server over stdio.
+//! `rustscrapling mcp` serves the same 19-tool MCP server over stdio.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ fn mcp_subcommand_lists_the_upstream_tools() {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    assert_eq!(tools, Some(16));
+    assert_eq!(tools, Some(19));
 }
 
 /// One HTTP/1.1 exchange (Connection: close); returns (status, headers, body).
@@ -189,7 +189,7 @@ fn mcp_streamable_http_requires_token_and_checks_hosts() {
     );
     assert_eq!(
         rpc(&body, 2)["result"]["tools"].as_array().unwrap().len(),
-        16
+        19
     );
     let (_, _, body) = http(
         &address,

@@ -82,7 +82,7 @@ fn stdio_initialize_list_and_tool_calls() {
     };
     assert!(response(1)["result"]["protocolVersion"].is_string());
     let catalog = response(2)["result"]["tools"].as_array().unwrap();
-    assert_eq!(catalog.len(), 16);
+    assert_eq!(catalog.len(), 19);
     for tool in catalog {
         assert!(tool["description"].as_str().is_some_and(|s| !s.is_empty()));
         for field in tool["inputSchema"]["properties"]

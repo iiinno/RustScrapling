@@ -144,6 +144,12 @@ pub struct ResearchArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = ResearchFormat::Md)]
     pub format: ResearchFormat,
+    /// Per-source character budget in `--format md` (0 = unlimited).
+    #[arg(long, default_value_t = 1200)]
+    pub max_chars_per_url: usize,
+    /// Optional total character budget across all sources in `--format md`.
+    #[arg(long)]
+    pub max_chars: Option<usize>,
     /// Direct HTTP without environment proxies.
     #[arg(long)]
     pub direct: bool,
@@ -807,6 +813,54 @@ pub fn deduplicate_urls(urls: impl IntoIterator<Item = String>, limit: usize) ->
     out
 }
 
+/// Deduplicate URLs while preferring domain diversity (at most `max_per_host`
+/// URLs per host in the primary pass, backfilling from overflow if fewer than
+/// `limit` unique URLs were selected).
+pub fn select_diverse_urls(
+    urls: impl IntoIterator<Item = String>,
+    limit: usize,
+    max_per_host: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut host_counts = std::collections::HashMap::<String, usize>::new();
+    let mut primary = Vec::new();
+    let mut overflow = Vec::new();
+    for u in urls {
+        let trimmed = u.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = canonicalize_url(trimmed);
+        if !seen.insert(key) {
+            continue;
+        }
+        let host = Url::parse(trimmed)
+            .ok()
+            .and_then(|p| p.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let count = host_counts.entry(host).or_insert(0);
+        if max_per_host == 0 || *count < max_per_host {
+            *count += 1;
+            primary.push(trimmed.to_string());
+            if primary.len() >= limit {
+                return primary;
+            }
+        } else {
+            overflow.push(trimmed.to_string());
+        }
+    }
+    for u in overflow {
+        if primary.len() >= limit {
+            break;
+        }
+        primary.push(u);
+    }
+    primary
+}
+
 pub fn build_search_endpoint_url(
     endpoint: &str,
     query: &str,
@@ -935,12 +989,14 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             engine: None,
             attempts: Vec::new(),
         };
+        let mut search_hits: Vec<SearchHit> = Vec::new();
+        let search_limit = args.max_urls.saturating_add(6);
 
         if let Some(cmd) = &provider_cmd {
             let provider = CommandSearchProvider {
                 cmd_template: cmd.clone(),
             };
-            let hits = provider.search(&args.query, args.max_urls)?;
+            let hits = provider.search(&args.query, search_limit)?;
             search_meta.engine = Some("provider_cmd".to_string());
             search_meta.attempts.push(SearchAttempt {
                 engine: "provider_cmd".to_string(),
@@ -949,7 +1005,8 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 hits: hits.len(),
                 reason: None,
             });
-            candidate_urls.extend(hits.into_iter().map(|h| h.url));
+            candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+            search_hits.extend(hits);
         }
 
         let mut options = HttpOptions {
@@ -979,7 +1036,7 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 ));
             }
             let raw = String::from_utf8_lossy(&resp.body);
-            let hits = parse_provider_json(&raw, args.max_urls)?;
+            let hits = parse_provider_json(&raw, search_limit)?;
             search_meta.engine = Some("provider_url".to_string());
             search_meta.attempts.push(SearchAttempt {
                 engine: "provider_url".to_string(),
@@ -988,7 +1045,8 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 hits: hits.len(),
                 reason: None,
             });
-            candidate_urls.extend(hits.into_iter().map(|h| h.url));
+            candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+            search_hits.extend(hits);
         }
 
         // Priority: external providers (--provider-url / RUSTXNG_ENDPOINT / --provider-cmd)
@@ -1003,14 +1061,15 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                     &specs,
                     &args.query,
                     args.language.as_deref(),
-                    args.max_urls,
+                    search_limit,
                 )
                 .await
                 {
                     Ok(res) => {
                         search_meta.engine = Some(res.engine.as_str().to_string());
                         search_meta.attempts = res.attempts;
-                        candidate_urls.extend(res.hits.into_iter().map(|h| h.url));
+                        candidate_urls.extend(res.hits.iter().map(|h| h.url.clone()));
+                        search_hits.extend(res.hits);
                     }
                     Err(err) => {
                         search_meta.attempts = err.attempts.clone();
@@ -1033,7 +1092,12 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             }
         }
 
-        let urls = deduplicate_urls(candidate_urls, args.max_urls);
+        let urls = if search_hits.is_empty() {
+            deduplicate_urls(candidate_urls, args.max_urls)
+        } else {
+            select_diverse_urls(candidate_urls, args.max_urls, 2)
+        };
+        let fetched_url_set: HashSet<String> = urls.iter().map(|u| canonicalize_url(u)).collect();
         let total_urls = urls.len();
         if urls.is_empty() {
             return Err("no URLs from search provider or --url; specify --provider-url (or RUSTXNG_ENDPOINT), --provider-cmd, or --url".into());
@@ -1113,6 +1177,9 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         let mut seen_digests = HashSet::new();
         let mut seen_text_fingerprints = HashSet::new();
         let mut emitted = 0usize;
+        let mut total_emitted_chars = 0usize;
+        let mut stdout = std::io::stdout().lock();
+        use std::io::Write as _;
         for item in fetched {
             if !seen_digests.insert(item.digest) {
                 continue;
@@ -1130,8 +1197,68 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             }
             emitted += 1;
             match args.format {
-                ResearchFormat::Jsonl => print!("{}", item.doc.to_jsonl()?),
-                ResearchFormat::Md => println!("{}", item.doc.to_compact_markdown()),
+                ResearchFormat::Jsonl => {
+                    let payload = item.doc.to_jsonl()?;
+                    if let Err(err) = write!(stdout, "{payload}") {
+                        if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(format!("writing stdout: {err}"));
+                    }
+                }
+                ResearchFormat::Md => {
+                    let mut per_source_cap = args.max_chars_per_url;
+                    if let Some(total_cap) = args.max_chars {
+                        if total_emitted_chars >= total_cap {
+                            break;
+                        }
+                        let remaining = total_cap - total_emitted_chars;
+                        per_source_cap = if per_source_cap == 0 {
+                            remaining
+                        } else {
+                            per_source_cap.min(remaining)
+                        };
+                    }
+                    let rendered = item.doc.to_compact_markdown_capped(per_source_cap);
+                    total_emitted_chars += rendered.chars().count();
+                    if let Err(err) = writeln!(stdout, "{rendered}") {
+                        if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(format!("writing stdout: {err}"));
+                    }
+                }
+            }
+        }
+        if args.format == ResearchFormat::Md && emitted > 0 && !search_hits.is_empty() {
+            let mut extra_seen = HashSet::new();
+            let extra_hits: Vec<&SearchHit> = search_hits
+                .iter()
+                .filter(|h| {
+                    let canon = canonicalize_url(&h.url);
+                    !fetched_url_set.contains(&canon) && extra_seen.insert(canon)
+                })
+                .take(5)
+                .collect();
+            if !extra_hits.is_empty() {
+                let within_cap = args
+                    .max_chars
+                    .map(|cap| total_emitted_chars + 120 < cap)
+                    .unwrap_or(true);
+                if within_cap {
+                    let _ = writeln!(stdout, "## More search hits (not fetched)");
+                    for hit in extra_hits {
+                        let title = hit.title.trim();
+                        let label = if title.is_empty() {
+                            hit.url.as_str()
+                        } else {
+                            title
+                        };
+                        if writeln!(stdout, "- [{label}]({})", hit.url).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
         eprintln!(
@@ -1178,6 +1305,27 @@ mod tests {
         assert_eq!(
             canonicalize_url("https://example.com/a?id=1&fbclid=xyz"),
             "https://example.com/a?id=1"
+        );
+    }
+
+    #[test]
+    fn select_diverse_urls_limits_single_host_before_backfill() {
+        let urls = vec![
+            "https://en.wikipedia.org/wiki/A".to_string(),
+            "https://en.wikipedia.org/wiki/B".to_string(),
+            "https://en.wikipedia.org/wiki/C".to_string(),
+            "https://www.fda.gov/caffeine".to_string(),
+            "https://www.mayoclinic.org/coffee".to_string(),
+        ];
+        let picked = select_diverse_urls(urls, 4, 2);
+        assert_eq!(
+            picked,
+            vec![
+                "https://en.wikipedia.org/wiki/A",
+                "https://en.wikipedia.org/wiki/B",
+                "https://www.fda.gov/caffeine",
+                "https://www.mayoclinic.org/coffee",
+            ]
         );
     }
 

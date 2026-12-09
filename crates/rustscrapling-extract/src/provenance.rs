@@ -248,13 +248,96 @@ impl ProvenanceDocument {
     /// Use `--format jsonl` or `to_footnote_markdown()` when per-block byte
     /// offsets and SHA-256 hashes are required.
     pub fn to_compact_markdown(&self) -> String {
+        self.to_compact_markdown_capped(0)
+    }
+
+    /// Render as compact cited Markdown with an optional character budget
+    /// (`max_chars == 0` means unlimited). Skips title-duplicate blocks and
+    /// bibliography citation entries once substantive prose has been emitted.
+    pub fn to_compact_markdown_capped(&self, max_chars: usize) -> String {
         let mut out = String::new();
-        if let Some(title) = &self.title {
+        let norm_title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if let Some(title) = norm_title {
             let _ = writeln!(out, "# {title}");
         }
         let _ = writeln!(out, "Source: {} (HTTP {})\n", self.source_url, self.status);
+
+        let has_prose = self
+            .blocks
+            .iter()
+            .any(|b| !crate::rank::looks_like_citation(&b.text));
+        let has_long_prose = self.blocks.iter().any(|b| {
+            b.text.trim().chars().count() >= 60 && !crate::rank::looks_like_citation(&b.text)
+        });
+        let mut body_chars = 0usize;
+        let mut emitted_blocks = 0usize;
+        let mut truncated = false;
+
         for b in &self.blocks {
-            let _ = writeln!(out, "{}\n", b.text);
+            let text = b.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if let Some(title) = norm_title {
+                if text.eq_ignore_ascii_case(title) && self.blocks.len() > 1 {
+                    continue;
+                }
+            }
+            if has_prose && crate::rank::looks_like_citation(text) {
+                continue;
+            }
+            // Skip stray nav/link-stub fragments (e.g. "Health effects of tea") when
+            // substantive prose exists on the page.
+            let block_chars = text.chars().count();
+            if has_long_prose
+                && block_chars < 40
+                && !text.ends_with(['.', '!', '?', '。', '！', '？'])
+                && !text.chars().any(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            // Token-aware budget: non-ASCII/CJK characters carry ~2x token density
+            // compared to ASCII Latin characters, so weight them 2:1 to keep
+            // per-source token cost uniform across English and Japanese/CJK pages.
+            let block_units: usize = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            if max_chars > 0 && emitted_blocks > 0 && body_chars + block_units > max_chars {
+                truncated = true;
+                break;
+            }
+            if max_chars > 0 && emitted_blocks == 0 && block_units > max_chars {
+                let mut used = 0usize;
+                let mut clipped = String::new();
+                for c in text.chars() {
+                    let w = if c.is_ascii() { 1 } else { 2 };
+                    if used + w > max_chars {
+                        break;
+                    }
+                    clipped.push(c);
+                    used += w;
+                }
+                let cut = clipped
+                    .rfind(|c: char| c.is_whitespace() || matches!(c, '。' | '、' | '.'))
+                    .filter(|&i| i * 2 >= clipped.len())
+                    .map(|i| &clipped[..i])
+                    .unwrap_or(&clipped);
+                let _ = writeln!(out, "{cut}...\n");
+                truncated = true;
+                break;
+            }
+            let _ = writeln!(out, "{text}\n");
+            body_chars += block_units + 2;
+            emitted_blocks += 1;
+        }
+        if truncated {
+            let _ = writeln!(
+                out,
+                "[... truncated; drill down: rscr auto \"{}\" --query \"<terms>\" --md]\n",
+                self.source_url
+            );
         }
         out
     }
