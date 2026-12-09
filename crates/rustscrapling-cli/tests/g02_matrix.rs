@@ -18,8 +18,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The pinned upstream MCP catalog as `tools/list` reports it.
-const TOOL_NAMES: [&str; 16] = [
+/// The MCP catalog exposed by `tools/list` (16 upstream parity tools + RustScrapling extensions).
+const TOOL_NAMES: [&str; 19] = [
+    "auto_fetch",
+    "auth_status",
+    "auth_request",
     "browser_open",
     "browser_save_state",
     "browser_load_state",
@@ -718,7 +721,7 @@ fn check_tool_catalog<C: Tools>(client: &mut C) {
     let mut expected: Vec<String> = TOOL_NAMES.iter().map(|name| (*name).to_owned()).collect();
     reported.sort();
     expected.sort();
-    assert_eq!(reported, expected, "tools/list must expose 16 tools");
+    assert_eq!(reported, expected, "tools/list must expose 19 tools");
 }
 
 fn exercise_http_and_session_tools<C: Tools>(client: &mut C, origin: &Origin) {

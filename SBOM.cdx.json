@@ -4653,8 +4653,8 @@
   {
    "type": "library",
    "name": "serde",
-   "version": "1.0.229",
-   "purl": "pkg:cargo/serde@1.0.229",
+   "version": "1.0.230",
+   "purl": "pkg:cargo/serde@1.0.230",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4670,8 +4670,8 @@
   {
    "type": "library",
    "name": "serde_core",
-   "version": "1.0.229",
-   "purl": "pkg:cargo/serde_core@1.0.229",
+   "version": "1.0.230",
+   "purl": "pkg:cargo/serde_core@1.0.230",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
@@ -4687,8 +4687,8 @@
   {
    "type": "library",
    "name": "serde_derive",
-   "version": "1.0.229",
-   "purl": "pkg:cargo/serde_derive@1.0.229",
+   "version": "1.0.230",
+   "purl": "pkg:cargo/serde_derive@1.0.230",
    "licenses": [
     {
      "expression": "MIT OR Apache-2.0"
