@@ -1095,6 +1095,77 @@ fn excerpt_long_matched_block(text: &str, weighted_terms: &[(String, f64)]) -> S
     out
 }
 
+fn is_boilerplate_section_heading(heading: Option<&str>) -> bool {
+    let Some(raw) = heading else {
+        return false;
+    };
+    let lower = raw.trim_start_matches('#').trim().to_ascii_lowercase();
+    let stripped = lower
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ' ' | '-' | ':'));
+    matches!(
+        stripped,
+        "references"
+            | "external links"
+            | "see also"
+            | "bibliography"
+            | "further reading"
+            | "footnotes"
+            | "notes"
+            | "citations"
+            | "iana considerations"
+            | "new registries"
+            | "acknowledgments"
+            | "acknowledgements"
+            | "contributors"
+            | "authors' addresses"
+            | "author's address"
+            | "table of contents"
+            | "changelog"
+            | "release notes"
+    ) || stripped.starts_with("references ")
+        || stripped.starts_with("iana ")
+        || stripped.contains("new registries")
+        || stripped.contains("external links")
+}
+
+fn is_lead_or_summary_heading(heading: Option<&str>) -> bool {
+    let Some(raw) = heading else {
+        return true;
+    };
+    let lower = raw.trim_start_matches('#').trim().to_ascii_lowercase();
+    let stripped = lower
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ' ' | '-' | ':'));
+    matches!(
+        stripped,
+        "abstract"
+            | "summary"
+            | "overview"
+            | "introduction"
+            | "about"
+            | "motivation"
+            | "highlights"
+    ) || stripped.starts_with("about ")
+        || stripped.starts_with("introduction ")
+        || stripped.starts_with("overview ")
+}
+
+fn block_structural_multiplier(block: &MarkdownBlock) -> f64 {
+    let section_mult = if is_boilerplate_section_heading(block.heading.as_deref()) {
+        0.25
+    } else if is_lead_or_summary_heading(block.heading.as_deref()) {
+        1.3
+    } else {
+        1.0
+    };
+    let trimmed = block.text.trim_start();
+    let code_mult = if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        0.55
+    } else {
+        1.0
+    };
+    section_mult * code_mult
+}
+
 pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResult {
     let trimmed_query = query.trim().to_owned();
     let terms = parse_query_terms(&trimmed_query);
@@ -1159,6 +1230,7 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
     struct ScoredBlock<'a> {
         block: &'a MarkdownBlock,
         combined_distinct: usize,
+        low_priority: bool,
         score: usize,
     }
 
@@ -1191,13 +1263,20 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
         }
 
         if body_distinct > 0 || (heading_distinct > 0 && block.is_first_in_section) {
-            if combined_distinct == terms.len() {
+            let trimmed_block = block.text.trim_start();
+            let is_code_fence =
+                trimmed_block.starts_with("```") || trimmed_block.starts_with("~~~");
+            let low_priority =
+                is_boilerplate_section_heading(block.heading.as_deref()) || is_code_fence;
+            if combined_distinct == terms.len() && !low_priority {
                 weighted_score += 2.5;
             }
+            weighted_score *= block_structural_multiplier(block);
             let score = (weighted_score * 100.0).round() as usize;
             matched.push(ScoredBlock {
                 block,
                 combined_distinct,
+                low_priority,
                 score,
             });
         }
@@ -1224,20 +1303,19 @@ pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResul
     });
 
     let max_score = matched.first().map(|m| m.score).unwrap_or(0);
-    let max_distinct = matched
+    let has_primary_all_terms = matched
         .iter()
-        .map(|m| m.combined_distinct)
-        .max()
-        .unwrap_or(0);
+        .any(|m| !m.low_priority && m.combined_distinct == terms.len());
     let min_keep_score = (max_score * 55) / 100;
 
-    // If any block matched ALL query terms, keep only all-term matches so
-    // exact multi-term hits are never diluted by single-term noise. Otherwise
-    // keep passages within the top weighted IDF band (at least 3 if available).
-    let mut selected: Vec<ScoredBlock<'_>> = if terms.len() > 1 && max_distinct == terms.len() {
+    // If any non-boilerplate block matched ALL query terms, keep only
+    // non-boilerplate all-term matches so exact prose hits are never diluted
+    // by References/IANA registries or single-term noise. Otherwise keep
+    // passages within the top weighted IDF band (at least 3 if available).
+    let mut selected: Vec<ScoredBlock<'_>> = if terms.len() > 1 && has_primary_all_terms {
         matched
             .iter()
-            .filter(|m| m.combined_distinct == terms.len())
+            .filter(|m| !m.low_priority && m.combined_distinct == terms.len())
             .cloned()
             .collect()
     } else if terms.len() > 1 && max_score > 0 {
@@ -1551,6 +1629,71 @@ The `hyper-util` companion crate holds legacy Client utilities.
             res.markdown.find("## Companion").unwrap()
                 < res.markdown.find("## Intro").unwrap_or(usize::MAX),
             "rare identifier hyper-util should rank first:\n{}",
+            res.markdown
+        );
+    }
+
+    #[test]
+    fn query_downweights_references_and_code_fences_in_favor_of_prose() {
+        let md = "# HTTP/3
+
+HTTP/3 is the third major version of HTTP and runs over QUIC on top of UDP.
+
+## Server example
+
+```bash
+$ echo hello | openssl s_client -connect localhost:8443 # HTTP/3 QUIC UDP RFC
+```
+
+## References
+
+1. RFC 9114 HTTP/3 over QUIC UDP specification.
+2. RFC 9000 QUIC UDP transport protocol.
+";
+        let res = filter_markdown_by_query(md, "HTTP/3 QUIC UDP RFC");
+        assert!(res.shown_matches >= 1);
+        let first_block = res
+            .markdown
+            .split(
+                "
+
+",
+            )
+            .next()
+            .unwrap_or("");
+        assert!(
+            res.markdown.starts_with("# HTTP/3")
+                || first_block.contains("runs over QUIC on top of UDP"),
+            "lead prose should outrank References and code fence, got:
+{}",
+            res.markdown
+        );
+    }
+
+    #[test]
+    fn query_boosts_abstract_over_iana_registries() {
+        let md = "# RFC 9114
+
+## Abstract
+
+This document defines Hypertext Transfer Protocol Version 3 (HTTP/3) over QUIC.
+
+## 11.2. New Registries
+
+New registries are collected under the Hypertext Transfer Protocol Version 3 (HTTP/3) heading.
+";
+        let res = filter_markdown_by_query(md, "Hypertext Transfer Protocol Version 3 HTTP/3");
+        assert!(res.shown_matches >= 1);
+        assert!(
+            res.markdown.contains("## Abstract"),
+            "Abstract should beat 11.2. New Registries, got:
+{}",
+            res.markdown
+        );
+        assert!(
+            !res.markdown.contains("New Registries"),
+            "boilerplate New Registries should be excluded when Abstract matches all terms, got:
+{}",
             res.markdown
         );
     }
