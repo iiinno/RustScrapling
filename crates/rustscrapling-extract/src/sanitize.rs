@@ -1048,7 +1048,60 @@ fn is_permalink_anchor_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> boo
         }
     }
     let trimmed = text.trim();
-    matches!(trimmed, "¶" | "§" | "#" | "↑" | "↩" | "↩︎" | "🔗" | "⚓")
+    if matches!(trimmed, "¶" | "§" | "#" | "↑" | "↩" | "↩︎" | "🔗" | "⚓") {
+        return true;
+    }
+    // Wikipedia / doc inline citation markers like `[1]`, `[14]` pointing to `#cite_note-...`
+    let href_lower = href_trimmed.to_ascii_lowercase();
+    (href_lower.contains("#cite_note")
+        || href_lower.contains("#fn")
+        || href_lower.contains("#footnote"))
+        && trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && trimmed.len() <= 8
+        && trimmed[1..trimmed.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+}
+
+/// True when an `<a>` inside an `<h1>`..`<h6>` heading is a self-anchor link
+/// pointing to a fragment on the current page (e.g. mdBook/GitHub/RFC heading
+/// permalinks). Unwrapping it keeps clean `# Heading` text without 80+ chars
+/// of redundant URL noise per heading.
+fn is_heading_self_anchor_link(dom: &Dom, id: NodeId, base_url: Option<&Url>) -> bool {
+    let Some(href) = dom.attr(id, "href") else {
+        return false;
+    };
+    let href_trimmed = href.trim();
+    let is_same_page_frag = if href_trimmed.starts_with('#') {
+        true
+    } else if let Some(base) = base_url {
+        Url::parse(href_trimmed)
+            .or_else(|_| base.join(href_trimmed))
+            .is_ok_and(|resolved| {
+                resolved.fragment().is_some()
+                    && resolved.scheme() == base.scheme()
+                    && resolved.host_str() == base.host_str()
+                    && resolved.path() == base.path()
+            })
+    } else {
+        false
+    };
+    if !is_same_page_frag {
+        return false;
+    }
+    let mut cur = dom.node(id).parent;
+    for _ in 0..3 {
+        let Some(parent_id) = cur else { break };
+        let parent = dom.node(parent_id);
+        if parent.kind == NodeKind::Element
+            && matches!(parent.tag.as_ref(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        {
+            return true;
+        }
+        cur = parent.parent;
+    }
+    false
 }
 
 /// Extract a clean language token (e.g. `language-rust` -> `rust`) from `<pre>`
@@ -1273,7 +1326,9 @@ pub(crate) fn sanitized_html(
                         | "var"
                 );
                 let is_void = matches!(tag, "br" | "hr" | "img");
-                let emit_tag = allowed && (depth < MAX_HTML_NESTING_DEPTH || is_void);
+                let emit_tag = allowed
+                    && (depth < MAX_HTML_NESTING_DEPTH || is_void)
+                    && !(tag == "a" && is_heading_self_anchor_link(dom, cur, base_url));
                 if emit_tag {
                     output.push('<');
                     output.push_str(tag);
@@ -1344,6 +1399,50 @@ mod markdown_cleanup_tests {
             !page.markdown.contains("function MyButton() {  \n"),
             "code block must not insert trailing double spaces:\n{}",
             page.markdown
+        );
+    }
+
+    #[test]
+    fn heading_self_anchor_links_and_cite_notes_are_cleaned() {
+        let html = r##"<html><body><main>
+            <h1><a class="header" href="#rpit-lifetime-capture-rules">RPIT lifetime capture rules</a></h1>
+            <h2><a class="header" href="https://doc.rust-lang.org/edition-guide/rust-2024/rpit.html#summary">Summary</a></h2>
+            <p>HTTP/3 uses QUIC<sup><a href="#cite_note-rfc9000-3">[3]</a></sup> over UDP.</p>
+            <h3><a href="https://example.com/external">External Heading Link</a></h3>
+        </main></body></html>"##;
+        let out = crate::extract(
+            html,
+            crate::ExtractOptions {
+                page_url: Some("https://doc.rust-lang.org/edition-guide/rust-2024/rpit.html"),
+                ..Default::default()
+            },
+        )
+        .expect("extract");
+        let md = &out.markdown;
+        assert!(
+            md.contains("# RPIT lifetime capture rules"),
+            "h1 unwrapped:
+{md}"
+        );
+        assert!(
+            md.contains("## Summary"),
+            "h2 unwrapped:
+{md}"
+        );
+        assert!(
+            !md.contains("#rpit-lifetime-capture-rules"),
+            "self-anchor URL leaked:
+{md}"
+        );
+        assert!(
+            !md.contains("#cite_note-rfc9000-3"),
+            "cite_note URL leaked:
+{md}"
+        );
+        assert!(
+            md.contains("https://example.com/external"),
+            "external heading link lost:
+{md}"
         );
     }
 
