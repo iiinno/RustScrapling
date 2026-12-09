@@ -209,6 +209,7 @@ fn skills_compact_is_shorter_than_full_and_supports_print_alias() {
     );
     assert!(compact_text.contains("rscr"));
     assert!(compact_text.contains("--md"));
+    assert!(compact_text.contains("--query"));
     assert!(compact_text.contains("-o FILE"));
     assert!(compact_text.contains("--help-json"));
 

@@ -189,6 +189,7 @@ Start here:
   rscr auto <URL> --md -o page.md              # save large page/table + receipt (lines & preview)
   rscr auto <URL> --outline --md               # compact heading TOC (id, ~tok)
   rscr auto <URL> --section <id1,id2> --md     # fetch 1+ sections (comma-separated)
+  rscr auto <URL> --query \"<terms>\" --md       # matching passages + headings in 1 turn
   rscr get <URL> --fields url,status,markdown  # compact JSON (no html/text dup)
   printf '%s\\n' U1 U2 | rscr auto --stdin --md # compact batch NDJSON (dedup + error body_excerpt)
 
@@ -214,7 +215,7 @@ Options:
 {options}
 AI agent defaults:
   JSON stdout (`schema_version: 1`); stderr JSON errors include `body_excerpt` on 4xx/5xx.
-  Flags: `--md`, `--format json|md|text|html`, `--outline`, `--section Q`, `--fields K`, `--max-chars N`, `-o FILE`, `--wrap-untrusted`, `--stdin`.
+  Flags: `--md`, `--format json|md|text|html`, `--outline`, `--section Q`, `--query Q`, `--fields K`, `--max-chars N`, `-o FILE`, `--wrap-untrusted`, `--stdin`.
   Exits: 0 ok | 1 other | 2 args | 3 retry | 4 blocked | 5 auth | 6 empty. Guide: `rscr skills get --compact`.
 ";
 
