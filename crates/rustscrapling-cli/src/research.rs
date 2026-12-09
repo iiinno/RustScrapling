@@ -941,12 +941,14 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             engine: None,
             attempts: Vec::new(),
         };
+        let mut search_hits: Vec<SearchHit> = Vec::new();
+        let search_limit = args.max_urls.saturating_add(6);
 
         if let Some(cmd) = &provider_cmd {
             let provider = CommandSearchProvider {
                 cmd_template: cmd.clone(),
             };
-            let hits = provider.search(&args.query, args.max_urls)?;
+            let hits = provider.search(&args.query, search_limit)?;
             search_meta.engine = Some("provider_cmd".to_string());
             search_meta.attempts.push(SearchAttempt {
                 engine: "provider_cmd".to_string(),
@@ -955,7 +957,8 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 hits: hits.len(),
                 reason: None,
             });
-            candidate_urls.extend(hits.into_iter().map(|h| h.url));
+            candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+            search_hits.extend(hits);
         }
 
         let mut options = HttpOptions {
@@ -985,7 +988,7 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 ));
             }
             let raw = String::from_utf8_lossy(&resp.body);
-            let hits = parse_provider_json(&raw, args.max_urls)?;
+            let hits = parse_provider_json(&raw, search_limit)?;
             search_meta.engine = Some("provider_url".to_string());
             search_meta.attempts.push(SearchAttempt {
                 engine: "provider_url".to_string(),
@@ -994,7 +997,8 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 hits: hits.len(),
                 reason: None,
             });
-            candidate_urls.extend(hits.into_iter().map(|h| h.url));
+            candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+            search_hits.extend(hits);
         }
 
         // Priority: external providers (--provider-url / RUSTXNG_ENDPOINT / --provider-cmd)
@@ -1009,14 +1013,15 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                     &specs,
                     &args.query,
                     args.language.as_deref(),
-                    args.max_urls,
+                    search_limit,
                 )
                 .await
                 {
                     Ok(res) => {
                         search_meta.engine = Some(res.engine.as_str().to_string());
                         search_meta.attempts = res.attempts;
-                        candidate_urls.extend(res.hits.into_iter().map(|h| h.url));
+                        candidate_urls.extend(res.hits.iter().map(|h| h.url.clone()));
+                        search_hits.extend(res.hits);
                     }
                     Err(err) => {
                         search_meta.attempts = err.attempts.clone();
@@ -1040,6 +1045,7 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         }
 
         let urls = deduplicate_urls(candidate_urls, args.max_urls);
+        let fetched_url_set: HashSet<String> = urls.iter().map(|u| canonicalize_url(u)).collect();
         let total_urls = urls.len();
         if urls.is_empty() {
             return Err("no URLs from search provider or --url; specify --provider-url (or RUSTXNG_ENDPOINT), --provider-cmd, or --url".into());
@@ -1168,6 +1174,37 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                             break;
                         }
                         return Err(format!("writing stdout: {err}"));
+                    }
+                }
+            }
+        }
+        if args.format == ResearchFormat::Md && emitted > 0 && !search_hits.is_empty() {
+            let mut extra_seen = HashSet::new();
+            let extra_hits: Vec<&SearchHit> = search_hits
+                .iter()
+                .filter(|h| {
+                    let canon = canonicalize_url(&h.url);
+                    !fetched_url_set.contains(&canon) && extra_seen.insert(canon)
+                })
+                .take(5)
+                .collect();
+            if !extra_hits.is_empty() {
+                let within_cap = args
+                    .max_chars
+                    .map(|cap| total_emitted_chars + 120 < cap)
+                    .unwrap_or(true);
+                if within_cap {
+                    let _ = writeln!(stdout, "## More search hits (not fetched)");
+                    for hit in extra_hits {
+                        let title = hit.title.trim();
+                        let label = if title.is_empty() {
+                            hit.url.as_str()
+                        } else {
+                            title
+                        };
+                        if writeln!(stdout, "- [{label}]({})", hit.url).is_err() {
+                            break;
+                        }
                     }
                 }
             }

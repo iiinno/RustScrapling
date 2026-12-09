@@ -270,6 +270,9 @@ impl ProvenanceDocument {
             .blocks
             .iter()
             .any(|b| !crate::rank::looks_like_citation(&b.text));
+        let has_long_prose = self.blocks.iter().any(|b| {
+            b.text.trim().chars().count() >= 60 && !crate::rank::looks_like_citation(&b.text)
+        });
         let mut body_chars = 0usize;
         let mut emitted_blocks = 0usize;
         let mut truncated = false;
@@ -287,7 +290,16 @@ impl ProvenanceDocument {
             if has_prose && crate::rank::looks_like_citation(text) {
                 continue;
             }
+            // Skip stray nav/link-stub fragments (e.g. "Health effects of tea") when
+            // substantive prose exists on the page.
             let block_chars = text.chars().count();
+            if has_long_prose
+                && block_chars < 40
+                && !text.ends_with(['.', '!', '?', '。', '！', '？'])
+                && !text.chars().any(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
             if max_chars > 0 && emitted_blocks > 0 && body_chars + block_chars > max_chars {
                 truncated = true;
                 break;
@@ -308,7 +320,11 @@ impl ProvenanceDocument {
             emitted_blocks += 1;
         }
         if truncated {
-            let _ = writeln!(out, "[... truncated to per-source budget]\n");
+            let _ = writeln!(
+                out,
+                "[... truncated; drill down: rscr auto \"{}\" --query \"<terms>\" --md]\n",
+                self.source_url
+            );
         }
         out
     }

@@ -256,14 +256,12 @@ pub fn render_skill_md(compact: bool) -> String {
     let ver = env!("CARGO_PKG_VERSION");
     if compact {
         return format!(
-            "# RustScrapling (`rscr`) v{ver}\n\
-Fetch: `rscr auto <URL> --md` (HTTP->browser fallback; avoid `fetch` unless JS required).\n\
-Content+links (1 fetch): `rscr auto <URL> --fields url,markdown,links --max-chars 3000` (or `url,links`; never guess 404s).\n\
-Long pages/RFCs: `--query \"<terms>\" --md` (matching passages+headings in 1 turn) or `--outline --md` -> `--section <id1,id2> --md`.\n\
-Large tables: `-o FILE` (saves file + compact JSON receipt with `lines` & `preview`).\n\
-Batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (batch follow-ups instead of single-URL loops; also `--outline`/`--section`).\n\
-Research: `rscr research \"<query>\" --provider-url <URL> --max-urls N --md` (search+fetch+dedup+cited Markdown; uses `$RUSTXNG_ENDPOINT`).\n\
-Flags: `--md`, `--query Q`, `--fields url,status,markdown,links`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr <cmd> --help-json`."
+            "# RustScrapling (`rscr`) v{ver} — Research-First Web CLI\n\
+1. Research a topic (preferred): `rscr research \"<query>\" --provider-url <URL> --max-urls 6 --md` (searches, fetches in parallel, deduplicates, ranks passages, prints cited Markdown + extra hits; uses `$RUSTXNG_ENDPOINT`). Run 2-3 focused queries instead of manual search-JSON loops.\n\
+2. Batch drill-down (1 turn): `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (never re-fetch the same URL with `| grep`).\n\
+3. Long pages/specs: `rscr auto <URL> --query \"<2-4 terms>\" --md` or `--outline --md` -> `--section <slug1,slug2> --md`.\n\
+4. Links / Search URL: `--fields url,markdown,links --max-chars 3000`; direct RustXNG/SearXNG URL with `--md --max-chars 2000` formats as numbered Markdown links (no Python parsing).\n\
+5. Tables: `-o FILE` (saves file + compact receipt). Flags: `--md`, `--query Q`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr <cmd> --help-json`."
         );
     }
 
@@ -272,12 +270,18 @@ Flags: `--md`, `--query Q`, `--fields url,status,markdown,links`, `--max-chars N
 name: rustscrapling\n\
 version: {ver}\n\
 aliases: [rscr]\n\
-description: High-performance Rust web acquisition, provenance extraction, adaptive relocation, and AI research CLI.\n\
+description: Research-first Rust web acquisition, provenance extraction, adaptive relocation, and AI research CLI.\n\
 ---\n\
 \n\
 # RustScrapling CLI (v{ver})\n\
 \n\
-Both `rustscrapling` and the short alias `rscr` behave identically. **When in doubt, start with `auto` (or pass a URL directly).**\n\
+Both `rustscrapling` and the short alias `rscr` behave identically.\n\
+\n\
+## Research-First AI Workflow\n\
+1. **Topic research (preferred)**: `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --md` — searches, fetches in parallel, deduplicates, ranks relevant passages, and prints cited Markdown plus additional un-fetched hits in one command (also reads `$RUSTXNG_ENDPOINT`). Run 2-3 focused queries instead of manually fetching and parsing search JSON.\n\
+2. **Batch drill-down**: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` — fetch and filter multiple URLs in one turn instead of single-URL loops or `| grep` re-fetches.\n\
+3. **Structured navigation**: `rscr auto <URL> --query \"<2-4 terms>\" --md` for focused passages, or `--outline --md` followed by `--section <slug1,slug2> --md` for long docs/RFCs.\n\
+4. **Search JSON & link discovery**: `rscr auto <SEARCH_URL> --md --max-chars 2000` auto-formats RustXNG/SearXNG JSON as numbered Markdown links; `--fields url,markdown,links --max-chars 3000` returns content + links in one fetch.\n\
 \n\
 ## Core Acquisition & Shorthands\n\
 - `rscr <URL> --md` (shorthand for `rustscrapling auto <URL> --format md`)\n\
@@ -288,6 +292,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically. **When in do
 - `rscr md <HTML_FILE|URL> --md` (strips invisible prompt-injection text automatically)\n\
 \n\
 ## Crawl, Provenance & Research\n\
+- `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --max-chars-per-url 1200 --md`\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n\
 - `rscr crawl <spec.toml> -o pages.jsonl --warc <out.warc.gz>`\n\
 - `rscr replay <file.warc.gz> --format md|jsonl`\n\
@@ -302,7 +307,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically. **When in do
 - `rscr learning export|import|stats`\n\
 - `rscr vault set|list|delete` and `rscr plugin list|run`\n\
 - `rscr mcp` (16 upstream-compatible tools over stdio or `--http`)\n\
-- `rscr --help-json` (machine-readable schema for all commands, exit codes & error kinds)\n\
+- `rscr <cmd> --help-json` (pretty-printed machine-readable schema, exit codes & error kinds)\n\
 - `rscr skills get --compact` (minimal low-token prompt version)\n\
 \n\
 ## Structured Errors & Exit Codes\n\
