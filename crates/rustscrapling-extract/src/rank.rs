@@ -81,6 +81,7 @@ pub(crate) fn looks_like_citation(text: &str) -> bool {
         || lower.contains("isbn ")
         || lower.contains("archived from the original")
         || lower.contains("retrieved on ")
+        || lower.contains(". retrieved ")
     {
         return true;
     }

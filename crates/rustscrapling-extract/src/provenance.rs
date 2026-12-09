@@ -300,23 +300,36 @@ impl ProvenanceDocument {
             {
                 continue;
             }
-            if max_chars > 0 && emitted_blocks > 0 && body_chars + block_chars > max_chars {
+            // Token-aware budget: non-ASCII/CJK characters carry ~2x token density
+            // compared to ASCII Latin characters, so weight them 2:1 to keep
+            // per-source token cost uniform across English and Japanese/CJK pages.
+            let block_units: usize = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            if max_chars > 0 && emitted_blocks > 0 && body_chars + block_units > max_chars {
                 truncated = true;
                 break;
             }
-            if max_chars > 0 && emitted_blocks == 0 && block_chars > max_chars {
-                let clipped: String = text.chars().take(max_chars).collect();
-                let clipped = clipped
-                    .rfind(char::is_whitespace)
+            if max_chars > 0 && emitted_blocks == 0 && block_units > max_chars {
+                let mut used = 0usize;
+                let mut clipped = String::new();
+                for c in text.chars() {
+                    let w = if c.is_ascii() { 1 } else { 2 };
+                    if used + w > max_chars {
+                        break;
+                    }
+                    clipped.push(c);
+                    used += w;
+                }
+                let cut = clipped
+                    .rfind(|c: char| c.is_whitespace() || matches!(c, '。' | '、' | '.'))
                     .filter(|&i| i * 2 >= clipped.len())
                     .map(|i| &clipped[..i])
                     .unwrap_or(&clipped);
-                let _ = writeln!(out, "{clipped}...\n");
+                let _ = writeln!(out, "{cut}...\n");
                 truncated = true;
                 break;
             }
             let _ = writeln!(out, "{text}\n");
-            body_chars += block_chars + 2;
+            body_chars += block_units + 2;
             emitted_blocks += 1;
         }
         if truncated {

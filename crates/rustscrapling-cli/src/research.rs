@@ -813,6 +813,54 @@ pub fn deduplicate_urls(urls: impl IntoIterator<Item = String>, limit: usize) ->
     out
 }
 
+/// Deduplicate URLs while preferring domain diversity (at most `max_per_host`
+/// URLs per host in the primary pass, backfilling from overflow if fewer than
+/// `limit` unique URLs were selected).
+pub fn select_diverse_urls(
+    urls: impl IntoIterator<Item = String>,
+    limit: usize,
+    max_per_host: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut host_counts = std::collections::HashMap::<String, usize>::new();
+    let mut primary = Vec::new();
+    let mut overflow = Vec::new();
+    for u in urls {
+        let trimmed = u.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = canonicalize_url(trimmed);
+        if !seen.insert(key) {
+            continue;
+        }
+        let host = Url::parse(trimmed)
+            .ok()
+            .and_then(|p| p.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let count = host_counts.entry(host).or_insert(0);
+        if max_per_host == 0 || *count < max_per_host {
+            *count += 1;
+            primary.push(trimmed.to_string());
+            if primary.len() >= limit {
+                return primary;
+            }
+        } else {
+            overflow.push(trimmed.to_string());
+        }
+    }
+    for u in overflow {
+        if primary.len() >= limit {
+            break;
+        }
+        primary.push(u);
+    }
+    primary
+}
+
 pub fn build_search_endpoint_url(
     endpoint: &str,
     query: &str,
@@ -1044,7 +1092,11 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             }
         }
 
-        let urls = deduplicate_urls(candidate_urls, args.max_urls);
+        let urls = if search_hits.is_empty() {
+            deduplicate_urls(candidate_urls, args.max_urls)
+        } else {
+            select_diverse_urls(candidate_urls, args.max_urls, 2)
+        };
         let fetched_url_set: HashSet<String> = urls.iter().map(|u| canonicalize_url(u)).collect();
         let total_urls = urls.len();
         if urls.is_empty() {
@@ -1253,6 +1305,27 @@ mod tests {
         assert_eq!(
             canonicalize_url("https://example.com/a?id=1&fbclid=xyz"),
             "https://example.com/a?id=1"
+        );
+    }
+
+    #[test]
+    fn select_diverse_urls_limits_single_host_before_backfill() {
+        let urls = vec![
+            "https://en.wikipedia.org/wiki/A".to_string(),
+            "https://en.wikipedia.org/wiki/B".to_string(),
+            "https://en.wikipedia.org/wiki/C".to_string(),
+            "https://www.fda.gov/caffeine".to_string(),
+            "https://www.mayoclinic.org/coffee".to_string(),
+        ];
+        let picked = select_diverse_urls(urls, 4, 2);
+        assert_eq!(
+            picked,
+            vec![
+                "https://en.wikipedia.org/wiki/A",
+                "https://en.wikipedia.org/wiki/B",
+                "https://www.fda.gov/caffeine",
+                "https://www.mayoclinic.org/coffee",
+            ]
         );
     }
 
