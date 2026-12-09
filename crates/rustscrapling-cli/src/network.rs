@@ -1168,7 +1168,54 @@ fn inject_page_links(document: &mut Value, raw_body: &[u8]) {
             }
         }
     }
-    document["links"] = json!(links);
+    // Capture embedded TOC iframes (e.g. mdBook `<iframe src="../toc.html">`)
+    let mut iframe_rest = html.as_ref();
+    while let Some(pos) = iframe_rest.find("<iframe") {
+        iframe_rest = &iframe_rest[pos + 7..];
+        let Some(tag_end) = iframe_rest.find('>') else {
+            break;
+        };
+        let tag_attrs = &iframe_rest[..tag_end];
+        iframe_rest = &iframe_rest[tag_end + 1..];
+        if let Some(src_pos) = tag_attrs.find("src=") {
+            let after = &tag_attrs[src_pos + 4..];
+            let quote = match after.bytes().next() {
+                Some(b'"') => '"',
+                Some(b'\'') => '\'',
+                _ => continue,
+            };
+            let after = &after[1..];
+            if let Some(end) = after.find(quote) {
+                let raw_src = after[..end].trim();
+                if let Some(resolved) = base_url
+                    .as_ref()
+                    .and_then(|b| b.join(raw_src).ok())
+                    .or_else(|| url::Url::parse(raw_src).ok())
+                {
+                    if matches!(resolved.scheme(), "http" | "https") {
+                        let s = resolved.to_string();
+                        if seen.insert(s.clone()) && links.len() < 250 {
+                            links.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Keep same-origin content/TOC links ahead of print/edit utility URLs so
+    // `--max-chars` trimming preserves the most actionable navigation links.
+    let mut primary = Vec::with_capacity(links.len());
+    let mut utility = Vec::new();
+    for link in links {
+        let lower = link.to_ascii_lowercase();
+        if lower.ends_with("/print.html") || lower.contains("/edit/") {
+            utility.push(link);
+        } else {
+            primary.push(link);
+        }
+    }
+    primary.extend(utility);
+    document["links"] = json!(primary);
 }
 
 fn emit_output(
@@ -1260,6 +1307,7 @@ fn emit_output(
                     .map(|field| {
                         document
                             .pointer(&format!("/content/{field}"))
+                            .or_else(|| document.get(*field))
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned()
@@ -1274,6 +1322,11 @@ fn emit_output(
                         .unwrap_or(0)
                         .max(
                             doc.get("outline")
+                                .map(|v| v.to_string().chars().count())
+                                .unwrap_or(0),
+                        )
+                        .max(
+                            doc.get("links")
                                 .map(|v| v.to_string().chars().count())
                                 .unwrap_or(0),
                         );
@@ -1340,15 +1393,23 @@ fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
                 );
             }
         }
+    } else if let Some(root_obj) = document.as_object_mut() {
+        for (field, content) in ["text", "markdown", "html"].iter().zip(contents) {
+            if root_obj.get(*field).is_some_and(Value::is_string) {
+                root_obj.insert(
+                    (*field).to_owned(),
+                    Value::String(content.chars().take(limit).collect()),
+                );
+            }
+        }
     }
-    // `paragraphs` and `headings` can be far larger than the content itself
-    // (a PDF yields one paragraph per line; news/portal pages carry dozens of
-    // long headlines), so both get the same budget: the leading records whose
-    // serialized size adds up to at most `limit` chars. The caller always
-    // passes the untrimmed document, so this only ever shortens the arrays.
+    // `paragraphs`, `headings`, `outline`, and `links` can be far larger than
+    // the content itself, so each gets the same budget: the leading records
+    // whose serialized size adds up to at most `limit` chars.
     truncate_json_array(document, "paragraphs", limit);
     truncate_json_array(document, "headings", limit);
     truncate_json_array(document, "outline", limit);
+    truncate_json_array(document, "links", limit);
 }
 
 fn truncate_json_array(document: &mut Value, key: &str, limit: usize) {

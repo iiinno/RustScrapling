@@ -431,6 +431,18 @@ fn extract_error_object(raw: String) -> Value {
     })
 }
 
+fn compact_batch_error(mut err: Value, request_url: &str, format: OutputFormat) -> Value {
+    if matches!(format, OutputFormat::Md | OutputFormat::Text) {
+        if let Some(obj) = err.as_object_mut() {
+            obj.remove("attempts");
+            if obj.get("final_url").and_then(Value::as_str) == Some(request_url) {
+                obj.remove("final_url");
+            }
+        }
+    }
+    err
+}
+
 /// Dispatch `get` or `auto` for single-URL, batch (`--stdin` / multi-URL), and `--explain`.
 pub fn dispatch_get_or_auto(
     mode: BatchMode,
@@ -568,7 +580,7 @@ fn run_batch(
                             "index": index,
                             "url": url,
                             "ok": false,
-                            "error": extract_error_object(err),
+                            "error": compact_batch_error(extract_error_object(err), &url, options.format),
                         })
                     }
                 };
