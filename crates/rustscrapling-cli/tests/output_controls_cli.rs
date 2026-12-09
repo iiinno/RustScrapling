@@ -697,3 +697,123 @@ fn multi_section_and_fields_markdown_alias_reduce_payload_duplication() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rfc_section_matching_and_query_passage_filtering_work_single_and_batch() {
+    use std::process::Stdio;
+
+    let rfc_html = r#"<!doctype html>
+<html>
+<head><title>RFC 9114: HTTP/3</title></head>
+<body>
+<main><article>
+  <h1>RFC 9114: HTTP/3</h1>
+  <h2>1. Introduction</h2>
+  <p>HTTP/3 is the third major version of HTTP over QUIC.</p>
+  <p>HTTP/3 frames are sent on QUIC streams.</p>
+  <h2>3. Connection Setup</h2>
+  <p>Clients establish a QUIC connection first.</p>
+  <h3>3.10. Future Extensions</h3>
+  <p>RESERVED-EXTENSION-TOKEN future extension notes.</p>
+  <h3>3.1. Discovering an HTTP/3 Endpoint</h3>
+  <p>ALT-SVC-DISCOVERY-TOKEN servers advertise HTTP/3 via the Alt-Svc header with h3 ALPN.</p>
+  <p>HTTPS DNS records also advertise HTTP/3 endpoints.</p>
+  <h3>13.1. Appendix Notes</h3>
+  <p>APPENDIX-TOKEN unrelated appendix details.</p>
+</article></main>
+</body>
+</html>"#;
+    let (dir, page) = write_temp_html("rfc-query", rfc_html);
+
+    // 1. RFC numeric `--section` queries (`section-3.1`, `3.1`, `3-1`, fuzzy) match 3.1, not 3.10 or 13.1.
+    for selector in ["section-3.1", "3.1", "3-1", "discovering http3 endpoint"] {
+        let out = bin_cmd()
+            .args(["md", page.to_str().unwrap(), "--section", selector, "--md"])
+            .output()
+            .expect("run rfc --section");
+        let md = assert_ok(&out, &format!("rfc --section {selector}"));
+        assert!(
+            md.contains("ALT-SVC-DISCOVERY-TOKEN"),
+            "selector '{selector}' missed 3.1: {md}"
+        );
+        assert!(
+            !md.contains("RESERVED-EXTENSION-TOKEN"),
+            "selector '{selector}' leaked 3.10: {md}"
+        );
+        assert!(
+            !md.contains("APPENDIX-TOKEN"),
+            "selector '{selector}' leaked 13.1: {md}"
+        );
+    }
+
+    // 2. Single-page `--query "<terms>" --md` extracts only matching passages + heading context.
+    let q_out = bin_cmd()
+        .args([
+            "md",
+            page.to_str().unwrap(),
+            "--query",
+            "Alt-Svc HTTP/3",
+            "--md",
+        ])
+        .output()
+        .expect("run md --query --md");
+    let q_md = assert_ok(&q_out, "md --query --md");
+    assert!(
+        q_md.contains("3.1. Discovering an HTTP/3 Endpoint"),
+        "{q_md}"
+    );
+    assert!(q_md.contains("ALT-SVC-DISCOVERY-TOKEN"), "{q_md}");
+    assert!(
+        !q_md.contains("sent on QUIC streams"),
+        "generic intro should be excluded: {q_md}"
+    );
+    assert!(!q_md.contains("APPENDIX-TOKEN"), "{q_md}");
+
+    // 3. Empty `--query` returns typed invalid_arguments error.
+    let empty_q = bin_cmd()
+        .args(["md", page.to_str().unwrap(), "--query", "   ", "--md"])
+        .output()
+        .expect("run empty --query");
+    assert!(!empty_q.status.success());
+    let err_doc: Value = serde_json::from_slice(&empty_q.stderr).expect("typed error JSON");
+    assert_eq!(err_doc["error"]["kind"], "invalid_arguments");
+
+    // 4. `--stdin` batch mode with `--query` + `--md` + `--max-chars` filters passages per URL.
+    let url = spawn_one_shot_html_server(rfc_html.to_owned());
+    let mut child = bin_cmd()
+        .args([
+            "auto",
+            "--stdin",
+            "--direct",
+            "--query",
+            "Alt-Svc HTTP/3",
+            "--md",
+            "--max-chars",
+            "1200",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn batch --query");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{url}\n").as_bytes())
+        .unwrap();
+    let batch_out = child.wait_with_output().expect("wait batch --query");
+    let batch_stdout = assert_ok(&batch_out, "batch --stdin --query --md");
+    let record: Value =
+        serde_json::from_str(batch_stdout.lines().next().expect("ndjson line")).unwrap();
+    assert_eq!(record["ok"], true);
+    assert_eq!(record["result"]["query_matches"], 1);
+    let batch_md = record["result"]["markdown"].as_str().unwrap();
+    assert!(batch_md.contains("ALT-SVC-DISCOVERY-TOKEN"), "{batch_md}");
+    assert!(
+        !batch_md.contains("sent on QUIC streams"),
+        "batch --query should filter out non-matching passages: {batch_md}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

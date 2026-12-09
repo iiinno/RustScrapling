@@ -24,8 +24,9 @@ pub use dual_path::{
 };
 pub use metadata::Metadata;
 pub use outline::{
-    estimate_tokens, extract_outline, parse_markdown_sections, select_section, slugify_heading,
-    DocumentOutline, MarkdownSection, OutlineSection, SectionSelectError,
+    estimate_tokens, extract_outline, filter_markdown_by_query, parse_markdown_sections,
+    parse_query_terms, select_section, slugify_heading, DocumentOutline, MarkdownSection,
+    OutlineSection, QueryFilterResult, SectionSelectError,
 };
 pub use pdf::{
     extract_pdf, extract_pdf_page, is_pdf, ExtractedPdf, PdfError, PdfExtractOptions, PdfMetadata,

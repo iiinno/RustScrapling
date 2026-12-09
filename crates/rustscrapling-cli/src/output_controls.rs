@@ -8,8 +8,8 @@ use std::collections::HashSet;
 
 use clap::Args;
 use rustscrapling_extract::outline::{
-    estimate_tokens, parse_markdown_sections, select_section as extract_select_section,
-    MarkdownSection, SectionSelectError,
+    estimate_tokens, filter_markdown_by_query, parse_markdown_sections,
+    select_section as extract_select_section, MarkdownSection, SectionSelectError,
 };
 use serde_json::{json, Map, Value};
 
@@ -383,7 +383,7 @@ fn filter_json_fields(
 }
 
 /// Apply active progressive output controls (`--outline`, `--section`,
-/// `--wrap-untrusted`, `--fields`) to the structured response document.
+/// `--query`, `--wrap-untrusted`, `--fields`) to the structured response document.
 ///
 /// Returns `Ok(Some(rendered))` when a non-JSON override string was rendered
 /// directly (used for `--outline` with `--format md|text|html`), or `Ok(None)`
@@ -392,11 +392,21 @@ pub fn apply(
     document: &mut Value,
     args: &OutputControlArgs,
     format: OutputFormat,
+    query: Option<&str>,
 ) -> Result<Option<String>, String> {
-    if !args.is_active() {
+    if !args.is_active() && query.is_none() {
         return Ok(None);
     }
     args.check_options(format)?;
+    if let Some(q) = query {
+        if q.trim().is_empty() {
+            return Err(typed_error(
+                "invalid_arguments",
+                "--query requires non-empty search terms",
+                "Example: --query \"Alt-Svc HTTP/3\"",
+            ));
+        }
+    }
 
     let markdown = document
         .pointer("/content/markdown")
@@ -541,6 +551,28 @@ pub fn apply(
             document["content"] = json!({
                 "markdown": combined,
                 "text": combined,
+                "html": "",
+            });
+        }
+    }
+
+    if !args.outline {
+        if let Some(raw_query) = query {
+            let current_md = document
+                .pointer("/content/markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let filtered = filter_markdown_by_query(&current_md, raw_query);
+            document["query"] = json!({
+                "query": filtered.query,
+                "terms": filtered.terms,
+                "matches": filtered.total_matches,
+                "shown": filtered.shown_matches,
+            });
+            document["content"] = json!({
+                "markdown": filtered.markdown,
+                "text": filtered.markdown,
                 "html": "",
             });
         }

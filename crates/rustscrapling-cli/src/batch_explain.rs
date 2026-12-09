@@ -161,6 +161,9 @@ fn compact_batch_result(
             if let Some(sections) = doc.get("sections") {
                 out.insert("sections".to_owned(), sections.clone());
             }
+            if let Some(matches) = doc.pointer("/query/matches") {
+                out.insert("query_matches".to_owned(), matches.clone());
+            }
             let field = if matches!(format, OutputFormat::Md) {
                 "markdown"
             } else {

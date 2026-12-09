@@ -45,7 +45,7 @@ pub struct RequestOptions {
     /// Maximum number of Unicode characters printed to stdout.
     #[arg(long)]
     pub max_chars: Option<usize>,
-    /// Rank extracted paragraphs for this research query.
+    /// Filter extracted content to matching passages (with heading context) and rank JSON paragraphs.
     #[arg(long)]
     pub query: Option<String>,
     /// Browser emulation profile, e.g. chrome_147.
@@ -427,11 +427,12 @@ pub(crate) fn fetch_request_document(
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
-    if options.output_controls.is_active() {
+    if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
             &mut document,
             &options.output_controls,
             OutputFormat::Json,
+            options.query.as_deref(),
         )?;
     }
     if matches!(options.format, OutputFormat::Md | OutputFormat::Text) {
@@ -649,11 +650,12 @@ pub(crate) fn fetch_tier_document(
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
-    if options.output_controls.is_active() {
+    if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
             &mut document,
             &options.output_controls,
             OutputFormat::Json,
+            options.query.as_deref(),
         )?;
     }
     if matches!(options.format, OutputFormat::Md | OutputFormat::Text) {
@@ -1191,8 +1193,13 @@ fn emit_output(
         );
         return Ok(());
     }
-    let formatted_override = if options.output_controls.is_active() {
-        crate::output_controls::apply(&mut document, &options.output_controls, options.format)?
+    let formatted_override = if options.output_controls.is_active() || options.query.is_some() {
+        crate::output_controls::apply(
+            &mut document,
+            &options.output_controls,
+            options.format,
+            options.query.as_deref(),
+        )?
     } else {
         None
     };

@@ -422,9 +422,56 @@ pub fn extract_outline(markdown: &str) -> DocumentOutline {
     }
 }
 
+/// Result of filtering a Markdown document to passages matching a search query.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct QueryFilterResult {
+    pub query: String,
+    pub terms: Vec<String>,
+    pub total_matches: usize,
+    pub shown_matches: usize,
+    pub total_blocks: usize,
+    pub markdown: String,
+}
+
+const MAX_QUERY_SHOWN_MATCHES: usize = 15;
+const LARGE_BLOCK_SPLIT_CHARS: usize = 1_500;
+
+fn strip_section_prefix(needle: &str) -> &str {
+    let s = needle.trim_start_matches('#').trim();
+    for prefix in [
+        "section-",
+        "section ",
+        "section.",
+        "sec-",
+        "sec ",
+        "sec.",
+        "chapter-",
+        "chapter ",
+        "appendix-",
+        "appendix ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    s
+}
+
+fn compact_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// Resolve a section by (1) 1-based numeric index, (2) exact slug `id`,
-/// (3) exact case-insensitive heading title, or (4) case-insensitive substring
-/// of title or slug `id`.
+/// (3) exact case-insensitive heading title, (4) normalized RFC/numeric slug
+/// or prefix match (e.g. `section-3.1`, `3.1`, `3-1`, `#section-3.1`),
+/// (5) case-insensitive substring of title or slug `id`, or (6) all-token
+/// fuzzy match across heading slug tokens.
 pub fn select_section<'a>(
     sections: &'a [MarkdownSection],
     query: &str,
@@ -456,11 +503,77 @@ pub fn select_section<'a>(
     if let Some(exact_title) = sections.iter().find(|s| s.title.to_lowercase() == needle) {
         return Ok(exact_title);
     }
+
+    // Normalized slug / RFC section-number prefix match (e.g. `section-3.1`,
+    // `3.1`, `3-1`, `#section-3.1` -> `3-1-discovering-an-http-3-endpoint`).
+    let stripped = strip_section_prefix(&needle);
+    let has_alnum = stripped.chars().any(char::is_alphanumeric);
+    let query_slug = if has_alnum {
+        slugify_heading(stripped)
+    } else {
+        String::new()
+    };
+    if !query_slug.is_empty() {
+        if let Some(exact_slug) = sections.iter().find(|s| s.id == query_slug) {
+            return Ok(exact_slug);
+        }
+        if stripped != needle {
+            if let Some(exact_stripped_title) =
+                sections.iter().find(|s| s.title.to_lowercase() == stripped)
+            {
+                return Ok(exact_stripped_title);
+            }
+        }
+        let slug_prefix = format!("{query_slug}-");
+        if let Some(prefix_match) = sections.iter().find(|s| s.id.starts_with(&slug_prefix)) {
+            return Ok(prefix_match);
+        }
+    }
+
+    // Literal substring match on title or slug id.
     if let Some(partial) = sections
         .iter()
         .find(|s| s.title.to_lowercase().contains(&needle) || s.id.contains(&needle))
     {
         return Ok(partial);
+    }
+    if !query_slug.is_empty() && (stripped != needle || query_slug != needle) {
+        if let Some(partial_slug) = sections
+            .iter()
+            .find(|s| s.title.to_lowercase().contains(stripped) || s.id.contains(&query_slug))
+        {
+            return Ok(partial_slug);
+        }
+    }
+
+    // All-token fuzzy match across heading slug tokens (including compact
+    // alphanumeric fallback for forms like `http3` <-> `http-3`).
+    if !query_slug.is_empty() {
+        let tokens: Vec<&str> = query_slug.split('-').filter(|t| !t.is_empty()).collect();
+        if !tokens.is_empty() {
+            let mut best: Option<(&MarkdownSection, usize)> = None;
+            for sec in sections {
+                let sec_tokens: Vec<&str> = sec.id.split('-').filter(|t| !t.is_empty()).collect();
+                let sec_compact = compact_alnum(&sec.id);
+                let all_match = tokens.iter().all(|tok| {
+                    sec_tokens.iter().any(|st| st == tok)
+                        || (tok.chars().count() >= 3
+                            && (sec_tokens
+                                .iter()
+                                .any(|st| st.starts_with(tok) || st.contains(tok))
+                                || sec_compact.contains(tok)))
+                });
+                if all_match {
+                    let extra = sec_tokens.len().saturating_sub(tokens.len());
+                    if best.is_none_or(|(_, prev_extra)| extra < prev_extra) {
+                        best = Some((sec, extra));
+                    }
+                }
+            }
+            if let Some((matched, _)) = best {
+                return Ok(matched);
+            }
+        }
     }
 
     Err(SectionSelectError::NotFound {
@@ -468,6 +581,471 @@ pub fn select_section<'a>(
         available: sections.len(),
         available_ids: available_ids(),
     })
+}
+
+/// Parse a `--query` string into deduplicated, lowercased search terms and
+/// quoted phrases (supporting `"exact phrase"`, whitespace, and comma separators).
+pub fn parse_query_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut chars = query.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() || ch == ',' || ch == ';' {
+            chars.next();
+            continue;
+        }
+        let raw = if ch == '"' || ch == '\'' {
+            let quote = ch;
+            chars.next();
+            let mut buf = String::new();
+            for c in chars.by_ref() {
+                if c == quote {
+                    break;
+                }
+                buf.push(c);
+            }
+            buf
+        } else {
+            let mut buf = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == ',' || c == ';' {
+                    break;
+                }
+                buf.push(c);
+                chars.next();
+            }
+            buf
+        };
+        let norm = raw.trim().to_lowercase();
+        if !norm.is_empty() && !terms.contains(&norm) {
+            terms.push(norm);
+        }
+    }
+    terms
+}
+
+#[derive(Clone, Debug)]
+struct MarkdownBlock {
+    order: usize,
+    heading: Option<String>,
+    text: String,
+    is_first_in_section: bool,
+}
+
+fn push_block_with_splitting(
+    blocks: &mut Vec<MarkdownBlock>,
+    heading: &Option<String>,
+    raw_block: &str,
+    is_code_fence: bool,
+    section_has_block: &mut bool,
+) {
+    let trimmed = raw_block.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.chars().count() <= LARGE_BLOCK_SPLIT_CHARS {
+        let order = blocks.len();
+        blocks.push(MarkdownBlock {
+            order,
+            heading: heading.clone(),
+            text: trimmed.to_owned(),
+            is_first_in_section: !*section_has_block,
+        });
+        *section_has_block = true;
+        return;
+    }
+
+    // Giant `<pre>` / fenced code blocks (common on plain-text HTML RFCs like
+    // RFC 8446) are split by blank lines into paragraph chunks so `--query`
+    // returns only matching passages instead of the top copyright header.
+    if is_code_fence {
+        let lines: Vec<&str> = trimmed.lines().collect();
+        let inner = if lines.len() >= 2
+            && parse_fence_open(lines[0]).is_some()
+            && lines.last().is_some_and(|l| {
+                l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~")
+            }) {
+            &lines[1..lines.len() - 1]
+        } else {
+            &lines[..]
+        };
+        let mut para: Vec<&str> = Vec::new();
+        let mut flush_para = |p: &mut Vec<&str>| {
+            if p.is_empty() {
+                return;
+            }
+            for chunk in p.chunks(12) {
+                let piece = chunk.join("\n");
+                let piece_trimmed = piece.trim();
+                if piece_trimmed.is_empty() {
+                    continue;
+                }
+                let order = blocks.len();
+                blocks.push(MarkdownBlock {
+                    order,
+                    heading: heading.clone(),
+                    text: piece_trimmed.to_owned(),
+                    is_first_in_section: !*section_has_block,
+                });
+                *section_has_block = true;
+            }
+            p.clear();
+        };
+        for &line in inner {
+            if line.trim().is_empty() {
+                flush_para(&mut para);
+            } else {
+                para.push(line);
+            }
+        }
+        flush_para(&mut para);
+        return;
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() <= 5 {
+        let order = blocks.len();
+        blocks.push(MarkdownBlock {
+            order,
+            heading: heading.clone(),
+            text: trimmed.to_owned(),
+            is_first_in_section: !*section_has_block,
+        });
+        *section_has_block = true;
+        return;
+    }
+
+    // Markdown table: keep header + separator attached to each row chunk.
+    let is_table = lines.len() >= 3
+        && lines[0].trim().starts_with('|')
+        && lines[1].trim().starts_with('|')
+        && lines[1].contains("---");
+    if is_table {
+        let header = format!("{}\n{}", lines[0], lines[1]);
+        for chunk in lines[2..].chunks(4) {
+            let order = blocks.len();
+            blocks.push(MarkdownBlock {
+                order,
+                heading: heading.clone(),
+                text: format!("{header}\n{}", chunk.join("\n")),
+                is_first_in_section: !*section_has_block,
+            });
+            *section_has_block = true;
+        }
+        return;
+    }
+
+    // Large non-table block (e.g. long bullet list): split into 5-line windows.
+    for chunk in lines.chunks(5) {
+        let piece = chunk.join("\n");
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let order = blocks.len();
+        blocks.push(MarkdownBlock {
+            order,
+            heading: heading.clone(),
+            text: piece,
+            is_first_in_section: !*section_has_block,
+        });
+        *section_has_block = true;
+    }
+}
+
+fn segment_markdown_blocks(markdown: &str) -> Vec<MarkdownBlock> {
+    let mut blocks: Vec<MarkdownBlock> = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut section_has_block = false;
+    let mut in_yaml_frontmatter = false;
+    let mut fence: Option<Fence> = None;
+    let mut current_lines: Vec<String> = Vec::new();
+    let mut prev_setext_candidate: Option<String> = None;
+
+    let flush_current = |lines: &mut Vec<String>,
+                         blocks: &mut Vec<MarkdownBlock>,
+                         heading: &Option<String>,
+                         is_code: bool,
+                         has_block: &mut bool| {
+        if !lines.is_empty() {
+            let joined = lines.join("\n");
+            lines.clear();
+            push_block_with_splitting(blocks, heading, &joined, is_code, has_block);
+        }
+    };
+
+    for (line_idx, raw_line) in markdown.split_inclusive('\n').enumerate() {
+        let line = strip_line_ending(raw_line);
+
+        if line_idx == 0 && line.trim_end_matches([' ', '\t']) == "---" {
+            in_yaml_frontmatter = true;
+            continue;
+        }
+        if in_yaml_frontmatter {
+            let trimmed = line.trim_end_matches([' ', '\t']);
+            if trimmed == "---" || trimmed == "..." {
+                in_yaml_frontmatter = false;
+            }
+            continue;
+        }
+
+        if let Some(active) = fence {
+            current_lines.push(line.to_owned());
+            if is_fence_close(line, active) {
+                fence = None;
+                flush_current(
+                    &mut current_lines,
+                    &mut blocks,
+                    &current_heading,
+                    true,
+                    &mut section_has_block,
+                );
+            }
+            prev_setext_candidate = None;
+            continue;
+        }
+
+        if let Some(opened) = parse_fence_open(line) {
+            flush_current(
+                &mut current_lines,
+                &mut blocks,
+                &current_heading,
+                false,
+                &mut section_has_block,
+            );
+            fence = Some(opened);
+            current_lines.push(line.to_owned());
+            prev_setext_candidate = None;
+            continue;
+        }
+
+        if let Some((level, title)) = parse_atx_heading(line) {
+            flush_current(
+                &mut current_lines,
+                &mut blocks,
+                &current_heading,
+                false,
+                &mut section_has_block,
+            );
+            current_heading = Some(format!("{} {title}", "#".repeat(usize::from(level))));
+            section_has_block = false;
+            prev_setext_candidate = None;
+            continue;
+        }
+
+        if let Some(prev_title) = prev_setext_candidate.take() {
+            if let Some(level) = parse_setext_underline(line) {
+                // Remove the candidate line that was pushed to current_lines.
+                current_lines.pop();
+                flush_current(
+                    &mut current_lines,
+                    &mut blocks,
+                    &current_heading,
+                    false,
+                    &mut section_has_block,
+                );
+                let cleaned = strip_heading_links(&prev_title);
+                current_heading = Some(format!("{} {cleaned}", "#".repeat(usize::from(level))));
+                section_has_block = false;
+                continue;
+            }
+        }
+
+        if line.trim().is_empty() {
+            flush_current(
+                &mut current_lines,
+                &mut blocks,
+                &current_heading,
+                false,
+                &mut section_has_block,
+            );
+            prev_setext_candidate = None;
+            continue;
+        }
+
+        if is_setext_candidate(line) {
+            prev_setext_candidate = Some(line.trim_matches([' ', '\t']).to_owned());
+        }
+        current_lines.push(line.to_owned());
+    }
+
+    flush_current(
+        &mut current_lines,
+        &mut blocks,
+        &current_heading,
+        fence.is_some(),
+        &mut section_has_block,
+    );
+
+    blocks
+}
+
+/// Filter a Markdown document to only the passages matching `query` terms,
+/// preserving each passage's section heading context and ranking highest
+/// multi-term overlap first so `--max-chars` never clips the best hits.
+pub fn filter_markdown_by_query(markdown: &str, query: &str) -> QueryFilterResult {
+    let trimmed_query = query.trim().to_owned();
+    let terms = parse_query_terms(&trimmed_query);
+    let blocks = segment_markdown_blocks(markdown);
+    let total_blocks = blocks.len();
+
+    if terms.is_empty() {
+        return QueryFilterResult {
+            query: trimmed_query,
+            terms,
+            total_matches: 0,
+            shown_matches: 0,
+            total_blocks,
+            markdown: markdown.to_owned(),
+        };
+    }
+
+    #[derive(Clone)]
+    struct ScoredBlock<'a> {
+        block: &'a MarkdownBlock,
+        combined_distinct: usize,
+        score: usize,
+    }
+
+    let mut matched: Vec<ScoredBlock<'_>> = Vec::new();
+    for block in &blocks {
+        let body_lower = block.text.to_lowercase();
+        let heading_lower = block
+            .heading
+            .as_deref()
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+
+        let mut body_distinct = 0usize;
+        let mut heading_distinct = 0usize;
+        let mut combined_distinct = 0usize;
+        let mut occurrences = 0usize;
+
+        for term in &terms {
+            let in_body = body_lower.contains(term.as_str());
+            let in_heading = !heading_lower.is_empty() && heading_lower.contains(term.as_str());
+            if in_body {
+                body_distinct += 1;
+                occurrences += body_lower.matches(term.as_str()).count().min(5);
+            }
+            if in_heading {
+                heading_distinct += 1;
+            }
+            if in_body || in_heading {
+                combined_distinct += 1;
+            }
+        }
+
+        if body_distinct > 0 || (heading_distinct > 0 && block.is_first_in_section) {
+            let all_bonus = if combined_distinct == terms.len() {
+                30
+            } else {
+                0
+            };
+            let score = combined_distinct * 20 + body_distinct * 10 + occurrences + all_bonus;
+            matched.push(ScoredBlock {
+                block,
+                combined_distinct,
+                score,
+            });
+        }
+    }
+
+    if matched.is_empty() {
+        return QueryFilterResult {
+            query: trimmed_query.clone(),
+            terms,
+            total_matches: 0,
+            shown_matches: 0,
+            total_blocks,
+            markdown: format!(
+                "No passages matched query \"{trimmed_query}\" ({total_blocks} blocks scanned)."
+            ),
+        };
+    }
+
+    let max_distinct = matched
+        .iter()
+        .map(|m| m.combined_distinct)
+        .max()
+        .unwrap_or(0);
+
+    // When multi-term queries have multi-term matches, focus on the
+    // highest-overlap tier (falling back to a few next-tier hits only when
+    // no block matched all terms and top-tier has < 3 passages) so common
+    // terms don't drown out specific hits.
+    let mut selected: Vec<ScoredBlock<'_>> = if max_distinct > 1 {
+        let mut top: Vec<ScoredBlock<'_>> = matched
+            .iter()
+            .filter(|m| m.combined_distinct == max_distinct)
+            .cloned()
+            .collect();
+        if max_distinct < terms.len() && top.len() < 3 {
+            let mut secondary: Vec<ScoredBlock<'_>> = matched
+                .iter()
+                .filter(|m| m.combined_distinct + 1 == max_distinct)
+                .cloned()
+                .collect();
+            secondary.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.block.order.cmp(&b.block.order))
+            });
+            top.extend(secondary.into_iter().take(3 - top.len()));
+        }
+        top
+    } else {
+        matched
+    };
+
+    let total_matches = selected.len();
+    selected.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.block.order.cmp(&b.block.order))
+    });
+    selected.truncate(MAX_QUERY_SHOWN_MATCHES);
+    let shown_matches = selected.len();
+
+    // Group shown passages by heading, ordered by each group's top score
+    // descending (preserving document order inside each heading group).
+    let mut group_order: Vec<Option<String>> = Vec::new();
+    let mut groups: HashMap<Option<String>, Vec<&MarkdownBlock>> = HashMap::new();
+    for item in selected {
+        let key = item.block.heading.clone();
+        if !groups.contains_key(&key) {
+            group_order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(item.block);
+    }
+
+    let mut rendered_groups: Vec<String> = Vec::with_capacity(group_order.len());
+    for key in group_order {
+        let mut items = groups.remove(&key).unwrap_or_default();
+        items.sort_by_key(|b| b.order);
+        let mut parts: Vec<String> = Vec::with_capacity(items.len() + 1);
+        if let Some(heading) = key {
+            parts.push(heading);
+        }
+        for b in items {
+            parts.push(b.text.clone());
+        }
+        rendered_groups.push(parts.join("\n\n"));
+    }
+
+    let mut rendered = rendered_groups.join("\n\n");
+    if total_matches > shown_matches {
+        rendered.push_str(&format!(
+            "\n\n_(showing {shown_matches} of {total_matches} matching passages)_"
+        ));
+    }
+
+    QueryFilterResult {
+        query: trimmed_query,
+        terms,
+        total_matches,
+        shown_matches,
+        total_blocks,
+        markdown: rendered,
+    }
 }
 
 #[cfg(test)]
@@ -542,5 +1120,120 @@ Use bearer token.
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolves_rfc_numeric_sections_and_fuzzy_tokens() {
+        let md = "\
+# RFC 9114: HTTP/3
+
+## 1. Introduction
+Intro text.
+
+## 3. Connection Setup
+Setup overview.
+
+### 3.10. Future Extensions
+Extensions text.
+
+### 3.1. Discovering an HTTP/3 Endpoint
+Servers advertise HTTP/3 via Alt-Svc h3=\"\":443.
+
+### 13.1. Appendix Notes
+Appendix text.
+";
+        let sections = parse_markdown_sections(md);
+        for q in [
+            "section-3.1",
+            "Section 3.1",
+            "Section 3.1.",
+            "#section-3.1",
+            "sec-3.1",
+            "3.1",
+            "3-1",
+            "discovering http/3 endpoint",
+            "discovering http3 endpoint",
+            "discovering endpoint",
+        ] {
+            let matched = select_section(&sections, q)
+                .unwrap_or_else(|e| panic!("expected query '{q}' to match 3.1, got {e:?}"));
+            assert_eq!(
+                matched.id, "3-1-discovering-an-http-3-endpoint",
+                "query '{q}' matched wrong section: {}",
+                matched.id
+            );
+        }
+
+        // Pure numeric index still resolves 1-based section index.
+        let by_idx = select_section(&sections, "3").unwrap();
+        assert_eq!(by_idx.id, "3-connection-setup");
+
+        // `section-3` resolves heading 3.* rather than 1-based index.
+        let by_sec3 = select_section(&sections, "section-3").unwrap();
+        assert_eq!(by_sec3.id, "3-connection-setup");
+
+        // Unrelated query still fails cleanly.
+        assert!(matches!(
+            select_section(&sections, "section-9.9"),
+            Err(SectionSelectError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn filter_markdown_by_query_prioritizes_multi_term_matches_with_headings() {
+        let md = "\
+# RFC 9114: HTTP/3
+
+## 1. Introduction
+HTTP/3 is the third major version of the Hypertext Transfer Protocol.
+
+HTTP/3 runs over QUIC instead of TCP.
+
+## 3.1. Discovering an HTTP/3 Endpoint
+An HTTP origin can advertise support for HTTP/3 using the Alt-Svc header field with the h3 ALPN token.
+
+Clients may also use HTTPS DNS records to discover HTTP/3 endpoints.
+
+## 5. Connection Closure
+Immediate close uses CONNECTION_CLOSE frames.
+";
+        let res = filter_markdown_by_query(md, "Alt-Svc HTTP/3");
+        assert_eq!(res.terms, vec!["alt-svc", "http/3"]);
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(res.shown_matches, 1);
+        assert!(res
+            .markdown
+            .contains("## 3.1. Discovering an HTTP/3 Endpoint"));
+        assert!(res.markdown.contains("Alt-Svc header field"));
+        assert!(
+            !res.markdown.contains("runs over QUIC"),
+            "generic single-term intro should be filtered out when multi-term match exists: {}",
+            res.markdown
+        );
+
+        let phrase = filter_markdown_by_query(md, "\"HTTPS DNS\"");
+        assert_eq!(phrase.terms, vec!["https dns"]);
+        assert_eq!(phrase.total_matches, 1);
+        assert!(phrase.markdown.contains("HTTPS DNS records"));
+
+        let none = filter_markdown_by_query(md, "nonexistent_xyz_token");
+        assert_eq!(none.total_matches, 0);
+        assert!(none.markdown.contains("No passages matched query"));
+    }
+
+    #[test]
+    fn filter_markdown_by_query_splits_giant_pre_code_blocks_like_plain_rfcs() {
+        let filler = "Internet Engineering Task Force boilerplate header line.\n".repeat(40);
+        let md = format!(
+            "```\n{filler}\n2. Protocol Overview\n\nTLS 1.3 supports 0-RTT early_data resumption.\n\n3. Appendix\n\nUnrelated footer.\n```\n"
+        );
+        let res = filter_markdown_by_query(&md, "0-RTT early_data");
+        assert_eq!(res.total_matches, 1);
+        assert!(res.markdown.contains("TLS 1.3 supports 0-RTT early_data"));
+        assert!(
+            !res.markdown.contains("boilerplate header line"),
+            "giant <pre> header should be skipped: {}",
+            res.markdown
+        );
     }
 }
