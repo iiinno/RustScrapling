@@ -218,10 +218,10 @@ pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
     match tail.as_slice() {
         [Some("--help-json")] => {
             let payload = build_help_json(root);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+            use std::io::Write as _;
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            let _ = writeln!(std::io::stdout(), "{text}");
             true
         }
         [Some(sub), Some("--help-json")] => {
@@ -241,10 +241,10 @@ pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
                 "exit_codes": crate::error_meta::exit_codes_catalog(),
                 "error_kinds": error_kinds_catalog(),
             });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+            use std::io::Write as _;
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            let _ = writeln!(std::io::stdout(), "{text}");
             true
         }
         _ => false,

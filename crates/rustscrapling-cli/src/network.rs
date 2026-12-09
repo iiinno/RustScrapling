@@ -1078,14 +1078,85 @@ fn response_document(
     })
 }
 
+fn try_format_search_json_as_markdown(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"results\"") {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let results = val.get("results")?.as_array()?;
+    if results.is_empty() {
+        return None;
+    }
+    let has_search_shape = results.iter().take(3).any(|r| {
+        r.get("url").and_then(Value::as_str).is_some()
+            && r.get("title").and_then(Value::as_str).is_some()
+    });
+    if !has_search_shape {
+        return None;
+    }
+    let query = val
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut out = String::new();
+    if !query.is_empty() {
+        out.push_str(&format!(
+            "# Search: {query} ({} results)\n\n",
+            results.len()
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut idx = 0usize;
+    for item in results {
+        let Some(url) = item.get("url").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if url.is_empty() || !seen.insert(url.to_owned()) {
+            continue;
+        }
+        idx += 1;
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| url.to_owned());
+        let snippet = item
+            .get("content")
+            .or_else(|| item.get("snippet"))
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if snippet.is_empty() {
+            out.push_str(&format!("{idx}. [{title}]({url})\n"));
+        } else {
+            let mut chars = snippet.chars();
+            let short: String = chars.by_ref().take(160).collect();
+            let suffix = if chars.next().is_some() { "..." } else { "" };
+            out.push_str(&format!("{idx}. [{title}]({url}) — {short}{suffix}\n"));
+        }
+        if idx >= 20 {
+            break;
+        }
+    }
+    if idx == 0 {
+        return None;
+    }
+    Some(out.trim_end().to_owned())
+}
+
 fn format_document(document: &Value, format: OutputFormat) -> Result<String, String> {
     let formatted = match format {
         OutputFormat::Json | OutputFormat::Ndjson => document.to_string(),
-        OutputFormat::Md => document
-            .pointer("/content/markdown")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        OutputFormat::Md => {
+            let raw = document
+                .pointer("/content/markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            try_format_search_json_as_markdown(raw).unwrap_or_else(|| raw.to_owned())
+        }
         OutputFormat::Text => document
             .pointer("/content/text")
             .and_then(Value::as_str)
