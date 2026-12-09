@@ -217,7 +217,11 @@ pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
     let tail: Vec<Option<&str>> = raw.iter().skip(1).map(|s| s.to_str()).collect();
     match tail.as_slice() {
         [Some("--help-json")] => {
-            println!("{}", build_help_json(root));
+            let payload = build_help_json(root);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+            );
             true
         }
         [Some(sub), Some("--help-json")] => {
@@ -237,7 +241,10 @@ pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
                 "exit_codes": crate::error_meta::exit_codes_catalog(),
                 "error_kinds": error_kinds_catalog(),
             });
-            println!("{payload}");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+            );
             true
         }
         _ => false,
@@ -255,8 +262,8 @@ Content+links (1 fetch): `rscr auto <URL> --fields url,markdown,links --max-char
 Long pages/RFCs: `--query \"<terms>\" --md` (matching passages+headings in 1 turn) or `--outline --md` -> `--section <id1,id2> --md`.\n\
 Large tables: `-o FILE` (saves file + compact JSON receipt with `lines` & `preview`).\n\
 Batch: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (batch follow-ups instead of single-URL loops; also `--outline`/`--section`).\n\
-Research: `rscr research \"<query>\" --max-urls N --md` (search + concurrent fetch + dedup + cited Markdown).\n\
-Flags: `--md`, `--query Q`, `--fields url,status,markdown,links`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr --help-json`."
+Research: `rscr research \"<query>\" --provider-url <URL> --max-urls N --md` (search+fetch+dedup+cited Markdown; uses `$RUSTXNG_ENDPOINT`).\n\
+Flags: `--md`, `--query Q`, `--fields url,status,markdown,links`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr <cmd> --help-json`."
         );
     }
 
