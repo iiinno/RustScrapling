@@ -75,8 +75,8 @@ const en: DesignCopy = {
     {
       layer: "Interfaces",
       items: [
-        ["cli", "The rustscrapling command, upstream's command set"],
-        ["mcp", "MCP server, 16 tools, stdio or streamable HTTP"],
+        ["cli", "The rustscrapling / rscr command: upstream CLI plus research, --outline, --query, --stdin"],
+        ["mcp", "MCP server, 19 tools (16 upstream + auto_fetch, auth_status, auth_request), stdio or streamable HTTP"],
         ["daemon", "Keeps sessions and learns which rung each host needs"],
       ],
     },
@@ -214,8 +214,8 @@ const ja: DesignCopy = {
     {
       layer: "窓口",
       items: [
-        ["cli", "rustscrapling コマンド。本家と同じコマンド体系"],
-        ["mcp", "MCP サーバー。16 のツール、stdio と streamable HTTP"],
+        ["cli", "rustscrapling / rscr コマンド。本家互換に加え research・--outline・--query・--stdin"],
+        ["mcp", "MCP サーバー。19 のツール(上流 16 + auto_fetch・auth_status・auth_request)、stdio と streamable HTTP"],
         ["daemon", "セッションを保ち、ホストごとに必要な段を覚える"],
       ],
     },
@@ -353,8 +353,8 @@ const zh: DesignCopy = {
     {
       layer: "接口",
       items: [
-        ["cli", "rustscrapling 命令，与上游相同的命令体系"],
-        ["mcp", "MCP 服务器,16 个工具，支持 stdio 与 streamable HTTP"],
+        ["cli", "rustscrapling / rscr 命令，兼容上游并扩展 research、--outline、--query、--stdin"],
+        ["mcp", "MCP 服务器，19 个工具(上游 16 + auto_fetch、auth_status、auth_request)，支持 stdio 与 streamable HTTP"],
         ["daemon", "保持会话，并记住每个主机需要哪一层"],
       ],
     },

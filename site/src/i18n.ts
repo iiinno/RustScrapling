@@ -119,21 +119,29 @@ const en = {
     },
     compat: {
       title: "Change one word.",
-      mcp: "MCP tools, the same tools/list catalog as upstream, over stdio or streamable HTTP.",
+      mcp: "MCP tools: all 16 pinned upstream tools plus auto_fetch, auth_status and auth_request, over stdio or streamable HTTP.",
       unsupported: "upstream options are deliberately unsupported, each with its reason in",
       unsupportedTail: "Asking for one returns a typed error.",
       error: "A failure looks like this, on stderr:",
     },
+    agent: {
+      title: "Built for AI agents.",
+      body: "v0.1.4 adds a research-first workflow under the short rscr alias: search-to-fetch orchestration, heading outlines, IDF query ranking, CJK 2:1 token budgets, and a 960-byte compact skill prompt.",
+      standard: "fewer tokens on the multi-URL agent benchmark (77,434 → 19,108 tokens).",
+      live: "fewer tokens across 3 live RustXNG research trials (962,776 → 358,003 tokens, 3/3 pass, fetch errors 8 → 1).",
+      skill: "compact skill prompt via rscr skills get --compact, under 1 KB.",
+      exampleLabel: "One command for search-to-fetch research:",
+    },
     install: {
       title: "One binary. Then one browser.",
-      tabs: { linux: "Linux", windows: "Windows", source: "From source" },
-      status: "Works once v0.1.0 is published. Until then, build from source.",
+      tabs: { linux: "Linux / macOS", windows: "Windows", source: "From source" },
+      status: "Latest release: v0.1.4 — Linux (x86_64, arm64), macOS (arm64), Windows (x86_64).",
       linux:
-        "Checks the archive against the release's SHA256SUMS, puts the binary in ~/.local/bin and installs Obscura. No sudo. The binary needs glibc 2.39 or newer and libxml2.so.2.",
+        "Checks the archive against the release's SHA256SUMS, puts rustscrapling and the rscr alias in ~/.local/bin, and installs Obscura. No sudo. libxml2 2.14.6 is statically linked (zero libxml2.so dependency; Linux needs glibc 2.35+).",
       windows:
-        "Run in PowerShell. Puts rustscrapling.exe in %LOCALAPPDATA%\\rustscrapling\\bin and installs Obscura. No administrator rights.",
+        "Run in PowerShell. Puts rustscrapling.exe and the rscr.exe alias in %LOCALAPPDATA%\\rustscrapling\\bin and installs Obscura. No administrator rights, zero external runtime dependencies.",
       source:
-        "Needs a recent Rust from rustup, plus libxml2 headers, clang, cmake and NASM. The README lists the exact packages for Ubuntu 24.04 and Debian 12; CI runs those steps verbatim.",
+        "Needs a recent Rust from rustup, plus clang, cmake and NASM (libxml2 builds statically from source). The README lists the exact packages for Ubuntu 24.04 and Debian 12; CI runs those steps verbatim.",
       ui: {
         tablist: "Install route",
         copy: "Copy command",
@@ -320,22 +328,30 @@ const ja: Dict = {
     },
     compat: {
       title: en.home.compat.title,
-      mcp: "の MCP ツール。上流と同じ tools/list の一覧を、stdio と streamable HTTP で出します。",
+      mcp: "の MCP ツール。上流の 16 ツールに加え、auto_fetch・auth_status・auth_request を stdio と streamable HTTP で提供します。",
       unsupported: "の上流オプションは、あえて実装していません。理由はそれぞれ",
       unsupportedTail: "にあります。指定すると型の付いたエラーを返します。",
       error: "失敗は stderr にこう出ます。",
     },
+    agent: {
+      title: "AI エージェント向けに最適化。",
+      body: "v0.1.4 では短縮エイリアス rscr と調査ワークフローを統合。検索から並列取得までを1コマンドで行う rscr research、見出し単位の段階取得(--outline)、IDF 関連度抽出(--query)、CJK 2:1 トークン予算、960 B の軽量 Skill を備えます。",
+      standard: "標準の複数 URL エージェント評価でトークン削減(77,434 → 19,108 tok)。",
+      live: "RustXNG を使った実環境リサーチ 3 試行でトークン削減(962,776 → 358,003 tok、全 3 試行合格、取得エラー 8 → 1)。",
+      skill: "rscr skills get --compact の Skill 案内サイズ(1 KB 未満)。",
+      exampleLabel: "検索から取得・関連抽出までを 1 コマンドで:",
+    },
     install: {
       ...en.home.install,
       title: en.home.install.title,
-      tabs: { linux: "Linux", windows: "Windows", source: "ソースから" },
-      status: "v0.1.0 の公開後に使えます。それまではソースからビルドしてください。",
+      tabs: { linux: "Linux / macOS", windows: "Windows", source: "ソースから" },
+      status: "最新リリース: v0.1.4 — Linux (x86_64, arm64)、macOS (arm64)、Windows (x86_64)。",
       linux:
-        "リリースの SHA256SUMS で書庫を検査し、バイナリを ~/.local/bin に置いて Obscura を入れます。sudo は不要です。glibc 2.39 以上と libxml2.so.2 が必要です。",
+        "リリースの SHA256SUMS で書庫を検査し、rustscrapling と短縮エイリアス rscr を ~/.local/bin に置いて Obscura を入れます。sudo は不要です。libxml2 2.14.6 を静的リンク済み(libxml2.so 依存なし、Linux は glibc 2.35 以上)。",
       windows:
-        "PowerShell で実行します。rustscrapling.exe を %LOCALAPPDATA%\\rustscrapling\\bin に置き、Obscura を入れます。管理者権限は不要です。",
+        "PowerShell で実行します。rustscrapling.exe と rscr.exe を %LOCALAPPDATA%\\rustscrapling\\bin に置き、Obscura を入れます。管理者権限も外部ランタイム依存も不要です。",
       source:
-        "rustup の新しい Rust と、libxml2 のヘッダー、clang、cmake、NASM が必要です。Ubuntu 24.04 と Debian 12 で入れるパッケージは README にあり、CI も同じ手順で動かしています。",
+        "rustup の新しい Rust と、clang、cmake、NASM が必要です(libxml2 はソースから静的ビルドします)。Ubuntu 24.04 と Debian 12 で入れるパッケージは README にあり、CI も同じ手順で動かしています。",
       ui: {
         tablist: "導入方法",
         copy: "コマンドをコピー",
@@ -519,20 +535,28 @@ const zh: Dict = {
     },
     compat: {
       title: "只改一个词。",
-      mcp: "个 MCP 工具，与上游相同的 tools/list 目录，支持 stdio 与 streamable HTTP。",
+      mcp: "个 MCP 工具：包含全部 16 个上游工具，并新增 auto_fetch、auth_status 与 auth_request，支持 stdio 与 streamable HTTP。",
       unsupported: "个上游选项有意不支持，理由逐条写在",
       unsupportedTail: "中。调用时返回带类型的错误。",
       error: "失败时 stderr 输出如下:",
     },
+    agent: {
+      title: "为 AI 智能体而生。",
+      body: "v0.1.4 引入短别名 rscr 与研究优先工作流：单命令检索并抓取(rscr research)、标题大纲渐进读取(--outline)、IDF 相关性筛选(--query)、CJK 2:1 Token 预算，以及仅 960 B 的精简 Skill 提示。",
+      standard: "标准多 URL 智能体基准中的 Token 降幅(77,434 → 19,108 tok)。",
+      live: "3 次真实 RustXNG 研究试验中的 Token 降幅(962,776 → 358,003 tok，3/3 通过，抓取错误 8 → 1)。",
+      skill: "rscr skills get --compact 输出的 Skill 引导大小(低于 1 KB)。",
+      exampleLabel: "一条命令完成检索、多样化抓取与相关性提取:",
+    },
     install: {
       ...en.home.install,
       title: "一个二进制，再加一个浏览器。",
-      tabs: { linux: "Linux", windows: "Windows", source: "从源码" },
-      status: "v0.1.0 发布后可用。在此之前请从源码构建。",
-      linux: "用发布页的 SHA256SUMS 校验压缩包，把二进制放进 ~/.local/bin 并安装 Obscura。无需 sudo。需要 glibc 2.39 以上和 libxml2.so.2。",
-      windows: "在 PowerShell 中运行。把 rustscrapling.exe 放进 %LOCALAPPDATA%\\rustscrapling\\bin 并安装 Obscura。无需管理员权限。",
+      tabs: { linux: "Linux / macOS", windows: "Windows", source: "从源码" },
+      status: "最新版本: v0.1.4 — Linux (x86_64, arm64)、macOS (arm64)、Windows (x86_64)。",
+      linux: "用发布页的 SHA256SUMS 校验压缩包，把 rustscrapling 与短别名 rscr 放进 ~/.local/bin 并安装 Obscura。无需 sudo。已静态链接 libxml2 2.14.6(零 libxml2.so 依赖，Linux 需 glibc 2.35 以上)。",
+      windows: "在 PowerShell 中运行。把 rustscrapling.exe 与 rscr.exe 放进 %LOCALAPPDATA%\\rustscrapling\\bin 并安装 Obscura。无需管理员权限，无外部运行时依赖。",
       source:
-        "需要 rustup 安装的较新 Rust,以及 libxml2 头文件、clang、cmake 和 NASM。Ubuntu 24.04 与 Debian 12 的具体软件包列在 README 中,CI 按同样步骤运行。",
+        "需要 rustup 安装的较新 Rust，以及 clang、cmake 和 NASM(libxml2 从源码静态编译)。Ubuntu 24.04 与 Debian 12 的具体软件包列在 README 中，CI 按同样步骤运行。",
       ui: {
         tablist: "安装方式",
         copy: "复制命令",

@@ -174,7 +174,7 @@ const routes = [
     </div>
     <div class="compat-facts">
       <p>
-        <strong>16</strong>
+        <strong>19</strong>
         {t.compat.mcp}
       </p>
       <p>
@@ -191,8 +191,36 @@ const routes = [
     </div>
   </section>
 
+  <section class="agent wrap" aria-labelledby="agent-title">
+    <p class="rung"><b>06</b> agent &amp; research</p>
+    <div class="split-head">
+      <h2 id="agent-title" class="section-title reveal" lang={latinLang(t.agent.title, lang)}>{t.agent.title}</h2>
+      <p>{t.agent.body}</p>
+    </div>
+    <div class="agent-facts">
+      <p>
+        <strong lang={nonLatin}>−75.3%</strong>
+        {t.agent.standard}
+      </p>
+      <p>
+        <strong lang={nonLatin}>−62.8%</strong>
+        {t.agent.live}
+      </p>
+      <p>
+        <strong lang={nonLatin}>960 B</strong>
+        {t.agent.skill}
+      </p>
+    </div>
+    <div class="agent-cmd">
+      <p class="mono compat-label">{t.agent.exampleLabel}</p>
+      <pre><code>{`rscr research "coffee health effects" --search-url http://127.0.0.1:8080/search --max-urls 6 --query "meta-analysis mortality" --md
+rscr auto https://example.com/long-report --outline
+rscr skills get --compact`}</code></pre>
+    </div>
+  </section>
+
   <section id="install" class="install-section wrap" aria-labelledby="install-title">
-    <p class="rung"><b>06</b> install</p>
+    <p class="rung"><b>07</b> install</p>
     <div class="install-grid">
       <h2 id="install-title" class="section-title reveal" lang={latinLang(t.install.title, lang)}>{t.install.title}</h2>
       <div>
@@ -202,7 +230,7 @@ const routes = [
   </section>
 
   <section class="rules wrap" aria-labelledby="rules-title">
-    <p class="rung"><b>07</b> principles</p>
+    <p class="rung"><b>08</b> principles</p>
     <h2 id="rules-title" class="section-title reveal" lang={latinLang(t.rules.title, lang)}>{t.rules.title}</h2>
     <ol class="rules-list">
       {
@@ -536,7 +564,8 @@ const routes = [
     font-size: 0.85rem;
   }
 
-  .compat-error pre {
+  .compat-error pre,
+  .agent-cmd pre {
     margin: 0;
     padding: 16px;
     background: var(--paper-2);
@@ -544,6 +573,28 @@ const routes = [
     white-space: pre-wrap;
     word-break: break-word;
     font-size: 0.82rem;
+  }
+
+  .agent-facts {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 40px;
+    padding-top: 28px;
+    border-top: 3px solid var(--ink);
+  }
+
+  .agent-facts p strong {
+    display: block;
+    font-family: var(--font-display);
+    font-weight: 900;
+    font-size: clamp(3rem, 6.5vw, 5.6rem);
+    line-height: 0.9;
+    color: var(--oxide);
+    margin-bottom: 10px;
+  }
+
+  .agent-cmd {
+    margin-top: 32px;
   }
 
   /* Install: title held left, tabs right. */
@@ -611,7 +662,8 @@ const routes = [
     }
     .split-head,
     .install-grid,
-    .compat-facts {
+    .compat-facts,
+    .agent-facts {
       grid-template-columns: minmax(0, 1fr);
     }
     .install-grid .section-title {
