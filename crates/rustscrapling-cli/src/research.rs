@@ -144,6 +144,12 @@ pub struct ResearchArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = ResearchFormat::Md)]
     pub format: ResearchFormat,
+    /// Per-source character budget in `--format md` (0 = unlimited).
+    #[arg(long, default_value_t = 1200)]
+    pub max_chars_per_url: usize,
+    /// Optional total character budget across all sources in `--format md`.
+    #[arg(long)]
+    pub max_chars: Option<usize>,
     /// Direct HTTP without environment proxies.
     #[arg(long)]
     pub direct: bool,
@@ -1113,6 +1119,9 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         let mut seen_digests = HashSet::new();
         let mut seen_text_fingerprints = HashSet::new();
         let mut emitted = 0usize;
+        let mut total_emitted_chars = 0usize;
+        let mut stdout = std::io::stdout().lock();
+        use std::io::Write as _;
         for item in fetched {
             if !seen_digests.insert(item.digest) {
                 continue;
@@ -1130,8 +1139,37 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             }
             emitted += 1;
             match args.format {
-                ResearchFormat::Jsonl => print!("{}", item.doc.to_jsonl()?),
-                ResearchFormat::Md => println!("{}", item.doc.to_compact_markdown()),
+                ResearchFormat::Jsonl => {
+                    let payload = item.doc.to_jsonl()?;
+                    if let Err(err) = write!(stdout, "{payload}") {
+                        if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(format!("writing stdout: {err}"));
+                    }
+                }
+                ResearchFormat::Md => {
+                    let mut per_source_cap = args.max_chars_per_url;
+                    if let Some(total_cap) = args.max_chars {
+                        if total_emitted_chars >= total_cap {
+                            break;
+                        }
+                        let remaining = total_cap - total_emitted_chars;
+                        per_source_cap = if per_source_cap == 0 {
+                            remaining
+                        } else {
+                            per_source_cap.min(remaining)
+                        };
+                    }
+                    let rendered = item.doc.to_compact_markdown_capped(per_source_cap);
+                    total_emitted_chars += rendered.chars().count();
+                    if let Err(err) = writeln!(stdout, "{rendered}") {
+                        if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(format!("writing stdout: {err}"));
+                    }
+                }
             }
         }
         eprintln!(

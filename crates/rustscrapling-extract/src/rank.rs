@@ -56,9 +56,94 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
             paragraph.score +=
                 idf * (freq * 2.2) / (freq + 1.2 * (0.25 + 0.75 * length / avg_length));
         }
+        if paragraph.score > 0.0 && looks_like_citation(&paragraph.text) {
+            paragraph.score *= 0.15;
+        }
     }
     result.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
     result
+}
+
+/// Detect academic bibliography / reference list lines that pack query keywords
+/// into short paper titles (e.g. `Bu FL et al. ... BMC Women's Health. June 16, 2020.`)
+/// so BM25 ranks explanatory prose above citation lists.
+pub(crate) fn looks_like_citation(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 360 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(" et al.")
+        || lower.contains("doi:")
+        || lower.contains("doi.org/")
+        || lower.contains("pmid:")
+        || lower.contains("pmcid:")
+        || lower.contains("isbn ")
+        || lower.contains("archived from the original")
+        || lower.contains("retrieved on ")
+    {
+        return true;
+    }
+    // Short structured bibliography entry: "Title. Publisher/Journal. Month DD, YYYY."
+    if trimmed.chars().count() <= 260 && ends_with_citation_date(trimmed) {
+        let dot_segments = trimmed.split(". ").count();
+        if dot_segments >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ends_with_citation_date(text: &str) -> bool {
+    let s = text.trim_end_matches('.');
+    // Matches "... 2023" or "... (2023)" preceded by a month name or comma
+    let tail = s.trim_end_matches(')');
+    let bytes = tail.as_bytes();
+    if bytes.len() < 4 || !bytes[bytes.len() - 4..].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let year_str = &tail[tail.len() - 4..];
+    let year: u32 = year_str.parse().unwrap_or(0);
+    if !(1900..=2099).contains(&year) {
+        return false;
+    }
+    let prefix = tail[..tail.len() - 4].trim_end();
+    if prefix.ends_with('(') {
+        return true;
+    }
+    let lower = prefix.to_ascii_lowercase();
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    ];
+    let last_chunk = lower.rsplit(". ").next().unwrap_or(&lower);
+    MONTHS.iter().any(|m| {
+        last_chunk
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| w == *m)
+    })
 }
 
 fn tokenize(input: &str) -> Vec<String> {
@@ -132,5 +217,19 @@ mod tests {
             "今日は良い天気".into(),
         ];
         assert_eq!(rank_paragraphs(&docs, "音声認識")[0].index, 1);
+    }
+
+    #[test]
+    fn downweights_bibliography_citations_below_explanatory_prose() {
+        let docs = [
+            "Bu FL et al. Relationship Between Caffeine Intake and Coffee Health Effects. BMC Women's Health. June 16, 2020.".into(),
+            "Restricting Caffeine Intake During Pregnancy. World Health Organization. August 9, 2023.".into(),
+            "Moderate coffee intake of up to 400 mg of caffeine per day is linked to lower cardiovascular risk and better health outcomes in adults.".into(),
+        ];
+        let ranked = rank_paragraphs(&docs, "coffee health effects caffeine intake");
+        assert_eq!(
+            ranked[0].index, 2,
+            "prose should outrank bibliography citations: {ranked:?}"
+        );
     }
 }
