@@ -216,7 +216,8 @@ Options:
 AI agent defaults:
   JSON stdout (`schema_version: 1`); stderr JSON errors include `body_excerpt` on 4xx/5xx.
   Flags: `--md`, `--format json|md|text|html`, `--outline`, `--section Q`, `--query Q`, `--fields K`, `--max-chars N`, `-o FILE`, `--wrap-untrusted`, `--stdin`.
-  Exits: 0 ok | 1 other | 2 args | 3 retry | 4 blocked | 5 auth | 6 empty. Guide: `rscr skills get --compact`.
+  Exit codes: 0 ok | 1 other | 2 invalid args | 3 transient/retryable | 4 blocked/WAF | 5 auth | 6 empty/render.
+  Guide: `rscr skills get --compact`.
 ";
 
 #[derive(Parser)]
