@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use rustscrapling_fetch::{LocalVault, Persona, VaultConfig};
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::vault::{
-    domain_matches, file_permissions_info, normalize_domain, now_unix_secs, read_passphrase,
-    resolve_vault_path, validate_profile_name,
+    domain_matches, enforce_read_only_guard, file_permissions_info, normalize_domain,
+    now_unix_secs, read_passphrase, resolve_vault_path, structured_error, validate_profile_name,
+    ResolvedVaultAuth, VAULT_PASSPHRASE_ENV,
 };
 
 const INHERIT_SCOPE_PREFIX: &str = "inherit:";
@@ -553,6 +555,210 @@ fn build_encrypted_cookie_payload(
         .map_err(|e| format!("serializing inherited cookie payload: {e}"))
 }
 
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    let cp = cookie_path.trim();
+    if cp.is_empty() || cp == "/" {
+        return true;
+    }
+    let rp = if request_path.is_empty() {
+        "/"
+    } else {
+        request_path
+    };
+    if rp == cp {
+        return true;
+    }
+    if !rp.starts_with(cp) {
+        return false;
+    }
+    cp.ends_with('/') || rp.as_bytes().get(cp.len()) == Some(&b'/')
+}
+
+/// Resolve and decrypt an inherited real-browser profile for an outgoing
+/// `--vault-profile` request, enforcing Read-Only and domain-boundary guards
+/// before decrypting any cookie values and propagating any bound Persona.
+pub(crate) fn resolve_inherited_profile_for_request(
+    profile: &str,
+    vault: &LocalVault,
+    keys: &[(String, String)],
+    method: &str,
+    target_url: &str,
+    parsed_url: &Url,
+    has_request_body: bool,
+) -> Result<Option<ResolvedVaultAuth>, String> {
+    let profile_entries: Vec<(&str, &str, InheritScopeMeta)> = keys
+        .iter()
+        .filter_map(|(scope, cookie_name)| {
+            let meta = decode_inherit_scope(scope)?;
+            (meta.profile == profile).then_some((scope.as_str(), cookie_name.as_str(), meta))
+        })
+        .collect();
+    if profile_entries.is_empty() {
+        return Ok(None);
+    }
+
+    let target_host = parsed_url.host_str().unwrap_or("");
+    let matching_entries: Vec<&(&str, &str, InheritScopeMeta)> = profile_entries
+        .iter()
+        .filter(|(_, _, meta)| domain_matches(target_host, &meta.domain))
+        .collect();
+    let guard_domain = matching_entries
+        .first()
+        .map(|(_, _, meta)| meta.domain.clone())
+        .unwrap_or_else(|| profile_entries[0].2.domain.clone());
+
+    // Enforce physical Read-Only & Domain Boundary guards BEFORE decrypting secrets.
+    enforce_read_only_guard(
+        method,
+        target_url,
+        has_request_body,
+        &guard_domain,
+        profile,
+        true,
+    )?;
+
+    let passphrase = std::env::var(VAULT_PASSPHRASE_ENV).map_err(|_| {
+        structured_error(
+            "auth_required",
+            &format!(
+                "Vault passphrase is required in {VAULT_PASSPHRASE_ENV} to unlock inherited profile '{profile}'"
+            ),
+            &format!("Export {VAULT_PASSPHRASE_ENV} before running with --vault-profile"),
+        )
+    })?;
+
+    let now = now_unix_secs();
+    let is_https = parsed_url.scheme().eq_ignore_ascii_case("https");
+    let req_path = parsed_url.path();
+    let mut cookie_pairs: Vec<(String, String)> = Vec::new();
+    let mut secrets: Vec<String> = Vec::new();
+    let mut bound_persona: Option<String> = None;
+    let mut expired_count: usize = 0;
+
+    for (scope, cookie_name, meta) in matching_entries {
+        if bound_persona.is_none() && meta.persona.is_some() {
+            bound_persona = meta.persona.clone();
+        }
+        let raw_payload = vault
+            .get_secret(passphrase.as_bytes(), scope, cookie_name, Some(target_host))
+            .map_err(|e| {
+                structured_error(
+                    "auth_required",
+                    &format!("Failed to unlock inherited profile '{profile}': {e}"),
+                    &format!("Verify {VAULT_PASSPHRASE_ENV} matches the vault passphrase"),
+                )
+            })?
+            .ok_or_else(|| {
+                structured_error(
+                    "auth_required",
+                    &format!(
+                        "Inherited cookie '{cookie_name}' in profile '{profile}' no longer exists"
+                    ),
+                    &format!(
+                        "Re-import with `rscr vault inherit import --profile {profile} --allow-domain {guard_domain}`"
+                    ),
+                )
+            })?;
+
+        let val: Value = serde_json::from_str(&raw_payload).map_err(|_| {
+            structured_error(
+                "auth_required",
+                &format!(
+                    "Inherited profile '{profile}' cookie '{cookie_name}' has a malformed encrypted payload"
+                ),
+                &format!(
+                    "Re-import with `rscr vault inherit import --profile {profile} --allow-domain {guard_domain}`"
+                ),
+            )
+        })?;
+
+        let payload_domain = val
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or(&meta.domain);
+        enforce_read_only_guard(
+            method,
+            target_url,
+            has_request_body,
+            payload_domain,
+            profile,
+            true,
+        )?;
+
+        if bound_persona.is_none() {
+            bound_persona = val
+                .get("persona")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+
+        if let Some(exp) = val.get("expires_at_unix").and_then(Value::as_u64) {
+            if now >= exp {
+                expired_count += 1;
+                continue;
+            }
+        }
+
+        let secure = val.get("secure").and_then(Value::as_bool).unwrap_or(false);
+        if secure && !is_https {
+            continue;
+        }
+
+        let cookie_path = val.get("path").and_then(Value::as_str).unwrap_or("/");
+        if !cookie_path_matches(req_path, cookie_path) {
+            continue;
+        }
+
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(cookie_name)
+            .to_owned();
+        let value = val
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if value.len() >= 4 {
+            secrets.push(value.clone());
+        }
+        cookie_pairs.push((name, value));
+    }
+
+    if cookie_pairs.is_empty() && expired_count > 0 {
+        return Err(structured_error(
+            "auth_required",
+            &format!(
+                "All inherited cookies for profile '{profile}' (domain '{guard_domain}') have expired"
+            ),
+            &format!(
+                "Re-import fresh cookies with `rscr vault inherit import --profile {profile} --allow-domain {guard_domain}`"
+            ),
+        ));
+    }
+
+    let mut headers = Vec::new();
+    if !cookie_pairs.is_empty() {
+        let cookie_header = cookie_pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if cookie_header.len() >= 4 {
+            secrets.push(cookie_header.clone());
+        }
+        headers.push(("Cookie".to_owned(), cookie_header));
+    }
+
+    Ok(Some(ResolvedVaultAuth::from_inherited(
+        profile.to_owned(),
+        guard_domain,
+        headers,
+        secrets,
+        bound_persona,
+    )))
+}
+
 pub fn run(action: InheritAction, no_input: bool) -> Result<(), String> {
     match action {
         InheritAction::Import {
@@ -964,5 +1170,15 @@ mod tests {
         };
         let encoded = encode_inherit_scope(&meta);
         assert_eq!(decode_inherit_scope(&encoded), Some(meta));
+    }
+
+    #[test]
+    fn cookie_path_matching_follows_prefix_boundaries() {
+        assert!(cookie_path_matches("/anything", "/"));
+        assert!(cookie_path_matches("/docs", "/docs"));
+        assert!(cookie_path_matches("/docs/guide", "/docs"));
+        assert!(cookie_path_matches("/docs/guide", "/docs/"));
+        assert!(!cookie_path_matches("/docs-v2", "/docs"));
+        assert!(!cookie_path_matches("/other", "/docs"));
     }
 }

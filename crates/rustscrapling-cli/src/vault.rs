@@ -342,10 +342,31 @@ pub struct ResolvedVaultAuth {
     pub kind: AuthCredentialKind,
     pub read_only: bool,
     pub headers: Vec<(String, String)>,
+    pub persona: Option<String>,
+    pub inherited: bool,
     secrets: Vec<String>,
 }
 
 impl ResolvedVaultAuth {
+    pub(crate) fn from_inherited(
+        profile: String,
+        domain: String,
+        headers: Vec<(String, String)>,
+        secrets: Vec<String>,
+        persona: Option<String>,
+    ) -> Self {
+        Self {
+            profile,
+            domain,
+            kind: AuthCredentialKind::Cookie,
+            read_only: true,
+            headers,
+            persona,
+            inherited: true,
+            secrets,
+        }
+    }
+
     /// Attach vault credentials to an outgoing HTTP request.
     pub fn apply_to_http_request(&self, mut req: HttpRequest) -> HttpRequest {
         for (name, value) in &self.headers {
@@ -356,12 +377,18 @@ impl ResolvedVaultAuth {
 
     /// Secret-free metadata suitable for attaching to CLI JSON output.
     pub fn metadata_json(&self) -> Value {
-        json!({
-            "profile": self.profile,
-            "domain": self.domain,
-            "kind": self.kind.as_str(),
-            "read_only": self.read_only,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("profile".into(), json!(self.profile));
+        obj.insert("domain".into(), json!(self.domain));
+        obj.insert("kind".into(), json!(self.kind.as_str()));
+        obj.insert("read_only".into(), json!(self.read_only));
+        if self.inherited {
+            obj.insert("inherited".into(), json!(true));
+        }
+        if let Some(ref p) = self.persona {
+            obj.insert("persona".into(), json!(p));
+        }
+        Value::Object(obj)
     }
 
     /// Replace any occurrence of a vault secret in `text` with `[REDACTED]`.
@@ -447,7 +474,7 @@ fn read_secret_line(path: &Path) -> Result<String, String> {
     Ok(trim_line_end(raw))
 }
 
-fn structured_error(kind: &str, message: &str, hint: &str) -> String {
+pub(crate) fn structured_error(kind: &str, message: &str, hint: &str) -> String {
     json!({
         "schema_version": 1,
         "error": {
@@ -848,25 +875,6 @@ pub fn resolve_profile_for_request(
             "Check the vault file path and permissions",
         )
     })?;
-    let matches: Vec<(String, String)> = keys
-        .into_iter()
-        .filter_map(|(scope, key_id)| {
-            let domain = domain_from_auth_scope(&scope)?;
-            (key_id == profile).then(|| (scope.clone(), domain.to_owned()))
-        })
-        .collect();
-    if matches.is_empty() {
-        return Err(structured_error(
-            "auth_required",
-            &format!(
-                "Auth Vault profile '{profile}' was not found in {}",
-                path.display()
-            ),
-            &format!(
-                "Add it with `rscr vault add --profile {profile} --domain <DOMAIN> --kind cookie|bearer|header`"
-            ),
-        ));
-    }
     let parsed_url = Url::parse(target_url).map_err(|e| {
         structured_error(
             "invalid_request",
@@ -874,6 +882,36 @@ pub fn resolve_profile_for_request(
             "Provide a full http:// or https:// URL",
         )
     })?;
+    let matches: Vec<(String, String)> = keys
+        .iter()
+        .filter_map(|(scope, key_id)| {
+            let domain = domain_from_auth_scope(scope)?;
+            (key_id == &profile).then(|| (scope.clone(), domain.to_owned()))
+        })
+        .collect();
+    if matches.is_empty() {
+        if let Some(inherited_auth) = crate::profile_inherit::resolve_inherited_profile_for_request(
+            &profile,
+            &vault,
+            &keys,
+            method,
+            target_url,
+            &parsed_url,
+            has_request_body,
+        )? {
+            return Ok(inherited_auth);
+        }
+        return Err(structured_error(
+            "auth_required",
+            &format!(
+                "Auth Vault profile '{profile}' was not found in {}",
+                path.display()
+            ),
+            &format!(
+                "Add it with `rscr vault add --profile {profile} --domain <DOMAIN> --kind cookie|bearer|header` or `rscr vault inherit import --profile {profile} --allow-domain <DOMAIN>`"
+            ),
+        ));
+    }
     let target_host = parsed_url.host_str().unwrap_or("");
     let (scope, domain) = matches
         .iter()
@@ -958,6 +996,8 @@ pub fn resolve_profile_for_request(
         kind: payload.kind,
         read_only: payload.read_only,
         headers,
+        persona: None,
+        inherited: false,
         secrets,
     })
 }
@@ -1372,6 +1412,8 @@ mod tests {
             kind: AuthCredentialKind::Bearer,
             read_only: true,
             headers: vec![("Authorization".into(), "Bearer tok-secret-9999".into())],
+            persona: None,
+            inherited: false,
             secrets: vec![
                 "tok-secret-9999".into(),
                 "Bearer tok-secret-9999".into(),
