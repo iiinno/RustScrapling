@@ -138,6 +138,18 @@ def _detect_fallbacks(command: str) -> list[str]:
     return hits
 
 
+def _safe_domains(urls: set[str]) -> set[str]:
+    out: set[str] = set()
+    for u in urls:
+        try:
+            netloc = urlparse(u).netloc.lower()
+            if netloc:
+                out.add(netloc)
+        except ValueError:
+            continue
+    return out
+
+
 def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
     """Compute comprehensive token, context-bloat, and tool-bottleneck metrics for a run."""
     records = load_transcripts(run_dir)
@@ -420,12 +432,8 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
         "web_fetch_audit": {
             "total_url_requests": len(fetched_url_requests),
             "unique_urls_fetched": len(unique_fetched_urls),
-            "unique_domains_fetched": len(
-                {urlparse(u).netloc.lower() for u in unique_fetched_urls if urlparse(u).netloc}
-            ),
-            "domains": sorted(
-                {urlparse(u).netloc.lower() for u in unique_fetched_urls if urlparse(u).netloc}
-            ),
+            "unique_domains_fetched": len(_safe_domains(unique_fetched_urls)),
+            "domains": sorted(_safe_domains(unique_fetched_urls)),
             "duplicate_url_fetches": max(0, len(fetched_url_requests) - len(unique_fetched_urls)),
             "research_calls": research_calls,
             "fetch_error_count": len(fetch_error_events),

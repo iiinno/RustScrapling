@@ -293,7 +293,7 @@ pub fn render_skill_md(compact: bool) -> String {
             "# RustScrapling (`rscr`) v{ver} — Research-First Web & X CLI\n\
 1. Web research: `rscr research \"<q>\" --max-urls 6 --md` (uses `$RUSTXNG_ENDPOINT`; fetches & ranks cited Markdown).\n\
 2. X research (no login, auto-uses `$RUSTXNG_ENDPOINT`):\n\
-   - Bulk (20-50 posts): `rscr x search \"<q>\" --broad --posts-only --limit 25 --sort likes --md --max-chars 4000` (`--from @u`, `--since/--until YYYY-MM-DD`, `--lang ja`, `--exclude w`, `--min-likes N`).\n\
+   - Bulk (20-50 posts): `rscr x search \"<q>\" --broad --posts-only --limit 25 --sort likes --md` (`--from @u`, `--since/--until YYYY-MM-DD`, `--lang ja`, `--exclude w`, `--min-likes N`).\n\
    - Profile/thread/trends: `rscr x profile <handle> --md`; `rscr x read <url> --unroll --md`; `rscr x comments <url> --md`; `rscr x trends --md`.\n\
 3. Batch drill-down: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<terms>\" --md --max-chars 1500`.\n\
 4. Long docs: `rscr auto <URL> --query \"<terms>\" --md` or `--outline --md` -> `--section s1,s2 --md`.\n\
