@@ -2209,6 +2209,7 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
         llms_txt: false,
         archive_fallback: false,
         unfold: false,
+        warmup: false,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,
             profile: None,

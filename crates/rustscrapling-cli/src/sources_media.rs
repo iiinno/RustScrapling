@@ -615,6 +615,7 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
         geoip_db: None,
         llms_txt: false,
         archive_fallback: false,
+        warmup: false,
         unfold: false,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,

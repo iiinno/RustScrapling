@@ -43,7 +43,7 @@ pub mod sticky_proxy;
 mod types;
 pub mod vault;
 pub mod waf;
-mod warmup;
+pub mod warmup;
 
 pub(crate) use ladder::{blocked_page, NO_BROWSER_HINT};
 pub use ladder::{
@@ -114,6 +114,10 @@ pub use sticky_proxy::{
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{
     classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor,
+};
+pub use warmup::{
+    TrustWarmupHop, TrustWarmupMetadata, TRUST_WARMUP_MAX_DELAY_MS, TRUST_WARMUP_MAX_HOPS,
+    TRUST_WARMUP_MIN_DELAY_MS,
 };
 
 #[derive(Clone)]
