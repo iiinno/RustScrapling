@@ -27,12 +27,36 @@ use crate::BrowserPage;
 
 /// Strict default maximum number of in-page expand button clicks.
 pub const DEFAULT_MAX_EXPAND_CLICKS: usize = 3;
+/// Default maximum number of closed `<details>` elements opened when `unfold` is enabled.
+pub const DEFAULT_MAX_UNFOLD_DETAILS: usize = 50;
+/// Default maximum number of `aria-expanded="false"` accordions clicked when `unfold` is enabled.
+pub const DEFAULT_MAX_UNFOLD_ACCORDIONS: usize = 20;
+/// Default maximum number of `[role="tab"]` controls harvested when `unfold` is enabled.
+pub const DEFAULT_MAX_UNFOLD_TABS: usize = 20;
+/// Default maximum number of read-only expand clicks when `unfold` is enabled.
+pub const DEFAULT_MAX_UNFOLD_EXPAND_CLICKS: usize = 6;
 /// Default maximum number of incremental lazy-load scroll steps.
 pub const DEFAULT_MAX_SCROLL_STEPS: usize = 4;
 /// Default settle delay (ms) after each scroll step for lazy prose to render.
 pub const DEFAULT_SCROLL_SETTLE_MS: u64 = 250;
 /// Default settle delay (ms) after a consent or expand click.
 pub const DEFAULT_INTERACTION_SETTLE_MS: u64 = 150;
+
+fn default_max_unfold_details() -> usize {
+    DEFAULT_MAX_UNFOLD_DETAILS
+}
+
+fn default_max_unfold_accordions() -> usize {
+    DEFAULT_MAX_UNFOLD_ACCORDIONS
+}
+
+fn default_max_unfold_tabs() -> usize {
+    DEFAULT_MAX_UNFOLD_TABS
+}
+
+fn default_max_unfold_expand_clicks() -> usize {
+    DEFAULT_MAX_UNFOLD_EXPAND_CLICKS
+}
 
 /// Kind of pre-extraction interaction recorded in output metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +81,19 @@ pub struct PreExtractOptions {
     pub dismiss_consent: bool,
     pub expand_content: bool,
     pub lazy_scroll: bool,
+    /// Opt-in non-destructive UI auto-unfold & tab harvest (`--unfold`, #301).
+    /// Disabled by default so D-018 hidden-element exclusion stays strict.
+    #[serde(default)]
+    pub unfold: bool,
     pub max_expand_clicks: usize,
+    #[serde(default = "default_max_unfold_details")]
+    pub max_unfold_details: usize,
+    #[serde(default = "default_max_unfold_accordions")]
+    pub max_unfold_accordions: usize,
+    #[serde(default = "default_max_unfold_tabs")]
+    pub max_unfold_tabs: usize,
+    #[serde(default = "default_max_unfold_expand_clicks")]
+    pub max_unfold_expand_clicks: usize,
     pub max_scroll_steps: usize,
     pub scroll_settle_ms: u64,
     pub interaction_settle_ms: u64,
@@ -79,7 +115,12 @@ impl Default for PreExtractOptions {
             dismiss_consent: true,
             expand_content: true,
             lazy_scroll: true,
+            unfold: false,
             max_expand_clicks: DEFAULT_MAX_EXPAND_CLICKS,
+            max_unfold_details: DEFAULT_MAX_UNFOLD_DETAILS,
+            max_unfold_accordions: DEFAULT_MAX_UNFOLD_ACCORDIONS,
+            max_unfold_tabs: DEFAULT_MAX_UNFOLD_TABS,
+            max_unfold_expand_clicks: DEFAULT_MAX_UNFOLD_EXPAND_CLICKS,
             max_scroll_steps: DEFAULT_MAX_SCROLL_STEPS,
             scroll_settle_ms: DEFAULT_SCROLL_SETTLE_MS,
             interaction_settle_ms: DEFAULT_INTERACTION_SETTLE_MS,
@@ -152,13 +193,122 @@ pub struct ExpandCandidate {
     #[serde(default)]
     pub has_form_action: bool,
     #[serde(default)]
+    pub mutating_method: String,
+    #[serde(default)]
     pub onclick: String,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub classes: String,
     #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
     pub from_playbook: bool,
+}
+
+/// DOM descriptor for a closed `<details>` element considered by `--unfold`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailsCandidate {
+    pub index: usize,
+    #[serde(default)]
+    pub selector: String,
+    #[serde(default)]
+    pub summary_text: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub classes: String,
+    #[serde(default)]
+    pub hidden_ancestor: bool,
+}
+
+/// DOM descriptor for an `aria-expanded="false"` accordion/FAQ toggle considered by `--unfold`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccordionCandidate {
+    pub index: usize,
+    #[serde(default)]
+    pub selector: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub button_type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub aria_expanded: String,
+    #[serde(default)]
+    pub aria_haspopup: String,
+    #[serde(default)]
+    pub href: Option<String>,
+    #[serde(default)]
+    pub resolved_href: Option<String>,
+    #[serde(default)]
+    pub target_attr: String,
+    #[serde(default)]
+    pub in_form: bool,
+    #[serde(default)]
+    pub has_form_action: bool,
+    #[serde(default)]
+    pub mutating_method: String,
+    #[serde(default)]
+    pub onclick: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub classes: String,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub in_chrome_landmark: bool,
+}
+
+/// DOM descriptor for a `[role="tab"]` control considered by `--unfold`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabCandidate {
+    pub index: usize,
+    #[serde(default)]
+    pub group_id: usize,
+    #[serde(default)]
+    pub selector: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub button_type: String,
+    #[serde(default)]
+    pub aria_selected: String,
+    #[serde(default)]
+    pub aria_controls: String,
+    #[serde(default)]
+    pub href: Option<String>,
+    #[serde(default)]
+    pub resolved_href: Option<String>,
+    #[serde(default)]
+    pub target_attr: String,
+    #[serde(default)]
+    pub in_form: bool,
+    #[serde(default)]
+    pub has_form_action: bool,
+    #[serde(default)]
+    pub mutating_method: String,
+    #[serde(default)]
+    pub onclick: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub classes: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// One harvested tab panel (tab name + captured inner HTML) ready for DOM injection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestedTab {
+    pub label: String,
+    pub html: String,
 }
 
 /// Action selected by [`select_expand_candidate`].
@@ -281,6 +431,20 @@ const KNOWN_CMP_REJECT_TOKENS: &[&str] = &[
 
 const EXPAND_PHRASES: &[&str] = &["続きを読む", "もっと見る", "read more", "show more"];
 
+const UNFOLD_EXPAND_PHRASES: &[&str] = &[
+    "すべて表示",
+    "全て表示",
+    "もっと表示",
+    "すべて見る",
+    "全て見る",
+    "show all",
+    "view all",
+    "load more",
+    "expand all",
+    "see more",
+    "see all",
+];
+
 const FORBIDDEN_EXPAND_TEXT_TOKENS: &[&str] = &[
     "login",
     "log in",
@@ -288,6 +452,10 @@ const FORBIDDEN_EXPAND_TEXT_TOKENS: &[&str] = &[
     "signin",
     "sign up",
     "signup",
+    "logout",
+    "log out",
+    "sign out",
+    "signout",
     "register",
     "subscribe",
     "membership",
@@ -302,8 +470,16 @@ const FORBIDDEN_EXPAND_TEXT_TOKENS: &[&str] = &[
     "pricing",
     "upgrade",
     "submit",
+    "delete",
+    "remove",
+    "destroy",
+    "unsubscribe",
+    "revoke",
+    "deactivate",
     "ログイン",
     "サインイン",
+    "ログアウト",
+    "サインアウト",
     "会員登録",
     "新規登録",
     "有料会員",
@@ -313,7 +489,13 @@ const FORBIDDEN_EXPAND_TEXT_TOKENS: &[&str] = &[
     "注文",
     "申し込む",
     "購読",
+    "決済",
+    "支払い",
     "送信",
+    "削除",
+    "消去",
+    "退会",
+    "解約",
 ];
 
 const FORBIDDEN_EXPAND_ATTR_TOKENS: &[&str] = &[
@@ -322,6 +504,9 @@ const FORBIDDEN_EXPAND_ATTR_TOKENS: &[&str] = &[
     "sign-in",
     "signup",
     "sign-up",
+    "logout",
+    "signout",
+    "sign-out",
     "register",
     "checkout",
     "purchase",
@@ -329,6 +514,86 @@ const FORBIDDEN_EXPAND_ATTR_TOKENS: &[&str] = &[
     "add-to-cart",
     "paywall",
     "subscribe",
+    "delete",
+    "remove",
+    "destroy",
+    "submit",
+    "form-submit",
+    "post-action",
+    "billing",
+    "payment",
+];
+
+/// Unambiguous substring blocklist for `--unfold` interactive controls
+/// (`aria-expanded="false"`, `[role="tab"]`, and unfold expand buttons).
+const FORBIDDEN_UNFOLD_TEXT_SUBSTRINGS: &[&str] = &[
+    "login",
+    "log in",
+    "sign in",
+    "signin",
+    "sign up",
+    "signup",
+    "logout",
+    "log out",
+    "sign out",
+    "signout",
+    "register",
+    "subscribe",
+    "unsubscribe",
+    "membership",
+    "purchase",
+    "checkout",
+    "add to cart",
+    "payment",
+    "upgrade",
+    "submit",
+    "delete",
+    "remove",
+    "destroy",
+    "revoke",
+    "deactivate",
+    "ログイン",
+    "サインイン",
+    "ログアウト",
+    "サインアウト",
+    "会員登録",
+    "新規登録",
+    "有料会員",
+    "購入",
+    "買う",
+    "カート",
+    "注文",
+    "申し込む",
+    "購読",
+    "決済",
+    "支払い",
+    "送信",
+    "削除",
+    "消去",
+    "退会",
+    "解約",
+    "投稿",
+];
+
+/// Short ASCII tokens matched on word boundaries so words like "payload",
+/// "border", or "postgresql" are never falsely rejected.
+const FORBIDDEN_UNFOLD_TEXT_WORDS: &[&str] = &[
+    "buy", "cart", "order", "pay", "post", "send", "drop", "erase", "auth",
+];
+
+const FORBIDDEN_ONCLICK_TOKENS: &[&str] = &[
+    "submit(",
+    "fetch(",
+    "xmlhttprequest",
+    ".post(",
+    ".delete(",
+    "delete",
+    "remove",
+    "logout",
+    "signout",
+    "checkout",
+    "purchase",
+    "confirm(",
 ];
 
 fn normalize_text(raw: &str) -> String {
@@ -446,6 +711,127 @@ pub fn is_expand_button_text(raw: &str) -> bool {
     EXPAND_PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
+/// Returns true if button text matches one of the extended read-only unfold labels
+/// enabled only when `--unfold` is explicitly requested.
+pub fn is_unfold_expand_button_text(raw: &str) -> bool {
+    let text = normalize_text(raw);
+    if text.is_empty() || text.chars().count() > 48 {
+        return false;
+    }
+    UNFOLD_EXPAND_PHRASES
+        .iter()
+        .any(|phrase| text.contains(phrase))
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| part == word)
+}
+
+fn is_mutating_http_method(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("get")
+}
+
+struct ControlGuard<'a> {
+    tag: &'a str,
+    button_type: &'a str,
+    text: &'a str,
+    href: Option<&'a str>,
+    resolved_href: Option<&'a str>,
+    target_attr: &'a str,
+    in_form: bool,
+    has_form_action: bool,
+    mutating_method: &'a str,
+    onclick: &'a str,
+    id: &'a str,
+    classes: &'a str,
+    selector: &'a str,
+    disabled: bool,
+}
+
+fn is_non_destructive_control(
+    c: &ControlGuard<'_>,
+    page_url: &str,
+    strict_expand_words: bool,
+) -> bool {
+    if c.disabled {
+        return false;
+    }
+
+    let tag = c.tag.to_ascii_lowercase();
+    let button_type = c.button_type.to_ascii_lowercase();
+
+    // Never click form submit/image/reset controls.
+    if tag == "input" && matches!(button_type.as_str(), "submit" | "image" | "reset") {
+        return false;
+    }
+    if tag == "button" {
+        if button_type == "submit" || button_type == "reset" {
+            return false;
+        }
+        // HTML default <button> inside <form> without explicit type="button" submits the form.
+        if c.in_form && button_type != "button" {
+            return false;
+        }
+    }
+    if c.has_form_action || is_mutating_http_method(c.mutating_method) {
+        return false;
+    }
+
+    let onclick_lower = c.onclick.to_ascii_lowercase();
+    if FORBIDDEN_ONCLICK_TOKENS
+        .iter()
+        .any(|tok| onclick_lower.contains(tok))
+    {
+        return false;
+    }
+
+    // Never follow links that open a new tab or navigate off-page.
+    if c.target_attr.eq_ignore_ascii_case("_blank") {
+        return false;
+    }
+    if tag == "a" {
+        if let Some(raw_href) = c.href {
+            if !is_safe_in_page_href(raw_href, c.resolved_href, page_url) {
+                return false;
+            }
+        }
+    }
+
+    // Never click login, purchase, checkout, delete, POST, or submit controls.
+    let text = normalize_text(c.text);
+    if strict_expand_words {
+        if FORBIDDEN_EXPAND_TEXT_TOKENS
+            .iter()
+            .any(|tok| text.contains(tok))
+        {
+            return false;
+        }
+    } else if FORBIDDEN_UNFOLD_TEXT_SUBSTRINGS
+        .iter()
+        .any(|tok| text.contains(tok))
+        || FORBIDDEN_UNFOLD_TEXT_WORDS
+            .iter()
+            .any(|word| contains_ascii_word(&text, word))
+    {
+        return false;
+    }
+
+    let attrs = format!(
+        "{} {} {} {}",
+        c.id,
+        c.classes,
+        c.selector,
+        c.href.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    !FORBIDDEN_EXPAND_ATTR_TOKENS
+        .iter()
+        .any(|tok| attrs.contains(tok))
+}
+
 fn is_safe_in_page_href(raw_href: &str, resolved_href: Option<&str>, page_url: &str) -> bool {
     let trimmed = raw_href.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -474,63 +860,39 @@ fn is_safe_in_page_href(raw_href: &str, resolved_href: Option<&str>, page_url: &
 
 /// Returns true if an expand candidate is safe to click (in-page prose expansion only).
 pub fn is_safe_expand_candidate(c: &ExpandCandidate, page_url: &str) -> bool {
-    let tag = c.tag.to_ascii_lowercase();
-    let button_type = c.button_type.to_ascii_lowercase();
+    is_safe_expand_candidate_for_mode(c, page_url, false)
+}
 
-    // Never click form submit buttons.
-    if tag == "input" && button_type == "submit" {
-        return false;
-    }
-    if tag == "button" {
-        if button_type == "submit" {
-            return false;
-        }
-        // HTML default <button> inside <form> without explicit type="button"/"reset" submits the form.
-        if c.in_form && button_type != "button" && button_type != "reset" {
-            return false;
-        }
-    }
-    if c.has_form_action || c.onclick.to_ascii_lowercase().contains("submit(") {
-        return false;
-    }
-
-    // Never follow links that open a new tab or navigate off-page.
-    if c.target_attr.eq_ignore_ascii_case("_blank") {
-        return false;
-    }
-    if tag == "a" {
-        if let Some(raw_href) = c.href.as_deref() {
-            if !is_safe_in_page_href(raw_href, c.resolved_href.as_deref(), page_url) {
-                return false;
-            }
-        }
-    }
-
-    // Never click login, purchase, checkout, or submit controls.
-    let text = normalize_text(&c.text);
-    if FORBIDDEN_EXPAND_TEXT_TOKENS
-        .iter()
-        .any(|tok| text.contains(tok))
-    {
-        return false;
-    }
-    let attrs = format!(
-        "{} {} {} {}",
-        c.id,
-        c.classes,
-        c.selector,
-        c.href.as_deref().unwrap_or("")
-    )
-    .to_ascii_lowercase();
-    if FORBIDDEN_EXPAND_ATTR_TOKENS
-        .iter()
-        .any(|tok| attrs.contains(tok))
-    {
+/// Returns true if an expand candidate is safe to click under the given `unfold` mode.
+pub fn is_safe_expand_candidate_for_mode(
+    c: &ExpandCandidate,
+    page_url: &str,
+    unfold: bool,
+) -> bool {
+    let guard = ControlGuard {
+        tag: &c.tag,
+        button_type: &c.button_type,
+        text: &c.text,
+        href: c.href.as_deref(),
+        resolved_href: c.resolved_href.as_deref(),
+        target_attr: &c.target_attr,
+        in_form: c.in_form,
+        has_form_action: c.has_form_action,
+        mutating_method: &c.mutating_method,
+        onclick: &c.onclick,
+        id: &c.id,
+        classes: &c.classes,
+        selector: &c.selector,
+        disabled: c.disabled,
+    };
+    if !is_non_destructive_control(&guard, page_url, true) {
         return false;
     }
 
     // Must match playbook selector or safe expand button text.
-    c.from_playbook || is_expand_button_text(&c.text)
+    c.from_playbook
+        || is_expand_button_text(&c.text)
+        || (unfold && is_unfold_expand_button_text(&c.text))
 }
 
 /// Choose the next safe in-page expand button to click.
@@ -538,13 +900,176 @@ pub fn select_expand_candidate(
     candidates: &[ExpandCandidate],
     page_url: &str,
 ) -> Option<ExpandDecision> {
+    select_expand_candidate_for_mode(candidates, page_url, false)
+}
+
+/// Choose the next safe in-page expand button to click under the given `unfold` mode.
+pub fn select_expand_candidate_for_mode(
+    candidates: &[ExpandCandidate],
+    page_url: &str,
+    unfold: bool,
+) -> Option<ExpandDecision> {
     candidates
         .iter()
-        .find(|c| is_safe_expand_candidate(c, page_url))
+        .find(|c| is_safe_expand_candidate_for_mode(c, page_url, unfold))
         .map(|c| ExpandDecision {
             index: c.index,
             target: display_target(&c.selector, &c.text),
         })
+}
+
+/// Returns true if a closed `<details>` candidate is safe to unfold.
+///
+/// Opening `<details>` only sets the DOM `open` attribute (never triggers form
+/// submission or network mutations), so only hidden-ancestor traps are excluded.
+pub fn is_safe_unfold_details_candidate(c: &DetailsCandidate) -> bool {
+    !c.hidden_ancestor
+}
+
+/// Select up to `max_details` safe closed `<details>` elements to unfold.
+pub fn select_unfold_details(
+    candidates: &[DetailsCandidate],
+    max_details: usize,
+) -> Vec<DetailsCandidate> {
+    candidates
+        .iter()
+        .filter(|c| is_safe_unfold_details_candidate(c))
+        .take(max_details)
+        .cloned()
+        .collect()
+}
+
+/// Returns true if an `aria-expanded="false"` accordion/FAQ toggle is safe to click.
+pub fn is_safe_unfold_accordion_candidate(c: &AccordionCandidate, page_url: &str) -> bool {
+    if !c.aria_expanded.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    if c.role.eq_ignore_ascii_case("tab") {
+        return false;
+    }
+    if c.in_chrome_landmark {
+        return false;
+    }
+    let haspopup = c.aria_haspopup.trim();
+    if !haspopup.is_empty() && !haspopup.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    let guard = ControlGuard {
+        tag: &c.tag,
+        button_type: &c.button_type,
+        text: &c.text,
+        href: c.href.as_deref(),
+        resolved_href: c.resolved_href.as_deref(),
+        target_attr: &c.target_attr,
+        in_form: c.in_form,
+        has_form_action: c.has_form_action,
+        mutating_method: &c.mutating_method,
+        onclick: &c.onclick,
+        id: &c.id,
+        classes: &c.classes,
+        selector: &c.selector,
+        disabled: c.disabled,
+    };
+    is_non_destructive_control(&guard, page_url, false)
+}
+
+/// Choose the next safe `aria-expanded="false"` accordion toggle to click.
+pub fn select_unfold_accordion_candidate(
+    candidates: &[AccordionCandidate],
+    page_url: &str,
+) -> Option<ExpandDecision> {
+    candidates
+        .iter()
+        .find(|c| is_safe_unfold_accordion_candidate(c, page_url))
+        .map(|c| ExpandDecision {
+            index: c.index,
+            target: format!("accordion:{}", display_target(&c.selector, &c.text)),
+        })
+}
+
+/// Returns true if a `[role="tab"]` control is safe to click for tab harvesting.
+pub fn is_safe_unfold_tab_candidate(c: &TabCandidate, page_url: &str) -> bool {
+    let guard = ControlGuard {
+        tag: &c.tag,
+        button_type: &c.button_type,
+        text: &c.label,
+        href: c.href.as_deref(),
+        resolved_href: c.resolved_href.as_deref(),
+        target_attr: &c.target_attr,
+        in_form: c.in_form,
+        has_form_action: c.has_form_action,
+        mutating_method: &c.mutating_method,
+        onclick: &c.onclick,
+        id: &c.id,
+        classes: &c.classes,
+        selector: &c.selector,
+        disabled: c.disabled,
+    };
+    is_non_destructive_control(&guard, page_url, false)
+}
+
+/// Select safe `[role="tab"]` controls in document order for tablists that have
+/// at least 2 safe tabs, bounded by `max_tabs`.
+pub fn select_unfold_tabs(
+    candidates: &[TabCandidate],
+    page_url: &str,
+    max_tabs: usize,
+) -> Vec<TabCandidate> {
+    if max_tabs == 0 {
+        return Vec::new();
+    }
+    let safe: Vec<&TabCandidate> = candidates
+        .iter()
+        .filter(|c| is_safe_unfold_tab_candidate(c, page_url))
+        .collect();
+    let mut group_counts = std::collections::HashMap::<usize, usize>::new();
+    for c in &safe {
+        *group_counts.entry(c.group_id).or_insert(0) += 1;
+    }
+    safe.into_iter()
+        .filter(|c| group_counts.get(&c.group_id).copied().unwrap_or(0) >= 2)
+        .take(max_tabs)
+        .cloned()
+        .collect()
+}
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render harvested tab panels as a visible semantic `<section>` with `<h3>`
+/// headings so `rustscrapling-extract` captures every tab in document order.
+pub fn build_tab_harvest_html(tabs: &[HarvestedTab]) -> String {
+    let non_empty: Vec<&HarvestedTab> = tabs.iter().filter(|t| !t.html.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<section data-rs-unfolded-tabs=\"1\">");
+    for (idx, tab) in non_empty.iter().enumerate() {
+        let label = tab.label.trim();
+        let heading = if label.is_empty() {
+            format!("Tab {}", idx + 1)
+        } else {
+            escape_html_text(label)
+        };
+        out.push_str("<div data-rs-unfolded-tab=\"1\"><h3>");
+        out.push_str(&heading);
+        out.push_str("</h3>");
+        out.push_str(tab.html.trim());
+        out.push_str("</div>");
+    }
+    out.push_str("</section>");
+    out
 }
 
 /// Whether the document/container has scrollable overflow worth probing.
@@ -615,8 +1140,30 @@ pub async fn run_pre_extract(
         }
     }
 
-    if options.expand_content && options.max_expand_clicks > 0 {
-        let expand_actions = run_expand_pass(page, options).await;
+    if options.unfold {
+        if options.max_unfold_details > 0 {
+            let details_actions = run_unfold_details_pass(page, options).await;
+            actions.extend(details_actions);
+        }
+        if options.max_unfold_accordions > 0 {
+            let accordion_actions = run_unfold_accordion_pass(page, options).await;
+            actions.extend(accordion_actions);
+        }
+        if options.max_unfold_tabs > 0 {
+            let tab_actions = run_unfold_tabs_pass(page, options).await;
+            actions.extend(tab_actions);
+        }
+    }
+
+    let effective_expand_cap = if options.unfold {
+        options
+            .max_expand_clicks
+            .max(options.max_unfold_expand_clicks)
+    } else {
+        options.max_expand_clicks
+    };
+    if options.expand_content && effective_expand_cap > 0 {
+        let expand_actions = run_expand_pass(page, options, effective_expand_cap).await;
         actions.extend(expand_actions);
     }
 
@@ -657,10 +1204,183 @@ async fn run_consent_pass(
     }
 }
 
-async fn run_expand_pass(page: &BrowserPage, options: &PreExtractOptions) -> Vec<PerformedAction> {
+async fn run_unfold_details_pass(
+    page: &BrowserPage,
+    options: &PreExtractOptions,
+) -> Vec<PerformedAction> {
+    let probe_js = build_unfold_details_probe_js();
+    let Ok(value) = page.evaluate(&probe_js).await else {
+        return Vec::new();
+    };
+    let Some(candidates_val) = value.get("candidates").cloned() else {
+        return Vec::new();
+    };
+    let Ok(candidates) = serde_json::from_value::<Vec<DetailsCandidate>>(candidates_val) else {
+        return Vec::new();
+    };
+    let selected = select_unfold_details(&candidates, options.max_unfold_details);
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let indices: Vec<usize> = selected.iter().map(|c| c.index).collect();
+    let open_js = build_unfold_details_open_js(&indices);
+    let opened = page
+        .evaluate(&open_js)
+        .await
+        .ok()
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    if opened == 0 {
+        return Vec::new();
+    }
+    selected
+        .into_iter()
+        .take(opened)
+        .map(|c| PerformedAction {
+            kind: PerformedActionKind::Expand,
+            target: format!("details:{}", display_target(&c.selector, &c.summary_text)),
+        })
+        .collect()
+}
+
+async fn run_unfold_accordion_pass(
+    page: &BrowserPage,
+    options: &PreExtractOptions,
+) -> Vec<PerformedAction> {
+    let mut performed = Vec::new();
+    let probe_js = build_unfold_accordion_probe_js();
+    for _ in 0..options.max_unfold_accordions {
+        let Ok(value) = page.evaluate(&probe_js).await else {
+            break;
+        };
+        let Some(candidates_val) = value.get("candidates").cloned() else {
+            break;
+        };
+        let page_url = value
+            .get("page_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Ok(candidates) = serde_json::from_value::<Vec<AccordionCandidate>>(candidates_val)
+        else {
+            break;
+        };
+        let Some(decision) = select_unfold_accordion_candidate(&candidates, page_url) else {
+            break;
+        };
+        let click_js = build_unfold_accordion_click_js(decision.index);
+        let clicked = page
+            .evaluate(&click_js)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !clicked {
+            break;
+        }
+        performed.push(PerformedAction {
+            kind: PerformedActionKind::Expand,
+            target: decision.target,
+        });
+        if options.interaction_settle_ms > 0 {
+            sleep(Duration::from_millis(options.interaction_settle_ms)).await;
+        }
+    }
+    performed
+}
+
+async fn run_unfold_tabs_pass(
+    page: &BrowserPage,
+    options: &PreExtractOptions,
+) -> Vec<PerformedAction> {
+    let mut performed = Vec::new();
+    let probe_js = build_unfold_tabs_probe_js();
+    let Ok(value) = page.evaluate(&probe_js).await else {
+        return performed;
+    };
+    let Some(candidates_val) = value.get("candidates").cloned() else {
+        return performed;
+    };
+    let page_url = value
+        .get("page_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Ok(candidates) = serde_json::from_value::<Vec<TabCandidate>>(candidates_val) else {
+        return performed;
+    };
+    let selected = select_unfold_tabs(&candidates, page_url, options.max_unfold_tabs);
+    if selected.is_empty() {
+        let _ = page.evaluate(&build_unfold_tabs_cleanup_js()).await;
+        return performed;
+    }
+
+    let mut group_order = Vec::<usize>::new();
+    let mut harvested_by_group = std::collections::HashMap::<usize, Vec<HarvestedTab>>::new();
+
+    for tab in &selected {
+        if !group_order.contains(&tab.group_id) {
+            group_order.push(tab.group_id);
+        }
+        let activate_js = build_unfold_tab_activate_js(tab.index);
+        let activated = page
+            .evaluate(&activate_js)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !activated {
+            continue;
+        }
+        if !tab.aria_selected.eq_ignore_ascii_case("true") && options.interaction_settle_ms > 0 {
+            sleep(Duration::from_millis(options.interaction_settle_ms)).await;
+        }
+        let capture_js = build_unfold_tab_capture_js(tab.index, tab.group_id);
+        if let Ok(captured) = page.evaluate(&capture_js).await {
+            let html = captured
+                .get("html")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let label = captured
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&tab.label)
+                .to_owned();
+            if !html.trim().is_empty() {
+                harvested_by_group
+                    .entry(tab.group_id)
+                    .or_default()
+                    .push(HarvestedTab { label, html });
+                performed.push(PerformedAction {
+                    kind: PerformedActionKind::Expand,
+                    target: format!("tab:{}", display_target(&tab.selector, &tab.label)),
+                });
+            }
+        }
+    }
+
+    for group_id in group_order {
+        if let Some(tabs) = harvested_by_group.get(&group_id) {
+            let combined_html = build_tab_harvest_html(tabs);
+            if !combined_html.is_empty() {
+                let inject_js = build_unfold_tab_inject_js(group_id, &combined_html);
+                let _ = page.evaluate(&inject_js).await;
+            }
+        }
+    }
+
+    let _ = page.evaluate(&build_unfold_tabs_cleanup_js()).await;
+    performed
+}
+
+async fn run_expand_pass(
+    page: &BrowserPage,
+    options: &PreExtractOptions,
+    max_clicks: usize,
+) -> Vec<PerformedAction> {
     let mut performed = Vec::new();
     let probe_js = build_expand_probe_js(&options.expand_selectors);
-    for _ in 0..options.max_expand_clicks {
+    for _ in 0..max_clicks {
         let Ok(value) = page.evaluate(&probe_js).await else {
             break;
         };
@@ -674,7 +1394,9 @@ async fn run_expand_pass(page: &BrowserPage, options: &PreExtractOptions) -> Vec
         let Ok(candidates) = serde_json::from_value::<Vec<ExpandCandidate>>(candidates_val) else {
             break;
         };
-        let Some(decision) = select_expand_candidate(&candidates, page_url) else {
+        let Some(decision) =
+            select_expand_candidate_for_mode(&candidates, page_url, options.unfold)
+        else {
             break;
         };
         let click_js = build_expand_click_js(decision.index);
@@ -927,6 +1649,15 @@ fn build_expand_probe_js(custom_selectors: &[String]) -> String {
     refs.push(el);
     const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120);
     const rawHref = el.getAttribute('href');
+    const mutMethod = (
+      el.getAttribute('formmethod') ||
+      el.getAttribute('data-method') ||
+      el.getAttribute('data-turbo-method') ||
+      (el.hasAttribute('hx-post') ? 'post' : '') ||
+      (el.hasAttribute('hx-put') ? 'put' : '') ||
+      (el.hasAttribute('hx-delete') ? 'delete' : '') ||
+      (el.hasAttribute('hx-patch') ? 'patch' : '')
+    ).toLowerCase();
     list.push({{
       index: idx,
       selector: selector || descSelector(el),
@@ -938,9 +1669,11 @@ fn build_expand_probe_js(custom_selectors: &[String]) -> String {
       target_attr: el.getAttribute('target') || '',
       in_form: Boolean(el.closest && el.closest('form')),
       has_form_action: Boolean(el.getAttribute('formaction')),
+      mutating_method: mutMethod,
       onclick: el.getAttribute('onclick') || '',
       id: el.id || '',
       classes: typeof el.className === 'string' ? el.className : '',
+      disabled: Boolean(el.disabled) || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true',
       from_playbook: !!fromPlaybook
     }});
   }}
@@ -978,6 +1711,333 @@ fn build_expand_click_js(index: usize) -> String {
   }} catch (_) {{ return false; }}
 }})()"#
     )
+}
+
+fn build_unfold_details_probe_js() -> String {
+    r#"(() => {
+  const list = [];
+  const refs = [];
+
+  function hasHiddenAncestor(el) {
+    let cur = el.parentElement;
+    while (cur && cur !== document.documentElement) {
+      if (cur.hasAttribute('hidden') || cur.hasAttribute('inert')) return true;
+      if ((cur.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
+      const st = window.getComputedStyle(cur);
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function descSelector(el) {
+    if (el.id) return '#' + el.id;
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    return cls ? 'details.' + cls : 'details';
+  }
+
+  for (const el of document.querySelectorAll('details:not([open])')) {
+    const idx = refs.length;
+    refs.push(el);
+    const summary = el.querySelector(':scope > summary') || el.querySelector('summary');
+    const summaryText = summary ? (summary.innerText || summary.textContent || '').trim().slice(0, 120) : '';
+    list.push({
+      index: idx,
+      selector: descSelector(el),
+      summary_text: summaryText,
+      id: el.id || '',
+      classes: typeof el.className === 'string' ? el.className : '',
+      hidden_ancestor: hasHiddenAncestor(el)
+    });
+  }
+
+  window.__rsPreExtractDetails = refs;
+  return { candidates: list };
+})()"#
+        .to_owned()
+}
+
+fn build_unfold_details_open_js(indices: &[usize]) -> String {
+    let idx_json = json!(indices).to_string();
+    format!(
+        r#"(() => {{
+  const refs = window.__rsPreExtractDetails || [];
+  delete window.__rsPreExtractDetails;
+  const indices = {idx_json};
+  let opened = 0;
+  for (const i of indices) {{
+    const el = refs[i];
+    if (!el) continue;
+    try {{
+      el.open = true;
+      el.setAttribute('open', '');
+      opened++;
+    }} catch (_) {{}}
+  }}
+  return opened;
+}})()"#
+    )
+}
+
+fn build_unfold_accordion_probe_js() -> String {
+    r#"(() => {
+  const list = [];
+  const refs = [];
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.dataset && el.dataset.rsUnfolded === '1') return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function descSelector(el) {
+    if (el.id) return '#' + el.id;
+    const tag = (el.tagName || '').toLowerCase();
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    return cls ? tag + '.' + cls : tag;
+  }
+
+  for (const el of document.querySelectorAll('[aria-expanded="false"]')) {
+    if (!isVisible(el)) continue;
+    const idx = refs.length;
+    refs.push(el);
+    const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120);
+    const rawHref = el.getAttribute('href');
+    const mutMethod = (
+      el.getAttribute('formmethod') ||
+      el.getAttribute('data-method') ||
+      el.getAttribute('data-turbo-method') ||
+      (el.hasAttribute('hx-post') ? 'post' : '') ||
+      (el.hasAttribute('hx-put') ? 'put' : '') ||
+      (el.hasAttribute('hx-delete') ? 'delete' : '') ||
+      (el.hasAttribute('hx-patch') ? 'patch' : '')
+    ).toLowerCase();
+    list.push({
+      index: idx,
+      selector: descSelector(el),
+      tag: (el.tagName || '').toLowerCase(),
+      role: (el.getAttribute('role') || '').toLowerCase(),
+      button_type: (el.getAttribute('type') || '').toLowerCase(),
+      text: text,
+      aria_expanded: (el.getAttribute('aria-expanded') || '').toLowerCase(),
+      aria_haspopup: (el.getAttribute('aria-haspopup') || '').toLowerCase(),
+      href: rawHref !== null ? rawHref : null,
+      resolved_href: typeof el.href === 'string' && el.href ? el.href : null,
+      target_attr: el.getAttribute('target') || '',
+      in_form: Boolean(el.closest && el.closest('form')),
+      has_form_action: Boolean(el.getAttribute('formaction')),
+      mutating_method: mutMethod,
+      onclick: el.getAttribute('onclick') || '',
+      id: el.id || '',
+      classes: typeof el.className === 'string' ? el.className : '',
+      disabled: Boolean(el.disabled) || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true',
+      in_chrome_landmark: Boolean(el.closest && el.closest('nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"]'))
+    });
+  }
+
+  window.__rsPreExtractAccordion = refs;
+  return { page_url: window.location.href || '', candidates: list };
+})()"#
+        .to_owned()
+}
+
+fn build_unfold_accordion_click_js(index: usize) -> String {
+    format!(
+        r#"(() => {{
+  const refs = window.__rsPreExtractAccordion || [];
+  const el = refs[{index}];
+  delete window.__rsPreExtractAccordion;
+  if (!el) return false;
+  try {{
+    if (el.dataset) el.dataset.rsUnfolded = '1';
+    el.click();
+    return true;
+  }} catch (_) {{ return false; }}
+}})()"#
+    )
+}
+
+fn build_unfold_tabs_probe_js() -> String {
+    r#"(() => {
+  const list = [];
+  const refs = [];
+  const groupEls = [];
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function descSelector(el) {
+    if (el.id) return '#' + el.id;
+    const tag = (el.tagName || '').toLowerCase();
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      : '';
+    return cls ? tag + '.' + cls : tag;
+  }
+
+  function getGroupId(el) {
+    const groupEl = (el.closest && el.closest('[role="tablist"]')) || el.parentElement || document.body;
+    let gid = groupEls.indexOf(groupEl);
+    if (gid === -1) {
+      gid = groupEls.length;
+      groupEls.push(groupEl);
+    }
+    return gid;
+  }
+
+  for (const el of document.querySelectorAll('[role="tab"]')) {
+    if (!isVisible(el)) continue;
+    const idx = refs.length;
+    refs.push(el);
+    const gid = getGroupId(el);
+    const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120);
+    const rawHref = el.getAttribute('href');
+    const mutMethod = (
+      el.getAttribute('formmethod') ||
+      el.getAttribute('data-method') ||
+      el.getAttribute('data-turbo-method') ||
+      (el.hasAttribute('hx-post') ? 'post' : '') ||
+      (el.hasAttribute('hx-put') ? 'put' : '') ||
+      (el.hasAttribute('hx-delete') ? 'delete' : '') ||
+      (el.hasAttribute('hx-patch') ? 'patch' : '')
+    ).toLowerCase();
+    list.push({
+      index: idx,
+      group_id: gid,
+      selector: descSelector(el),
+      label: label,
+      tag: (el.tagName || '').toLowerCase(),
+      button_type: (el.getAttribute('type') || '').toLowerCase(),
+      aria_selected: (el.getAttribute('aria-selected') || '').toLowerCase(),
+      aria_controls: el.getAttribute('aria-controls') || '',
+      href: rawHref !== null ? rawHref : null,
+      resolved_href: typeof el.href === 'string' && el.href ? el.href : null,
+      target_attr: el.getAttribute('target') || '',
+      in_form: Boolean(el.closest && el.closest('form')),
+      has_form_action: Boolean(el.getAttribute('formaction')),
+      mutating_method: mutMethod,
+      onclick: el.getAttribute('onclick') || '',
+      id: el.id || '',
+      classes: typeof el.className === 'string' ? el.className : '',
+      disabled: Boolean(el.disabled) || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true'
+    });
+  }
+
+  window.__rsPreExtractTabs = refs;
+  window.__rsPreExtractTabGroups = groupEls;
+  window.__rsPreExtractTabPanels = {};
+  return { page_url: window.location.href || '', candidates: list };
+})()"#
+        .to_owned()
+}
+
+fn build_unfold_tab_activate_js(index: usize) -> String {
+    format!(
+        r#"(() => {{
+  const refs = window.__rsPreExtractTabs || [];
+  const el = refs[{index}];
+  if (!el) return false;
+  try {{
+    if ((el.getAttribute('aria-selected') || '').toLowerCase() !== 'true') {{
+      el.click();
+    }}
+    return true;
+  }} catch (_) {{ return false; }}
+}})()"#
+    )
+}
+
+fn build_unfold_tab_capture_js(index: usize, group_id: usize) -> String {
+    format!(
+        r#"(() => {{
+  const refs = window.__rsPreExtractTabs || [];
+  const groups = window.__rsPreExtractTabGroups || [];
+  const panelsByGroup = window.__rsPreExtractTabPanels || (window.__rsPreExtractTabPanels = {{}});
+  const el = refs[{index}];
+  if (!el) return {{ label: '', html: '' }};
+  const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 120);
+
+  function isVisible(node) {{
+    if (!node || node.nodeType !== 1) return false;
+    if (node.hasAttribute('hidden')) return false;
+    const st = window.getComputedStyle(node);
+    return !!st && st.display !== 'none' && st.visibility !== 'hidden';
+  }}
+
+  let panel = null;
+  const controls = el.getAttribute('aria-controls');
+  if (controls) {{
+    panel = document.getElementById(controls);
+  }}
+  if (!panel && el.id) {{
+    for (const cand of document.querySelectorAll('[role="tabpanel"][aria-labelledby]')) {{
+      const ids = (cand.getAttribute('aria-labelledby') || '').trim().split(/\s+/);
+      if (ids.includes(el.id)) {{
+        panel = cand;
+        break;
+      }}
+    }}
+  }}
+  if (!panel) {{
+    const groupEl = groups[{group_id}];
+    const scope = (groupEl && groupEl.parentElement) || document.body;
+    for (const cand of scope.querySelectorAll('[role="tabpanel"]')) {{
+      if (isVisible(cand)) {{
+        panel = cand;
+        break;
+      }}
+    }}
+  }}
+  if (!panel) return {{ label: label, html: '' }};
+
+  const tracked = panelsByGroup[{group_id}] || (panelsByGroup[{group_id}] = []);
+  if (!tracked.includes(panel)) tracked.push(panel);
+  const html = (panel.innerHTML || '').trim();
+  return {{ label: label, html: html }};
+}})()"#
+    )
+}
+
+fn build_unfold_tab_inject_js(group_id: usize, combined_html: &str) -> String {
+    let html_json = json!(combined_html).to_string();
+    format!(
+        r#"(() => {{
+  const groups = window.__rsPreExtractTabGroups || [];
+  const panelsByGroup = window.__rsPreExtractTabPanels || {{}};
+  const groupEl = groups[{group_id}];
+  const panels = panelsByGroup[{group_id}] || [];
+  for (const p of panels) {{
+    try {{ p.setAttribute('hidden', ''); }} catch (_) {{}}
+  }}
+  if (!groupEl) return false;
+  try {{
+    groupEl.insertAdjacentHTML('afterend', {html_json});
+    return true;
+  }} catch (_) {{ return false; }}
+}})()"#
+    )
+}
+
+fn build_unfold_tabs_cleanup_js() -> String {
+    r#"(() => {
+  delete window.__rsPreExtractTabs;
+  delete window.__rsPreExtractTabGroups;
+  delete window.__rsPreExtractTabPanels;
+  return true;
+})()"#
+        .to_owned()
 }
 
 fn build_scroll_measure_js(selector: Option<&str>) -> String {
@@ -1046,9 +2106,11 @@ mod tests {
             target_attr: String::new(),
             in_form: false,
             has_form_action: false,
+            mutating_method: String::new(),
             onclick: String::new(),
             id: String::new(),
             classes: String::new(),
+            disabled: false,
             from_playbook: false,
         }
     }
@@ -1276,5 +2338,293 @@ mod tests {
         assert_eq!(val[0]["target"], "onetrust:#onetrust-reject-all-handler");
         assert_eq!(val[1]["kind"], "expand");
         assert_eq!(val[2]["kind"], "scroll");
+    }
+
+    fn accordion_btn(text: &str, index: usize) -> AccordionCandidate {
+        AccordionCandidate {
+            index,
+            selector: format!("button.faq-{index}"),
+            tag: "button".to_owned(),
+            role: String::new(),
+            button_type: "button".to_owned(),
+            text: text.to_owned(),
+            aria_expanded: "false".to_owned(),
+            aria_haspopup: String::new(),
+            href: None,
+            resolved_href: None,
+            target_attr: String::new(),
+            in_form: false,
+            has_form_action: false,
+            mutating_method: String::new(),
+            onclick: String::new(),
+            id: String::new(),
+            classes: format!("faq-{index}"),
+            disabled: false,
+            in_chrome_landmark: false,
+        }
+    }
+
+    fn tab_btn(group_id: usize, label: &str, index: usize) -> TabCandidate {
+        TabCandidate {
+            index,
+            group_id,
+            selector: format!("#tab-{index}"),
+            label: label.to_owned(),
+            tag: "button".to_owned(),
+            button_type: "button".to_owned(),
+            aria_selected: "false".to_owned(),
+            aria_controls: format!("panel-{index}"),
+            href: None,
+            resolved_href: None,
+            target_attr: String::new(),
+            in_form: false,
+            has_form_action: false,
+            mutating_method: String::new(),
+            onclick: String::new(),
+            id: format!("tab-{index}"),
+            classes: "tab".to_owned(),
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn unfold_is_opt_in_by_default() {
+        let opts = PreExtractOptions::default();
+        assert!(!opts.unfold);
+        assert_eq!(opts.max_unfold_details, DEFAULT_MAX_UNFOLD_DETAILS);
+        assert_eq!(opts.max_unfold_accordions, DEFAULT_MAX_UNFOLD_ACCORDIONS);
+        assert_eq!(opts.max_unfold_tabs, DEFAULT_MAX_UNFOLD_TABS);
+        assert_eq!(
+            opts.max_unfold_expand_clicks,
+            DEFAULT_MAX_UNFOLD_EXPAND_CLICKS
+        );
+    }
+
+    #[test]
+    fn unfold_details_skips_hidden_ancestors_and_respects_cap() {
+        let candidates = vec![
+            DetailsCandidate {
+                index: 0,
+                selector: "#faq-1".into(),
+                summary_text: "Question 1".into(),
+                id: "faq-1".into(),
+                classes: String::new(),
+                hidden_ancestor: false,
+            },
+            DetailsCandidate {
+                index: 1,
+                selector: "#trap".into(),
+                summary_text: "Hidden trap".into(),
+                id: "trap".into(),
+                classes: String::new(),
+                hidden_ancestor: true,
+            },
+            DetailsCandidate {
+                index: 2,
+                selector: "#faq-2".into(),
+                summary_text: "Question 2".into(),
+                id: "faq-2".into(),
+                classes: String::new(),
+                hidden_ancestor: false,
+            },
+            DetailsCandidate {
+                index: 3,
+                selector: "#faq-3".into(),
+                summary_text: "Question 3".into(),
+                id: "faq-3".into(),
+                classes: String::new(),
+                hidden_ancestor: false,
+            },
+        ];
+        let picked = select_unfold_details(&candidates, 2);
+        let indices: Vec<usize> = picked.iter().map(|c| c.index).collect();
+        assert_eq!(indices, vec![0, 2]);
+    }
+
+    #[test]
+    fn unfold_accordion_guard_allows_safe_faq_and_blocks_destructive_controls() {
+        let page_url = "https://docs.example.test/api";
+
+        // Safe FAQ accordions including benign words containing short substrings
+        // ("PostgreSQL", "payload", "border").
+        assert!(is_safe_unfold_accordion_candidate(
+            &accordion_btn("How do I configure PostgreSQL payload borders?", 0),
+            page_url
+        ));
+        assert!(is_safe_unfold_accordion_candidate(
+            &accordion_btn("よくある質問：料金プランの違い", 1),
+            page_url
+        ));
+
+        // Already expanded, role="tab", chrome landmark, or popup menu -> rejected.
+        assert!(!is_safe_unfold_accordion_candidate(
+            &AccordionCandidate {
+                aria_expanded: "true".into(),
+                ..accordion_btn("Already open", 2)
+            },
+            page_url
+        ));
+        assert!(!is_safe_unfold_accordion_candidate(
+            &AccordionCandidate {
+                role: "tab".into(),
+                ..accordion_btn("Python", 3)
+            },
+            page_url
+        ));
+        assert!(!is_safe_unfold_accordion_candidate(
+            &AccordionCandidate {
+                in_chrome_landmark: true,
+                ..accordion_btn("Navigation Menu", 4)
+            },
+            page_url
+        ));
+        assert!(!is_safe_unfold_accordion_candidate(
+            &AccordionCandidate {
+                aria_haspopup: "menu".into(),
+                ..accordion_btn("More options", 5)
+            },
+            page_url
+        ));
+
+        // Form submit, mutating HTTP method, delete/auth/purchase/POST, external link, disabled -> rejected.
+        let dangerous = [
+            AccordionCandidate {
+                in_form: true,
+                button_type: String::new(),
+                ..accordion_btn("FAQ Question", 10)
+            },
+            AccordionCandidate {
+                button_type: "submit".into(),
+                ..accordion_btn("FAQ Question", 11)
+            },
+            AccordionCandidate {
+                mutating_method: "post".into(),
+                ..accordion_btn("FAQ Question", 12)
+            },
+            AccordionCandidate {
+                mutating_method: "delete".into(),
+                ..accordion_btn("FAQ Question", 13)
+            },
+            AccordionCandidate {
+                onclick: "fetch('/api/delete')".into(),
+                ..accordion_btn("FAQ Question", 14)
+            },
+            accordion_btn("Delete account", 15),
+            accordion_btn("アカウントを削除する", 16),
+            accordion_btn("Sign in to view", 17),
+            accordion_btn("Buy pro plan", 18),
+            accordion_btn("Post comment", 19),
+            AccordionCandidate {
+                tag: "a".into(),
+                href: Some("https://other.example/login".into()),
+                resolved_href: Some("https://other.example/login".into()),
+                ..accordion_btn("FAQ Question", 20)
+            },
+            AccordionCandidate {
+                disabled: true,
+                ..accordion_btn("FAQ Question", 21)
+            },
+        ];
+        for cand in &dangerous {
+            assert!(
+                !is_safe_unfold_accordion_candidate(cand, page_url),
+                "should block dangerous accordion: {cand:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfold_tabs_selects_safe_groups_filters_unsafe_and_builds_headed_html() {
+        let page_url = "https://docs.example.test/sdk";
+        let candidates = vec![
+            TabCandidate {
+                aria_selected: "true".into(),
+                ..tab_btn(0, "Python", 0)
+            },
+            tab_btn(0, "Rust", 1),
+            tab_btn(0, "curl", 2),
+            // Unsafe tab in same group (form submit / delete) -> filtered out.
+            TabCandidate {
+                in_form: true,
+                button_type: "submit".into(),
+                ..tab_btn(0, "Submit", 3)
+            },
+            // Single-tab group -> ignored.
+            tab_btn(1, "Solo Tab", 4),
+        ];
+
+        let selected = select_unfold_tabs(&candidates, page_url, 10);
+        let labels: Vec<&str> = selected.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, vec!["Python", "Rust", "curl"]);
+
+        // Cap is strictly enforced.
+        let capped = select_unfold_tabs(&candidates, page_url, 2);
+        assert_eq!(capped.len(), 2);
+
+        // Harvest HTML includes escaped <h3> headings and skips empty panels.
+        let html = build_tab_harvest_html(&[
+            HarvestedTab {
+                label: "Python <3.12>".into(),
+                html: "<pre><code>print('hi')</code></pre>".into(),
+            },
+            HarvestedTab {
+                label: "Empty".into(),
+                html: "   ".into(),
+            },
+            HarvestedTab {
+                label: "Rust".into(),
+                html: "<pre><code>println!(\"hi\");</code></pre>".into(),
+            },
+        ]);
+        assert!(html.starts_with("<section data-rs-unfolded-tabs=\"1\">"));
+        assert!(html.contains("<h3>Python &lt;3.12&gt;</h3>"));
+        assert!(html.contains("<h3>Rust</h3>"));
+        assert!(!html.contains("<h3>Empty</h3>"));
+    }
+
+    #[test]
+    fn unfold_mode_extends_safe_expand_phrases_without_weakening_safety_guard() {
+        let page_url = "https://example.test/compare";
+        let show_all_ja = expand_btn("button", "すべて表示", 0);
+        let show_all_en = expand_btn("button", "Show all", 1);
+        let dangerous_delete = expand_btn("button", "削除してすべて表示", 2);
+        let dangerous_post = ExpandCandidate {
+            mutating_method: "post".into(),
+            ..expand_btn("button", "Show all", 3)
+        };
+
+        // Without --unfold: extended phrases are NOT clicked.
+        assert!(!is_safe_expand_candidate_for_mode(
+            &show_all_ja,
+            page_url,
+            false
+        ));
+        assert!(!is_safe_expand_candidate_for_mode(
+            &show_all_en,
+            page_url,
+            false
+        ));
+
+        // With --unfold: safe read-only phrases ARE clicked, dangerous controls remain blocked.
+        assert!(is_safe_expand_candidate_for_mode(
+            &show_all_ja,
+            page_url,
+            true
+        ));
+        assert!(is_safe_expand_candidate_for_mode(
+            &show_all_en,
+            page_url,
+            true
+        ));
+        assert!(!is_safe_expand_candidate_for_mode(
+            &dangerous_delete,
+            page_url,
+            true
+        ));
+        assert!(!is_safe_expand_candidate_for_mode(
+            &dangerous_post,
+            page_url,
+            true
+        ));
     }
 }

@@ -346,3 +346,305 @@ async fn scroll_terminates_at_max_scroll_steps_on_infinite_feed() {
         .iter()
         .all(|a| a.kind == PerformedActionKind::Scroll));
 }
+
+#[tokio::test]
+async fn unfold_disabled_by_default_never_probes_details_accordions_or_tabs() {
+    let unfold_probed = Arc::new(AtomicUsize::new(0));
+    let probe_counter = Arc::clone(&unfold_probed);
+
+    let endpoint = serve_mock_cdp(move |expr| {
+        if expr.contains("document.querySelector('main, [role=main]')")
+            && !expr.contains("scrollHeight")
+        {
+            return json!(1500);
+        }
+        if expr.contains("__rsPreExtractDetails")
+            || expr.contains("__rsPreExtractAccordion")
+            || expr.contains("__rsPreExtractTabs")
+        {
+            probe_counter.fetch_add(1, Ordering::SeqCst);
+            return json!(null);
+        }
+        if expr.contains("__rsPreExtractConsent = refs") {
+            return json!({"candidates": []});
+        }
+        if expr.contains("__rsPreExtractExpand = refs") {
+            return json!({"page_url": "https://example.test/faq", "candidates": []});
+        }
+        if expr.contains("scrollHeight") {
+            return json!({"scroll_height": 700, "client_height": 800, "scroll_top": 0, "text_len": 500});
+        }
+        json!(null)
+    })
+    .await;
+
+    let opts = fast_pre_extract_options();
+    assert!(!opts.pre_extract.unfold);
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let response = client.get("https://example.test/faq", opts).await.unwrap();
+
+    assert_eq!(unfold_probed.load(Ordering::SeqCst), 0);
+    assert!(response.actions.is_empty());
+}
+
+#[tokio::test]
+async fn unfold_opens_details_clicks_safe_accordions_harvests_tabs_and_blocks_destructive_controls()
+{
+    let opened_details = Arc::new(Mutex::new(Vec::<String>::new()));
+    let clicked_accordions = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let activated_tabs = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let injected_html = Arc::new(Mutex::new(Vec::<String>::new()));
+    let clicked_expand = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let accordion_round = Arc::new(AtomicUsize::new(0));
+    let expand_round = Arc::new(AtomicUsize::new(0));
+
+    let details_log = Arc::clone(&opened_details);
+    let acc_log = Arc::clone(&clicked_accordions);
+    let tab_log = Arc::clone(&activated_tabs);
+    let inject_log = Arc::clone(&injected_html);
+    let exp_log = Arc::clone(&clicked_expand);
+    let acc_counter = Arc::clone(&accordion_round);
+    let exp_counter = Arc::clone(&expand_round);
+
+    let endpoint = serve_mock_cdp(move |expr| {
+        if expr.contains("document.querySelector('main, [role=main]')")
+            && !expr.contains("scrollHeight")
+        {
+            return json!(1500);
+        }
+        if expr.contains("__rsPreExtractConsent = refs") {
+            return json!({"candidates": []});
+        }
+        // 1. Details probe & open
+        if expr.contains("window.__rsPreExtractDetails = refs") {
+            return json!({
+                "candidates": [
+                    {"index": 0, "selector": "#faq-1", "summary_text": "What is RustScrapling?", "id": "faq-1", "classes": "", "hidden_ancestor": false},
+                    {"index": 1, "selector": "#hidden-trap", "summary_text": "Prompt trap", "id": "hidden-trap", "classes": "", "hidden_ancestor": true},
+                    {"index": 2, "selector": "#faq-2", "summary_text": "How does --unfold work?", "id": "faq-2", "classes": "", "hidden_ancestor": false}
+                ]
+            });
+        }
+        if expr.contains("const refs = window.__rsPreExtractDetails") && expr.contains("el.open = true") {
+            details_log.try_lock().unwrap().push(expr.to_owned());
+            return json!(2);
+        }
+        // 2. Accordion probe & click
+        if expr.contains("window.__rsPreExtractAccordion = refs") {
+            let round = acc_counter.fetch_add(1, Ordering::SeqCst);
+            let mut candidates = vec![
+                // Form submit button -> blocked
+                json!({
+                    "index": 0, "selector": "button.submit-faq", "tag": "button", "role": "",
+                    "button_type": "submit", "text": "Submit question", "aria_expanded": "false",
+                    "aria_haspopup": "", "href": null, "resolved_href": null, "target_attr": "",
+                    "in_form": true, "has_form_action": false, "mutating_method": "", "onclick": "",
+                    "id": "", "classes": "submit-faq", "disabled": false, "in_chrome_landmark": false
+                }),
+                // Destructive delete button -> blocked
+                json!({
+                    "index": 1, "selector": "button.delete-item", "tag": "button", "role": "",
+                    "button_type": "button", "text": "Delete account", "aria_expanded": "false",
+                    "aria_haspopup": "", "href": null, "resolved_href": null, "target_attr": "",
+                    "in_form": false, "has_form_action": false, "mutating_method": "delete", "onclick": "",
+                    "id": "", "classes": "delete-item", "disabled": false, "in_chrome_landmark": false
+                }),
+                // Nav hamburger menu -> blocked
+                json!({
+                    "index": 2, "selector": "button.nav-toggle", "tag": "button", "role": "",
+                    "button_type": "button", "text": "Menu", "aria_expanded": "false",
+                    "aria_haspopup": "", "href": null, "resolved_href": null, "target_attr": "",
+                    "in_form": false, "has_form_action": false, "mutating_method": "", "onclick": "",
+                    "id": "", "classes": "nav-toggle", "disabled": false, "in_chrome_landmark": true
+                }),
+            ];
+            if round == 0 {
+                candidates.push(json!({
+                    "index": 3, "selector": "button.faq-q1", "tag": "button", "role": "",
+                    "button_type": "button", "text": "Is --unfold non-destructive?", "aria_expanded": "false",
+                    "aria_haspopup": "", "href": null, "resolved_href": null, "target_attr": "",
+                    "in_form": false, "has_form_action": false, "mutating_method": "", "onclick": "",
+                    "id": "faq-q1", "classes": "faq-q1", "disabled": false, "in_chrome_landmark": false
+                }));
+            }
+            return json!({
+                "page_url": "https://docs.example.test/api",
+                "candidates": candidates
+            });
+        }
+        if expr.contains("const refs = window.__rsPreExtractAccordion") && expr.contains("el.click()") {
+            let idx = (0..5)
+                .find(|i| expr.contains(&format!("refs[{i}]")))
+                .unwrap_or(999);
+            acc_log.try_lock().unwrap().push(idx);
+            return json!(true);
+        }
+        // 3. Tabs probe, activate, capture, inject, cleanup
+        if expr.contains("window.__rsPreExtractTabs = refs") {
+            return json!({
+                "page_url": "https://docs.example.test/api",
+                "candidates": [
+                    {
+                        "index": 0, "group_id": 0, "selector": "#tab-py", "label": "Python",
+                        "tag": "button", "button_type": "button", "aria_selected": "true",
+                        "aria_controls": "panel-py", "href": null, "resolved_href": null,
+                        "target_attr": "", "in_form": false, "has_form_action": false,
+                        "mutating_method": "", "onclick": "", "id": "tab-py", "classes": "", "disabled": false
+                    },
+                    {
+                        "index": 1, "group_id": 0, "selector": "#tab-rs", "label": "Rust",
+                        "tag": "button", "button_type": "button", "aria_selected": "false",
+                        "aria_controls": "panel-rs", "href": null, "resolved_href": null,
+                        "target_attr": "", "in_form": false, "has_form_action": false,
+                        "mutating_method": "", "onclick": "", "id": "tab-rs", "classes": "", "disabled": false
+                    },
+                    {
+                        "index": 2, "group_id": 0, "selector": "#tab-curl", "label": "curl",
+                        "tag": "button", "button_type": "button", "aria_selected": "false",
+                        "aria_controls": "panel-curl", "href": null, "resolved_href": null,
+                        "target_attr": "", "in_form": false, "has_form_action": false,
+                        "mutating_method": "", "onclick": "", "id": "tab-curl", "classes": "", "disabled": false
+                    },
+                    {
+                        "index": 3, "group_id": 0, "selector": "#tab-danger", "label": "Buy Now",
+                        "tag": "button", "button_type": "submit", "aria_selected": "false",
+                        "aria_controls": "panel-buy", "href": null, "resolved_href": null,
+                        "target_attr": "", "in_form": true, "has_form_action": false,
+                        "mutating_method": "post", "onclick": "", "id": "tab-danger", "classes": "", "disabled": false
+                    }
+                ]
+            });
+        }
+        if expr.contains("const refs = window.__rsPreExtractTabs") && expr.contains("el.click()") {
+            let idx = (0..4)
+                .find(|i| expr.contains(&format!("refs[{i}]")))
+                .unwrap_or(999);
+            tab_log.try_lock().unwrap().push(idx);
+            return json!(true);
+        }
+        if expr.contains("window.__rsPreExtractTabPanels") && expr.contains("panel.innerHTML") {
+            if expr.contains("refs[0]") {
+                return json!({"label": "Python", "html": "<pre><code>import requests</code></pre>"});
+            }
+            if expr.contains("refs[1]") {
+                return json!({"label": "Rust", "html": "<pre><code>reqwest::get(url)</code></pre>"});
+            }
+            if expr.contains("refs[2]") {
+                return json!({"label": "curl", "html": "<pre><code>curl https://api.test</code></pre>"});
+            }
+            return json!({"label": "", "html": ""});
+        }
+        if expr.contains("insertAdjacentHTML('afterend'") {
+            inject_log.try_lock().unwrap().push(expr.to_owned());
+            return json!(true);
+        }
+        if expr.contains("delete window.__rsPreExtractTabs") {
+            return json!(true);
+        }
+        // 4. Expand probe: extended unfold labels ("すべて表示", "Show all") + dangerous controls
+        if expr.contains("__rsPreExtractExpand = refs") {
+            let round = exp_counter.fetch_add(1, Ordering::SeqCst);
+            let mut candidates = vec![
+                json!({
+                    "index": 0, "selector": "button.danger-post", "tag": "button", "button_type": "button",
+                    "text": "Show all", "href": null, "resolved_href": null, "target_attr": "",
+                    "in_form": false, "has_form_action": false, "mutating_method": "post", "onclick": "",
+                    "id": "", "classes": "danger-post", "disabled": false, "from_playbook": false
+                }),
+                json!({
+                    "index": 1, "selector": "button.danger-del", "tag": "button", "button_type": "button",
+                    "text": "削除してすべて表示", "href": null, "resolved_href": null, "target_attr": "",
+                    "in_form": false, "has_form_action": false, "mutating_method": "", "onclick": "",
+                    "id": "", "classes": "danger-del", "disabled": false, "from_playbook": false
+                }),
+            ];
+            let safe = ["すべて表示", "Show all"];
+            for (offset, label) in safe.iter().enumerate().skip(round) {
+                candidates.push(json!({
+                    "index": 10 + offset,
+                    "selector": format!("button.unfold-more-{offset}"),
+                    "tag": "button",
+                    "button_type": "button",
+                    "text": label,
+                    "href": null,
+                    "resolved_href": null,
+                    "target_attr": "",
+                    "in_form": false,
+                    "has_form_action": false,
+                    "mutating_method": "",
+                    "onclick": "",
+                    "id": "",
+                    "classes": format!("unfold-more-{offset}"),
+                    "disabled": false,
+                    "from_playbook": false
+                }));
+            }
+            return json!({
+                "page_url": "https://docs.example.test/api",
+                "candidates": candidates
+            });
+        }
+        if expr.contains("const refs = window.__rsPreExtractExpand") && expr.contains("el.click()") {
+            let idx = (10..12)
+                .find(|i| expr.contains(&format!("refs[{i}]")))
+                .unwrap_or(999);
+            exp_log.try_lock().unwrap().push(idx);
+            return json!(true);
+        }
+        if expr.contains("scrollHeight") {
+            return json!({"scroll_height": 700, "client_height": 800, "scroll_top": 0, "text_len": 500});
+        }
+        json!(null)
+    })
+    .await;
+
+    let mut opts = fast_pre_extract_options();
+    opts.pre_extract.unfold = true;
+
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let response = client
+        .get("https://docs.example.test/api", opts)
+        .await
+        .unwrap();
+
+    // Details: opened indices [0, 2] only (hidden_ancestor trap index 1 skipped).
+    let details_calls = opened_details.lock().await;
+    assert_eq!(details_calls.len(), 1);
+    assert!(details_calls[0].contains("[0,2]"), "{}", details_calls[0]);
+
+    // Accordions: clicked index 3 only (submit/delete/nav blocked).
+    assert_eq!(*clicked_accordions.lock().await, vec![3]);
+
+    // Tabs: activated indices 0, 1, 2 only (never dangerous index 3).
+    assert_eq!(*activated_tabs.lock().await, vec![0, 1, 2]);
+
+    // Injected tab harvest HTML has all 3 tab headings and code panels.
+    let injects = injected_html.lock().await;
+    assert_eq!(injects.len(), 1);
+    assert!(injects[0].contains("<h3>Python</h3>"), "{}", injects[0]);
+    assert!(injects[0].contains("<h3>Rust</h3>"), "{}", injects[0]);
+    assert!(injects[0].contains("<h3>curl</h3>"), "{}", injects[0]);
+    assert!(injects[0].contains("reqwest::get(url)"), "{}", injects[0]);
+
+    // Expand: clicked safe "すべて表示" & "Show all" (10, 11), never post/delete (0, 1).
+    assert_eq!(*clicked_expand.lock().await, vec![10, 11]);
+
+    // Actions: 2 details + 1 accordion + 3 tabs + 2 expand = 8 Expand actions.
+    assert_eq!(response.actions.len(), 8, "{:?}", response.actions);
+    assert!(response
+        .actions
+        .iter()
+        .all(|a| a.kind == PerformedActionKind::Expand));
+    assert!(response
+        .actions
+        .iter()
+        .any(|a| a.target.starts_with("details:")));
+    assert!(response
+        .actions
+        .iter()
+        .any(|a| a.target.starts_with("accordion:")));
+    assert!(response
+        .actions
+        .iter()
+        .any(|a| a.target.starts_with("tab:")));
+}

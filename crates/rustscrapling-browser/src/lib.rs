@@ -43,7 +43,8 @@ pub use options::{
 };
 pub use pre_extract::{
     PerformedAction, PerformedActionKind, PreExtractOptions, DEFAULT_MAX_EXPAND_CLICKS,
-    DEFAULT_MAX_SCROLL_STEPS,
+    DEFAULT_MAX_SCROLL_STEPS, DEFAULT_MAX_UNFOLD_ACCORDIONS, DEFAULT_MAX_UNFOLD_DETAILS,
+    DEFAULT_MAX_UNFOLD_EXPAND_CLICKS, DEFAULT_MAX_UNFOLD_TABS,
 };
 pub use proxy::{construct_proxy_dict, ProxyAuth, ProxyConfig, ProxyError, ProxySecret};
 pub use sandbox::{
