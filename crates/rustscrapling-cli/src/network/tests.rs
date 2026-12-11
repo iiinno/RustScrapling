@@ -86,6 +86,8 @@ fn transport_options_scales_read_timeout_with_flag() {
         mirror: false,
         no_mirror: false,
         mirror_config: None,
+        vault_profile: None,
+        vault_path: None,
         obscura_path: None,
         cdp_url: None,
         init_script: None,

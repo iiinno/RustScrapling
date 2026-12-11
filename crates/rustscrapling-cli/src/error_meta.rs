@@ -123,6 +123,8 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--timeout",
     "--timezone",
     "--url",
+    "--vault",
+    "--vault-profile",
     "--version",
     "--via",
     "--wait",

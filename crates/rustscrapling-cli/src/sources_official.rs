@@ -2214,6 +2214,8 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
         mirror: false,
         no_mirror: false,
         mirror_config: None,
+        vault_profile: None,
+        vault_path: None,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,
             profile: None,

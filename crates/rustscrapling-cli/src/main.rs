@@ -32,6 +32,7 @@ mod sources_official;
 mod sources_reddit;
 mod sources_social;
 mod sources_x;
+mod vault;
 mod verify;
 
 use std::path::PathBuf;
@@ -391,10 +392,10 @@ enum Command {
         #[command(subcommand)]
         action: auth::AuthAction,
     },
-    /// Manage encrypted local credentials and access audit logs.
+    /// Manage Read-Only Auth Vault profiles, encrypted local credentials, and audit logs.
     Vault {
         #[command(subcommand)]
-        action: VaultAction,
+        action: vault::VaultAction,
     },
     /// List, validate, or invoke external plugins and domain playbooks.
     Plugin {
@@ -556,47 +557,6 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum VaultAction {
-    /// Encrypt and store a credential scoped to a domain or service.
-    ///
-    /// The secret is read from standard input (or --value-file) and the
-    /// passphrase from RUSTSCRAPLING_VAULT_PASSPHRASE (or --passphrase-file),
-    /// never from the command line, where `ps` and shell history would keep them.
-    Set {
-        #[arg(long, default_value = "rustscrapling_vault.json")]
-        vault: PathBuf,
-        #[arg(long)]
-        audit_log: Option<PathBuf>,
-        #[arg(long)]
-        scope: String,
-        #[arg(long)]
-        key_id: String,
-        /// Read the secret from this file instead of standard input.
-        #[arg(long)]
-        value_file: Option<PathBuf>,
-        /// Read the passphrase from this file instead of RUSTSCRAPLING_VAULT_PASSPHRASE.
-        #[arg(long)]
-        passphrase_file: Option<PathBuf>,
-    },
-    /// List stored (scope, key_id) pairs without revealing secret values.
-    List {
-        #[arg(long, default_value = "rustscrapling_vault.json")]
-        vault: PathBuf,
-    },
-    /// Delete a stored credential.
-    Delete {
-        #[arg(long, default_value = "rustscrapling_vault.json")]
-        vault: PathBuf,
-        #[arg(long)]
-        audit_log: Option<PathBuf>,
-        #[arg(long)]
-        scope: String,
-        #[arg(long)]
-        key_id: String,
-    },
-}
-
-#[derive(Subcommand)]
 enum PluginAction {
     /// List discovered plugins and playbooks.
     List {
@@ -645,23 +605,6 @@ enum LearningAction {
         #[arg(long, default_value = "rustscrapling_learning.db")]
         db: PathBuf,
     },
-}
-
-/// Drop one trailing newline (`\n` or `\r\n`) that `echo` or an editor added.
-fn trim_line_end(mut text: String) -> String {
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
-    }
-    text
-}
-
-fn read_secret_line(path: &std::path::Path) -> Result<String, String> {
-    std::fs::read_to_string(path)
-        .map(trim_line_end)
-        .map_err(|e| format!("reading {}: {e}", path.display()))
 }
 
 fn load_dom(target: &str, parser: &str) -> Result<Dom, String> {
@@ -1161,76 +1104,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Vault { action } => match action {
-            VaultAction::Set {
-                vault,
-                audit_log,
-                scope,
-                key_id,
-                value_file,
-                passphrase_file,
-            } => {
-                let pass = match passphrase_file {
-                    Some(path) => read_secret_line(&path)?,
-                    None => std::env::var("RUSTSCRAPLING_VAULT_PASSPHRASE").map_err(|_| {
-                        "passphrase required via RUSTSCRAPLING_VAULT_PASSPHRASE or --passphrase-file"
-                            .to_string()
-                    })?,
-                };
-                let value = match value_file {
-                    Some(path) => read_secret_line(&path)?,
-                    None => {
-                        batch_explain::guard_no_input_stdin(
-                            cli.no_input,
-                            false,
-                            "vault set",
-                            "Pass --value-file <PATH> or pipe the secret on stdin",
-                        )?;
-                        use std::io::Read;
-                        let mut raw = String::new();
-                        std::io::stdin()
-                            .read_to_string(&mut raw)
-                            .map_err(|e| format!("reading the secret from standard input: {e}"))?;
-                        trim_line_end(raw)
-                    }
-                };
-                if value.is_empty() {
-                    return Err("the secret to store is empty".into());
-                }
-                let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
-                    vault_path: vault,
-                    audit_log_path: audit_log,
-                });
-                v.set_secret(pass.as_bytes(), &scope, &key_id, &value)?;
-                println!(
-                    "{}",
-                    json!({"schema_version": 1, "status": "stored", "scope": scope, "key_id": key_id})
-                );
-                Ok(())
-            }
-            VaultAction::List { vault } => {
-                let v = rustscrapling_fetch::LocalVault::new(
-                    rustscrapling_fetch::VaultConfig::new(vault),
-                );
-                let keys = v.list_keys()?;
-                println!("{}", json!({"schema_version": 1, "entries": keys}));
-                Ok(())
-            }
-            VaultAction::Delete {
-                vault,
-                audit_log,
-                scope,
-                key_id,
-            } => {
-                let v = rustscrapling_fetch::LocalVault::new(rustscrapling_fetch::VaultConfig {
-                    vault_path: vault,
-                    audit_log_path: audit_log,
-                });
-                let deleted = v.delete_secret(&scope, &key_id)?;
-                println!("{}", json!({"schema_version": 1, "deleted": deleted}));
-                Ok(())
-            }
-        },
+        Command::Vault { action } => vault::run(action, cli.no_input),
         Command::Plugin { action } => match action {
             PluginAction::List { dir } => {
                 let reg = match dir {

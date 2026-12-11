@@ -342,7 +342,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 - `rscr auth login|add|status|list|remove|logout`\n\
 - `rscr daemon start|stop|status` and `rscr session open|list|close`\n\
 - `rscr learning export|import|stats`\n\
-- `rscr vault set|list|delete` and `rscr plugin list|run`\n\
+- `rscr vault add|set|list|status|remove|delete` (`--vault-profile` read-only) and `rscr plugin list|run`\n\
 - `rscr mcp` (16 upstream-compatible tools over stdio or `--http`)\n\
 - `rscr <cmd> --help-json` (pretty-printed machine-readable schema, exit codes & error kinds)\n\
 - `rscr skills get --compact` (minimal low-token prompt version)\n\

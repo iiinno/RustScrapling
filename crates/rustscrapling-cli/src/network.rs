@@ -141,6 +141,12 @@ pub struct RequestOptions {
     /// Custom TOML mirror router configuration file (overrides built-in mirror URLs, priorities, and rules).
     #[arg(long, value_name = "PATH", conflicts_with = "no_mirror")]
     pub mirror_config: Option<PathBuf>,
+    /// Authenticate with a Read-Only Auth Vault profile (GET/HEAD only, domain-scoped, zero secret exposure).
+    #[arg(long, value_name = "PROFILE")]
+    pub vault_profile: Option<String>,
+    /// Path to the encrypted Auth Vault file (overrides RUSTSCRAPLING_VAULT_PATH).
+    #[arg(long = "vault", value_name = "PATH")]
+    pub vault_path: Option<PathBuf>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
@@ -433,7 +439,7 @@ fn transport_options_with_persona(args: &RequestOptions, persona: Option<&Person
         read_timeout: total,
         connect_timeout: total.min(Duration::from_secs(30)),
         http3_probe_timeout: Duration::from_secs(2).min(total),
-        follow_redirects: !args.no_redirects,
+        follow_redirects: !args.no_redirects && args.vault_profile.is_none(),
         protocol: if args.http3 {
             Protocol::Http3Preferred
         } else {
@@ -612,6 +618,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.no_mirror
         && options.mirror_config.is_none()
         && std::env::var_os(rustscrapling_fetch::MIRROR_CONFIG_ENV).is_none()
+        && options.vault_profile.is_none()
 }
 
 async fn request_via_daemon(
@@ -745,6 +752,16 @@ fn execute_request_inner(
     rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
     lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+    let vault_auth = match options.vault_profile.as_deref() {
+        Some(profile) => Some(crate::vault::resolve_profile_for_request(
+            profile,
+            options.vault_path.as_deref(),
+            method,
+            target,
+            options.data.is_some(),
+        )?),
+        None => None,
+    };
     let persona = resolve_persona(options)?;
     let fingerprint = resolve_fingerprint_with_persona(options, persona.as_ref().map(|(p, _)| p));
     if method == "GET" && crate::sources_media::is_youtube_target(target) {
@@ -775,119 +792,123 @@ fn execute_request_inner(
         archive_meta,
         warmup_meta,
         mirror_meta,
-    ): HttpExecOutcome = runtime.block_on(async {
-        let deadline = tokio::time::Instant::now() + total;
-        let run_future = async {
-            if method == "GET" {
-                if let Some(result) =
-                    request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
+    ): HttpExecOutcome = runtime
+        .block_on(async {
+            let deadline = tokio::time::Instant::now() + total;
+            let run_future = async {
+                if method == "GET" {
+                    if let Some(result) =
+                        request_via_daemon(target, options, DaemonTier::Http, lb.as_deref()).await?
+                    {
+                        return Ok::<_, String>((
+                            rustscrapling_http::HttpResponse {
+                                status: result.status,
+                                final_url: result.final_url,
+                                headers: result.headers,
+                                body: result.body,
+                                http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
+                                attempts: 1,
+                                http3_attempted: false,
+                                ip_family: None,
+                                ip_family_failed_over: false,
+                            },
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                }
+                let client = HttpClient::new(transport_options_with_persona(
+                    options,
+                    persona.as_ref().map(|(p, _)| p),
+                ))
+                .map_err(|err| {
+                    error(
+                        err.kind.as_str(),
+                        &err.message,
+                        "Check network/proxy/TLS settings",
+                    )
+                })?;
+                if method == "GET" && options.llms_txt {
+                    if let Some((resp, source)) = rustscrapling_http::fetch_llms_txt(
+                        &client,
+                        target,
+                        options.accept_language.as_deref(),
+                    )
+                    .await
+                    {
+                        return Ok((resp, Vec::new(), None, Some(source), None, None, None, None));
+                    }
+                }
+                let mut request = HttpRequest::new(method, target);
+                if let Some((p, _)) = &persona {
+                    p.apply_to_http_request(&mut request);
+                } else {
+                    fingerprint.apply_to_http_request(&mut request);
+                }
+                if let Some(ref va) = vault_auth {
+                    request = va.apply_to_http_request(request);
+                }
+                if method == "GET" && should_negotiate_markdown(options, prefer_markdown) {
+                    request = request.prefer_markdown();
+                }
+                if let Some(data) = &options.data {
+                    request = request.body(data.as_bytes().to_vec());
+                }
+                if lb.is_some()
+                    || rate_limiter.is_some()
+                    || (method == "GET"
+                        && (options.archive_fallback || options.warmup || mirror_router.is_some()))
                 {
-                    return Ok::<_, String>((
+                    let policy = FetchPolicy {
+                        timeout: Some(total),
+                        request_budget: Some(total),
+                        archive_fallback: options.archive_fallback,
+                        trust_warmup: options.warmup,
+                        ..FetchPolicy::default()
+                    };
+                    let mut fetcher =
+                        Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
+                    if let Some(router) = &mirror_router {
+                        fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
+                    }
+                    if let Some(lb_runtime) = &lb {
+                        fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
+                    }
+                    if let Some(rl) = rate_limiter {
+                        fetcher = fetcher.with_rate_limiter(rl.clone());
+                    }
+                    let resp = fetcher
+                        .fetch(request, FetchTier::Http)
+                        .await
+                        .map_err(fetch_error)?;
+                    let attempt_meta = resp.attempt_metadata;
+                    return Ok((
                         rustscrapling_http::HttpResponse {
-                            status: result.status,
-                            final_url: result.final_url,
-                            headers: result.headers,
-                            body: result.body,
-                            http_version: result.protocol.unwrap_or_else(|| "CDP".into()),
-                            attempts: 1,
+                            status: resp.status,
+                            final_url: resp.final_url,
+                            headers: resp.headers,
+                            body: resp.body,
+                            http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
+                            attempts: resp.attempt_metadata.total.max(resp.attempts.len() as u32),
                             http3_attempted: false,
                             ip_family: None,
                             ip_family_failed_over: false,
                         },
-                        Vec::new(),
+                        resp.frames,
+                        resp.source,
                         None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
+                        Some(attempt_meta),
+                        resp.archive,
+                        resp.warmup,
+                        resp.mirror,
                     ));
                 }
-            }
-            let client = HttpClient::new(transport_options_with_persona(
-                options,
-                persona.as_ref().map(|(p, _)| p),
-            ))
-            .map_err(|err| {
-                error(
-                    err.kind.as_str(),
-                    &err.message,
-                    "Check network/proxy/TLS settings",
-                )
-            })?;
-            if method == "GET" && options.llms_txt {
-                if let Some((resp, source)) = rustscrapling_http::fetch_llms_txt(
-                    &client,
-                    target,
-                    options.accept_language.as_deref(),
-                )
-                .await
-                {
-                    return Ok((resp, Vec::new(), None, Some(source), None, None, None, None));
-                }
-            }
-            let mut request = HttpRequest::new(method, target);
-            if let Some((p, _)) = &persona {
-                p.apply_to_http_request(&mut request);
-            } else {
-                fingerprint.apply_to_http_request(&mut request);
-            }
-            if method == "GET" && should_negotiate_markdown(options, prefer_markdown) {
-                request = request.prefer_markdown();
-            }
-            if let Some(data) = &options.data {
-                request = request.body(data.as_bytes().to_vec());
-            }
-            if lb.is_some()
-                || rate_limiter.is_some()
-                || (method == "GET"
-                    && (options.archive_fallback || options.warmup || mirror_router.is_some()))
-            {
-                let policy = FetchPolicy {
-                    timeout: Some(total),
-                    request_budget: Some(total),
-                    archive_fallback: options.archive_fallback,
-                    trust_warmup: options.warmup,
-                    ..FetchPolicy::default()
-                };
-                let mut fetcher =
-                    Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
-                if let Some(router) = &mirror_router {
-                    fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
-                }
-                if let Some(lb_runtime) = &lb {
-                    fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
-                }
-                if let Some(rl) = rate_limiter {
-                    fetcher = fetcher.with_rate_limiter(rl.clone());
-                }
-                let resp = fetcher
-                    .fetch(request, FetchTier::Http)
-                    .await
-                    .map_err(fetch_error)?;
-                let attempt_meta = resp.attempt_metadata;
-                return Ok((
-                    rustscrapling_http::HttpResponse {
-                        status: resp.status,
-                        final_url: resp.final_url,
-                        headers: resp.headers,
-                        body: resp.body,
-                        http_version: resp.protocol.unwrap_or_else(|| "HTTP".into()),
-                        attempts: resp.attempt_metadata.total.max(resp.attempts.len() as u32),
-                        http3_attempted: false,
-                        ip_family: None,
-                        ip_family_failed_over: false,
-                    },
-                    resp.frames,
-                    resp.source,
-                    None,
-                    Some(attempt_meta),
-                    resp.archive,
-                    resp.warmup,
-                    resp.mirror,
-                ));
-            }
-            let mut resp = client.request(request).await.map_err(|err| {
+                let mut resp = client.request(request).await.map_err(|err| {
                 let hint = if err.is_connection_refused() {
                     "Check that the target host and port are reachable and accepting connections"
                 } else {
@@ -921,50 +942,69 @@ fn execute_request_inner(
                     deadline,
                 )
             })?;
-            let mut frames = Vec::new();
-            if (200..300).contains(&resp.status)
-                && !rustscrapling_http::has_markdown_content_type(&resp.headers)
-            {
-                if let Ok(decoded) = ContentInput::from(&resp).decode_source() {
-                    if let Some(fs) =
-                        rustscrapling_fetch::fetch_frameset_html(&client, &decoded, &resp.final_url)
-                            .await
-                    {
-                        resp.body = fs.combined_html.into_bytes();
-                        resp.headers
-                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-                        resp.headers
-                            .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
-                        frames = fs.frames;
+                let mut frames = Vec::new();
+                if (200..300).contains(&resp.status)
+                    && !rustscrapling_http::has_markdown_content_type(&resp.headers)
+                {
+                    if let Ok(decoded) = ContentInput::from(&resp).decode_source() {
+                        if let Some(fs) = rustscrapling_fetch::fetch_frameset_html(
+                            &client,
+                            &decoded,
+                            &resp.final_url,
+                        )
+                        .await
+                        {
+                            resp.body = fs.combined_html.into_bytes();
+                            resp.headers
+                                .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                            resp.headers
+                                .push(("Content-Type".into(), "text/html; charset=utf-8".into()));
+                            frames = fs.frames;
+                        }
                     }
                 }
-            }
-            Ok((resp, frames, None, None, None, None, None, None))
-        };
-        tokio::time::timeout_at(deadline, run_future)
-            .await
-            .unwrap_or_else(|_| {
-                Err(failure(
-                    FetchErrorKind::Timeout.as_str(),
-                    &format!(
-                        "The acquisition did not finish within --timeout {}s",
-                        options.timeout
-                    ),
-                    "Increase --timeout or retry later",
-                    None,
-                    None,
-                    &[],
-                    Some(rustscrapling_fetch::DEADLINE_TIER_HTTP),
-                ))
-            })
-    })?;
+                Ok((resp, frames, None, None, None, None, None, None))
+            };
+            tokio::time::timeout_at(deadline, run_future)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(failure(
+                        FetchErrorKind::Timeout.as_str(),
+                        &format!(
+                            "The acquisition did not finish within --timeout {}s",
+                            options.timeout
+                        ),
+                        "Increase --timeout or retry later",
+                        None,
+                        None,
+                        &[],
+                        Some(rustscrapling_fetch::DEADLINE_TIER_HTTP),
+                    ))
+                })
+        })
+        .map_err(|err| match &vault_auth {
+            Some(va) => va.redact_text(&err),
+            None => err,
+        })?;
+    let mut response = response;
+    if let Some(ref va) = vault_auth {
+        if matches!(response.status, 401 | 403) {
+            return Err(va.session_expired_error(response.status));
+        }
+        va.redact_response_headers(&mut response.headers);
+        va.redact_bytes(&mut response.body);
+    }
     if method == "GET" && crate::sources_media::is_media_http_response(&response) {
         return upgrade_media_http_response(&response, options);
     }
     let decoded = validate_and_extract(
         ContentInput::from(&response).with_method(method),
         options.query.as_deref(),
-    )?;
+    )
+    .map_err(|err| match &vault_auth {
+        Some(va) => va.redact_text(&err),
+        None => err,
+    })?;
     let mut document = response_document(
         &response,
         &decoded.source,
@@ -1007,6 +1047,10 @@ fn execute_request_inner(
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
+    if let Some(ref va) = vault_auth {
+        va.redact_json(&mut document);
+        document["vault_auth"] = va.metadata_json();
+    }
     Ok((document, decoded, response.body))
 }
 
@@ -1099,6 +1143,16 @@ fn execute_tier_inner(
     lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
     init_script: Option<rustscrapling_browser::InitScript>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+    let vault_auth = match options.vault_profile.as_deref() {
+        Some(profile) => Some(crate::vault::resolve_profile_for_request(
+            profile,
+            options.vault_path.as_deref(),
+            "GET",
+            target,
+            options.data.is_some(),
+        )?),
+        None => None,
+    };
     let persona = resolve_persona(options)?;
     let fingerprint = resolve_fingerprint_with_persona(options, persona.as_ref().map(|(p, _)| p));
     if matches!(tier, FetchTier::Auto | FetchTier::Http)
@@ -1111,175 +1165,205 @@ fn execute_tier_inner(
         .enable_all()
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check Tokio runtime"))?;
-    let (response, llms_source) = runtime.block_on(async {
-        // `--timeout` is the budget of the whole command. The HTTP client only
-        // bounds its own requests, while the browser tier navigates and waits
-        // for challenge solvers on its own clocks, so the deadline is applied
-        // here around every tier, the daemon round trip included.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(options.timeout);
-        let ipc_tier = match tier {
-            FetchTier::Auto => DaemonTier::Auto,
-            FetchTier::Http => DaemonTier::Http,
-            FetchTier::Browser => DaemonTier::Browser,
-            FetchTier::Headed => DaemonTier::Headed,
-        };
-        let via_daemon = tokio::time::timeout_at(
-            deadline,
-            request_via_daemon(target, options, ipc_tier, lb.as_deref()),
-        )
-        .await
-        .map_err(|_| over_budget(options))??;
-        if let Some(result) = via_daemon {
-            let actions = result
-                .actions
-                .into_iter()
-                .filter_map(|a| {
-                    let kind = match a.kind.as_str() {
-                        "consent" => rustscrapling_fetch::PerformedActionKind::Consent,
-                        "expand" => rustscrapling_fetch::PerformedActionKind::Expand,
-                        "scroll" => rustscrapling_fetch::PerformedActionKind::Scroll,
-                        _ => return None,
-                    };
-                    Some(rustscrapling_fetch::PerformedAction {
-                        kind,
-                        target: a.target,
-                    })
-                })
-                .collect();
-            return Ok((
-                rustscrapling_fetch::FetchResponse::new(
-                    result.status,
-                    result.final_url,
-                    result.headers,
-                    result.body,
-                    match result.tier {
-                        DaemonTier::Auto => FetchTier::Auto,
-                        DaemonTier::Http => FetchTier::Http,
-                        DaemonTier::Browser => FetchTier::Browser,
-                        DaemonTier::Headed => FetchTier::Headed,
-                    },
-                )
-                .with_optional_protocol(result.protocol)
-                .with_actions(actions)
-                .with_fingerprint(Some(fingerprint.metadata())),
-                None,
-            ));
-        }
-        let client = HttpClient::new(transport_options_with_persona(
-            options,
-            persona.as_ref().map(|(p, _)| p),
-        ))
-        .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
-        if options.llms_txt {
-            let llms_probe = tokio::time::timeout_at(
+    let (response, llms_source) = runtime
+        .block_on(async {
+            // `--timeout` is the budget of the whole command. The HTTP client only
+            // bounds its own requests, while the browser tier navigates and waits
+            // for challenge solvers on its own clocks, so the deadline is applied
+            // here around every tier, the daemon round trip included.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(options.timeout);
+            let ipc_tier = match tier {
+                FetchTier::Auto => DaemonTier::Auto,
+                FetchTier::Http => DaemonTier::Http,
+                FetchTier::Browser => DaemonTier::Browser,
+                FetchTier::Headed => DaemonTier::Headed,
+            };
+            let via_daemon = tokio::time::timeout_at(
                 deadline,
-                rustscrapling_http::fetch_llms_txt(
-                    &client,
-                    target,
-                    options.accept_language.as_deref(),
-                ),
+                request_via_daemon(target, options, ipc_tier, lb.as_deref()),
             )
             .await
-            .map_err(|_| over_budget(options))?;
-            if let Some((resp, source)) = llms_probe {
+            .map_err(|_| over_budget(options))??;
+            if let Some(result) = via_daemon {
+                let actions = result
+                    .actions
+                    .into_iter()
+                    .filter_map(|a| {
+                        let kind = match a.kind.as_str() {
+                            "consent" => rustscrapling_fetch::PerformedActionKind::Consent,
+                            "expand" => rustscrapling_fetch::PerformedActionKind::Expand,
+                            "scroll" => rustscrapling_fetch::PerformedActionKind::Scroll,
+                            _ => return None,
+                        };
+                        Some(rustscrapling_fetch::PerformedAction {
+                            kind,
+                            target: a.target,
+                        })
+                    })
+                    .collect();
                 return Ok((
-                    rustscrapling_fetch::FetchResponse::from(resp)
-                        .with_fingerprint(Some(fingerprint.metadata())),
-                    Some(source),
+                    rustscrapling_fetch::FetchResponse::new(
+                        result.status,
+                        result.final_url,
+                        result.headers,
+                        result.body,
+                        match result.tier {
+                            DaemonTier::Auto => FetchTier::Auto,
+                            DaemonTier::Http => FetchTier::Http,
+                            DaemonTier::Browser => FetchTier::Browser,
+                            DaemonTier::Headed => FetchTier::Headed,
+                        },
+                    )
+                    .with_optional_protocol(result.protocol)
+                    .with_actions(actions)
+                    .with_fingerprint(Some(fingerprint.metadata())),
+                    None,
                 ));
             }
+            let client = HttpClient::new(transport_options_with_persona(
+                options,
+                persona.as_ref().map(|(p, _)| p),
+            ))
+            .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
+            if options.llms_txt {
+                let llms_probe = tokio::time::timeout_at(
+                    deadline,
+                    rustscrapling_http::fetch_llms_txt(
+                        &client,
+                        target,
+                        options.accept_language.as_deref(),
+                    ),
+                )
+                .await
+                .map_err(|_| over_budget(options))?;
+                if let Some((resp, source)) = llms_probe {
+                    return Ok((
+                        rustscrapling_fetch::FetchResponse::from(resp)
+                            .with_fingerprint(Some(fingerprint.metadata())),
+                        Some(source),
+                    ));
+                }
+            }
+            let mut policy = FetchPolicy {
+                timeout: Some(Duration::from_secs(options.timeout)),
+                request_budget: Some(Duration::from_secs(options.timeout)),
+                archive_fallback: options.archive_fallback,
+                trust_warmup: options.warmup,
+                ..FetchPolicy::default()
+            };
+            if tier == FetchTier::Auto {
+                let total = Duration::from_secs(options.timeout);
+                let margin = Duration::from_secs(3).min(total / 4);
+                policy.browser_timeout =
+                    Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
+            }
+            let mirror_router = resolve_mirror_router(options)?;
+            let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
+            if let Some(router) = &mirror_router {
+                fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
+            }
+            if let Some(lb_runtime) = &lb {
+                fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
+            }
+            if let Some(rl) = rate_limiter {
+                fetcher = fetcher.with_rate_limiter(rl.clone());
+            }
+            // Obscura is the default browser and Chrome the fallback; an explicit
+            // engine flag pins the run to that engine alone.
+            let effective_wait_selector = options.wait_selector.clone().or_else(|| {
+                lb.as_deref()
+                    .and_then(|runtime| runtime.match_playbook_url(target))
+                    .and_then(|pb| pb.spec.wait_selector.clone())
+            });
+            let wait_policy = rustscrapling_browser::PageWait {
+                network_idle: options.network_idle,
+                wait_ms: options.wait,
+                wait_selector: effective_wait_selector,
+            };
+            let chrome_no_sandbox =
+                options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
+            let pre_extract = rustscrapling_browser::PreExtractOptions {
+                unfold: options.unfold,
+                extract_charts: options.output_controls.charts,
+                ..Default::default()
+            };
+            let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
+                chrome_path: options.chrome_path.clone(),
+                obscura_path: options.obscura_path.clone(),
+                endpoint: options.cdp_url.clone(),
+                proxy: options.proxy.clone(),
+                init_script,
+                wait: wait_policy,
+                chrome_no_sandbox,
+                pre_extract,
+                limitbreak: lb.clone(),
+                fingerprint: browser_lane_fingerprint(options, &fingerprint),
+                explicit_timezone,
+            });
+            if let Some(lane) = &lane {
+                fetcher = fetcher.with_browser(lane.backend());
+            }
+            if let Some(auth_runtime) = crate::auth_cdp::runtime_for_url(
+                target,
+                options.chrome_path.clone(),
+                chrome_no_sandbox,
+                Duration::from_secs(options.timeout),
+            ) {
+                fetcher = fetcher.with_auth(auth_runtime);
+            }
+            let effective_tier = if options.unfold && tier == FetchTier::Auto {
+                FetchTier::Browser
+            } else {
+                tier
+            };
+            let mut req = HttpRequest::get(target);
+            if let Some((p, _)) = &persona {
+                p.apply_to_http_request(&mut req);
+            }
+            if let Some(ref va) = vault_auth {
+                req = va.apply_to_http_request(req);
+            }
+            if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
+                req = req.prefer_markdown();
+            }
+            let outcome =
+                tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await;
+            // Close the browsers before the runtime goes away, so their throwaway
+            // profiles are deleted while the child handles are still valid. This
+            // also runs after the deadline, so a timed-out browser is not leaked.
+            if let Some(lane) = lane {
+                lane.shutdown().await;
+            }
+            outcome
+                .map_err(|_| over_budget(options))?
+                .map(|resp| (resp, None))
+                .map_err(|err| {
+                    if let Some(ref va) = vault_auth {
+                        if let Some(status @ (401 | 403)) = err.status {
+                            return va.session_expired_error(status);
+                        }
+                        return va.redact_text(&fetch_error(err));
+                    }
+                    fetch_error(err)
+                })
+        })
+        .map_err(|err| match &vault_auth {
+            Some(va) => va.redact_text(&err),
+            None => err,
+        })?;
+    let mut response = response;
+    if let Some(ref va) = vault_auth {
+        if matches!(response.status, 401 | 403) {
+            return Err(va.session_expired_error(response.status));
         }
-        let mut policy = FetchPolicy {
-            timeout: Some(Duration::from_secs(options.timeout)),
-            request_budget: Some(Duration::from_secs(options.timeout)),
-            archive_fallback: options.archive_fallback,
-            trust_warmup: options.warmup,
-            ..FetchPolicy::default()
-        };
-        if tier == FetchTier::Auto {
-            let total = Duration::from_secs(options.timeout);
-            let margin = Duration::from_secs(3).min(total / 4);
-            policy.browser_timeout = Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
-        }
-        let mirror_router = resolve_mirror_router(options)?;
-        let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
-        if let Some(router) = &mirror_router {
-            fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
-        }
-        if let Some(lb_runtime) = &lb {
-            fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
-        }
-        if let Some(rl) = rate_limiter {
-            fetcher = fetcher.with_rate_limiter(rl.clone());
-        }
-        // Obscura is the default browser and Chrome the fallback; an explicit
-        // engine flag pins the run to that engine alone.
-        let effective_wait_selector = options.wait_selector.clone().or_else(|| {
-            lb.as_deref()
-                .and_then(|runtime| runtime.match_playbook_url(target))
-                .and_then(|pb| pb.spec.wait_selector.clone())
-        });
-        let wait_policy = rustscrapling_browser::PageWait {
-            network_idle: options.network_idle,
-            wait_ms: options.wait,
-            wait_selector: effective_wait_selector,
-        };
-        let chrome_no_sandbox =
-            options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
-        let pre_extract = rustscrapling_browser::PreExtractOptions {
-            unfold: options.unfold,
-            extract_charts: options.output_controls.charts,
-            ..Default::default()
-        };
-        let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
-            chrome_path: options.chrome_path.clone(),
-            obscura_path: options.obscura_path.clone(),
-            endpoint: options.cdp_url.clone(),
-            proxy: options.proxy.clone(),
-            init_script,
-            wait: wait_policy,
-            chrome_no_sandbox,
-            pre_extract,
-            limitbreak: lb.clone(),
-            fingerprint: browser_lane_fingerprint(options, &fingerprint),
-            explicit_timezone,
-        });
-        if let Some(lane) = &lane {
-            fetcher = fetcher.with_browser(lane.backend());
-        }
-        if let Some(auth_runtime) = crate::auth_cdp::runtime_for_url(
-            target,
-            options.chrome_path.clone(),
-            chrome_no_sandbox,
-            Duration::from_secs(options.timeout),
-        ) {
-            fetcher = fetcher.with_auth(auth_runtime);
-        }
-        let effective_tier = if options.unfold && tier == FetchTier::Auto {
-            FetchTier::Browser
-        } else {
-            tier
-        };
-        let mut req = HttpRequest::get(target);
-        if let Some((p, _)) = &persona {
-            p.apply_to_http_request(&mut req);
-        }
-        if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
-            req = req.prefer_markdown();
-        }
-        let outcome = tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await;
-        // Close the browsers before the runtime goes away, so their throwaway
-        // profiles are deleted while the child handles are still valid. This
-        // also runs after the deadline, so a timed-out browser is not leaked.
-        if let Some(lane) = lane {
-            lane.shutdown().await;
-        }
-        outcome
-            .map_err(|_| over_budget(options))?
-            .map(|resp| (resp, None))
-            .map_err(fetch_error)
-    })?;
-    let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())?;
+        va.redact_response_headers(&mut response.headers);
+        va.redact_bytes(&mut response.body);
+    }
+    let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())
+        .map_err(|err| match &vault_auth {
+            Some(va) => va.redact_text(&err),
+            None => err,
+        })?;
     let attempt_meta = response.attempt_metadata;
     let fp_meta = response
         .fingerprint
@@ -1366,6 +1450,10 @@ fn execute_tier_inner(
     }
     if let Some(auth) = &response.auth {
         document["auth"] = json!(auth);
+    }
+    if let Some(ref va) = vault_auth {
+        va.redact_json(&mut document);
+        document["vault_auth"] = va.metadata_json();
     }
     Ok((document, decoded, proxy.body))
 }
