@@ -27,6 +27,7 @@ use std::{
 use tokio::sync::Mutex;
 use url::Url;
 
+pub mod distill;
 pub mod fingerprint;
 pub mod frameset;
 pub mod handoff;
@@ -77,6 +78,12 @@ pub use auth_sso::{
     ProviderPageState, SsoButtonCandidate, SsoCandidateSource,
 };
 pub use clearance::Clearance;
+pub use distill::{
+    distill_from_exchanges, execute_distilled_playbook, CapturedExchange, DistillCandidate,
+    DistillError, DistillOptions, DistillReplayOutput, DistillResult, DistillStore,
+    DistilledEndpoint, DistilledPlaybook, DEFAULT_MIN_DISTILL_SCORE, DISTILL_DIR_ENV,
+    DISTILL_SCHEMA_VERSION,
+};
 pub use fingerprint::{
     FingerprintMetadata, FingerprintOverrides, FingerprintProfile, OfflineGeoIp, OsEnvironment,
     ResolvedGeoIp, GEOIP_DB_ENV,
@@ -178,6 +185,8 @@ pub struct Fetcher {
     auth: Option<Arc<AuthRuntime>>,
     /// Opt-in public mirror & native endpoint router (#303). `None` by default.
     mirror_router: Option<Arc<MirrorRouter>>,
+    /// Opt-in Auto-API Distiller store for Ladder Rung 0 promotion (#287). `None` by default.
+    distill_store: Option<Arc<DistillStore>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -203,6 +212,7 @@ impl Fetcher {
             rate_limiter,
             auth: None,
             mirror_router,
+            distill_store: None,
         }
     }
     pub fn rate_limiter(&self) -> &HostRateController {
@@ -254,6 +264,15 @@ impl Fetcher {
     }
     pub fn mirror_router(&self) -> Option<&Arc<MirrorRouter>> {
         self.mirror_router.as_ref()
+    }
+    /// Attach an Auto-API Distiller [`DistillStore`] to enable Ladder Rung 0
+    /// pure-HTTP/2 API replay with automatic fallback (#287).
+    pub fn with_distill_store(mut self, store: Arc<DistillStore>) -> Self {
+        self.distill_store = Some(store);
+        self
+    }
+    pub fn distill_store(&self) -> Option<&Arc<DistillStore>> {
+        self.distill_store.as_ref()
     }
     /// Attach an explicit resolved geo-locale fingerprint profile (#137).
     pub fn with_fingerprint(mut self, profile: FingerprintProfile) -> Self {

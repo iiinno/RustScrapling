@@ -10,6 +10,7 @@ mod browser_adapter;
 mod crawler;
 mod curl;
 mod daemon;
+mod distill;
 mod dossier;
 mod error_meta;
 mod extract;
@@ -397,6 +398,8 @@ enum Command {
         #[command(subcommand)]
         action: vault::VaultAction,
     },
+    /// Auto-API Distiller: capture backing JSON APIs from SPAs and manage Ladder Rung 0 playbooks.
+    Distill(distill::DistillArgs),
     /// List, validate, or invoke external plugins and domain playbooks.
     Plugin {
         #[command(subcommand)]
@@ -1105,6 +1108,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Command::Vault { action } => vault::run(action, cli.no_input),
+        Command::Distill(args) => distill::run(args),
         Command::Plugin { action } => match action {
             PluginAction::List { dir } => {
                 let reg = match dir {

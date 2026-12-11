@@ -88,6 +88,8 @@ fn transport_options_scales_read_timeout_with_flag() {
         mirror_config: None,
         vault_profile: None,
         vault_path: None,
+        no_distill: false,
+        distill_dir: None,
         obscura_path: None,
         cdp_url: None,
         init_script: None,
