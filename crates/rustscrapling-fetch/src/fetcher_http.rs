@@ -177,13 +177,38 @@ impl Fetcher {
                 alt_req.headers.insert(k.clone(), v.clone());
             }
         }
-        if matches!(rule.format, AlternateFormat::Json | AlternateFormat::Oembed) {
-            alt_req
-                .headers
-                .insert("Accept".to_owned(), "application/json".to_owned());
+        match rule.format {
+            AlternateFormat::Json | AlternateFormat::Oembed => {
+                alt_req
+                    .headers
+                    .insert("Accept".to_owned(), "application/json".to_owned());
+            }
+            AlternateFormat::Rss => {
+                alt_req.headers.insert(
+                    "Accept".to_owned(),
+                    "application/atom+xml, application/rss+xml, application/xml, text/xml"
+                        .to_owned(),
+                );
+            }
+            AlternateFormat::Html | AlternateFormat::AmpHtml => {}
         }
+        // Cap each individual alternate candidate and skip 429 retry backoff so
+        // a rate-limited or stalled endpoint (e.g. `.json` returning 429) fails
+        // over immediately to subsequent alternates (`.rss`, `old.reddit.com`)
+        // instead of burning several seconds in retry sleeps (#85).
+        const ALTERNATE_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(8);
+        let candidate_timeout = self.overall_budget().min(ALTERNATE_CANDIDATE_TIMEOUT);
         let started = Instant::now();
-        let outcome = self.http_request(&alt_req).await;
+        let outcome =
+            match tokio::time::timeout(candidate_timeout, self.http_request_once(&alt_req)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    self.record_alternate_outcome(&original.url, alt_id, false, ms)
+                        .await;
+                    return None;
+                }
+            };
         let ms = started.elapsed().as_millis() as u64;
         let Ok(mut resp) = outcome else {
             self.record_alternate_outcome(&original.url, alt_id, false, ms)

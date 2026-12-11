@@ -1,6 +1,6 @@
 use rustscrapling_fetch::{
-    AlternateFormat, AlternateRule, AlternateTrigger, ContentInput, FetchErrorKind, FetchOptions,
-    FetchTier, Fetcher, PlaybookIndex, PlaybookSpec,
+    AlternateFormat, AlternateRule, AlternateTrigger, BrowserBackend, BrowserFuture, ContentInput,
+    FetchErrorKind, FetchOptions, FetchResponse, FetchTier, Fetcher, PlaybookIndex, PlaybookSpec,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use std::collections::BTreeMap;
@@ -249,4 +249,231 @@ async fn amphtml_discovery_serves_first_party_amp_page_when_primary_blocked() {
     assert_eq!(source.url, format!("{base}/amp/story"));
     let (text, _) = resp.text();
     assert!(text.contains("full first-party AMP article body"));
+}
+
+struct CountingBrowser {
+    calls: Arc<AtomicUsize>,
+    body: String,
+}
+
+impl BrowserBackend for CountingBrowser {
+    fn fetch<'a>(&'a self, url: &'a str, _headed: bool) -> BrowserFuture<'a> {
+        let calls = Arc::clone(&self.calls);
+        let body = self.body.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchResponse::new(
+                200,
+                url,
+                vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                body.into_bytes(),
+                FetchTier::Browser,
+            ))
+        })
+    }
+}
+
+fn reddit_like_playbook() -> PlaybookIndex {
+    let pb = PlaybookSpec {
+        contract_version: 1,
+        id: "local-reddit-ladder".into(),
+        domain_pattern: "127.0.0.1".into(),
+        preferred_tier: None,
+        wait_selector: None,
+        headers: BTreeMap::new(),
+        extract_selectors: BTreeMap::new(),
+        alternates: vec![
+            AlternateRule {
+                id: "local_json".into(),
+                rewrite: "{url}.json".into(),
+                format: AlternateFormat::Json,
+                when: AlternateTrigger::BlockedOrTimeout,
+            },
+            AlternateRule {
+                id: "local_rss".into(),
+                rewrite: "{url}.rss".into(),
+                format: AlternateFormat::Rss,
+                when: AlternateTrigger::BlockedOrTimeout,
+            },
+        ],
+        consent_selectors: Vec::new(),
+        expand_selectors: Vec::new(),
+        scroll: None,
+        auth: None,
+    };
+    PlaybookIndex::build(vec![pb]).expect("playbook index")
+}
+
+#[tokio::test]
+async fn blocked_http_uses_playbook_alternate_before_browser_escalation() {
+    let browser_calls = Arc::new(AtomicUsize::new(0));
+    let base = spawn_router(|path| match path {
+        "/r/rust" => (
+            403,
+            "text/html; charset=utf-8",
+            "<html><body><h1>Access Denied</h1><p>Blocked by WAF</p></body></html>".into(),
+        ),
+        "/r/rust.json" => (
+            200,
+            "application/json",
+            r#"{"kind":"Listing","data":{"children":[{"data":{"title":"Cold Fast Path","subreddit":"rust","author":"ferris","score":99,"selftext":"Resolved via HTTP playbook alternate without ever launching Obscura or Chrome."}}]}}"#.into(),
+        ),
+        _ => (404, "text/plain", "not found".into()),
+    })
+    .await;
+
+    let browser = Arc::new(CountingBrowser {
+        calls: Arc::clone(&browser_calls),
+        body: "<html><body><main><p>Browser fallback content that should not be needed.</p></main></body></html>".into(),
+    });
+    let fetcher = Fetcher::new(local_http_client(), FetchOptions::default())
+        .with_browser(browser)
+        .with_playbooks(reddit_like_playbook());
+
+    let resp = fetcher
+        .fetch(HttpRequest::get(format!("{base}/r/rust")), FetchTier::Auto)
+        .await
+        .expect("playbook alternate should succeed before browser");
+
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        browser_calls.load(Ordering::SeqCst),
+        0,
+        "browser must not be invoked when HTTP playbook alternate succeeds"
+    );
+    let source = resp.source.as_ref().expect("source metadata");
+    assert_eq!(source.via, "alternate");
+    assert_eq!(source.alternate_id.as_deref(), Some("local_json"));
+    let (text, _) = resp.text();
+    assert!(text.contains("Cold Fast Path"));
+}
+
+#[tokio::test]
+async fn reddit_json_blocked_falls_back_to_rss_alternate_before_browser() {
+    let browser_calls = Arc::new(AtomicUsize::new(0));
+    let rss_hits = Arc::new(AtomicUsize::new(0));
+    let r_hits = Arc::clone(&rss_hits);
+
+    let base = spawn_router(move |path| match path {
+        "/r/rust" => (
+            403,
+            "text/html; charset=utf-8",
+            "<html><body><h1>Access Denied</h1></body></html>".into(),
+        ),
+        "/r/rust.json" => (
+            429,
+            "application/json",
+            r#"{"message":"Too Many Requests"}"#.into(),
+        ),
+        "/r/rust.rss" => {
+            r_hits.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                "application/atom+xml; charset=utf-8",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>r/rust</title>
+  <entry>
+    <title>RSS Fast-Path Recovery</title>
+    <content type="html">&lt;p&gt;Atom feed delivers structured subreddit posts reliably under one second when JSON is rate-limited.&lt;/p&gt;</content>
+  </entry>
+</feed>"#
+                    .into(),
+            )
+        }
+        _ => (404, "text/plain", "not found".into()),
+    })
+    .await;
+
+    let browser = Arc::new(CountingBrowser {
+        calls: Arc::clone(&browser_calls),
+        body: "<html><body><main><p>Browser fallback</p></main></body></html>".into(),
+    });
+    let fetcher = Fetcher::new(local_http_client(), FetchOptions::default())
+        .with_browser(browser)
+        .with_playbooks(reddit_like_playbook());
+
+    let target = format!("{base}/r/rust");
+    let resp = fetcher
+        .fetch(HttpRequest::get(&target), FetchTier::Auto)
+        .await
+        .expect("RSS alternate should succeed when JSON is 429");
+
+    assert_eq!(resp.status, 200);
+    assert_eq!(browser_calls.load(Ordering::SeqCst), 0);
+    let source = resp.source.as_ref().expect("source metadata");
+    assert_eq!(source.via, "alternate");
+    assert_eq!(source.alternate_id.as_deref(), Some("local_rss"));
+    assert_eq!(source.url, format!("{base}/r/rust.rss"));
+
+    let decoded = ContentInput::from(&resp).extract(None).expect("extract");
+    let extracted = decoded.extracted.expect("extracted page");
+    assert!(extracted.text.contains("RSS Fast-Path Recovery"));
+    assert_eq!(rss_hits.load(Ordering::SeqCst), 1);
+
+    // Subsequent hedged daemon fetch must use learned RSS alternate without launching browser.
+    let resp2 = fetcher
+        .fetch_from_hedged(HttpRequest::get(&target), FetchTier::Http, true)
+        .await
+        .expect("hedged fetch should use learned RSS alternate");
+    assert_eq!(
+        resp2
+            .source
+            .as_ref()
+            .and_then(|s| s.alternate_id.as_deref()),
+        Some("local_rss")
+    );
+    assert_eq!(browser_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rss_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn all_alternates_failing_still_escalates_to_browser() {
+    let browser_calls = Arc::new(AtomicUsize::new(0));
+    let json_hits = Arc::new(AtomicUsize::new(0));
+    let j_hits = Arc::clone(&json_hits);
+
+    let base = spawn_router(move |path| match path {
+        "/r/rust" => (
+            403,
+            "text/html; charset=utf-8",
+            "<html><body><h1>Access Denied</h1></body></html>".into(),
+        ),
+        "/r/rust.json" => {
+            j_hits.fetch_add(1, Ordering::SeqCst);
+            (
+                429,
+                "application/json",
+                r#"{"error":"rate_limited"}"#.into(),
+            )
+        }
+        "/r/rust.rss" => (500, "text/plain", "upstream error".into()),
+        _ => (404, "text/plain", "not found".into()),
+    })
+    .await;
+
+    let browser = Arc::new(CountingBrowser {
+        calls: Arc::clone(&browser_calls),
+        body: format!(
+            "<html><head><title>Rendered r/rust</title></head><body><main><p>{}</p></main></body></html>",
+            "Browser rendered full page body when all HTTP alternates failed. ".repeat(6)
+        ),
+    });
+    let fetcher = Fetcher::new(local_http_client(), FetchOptions::default())
+        .with_browser(browser)
+        .with_playbooks(reddit_like_playbook());
+
+    let resp = fetcher
+        .fetch(HttpRequest::get(format!("{base}/r/rust")), FetchTier::Auto)
+        .await
+        .expect("browser fallback should succeed when alternates fail");
+
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.tier, FetchTier::Browser);
+    assert_eq!(browser_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        json_hits.load(Ordering::SeqCst),
+        1,
+        "failing alternate should be attempted once before browser escalation"
+    );
 }

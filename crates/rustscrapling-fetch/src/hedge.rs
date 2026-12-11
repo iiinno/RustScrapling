@@ -149,8 +149,25 @@ impl Fetcher {
             return self.fetch(request, FetchTier::Auto).await;
         }
         let mut request = request;
+        let fingerprint = self.effective_fingerprint();
+        fingerprint.apply_to_http_request(&mut request);
         let _ = self.apply_limitbreak_playbook(&host, &mut request);
-        self.fetch_auto_with_hedge(request, start, hedge_browser)
+        let mut tried_alternate: Option<String> = None;
+        if request.method == "GET" && request.body.is_none() {
+            if let Some(learned_id) = self.learned_alternate(&request.url).await {
+                if let Some(mut resp) = self
+                    .try_learned_alternate(&request, &host, &learned_id)
+                    .await
+                {
+                    if resp.fingerprint.is_none() {
+                        resp.fingerprint = Some(fingerprint.metadata());
+                    }
+                    return Ok(resp);
+                }
+                tried_alternate = Some(learned_id);
+            }
+        }
+        self.fetch_auto_internal(request, start, hedge_browser, tried_alternate.as_deref())
             .await
     }
 

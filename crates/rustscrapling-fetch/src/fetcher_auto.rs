@@ -303,16 +303,6 @@ impl Fetcher {
         Ok(None)
     }
 
-    pub(crate) async fn fetch_auto_with_hedge(
-        &self,
-        request: HttpRequest,
-        initial: FetchTier,
-        force_hedge: bool,
-    ) -> Result<FetchResponse, FetchError> {
-        self.fetch_auto_internal(request, initial, force_hedge, None)
-            .await
-    }
-
     pub(crate) async fn fetch_auto_internal(
         &self,
         request: HttpRequest,
@@ -355,6 +345,7 @@ impl Fetcher {
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         let mut last_html: Option<String> = None;
         let mut degraded_reason: Option<(String, FetchTier)> = None;
+        let mut tried_pre_browser_alternates = false;
         if initial == FetchTier::Http && !self.options.trust_warmup {
             if let Some(outcome) = self
                 .try_hedged_http_browser(
@@ -485,6 +476,29 @@ impl Fetcher {
                                 elapsed_ms: ms,
                             });
                             let visible = metrics.map_or(0, |(v, _)| v);
+                            if !tried_pre_browser_alternates {
+                                tried_pre_browser_alternates = true;
+                                if let Ok(host) = domain(&request.url) {
+                                    let html_hint =
+                                        String::from_utf8_lossy(&response.body).into_owned();
+                                    if let Ok(Some(mut alt)) = tokio::time::timeout_at(
+                                        overall_deadline,
+                                        self.try_playbook_alternates(
+                                            &request,
+                                            &host,
+                                            None,
+                                            true,
+                                            Some(&html_hint),
+                                            skip_alternate_id,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        alt.tier_attempts = tier_attempts;
+                                        return Ok(alt);
+                                    }
+                                }
+                            }
                             if best_thin.as_ref().is_none_or(|(seen, ..)| visible > *seen) {
                                 best_thin = Some((visible, response, choice, ms));
                             }
@@ -589,6 +603,35 @@ impl Fetcher {
                     }
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, error);
+                    // Pre-browser playbook alternate fast-path (#85): when HTTP
+                    // fails on a host with a matching playbook alternate (e.g.
+                    // Reddit `.json` / `.rss` / `old.reddit.com`), try the
+                    // lightweight HTTP alternate before escalating to the heavy
+                    // browser tier (Obscura/Chrome).
+                    if choice == FetchTier::Http
+                        && self.browser.is_some()
+                        && !tried_pre_browser_alternates
+                    {
+                        tried_pre_browser_alternates = true;
+                        if let Ok(host) = domain(&request.url) {
+                            if let Ok(Some(mut alt)) = tokio::time::timeout_at(
+                                overall_deadline,
+                                self.try_playbook_alternates(
+                                    &request,
+                                    &host,
+                                    first_error.as_ref(),
+                                    false,
+                                    last_html.as_deref(),
+                                    skip_alternate_id,
+                                ),
+                            )
+                            .await
+                            {
+                                alt.tier_attempts = tier_attempts;
+                                return Ok(alt);
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     if let Some(url) = &err.final_url {
@@ -656,26 +699,53 @@ impl Fetcher {
                     }
                     self.record_outcome(&request.url, choice, false, ms).await;
                     note_failure(&mut first_error, &mut later_errors, choice, err);
+                    if choice == FetchTier::Http
+                        && self.browser.is_some()
+                        && !tried_pre_browser_alternates
+                    {
+                        tried_pre_browser_alternates = true;
+                        if let Ok(host) = domain(&request.url) {
+                            if let Ok(Some(mut alt)) = tokio::time::timeout_at(
+                                overall_deadline,
+                                self.try_playbook_alternates(
+                                    &request,
+                                    &host,
+                                    first_error.as_ref(),
+                                    false,
+                                    last_html.as_deref(),
+                                    skip_alternate_id,
+                                ),
+                            )
+                            .await
+                            {
+                                alt.tier_attempts = tier_attempts;
+                                return Ok(alt);
+                            }
+                        }
+                    }
                 }
             }
         }
         if let Some((_, mut response, tier, ms)) = best_thin {
             // Try playbook alternates (including `<link rel="amphtml">`) when
-            // primary produced only a thin page.
-            if let Ok(host) = domain(&request.url) {
-                let html_hint = String::from_utf8_lossy(&response.body).into_owned();
-                if let Some(alt) = self
-                    .try_playbook_alternates(
-                        &request,
-                        &host,
-                        None,
-                        true,
-                        Some(&html_hint),
-                        skip_alternate_id,
-                    )
-                    .await
-                {
-                    return Ok(alt);
+            // primary produced only a thin page and alternates were not already
+            // attempted before browser escalation.
+            if !tried_pre_browser_alternates {
+                if let Ok(host) = domain(&request.url) {
+                    let html_hint = String::from_utf8_lossy(&response.body).into_owned();
+                    if let Some(alt) = self
+                        .try_playbook_alternates(
+                            &request,
+                            &host,
+                            None,
+                            true,
+                            Some(&html_hint),
+                            skip_alternate_id,
+                        )
+                        .await
+                    {
+                        return Ok(alt);
+                    }
                 }
             }
             // No later tier or alternate produced more; the thin page is still the answer.
@@ -707,19 +777,21 @@ impl Fetcher {
             .with_optional_final_url(last_url)
             .with_attempts(attempts),
         );
-        if let Ok(host) = domain(&request.url) {
-            if let Some(alt) = self
-                .try_playbook_alternates(
-                    &request,
-                    &host,
-                    Some(&primary_err),
-                    false,
-                    last_html.as_deref(),
-                    skip_alternate_id,
-                )
-                .await
-            {
-                return Ok(alt);
+        if !tried_pre_browser_alternates {
+            if let Ok(host) = domain(&request.url) {
+                if let Some(alt) = self
+                    .try_playbook_alternates(
+                        &request,
+                        &host,
+                        Some(&primary_err),
+                        false,
+                        last_html.as_deref(),
+                        skip_alternate_id,
+                    )
+                    .await
+                {
+                    return Ok(alt);
+                }
             }
         }
         Err(primary_err)
