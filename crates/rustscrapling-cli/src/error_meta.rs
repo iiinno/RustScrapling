@@ -48,6 +48,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "relocate",
     "selector-gen",
     "research",
+    "map",
     "crawl",
     "replay",
     "auth",

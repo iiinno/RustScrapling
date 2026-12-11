@@ -15,6 +15,7 @@ mod extract;
 mod install;
 mod limitbreak;
 mod logging;
+mod map;
 mod network;
 mod open_browser;
 mod output_controls;
@@ -203,7 +204,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  crawl  replay  x  reddit
+  research  map  crawl  replay  x  reddit
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -343,6 +344,8 @@ enum Command {
     },
     /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
     Research(research::ResearchArgs),
+    /// Map a site's URLs quickly via llms.txt, sitemaps, feeds, and top-page links (no TOML needed).
+    Map(map::MapArgs),
     /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
     X(sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
@@ -1102,6 +1105,7 @@ fn run() -> Result<(), String> {
             })
         }
         Command::Research(args) => research::run(args),
+        Command::Map(args) => map::run(args),
         Command::X(args) => sources_x::run(args),
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Replay {

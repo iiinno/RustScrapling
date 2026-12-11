@@ -119,7 +119,7 @@ fn command_group(name: &str) -> &'static str {
         "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen" => {
             "extract"
         }
-        "research" | "crawl" | "replay" => "crawl_and_research",
+        "research" | "map" | "crawl" | "replay" => "crawl_and_research",
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
         "install" | "doctor" | "help" => "setup",
