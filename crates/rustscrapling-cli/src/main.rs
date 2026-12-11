@@ -26,6 +26,7 @@ mod research_filters;
 mod sessions;
 mod shell;
 mod sources_media;
+mod sources_official;
 mod sources_reddit;
 mod sources_social;
 mod sources_x;
@@ -208,7 +209,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  map  dossier  crawl  replay  x  reddit  social
+  research  map  dossier  crawl  replay  x  reddit  social  official
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -360,6 +361,8 @@ enum Command {
     Social(sources_social::SocialArgs),
     /// Extract transcripts, chapters, and links from YouTube, Podcast RSS, or subtitle URLs over pure HTTP.
     Media(sources_media::MediaArgs),
+    /// Fetch official primary sources (SEC EDGAR, Japan e-Gov laws, World Bank, EDINET, e-Stat) as structured JSON/Markdown/CSV.
+    Official(sources_official::OfficialArgs),
     /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.
     Replay {
         /// Path to the WARC/1.1 archive file (.warc or .warc.gz).
@@ -1121,6 +1124,7 @@ fn run() -> Result<(), String> {
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Social(args) => sources_social::run(args),
         Command::Media(args) => sources_media::run(args),
+        Command::Official(args) => sources_official::run(args),
         Command::Replay {
             warc,
             query,
