@@ -15,7 +15,7 @@
 //! block there too), and short string ratios use a dedicated
 //! zero-allocation matcher (tiny_ratio).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 
 use smallvec::SmallVec;
@@ -50,12 +50,6 @@ pub struct SequenceMatcher<'a, T> {
     a: &'a [T],
     b: &'a [T],
     b2j: B2J<'a, T>,
-    /// The autojunk-popular elements purged from b2j (CPython's
-    /// `bpopular`; the match logic itself never reads it, exactly like
-    /// CPython, where find_longest_match consults `bjunk`, not
-    /// `bpopular`).
-    #[allow(dead_code)]
-    isbpopular: HashSet<&'a T>,
     matching_blocks: Option<Vec<(usize, usize, usize)>>,
     // Scratch for find_longest_match, allocated once. Two row buffers
     // and two touched lists, ping-ponged by swapping the references
@@ -71,7 +65,6 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
     }
 
     pub fn with_autojunk(a: &'a [T], b: &'a [T], autojunk: bool) -> Self {
-        let mut isbpopular = HashSet::new();
         let purge_test = if autojunk && b.len() >= 200 {
             Some(b.len() / 100 + 1)
         } else {
@@ -82,7 +75,6 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
             a,
             b,
             b2j: B2J::Linear(SmallVec::new()),
-            isbpopular: HashSet::new(),
             matching_blocks: None,
             scratch_rows: [SmallVec::from_elem(0, blen), SmallVec::from_elem(0, blen)],
             scratch_touched: [SmallVec::new(), SmallVec::new()],
@@ -102,17 +94,9 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
                 }
             }
             if let Some(test) = purge_test {
-                entries.retain(|(elt, idxs)| {
-                    if idxs.len() > test {
-                        isbpopular.insert(*elt);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                entries.retain(|(_, idxs)| idxs.len() <= test);
             }
             matcher.b2j = B2J::Linear(entries);
-            matcher.isbpopular = isbpopular;
             return matcher;
         }
         let mut map: HashMap<&T, Vec<usize>> = HashMap::new();
@@ -120,15 +104,7 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
             map.entry(elt).or_default().push(i);
         }
         if let Some(test) = purge_test {
-            let popular: Vec<&T> = map
-                .iter()
-                .filter(|(_, idxs)| idxs.len() > test)
-                .map(|(elt, _)| *elt)
-                .collect();
-            for elt in popular {
-                isbpopular.insert(elt);
-                map.remove(elt);
-            }
+            map.retain(|_, idxs| idxs.len() <= test);
         }
         matcher.b2j = if map.len() <= 64 {
             B2J::Linear(
@@ -139,7 +115,6 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
         } else {
             B2J::Hashed(map)
         };
-        matcher.isbpopular = isbpopular;
         matcher
     }
 

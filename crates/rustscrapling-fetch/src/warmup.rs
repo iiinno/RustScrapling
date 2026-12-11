@@ -90,12 +90,7 @@ pub(crate) fn homepage_warmup_url(url: &str) -> Option<String> {
     Some(home.into())
 }
 
-fn domain_matches(host: &str, cookie_domain: &str) -> bool {
-    host == cookie_domain
-        || host
-            .strip_suffix(cookie_domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
+use crate::util::domain_matches;
 
 fn path_matches(request_path: &str, cookie_path: &str) -> bool {
     let cookie_path = if cookie_path.is_empty() {
@@ -115,87 +110,9 @@ pub(crate) fn extract_warmup_cookies(
     headers: &[(String, String)],
     target_url: &Url,
 ) -> Vec<(String, String)> {
-    let Some(target_host) = target_url.host_str() else {
-        return Vec::new();
-    };
-    let host_low = target_host.to_ascii_lowercase();
-    let is_https = target_url.scheme() == "https";
-    let mut cookies: Vec<(String, String)> = Vec::new();
-
-    for (header_name, header_value) in headers {
-        if !header_name.eq_ignore_ascii_case("set-cookie") {
-            continue;
-        }
-        let mut parts = header_value.split(';');
-        let Some(first) = parts.next() else {
-            continue;
-        };
-        let Some((raw_name, raw_val)) = first.split_once('=') else {
-            continue;
-        };
-        let name = raw_name.trim();
-        let value = raw_val.trim();
-        if name.is_empty() {
-            continue;
-        }
-
-        let mut secure = false;
-        let mut expired = false;
-        let mut cookie_path: Option<String> = None;
-        let mut cookie_domain: Option<String> = None;
-
-        for attr in parts {
-            let attr = attr.trim();
-            if attr.is_empty() {
-                continue;
-            }
-            if attr.eq_ignore_ascii_case("secure") {
-                secure = true;
-                continue;
-            }
-            if let Some((k, v)) = attr.split_once('=') {
-                let k = k.trim();
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("max-age") {
-                    if let Ok(secs) = v.parse::<i64>() {
-                        if secs <= 0 {
-                            expired = true;
-                        }
-                    }
-                } else if k.eq_ignore_ascii_case("path") && !v.is_empty() {
-                    cookie_path = Some(v.to_owned());
-                } else if k.eq_ignore_ascii_case("domain") && !v.is_empty() {
-                    cookie_domain = Some(v.trim_start_matches('.').to_ascii_lowercase());
-                }
-            }
-        }
-
-        if expired {
-            cookies.retain(|(existing, _)| existing != name);
-            continue;
-        }
-        if secure && !is_https {
-            continue;
-        }
-        if let Some(ref dom) = cookie_domain {
-            if !domain_matches(&host_low, dom) {
-                continue;
-            }
-        }
-        if let Some(ref path) = cookie_path {
-            if !path_matches(target_url.path(), path) {
-                continue;
-            }
-        }
-
-        if let Some(slot) = cookies.iter_mut().find(|(existing, _)| existing == name) {
-            slot.1 = value.to_owned();
-        } else {
-            cookies.push((name.to_owned(), value.to_owned()));
-        }
-    }
-
-    cookies
+    let mut jar = WarmupCookieJar::default();
+    jar.ingest(headers, target_url);
+    jar.for_url(target_url)
 }
 
 fn merge_cookie_header(req: &mut HttpRequest, warmed: &[(String, String)]) {

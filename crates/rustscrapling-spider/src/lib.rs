@@ -1856,13 +1856,40 @@ fn parse_robots(source: &str) -> Vec<RobotsRule> {
 
 fn robots_rule_matches(pattern: &str, path: &str) -> bool {
     let anchored = pattern.ends_with('$');
-    let content = pattern.strip_suffix('$').unwrap_or(pattern);
-    let expression = format!(
-        "^{}{}",
-        regex::escape(content).replace("\\*", ".*"),
-        if anchored { "$" } else { "" }
-    );
-    regex::Regex::new(&expression).is_ok_and(|re| re.is_match(path))
+    let pat = pattern.strip_suffix('$').unwrap_or(pattern).as_bytes();
+    let text = path.as_bytes();
+
+    let mut pi = 0;
+    let mut ti = 0;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0;
+
+    while pi < pat.len() || (anchored && ti < text.len()) {
+        if pi < pat.len() && pat[pi] == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' {
+                pi += 1;
+            }
+            if pi == pat.len() {
+                return true;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if pi < pat.len() && ti < text.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            if star_ti < text.len() {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn robots_permitted(rules: &[RobotsRule], path: &str) -> bool {

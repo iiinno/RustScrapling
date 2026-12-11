@@ -625,6 +625,38 @@ fn robots_specificity_and_wildcards() {
 }
 
 #[test]
+fn robots_rule_matches_edge_cases() {
+    // Prefix and anchored exact matches
+    assert!(robots_rule_matches("", "/anything"));
+    assert!(robots_rule_matches("$", ""));
+    assert!(!robots_rule_matches("$", "/"));
+    assert!(robots_rule_matches("/admin", "/admin"));
+    assert!(robots_rule_matches("/admin", "/admin/panel"));
+    assert!(!robots_rule_matches("/admin$", "/admin/panel"));
+    assert!(robots_rule_matches("/admin$", "/admin"));
+
+    // Multiple wildcards, repeated stars, and backtracking with trailing '$'
+    assert!(robots_rule_matches("/*.pdf$", "/a/b.pdf.pdf"));
+    assert!(!robots_rule_matches("/*.pdf$", "/a/b.pdf.txt"));
+    assert!(robots_rule_matches("/a**b*c$", "/axxxbyyyc"));
+    assert!(robots_rule_matches("/a**b*c", "/axxxbyyyc/extra"));
+    assert!(!robots_rule_matches("/a*b*c$", "/axxxbyyy"));
+    assert!(robots_rule_matches("/*$", "/any/path"));
+    assert!(robots_rule_matches("*", "/any/path"));
+
+    // Literal regex metacharacters and non-trailing '$'
+    assert!(robots_rule_matches("/price$100", "/price$100/item"));
+    assert!(robots_rule_matches("/price$$", "/price$"));
+    assert!(!robots_rule_matches("/price$$", "/price$x"));
+    assert!(robots_rule_matches("/a.b+c(d)[e]?f", "/a.b+c(d)[e]?f/g"));
+    assert!(!robots_rule_matches("/a.b", "/axb"));
+
+    // Multi-byte UTF-8 paths
+    assert!(robots_rule_matches("/記事/*$", "/記事/テスト"));
+    assert!(!robots_rule_matches("/記事/*終了$", "/記事/テスト"));
+}
+
+#[test]
 fn robots_pacing_merges_matching_groups_and_ignores_other_agents() {
     let policy = parse_robots_policy(
         "User-agent: *\nDisallow: /everything\nCrawl-delay: 10\n\

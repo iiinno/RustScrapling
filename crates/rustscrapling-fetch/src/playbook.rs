@@ -4,6 +4,7 @@
 
 use crate::limitbreak::PlaybookIndex;
 use crate::plugins::PlaybookSpec;
+use crate::util::escape_html;
 use crate::{FetchError, FetchErrorKind};
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use rustscrapling_select::css::css;
@@ -702,21 +703,6 @@ fn wrap_html(title: &str, body_inner: &str) -> String {
         escape_html(title),
         body_inner
     )
-}
-
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
