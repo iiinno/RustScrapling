@@ -405,3 +405,193 @@ fn rejects_unknown_persona_binding() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inherited_profile_works_with_vault_profile_redacts_secrets_and_propagates_persona() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let dir = scratch("e2e-fetch");
+    let export_path = dir.join("local_profile.json");
+    let vault_path = dir.join("vault.json");
+    let local_cookie = "local-inherited-secret-559911";
+
+    let export_json = serde_json::json!({
+        "browser": "Chrome",
+        "cookies": [
+            {
+                "domain": "127.0.0.1",
+                "name": "session_pref",
+                "value": local_cookie,
+                "path": "/",
+                "secure": false,
+                "httpOnly": true,
+                "expirationDate": 2500000000u64
+            },
+            {
+                "domain": "127.0.0.1",
+                "name": "secure_only",
+                "value": "https-only-secret-223344",
+                "path": "/",
+                "secure": true,
+                "httpOnly": false
+            }
+        ]
+    });
+    std::fs::write(&export_path, export_json.to_string()).unwrap();
+
+    // 1. Import for 127.0.0.1 bound to chrome_mac_ja persona.
+    let imp = run_inherit(
+        &[
+            "import",
+            "--profile",
+            "local-real",
+            "--from",
+            export_path.to_str().unwrap(),
+            "--allow-domain",
+            "127.0.0.1",
+            "--persona",
+            "chrome_mac_ja",
+            "--vault",
+            vault_path.to_str().unwrap(),
+        ],
+        None,
+        Some("inherit-e2e-pass"),
+    );
+    assert!(
+        imp.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+
+    // 2. Start a local HTTP server that records the Cookie header and echoes it in the body.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_req = Arc::new(Mutex::new(String::new()));
+    let seen_req_bg = Arc::clone(&seen_req);
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            *seen_req_bg.lock().unwrap() = req_text.clone();
+            let body = format!("<html><body><p>Echo: {req_text}</p></body></html>");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 3. Fetch with --vault-profile local-real (opt-in) and verify zero plaintext leakage.
+    let url = format!("http://{addr}/");
+    let fetch_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "get",
+            &url,
+            "--vault-profile",
+            "local-real",
+            "--vault",
+            vault_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "inherit-e2e-pass")
+        .env_remove("RUSTSCRAPLING_VAULT_PATH")
+        .output()
+        .unwrap();
+    let _ = handle.join();
+
+    let stdout = String::from_utf8_lossy(&fetch_out.stdout);
+    let stderr = String::from_utf8_lossy(&fetch_out.stderr);
+    assert!(
+        fetch_out.status.success(),
+        "fetch failed:\nstderr: {stderr}\nstdout: {stdout}"
+    );
+
+    // Server MUST have received the non-secure inherited cookie, NOT the secure-only cookie over HTTP.
+    let captured = seen_req.lock().unwrap().clone();
+    assert!(
+        captured.contains(&format!("session_pref={local_cookie}")),
+        "expected inherited cookie in upstream request, got:\n{captured}"
+    );
+    assert!(
+        !captured.contains("https-only-secret-223344"),
+        "secure cookie must not be sent over plain HTTP:\n{captured}"
+    );
+
+    // Output JSON and stderr MUST NEVER contain the plaintext cookie value (even though echoed!).
+    assert!(
+        !stdout.contains(local_cookie),
+        "plaintext inherited cookie leaked in stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains(local_cookie),
+        "plaintext inherited cookie leaked in stderr: {stderr}"
+    );
+
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["vault_auth"]["profile"], "local-real");
+    assert_eq!(doc["vault_auth"]["inherited"], true);
+    assert_eq!(doc["vault_auth"]["persona"], "chrome_mac_ja");
+    assert_eq!(doc["vault_auth"]["read_only"], true);
+    assert_eq!(doc["persona"]["id"], "chrome_mac_ja");
+
+    // 4. Cross-domain request using the inherited profile MUST be blocked by policy.
+    let cross_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "get",
+            "https://unrelated.example.com/",
+            "--vault-profile",
+            "local-real",
+            "--vault",
+            vault_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "inherit-e2e-pass")
+        .env_remove("RUSTSCRAPLING_VAULT_PATH")
+        .output()
+        .unwrap();
+    assert!(!cross_out.status.success());
+    let cross_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cross_out.stdout),
+        String::from_utf8_lossy(&cross_out.stderr)
+    );
+    assert!(
+        cross_combined.contains("blocked_by_policy"),
+        "expected blocked_by_policy for cross-domain request, got: {cross_combined}"
+    );
+    assert!(!cross_combined.contains(local_cookie));
+
+    // 5. Mutating HTTP method (POST) using the inherited profile MUST be blocked by Read-Only guard.
+    let post_out = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "post",
+            &url,
+            "--vault-profile",
+            "local-real",
+            "--vault",
+            vault_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("RUSTSCRAPLING_VAULT_PASSPHRASE", "inherit-e2e-pass")
+        .env_remove("RUSTSCRAPLING_VAULT_PATH")
+        .output()
+        .unwrap();
+    assert!(!post_out.status.success());
+    let post_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&post_out.stdout),
+        String::from_utf8_lossy(&post_out.stderr)
+    );
+    assert!(
+        post_combined.contains("blocked_by_policy"),
+        "expected blocked_by_policy for POST request, got: {post_combined}"
+    );
+    assert!(!post_combined.contains(local_cookie));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

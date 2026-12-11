@@ -338,10 +338,12 @@ pub(crate) fn archive_header_line(document: &Value) -> Option<String> {
 
 fn resolve_persona(
     options: &RequestOptions,
+    fallback_persona: Option<&str>,
 ) -> Result<Option<(Persona, PersonaAuditReport)>, String> {
     let Some(spec) = options
         .persona
         .as_deref()
+        .or(fallback_persona)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
@@ -860,7 +862,10 @@ fn execute_request_inner(
         )?),
         None => None,
     };
-    let persona = resolve_persona(options)?;
+    let persona = resolve_persona(
+        options,
+        vault_auth.as_ref().and_then(|va| va.persona.as_deref()),
+    )?;
     let fingerprint = resolve_fingerprint_with_persona(options, persona.as_ref().map(|(p, _)| p));
     if method == "GET" && crate::sources_media::is_youtube_target(target) {
         return fetch_youtube_media_fast_path(target, options);
@@ -1276,7 +1281,10 @@ fn execute_tier_inner(
         )?),
         None => None,
     };
-    let persona = resolve_persona(options)?;
+    let persona = resolve_persona(
+        options,
+        vault_auth.as_ref().and_then(|va| va.persona.as_deref()),
+    )?;
     let fingerprint = resolve_fingerprint_with_persona(options, persona.as_ref().map(|(p, _)| p));
     if matches!(tier, FetchTier::Auto | FetchTier::Http)
         && crate::sources_media::is_youtube_target(target)
