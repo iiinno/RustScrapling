@@ -7,9 +7,12 @@
 use std::collections::HashSet;
 
 use clap::Args;
+#[cfg(test)]
+use rustscrapling_extract::outline::select_section as extract_select_section;
 use rustscrapling_extract::outline::{
     estimate_tokens, filter_markdown_by_query, parse_markdown_sections,
-    select_section as extract_select_section, MarkdownSection, SectionSelectError,
+    select_sections as extract_select_sections, MarkdownSection, SectionSelectError,
+    SectionSelection,
 };
 use serde_json::{json, Map, Value};
 
@@ -107,11 +110,8 @@ fn typed_error(kind: &str, message: &str, hint: &str) -> String {
     .to_string()
 }
 
-fn select_section<'a>(
-    sections: &'a [MarkdownSection],
-    query: &str,
-) -> Result<&'a MarkdownSection, String> {
-    extract_select_section(sections, query).map_err(|err| match err {
+fn map_section_select_error(err: SectionSelectError) -> String {
+    match err {
         SectionSelectError::EmptyQuery => typed_error(
             "invalid_arguments",
             "--section requires a non-empty 1-based index, slug id, or heading substring",
@@ -156,7 +156,22 @@ fn select_section<'a>(
                 &hint,
             )
         }
-    })
+    }
+}
+
+#[cfg(test)]
+fn select_section<'a>(
+    sections: &'a [MarkdownSection],
+    query: &str,
+) -> Result<&'a MarkdownSection, String> {
+    extract_select_section(sections, query).map_err(map_section_select_error)
+}
+
+fn select_sections<'a>(
+    sections: &'a [MarkdownSection],
+    query: &str,
+) -> Result<SectionSelection<'a>, String> {
+    extract_select_sections(sections, query).map_err(map_section_select_error)
 }
 
 fn render_outline_bullets(sections: &[MarkdownSection]) -> String {
@@ -479,28 +494,8 @@ pub fn apply(
         }
     } else if let Some(query) = &args.section {
         let sections = parse_markdown_sections(&markdown);
-        let matched_list: Vec<&MarkdownSection> = match select_section(&sections, query) {
-            Ok(single) => vec![single],
-            Err(single_err) if query.contains(',') => {
-                let mut picked = Vec::new();
-                let mut seen = HashSet::new();
-                for part in query.split(',') {
-                    let trimmed = part.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let sec = select_section(&sections, trimmed)?;
-                    if seen.insert(sec.index) {
-                        picked.push(sec);
-                    }
-                }
-                if picked.is_empty() {
-                    return Err(single_err);
-                }
-                picked
-            }
-            Err(err) => return Err(err),
-        };
+        let selection = select_sections(&sections, query)?;
+        let matched_list = selection.sections;
 
         if matched_list.len() == 1 {
             let matched = matched_list[0];
@@ -553,6 +548,12 @@ pub fn apply(
                 "text": combined,
                 "html": "",
             });
+        }
+        if !selection.omitted_nested_indices.is_empty() {
+            document["omitted_nested_sections"] = json!(selection.omitted_nested_indices);
+        }
+        if !selection.notes.is_empty() {
+            document["section_notes"] = json!(selection.notes);
         }
     }
 
