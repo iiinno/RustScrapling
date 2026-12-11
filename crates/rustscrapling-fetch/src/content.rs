@@ -113,6 +113,12 @@ impl<'a> ContentInput<'a> {
         matches!(self.tier, FetchTier::Browser | FetchTier::Headed)
     }
 
+    /// Returns `true` when the response explicitly declares a native Markdown
+    /// `Content-Type` (`text/markdown` or `text/x-markdown`) on a non-browser tier.
+    pub fn is_native_markdown(&self) -> bool {
+        !self.browser_dom() && rustscrapling_http::is_markdown_content_type(self.content_type())
+    }
+
     /// Whether the body is a document this layer parses and judges as HTML.
     ///
     /// Upstream parses every response it builds as HTML (the `Content-Type`
@@ -120,6 +126,9 @@ impl<'a> ContentInput<'a> {
     /// meaningful for a document we are about to extract from. A download that
     /// merely happens to sit in the HTML tier's response is not one.
     fn html_document(&self) -> bool {
+        if self.is_native_markdown() {
+            return false;
+        }
         self.browser_dom()
             || self.content_type().to_ascii_lowercase().contains("html")
             || looks_html(self.body)
@@ -176,6 +185,9 @@ impl<'a> ContentInput<'a> {
     }
 
     fn is_html(&self, source: &str) -> bool {
+        if self.is_native_markdown() {
+            return false;
+        }
         self.browser_dom()
             || self.content_type().to_ascii_lowercase().contains("html")
             || looks_html(source.as_bytes())

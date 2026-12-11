@@ -114,10 +114,56 @@ pub struct RequestOptions {
     /// Local offline GeoIP CSV database path (overrides RUSTSCRAPLING_GEOIP_DB).
     #[arg(long, value_name = "PATH")]
     pub geoip_db: Option<PathBuf>,
+    /// Probe `<origin>/llms.txt` and `<origin>/llms-full.txt` first (Rung -1), falling back to the target URL.
+    #[arg(long)]
+    pub llms_txt: bool,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
     pub output_controls: crate::output_controls::OutputControlArgs,
+}
+
+fn should_negotiate_markdown(options: &RequestOptions, default_markdown_intent: bool) -> bool {
+    !matches!(options.format, OutputFormat::Html)
+        && (default_markdown_intent
+            || matches!(options.format, OutputFormat::Md)
+            || options.llms_txt)
+}
+
+fn attach_native_markdown_metadata(
+    document: &mut Value,
+    decoded: &str,
+    source: Option<rustscrapling_http::NativeMarkdownSource>,
+) {
+    let Some(source) = source else {
+        return;
+    };
+    document["native_markdown"] = json!(true);
+    document["native_markdown_source"] = json!(source.as_str());
+    if let Some(meta) = document.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("native_markdown".to_owned(), json!(true));
+        meta.insert("native_markdown_source".to_owned(), json!(source.as_str()));
+    }
+    if let Some(content) = document.get_mut("content").and_then(Value::as_object_mut) {
+        content.insert("html".to_owned(), json!(""));
+    }
+    let sections = rustscrapling_extract::outline::parse_markdown_sections(decoded);
+    if !sections.is_empty() {
+        if document
+            .get("headings")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            let headings: Vec<String> = sections.iter().map(|s| s.title.clone()).collect();
+            document["headings"] = json!(headings);
+        }
+        if let Some(h1) = sections.iter().find(|s| s.level == 1) {
+            if let Some(meta) = document.get_mut("metadata").and_then(Value::as_object_mut) {
+                meta.entry("title".to_owned())
+                    .or_insert_with(|| json!(h1.title));
+            }
+        }
+    }
 }
 
 fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
@@ -366,6 +412,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.locale.is_none()
         && options.accept_language.is_none()
         && options.geoip_db.is_none()
+        && !options.llms_txt
 }
 
 async fn request_via_daemon(
@@ -406,7 +453,16 @@ async fn request_via_daemon(
 }
 
 pub fn run_request(method: &str, target: &str, options: &RequestOptions) -> Result<(), String> {
-    let (mut document, decoded, body) = execute_request(method, target, options)?;
+    run_request_with_markdown_preference(method, target, options, false)
+}
+
+fn run_request_with_markdown_preference(
+    method: &str,
+    target: &str,
+    options: &RequestOptions,
+    prefer_markdown: bool,
+) -> Result<(), String> {
+    let (mut document, decoded, body) = execute_request(method, target, options, prefer_markdown)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
@@ -423,7 +479,7 @@ pub(crate) fn fetch_request_document(
     target: &str,
     options: &RequestOptions,
 ) -> Result<Value, String> {
-    let (mut document, decoded, body) = execute_request(method, target, options)?;
+    let (mut document, decoded, body) = execute_request(method, target, options, false)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
@@ -446,6 +502,7 @@ fn execute_request(
     method: &str,
     target: &str,
     options: &RequestOptions,
+    prefer_markdown: bool,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
     refuse_browser_only_options(options)?;
     options.output_controls.check_options(options.format)?;
@@ -463,10 +520,11 @@ fn execute_request(
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
     let total = Duration::from_secs(options.timeout);
-    let (response, frames, response_source): (
+    let (response, frames, response_source, llms_source): (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
         Option<rustscrapling_fetch::ResponseSource>,
+        Option<rustscrapling_http::NativeMarkdownSource>,
     ) = runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + total;
         let run_future = async {
@@ -488,6 +546,7 @@ fn execute_request(
                         },
                         Vec::new(),
                         None,
+                        None,
                     ));
                 }
             }
@@ -498,8 +557,22 @@ fn execute_request(
                     "Check network/proxy/TLS settings",
                 )
             })?;
+            if method == "GET" && options.llms_txt {
+                if let Some((resp, source)) = rustscrapling_http::fetch_llms_txt(
+                    &client,
+                    target,
+                    options.accept_language.as_deref(),
+                )
+                .await
+                {
+                    return Ok((resp, Vec::new(), None, Some(source)));
+                }
+            }
             let mut request = HttpRequest::new(method, target);
             fingerprint.apply_to_http_request(&mut request);
+            if method == "GET" && should_negotiate_markdown(options, prefer_markdown) {
+                request = request.prefer_markdown();
+            }
             if let Some(data) = &options.data {
                 request = request.body(data.as_bytes().to_vec());
             }
@@ -530,6 +603,7 @@ fn execute_request(
                     },
                     resp.frames,
                     resp.source,
+                    None,
                 ));
             }
             let mut resp = client.request(request).await.map_err(|err| {
@@ -567,7 +641,9 @@ fn execute_request(
                 )
             })?;
             let mut frames = Vec::new();
-            if (200..300).contains(&resp.status) {
+            if (200..300).contains(&resp.status)
+                && !rustscrapling_http::has_markdown_content_type(&resp.headers)
+            {
                 if let Ok(decoded) = ContentInput::from(&resp).decode_source() {
                     if let Some(fs) =
                         rustscrapling_fetch::fetch_frameset_html(&client, &decoded, &resp.final_url)
@@ -582,7 +658,7 @@ fn execute_request(
                     }
                 }
             }
-            Ok((resp, frames, None))
+            Ok((resp, frames, None, None))
         };
         tokio::time::timeout_at(deadline, run_future)
             .await
@@ -611,6 +687,9 @@ fn execute_request(
         decoded.extracted.as_ref(),
         decoded.binary.as_ref(),
     );
+    let native_md_source =
+        llms_source.or_else(|| rustscrapling_http::detect_native_markdown_source(&response));
+    attach_native_markdown_metadata(&mut document, &decoded.source, native_md_source);
     document["fingerprint"] = json!(fingerprint.metadata());
     if !frames.is_empty() {
         document["frames"] = json!(frames);
@@ -688,7 +767,7 @@ fn execute_tier(
         .enable_all()
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check Tokio runtime"))?;
-    let response = runtime.block_on(async {
+    let (response, llms_source) = runtime.block_on(async {
         // `--timeout` is the budget of the whole command. The HTTP client only
         // bounds its own requests, while the browser tier navigates and waits
         // for challenge solvers on its own clocks, so the deadline is applied
@@ -723,24 +802,46 @@ fn execute_tier(
                     })
                 })
                 .collect();
-            return Ok(rustscrapling_fetch::FetchResponse::new(
-                result.status,
-                result.final_url,
-                result.headers,
-                result.body,
-                match result.tier {
-                    DaemonTier::Auto => FetchTier::Auto,
-                    DaemonTier::Http => FetchTier::Http,
-                    DaemonTier::Browser => FetchTier::Browser,
-                    DaemonTier::Headed => FetchTier::Headed,
-                },
-            )
-            .with_optional_protocol(result.protocol)
-            .with_actions(actions)
-            .with_fingerprint(Some(fingerprint.metadata())));
+            return Ok((
+                rustscrapling_fetch::FetchResponse::new(
+                    result.status,
+                    result.final_url,
+                    result.headers,
+                    result.body,
+                    match result.tier {
+                        DaemonTier::Auto => FetchTier::Auto,
+                        DaemonTier::Http => FetchTier::Http,
+                        DaemonTier::Browser => FetchTier::Browser,
+                        DaemonTier::Headed => FetchTier::Headed,
+                    },
+                )
+                .with_optional_protocol(result.protocol)
+                .with_actions(actions)
+                .with_fingerprint(Some(fingerprint.metadata())),
+                None,
+            ));
         }
         let client = HttpClient::new(transport_options(options))
             .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
+        if options.llms_txt {
+            let llms_probe = tokio::time::timeout_at(
+                deadline,
+                rustscrapling_http::fetch_llms_txt(
+                    &client,
+                    target,
+                    options.accept_language.as_deref(),
+                ),
+            )
+            .await
+            .map_err(|_| over_budget(options))?;
+            if let Some((resp, source)) = llms_probe {
+                return Ok((
+                    rustscrapling_fetch::FetchResponse::from(resp)
+                        .with_fingerprint(Some(fingerprint.metadata())),
+                    Some(source),
+                ));
+            }
+        }
         let mut policy = FetchPolicy {
             timeout: Some(Duration::from_secs(options.timeout)),
             request_budget: Some(Duration::from_secs(options.timeout)),
@@ -793,8 +894,11 @@ fn execute_tier(
         ) {
             fetcher = fetcher.with_auth(auth_runtime);
         }
-        let outcome =
-            tokio::time::timeout_at(deadline, fetcher.fetch(HttpRequest::get(target), tier)).await;
+        let mut req = HttpRequest::get(target);
+        if should_negotiate_markdown(options, tier == FetchTier::Auto) {
+            req = req.prefer_markdown();
+        }
+        let outcome = tokio::time::timeout_at(deadline, fetcher.fetch(req, tier)).await;
         // Close the browsers before the runtime goes away, so their throwaway
         // profiles are deleted while the child handles are still valid. This
         // also runs after the deadline, so a timed-out browser is not leaked.
@@ -803,6 +907,7 @@ fn execute_tier(
         }
         outcome
             .map_err(|_| over_budget(options))?
+            .map(|resp| (resp, None))
             .map_err(fetch_error)
     })?;
     let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())?;
@@ -830,6 +935,9 @@ fn execute_tier(
         decoded.extracted.as_ref(),
         decoded.binary.as_ref(),
     );
+    let native_md_source =
+        llms_source.or_else(|| rustscrapling_http::detect_native_markdown_source(&proxy));
+    attach_native_markdown_metadata(&mut document, &decoded.source, native_md_source);
     if attempt_meta.rate_limit_waits > 0 {
         document["rate_limit_waits"] = json!(attempt_meta.rate_limit_waits);
         document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);
@@ -920,7 +1028,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
     refuse_browser_only_options(options)?;
     options.output_controls.check_options(options.format)?;
     if target.starts_with("http://") || target.starts_with("https://") {
-        return run_request("GET", target, options);
+        return run_request_with_markdown_preference("GET", target, options, true);
     }
     let lb = options.limitbreak.resolve()?;
     let parsed = if target == "-" {
@@ -1351,7 +1459,19 @@ fn emit_output(
                     .map(|h| rustscrapling_extract::outline::strip_heading_links(h))
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                document
+                    .get("headings")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(rustscrapling_extract::outline::strip_heading_links)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
         let headings_total = all_headings.len();
         let headings_capped: Vec<String> = all_headings.into_iter().take(15).collect();
         let mut receipt = json!({
