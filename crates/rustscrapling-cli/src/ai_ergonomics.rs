@@ -23,6 +23,7 @@ const FORMAT_COMMANDS: &[&str] = &[
     "selector-gen",
     "research",
     "replay",
+    "media",
 ];
 
 const UPSTREAM_PASSTHROUGH_COMMANDS: &[&str] = &["extract", "shell"];
@@ -143,9 +144,8 @@ pub fn preprocess_args(raw: Vec<OsString>) -> Result<Vec<OsString>, String> {
 fn command_group(name: &str) -> &'static str {
     match name {
         "auto" | "get" | "fetch" | "stealth" | "post" | "put" | "delete" => "fetch",
-        "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen" => {
-            "extract"
-        }
+        "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen"
+        | "media" => "extract",
         "research" | "map" | "crawl" | "replay" => "crawl_and_research",
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
