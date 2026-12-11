@@ -392,7 +392,7 @@ pub fn exit_code_for_kind(kind: &str) -> u8 {
     match kind {
         "invalid_request" | "invalid_arguments" => EXIT_INVALID_ARGS,
         "timeout" | "stage_timeout" | "rate_limited" | "dns" | "connection_reset"
-        | "unexpected_eof" | "proxy" | "auth_busy" => EXIT_TRANSIENT,
+        | "unexpected_eof" | "proxy" | "auth_busy" | "transport" => EXIT_TRANSIENT,
         "source_refused" | "blocked" | "blocked_by_policy" => EXIT_BLOCKED,
         "login_required" | "auth_required" | "auth_consent_required" | "auth_scope" => {
             EXIT_AUTH_REQUIRED
@@ -1010,6 +1010,7 @@ mod tests {
             ("unexpected_eof", 3),
             ("proxy", 3),
             ("auth_busy", 3),
+            ("transport", 3),
             ("source_refused", 4),
             ("blocked", 4),
             ("blocked_by_policy", 4),
