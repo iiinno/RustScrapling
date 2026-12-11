@@ -34,6 +34,8 @@ const OPTIONAL_HTTP_RESPONSE_KEYS: &[&str] = &[
     "actions",
     "rate_limit_waits",
     "rate_limit_wait_ms",
+    "native_markdown",
+    "native_markdown_source",
 ];
 
 #[derive(Clone, Debug, Default, Args)]
@@ -456,6 +458,8 @@ pub fn apply(
             .pointer("/metadata/title")
             .cloned()
             .unwrap_or(Value::Null);
+        let native_markdown = document.get("native_markdown").cloned();
+        let native_markdown_source = document.get("native_markdown_source").cloned();
         *document = json!({
             "schema_version": document.get("schema_version").cloned().unwrap_or_else(|| json!(1)),
             "url": document.get("url").cloned().unwrap_or(Value::Null),
@@ -468,6 +472,12 @@ pub fn apply(
             "outline": outline_json,
             "truncated": false,
         });
+        if let Some(val) = native_markdown {
+            document["native_markdown"] = val;
+        }
+        if let Some(val) = native_markdown_source {
+            document["native_markdown_source"] = val;
+        }
 
         match format {
             OutputFormat::Json | OutputFormat::Ndjson => {}

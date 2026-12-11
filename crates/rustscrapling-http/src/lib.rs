@@ -23,6 +23,7 @@ mod decode;
 mod doh;
 mod error;
 mod guard;
+mod markdown;
 mod metrics;
 mod quic;
 mod trust;
@@ -44,6 +45,11 @@ pub use fetcher::{
     ParserConfig, RequestArgs,
 };
 pub use guard::{normalize_host, DestinationResolver, Resolving, SystemResolver};
+pub use markdown::{
+    detect_native_markdown_source, fetch_llms_txt, has_markdown_content_type,
+    is_markdown_content_type, is_usable_llms_txt, llms_txt_candidates, llms_txt_source_for_url,
+    NativeMarkdownSource, MARKDOWN_ACCEPT_HEADER,
+};
 pub use metrics::{TRACE_ENV, TRACE_HEADERS_ENV, TRACE_PROBE_ENV};
 pub use proxy_rotation::{cyclic_rotation, is_proxy_error, PROXY_ERROR_INDICATORS};
 
@@ -438,6 +444,23 @@ impl HttpRequest {
 
     pub fn body(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.body = Some(bytes.into());
+        self
+    }
+
+    /// Advertise `text/markdown` ahead of `text/html` via the HTTP `Accept`
+    /// header (Rung -1 content negotiation, Issue #298) unless an explicit
+    /// `Accept` header is already present.
+    pub fn prefer_markdown(mut self) -> Self {
+        if !self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept"))
+        {
+            self.headers.insert(
+                "Accept".to_owned(),
+                markdown::MARKDOWN_ACCEPT_HEADER.to_owned(),
+            );
+        }
         self
     }
 }
