@@ -481,12 +481,29 @@ fn hatena_bookmark_returns_collective_comments_and_handles_null_entry() {
         .unwrap()
         .contains("Benchmarks miss cold start cost"));
 
-    // Literal `null` response -> graceful empty result
-    let out_empty = Command::new(rscr_bin())
+    // Literal `null` response -> typed "empty" error (exit 6) by default
+    let out_empty_default = Command::new(rscr_bin())
         .args(["social", "hatena", "https://example.com/empty", "--direct"])
         .env("RUSTSCRAPLING_HATENA_BASE_URL", server.base_url())
         .output()
-        .expect("run social hatena null");
+        .expect("run social hatena null default");
+    assert_eq!(out_empty_default.status.code(), Some(6));
+    let empty_err: Value =
+        serde_json::from_slice(&out_empty_default.stderr).expect("valid error JSON");
+    assert_eq!(empty_err["error"]["kind"], "empty");
+
+    // With `--allow-empty`, literal `null` response succeeds with count=0
+    let out_empty = Command::new(rscr_bin())
+        .args([
+            "social",
+            "hatena",
+            "https://example.com/empty",
+            "--direct",
+            "--allow-empty",
+        ])
+        .env("RUSTSCRAPLING_HATENA_BASE_URL", server.base_url())
+        .output()
+        .expect("run social hatena null --allow-empty");
     assert!(out_empty.status.success());
     let empty_doc: Value = serde_json::from_slice(&out_empty.stdout).expect("valid JSON");
     assert_eq!(empty_doc["count"], 0);

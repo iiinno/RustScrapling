@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
@@ -31,6 +31,14 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::policy;
+use crate::sources_common::{
+    atomic_write_bytes, decode_response_text, env_non_empty, now_unix_secs as now_epoch_secs,
+    typed_error, typed_ladder_error as common_typed_ladder_error, validate_base_url,
+    validate_redirect_target as common_validate_redirect_target, SourceErrorKind,
+};
+pub use crate::sources_common::{
+    escape_untrusted_markers, sanitize_and_wrap_untrusted, strip_control_chars,
+};
 
 const DEFAULT_FXEMBED_BASE: &str = "https://api.fxtwitter.com";
 const DEFAULT_SYNDICATION_URL: &str = "https://cdn.syndication.twimg.com/tweet-result";
@@ -59,12 +67,6 @@ pub const DEFAULT_NITTER_INSTANCES: &[&str] = &[
     "https://nitter.perennialte.ch",
     "https://lightbrd.com",
 ];
-
-const RAW_START_PREFIX: &str = "<<<RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const RAW_END_PREFIX: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const UNTRUSTED_END_MARKER: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>";
-const ESCAPED_START_PREFIX: &str = "<<<_ESCAPED_RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const ESCAPED_END_PREFIX: &str = "<<<_ESCAPED_END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
 
 const ANUBIS_MARKERS: &[&str] = &[
     "anubis_challenge",
@@ -140,6 +142,9 @@ pub struct XCommonArgs {
     /// Disable untrusted-content boundary markers (control characters are still stripped).
     #[arg(long, global = true)]
     pub no_wrap_untrusted: bool,
+    /// Allow returning exit 0 when 0 items are returned.
+    #[arg(long, global = true)]
+    pub allow_empty: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -217,6 +222,7 @@ struct XConfig {
     format: XOutputFormat,
     out: Option<PathBuf>,
     max_chars: Option<usize>,
+    allow_empty: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,43 +470,20 @@ impl NitterHealthCache {
     }
 }
 
-fn typed_error(kind: &str, message: impl Into<String>, hint: impl Into<String>) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message.into(),
-            "hint": hint.into(),
-        }
-    })
-    .to_string()
-}
-
 fn typed_ladder_error(
     kind: &str,
-    message: impl Into<String>,
-    hint: impl Into<String>,
+    message: impl AsRef<str>,
+    hint: impl AsRef<str>,
     elapsed_ms: u64,
     attempts: &[ChannelAttempt],
 ) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message.into(),
-            "hint": hint.into(),
-            "elapsed_ms": elapsed_ms,
-            "attempts": attempts_to_json(attempts),
-        }
-    })
-    .to_string()
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    common_typed_ladder_error(
+        kind,
+        message,
+        hint,
+        Some(elapsed_ms),
+        Some(attempts_to_json(attempts)),
+    )
 }
 
 fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
@@ -568,36 +551,12 @@ fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
         format,
         out: common.out.clone(),
         max_chars: common.max_chars,
+        allow_empty: common.allow_empty,
     })
-}
-
-fn env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }
 
 fn default_nitter_cache_path() -> PathBuf {
     std::env::temp_dir().join("rustscrapling_nitter_health_cache.json")
-}
-
-fn validate_base_url(raw: &str, field: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|e| {
-        typed_error(
-            "invalid_arguments",
-            format!("invalid {field} '{raw}': {e}"),
-            "Provide a valid http:// or https:// URL",
-        )
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(typed_error(
-            "invalid_arguments",
-            format!("{field} must use http:// or https:// with a host: '{raw}'"),
-            "Provide a valid http:// or https:// URL",
-        ));
-    }
-    Ok(())
 }
 
 fn resolve_nitter_instances(common: &XCommonArgs) -> Result<Vec<String>, String> {
@@ -792,119 +751,6 @@ pub fn parse_handle(raw: &str) -> Result<String, String> {
 // Sanitization & Untrusted Content Wrapping
 // ---------------------------------------------------------------------------
 
-/// Strip control characters (except `\n` and `\t`) and zero-width / bidi
-/// prompt-injection control characters, normalizing CRLF/CR to LF.
-pub fn strip_control_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push('\n');
-            }
-            '\n' | '\t' => out.push(ch),
-            c if c.is_control() => {}
-            // Zero-width & bidi override characters commonly used in prompt injection
-            '\u{200B}'
-            | '\u{200C}'
-            | '\u{200D}'
-            | '\u{FEFF}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn sanitize_marker_attr(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("%22"),
-            '<' => out.push_str("%3C"),
-            '>' => out.push_str("%3E"),
-            '\r' | '\n' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn escape_untrusted_markers(input: &str) -> (String, usize) {
-    let bytes = input.as_bytes();
-    let start_pat = RAW_START_PREFIX.as_bytes();
-    let end_pat = RAW_END_PREFIX.as_bytes();
-
-    let mut out = String::new();
-    let mut last = 0usize;
-    let mut i = 0usize;
-    let mut escaped = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].len() >= end_pat.len()
-                && bytes[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
-            {
-                if escaped == 0 {
-                    out.reserve(input.len() + 32);
-                }
-                out.push_str(&input[last..i]);
-                out.push_str(ESCAPED_END_PREFIX);
-                i += end_pat.len();
-                last = i;
-                escaped += 1;
-                continue;
-            }
-            if bytes[i..].len() >= start_pat.len()
-                && bytes[i..i + start_pat.len()].eq_ignore_ascii_case(start_pat)
-            {
-                if escaped == 0 {
-                    out.reserve(input.len() + 32);
-                }
-                out.push_str(&input[last..i]);
-                out.push_str(ESCAPED_START_PREFIX);
-                i += start_pat.len();
-                last = i;
-                escaped += 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if escaped == 0 {
-        return (input.to_owned(), 0);
-    }
-    out.push_str(&input[last..]);
-    (out, escaped)
-}
-
-/// Sanitize and optionally wrap untrusted content in `<<<RUSTSCRAPLING_UNTRUSTED_CONTENT ...>>>`.
-pub fn sanitize_and_wrap_untrusted(content: &str, source: &str, wrap: bool) -> (String, usize) {
-    let cleaned = strip_control_chars(content);
-    let (escaped, count) = escape_untrusted_markers(&cleaned);
-    if !wrap {
-        return (escaped, count);
-    }
-    let start_marker = format!(
-        "{RAW_START_PREFIX} source=\"{}\">>>",
-        sanitize_marker_attr(source)
-    );
-    let wrapped = if escaped.is_empty() {
-        format!("{start_marker}\n{UNTRUSTED_END_MARKER}")
-    } else if escaped.ends_with('\n') {
-        format!("{start_marker}\n{escaped}{UNTRUSTED_END_MARKER}")
-    } else {
-        format!("{start_marker}\n{escaped}\n{UNTRUSTED_END_MARKER}")
-    };
-    (wrapped, count)
-}
-
 fn sanitize_post(post: &mut XPost, wrap: bool) -> usize {
     let mut escaped = 0usize;
     let source = if post.url.is_empty() {
@@ -1016,53 +862,12 @@ pub fn classify_http_response(
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-}
-
 /// Validate a redirect hop: enforce same-host and HTTPS-only (no cross-host
 /// redirects and no HTTPS -> HTTP downgrades; loopback HTTP -> HTTP allowed
 /// only for local mock servers and local RustXNG).
 pub fn validate_redirect_target(current: &Url, location: &str) -> Result<Url, ChannelFailure> {
-    let next = current.join(location).map_err(|e| {
-        ChannelFailure::new(
-            ChannelFailureKind::RedirectBlocked,
-            None,
-            format!("invalid redirect Location '{location}': {e}"),
-        )
-    })?;
-
-    let cur_host = current.host_str().unwrap_or("");
-    let next_host = next.host_str().unwrap_or("");
-    if !cur_host.eq_ignore_ascii_case(next_host)
-        || current.port_or_known_default() != next.port_or_known_default()
-    {
-        return Err(ChannelFailure::new(
-            ChannelFailureKind::RedirectBlocked,
-            None,
-            format!(
-                "cross-host redirect blocked: {} -> {}",
-                current.host_str().unwrap_or(""),
-                next.host_str().unwrap_or("")
-            ),
-        ));
-    }
-
-    match (current.scheme(), next.scheme()) {
-        ("https", "https") => Ok(next),
-        ("https", other) => Err(ChannelFailure::new(
-            ChannelFailureKind::RedirectBlocked,
-            None,
-            format!("non-HTTPS redirect blocked: https -> {other}"),
-        )),
-        ("http", "https") => Ok(next),
-        ("http", "http") if is_loopback_host(cur_host) => Ok(next),
-        (_, other) => Err(ChannelFailure::new(
-            ChannelFailureKind::RedirectBlocked,
-            None,
-            format!("non-HTTPS redirect blocked: scheme '{other}'"),
-        )),
-    }
+    common_validate_redirect_target(current, current, location)
+        .map_err(|msg| ChannelFailure::new(ChannelFailureKind::RedirectBlocked, None, msg))
 }
 
 fn build_http_client(
@@ -1147,7 +952,7 @@ async fn fetch_checked(
             ));
         }
 
-        let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+        let body_text = decode_response_text(&resp);
         if let Some(fail) = classify_http_response(resp.status, &resp.headers, &body_text) {
             return Err(fail);
         }
@@ -1606,11 +1411,8 @@ fn load_nitter_cache(path: &Path) -> NitterHealthCache {
 }
 
 fn save_nitter_cache(path: &Path, cache: &NitterHealthCache) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(serialized) = serde_json::to_string_pretty(&cache.to_json()) {
-        let _ = std::fs::write(path, serialized);
+        let _ = atomic_write_bytes(path, serialized.as_bytes());
     }
 }
 
@@ -2267,6 +2069,16 @@ async fn run_comments(
             kind,
             format!("failed to fetch X conversation for status {}", target.id),
             "Inspect `attempts` for per-channel error details",
+            total_start.elapsed().as_millis() as u64,
+            &attempts,
+        ));
+    }
+
+    if thread_posts.is_empty() && replies.is_empty() && !cfg.allow_empty {
+        return Err(typed_ladder_error(
+            SourceErrorKind::Empty.as_str(),
+            format!("X conversation for status {} returned 0 items", target.id),
+            "Verify the status ID or pass --allow-empty to return exit 0 on empty conversations",
             total_start.elapsed().as_millis() as u64,
             &attempts,
         ));
@@ -3121,6 +2933,16 @@ async fn run_search(
         ));
     }
 
+    if merged.is_empty() && !cfg.allow_empty {
+        return Err(typed_ladder_error(
+            SourceErrorKind::Empty.as_str(),
+            format!("X search returned 0 results for query '{trimmed_query}'"),
+            "Broaden your query, configure --nitter-instances / RUSTXNG_ENDPOINT, or pass --allow-empty",
+            total_start.elapsed().as_millis() as u64,
+            &attempts,
+        ));
+    }
+
     if channel_name.is_empty() {
         channel_name = if nitter_leg.succeeded {
             "nitter_search".to_owned()
@@ -3171,6 +2993,7 @@ fn pick_aggregate_error_kind(attempts: &[ChannelAttempt]) -> &'static str {
     let mut saw_forbidden = false;
     let mut saw_not_found = false;
     let mut saw_transport = false;
+    let mut saw_empty = false;
 
     for a in attempts {
         match a.error_kind.as_deref() {
@@ -3179,6 +3002,7 @@ fn pick_aggregate_error_kind(attempts: &[ChannelAttempt]) -> &'static str {
             Some("forbidden") => saw_forbidden = true,
             Some("not_found") => saw_not_found = true,
             Some("transport") | Some("upstream_error") => saw_transport = true,
+            Some("empty") => saw_empty = true,
             _ => {}
         }
     }
@@ -3193,6 +3017,8 @@ fn pick_aggregate_error_kind(attempts: &[ChannelAttempt]) -> &'static str {
         ChannelFailureKind::Transport.cli_error_kind()
     } else if saw_not_found {
         ChannelFailureKind::NotFound.cli_error_kind()
+    } else if saw_empty {
+        SourceErrorKind::Empty.as_str()
     } else {
         "transport"
     }
@@ -3607,5 +3433,30 @@ mod tests {
         assert_eq!(posts[0].replies, Some(4));
         assert_eq!(posts[0].retweets, Some(12));
         assert_eq!(posts[0].likes, Some(89));
+    }
+
+    #[test]
+    fn pick_aggregate_error_kind_returns_empty_when_all_attempts_empty() {
+        let attempts = vec![
+            ChannelAttempt {
+                channel: "nitter_rss".into(),
+                target: "https://nitter.example/search/rss".into(),
+                status: Some(200),
+                outcome: "empty".into(),
+                error_kind: Some("empty".into()),
+                detail: Some("0 items".into()),
+                elapsed_ms: 10,
+            },
+            ChannelAttempt {
+                channel: "nitter_html".into(),
+                target: "https://nitter.example/search".into(),
+                status: Some(200),
+                outcome: "empty".into(),
+                error_kind: Some("empty".into()),
+                detail: Some("0 items".into()),
+                elapsed_ms: 12,
+            },
+        ];
+        assert_eq!(pick_aggregate_error_kind(&attempts), "empty");
     }
 }

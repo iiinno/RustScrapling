@@ -22,12 +22,16 @@ use rustscrapling_extract::{
     ExtractedTable, Metadata, RankedParagraph, SourceTier, TableKind,
 };
 use rustscrapling_fetch::{LocalVault, VaultConfig};
-use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, HttpResponse};
+use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::network::{OutputFormat, RequestOptions};
+use crate::network::OutputFormat;
 use crate::output_controls::OutputControlArgs;
+use crate::sources_common::{
+    build_passthrough_request_options, classify_status_kind, decode_response_text,
+    resolve_base_url, typed_error as official_error, PassthroughRequestOpts, SourceErrorKind,
+};
 
 pub const EDGAR_BASE_URL_ENV: &str = "RUSTSCRAPLING_EDGAR_BASE_URL";
 pub const EDGAR_WWW_BASE_URL_ENV: &str = "RUSTSCRAPLING_EDGAR_WWW_BASE_URL";
@@ -80,6 +84,9 @@ pub struct OfficialCommonArgs {
     /// Custom PEM certificate authority bundle; TLS verification stays on.
     #[arg(long, global = true)]
     pub ca_bundle: Option<PathBuf>,
+    /// Allow returning exit 0 when 0 records are returned.
+    #[arg(long, global = true)]
+    pub allow_empty: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -224,32 +231,6 @@ pub struct EstatArgs {
     pub output_controls: OutputControlArgs,
 }
 
-fn official_error(kind: &str, message: &str, hint: &str) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message,
-            "hint": hint,
-        }
-    })
-    .to_string()
-}
-
-fn resolve_base_url(explicit: Option<&str>, env_var: &str, default_url: &str) -> String {
-    explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .or_else(|| {
-            std::env::var(env_var)
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| default_url.to_owned())
-}
-
 fn resolve_opt_in_secret(
     explicit: Option<&str>,
     env_var: &str,
@@ -282,8 +263,8 @@ fn resolve_opt_in_secret(
             .ok_or_else(|| {
                 official_error(
                     "auth_required",
-                    &format!("Vault passphrase is required to read {scope}/{key_id}"),
-                    &format!(
+                    format!("Vault passphrase is required to read {scope}/{key_id}"),
+                    format!(
                         "Pass --vault-passphrase or set {VAULT_PASSPHRASE_ENV} (or set {env_var} directly)"
                     ),
                 )
@@ -294,7 +275,7 @@ fn resolve_opt_in_secret(
             .map_err(|err| {
                 official_error(
                     "auth_required",
-                    &format!("Failed to read {scope}/{key_id} from vault: {err}"),
+                    format!("Failed to read {scope}/{key_id} from vault: {err}"),
                     "Verify --vault path, passphrase, and key registration via `rscr vault list`",
                 )
             })?;
@@ -307,17 +288,11 @@ fn resolve_opt_in_secret(
     }
     Err(official_error(
         "auth_required",
-        &format!("API credential required for {scope} ({env_var} not set)"),
-        &format!(
+        format!("API credential required for {scope} ({env_var} not set)"),
+        format!(
             "Set {env_var}, pass --api-key, or store it with `rscr vault set --scope {scope} --key-id {key_id}` and pass --vault"
         ),
     ))
-}
-
-fn decode_response_text(resp: &HttpResponse) -> String {
-    let (decoded, _) =
-        rustscrapling_http::decode_body_owned(&resp.headers, resp.body.clone(), &resp.final_url);
-    decoded
 }
 
 async fn http_get_json(
@@ -342,23 +317,17 @@ async fn http_get_json(
     let resp = client.request(req).await.map_err(|err| {
         official_error(
             err.kind.as_str(),
-            &sanitize(&err.message),
+            sanitize(&err.message),
             "Check network connectivity, proxy settings, or --base-url",
         )
     })?;
     let body = decode_response_text(&resp);
     if !(200..300).contains(&resp.status) {
         let excerpt: String = body.chars().take(240).collect();
-        let kind = if resp.status == 401 || resp.status == 403 {
-            "auth_required"
-        } else if resp.status == 429 {
-            "rate_limited"
-        } else {
-            "http_status"
-        };
+        let kind = classify_status_kind(resp.status, true).as_str();
         return Err(official_error(
             kind,
-            &sanitize(&format!(
+            sanitize(&format!(
                 "Official source returned HTTP {}: {}",
                 resp.status,
                 excerpt.trim()
@@ -369,7 +338,7 @@ async fn http_get_json(
     let parsed: Value = serde_json::from_str(&body).map_err(|err| {
         official_error(
             "parse",
-            &sanitize(&format!("Failed to parse JSON response: {err}")),
+            sanitize(&format!("Failed to parse JSON response: {err}")),
             "Ensure the endpoint returns valid JSON",
         )
     })?;
@@ -660,7 +629,7 @@ async fn run_edgar(
                 lookup_cik_in_tickers_json(&tickers_json, &args.target).ok_or_else(|| {
                     official_error(
                         "not_found",
-                        &format!("Could not resolve SEC ticker '{}' to a CIK", args.target),
+                        format!("Could not resolve SEC ticker '{}' to a CIK", args.target),
                         "Pass a valid 10-digit CIK (e.g. 0000320193) or listed stock ticker",
                     )
                 })?;
@@ -1102,7 +1071,7 @@ async fn run_egov(
         let mut url = Url::parse(&format!("{base}/api/2/laws")).map_err(|e| {
             official_error(
                 "invalid_request",
-                &format!("Invalid e-Gov base URL: {e}"),
+                format!("Invalid e-Gov base URL: {e}"),
                 "Check --base-url or RUSTSCRAPLING_EGOV_BASE_URL",
             )
         })?;
@@ -1379,7 +1348,7 @@ async fn run_worldbank(
         let mut url = Url::parse(&format!("{base}/v2/indicator")).map_err(|e| {
             official_error(
                 "invalid_request",
-                &format!("Invalid World Bank base URL: {e}"),
+                format!("Invalid World Bank base URL: {e}"),
                 "Check --base-url or RUSTSCRAPLING_WORLDBANK_BASE_URL",
             )
         })?;
@@ -1486,7 +1455,7 @@ async fn run_worldbank(
     .map_err(|e| {
         official_error(
             "invalid_request",
-            &format!("Invalid World Bank URL: {e}"),
+            format!("Invalid World Bank URL: {e}"),
             "Check indicator code, --country, and --base-url",
         )
     })?;
@@ -1646,6 +1615,54 @@ async fn run_worldbank(
 // 4. Japan FSA EDINET API v2 Adapter (Opt-in API Key)
 // ---------------------------------------------------------------------------
 
+fn parse_json_status_code(val: Option<&Value>) -> Option<u16> {
+    match val {
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
+        Some(Value::String(s)) => s.trim().parse::<u16>().ok(),
+        _ => None,
+    }
+}
+
+fn check_edinet_payload_status(payload: &Value, api_key: &str) -> Result<(), String> {
+    let code = parse_json_status_code(payload.get("statusCode"))
+        .or_else(|| parse_json_status_code(payload.pointer("/metadata/status")));
+    let Some(code) = code else {
+        return Ok(());
+    };
+    if (200..300).contains(&code) {
+        return Ok(());
+    }
+    let raw_msg = payload
+        .get("message")
+        .or_else(|| payload.pointer("/metadata/message"))
+        .and_then(Value::as_str)
+        .unwrap_or("EDINET API returned an error");
+    let msg = if api_key.is_empty() {
+        raw_msg.to_owned()
+    } else {
+        raw_msg.replace(api_key, "[REDACTED]")
+    };
+    let (kind, hint) = match code {
+        401 | 403 => (
+            SourceErrorKind::AuthRequired.as_str(),
+            "Verify your EDINET Subscription-Key (--api-key / EDINET_API_KEY / --vault)",
+        ),
+        400 => (
+            SourceErrorKind::InvalidRequest.as_str(),
+            "Verify --date (YYYY-MM-DD) and query parameters",
+        ),
+        other => (
+            classify_status_kind(other, true).as_str(),
+            "Check EDINET API status and parameters",
+        ),
+    };
+    Err(official_error(
+        kind,
+        format!("EDINET API error (status {code}): {msg}"),
+        hint,
+    ))
+}
+
 async fn run_edinet(
     client: &HttpClient,
     args: &EdinetArgs,
@@ -1669,7 +1686,7 @@ async fn run_edinet(
     let mut url = Url::parse(&format!("{base}/api/v2/documents.json")).map_err(|e| {
         official_error(
             "invalid_request",
-            &format!("Invalid EDINET base URL: {e}"),
+            format!("Invalid EDINET base URL: {e}"),
             "Check --base-url or RUSTSCRAPLING_EDINET_BASE_URL",
         )
     })?;
@@ -1685,6 +1702,8 @@ async fn run_edinet(
         Some(&api_key),
     )
     .await?;
+
+    check_edinet_payload_status(&payload, &api_key)?;
 
     let results = payload
         .get("results")
@@ -1843,6 +1862,58 @@ fn estat_text(val: Option<&Value>) -> String {
     }
 }
 
+fn check_estat_result_status(
+    payload: &Value,
+    result_pointer: &str,
+    allow_empty: bool,
+    app_id: &str,
+) -> Result<(), String> {
+    let Some(result) = payload.pointer(result_pointer) else {
+        return Ok(());
+    };
+    let Some(code) = parse_json_status_code(result.get("STATUS")) else {
+        return Ok(());
+    };
+    let raw_msg = result
+        .get("ERROR_MSG")
+        .and_then(Value::as_str)
+        .unwrap_or("e-Stat API error");
+    let msg = if app_id.is_empty() {
+        raw_msg.to_owned()
+    } else {
+        raw_msg.replace(app_id, "[REDACTED]")
+    };
+    match code {
+        0 => Ok(()),
+        1 => {
+            if allow_empty {
+                Ok(())
+            } else {
+                Err(official_error(
+                    SourceErrorKind::Empty.as_str(),
+                    format!("e-Stat returned no matching records (STATUS 1): {msg}"),
+                    "Broaden your query or pass --allow-empty to accept 0 records",
+                ))
+            }
+        }
+        100 => Err(official_error(
+            SourceErrorKind::AuthRequired.as_str(),
+            format!("e-Stat authentication failed (STATUS 100): {msg}"),
+            "Verify your e-Stat App ID (--api-key / ESTAT_APP_ID / --vault)",
+        )),
+        101..=299 => Err(official_error(
+            SourceErrorKind::InvalidRequest.as_str(),
+            format!("e-Stat rejected request (STATUS {code}): {msg}"),
+            "Verify --stats-id, --search, or query parameters",
+        )),
+        _ => Err(official_error(
+            SourceErrorKind::Transport.as_str(),
+            format!("e-Stat API error (STATUS {code}): {msg}"),
+            "Retry later or check e-Stat API status",
+        )),
+    }
+}
+
 async fn run_estat(
     client: &HttpClient,
     args: &EstatArgs,
@@ -1873,7 +1944,7 @@ async fn run_estat(
             Url::parse(&format!("{base}/rest/3.0/app/json/getStatsList")).map_err(|e| {
                 official_error(
                     "invalid_request",
-                    &format!("Invalid e-Stat base URL: {e}"),
+                    format!("Invalid e-Stat base URL: {e}"),
                     "Check --base-url or RUSTSCRAPLING_ESTAT_BASE_URL",
                 )
             })?;
@@ -1884,6 +1955,12 @@ async fn run_estat(
 
         let (status, fetched_url, payload) =
             http_get_json(client, url.as_str(), DEFAULT_USER_AGENT, &[], Some(&app_id)).await?;
+        check_estat_result_status(
+            &payload,
+            "/GET_STATS_LIST/RESULT",
+            common.allow_empty,
+            &app_id,
+        )?;
         let raw_list = payload.pointer("/GET_STATS_LIST/DATALIST_INF/TABLE_INF");
         let items: Vec<&Value> = match raw_list {
             Some(Value::Array(arr)) => arr.iter().collect(),
@@ -1975,7 +2052,7 @@ async fn run_estat(
     let mut url = Url::parse(&format!("{base}/rest/3.0/app/json/getStatsData")).map_err(|e| {
         official_error(
             "invalid_request",
-            &format!("Invalid e-Stat base URL: {e}"),
+            format!("Invalid e-Stat base URL: {e}"),
             "Check --base-url or RUSTSCRAPLING_ESTAT_BASE_URL",
         )
     })?;
@@ -1986,6 +2063,12 @@ async fn run_estat(
 
     let (status, fetched_url, payload) =
         http_get_json(client, url.as_str(), DEFAULT_USER_AGENT, &[], Some(&app_id)).await?;
+    check_estat_result_status(
+        &payload,
+        "/GET_STATS_DATA/RESULT",
+        common.allow_empty,
+        &app_id,
+    )?;
 
     let stat_data = payload
         .pointer("/GET_STATS_DATA/STATISTICAL_DATA")
@@ -2168,7 +2251,7 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| official_error("transport", &e.to_string(), "Check async runtime"))?;
+        .map_err(|e| official_error("transport", e.to_string(), "Check async runtime"))?;
 
     let (document, page) = rt.block_on(async {
         match &args.source {
@@ -2180,55 +2263,35 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
         }
     })?;
 
-    let req_opts = RequestOptions {
+    if !args.common.allow_empty
+        && document
+            .pointer("/official/record_count")
+            .and_then(Value::as_u64)
+            == Some(0)
+    {
+        let src_label = document
+            .pointer("/official/source_label")
+            .and_then(Value::as_str)
+            .unwrap_or("Official source");
+        return Err(official_error(
+            SourceErrorKind::Empty.as_str(),
+            format!("{src_label} returned 0 matching records"),
+            "Relax filters or pass --allow-empty to return exit 0 on empty results",
+        ));
+    }
+
+    let req_opts = build_passthrough_request_options(PassthroughRequestOpts {
         format,
         out: args.common.out,
         max_chars: args.common.max_chars,
         query: args.common.query,
-        impersonate: None,
         proxy: args.common.proxy,
-        retries: 0,
         timeout: args.common.timeout,
-        http3: false,
-        no_redirects: false,
         direct: args.common.direct,
         ca_bundle: args.common.ca_bundle,
-        data: None,
-        chrome_path: None,
-        obscura_path: None,
-        cdp_url: None,
-        init_script: None,
-        network_idle: false,
-        wait: None,
-        wait_selector: None,
-        chrome_no_sandbox: false,
-        timezone: None,
-        locale: None,
         accept_language: None,
-        geoip_db: None,
-        persona: None,
-        llms_txt: false,
-        archive_fallback: false,
-        unfold: false,
-        warmup: false,
-        mirror: false,
-        no_mirror: false,
-        mirror_config: None,
-        vault_profile: None,
-        vault_path: None,
-        no_distill: false,
-        distill_dir: None,
-        no_adapter: false,
-        adapter_dir: None,
-        use_brain: false,
-        brain_dir: None,
-        brain_ttl: None,
-        limitbreak: crate::limitbreak::LimitBreakArgs {
-            limitbreak: false,
-            profile: None,
-        },
         output_controls,
-    };
+    });
 
     crate::network::emit_output(document, &req_opts, Some(&page), None)
 }
@@ -2371,5 +2434,33 @@ mod tests {
         assert_eq!(resolved, "secret-edinet-token-123");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edinet_and_estat_status_checks_classify_auth_invalid_and_empty() {
+        let edinet_401 = json!({"statusCode": 401, "message": "Access denied"});
+        let err = check_edinet_payload_status(&edinet_401, "k").unwrap_err();
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["kind"], "auth_required");
+
+        let edinet_400 = json!({"metadata": {"status": "400", "message": "Bad date"}});
+        let err = check_edinet_payload_status(&edinet_400, "k").unwrap_err();
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["kind"], "invalid_request");
+
+        let estat_100 =
+            json!({"GET_STATS_LIST": {"RESULT": {"STATUS": 100, "ERROR_MSG": "Invalid appId"}}});
+        let err = check_estat_result_status(&estat_100, "/GET_STATS_LIST/RESULT", false, "app")
+            .unwrap_err();
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["kind"], "auth_required");
+
+        let estat_1 =
+            json!({"GET_STATS_LIST": {"RESULT": {"STATUS": 1, "ERROR_MSG": "No matching data"}}});
+        let err = check_estat_result_status(&estat_1, "/GET_STATS_LIST/RESULT", false, "app")
+            .unwrap_err();
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["kind"], "empty");
+        assert!(check_estat_result_status(&estat_1, "/GET_STATS_LIST/RESULT", true, "app").is_ok());
     }
 }

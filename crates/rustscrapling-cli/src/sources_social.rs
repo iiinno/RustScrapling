@@ -39,6 +39,15 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::policy;
+use crate::sources_common::{
+    classify_status_kind, decode_response_text, decode_xml_entities, env_non_empty,
+    extract_xml_attr, extract_xml_blocks, extract_xml_tag, is_loopback_host, resolve_base_url,
+    response_header, strip_cdata, typed_error,
+    validate_redirect_target as common_validate_redirect_target, SourceErrorKind,
+};
+pub use crate::sources_common::{
+    escape_untrusted_markers, sanitize_and_wrap_untrusted, strip_control_chars,
+};
 
 const DEFAULT_BLUESKY_BASE: &str = "https://public.api.bsky.app";
 const DEFAULT_MASTODON_BASE: &str = "https://mastodon.social";
@@ -60,12 +69,6 @@ pub const SUBSTACK_BASE_ENV: &str = "RUSTSCRAPLING_SUBSTACK_BASE_URL";
 const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 const MAX_REDIRECTS: usize = 5;
 const SOCIAL_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 RustScrapling/0.1";
-
-const RAW_START_PREFIX: &str = "<<<RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const RAW_END_PREFIX: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const UNTRUSTED_END_MARKER: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>";
-const ESCAPED_START_PREFIX: &str = "<<<_ESCAPED_RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const ESCAPED_END_PREFIX: &str = "<<<_ESCAPED_END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
 
 const BOT_WALL_MARKERS: &[&str] = &[
     "just a moment...",
@@ -111,6 +114,9 @@ pub struct SocialCommonArgs {
     /// Disable untrusted-content boundary markers (control/bidi chars are still stripped).
     #[arg(long, global = true)]
     pub no_wrap_untrusted: bool,
+    /// Allow returning exit 0 when 0 items are returned.
+    #[arg(long, global = true)]
+    pub allow_empty: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -349,124 +355,7 @@ struct SocialConfig {
     out: Option<PathBuf>,
     max_chars: Option<usize>,
     max_body_bytes: usize,
-}
-
-fn typed_error(kind: &str, message: impl AsRef<str>, hint: impl AsRef<str>) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message.as_ref(),
-            "hint": hint.as_ref(),
-        }
-    })
-    .to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Untrusted Content Sanitization & Wrapping
-// ---------------------------------------------------------------------------
-
-/// Strip C0/C1 control characters (preserving `\n` and `\t`) and Unicode
-/// bidirectional override/isolate characters to neutralize spoofing/injection.
-pub fn strip_control_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        let code = ch as u32;
-        if ch == '\n' || ch == '\t' {
-            out.push(ch);
-        } else if ch == '\r'
-            || code < 0x20
-            || (0x7F..=0x9F).contains(&code)
-            || matches!(
-                code,
-                0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C | 0xFEFF
-            )
-        {
-            continue;
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn sanitize_marker_attr(source: &str) -> String {
-    strip_control_chars(source)
-        .replace(['"', '\n', '\t', '<', '>'], "_")
-        .chars()
-        .take(256)
-        .collect()
-}
-
-/// Case-insensitively escape untrusted-content boundary markers inside payload text.
-pub fn escape_untrusted_markers(input: &str) -> (String, usize) {
-    let start_pat = RAW_START_PREFIX.as_bytes();
-    let end_pat = RAW_END_PREFIX.as_bytes();
-    let bytes = input.as_bytes();
-    let mut out = String::new();
-    let mut last = 0usize;
-    let mut i = 0usize;
-    let mut escaped = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].len() >= end_pat.len()
-                && bytes[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
-            {
-                if escaped == 0 {
-                    out.reserve(input.len() + 32);
-                }
-                out.push_str(&input[last..i]);
-                out.push_str(ESCAPED_END_PREFIX);
-                i += end_pat.len();
-                last = i;
-                escaped += 1;
-                continue;
-            }
-            if bytes[i..].len() >= start_pat.len()
-                && bytes[i..i + start_pat.len()].eq_ignore_ascii_case(start_pat)
-            {
-                if escaped == 0 {
-                    out.reserve(input.len() + 32);
-                }
-                out.push_str(&input[last..i]);
-                out.push_str(ESCAPED_START_PREFIX);
-                i += start_pat.len();
-                last = i;
-                escaped += 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if escaped == 0 {
-        return (input.to_owned(), 0);
-    }
-    out.push_str(&input[last..]);
-    (out, escaped)
-}
-
-/// Sanitize and optionally wrap untrusted content in `<<<RUSTSCRAPLING_UNTRUSTED_CONTENT ...>>>`.
-pub fn sanitize_and_wrap_untrusted(content: &str, source: &str, wrap: bool) -> (String, usize) {
-    let cleaned = strip_control_chars(content);
-    let (escaped, count) = escape_untrusted_markers(&cleaned);
-    if !wrap {
-        return (escaped, count);
-    }
-    let start_marker = format!(
-        "{RAW_START_PREFIX} source=\"{}\">>>",
-        sanitize_marker_attr(source)
-    );
-    let wrapped = if escaped.is_empty() {
-        format!("{start_marker}\n{UNTRUSTED_END_MARKER}")
-    } else if escaped.ends_with('\n') {
-        format!("{start_marker}\n{escaped}{UNTRUSTED_END_MARKER}")
-    } else {
-        format!("{start_marker}\n{escaped}\n{UNTRUSTED_END_MARKER}")
-    };
-    (wrapped, count)
+    allow_empty: bool,
 }
 
 fn sanitize_items(items: &mut [SocialItem], wrap: bool) -> usize {
@@ -509,47 +398,15 @@ fn sanitize_items(items: &mut [SocialItem], wrap: bool) -> usize {
 // Safe HTTP Fetch (Same-Host HTTPS Redirects + Body Cap + Error Classification)
 // ---------------------------------------------------------------------------
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-}
-
 /// Enforce same-host and HTTPS-only redirects (loopback HTTP allowed for mocks).
 pub fn validate_redirect_target(current: &Url, location: &str) -> Result<Url, String> {
-    let next = current.join(location).map_err(|e| {
+    common_validate_redirect_target(current, current, location).map_err(|msg| {
         typed_error(
             "blocked",
-            format!("Invalid redirect Location '{location}': {e}"),
-            "Check the upstream endpoint or override --base-url",
+            msg,
+            "Same-host HTTPS redirects only are permitted for login-free social adapters",
         )
-    })?;
-
-    let cur_host = current.host_str().unwrap_or("");
-    let next_host = next.host_str().unwrap_or("");
-    if !cur_host.eq_ignore_ascii_case(next_host)
-        || current.port_or_known_default() != next.port_or_known_default()
-    {
-        return Err(typed_error(
-            "blocked",
-            format!("Cross-host redirect blocked: {cur_host} -> {next_host}"),
-            "Same-host redirects only are permitted for login-free social adapters",
-        ));
-    }
-
-    match (current.scheme(), next.scheme()) {
-        ("https", "https") => Ok(next),
-        ("https", other) => Err(typed_error(
-            "blocked",
-            format!("Non-HTTPS redirect blocked: https -> {other}"),
-            "HTTPS downgrade redirects are rejected",
-        )),
-        ("http", "https") => Ok(next),
-        ("http", "http") if is_loopback_host(cur_host) => Ok(next),
-        (_, other) => Err(typed_error(
-            "blocked",
-            format!("Non-HTTPS redirect blocked: scheme '{other}'"),
-            "Use an HTTPS endpoint (loopback HTTP is permitted only for local tests)",
-        )),
-    }
+    })
 }
 
 fn build_http_client(timeout: Duration, direct: bool) -> Result<HttpClient, String> {
@@ -573,13 +430,6 @@ fn build_http_client(timeout: Duration, direct: bool) -> Result<HttpClient, Stri
             "Check proxy settings or pass --direct",
         )
     })
-}
-
-fn response_header<'a>(resp: &'a HttpResponse, name: &str) -> Option<&'a str> {
-    resp.headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
 }
 
 fn classify_response_error(resp: &HttpResponse, body: &str) -> Option<String> {
@@ -607,29 +457,29 @@ fn classify_response_error(resp: &HttpResponse, body: &str) -> Option<String> {
             }
         }
     }
-    match resp.status {
-        200..=299 => None,
-        429 => Some(typed_error(
-            "rate_limited",
-            "HTTP 429 Too Many Requests",
+    if (200..=299).contains(&resp.status) {
+        return None;
+    }
+    let kind = classify_status_kind(resp.status, false);
+    let (msg, hint) = match resp.status {
+        429 => (
+            "HTTP 429 Too Many Requests".to_owned(),
             "Wait briefly and retry, or specify another instance via --base-url",
-        )),
-        401 | 403 => Some(typed_error(
-            "blocked",
+        ),
+        401 | 403 => (
             format!("HTTP {} Forbidden", resp.status),
             "Public endpoint refused access; check target visibility or --base-url",
-        )),
-        404 => Some(typed_error(
-            "not_found",
-            "HTTP 404 Not Found",
+        ),
+        404 => (
+            "HTTP 404 Not Found".to_owned(),
             "Verify the handle, channel, topic, or URL exists",
-        )),
-        status => Some(typed_error(
-            "transport",
+        ),
+        status => (
             format!("Upstream returned HTTP {status}"),
             "Retry later or override the endpoint with --base-url",
-        )),
-    }
+        ),
+    };
+    Some(typed_error(kind.as_str(), msg, hint))
 }
 
 async fn fetch_checked(
@@ -691,11 +541,7 @@ async fn fetch_checked(
             ));
         }
 
-        let (decoded, _) = rustscrapling_http::decode_body_owned(
-            &resp.headers,
-            resp.body.clone(),
-            &resp.final_url,
-        );
+        let decoded = decode_response_text(&resp);
         if let Some(err) = classify_response_error(&resp, &decoded) {
             return Err(err);
         }
@@ -709,62 +555,9 @@ async fn fetch_checked(
     ))
 }
 
-fn resolve_base_url(cli_override: Option<&str>, env_key: &str, default: &str) -> String {
-    cli_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .or_else(|| {
-            std::env::var(env_key)
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| default.trim_end_matches('/').to_owned())
-}
-
 // ---------------------------------------------------------------------------
 // Text / HTML / XML Helpers
 // ---------------------------------------------------------------------------
-
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find('&') {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            let decoded = match entity {
-                "amp" => Some("&".to_owned()),
-                "lt" => Some("<".to_owned()),
-                "gt" => Some(">".to_owned()),
-                "quot" => Some("\"".to_owned()),
-                "apos" => Some("'".to_owned()),
-                "nbsp" => Some(" ".to_owned()),
-                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string()),
-                s if s.starts_with('#') => s[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string()),
-                _ => None,
-            };
-            if let Some(val) = decoded {
-                out.push_str(&val);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
 
 /// Convert short HTML fragments (Mastodon status content, RSS descriptions, Telegram messages)
 /// into clean plain text while preserving paragraph/line breaks.
@@ -810,62 +603,6 @@ fn collapse_blank_lines(input: &str) -> String {
     lines.join("\n")
 }
 
-fn strip_cdata(s: &str) -> &str {
-    let trimmed = s.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("<![CDATA[")
-        .and_then(|v| v.strip_suffix("]]>"))
-    {
-        inner
-    } else {
-        trimmed
-    }
-}
-
-fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut pos = 0usize;
-    while let Some(rel) = block[pos..].find(&open_prefix) {
-        let start = pos + rel;
-        let after_name = start + open_prefix.len();
-        let next_ch = block[after_name..].chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\n' | '\r' | '/')) {
-            pos = after_name;
-            continue;
-        }
-        let gt_rel = block[after_name..].find('>')?;
-        let gt_pos = after_name + gt_rel;
-        if block[..gt_pos].ends_with('/') {
-            return Some(String::new());
-        }
-        let content_start = gt_pos + 1;
-        let end_rel = block[content_start..].find(&close_tag)?;
-        let raw = &block[content_start..content_start + end_rel];
-        let inner = strip_cdata(raw);
-        let decoded = if raw.trim().starts_with("<![CDATA[") {
-            inner.to_owned()
-        } else {
-            decode_xml_entities(inner)
-        };
-        return Some(decoded);
-    }
-    None
-}
-
-fn extract_xml_attr(tag_str: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{attr}={quote}");
-        if let Some(idx) = tag_str.find(&needle) {
-            let after = &tag_str[idx + needle.len()..];
-            if let Some(end) = after.find(quote) {
-                return Some(decode_xml_entities(&after[..end]));
-            }
-        }
-    }
-    None
-}
-
 fn extract_atom_link(block: &str) -> Option<String> {
     let mut pos = 0usize;
     let mut fallback = None;
@@ -889,30 +626,47 @@ fn extract_atom_link(block: &str) -> Option<String> {
     fallback
 }
 
-fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut blocks = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find(&open_prefix) {
-        let start = pos + rel;
-        let after_name = start + open_prefix.len();
-        let next_ch = xml[after_name..].chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\n' | '\r')) {
-            pos = after_name;
-            continue;
-        }
-        let Some(gt_rel) = xml[after_name..].find('>') else {
-            break;
-        };
-        let content_start = after_name + gt_rel + 1;
-        let Some(end_rel) = xml[content_start..].find(&close_tag) else {
-            break;
-        };
-        blocks.push(&xml[content_start..content_start + end_rel]);
-        pos = content_start + end_rel + close_tag.len();
+/// Validate that a feed response looks like RSS/Atom XML rather than an HTML
+/// soft-404 or error page.
+fn validate_rss_or_atom_xml(xml: &str, platform: &str) -> Result<(), String> {
+    let prefix: String = xml
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let has_feed_root = prefix.contains("<rss")
+        || prefix.contains("<feed")
+        || prefix.contains("<rdf:rdf")
+        || prefix.contains("<channel>");
+    let is_html = prefix.starts_with("<!doctype html") || prefix.starts_with("<html");
+    if is_html || (!has_feed_root && !prefix.starts_with("<?xml")) {
+        return Err(typed_error(
+            SourceErrorKind::ParseError.as_str(),
+            format!(
+                "{platform} feed endpoint returned non-RSS/Atom content (possible HTML soft-404)"
+            ),
+            "Verify the handle, topic, publication, or --base-url points to a valid RSS/Atom feed",
+        ));
     }
-    blocks
+    Ok(())
+}
+
+fn ensure_non_empty(
+    items: &[SocialItem],
+    allow_empty: bool,
+    platform: &str,
+    hint: &str,
+) -> Result<(), String> {
+    if items.is_empty() && !allow_empty {
+        return Err(typed_error(
+            SourceErrorKind::Empty.as_str(),
+            format!("{platform} returned 0 items"),
+            hint,
+        ));
+    }
+    Ok(())
 }
 
 /// Parse RSS 2.0 (`<item>`) or Atom (`<entry>`) feeds into unified `SocialItem` records.
@@ -1279,10 +1033,33 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
         }
         BlueskyAction::Thread { .. } => {
             if let Some(thread) = parsed.get("thread") {
+                if let Some(kind) = thread.get("$type").and_then(Value::as_str) {
+                    if kind.ends_with("#notFoundPost") {
+                        return Err(typed_error(
+                            SourceErrorKind::NotFound.as_str(),
+                            "Bluesky post was not found (#notFoundPost)",
+                            "Verify the post URL or AT-URI exists and is public",
+                        ));
+                    }
+                    if kind.ends_with("#blockedPost") {
+                        return Err(typed_error(
+                            SourceErrorKind::Blocked.as_str(),
+                            "Bluesky post is blocked (#blockedPost)",
+                            "The target post or author is blocked from public access",
+                        ));
+                    }
+                }
                 flatten_bsky_thread(thread, &mut items);
             }
         }
     }
+
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "Bluesky",
+        "Broaden the query/actor or pass --allow-empty to return exit 0 on empty results",
+    )?;
 
     let freshness = freshest_timestamp(&items);
     let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
@@ -1459,6 +1236,13 @@ async fn run_mastodon(cfg: &SocialConfig, action: &MastodonAction) -> Result<Val
                 )
             })?;
             let mut items: Vec<SocialItem> = arr.iter().filter_map(parse_mastodon_status).collect();
+            ensure_non_empty(
+                &items,
+                cfg.allow_empty,
+                "Mastodon tag timeline",
+                "Try another hashtag/instance or pass --allow-empty to return exit 0",
+            )?;
+
             let freshness = freshest_timestamp(&items);
             let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
             Ok(build_payload(
@@ -1509,6 +1293,13 @@ async fn run_mastodon(cfg: &SocialConfig, action: &MastodonAction) -> Result<Val
                 )
             })?;
             let mut items: Vec<SocialItem> = arr.iter().filter_map(parse_mastodon_status).collect();
+            ensure_non_empty(
+                &items,
+                cfg.allow_empty,
+                "Mastodon public timeline",
+                "Try another --instance or pass --allow-empty to return exit 0",
+            )?;
+
             let freshness = freshest_timestamp(&items);
             let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
             Ok(build_payload(
@@ -1560,6 +1351,13 @@ async fn run_mastodon(cfg: &SocialConfig, action: &MastodonAction) -> Result<Val
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(parse_mastodon_status).collect())
                 .unwrap_or_default();
+            ensure_non_empty(
+                &items,
+                cfg.allow_empty,
+                "Mastodon search",
+                "Many Mastodon instances require authentication for /api/v2/search (returning empty anonymously); try `rscr social mastodon tag <TAG>`, another --instance, or pass --allow-empty",
+            )?;
+
             let freshness = freshest_timestamp(&items);
             let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
             Ok(build_payload(
@@ -1631,6 +1429,13 @@ async fn run_mastodon(cfg: &SocialConfig, action: &MastodonAction) -> Result<Val
             } else if let Some(root_item) = parse_mastodon_status(&root_val) {
                 items.push(root_item);
             }
+
+            ensure_non_empty(
+                &items,
+                cfg.allow_empty,
+                "Mastodon thread",
+                "Verify the status ID/URL or pass --allow-empty to return exit 0",
+            )?;
 
             let freshness = freshest_timestamp(&items);
             let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
@@ -1820,6 +1625,12 @@ async fn run_telegram(
     .await?;
 
     let mut items = parse_telegram_channel_html(&html, &clean_channel, limit);
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "Telegram channel",
+        "Verify the channel is public and has posts, or pass --allow-empty to return exit 0",
+    )?;
     let freshness = freshest_timestamp(&items);
     let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
     Ok(build_payload(
@@ -2001,6 +1812,12 @@ async fn run_hatena(
     .await?;
 
     let mut summary = parse_hatena_jsonlite(&body, target_url, limit, comments_only)?;
+    ensure_non_empty(
+        &summary.items,
+        cfg.allow_empty,
+        "Hatena Bookmark",
+        "No matching bookmarks/comments found for URL; try without --comments-only or pass --allow-empty",
+    )?;
     let freshness = freshest_timestamp(&summary.items);
     let mut collisions = sanitize_items(&mut summary.items, cfg.wrap_untrusted);
     let clean_entry_title = summary.entry_title.map(|t| {
@@ -2077,7 +1894,14 @@ async fn run_zenn(
     )
     .await?;
 
+    validate_rss_or_atom_xml(&xml, "Zenn")?;
     let mut items = parse_rss_or_atom_feed(&xml, "zenn", limit);
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "Zenn feed",
+        "Verify the topic/user has published articles or pass --allow-empty to return exit 0",
+    )?;
     let freshness = freshest_timestamp(&items);
     let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
     Ok(build_payload(
@@ -2135,7 +1959,14 @@ async fn run_note(
     )
     .await?;
 
+    validate_rss_or_atom_xml(&xml, "note")?;
     let mut items = parse_rss_or_atom_feed(&xml, "note", limit);
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "note feed",
+        "Verify the creator/hashtag has published articles or pass --allow-empty to return exit 0",
+    )?;
     let freshness = freshest_timestamp(&items);
     let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
     Ok(build_payload(
@@ -2179,7 +2010,14 @@ async fn run_qiita(
             cfg.max_body_bytes,
         )
         .await?;
+        validate_rss_or_atom_xml(&xml, "Qiita")?;
         let mut items = parse_rss_or_atom_feed(&xml, "qiita", limit);
+        ensure_non_empty(
+            &items,
+            cfg.allow_empty,
+            "Qiita feed",
+            "Verify the tag/user has published articles or pass --allow-empty to return exit 0",
+        )?;
         let freshness = freshest_timestamp(&items);
         let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
         return Ok(build_payload(
@@ -2296,6 +2134,12 @@ async fn run_qiita(
             links: Vec::new(),
         });
     }
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "Qiita API",
+        "Broaden your query or pass --allow-empty to return exit 0",
+    )?;
     let freshness = freshest_timestamp(&items);
     let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
     Ok(build_payload(
@@ -2325,12 +2169,7 @@ async fn run_substack(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_owned())
-        .or_else(|| {
-            std::env::var(SUBSTACK_BASE_ENV)
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_owned())
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| env_non_empty(SUBSTACK_BASE_ENV).map(|s| s.trim_end_matches('/').to_owned()));
 
     let feed_url = if let Some(base) = override_base {
         format!("{base}/feed")
@@ -2355,7 +2194,14 @@ async fn run_substack(
     )
     .await?;
 
+    validate_rss_or_atom_xml(&xml, "Substack")?;
     let mut items = parse_rss_or_atom_feed(&xml, "substack", limit);
+    ensure_non_empty(
+        &items,
+        cfg.allow_empty,
+        "Substack feed",
+        "Verify the publication slug/URL or pass --allow-empty to return exit 0",
+    )?;
     let freshness = freshest_timestamp(&items);
     let collisions = sanitize_items(&mut items, cfg.wrap_untrusted);
     Ok(build_payload(
@@ -2576,6 +2422,7 @@ pub fn run(args: SocialArgs) -> Result<(), String> {
         out: args.common.out.clone(),
         max_chars: args.common.max_chars,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        allow_empty: args.common.allow_empty,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2844,5 +2691,18 @@ mod tests {
         assert_eq!(atom_items[0].url, "https://qiita.com/ferris/items/12345");
         assert_eq!(atom_items[0].author.as_deref(), Some("ferris"));
         assert_eq!(atom_items[0].text, "Fast parsing");
+    }
+
+    #[test]
+    fn validate_rss_or_atom_xml_rejects_html_soft_404() {
+        assert!(
+            validate_rss_or_atom_xml("<?xml version=\"1.0\"?><rss><channel/></rss>", "zenn")
+                .is_ok()
+        );
+        let err =
+            validate_rss_or_atom_xml("<!DOCTYPE html><html><body>Not Found</body></html>", "zenn")
+                .unwrap_err();
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["kind"], "parse_error");
     }
 }

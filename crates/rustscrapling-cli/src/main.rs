@@ -33,6 +33,7 @@ mod research;
 mod research_filters;
 mod sessions;
 mod shell;
+mod sources_common;
 mod sources_media;
 mod sources_official;
 mod sources_reddit;
