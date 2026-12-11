@@ -168,6 +168,9 @@ pub struct ResearchArgs {
     /// Request timeout in seconds.
     #[arg(long, default_value_t = DEFAULT_RESEARCH_TIMEOUT_SECS)]
     pub timeout: u64,
+    /// Fall back to the latest Wayback Machine 200 snapshot on 404, 410, DNS failure, or connection refused.
+    #[arg(long)]
+    pub archive_fallback: bool,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
@@ -175,7 +178,7 @@ pub struct ResearchArgs {
 /// Do not silently ignore transport options that the daemon cannot represent
 /// in its typed request (matching `network::daemon_compatible`).
 pub(crate) fn daemon_compatible(args: &ResearchArgs) -> bool {
-    !args.direct && args.timeout == DEFAULT_RESEARCH_TIMEOUT_SECS
+    !args.direct && args.timeout == DEFAULT_RESEARCH_TIMEOUT_SECS && !args.archive_fallback
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1435,7 +1438,13 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         let (backend, lane) = if let Some(client) = daemon_client {
             (Arc::new(ResearchBackend::Daemon(client)), None)
         } else {
-            let mut fetcher = Fetcher::new(http, FetchOptions::default());
+            let mut fetcher = Fetcher::new(
+                http,
+                FetchOptions {
+                    archive_fallback: args.archive_fallback,
+                    ..FetchOptions::default()
+                },
+            );
             if let Some(runtime) = &lb {
                 fetcher = fetcher.with_limitbreak(Arc::clone(runtime));
             }

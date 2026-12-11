@@ -41,7 +41,7 @@ impl Fetcher {
             }
         }
 
-        let mut response = if tier != FetchTier::Auto {
+        let primary_outcome = if tier != FetchTier::Auto {
             let budget = self.overall_budget();
             let deadline = tokio::time::Instant::now() + budget;
             let outcome = match tokio::time::timeout_at(deadline, async {
@@ -61,7 +61,7 @@ impl Fetcher {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .is_zero()
             {
-                outcome?
+                outcome
             } else {
                 match tokio::time::timeout_at(
                     deadline,
@@ -74,8 +74,8 @@ impl Fetcher {
                 )
                 .await
                 {
-                    Ok(res) => res?,
-                    Err(_) => outcome?,
+                    Ok(res) => res,
+                    Err(_) => outcome,
                 }
             }
         } else {
@@ -86,9 +86,12 @@ impl Fetcher {
                     .await
                     .unwrap_or(FetchTier::Http),
             };
-            self.fetch_auto_internal(request, start, false, tried_alternate.as_deref())
-                .await?
+            self.fetch_auto_internal(request.clone(), start, false, tried_alternate.as_deref())
+                .await
         };
+        let mut response = self
+            .maybe_archive_fallback(&request, primary_outcome)
+            .await?;
         if response.fingerprint.is_none() {
             response.fingerprint = Some(fingerprint.metadata());
         }
@@ -132,13 +135,53 @@ impl Fetcher {
                 tried_alternate = Some(learned_id);
             }
         }
+        let primary_outcome = self
+            .fetch_auto_internal(request.clone(), start, false, tried_alternate.as_deref())
+            .await;
         let mut response = self
-            .fetch_auto_internal(request, start, false, tried_alternate.as_deref())
+            .maybe_archive_fallback(&request, primary_outcome)
             .await?;
         if response.fingerprint.is_none() {
             response.fingerprint = Some(fingerprint.metadata());
         }
         Ok(response)
+    }
+
+    pub(crate) async fn maybe_archive_fallback(
+        &self,
+        request: &HttpRequest,
+        outcome: Result<FetchResponse, FetchError>,
+    ) -> Result<FetchResponse, FetchError> {
+        if !self.options.archive_fallback || request.method != "GET" || request.body.is_some() {
+            return outcome;
+        }
+        let trigger = match &outcome {
+            Ok(resp) => crate::archive::trigger_for_status(resp.status),
+            Err(err) => crate::archive::trigger_for_error(err),
+        };
+        let Some(trigger) = trigger else {
+            return outcome;
+        };
+        let cdx_url = crate::archive::wayback_cdx_url();
+        let web_base = crate::archive::wayback_web_base();
+        let budget = self.overall_budget();
+        let archived = tokio::time::timeout(
+            budget,
+            crate::archive::fetch_wayback_snapshot(
+                &self.http,
+                &request.url,
+                trigger,
+                &cdx_url,
+                &web_base,
+            ),
+        )
+        .await
+        .ok()
+        .flatten();
+        match archived {
+            Some(resp) => Ok(resp),
+            None => outcome,
+        }
     }
 
     pub(crate) async fn try_challenge_hook(

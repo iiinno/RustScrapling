@@ -945,6 +945,9 @@ fn daemon_incompatible_reasons(options: &RequestOptions) -> Vec<&'static str> {
     if options.geoip_db.is_some() {
         reasons.push("geoip_db");
     }
+    if options.archive_fallback {
+        reasons.push("archive_fallback");
+    }
     reasons
 }
 

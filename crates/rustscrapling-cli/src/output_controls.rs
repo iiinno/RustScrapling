@@ -40,6 +40,11 @@ const OPTIONAL_HTTP_RESPONSE_KEYS: &[&str] = &[
     "rate_limit_wait_ms",
     "native_markdown",
     "native_markdown_source",
+    "archived",
+    "archive_source",
+    "archive_timestamp",
+    "archive_date",
+    "archive_url",
 ];
 
 #[derive(Clone, Debug, Default, Args)]
@@ -485,6 +490,11 @@ pub fn apply(
             .unwrap_or(Value::Null);
         let native_markdown = document.get("native_markdown").cloned();
         let native_markdown_source = document.get("native_markdown_source").cloned();
+        let archived = document.get("archived").cloned();
+        let archive_source = document.get("archive_source").cloned();
+        let archive_timestamp = document.get("archive_timestamp").cloned();
+        let archive_date = document.get("archive_date").cloned();
+        let archive_url = document.get("archive_url").cloned();
         *document = json!({
             "schema_version": document.get("schema_version").cloned().unwrap_or_else(|| json!(1)),
             "url": document.get("url").cloned().unwrap_or(Value::Null),
@@ -503,16 +513,36 @@ pub fn apply(
         if let Some(val) = native_markdown_source {
             document["native_markdown_source"] = val;
         }
+        if let Some(val) = archived {
+            document["archived"] = val;
+        }
+        if let Some(val) = archive_source {
+            document["archive_source"] = val;
+        }
+        if let Some(val) = archive_timestamp {
+            document["archive_timestamp"] = val;
+        }
+        if let Some(val) = archive_date {
+            document["archive_date"] = val;
+        }
+        if let Some(val) = archive_url {
+            document["archive_url"] = val;
+        }
 
         match format {
             OutputFormat::Json | OutputFormat::Ndjson => {}
             OutputFormat::Md | OutputFormat::Text => {
                 let rendered = render_outline_bullets(&sections);
+                let with_archive = match crate::network::archive_header_line(document) {
+                    Some(header) if !rendered.is_empty() => format!("{header}\n\n{rendered}"),
+                    Some(header) => header,
+                    None => rendered,
+                };
                 let final_text = if args.wrap_untrusted {
                     let start = open_marker(source_url.as_deref());
-                    wrap_untrusted_content(&rendered, &start).0
+                    wrap_untrusted_content(&with_archive, &start).0
                 } else {
-                    rendered
+                    with_archive
                 };
                 formatted_override = Some(format!("{final_text}\n"));
             }

@@ -80,6 +80,7 @@ fn transport_options_scales_read_timeout_with_flag() {
         accept_language: None,
         geoip_db: None,
         llms_txt: false,
+        archive_fallback: false,
         obscura_path: None,
         cdp_url: None,
         init_script: None,
