@@ -173,6 +173,11 @@ pub enum VaultAction {
         #[arg(long)]
         key_id: String,
     },
+    /// Selective real browser profile inheritance (default-deny, encrypted, persona-bound).
+    Inherit {
+        #[command(subcommand)]
+        action: crate::profile_inherit::InheritAction,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -422,7 +427,7 @@ pub fn resolve_vault_path(cli_path: Option<&Path>) -> PathBuf {
     PathBuf::from(DEFAULT_VAULT_FILENAME)
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -493,7 +498,7 @@ pub fn normalize_domain(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-fn validate_profile_name(profile: &str) -> Result<String, String> {
+pub(crate) fn validate_profile_name(profile: &str) -> Result<String, String> {
     let trimmed = profile.trim();
     if trimmed.is_empty() {
         return Err("vault profile name cannot be empty".into());
@@ -745,7 +750,7 @@ fn domain_from_auth_scope(scope: &str) -> Option<&str> {
     scope.strip_prefix(AUTH_SCOPE_PREFIX)
 }
 
-fn read_passphrase(passphrase_file: Option<&Path>) -> Result<String, String> {
+pub(crate) fn read_passphrase(passphrase_file: Option<&Path>) -> Result<String, String> {
     match passphrase_file {
         Some(path) => read_secret_line(path),
         None => std::env::var(VAULT_PASSPHRASE_ENV).map_err(|_| {
@@ -957,7 +962,7 @@ pub fn resolve_profile_for_request(
     })
 }
 
-fn file_permissions_info(path: &Path) -> (Option<String>, bool) {
+pub(crate) fn file_permissions_info(path: &Path) -> (Option<String>, bool) {
     if !path.exists() {
         return (None, false);
     }
@@ -1269,6 +1274,7 @@ pub fn run(action: VaultAction, no_input: bool) -> Result<(), String> {
             println!("{}", json!({"schema_version": 1, "deleted": deleted}));
             Ok(())
         }
+        VaultAction::Inherit { action } => crate::profile_inherit::run(action, no_input),
     }
 }
 

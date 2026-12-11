@@ -27,6 +27,7 @@ mod open_browser;
 mod output_controls;
 mod persona_cmd;
 mod policy;
+mod profile_inherit;
 mod research;
 mod research_filters;
 mod sessions;
