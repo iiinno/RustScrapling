@@ -6,6 +6,7 @@
 // (`final_url`, `attempts`, `retry_after_s`, `deadline`) and now spans 144 bytes.
 #![allow(clippy::result_large_err)]
 
+pub mod app_client;
 pub mod archive;
 pub mod auth;
 pub mod auth_runtime;
@@ -63,6 +64,16 @@ pub use types::{
     DEADLINE_TIER_HTTP,
 };
 
+pub use app_client::{
+    classify_http_status_fallback, detect_cert_pinning_from_probe_error, execute_app_fetch,
+    extract_structured_and_markdown, infer_response_mapping, is_secret_header,
+    is_secret_query_param, learn_from_har_str, record_app_outcome_in_learning,
+    redact_secrets_from_json, redact_secrets_from_str, AppAdapterHealth, AppAdapterStore,
+    AppCaptureError, AppClientAdapter, AppExtractedContent, AppFallbackReason, AppFallbackSignal,
+    AppFetchOutcome, AppHealthStatus, AppIdentity, AppPlatform, EndpointTemplate, ExtractedSecret,
+    LearnOptions, LearnResult, ResponseFieldMapping, SchemaDriftError, VaultSecretRef,
+    APP_ADAPTER_SCHEMA_VERSION, APP_STORE_DIR_ENV,
+};
 pub use archive::{
     ArchiveMetadata, WAYBACK_BASE_URL_ENV, WAYBACK_CDX_URL_ENV, WAYBACK_WEB_BASE_ENV,
 };

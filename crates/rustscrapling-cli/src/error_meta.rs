@@ -65,6 +65,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "plugin",
     "vault",
     "adapter",
+    "app",
     "install",
     "doctor",
 ];
@@ -411,15 +412,21 @@ pub fn exit_code_for_kind(kind: &str) -> u8 {
         "invalid_request" | "invalid_arguments" => EXIT_INVALID_ARGS,
         "timeout" | "stage_timeout" | "rate_limited" | "dns" | "connection_reset"
         | "unexpected_eof" | "proxy" | "auth_busy" | "transport" => EXIT_TRANSIENT,
-        "source_refused" | "blocked" | "blocked_by_policy" => EXIT_BLOCKED,
+        "source_refused" | "blocked" | "blocked_by_policy" | "cert_pinned" => EXIT_BLOCKED,
         "login_required"
         | "login_wall"
         | "auth_required"
         | "auth_consent_required"
         | "auth_scope" => EXIT_AUTH_REQUIRED,
-        "empty" | "needs_rendering" | "render_failed" | "thin" | "adapter_broken" => {
-            EXIT_CONTENT_INSUFFICIENT
-        }
+        "empty"
+        | "needs_rendering"
+        | "render_failed"
+        | "thin"
+        | "adapter_broken"
+        | "app_adapter_broken"
+        | "app_endpoint_gone"
+        | "app_upgrade_required"
+        | "app_schema_drift" => EXIT_CONTENT_INSUFFICIENT,
         _ => EXIT_OTHER,
     }
 }
