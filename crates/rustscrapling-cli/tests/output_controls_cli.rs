@@ -817,3 +817,76 @@ fn rfc_section_matching_and_query_passage_filtering_work_single_and_batch() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_section_indices_avoid_partial_heading_collision_and_nested_duplication() {
+    let html = r#"<!doctype html>
+<html>
+<head><title>Chronostate</title></head>
+<body>
+<main><article>
+  <h1>Chronostate</h1>
+  <p>Top overview paragraph.</p>
+  <h2>Benchmarks</h2>
+  <p>Benchmark summary paragraph.</p>
+  <h3>Python 4,500-token strict turn recall</h3>
+  <p>UNIQUE-RECALL-MARKER</p>
+  <h2>Architecture</h2>
+  <p>UNIQUE-ARCH-MARKER</p>
+  <h2>Storage</h2>
+  <p>UNIQUE-STORAGE-MARKER</p>
+  <h2>LoCoMo Reader F1-2</h2>
+  <p>UNIQUE-LOCOMO-MARKER</p>
+</article></main>
+</body>
+</html>"#;
+    let (dir, page) = write_temp_html("section_318", html);
+
+    // 1. `--section=4,5` must select sections 4 (Architecture) and 5 (Storage),
+    //    not partially match "Python 4,500-token".
+    let out45 = bin_cmd()
+        .args(["md", page.to_str().unwrap(), "--section=4,5"])
+        .output()
+        .unwrap();
+    let doc45: Value = serde_json::from_str(&assert_ok(&out45, "md --section=4,5")).unwrap();
+    let secs45 = doc45["sections"].as_array().expect("sections array");
+    assert_eq!(secs45.len(), 2);
+    assert_eq!(secs45[0]["index"], 4);
+    assert_eq!(secs45[1]["index"], 5);
+    let md45 = doc45["content"]["markdown"].as_str().unwrap();
+    assert!(md45.contains("UNIQUE-ARCH-MARKER"), "{md45}");
+    assert!(md45.contains("UNIQUE-STORAGE-MARKER"), "{md45}");
+    assert!(!md45.contains("UNIQUE-RECALL-MARKER"), "{md45}");
+
+    // 2. `--section=1,2` must NOT match LoCoMo Reader F1-2 (section 6) and must not duplicate [2].
+    let out12 = bin_cmd()
+        .args(["md", page.to_str().unwrap(), "--section=1,2"])
+        .output()
+        .unwrap();
+    let doc12: Value = serde_json::from_str(&assert_ok(&out12, "md --section=1,2")).unwrap();
+    assert_eq!(doc12["section"]["index"], 1);
+    assert_eq!(doc12["omitted_nested_sections"], serde_json::json!([2]));
+    let md12 = doc12["content"]["markdown"].as_str().unwrap();
+    assert_eq!(
+        md12.matches("UNIQUE-RECALL-MARKER").count(),
+        1,
+        "child body must not be duplicated: {md12}"
+    );
+
+    // 3. `--section=2,3` folds child [3] into parent [2] without duplicating [3].
+    let out23 = bin_cmd()
+        .args(["md", page.to_str().unwrap(), "--section=2,3"])
+        .output()
+        .unwrap();
+    let doc23: Value = serde_json::from_str(&assert_ok(&out23, "md --section=2,3")).unwrap();
+    assert_eq!(doc23["section"]["index"], 2);
+    assert_eq!(doc23["omitted_nested_sections"], serde_json::json!([3]));
+    let md23 = doc23["content"]["markdown"].as_str().unwrap();
+    assert_eq!(
+        md23.matches("UNIQUE-RECALL-MARKER").count(),
+        1,
+        "child body must not be duplicated: {md23}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

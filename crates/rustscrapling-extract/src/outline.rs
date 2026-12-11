@@ -467,7 +467,29 @@ fn compact_alnum(s: &str) -> String {
         .collect()
 }
 
-/// Resolve a section by (1) 1-based numeric index, (2) exact slug `id`,
+/// Result of resolving a single or comma-separated `--section` selector (#318).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionSelection<'a> {
+    /// Resolved sections in caller order, with duplicate and nested child sections removed.
+    pub sections: Vec<&'a MarkdownSection>,
+    /// 1-based indices of child sections omitted because a selected ancestor already includes them.
+    pub omitted_nested_indices: Vec<usize>,
+    /// Human-readable notes when a partial match hit multiple headings or nested sections were folded.
+    pub notes: Vec<String>,
+}
+
+/// Returns the digit slice if `token` is a bare 1-based index (`"1"`) or `#`-prefixed index (`"#1"`).
+fn parse_index_token(token: &str) -> Option<&str> {
+    let trimmed = token.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Resolve a section by (1) 1-based numeric index (`1` or `#1`), (2) exact slug `id`,
 /// (3) exact case-insensitive heading title, (4) normalized RFC/numeric slug
 /// or prefix match (e.g. `section-3.1`, `3.1`, `3-1`, `#section-3.1`),
 /// (5) case-insensitive substring of title or slug `id`, or (6) all-token
@@ -484,8 +506,8 @@ pub fn select_section<'a>(
     let available_ids =
         || -> Vec<String> { sections.iter().take(10).map(|s| s.id.clone()).collect() };
 
-    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        let index = trimmed.parse::<usize>().ok().unwrap_or(0);
+    if let Some(digits) = parse_index_token(trimmed) {
+        let index = digits.parse::<usize>().ok().unwrap_or(0);
         if index >= 1 && index <= sections.len() {
             return Ok(&sections[index - 1]);
         }
@@ -580,6 +602,160 @@ pub fn select_section<'a>(
         query: trimmed.to_owned(),
         available: sections.len(),
         available_ids: available_ids(),
+    })
+}
+
+/// Detect whether a single non-exact selector matched more than one heading by
+/// prefix or substring so callers can record an ambiguity note (#318).
+fn ambiguous_match_note(
+    sections: &[MarkdownSection],
+    raw_part: &str,
+    picked: &MarkdownSection,
+) -> Option<String> {
+    let trimmed = raw_part.trim();
+    if parse_index_token(trimmed).is_some() {
+        return None;
+    }
+    let needle = trimmed.to_lowercase();
+    if sections
+        .iter()
+        .any(|s| s.id == needle || s.title.to_lowercase() == needle)
+    {
+        return None;
+    }
+    let stripped = strip_section_prefix(&needle);
+    let query_slug = if stripped.chars().any(char::is_alphanumeric) {
+        slugify_heading(stripped)
+    } else {
+        String::new()
+    };
+    if !query_slug.is_empty()
+        && sections.iter().any(|s| {
+            s.id == query_slug || (stripped != needle && s.title.to_lowercase() == stripped)
+        })
+    {
+        return None;
+    }
+    let count = sections
+        .iter()
+        .filter(|s| {
+            s.title.to_lowercase().contains(&needle)
+                || s.id.contains(&needle)
+                || (!query_slug.is_empty()
+                    && (s.id.starts_with(&format!("{query_slug}-"))
+                        || s.id.contains(&query_slug)
+                        || s.title.to_lowercase().contains(stripped)))
+        })
+        .count();
+    if count > 1 {
+        Some(format!(
+            "selector '{trimmed}' partially matched {count} headings; picked [{}] '{}' (id={})",
+            picked.index, picked.title, picked.id
+        ))
+    } else {
+        None
+    }
+}
+
+/// Resolve one or more comma-separated `--section` selectors with:
+/// - comma-separated numeric index lists (`1,2`, `1, 2`, `#1,#2`) always parsed
+///   as indices rather than partial heading/slug matches (e.g. `1-2` or `4,500`),
+/// - ancestor/descendant deduplication so selecting a parent and its child
+///   never duplicates the child body, and
+/// - notes for omitted nested sections and ambiguous partial matches (#318).
+pub fn select_sections<'a>(
+    sections: &'a [MarkdownSection],
+    query: &str,
+) -> Result<SectionSelection<'a>, SectionSelectError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(SectionSelectError::EmptyQuery);
+    }
+
+    let mut raw_picks: Vec<(&str, &'a MarkdownSection)> = Vec::new();
+    if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let all_indices = !parts.is_empty() && parts.iter().all(|p| parse_index_token(p).is_some());
+        if all_indices {
+            for part in parts {
+                let sec = select_section(sections, part)?;
+                raw_picks.push((part, sec));
+            }
+        } else {
+            let needle = trimmed.to_lowercase();
+            let exact_single = sections
+                .iter()
+                .find(|s| s.id == needle || s.title.to_lowercase() == needle);
+            if let Some(sec) = exact_single {
+                raw_picks.push((trimmed, sec));
+            } else if parts.len() >= 2 {
+                let mut multi = Vec::with_capacity(parts.len());
+                let mut all_ok = true;
+                for &part in &parts {
+                    match select_section(sections, part) {
+                        Ok(sec) => multi.push((part, sec)),
+                        Err(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    raw_picks = multi;
+                } else {
+                    let sec = select_section(sections, trimmed)?;
+                    raw_picks.push((trimmed, sec));
+                }
+            } else {
+                let sec = select_section(sections, trimmed)?;
+                raw_picks.push((trimmed, sec));
+            }
+        }
+    } else {
+        let sec = select_section(sections, trimmed)?;
+        raw_picks.push((trimmed, sec));
+    }
+
+    let mut notes = Vec::new();
+    let mut unique: Vec<&'a MarkdownSection> = Vec::with_capacity(raw_picks.len());
+    let mut seen = std::collections::HashSet::new();
+    for (part, sec) in raw_picks {
+        if let Some(note) = ambiguous_match_note(sections, part, sec) {
+            notes.push(note);
+        }
+        if seen.insert(sec.index) {
+            unique.push(sec);
+        }
+    }
+
+    // Drop any section whose byte span is strictly enclosed by another selected
+    // ancestor section so the child body is never emitted twice.
+    let mut deduped: Vec<&'a MarkdownSection> = Vec::with_capacity(unique.len());
+    let mut omitted_nested_indices = Vec::new();
+    for &sec in &unique {
+        if let Some(&ancestor) = unique.iter().find(|&&other| {
+            other.index != sec.index
+                && other.start_byte <= sec.start_byte
+                && sec.end_byte <= other.end_byte
+        }) {
+            omitted_nested_indices.push(sec.index);
+            notes.push(format!(
+                "omitted nested section [{}] '{}' (already included in ancestor [{}] '{}')",
+                sec.index, sec.title, ancestor.index, ancestor.title
+            ));
+        } else {
+            deduped.push(sec);
+        }
+    }
+
+    Ok(SectionSelection {
+        sections: deduped,
+        omitted_nested_indices,
+        notes,
     })
 }
 
@@ -1711,6 +1887,120 @@ New registries are collected under the Hypertext Transfer Protocol Version 3 (HT
             res.markdown.len() < 750,
             "expected compact window, got {}B",
             res.markdown.len()
+        );
+    }
+
+    #[test]
+    fn select_sections_parses_comma_indices_without_partial_heading_collision_and_dedups_nested() {
+        let md = "\
+# Chronostate Overview
+
+Overview intro body.
+
+## Benchmarks
+
+Benchmarks intro body.
+
+### Python 4,500-token strict turn recall
+
+Recall benchmark details.
+
+## Architecture
+
+Architecture details.
+
+## Storage Engine
+
+Storage details.
+
+## LoCoMo Reader F1-2
+
+LoCoMo benchmark details.
+";
+        let sections = parse_markdown_sections(md);
+        // [1] H1 Chronostate Overview (contains all H2/H3)
+        // [2] H2 Benchmarks (contains [3])
+        // [3] H3 Python 4,500-token strict turn recall
+        // [4] H2 Architecture
+        // [5] H2 Storage Engine
+        // [6] H2 LoCoMo Reader F1-2 (slug: locomo-reader-f1-2)
+
+        // 1. `4,5` must select sections 4 and 5, NOT partially match "Python 4,500-token".
+        let s45 = select_sections(&sections, "4,5").unwrap();
+        assert_eq!(
+            s45.sections.iter().map(|s| s.index).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(s45.omitted_nested_indices.is_empty());
+
+        // 2. `1,2` and `1, 2` and `#1,#2` must NOT match `locomo-reader-f1-2` (section 6).
+        //    Because section 2 is nested inside section 1 (H1), only section 1 is returned.
+        for q in ["1,2", "1, 2", "#1,#2", "2,1"] {
+            let sel = select_sections(&sections, q).unwrap();
+            assert_eq!(
+                sel.sections.iter().map(|s| s.index).collect::<Vec<_>>(),
+                vec![1],
+                "query={q}"
+            );
+            assert_eq!(sel.omitted_nested_indices, vec![2], "query={q}");
+            assert!(
+                sel.notes
+                    .iter()
+                    .any(|n| n.contains("omitted nested section [2]")),
+                "query={q} notes={:?}",
+                sel.notes
+            );
+        }
+
+        // 3. `2,3` selects parent [2] and child [3] -> omits [3] so its body is not duplicated.
+        let s23 = select_sections(&sections, "2,3").unwrap();
+        assert_eq!(
+            s23.sections.iter().map(|s| s.index).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(s23.omitted_nested_indices, vec![3]);
+
+        // 4. `2,4` selects two sibling H2 sections -> both returned without omission.
+        let s24 = select_sections(&sections, "2,4").unwrap();
+        assert_eq!(
+            s24.sections.iter().map(|s| s.index).collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert!(s24.omitted_nested_indices.is_empty());
+
+        // 5. A single heading title containing a comma still matches when not an index list.
+        let comma_title = select_sections(&sections, "Python 4,500-token").unwrap();
+        assert_eq!(
+            comma_title
+                .sections
+                .iter()
+                .map(|s| s.index)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn select_sections_records_note_on_ambiguous_partial_match() {
+        let md = "\
+## API Overview
+
+Overview body.
+
+## API Reference
+
+Reference body.
+";
+        let sections = parse_markdown_sections(md);
+        let sel = select_sections(&sections, "api").unwrap();
+        assert_eq!(sel.sections.len(), 1);
+        assert_eq!(sel.sections[0].index, 1);
+        assert!(
+            sel.notes
+                .iter()
+                .any(|n| n.contains("partially matched 2 headings")),
+            "expected ambiguity note, got {:?}",
+            sel.notes
         );
     }
 }
