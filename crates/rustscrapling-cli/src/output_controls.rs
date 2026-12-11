@@ -14,6 +14,10 @@ use rustscrapling_extract::outline::{
     select_sections as extract_select_sections, MarkdownSection, SectionSelectError,
     SectionSelection,
 };
+use rustscrapling_extract::tables::{
+    render_tables_csv, render_tables_html, render_tables_jsonl, render_tables_markdown,
+    ExtractedTable,
+};
 use serde_json::{json, Map, Value};
 
 use crate::network::OutputFormat;
@@ -41,11 +45,14 @@ const OPTIONAL_HTTP_RESPONSE_KEYS: &[&str] = &[
 #[derive(Clone, Debug, Default, Args)]
 pub struct OutputControlArgs {
     /// Emit only the Markdown heading outline (index, level, title, chars) as compact JSON or bullet Markdown.
-    #[arg(long, conflicts_with = "section")]
+    #[arg(long, conflicts_with_all = ["section", "tables"])]
     pub outline: bool,
     /// Emit only the section matching a 1-based outline index or case-insensitive heading substring.
-    #[arg(long, value_name = "QUERY_OR_INDEX", conflicts_with = "outline")]
+    #[arg(long, value_name = "QUERY_OR_INDEX", conflicts_with_all = ["outline", "tables"])]
     pub section: Option<String>,
+    /// Emit only extracted structured tables (HTML tables, `<dl>`, key-value lists, PDF tables) with inferred column types.
+    #[arg(long, conflicts_with_all = ["outline", "section"])]
+    pub tables: bool,
     /// Comma-separated whitelist of top-level JSON keys to keep (`schema_version` is always retained).
     #[arg(long, value_name = "FIELDS")]
     pub fields: Option<String>,
@@ -58,7 +65,11 @@ impl OutputControlArgs {
     /// Returns `true` when any progressive output control option is enabled.
     /// When `false`, callers must leave the default output byte-for-byte untouched.
     pub fn is_active(&self) -> bool {
-        self.outline || self.section.is_some() || self.fields.is_some() || self.wrap_untrusted
+        self.outline
+            || self.section.is_some()
+            || self.tables
+            || self.fields.is_some()
+            || self.wrap_untrusted
     }
 
     /// Returns `true` when `--fields` explicitly requests `links`.
@@ -75,6 +86,20 @@ impl OutputControlArgs {
                 "invalid_arguments",
                 "--outline cannot be combined with --section",
                 "Pass either --outline to list headings or --section <query_or_index> to read one section",
+            ));
+        }
+        if self.tables && (self.outline || self.section.is_some()) {
+            return Err(typed_error(
+                "invalid_arguments",
+                "--tables cannot be combined with --outline or --section",
+                "Pass --tables alone (optionally with --format json|csv|md|ndjson) to extract structured tables",
+            ));
+        }
+        if matches!(format, OutputFormat::Csv) && !self.tables {
+            return Err(typed_error(
+                "invalid_arguments",
+                "--format csv is only supported with --tables",
+                "Add --tables to export extracted tables as CSV",
             ));
         }
         if let Some(section) = &self.section {
@@ -501,6 +526,66 @@ pub fn apply(
                 };
                 formatted_override = Some(format!("{final_text}\n"));
             }
+            OutputFormat::Csv => {}
+        }
+    } else if args.tables {
+        let extracted_tables: Vec<ExtractedTable> = document
+            .get("tables")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let total_rows: usize = extracted_tables.iter().map(|t| t.rows.len()).sum();
+        let title = document
+            .pointer("/metadata/title")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let tables_json = serde_json::to_value(&extracted_tables).unwrap_or_else(|_| json!([]));
+        *document = json!({
+            "schema_version": document.get("schema_version").cloned().unwrap_or_else(|| json!(1)),
+            "url": document.get("url").cloned().unwrap_or(Value::Null),
+            "status": document.get("status").cloned().unwrap_or(Value::Null),
+            "tier": document.get("tier").cloned().unwrap_or(Value::Null),
+            "title": title,
+            "table_count": extracted_tables.len(),
+            "total_rows": total_rows,
+            "tables": tables_json,
+            "truncated": false,
+        });
+
+        let wrap_if_needed = |rendered: String| -> String {
+            let final_text = if args.wrap_untrusted {
+                let start = open_marker(source_url.as_deref());
+                wrap_untrusted_content(&rendered, &start).0
+            } else {
+                rendered
+            };
+            if final_text.is_empty() {
+                String::new()
+            } else {
+                format!("{final_text}\n")
+            }
+        };
+
+        match format {
+            OutputFormat::Json => {}
+            OutputFormat::Ndjson => {
+                let rendered = render_tables_jsonl(&extracted_tables);
+                formatted_override = Some(if rendered.is_empty() {
+                    String::new()
+                } else {
+                    format!("{rendered}\n")
+                });
+            }
+            OutputFormat::Csv => {
+                formatted_override = Some(wrap_if_needed(render_tables_csv(&extracted_tables)));
+            }
+            OutputFormat::Md | OutputFormat::Text => {
+                formatted_override =
+                    Some(wrap_if_needed(render_tables_markdown(&extracted_tables)));
+            }
+            OutputFormat::Html => {
+                formatted_override = Some(wrap_if_needed(render_tables_html(&extracted_tables)));
+            }
         }
     } else if let Some(query) = &args.section {
         let sections = parse_markdown_sections(&markdown);
@@ -567,7 +652,7 @@ pub fn apply(
         }
     }
 
-    if !args.outline {
+    if !args.outline && !args.tables {
         if let Some(reason) = rustscrapling_extract::detect_truncated_login_wall(&markdown) {
             document["partial"] = json!(true);
             document["login_wall"] = json!(true);
@@ -634,7 +719,7 @@ pub fn apply(
     }
 
     if let Some(raw_fields) = &args.fields {
-        let allow_optional = !args.outline && !is_local;
+        let allow_optional = !args.outline && !args.tables && !is_local;
         filter_json_fields(document, raw_fields, allow_optional)?;
     }
 

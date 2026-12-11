@@ -28,10 +28,12 @@ use serde_json::{json, Value};
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum OutputFormat {
     Json,
+    #[value(alias = "jsonl")]
     Ndjson,
     Md,
     Text,
     Html,
+    Csv,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -466,6 +468,9 @@ fn run_request_with_markdown_preference(
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
+    if options.output_controls.tables && decoded.binary.is_none() {
+        inject_extracted_tables(&mut document, &body, None)?;
+    }
     emit_output(
         document,
         options,
@@ -482,6 +487,9 @@ pub(crate) fn fetch_request_document(
     let (mut document, decoded, body) = execute_request(method, target, options, false)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
+    }
+    if options.output_controls.tables && decoded.binary.is_none() {
+        inject_extracted_tables(&mut document, &body, None)?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
@@ -712,6 +720,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
+    if options.output_controls.tables && decoded.binary.is_none() {
+        inject_extracted_tables(&mut document, &body, None)?;
+    }
     emit_output(
         document,
         options,
@@ -728,6 +739,9 @@ pub(crate) fn fetch_tier_document(
     let (mut document, decoded, body) = execute_tier(target, options, tier)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
+    }
+    if options.output_controls.tables && decoded.binary.is_none() {
+        inject_extracted_tables(&mut document, &body, None)?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
@@ -1031,64 +1045,42 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         return run_request_with_markdown_preference("GET", target, options, true);
     }
     let lb = options.limitbreak.resolve()?;
-    let parsed = if target == "-" {
+    let raw = if target == "-" {
         use std::io::Read;
-        let mut raw = Vec::new();
+        let mut buf = Vec::new();
         std::io::stdin()
             .take(32 * 1024 * 1024)
-            .read_to_end(&mut raw)
+            .read_to_end(&mut buf)
             .map_err(|e| error("io", &e.to_string(), "Provide UTF-8 HTML or PDF on stdin"))?;
-        if is_pdf(None, &raw) {
-            extract_pdf_page(
-                &raw,
-                PdfExtractOptions::default(),
-                ExtractOptions {
-                    page_url: None,
-                    query: options.query.as_deref(),
-                    content_language: None,
-                },
-            )
-            .map_err(pdf_cli_error)?
-        } else {
-            let (html, _) = rustscrapling_http::decode_body_owned(&[], raw, "");
-            extract(
-                &html,
-                ExtractOptions {
-                    page_url: None,
-                    query: options.query.as_deref(),
-                    content_language: None,
-                },
-            )
-            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
-        }
+        buf
     } else {
-        let raw = std::fs::read(target)
-            .map_err(|e| error("io", &e.to_string(), "Check the source file"))?;
-        if is_pdf(None, &raw) {
-            extract_pdf_page(
-                &raw,
-                PdfExtractOptions::default(),
-                ExtractOptions {
-                    page_url: None,
-                    query: options.query.as_deref(),
-                    content_language: None,
-                },
-            )
-            .map_err(pdf_cli_error)?
-        } else {
-            let (html, _) = rustscrapling_http::decode_body_owned(&[], raw, target);
-            extract(
-                &html,
-                ExtractOptions {
-                    page_url: None,
-                    query: options.query.as_deref(),
-                    content_language: None,
-                },
-            )
-            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
-        }
+        std::fs::read(target).map_err(|e| error("io", &e.to_string(), "Check the source file"))?
     };
-    let document = json!({
+    let parsed = if is_pdf(None, &raw) {
+        extract_pdf_page(
+            &raw,
+            PdfExtractOptions::default(),
+            ExtractOptions {
+                page_url: None,
+                query: options.query.as_deref(),
+                content_language: None,
+            },
+        )
+        .map_err(pdf_cli_error)?
+    } else {
+        let hint = if target == "-" { "" } else { target };
+        let (html, _) = rustscrapling_http::decode_body_owned(&[], raw.clone(), hint);
+        extract(
+            &html,
+            ExtractOptions {
+                page_url: None,
+                query: options.query.as_deref(),
+                content_language: None,
+            },
+        )
+        .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+    };
+    let mut document = json!({
         "schema_version": 1,
         "url": target,
         "status": null,
@@ -1102,6 +1094,9 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "content": {"html":parsed.html,"text":parsed.text,"markdown":parsed.markdown},
         "truncated": false,
     });
+    if options.output_controls.tables {
+        inject_extracted_tables(&mut document, &raw, None)?;
+    }
     emit_output(document, options, Some(&parsed), None)
 }
 
@@ -1275,6 +1270,14 @@ fn format_document(document: &Value, format: OutputFormat) -> Result<String, Str
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
+        OutputFormat::Csv => {
+            let tables: Vec<rustscrapling_extract::ExtractedTable> = document
+                .get("tables")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            rustscrapling_extract::render_tables_csv(&tables)
+        }
     };
     Ok(format!("{formatted}\n"))
 }
@@ -1395,6 +1398,29 @@ fn inject_page_links(document: &mut Value, raw_body: &[u8]) {
     }
     primary.extend(utility);
     document["links"] = json!(primary);
+}
+
+fn inject_extracted_tables(
+    document: &mut Value,
+    raw_body: &[u8],
+    content_type: Option<&str>,
+) -> Result<(), String> {
+    let extracted = if is_pdf(content_type, raw_body) {
+        rustscrapling_extract::extract_tables_from_pdf(raw_body, PdfExtractOptions::default())
+            .map_err(pdf_cli_error)?
+    } else {
+        let url_hint = document
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (html, _) = rustscrapling_http::decode_body_owned(&[], raw_body.to_vec(), url_hint);
+        rustscrapling_extract::extract_tables_from_html(&html)
+            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+    };
+    document["table_count"] = json!(extracted.total_tables);
+    document["total_rows"] = json!(extracted.total_rows);
+    document["tables"] = serde_json::to_value(&extracted.tables).unwrap_or_else(|_| json!([]));
+    Ok(())
 }
 
 fn emit_output(
@@ -1520,6 +1546,11 @@ fn emit_output(
                             doc.get("links")
                                 .map(|v| v.to_string().chars().count())
                                 .unwrap_or(0),
+                        )
+                        .max(
+                            doc.get("tables")
+                                .map(|v| v.to_string().chars().count())
+                                .unwrap_or(0),
                         );
                     while low < high {
                         let mid = low + (high - low).div_ceil(2);
@@ -1601,6 +1632,7 @@ fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
     truncate_json_array(document, "headings", limit);
     truncate_json_array(document, "outline", limit);
     truncate_json_array(document, "links", limit);
+    truncate_json_array(document, "tables", limit);
 }
 
 fn truncate_json_array(document: &mut Value, key: &str, limit: usize) {

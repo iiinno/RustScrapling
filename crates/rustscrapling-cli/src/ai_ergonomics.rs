@@ -58,9 +58,9 @@ pub fn preprocess_args(raw: Vec<OsString>) -> Result<Vec<OsString>, String> {
         return Ok(staged);
     }
 
-    let supports_md = FORMAT_COMMANDS.contains(&subcmd);
+    let supports_format_shorthand = FORMAT_COMMANDS.contains(&subcmd);
     let mut has_explicit_format = false;
-    let mut has_md_flag = false;
+    let mut shorthand_flags: Vec<&'static str> = Vec::new();
     for arg in staged.iter().skip(2) {
         let Some(s) = arg.to_str() else { continue };
         if s == "--" {
@@ -68,12 +68,29 @@ pub fn preprocess_args(raw: Vec<OsString>) -> Result<Vec<OsString>, String> {
         }
         if s == "--format" || s.starts_with("--format=") {
             has_explicit_format = true;
-        } else if s == "--md" {
-            has_md_flag = true;
+        } else if let Some(flag) = match s {
+            "--md" => Some("--md"),
+            "--csv" => Some("--csv"),
+            "--json" => Some("--json"),
+            _ => None,
+        } {
+            if !shorthand_flags.contains(&flag) {
+                shorthand_flags.push(flag);
+            }
         }
     }
-    if supports_md && has_md_flag && has_explicit_format {
-        return Err("--md cannot be combined with --format".to_owned());
+    if supports_format_shorthand {
+        if shorthand_flags.len() > 1 {
+            return Err(format!(
+                "{} cannot be combined with {}",
+                shorthand_flags[0], shorthand_flags[1]
+            ));
+        }
+        if let Some(&flag) = shorthand_flags.first() {
+            if has_explicit_format {
+                return Err(format!("{flag} cannot be combined with --format"));
+            }
+        }
     }
 
     let mut out = Vec::with_capacity(staged.len() + 2);
@@ -95,9 +112,19 @@ pub fn preprocess_args(raw: Vec<OsString>) -> Result<Vec<OsString>, String> {
             out.push(arg);
             continue;
         }
-        if supports_md && s == "--md" {
+        if supports_format_shorthand && s == "--md" {
             out.push(OsString::from("--format"));
             out.push(OsString::from("md"));
+            continue;
+        }
+        if supports_format_shorthand && s == "--csv" {
+            out.push(OsString::from("--format"));
+            out.push(OsString::from("csv"));
+            continue;
+        }
+        if supports_format_shorthand && s == "--json" {
+            out.push(OsString::from("--format"));
+            out.push(OsString::from("json"));
             continue;
         }
         if s == "-o" {

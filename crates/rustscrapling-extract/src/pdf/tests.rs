@@ -593,3 +593,82 @@ fn pdf_that_needs_a_user_password_stays_encrypted() {
     let err = extract_pdf(&pdf, PdfExtractOptions::default()).unwrap_err();
     assert_eq!(err, PdfError::Encrypted);
 }
+
+#[test]
+fn extracts_pdf_table_with_column_alignment_and_merges_multipage_repeating_header() {
+    // Page 1: heading + 3-column table (header + 2 data rows)
+    let p1 = flate_compress(
+        b"BT /F1 12 Tf \
+          1 0 0 1 72 760 Tm (Quarterly Revenue Summary) Tj \
+          1 0 0 1 72 720 Tm (Quarter) Tj \
+          1 0 0 1 200 720 Tm (Revenue) Tj \
+          1 0 0 1 320 720 Tm (Growth) Tj \
+          1 0 0 1 72 700 Tm (2025-Q1) Tj \
+          1 0 0 1 200 700 Tm ($1,200) Tj \
+          1 0 0 1 320 700 Tm (10.5%) Tj \
+          1 0 0 1 72 680 Tm (2025-Q2) Tj \
+          1 0 0 1 200 680 Tm ($1,350) Tj \
+          1 0 0 1 320 680 Tm (12.5%) Tj \
+          ET",
+    );
+    // Page 2: repeating header + 2 continuation data rows
+    let p2 = flate_compress(
+        b"BT /F1 12 Tf \
+          1 0 0 1 72 720 Tm (Quarter) Tj \
+          1 0 0 1 200 720 Tm (Revenue) Tj \
+          1 0 0 1 320 720 Tm (Growth) Tj \
+          1 0 0 1 72 700 Tm (2025-Q3) Tj \
+          1 0 0 1 200 700 Tm ($1,500) Tj \
+          1 0 0 1 320 700 Tm (11.1%) Tj \
+          1 0 0 1 72 680 Tm (2025-Q4) Tj \
+          1 0 0 1 200 680 Tm ($1,650) Tj \
+          1 0 0 1 320 680 Tm (10.0%) Tj \
+          ET",
+    );
+
+    let pdf = build_pdf(
+        &[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                4,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ),
+            (6, stream_obj("/Filter /FlateDecode", &p1)),
+            (7, stream_obj("/Filter /FlateDecode", &p2)),
+        ],
+        "/Root 1 0 R",
+    );
+
+    let result = extract_tables_from_pdf(&pdf, PdfExtractOptions::default()).unwrap();
+    assert_eq!(
+        result.total_tables, 1,
+        "multipage table should merge into 1"
+    );
+    assert_eq!(
+        result.total_rows, 4,
+        "repeating header should not duplicate"
+    );
+
+    let table = &result.tables[0];
+    assert_eq!(table.kind, TableKind::PdfTable);
+    assert_eq!(table.heading.as_deref(), Some("Quarterly Revenue Summary"));
+    assert_eq!(table.page, Some(1));
+    assert_eq!(table.page_end, Some(2));
+    assert_eq!(table.headers, vec!["Quarter", "Revenue", "Growth"]);
+    assert_eq!(table.rows[0], vec!["2025-Q1", "$1,200", "10.5%"]);
+    assert_eq!(table.rows[3], vec!["2025-Q4", "$1,650", "10.0%"]);
+    assert_eq!(table.columns[1].inferred_type, ColumnType::Currency);
+    assert_eq!(table.columns[1].unit.as_deref(), Some("USD"));
+    assert_eq!(table.columns[2].inferred_type, ColumnType::Percent);
+}
