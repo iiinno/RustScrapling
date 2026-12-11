@@ -1286,6 +1286,7 @@ impl BrowserClient {
             remaining_until(overall_deadline),
             options.referrer.as_deref(),
             solve_waf.is_none(),
+            !options.wait.is_requested(),
         )
         .await?;
         let mut solved = false;
@@ -2252,7 +2253,7 @@ impl BrowserPage {
         navigation_timeout: Duration,
         referrer: Option<&str>,
     ) -> Result<(), BrowserError> {
-        self.navigate_with_options(url, navigation_timeout, referrer, true)
+        self.navigate_with_options(url, navigation_timeout, referrer, true, true)
             .await
     }
 
@@ -2262,6 +2263,7 @@ impl BrowserPage {
         navigation_timeout: Duration,
         referrer: Option<&str>,
         settle_after_load: bool,
+        allow_early_ready: bool,
     ) -> Result<(), BrowserError> {
         let parsed =
             url::Url::parse(url).map_err(|e| BrowserError::InvalidArgument(e.to_string()))?;
@@ -2283,7 +2285,13 @@ impl BrowserPage {
         let mut attempt = 0;
         loop {
             match self
-                .navigate_once(url, navigation_timeout, referrer, settle_after_load)
+                .navigate_once(
+                    url,
+                    navigation_timeout,
+                    referrer,
+                    settle_after_load,
+                    allow_early_ready,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -2311,6 +2319,7 @@ impl BrowserPage {
         navigation_timeout: Duration,
         referrer: Option<&str>,
         settle_after_load: bool,
+        allow_early_ready: bool,
     ) -> Result<(), BrowserError> {
         let deadline = tokio::time::Instant::now()
             .checked_add(navigation_timeout)
@@ -2347,13 +2356,18 @@ impl BrowserPage {
                 deadline,
                 prior_url.as_deref(),
                 &mut receiver,
+                allow_early_ready,
             )
             .await?
         {
             nav_ready::PendingNavOutcome::Acknowledged(value) => value,
             nav_ready::PendingNavOutcome::EarlyReady => return Ok(()),
         };
-        if let Some(error) = result.get("errorText").and_then(Value::as_str) {
+        if let Some(error) = result
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|error| !error.is_empty())
+        {
             return Err(BrowserError::Protocol(error.into()));
         }
         // `Page.loadEventFired` carries no frame or loader identity. Matching
@@ -2410,12 +2424,17 @@ impl BrowserPage {
                         let probe_budget = deadline
                             .saturating_duration_since(now)
                             .min(nav_ready::PENDING_NAV_PROBE_TIMEOUT);
+                        let stable_loading_probes = if allow_early_ready {
+                            nav_ready::STABLE_LOADING_PROBES
+                        } else {
+                            0
+                        };
                         let readiness = match self.probe_post_commit_readiness(probe_budget).await {
                             Some(Ok(probe)) => tracker.observe_post_commit(
                                 &probe,
                                 url,
                                 prior_url.as_deref(),
-                                nav_ready::STABLE_LOADING_PROBES,
+                                stable_loading_probes,
                             ),
                             Some(Err(state)) => tracker.observe_ready_state_only(Some(&state)),
                             None => {
