@@ -35,6 +35,7 @@ use rustscrapling_adaptive::{
 };
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::libxml_backend::{parse_html as parse_libxml, CompatOptions};
+use rustscrapling_dom::serialize::outer_html;
 use rustscrapling_dom::{Dom, NodeId};
 use rustscrapling_select::css::css;
 use rustscrapling_select::generate::{
@@ -454,6 +455,15 @@ enum Command {
         /// Optional JSONL audit log file path for recording adaptive relocation decisions.
         #[arg(long)]
         audit_log: Option<std::path::PathBuf>,
+        /// Omit outer HTML (`html` field) from matched elements in JSON/NDJSON output.
+        #[arg(long)]
+        no_html: bool,
+        /// Maximum characters kept for each matched element's `text` (0 = unlimited).
+        #[arg(long, default_value_t = DEFAULT_SELECT_TEXT_MAX_CHARS)]
+        text_max_chars: usize,
+        /// Maximum characters kept for each matched element's `html` (0 = unlimited).
+        #[arg(long, default_value_t = DEFAULT_SELECT_HTML_MAX_CHARS)]
+        html_max_chars: usize,
     },
     /// Find elements similar to the one matched by --css/--xpath.
     Similar {
@@ -656,10 +666,82 @@ fn load_dom(target: &str, parser: &str) -> Result<Dom, String> {
     }
 }
 
+const DEFAULT_SELECT_TEXT_MAX_CHARS: usize = 500;
+const DEFAULT_SELECT_HTML_MAX_CHARS: usize = 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectElementMatch {
+    path: String,
+    text: String,
+    text_truncated: bool,
+    html: Option<String>,
+    html_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SelectRenderOptions {
+    include_html: bool,
+    text_max_chars: usize,
+    html_max_chars: usize,
+}
+
 #[derive(Clone)]
 enum ResultItem {
     Element(String),
+    SelectElement(SelectElementMatch),
     Text(String),
+}
+
+fn normalize_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (s.to_owned(), false);
+    }
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    let truncated = chars.next().is_some();
+    (prefix, truncated)
+}
+
+fn build_select_element(dom: &Dom, id: NodeId, opts: SelectRenderOptions) -> SelectElementMatch {
+    let path = dom.element_path(id);
+    let normalized_text = normalize_whitespace(&dom.text_content(id));
+    let (text, text_truncated) = truncate_chars(&normalized_text, opts.text_max_chars);
+    let (html, html_truncated) = if opts.include_html {
+        let raw_html = outer_html(dom, id);
+        let (h, trunc) = truncate_chars(&raw_html, opts.html_max_chars);
+        (Some(h), trunc)
+    } else {
+        (None, false)
+    };
+    SelectElementMatch {
+        path,
+        text,
+        text_truncated,
+        html,
+        html_truncated,
+    }
+}
+
+fn select_element_json(m: &SelectElementMatch, include_schema_version: bool) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    if include_schema_version {
+        obj.insert("schema_version".to_owned(), json!(1));
+    }
+    obj.insert("kind".to_owned(), json!("element"));
+    obj.insert("path".to_owned(), json!(m.path));
+    obj.insert("text".to_owned(), json!(m.text));
+    obj.insert(
+        "truncated".to_owned(),
+        json!(m.text_truncated || m.html_truncated),
+    );
+    if let Some(html) = &m.html {
+        obj.insert("html".to_owned(), json!(html));
+    }
+    serde_json::Value::Object(obj)
 }
 
 fn escape_html(s: &str) -> String {
@@ -684,6 +766,7 @@ fn render_items(
             "truncated": truncated,
             "results": items.iter().map(|item| match item {
                 ResultItem::Element(path) => json!({"kind": "element", "path": path}),
+                ResultItem::SelectElement(m) => select_element_json(m, false),
                 ResultItem::Text(value) => json!({"kind": "text", "value": value}),
             }).collect::<Vec<_>>(),
         })
@@ -694,6 +777,7 @@ fn render_items(
                 ResultItem::Element(path) => {
                     json!({"schema_version": 1, "kind": "element", "path": path}).to_string()
                 }
+                ResultItem::SelectElement(m) => select_element_json(m, true).to_string(),
                 ResultItem::Text(value) => {
                     json!({"schema_version": 1, "kind": "text", "value": value}).to_string()
                 }
@@ -703,7 +787,16 @@ fn render_items(
         OutputFormat::Text => items
             .iter()
             .map(|item| match item {
-                ResultItem::Element(path) | ResultItem::Text(path) => path.as_str(),
+                ResultItem::Element(path) | ResultItem::Text(path) => path.clone(),
+                ResultItem::SelectElement(m) => {
+                    if m.text.is_empty() {
+                        m.path.clone()
+                    } else if m.text_truncated {
+                        format!("{}\t{}... [truncated]", m.path, m.text)
+                    } else {
+                        format!("{}\t{}", m.path, m.text)
+                    }
+                }
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -711,6 +804,16 @@ fn render_items(
             .iter()
             .map(|item| match item {
                 ResultItem::Element(path) => format!("- `{}`", path.replace('`', "\\`")),
+                ResultItem::SelectElement(m) => {
+                    let escaped_path = m.path.replace('`', "\\`");
+                    if m.text.is_empty() {
+                        format!("- `{escaped_path}`")
+                    } else if m.text_truncated {
+                        format!("- `{escaped_path}`: {}... [truncated]", m.text)
+                    } else {
+                        format!("- `{escaped_path}`: {}", m.text)
+                    }
+                }
                 ResultItem::Text(value) => format!("- {}", value),
             })
             .collect::<Vec<_>>()
@@ -718,12 +821,26 @@ fn render_items(
         OutputFormat::Html => {
             let mut html = String::from("<ul>");
             for item in items {
-                let value = match item {
-                    ResultItem::Element(path) | ResultItem::Text(path) => path,
-                };
-                html.push_str("<li>");
-                html.push_str(&escape_html(value));
-                html.push_str("</li>");
+                match item {
+                    ResultItem::Element(value) | ResultItem::Text(value) => {
+                        html.push_str("<li>");
+                        html.push_str(&escape_html(value));
+                        html.push_str("</li>");
+                    }
+                    ResultItem::SelectElement(m) => {
+                        html.push_str("<li><code>");
+                        html.push_str(&escape_html(&m.path));
+                        html.push_str("</code>");
+                        if !m.text.is_empty() {
+                            html.push_str(": ");
+                            html.push_str(&escape_html(&m.text));
+                            if m.text_truncated {
+                                html.push_str("... [truncated]");
+                            }
+                        }
+                        html.push_str("</li>");
+                    }
+                }
             }
             html.push_str("</ul>");
             html
@@ -732,20 +849,13 @@ fn render_items(
     format!("{out}\n")
 }
 
-fn output_results(
+fn output_items(
     command: &str,
     parser: &str,
-    dom: &Dom,
-    ids: &[NodeId],
-    texts: &[String],
+    items: &[ResultItem],
     opts: &OutputOptions,
 ) -> Result<(), String> {
-    let items: Vec<ResultItem> = ids
-        .iter()
-        .map(|&id| ResultItem::Element(dom.element_path(id)))
-        .chain(texts.iter().cloned().map(ResultItem::Text))
-        .collect();
-    let full = render_items(command, parser, &items, false, opts.format);
+    let full = render_items(command, parser, items, false, opts.format);
     if let Some(file) = &opts.out {
         std::fs::write(file, &full).map_err(|e| format!("writing {}: {e}", file.display()))?;
         println!(
@@ -792,6 +902,38 @@ fn output_results(
     };
     print!("{content}");
     Ok(())
+}
+
+fn output_results(
+    command: &str,
+    parser: &str,
+    dom: &Dom,
+    ids: &[NodeId],
+    texts: &[String],
+    opts: &OutputOptions,
+) -> Result<(), String> {
+    let items: Vec<ResultItem> = ids
+        .iter()
+        .map(|&id| ResultItem::Element(dom.element_path(id)))
+        .chain(texts.iter().cloned().map(ResultItem::Text))
+        .collect();
+    output_items(command, parser, &items, opts)
+}
+
+fn output_select_results(
+    parser: &str,
+    dom: &Dom,
+    ids: &[NodeId],
+    texts: &[String],
+    opts: &OutputOptions,
+    select_opts: SelectRenderOptions,
+) -> Result<(), String> {
+    let items: Vec<ResultItem> = ids
+        .iter()
+        .map(|&id| ResultItem::SelectElement(build_select_element(dom, id, select_opts)))
+        .chain(texts.iter().cloned().map(ResultItem::Text))
+        .collect();
+    output_items("select", parser, &items, opts)
 }
 
 fn element_ids(selections: Vec<Selection>) -> Vec<NodeId> {
@@ -1228,6 +1370,9 @@ fn run() -> Result<(), String> {
             url,
             min_confidence,
             audit_log,
+            no_html,
+            text_max_chars,
+            html_max_chars,
         } => {
             let parser = if compat { "compat" } else { parser.as_str() };
             let dom = load_dom(&target, parser)?;
@@ -1340,7 +1485,18 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            output_results("select", parser, &dom, &results, &texts, &output)?;
+            output_select_results(
+                parser,
+                &dom,
+                &results,
+                &texts,
+                &output,
+                SelectRenderOptions {
+                    include_html: !no_html,
+                    text_max_chars,
+                    html_max_chars,
+                },
+            )?;
             Ok(())
         }
         Command::Similar {
@@ -1487,5 +1643,124 @@ fn main() -> ExitCode {
             eprintln!("{rendered}");
             exit_code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_chars_handles_boundaries_utf8_and_zero_limit() {
+        assert_eq!(truncate_chars("hello", 5), ("hello".to_owned(), false));
+        assert_eq!(truncate_chars("hello!", 5), ("hello".to_owned(), true));
+        assert_eq!(
+            truncate_chars("日本語テスト", 3),
+            ("日本語".to_owned(), true)
+        );
+        assert_eq!(truncate_chars("日本語", 3), ("日本語".to_owned(), false));
+        assert_eq!(
+            truncate_chars("日本語テスト", 0),
+            ("日本語テスト".to_owned(), false)
+        );
+    }
+
+    #[test]
+    fn normalize_whitespace_collapses_newlines_and_tabs() {
+        assert_eq!(
+            normalize_whitespace("  Hello\n\t  world \n "),
+            "Hello world"
+        );
+        assert_eq!(normalize_whitespace("   \n\t  "), "");
+    }
+
+    #[test]
+    fn build_select_element_populates_path_text_html_and_truncation() {
+        let html = "<html><body><main><h1 class=\"title\">  Hello\n  世界  </h1><p>abcdefghij</p></main></body></html>";
+        let dom = parse_html5(html, &Html5Options::default()).unwrap();
+        let root = dom.document_element().unwrap();
+        let h1 = element_ids(css(&dom, root, "h1").unwrap())[0];
+        let p = element_ids(css(&dom, root, "p").unwrap())[0];
+
+        let full = build_select_element(
+            &dom,
+            h1,
+            SelectRenderOptions {
+                include_html: true,
+                text_max_chars: 500,
+                html_max_chars: 1000,
+            },
+        );
+        assert_eq!(full.path, "/html/body/main/h1");
+        assert_eq!(full.text, "Hello 世界");
+        assert!(!full.text_truncated);
+        assert_eq!(
+            full.html.as_deref(),
+            Some("<h1 class=\"title\">  Hello\n  世界  </h1>")
+        );
+        assert!(!full.html_truncated);
+
+        let no_html_truncated = build_select_element(
+            &dom,
+            p,
+            SelectRenderOptions {
+                include_html: false,
+                text_max_chars: 4,
+                html_max_chars: 1000,
+            },
+        );
+        assert_eq!(no_html_truncated.path, "/html/body/main/p");
+        assert_eq!(no_html_truncated.text, "abcd");
+        assert!(no_html_truncated.text_truncated);
+        assert!(no_html_truncated.html.is_none());
+        assert!(!no_html_truncated.html_truncated);
+    }
+
+    #[test]
+    fn render_items_formats_select_element_for_json_ndjson_text_md_and_html() {
+        let item = ResultItem::SelectElement(SelectElementMatch {
+            path: "/html/body/p".to_owned(),
+            text: "abcd".to_owned(),
+            text_truncated: true,
+            html: Some("<p>abcdefgh</p>".to_owned()),
+            html_truncated: false,
+        });
+
+        let items = std::slice::from_ref(&item);
+        let json_out: serde_json::Value = serde_json::from_str(&render_items(
+            "select",
+            "html5",
+            items,
+            false,
+            OutputFormat::Json,
+        ))
+        .unwrap();
+        assert_eq!(json_out["results"][0]["kind"], "element");
+        assert_eq!(json_out["results"][0]["path"], "/html/body/p");
+        assert_eq!(json_out["results"][0]["text"], "abcd");
+        assert_eq!(json_out["results"][0]["truncated"], true);
+        assert_eq!(json_out["results"][0]["html"], "<p>abcdefgh</p>");
+
+        let ndjson_out: serde_json::Value = serde_json::from_str(
+            render_items("select", "html5", items, false, OutputFormat::Ndjson).trim(),
+        )
+        .unwrap();
+        assert_eq!(ndjson_out["schema_version"], 1);
+        assert_eq!(ndjson_out["path"], "/html/body/p");
+        assert_eq!(ndjson_out["text"], "abcd");
+        assert_eq!(ndjson_out["truncated"], true);
+        assert_eq!(ndjson_out["html"], "<p>abcdefgh</p>");
+
+        let text_out = render_items("select", "html5", items, false, OutputFormat::Text);
+        assert_eq!(text_out, "/html/body/p\tabcd... [truncated]\n");
+
+        let md_out = render_items("select", "html5", items, false, OutputFormat::Md);
+        assert_eq!(md_out, "- `/html/body/p`: abcd... [truncated]\n");
+
+        let html_out = render_items("select", "html5", items, false, OutputFormat::Html);
+        assert_eq!(
+            html_out,
+            "<ul><li><code>/html/body/p</code>: abcd... [truncated]</li></ul>\n"
+        );
     }
 }

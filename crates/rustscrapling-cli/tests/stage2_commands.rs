@@ -27,7 +27,7 @@ fn paths(output: &Output) -> Vec<String> {
     String::from_utf8(output.stdout.clone())
         .unwrap()
         .lines()
-        .map(ToOwned::to_owned)
+        .map(|line| line.split('\t').next().unwrap_or(line).to_owned())
         .collect()
 }
 
