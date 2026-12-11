@@ -147,6 +147,12 @@ pub struct RequestOptions {
     /// Path to the encrypted Auth Vault file (overrides RUSTSCRAPLING_VAULT_PATH).
     #[arg(long = "vault", value_name = "PATH")]
     pub vault_path: Option<PathBuf>,
+    /// Disable automatic Ladder Rung 0 Distilled API replay even when a stored playbook matches.
+    #[arg(long)]
+    pub no_distill: bool,
+    /// Override the Auto-API Distiller playbook store directory (default: RUSTSCRAPLING_DISTILL_DIR).
+    #[arg(long, value_name = "DIR")]
+    pub distill_dir: Option<PathBuf>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
@@ -278,6 +284,23 @@ fn resolve_mirror_router(
         )));
     }
     Ok(None)
+}
+
+fn resolve_distill_store(
+    options: &RequestOptions,
+) -> Option<std::sync::Arc<rustscrapling_fetch::DistillStore>> {
+    if options.no_distill {
+        return None;
+    }
+    let store = match &options.distill_dir {
+        Some(dir) => rustscrapling_fetch::DistillStore::new(dir.clone()),
+        None => rustscrapling_fetch::DistillStore::open_default(),
+    };
+    if options.distill_dir.is_some() || store.dir().exists() {
+        Some(std::sync::Arc::new(store))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn archive_header_line(document: &Value) -> Option<String> {
@@ -610,6 +633,8 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.locale.is_none()
         && options.accept_language.is_none()
         && options.geoip_db.is_none()
+        && !options.no_distill
+        && options.distill_dir.is_none()
         && options.persona.is_none()
         && !options.llms_txt
         && !options.archive_fallback
@@ -773,6 +798,7 @@ fn execute_request_inner(
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
     let total = Duration::from_secs(options.timeout);
     let mirror_router = resolve_mirror_router(options)?;
+    let distill_store = resolve_distill_store(options);
     type HttpExecOutcome = (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
@@ -862,7 +888,10 @@ fn execute_request_inner(
                 if lb.is_some()
                     || rate_limiter.is_some()
                     || (method == "GET"
-                        && (options.archive_fallback || options.warmup || mirror_router.is_some()))
+                        && (options.archive_fallback
+                            || options.warmup
+                            || mirror_router.is_some()
+                            || distill_store.is_some()))
                 {
                     let policy = FetchPolicy {
                         timeout: Some(total),
@@ -875,6 +904,9 @@ fn execute_request_inner(
                         Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
                     if let Some(router) = &mirror_router {
                         fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
+                    }
+                    if let Some(store) = &distill_store {
+                        fetcher = fetcher.with_distill_store(std::sync::Arc::clone(store));
                     }
                     if let Some(lb_runtime) = &lb {
                         fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
@@ -1258,9 +1290,13 @@ fn execute_tier_inner(
                     Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
             }
             let mirror_router = resolve_mirror_router(options)?;
+            let distill_store = resolve_distill_store(options);
             let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
             if let Some(router) = &mirror_router {
                 fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
+            }
+            if let Some(store) = &distill_store {
+                fetcher = fetcher.with_distill_store(std::sync::Arc::clone(store));
             }
             if let Some(lb_runtime) = &lb {
                 fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));

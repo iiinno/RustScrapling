@@ -36,6 +36,15 @@ impl Fetcher {
                 return Ok(resp);
             }
         }
+        // Rung 0: Distilled API promotion (#287). Replays a previously distilled
+        // backing JSON API over pure HTTP/2 before touching Rung 1/2, falling
+        // back to the normal ladder on auth failure, schema drift, or empty data.
+        if let Some(mut resp) = self.try_distilled_rung0(&request).await {
+            if resp.fingerprint.is_none() {
+                resp.fingerprint = Some(fingerprint.metadata());
+            }
+            return Ok(resp);
+        }
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
         // Learned-first alternate shortcut: when a host has a proven alternate,
         // try it directly before spending time on the primary URL (Issue #132).
@@ -147,6 +156,12 @@ impl Fetcher {
                 }
                 return Ok(resp);
             }
+        }
+        if let Some(mut resp) = self.try_distilled_rung0(&request).await {
+            if resp.fingerprint.is_none() {
+                resp.fingerprint = Some(fingerprint.metadata());
+            }
+            return Ok(resp);
         }
         let _ = self.apply_limitbreak_playbook(&host, &mut request);
         let mut tried_alternate: Option<String> = None;
@@ -913,5 +928,45 @@ impl Fetcher {
             attach_warnings(&mut response);
         }
         Ok(response)
+    }
+
+    /// Rung 0: Attempt to serve the request directly from a distilled JSON API
+    /// playbook over pure HTTP/2 without launching a browser (#287).
+    /// On failure (401/403, schema drift, empty body, transport error), records
+    /// the failure in [`DistillStore`] and returns `None` so the caller falls
+    /// back seamlessly to the standard acquisition ladder.
+    async fn try_distilled_rung0(&self, request: &HttpRequest) -> Option<FetchResponse> {
+        if request.method != "GET" || request.body.is_some() {
+            return None;
+        }
+        let store = self.distill_store.as_ref()?;
+        let playbook = store.find_active_for_url(&request.url)?;
+        let budget = self.overall_budget();
+        match tokio::time::timeout(
+            budget,
+            crate::distill::execute_distilled_playbook_with_clearances(
+                &self.http,
+                &self.rate_limiter,
+                Some(&self.clearances),
+                &playbook,
+                &request.url,
+                &request.headers,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(replay)) => {
+                let _ = store.record_success(&playbook.id);
+                Some(replay.response)
+            }
+            Ok(Err(err)) => {
+                let _ = store.record_failure(&playbook.id, &err.to_string());
+                None
+            }
+            Err(_) => {
+                let _ = store.record_failure(&playbook.id, "distilled Rung 0 timed out");
+                None
+            }
+        }
     }
 }
