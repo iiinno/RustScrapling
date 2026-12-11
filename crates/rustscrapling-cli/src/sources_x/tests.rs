@@ -390,6 +390,7 @@ fn test_cfg(fx_base: &str, syn_url: &str, nitter: Vec<String>) -> XConfig {
         fx_base_url: fx_base.to_owned(),
         syndication_url: syn_url.to_owned(),
         nitter_instances: nitter,
+        nitter_explicit: false,
         cache_path: std::env::temp_dir().join(format!("rscr-unit-x-{nanos}.json")),
         timeout: Duration::from_secs(5),
         direct: true,
@@ -540,6 +541,11 @@ fn search_embedded_extraction_parallel_hydration_filters_and_sorting() {
         sort: XSearchSort::Likes,
         min_likes: Some(50),
         since: Some("2026-12-01"),
+        until: None,
+        from: None,
+        lang: None,
+        exclude: &[],
+        broad: false,
     };
     let res = rt
         .block_on(run_search(&cfg, "Rust", &opts))
@@ -561,6 +567,11 @@ fn search_embedded_extraction_parallel_hydration_filters_and_sorting() {
         sort: XSearchSort::Views,
         min_likes: None,
         since: None,
+        until: None,
+        from: None,
+        lang: None,
+        exclude: &[],
+        broad: false,
     };
     let res_views = rt
         .block_on(run_search(&cfg, "Rust", &opts_views))
@@ -633,4 +644,112 @@ fn read_falls_back_to_fxembed_v1_and_profile_allow_empty_returns_metadata() {
     assert_eq!(prof_res["profile"]["handle"], "metaonly");
     assert_eq!(prof_res["profile"]["followers"], 42);
     assert_eq!(prof_res["post_count"], 0);
+}
+
+#[test]
+fn broad_queries_deduplicate_and_filters_from_exclude_lang_until_work() {
+    let legs = build_broad_local_queries("Rust async", true, None, &["spam".to_owned()]);
+    assert_eq!(legs.len(), 5);
+    assert!(legs[0].contains("site:x.com \"status\" Rust async -spam"));
+    assert!(legs.iter().any(|l| l.contains("site:twitter.com")));
+
+    let fx = mock_http::LocalMock::spawn(|path| {
+        match path {
+        "/2/status/9201" => (
+            200,
+            r#"{"status":{"id":"9201","text":"Rust 1.91 compiler speedup","created_at":"2026-12-05T10:00:00Z","author":{"screen_name":"alice","name":"Alice"},"likes":80,"lang":"en"}}"#.to_owned(),
+        ),
+        "/2/status/9202" => (
+            200,
+            r#"{"status":{"id":"9202","text":"Rust spam promo link","created_at":"2026-12-06T10:00:00Z","author":{"screen_name":"alice","name":"Alice"},"likes":120,"lang":"en"}}"#.to_owned(),
+        ),
+        "/2/status/9203" => (
+            200,
+            r#"{"status":{"id":"9203","text":"Rust日本語解説","created_at":"2026-12-09T10:00:00Z","author":{"screen_name":"bob","name":"Bob"},"likes":60,"lang":"ja"}}"#.to_owned(),
+        ),
+        _ => (404, "{}".to_owned()),
+    }
+    });
+    let local = mock_http::LocalMock::spawn(|_path| {
+        (
+            200,
+            r#"{"results":[
+                {"url":"https://x.com/alice/status/9201","title":"Alice","content":"Rust"},
+                {"url":"https://x.com/alice/status/9202","title":"Alice","content":"Rust"},
+                {"url":"https://x.com/bob/status/9203","title":"Bob","content":"Rust"}
+            ]}"#
+            .to_owned(),
+        )
+    });
+
+    let cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let ex = vec!["spam".to_owned()];
+    let opts = XSearchOptions {
+        limit: 10,
+        provider_url: Some(&local.base_url),
+        no_local_search: false,
+        no_decompose: true,
+        no_hydrate: false,
+        posts_only: true,
+        sort: XSearchSort::Likes,
+        min_likes: None,
+        since: Some("2026-12-01"),
+        until: Some("2026-12-07"),
+        from: Some("@alice"),
+        lang: Some("en"),
+        exclude: &ex,
+        broad: true,
+    };
+    let res = rt
+        .block_on(run_search(&cfg, "Rust", &opts))
+        .expect("filtered broad search should succeed");
+    assert_eq!(res["broad_mode"], true);
+    assert_eq!(res["result_count"], 1);
+    assert_eq!(res["unique_authors"], 1);
+    assert_eq!(res["top_likes"], 80);
+    assert_eq!(res["results"][0]["id"], "9201");
+}
+
+#[test]
+fn trends_endpoint_and_fast_v2_thread_unroll_work() {
+    let fx = mock_http::LocalMock::spawn(|path| {
+        match path {
+        "/2/trends" => (
+            200,
+            r##"{"code":200,"timeline_type":"trending","trends":[{"name":"#RustLang","context":"Technology","tweet_count":12400},{"name":"AI Agents","context":"Tech"}]}"##.to_owned(),
+        ),
+        "/2/status/502" => (
+            200,
+            r#"{"status":{"id":"502","text":"Second post","created_at":"2026-12-11T02:00:00Z","author":{"screen_name":"op"}}}"#.to_owned(),
+        ),
+        "/2/thread/502" => (
+            200,
+            r#"{"code":200,"thread":[
+                {"id":"501","text":"First post","created_at":"2026-12-11T01:00:00Z","author":{"screen_name":"op"}},
+                {"id":"502","text":"Second post","created_at":"2026-12-11T02:00:00Z","author":{"screen_name":"op"}}
+            ]}"#.to_owned(),
+        ),
+        _ => (404, "{}".to_owned()),
+    }
+    });
+
+    let cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let tr = rt
+        .block_on(run_trends(&cfg, 10))
+        .expect("trends should succeed");
+    assert_eq!(tr["command"], "x.trends");
+    assert_eq!(tr["trend_count"], 2);
+    assert_eq!(tr["trends"][0]["name"], "#RustLang");
+    assert_eq!(tr["trends"][0]["tweet_count"], 12400);
+
+    let unrolled = rt
+        .block_on(run_read(&cfg, "502", true, 10))
+        .expect("fast /2/thread unroll should succeed");
+    assert_eq!(unrolled["thread_count"], 2);
+    assert_eq!(unrolled["thread"][0]["id"], "501");
+    assert_eq!(unrolled["thread"][1]["id"], "502");
 }

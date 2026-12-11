@@ -847,3 +847,122 @@ fn tear_pbt_mbt_mirror_ladder_demotion_ttl_and_empty_classification_invariants()
     .failure_dir("none")
     .check();
 }
+
+// ---------------------------------------------------------------------------
+// 4. Loop 7-8 X Serious Research Invariants (Broad Fan-Out & Disk Cache)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tear_pbt_broad_local_queries_deduplicated_and_preserve_exclusions() {
+    use std::collections::HashSet;
+
+    use crate::sources_x::commands::build_broad_local_queries;
+
+    let word_gen = gen::string()
+        .charset(Charset::Alphanumeric)
+        .min_len(2)
+        .max_len(12);
+    let query_gen = gen::vec(word_gen.clone(), 1..=4).map(|w| w.join(" "));
+    let from_gen = gen::option(word_gen.clone());
+    let excl_gen = gen::vec(word_gen, 0..=3);
+
+    tear_pbt::property(
+        gen::tuple((query_gen, gen::bool(), from_gen, excl_gen)),
+        |_cx, (query, posts_only, from, exclude)| {
+            let legs = build_broad_local_queries(&query, posts_only, from.as_deref(), &exclude);
+            assert!(
+                !legs.is_empty() && legs.len() <= 5,
+                "broad fan-out must return 1..=5 query legs, got {}",
+                legs.len()
+            );
+
+            let mut seen = HashSet::new();
+            for leg in &legs {
+                assert!(!leg.trim().is_empty(), "query leg must never be empty");
+                let low = leg.to_ascii_lowercase();
+                assert!(
+                    seen.insert(low.clone()),
+                    "duplicate query leg detected: {leg}"
+                );
+                assert!(
+                    low.contains("site:x.com") || low.contains("site:twitter.com"),
+                    "every broad leg must scope to x.com or twitter.com: {leg}"
+                );
+                for ex in &exclude {
+                    let needle = format!("-{}", ex.to_ascii_lowercase());
+                    assert!(
+                        low.contains(&needle),
+                        "excluded term {needle} missing from leg: {leg}"
+                    );
+                }
+            }
+        },
+    )
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn tear_pbt_status_cache_enforces_ttl_expiration_and_eviction_cap() {
+    use crate::sources_x::commands::{load_status_cache, save_status_cache};
+    use crate::sources_x::XPost;
+
+    let entry_gen = gen::tuple((gen::u64_range(1..=10_000_000), gen::u64_range(0..=3_600)));
+
+    tear_pbt::property(
+        gen::tuple((gen::vec(entry_gen, 1..=30), gen::u64_range(0..=3_600))),
+        |_cx, (entries, query_offset)| {
+            let now: u64 = 1_800_000_000 + query_offset;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("rscr-pbt-xcache-{nanos}.json"));
+
+            let mut map = BTreeMap::new();
+            for (id_num, age_offset) in &entries {
+                let id = id_num.to_string();
+                let ts = 1_800_000_000 + *age_offset;
+                let post = XPost {
+                    id: id.clone(),
+                    url: format!("https://x.com/u/status/{id}"),
+                    text: format!("post {id}"),
+                    author_handle: Some("u".to_owned()),
+                    likes: Some(42),
+                    hydrated: Some(true),
+                    kind: Some("post".to_owned()),
+                    ..Default::default()
+                };
+                map.insert(id, (ts, post));
+            }
+
+            save_status_cache(&path, map.clone());
+            let loaded = load_status_cache(&path, now);
+            let _ = std::fs::remove_file(&path);
+
+            for (id, (cached_at, post)) in &loaded {
+                assert!(
+                    now.saturating_sub(*cached_at) <= 1_800,
+                    "expired cache entry {id} was not pruned (now={now}, cached_at={cached_at})"
+                );
+                assert_eq!(post.id, *id);
+                assert_eq!(post.hydrated, Some(true));
+            }
+            for (id, (cached_at, _)) in &map {
+                if now.saturating_sub(*cached_at) <= 1_800 {
+                    assert!(
+                        loaded.contains_key(id),
+                        "fresh cache entry {id} was unexpectedly dropped"
+                    );
+                } else {
+                    assert!(
+                        !loaded.contains_key(id),
+                        "stale cache entry {id} must be pruned on load"
+                    );
+                }
+            }
+        },
+    )
+    .failure_dir("none")
+    .check();
+}

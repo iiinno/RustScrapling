@@ -32,7 +32,7 @@ pub use crate::sources_common::{
     escape_untrusted_markers, sanitize_and_wrap_untrusted, strip_control_chars,
 };
 
-mod commands;
+pub(crate) mod commands;
 mod http_and_nitter;
 mod parsers;
 mod render;
@@ -215,6 +215,28 @@ pub enum XAction {
         /// Keep only posts created on or after this date (`YYYY-MM-DD`).
         #[arg(long, value_name = "YYYY-MM-DD")]
         since: Option<String>,
+        /// Keep only posts created on or before this date (`YYYY-MM-DD`).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        until: Option<String>,
+        /// Filter posts to a specific author handle (`@handle` or `handle`).
+        #[arg(long, value_name = "HANDLE")]
+        from: Option<String>,
+        /// Filter posts by BCP-47 language code (e.g. `ja`, `en`).
+        #[arg(long, value_name = "CODE")]
+        lang: Option<String>,
+        /// Exclude posts containing these case-insensitive keywords (repeatable or comma-separated).
+        #[arg(long, value_name = "WORD", value_delimiter = ',')]
+        exclude: Vec<String>,
+        /// Broad high-volume discovery: fan out multiple parallel RustXNG query legs to gather 20-50+ unique posts.
+        #[arg(long)]
+        broad: bool,
+    },
+    /// Fetch current X trending topics via FxEmbed v2 trends API (no login required).
+    #[command(alias = "trending")]
+    Trends {
+        /// Maximum number of trending topics to return.
+        #[arg(long, alias = "count", default_value_t = 20)]
+        limit: usize,
     },
 }
 
@@ -223,6 +245,7 @@ pub(super) struct XConfig {
     pub(super) fx_base_url: String,
     pub(super) syndication_url: String,
     pub(super) nitter_instances: Vec<String>,
+    pub(super) nitter_explicit: bool,
     pub(super) cache_path: PathBuf,
     pub(super) timeout: Duration,
     pub(super) direct: bool,
@@ -474,6 +497,11 @@ pub(super) struct XSearchOptions<'a> {
     pub(super) sort: XSearchSort,
     pub(super) min_likes: Option<u64>,
     pub(super) since: Option<&'a str>,
+    pub(super) until: Option<&'a str>,
+    pub(super) from: Option<&'a str>,
+    pub(super) lang: Option<&'a str>,
+    pub(super) exclude: &'a [String],
+    pub(super) broad: bool,
 }
 
 pub(super) fn posts_to_json(posts: &[XPost]) -> Value {
@@ -614,6 +642,10 @@ pub(super) fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
         .to_owned();
     validate_base_url(&syndication_url, "syndication_url")?;
 
+    let nitter_explicit = common.nitter_instances.is_some()
+        || common.nitter_instances_file.is_some()
+        || env_non_empty("RUSTSCRAPLING_X_NITTER_INSTANCES").is_some()
+        || env_non_empty("RUSTSCRAPLING_X_NITTER_INSTANCES_FILE").is_some();
     let nitter_instances = resolve_nitter_instances(common)?;
 
     let cache_path = common
@@ -631,6 +663,7 @@ pub(super) fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
         fx_base_url,
         syndication_url,
         nitter_instances,
+        nitter_explicit,
         cache_path,
         timeout: Duration::from_secs(common.timeout),
         direct: common.direct,
@@ -790,6 +823,11 @@ pub fn run(args: XArgs) -> Result<(), String> {
                 sort,
                 min_likes,
                 since,
+                until,
+                from,
+                lang,
+                exclude,
+                broad,
             } => {
                 let opts = XSearchOptions {
                     limit: *limit,
@@ -801,9 +839,15 @@ pub fn run(args: XArgs) -> Result<(), String> {
                     sort: *sort,
                     min_likes: *min_likes,
                     since: since.as_deref(),
+                    until: until.as_deref(),
+                    from: from.as_deref(),
+                    lang: lang.as_deref(),
+                    exclude: exclude.as_slice(),
+                    broad: *broad,
                 };
                 run_search(&cfg, query, &opts).await
             }
+            XAction::Trends { limit } => commands::run_trends(&cfg, *limit).await,
         }
     })?;
 

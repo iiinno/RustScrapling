@@ -290,12 +290,14 @@ pub fn render_skill_md(compact: bool) -> String {
     let ver = env!("CARGO_PKG_VERSION");
     if compact {
         return format!(
-            "# RustScrapling (`rscr`) v{ver} — Research-First Web CLI\n\
-1. Research a topic (preferred): `rscr research \"<query>\" --provider-url <URL> --max-urls 6 --md` (searches, fetches in parallel, deduplicates, ranks passages, prints cited Markdown + extra hits; uses `$RUSTXNG_ENDPOINT`). Run 2-3 focused queries instead of manual search-JSON loops.\n\
-2. Batch drill-down (1 turn): `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (never re-fetch the same URL with `| grep`).\n\
-3. Long pages/specs: `rscr auto <URL> --query \"<2-4 terms>\" --md` or `--outline --md` -> `--section <slug1,slug2> --md`.\n\
-4. Links / Search URL: `--fields url,markdown,links --max-chars 3000`; direct RustXNG/SearXNG URL with `--md --max-chars 2000` formats as numbered Markdown links (no Python parsing).\n\
-5. Tables/X/Brain: `rscr x search|profile|read --md`; `-o FILE`; `--use-brain` & `rscr brain search`. Flags: `--md`, `--query Q`, `--max-chars N`. Schema: `rscr <cmd> --help-json`."
+            "# RustScrapling (`rscr`) v{ver} — Research-First Web & X CLI\n\
+1. Web research: `rscr research \"<q>\" --max-urls 6 --md` (uses `$RUSTXNG_ENDPOINT`; fetches & ranks cited Markdown).\n\
+2. X research (no login, auto-uses `$RUSTXNG_ENDPOINT`):\n\
+   - Bulk (20-50 posts): `rscr x search \"<q>\" --broad --posts-only --limit 25 --sort likes --md --max-chars 4000` (`--from @u`, `--since/--until YYYY-MM-DD`, `--lang ja`, `--exclude w`, `--min-likes N`).\n\
+   - Profile/thread/trends: `rscr x profile <handle> --md`; `rscr x read <url> --unroll --md`; `rscr x comments <url> --md`; `rscr x trends --md`.\n\
+3. Batch drill-down: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<terms>\" --md --max-chars 1500`.\n\
+4. Long docs: `rscr auto <URL> --query \"<terms>\" --md` or `--outline --md` -> `--section s1,s2 --md`.\n\
+5. Discipline: ALWAYS use `--md` & `--max-chars N` (`-o FILE`); NEVER pipe `| head`/`tail`/`grep`/`jq` or Python to merge/trim; never re-fetch a URL. Schema: `rscr <cmd> --help-json`."
         );
     }
 
@@ -324,6 +326,14 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 - `rscr fetch <URL> --md` (headless browser: Obscura by default, Chrome for WAF challenges)\n\
 - `rscr scrape <URL>` (Firecrawl v1 `/scrape`-compatible JSON)\n\
 - `rscr md <HTML_FILE|URL> --md` (strips invisible prompt-injection text automatically)\n\
+\n\
+## X (Twitter) Login-Free Research\n\
+- `rscr x search \"<query>\" --broad --posts-only --limit 30 --sort likes --md` (5-leg parallel RustXNG fan-out, 30-min disk hydration cache, skips dead public Nitter mirrors when `$RUSTXNG_ENDPOINT` is set; auto-enables `--broad` when `--limit > 10`)\n\
+- Filters: `--from @handle`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--lang <code>`, `--exclude <word>`, `--min-likes <N>`, `--sort relevance|recent|likes|views`\n\
+- `rscr x profile <handle> --md` (FxEmbed profile metadata + hydrated local search timeline)\n\
+- `rscr x read <url|id> --unroll --md` (fast single-call `/2/thread` unroll with cycle-safe parent-walk fallback; 4-tier fallback including `vxtwitter`)\n\
+- `rscr x comments <url|id> --count 20 --md` (cursor-paginated conversation replies)\n\
+- `rscr x trends --limit 20 --md` (current X trending topics via FxEmbed v2)\n\
 \n\
 ## Crawl, Provenance & Research\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --max-chars-per-url 1200 --md`\n\

@@ -44,6 +44,32 @@ FALLBACK_PATTERNS = [
 HELP_PATTERN = re.compile(r"(?:--help-json|--help|\s-h(?:\s|$)|\bman\s+(?:rscr|rustscrapling))")
 URL_PATTERN = re.compile(r"https?://[^\s'\"<>\\|),;\]]+")
 FETCH_SUBCOMMANDS = {"auto", "get", "fetch", "stealth", "md", "research", "crawl"}
+SHELL_PIPE_HACK_PATTERN = re.compile(r"\|\s*(?:head|tail|grep|egrep|rg|awk|sed|cut|jq|python3?)\b")
+IDIOMATIC_FLAGS = {
+    "--md",
+    "--markdown",
+    "--query",
+    "--outline",
+    "--section",
+    "--max-chars",
+    "--fields",
+    "--stdin",
+    "--posts-only",
+    "--sort",
+    "--min-likes",
+    "--unroll",
+    "--broad",
+    "--limit",
+    "--count",
+    "--from",
+    "--lang",
+    "--exclude",
+    "--since",
+    "--until",
+    "--max-urls",
+    "-o",
+    "--out",
+}
 
 
 def _normalize_audit_url(raw: str) -> str:
@@ -127,6 +153,9 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
     all_commands: list[dict[str, Any]] = []
 
     total_rscr_calls = 0
+    idiomatic_rscr_calls = 0
+    md_rscr_calls = 0
+    pipe_hack_rscr_calls = 0
     failed_cmd_count = 0
     retry_cmd_count = 0
     help_cmd_count = 0
@@ -206,10 +235,18 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
 
             invocations = _parse_rscr_invocations(cmd)
             total_rscr_calls += len(invocations)
+            has_pipe_hack = bool(SHELL_PIPE_HACK_PATTERN.search(cmd))
+            if invocations and has_pipe_hack:
+                pipe_hack_rscr_calls += 1
             has_fetch_cmd = False
             has_research_cmd = False
             for inv in invocations:
                 subcommand_counts[inv["subcommand"]] += 1
+                inv_flags = set(inv["flags"])
+                if inv_flags & IDIOMATIC_FLAGS:
+                    idiomatic_rscr_calls += 1
+                if "--md" in inv_flags or "--markdown" in inv_flags:
+                    md_rscr_calls += 1
                 if inv["subcommand"] in FETCH_SUBCOMMANDS or inv["subcommand"] == "<none>":
                     has_fetch_cmd = True
                 if inv["subcommand"] == "research":
@@ -293,6 +330,47 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
     agg_duration = round(sum(t["duration_sec"] for t in task_summaries), 3)
     agg_cost = round(sum(t["estimated_cost_usd"] for t in task_summaries), 6)
 
+    # Agent Tool-Use Mastery Score (0-100): measures how skillfully the AI uses rscr
+    pass_rate = (n_passed / n_tasks) if n_tasks else 0.0
+    pass_score = round(pass_rate * 30.0, 1)
+
+    idiomatic_ratio = (idiomatic_rscr_calls / total_rscr_calls) if total_rscr_calls else 0.0
+    md_ratio = (md_rscr_calls / total_rscr_calls) if total_rscr_calls else 0.0
+    pipe_hack_ratio = (pipe_hack_rscr_calls / total_rscr_calls) if total_rscr_calls else 0.0
+    idiomatic_rscr_score = round(
+        max(0.0, min(25.0, idiomatic_ratio * 15.0 + md_ratio * 10.0 - pipe_hack_ratio * 12.0)),
+        1,
+    )
+
+    waste_ratio = (len(wasted_turns_set) / agg_turns) if agg_turns else 0.0
+    fb_total = sum(fallback_counts.values())
+    zero_waste_score = round(
+        max(0.0, 20.0 - waste_ratio * 25.0 - fb_total * 5.0),
+        1,
+    )
+
+    dup_fetches = max(0, len(fetched_url_requests) - len(unique_fetched_urls))
+    dup_ratio = (dup_fetches / len(fetched_url_requests)) if fetched_url_requests else 0.0
+    fetch_discipline_score = round(
+        max(0.0, min(15.0, 15.0 * (1.0 - min(1.0, dup_ratio)) - len(fetch_error_events) * 1.5)),
+        1,
+    )
+
+    avg_tokens_per_task = (agg_total / n_tasks) if n_tasks else 0.0
+    # Full 10 pts at <= 15k tokens/task, linearly tapering down to 0 at >= 55k tokens/task
+    token_efficiency_score = round(
+        max(0.0, min(10.0, 10.0 * (1.0 - max(0.0, avg_tokens_per_task - 15000.0) / 40000.0))),
+        1,
+    )
+    mastery_total = round(
+        pass_score
+        + idiomatic_rscr_score
+        + zero_waste_score
+        + fetch_discipline_score
+        + token_efficiency_score,
+        1,
+    )
+
     return {
         "run_dir": str(run_dir),
         "model": records[0].get("model", "unknown"),
@@ -310,6 +388,18 @@ def analyze_run(run_dir: Path, top_n: int = 10) -> dict[str, Any]:
             "cache_hit_rate_pct": round((agg_cached / agg_prompt) * 100.0, 2) if agg_prompt else 0.0,
             "total_duration_sec": agg_duration,
             "estimated_cost_usd": agg_cost,
+            "mastery_score": mastery_total,
+        },
+        "agent_mastery": {
+            "total_score": mastery_total,
+            "pass_score_30": pass_score,
+            "idiomatic_rscr_score_25": idiomatic_rscr_score,
+            "zero_waste_score_20": zero_waste_score,
+            "fetch_discipline_score_15": fetch_discipline_score,
+            "token_efficiency_score_10": token_efficiency_score,
+            "idiomatic_flag_rate_pct": round(idiomatic_ratio * 100.0, 1),
+            "md_adoption_rate_pct": round(md_ratio * 100.0, 1),
+            "shell_pipe_hack_count": pipe_hack_rscr_calls,
         },
         "tasks": task_summaries,
         "context_bloat": context_curves,
@@ -401,6 +491,7 @@ def compare_runs(baseline_dir: Path, candidate_dir: Path, top_n: int = 10) -> di
             "duration_sec_delta": round(c_agg["total_duration_sec"] - b_agg["total_duration_sec"], 3),
             "wasted_turns_delta": cand["tool_usage"]["wasted_turns"] - base["tool_usage"]["wasted_turns"],
             "fallback_delta": cand["tool_usage"]["fallback_total"] - base["tool_usage"]["fallback_total"],
+            "mastery_score_delta": round(c_agg.get("mastery_score", 0.0) - b_agg.get("mastery_score", 0.0), 1),
         },
         "baseline": base,
         "candidate": cand,
@@ -482,6 +573,21 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             ]
         )
 
+    am = report.get("agent_mastery", {})
+    if am:
+        lines.extend(
+            [
+                "",
+                "## 5. Agent Tool-Use Mastery Score (0-100)",
+                "",
+                f"- **Mastery Score**: **{am.get('total_score', 0.0):.1f} / 100** "
+                f"(Pass `{am.get('pass_score_30', 0):.1f}/30` | Idiomatic `rscr` `{am.get('idiomatic_rscr_score_25', 0):.1f}/25` | "
+                f"Zero-Waste `{am.get('zero_waste_score_20', 0):.1f}/20` | Fetch Discipline `{am.get('fetch_discipline_score_15', 0):.1f}/15` | "
+                f"Token Efficiency `{am.get('token_efficiency_score_10', 0):.1f}/10`)",
+                f"- **Tool Hygiene**: idiomatic flags=`{am.get('idiomatic_flag_rate_pct', 0):.1f}%` | `--md` adoption=`{am.get('md_adoption_rate_pct', 0):.1f}%` | shell pipe hacks (`| head`/`grep`/`jq`/`py`)=`{am.get('shell_pipe_hack_count', 0)}`",
+            ]
+        )
+
     return "\n".join(lines) + "\n"
 
 
@@ -508,6 +614,7 @@ def render_ab_markdown(comparison: dict[str, Any]) -> str:
         "| Metric | Baseline | Candidate | Delta |",
         "| :--- | ---: | ---: | ---: |",
         f"| Pass Rate | {b_agg['pass_rate_pct']}% | {c_agg['pass_rate_pct']}% | {d['pass_rate_pp']:+.2f} pp |",
+        f"| Agent Mastery Score | {b_agg.get('mastery_score', 0.0):.1f}/100 | {c_agg.get('mastery_score', 0.0):.1f}/100 | {d.get('mastery_score_delta', 0.0):+.1f} |",
         f"| Total Tokens | {b_agg['total_tokens']:,} | {c_agg['total_tokens']:,} | {d['total_tokens_delta']:+,} ({_fmt_pct(d['total_tokens_delta_pct'])}) |",
         f"| Total Turns | {b_agg['total_turns']} | {c_agg['total_turns']} | {d['total_turns_delta']:+d} ({_fmt_pct(d['total_turns_delta_pct'])}) |",
         f"| Wasted Turns | {comparison['baseline']['tool_usage']['wasted_turns']} | {comparison['candidate']['tool_usage']['wasted_turns']} | {d['wasted_turns_delta']:+d} |",
