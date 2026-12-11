@@ -43,6 +43,7 @@ mod private_file;
 pub mod rate_limit;
 pub mod response;
 pub mod sticky_proxy;
+pub mod transport_profile;
 mod types;
 pub mod vault;
 pub mod waf;
@@ -129,6 +130,15 @@ pub use response::{
 pub use rustscrapling_http::IpFamily;
 pub use sticky_proxy::{
     ProxyClass, StickyBindingInfo, StickyProxyRouter, DEFAULT_STICKY_TTL, STICKY_PROXIES_ENV,
+};
+pub use transport_profile::{
+    audit_transport_alignment, h2_setting_name, is_grease_u16, parse_http2_client_frames,
+    parse_tls_client_hello, Http2Setting, Http2TransportProfile, Http3TransportFlags,
+    ObservedHttp2Signals, ObservedTlsSignals, ObservedTransportSignals, TlsTransportProfile,
+    TransportAuditIssue, TransportAuditReport, TransportProfile, TransportProfileError,
+    H2_SETTING_ENABLE_PUSH, H2_SETTING_HEADER_TABLE_SIZE, H2_SETTING_INITIAL_WINDOW_SIZE,
+    H2_SETTING_MAX_CONCURRENT_STREAMS, H2_SETTING_MAX_FRAME_SIZE, H2_SETTING_MAX_HEADER_LIST_SIZE,
+    H2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CLIENT_PREFACE, TRANSPORT_PROFILE_SCHEMA_VERSION,
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{
