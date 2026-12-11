@@ -1,0 +1,1027 @@
+//! `rustscrapling research` orchestration and output rendering.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use rustscrapling_extract::classify_source;
+use rustscrapling_extract::{SourceClassificationInput, WarcWriter};
+use rustscrapling_fetch::{FetchOptions, FetchTier, Fetcher};
+use rustscrapling_http::{HttpClient, HttpOptions};
+use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use super::fetch::{
+    fetch_one, format_provider_http_error, format_provider_status_error, skipped, Fetched,
+    ResearchBackend, Skipped,
+};
+use super::search_builtin::{
+    build_search_endpoint_url, parse_provider_json, search_builtin_engines, BuiltinEngineSpec,
+    BuiltinSearchError, CommandSearchProvider, SearchAttempt, SearchAttemptOutcome, SearchHit,
+    SearchMetadata, SearchProvider,
+};
+use super::url_select::{
+    canonicalize_url, deduplicate_urls, host_of_url, select_diverse_urls, select_primary_hop_urls,
+};
+use super::{
+    apply_research_preset, daemon_compatible, research_http_tier_budget, ResearchArgs,
+    ResearchFormat, ResearchTier,
+};
+
+pub fn run(mut args: ResearchArgs) -> Result<(), String> {
+    apply_research_preset(&mut args);
+    let lb = args.limitbreak.resolve()?;
+    let filters = Arc::new(crate::research_filters::ResolvedResearchFilters::resolve(
+        &args.filters,
+    )?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("creating tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        let mut brain_store = if args.use_brain {
+            let dir = crate::brain::resolve_brain_dir(args.brain_dir.as_deref());
+            Some(crate::brain::BrainStore::open_readonly(dir)?)
+        } else {
+            None
+        };
+        let brain_now = if args.use_brain {
+            crate::brain::now_unix_secs()
+        } else {
+            0
+        };
+        let mut brain_cache_hits = 0usize;
+        let mut brain_live_fetches = 0usize;
+        let mut brain_indexed = 0usize;
+
+        let effective_query = filters.build_provider_query(&args.query);
+        let mut candidate_urls = args.urls.clone();
+        let mut lang_buckets: Vec<(String, Vec<String>)> = Vec::new();
+        let provider_cmd = args
+            .provider_cmd
+            .clone()
+            .or_else(|| std::env::var("RUSTSCRAPLING_SEARCH_PROVIDER_CMD").ok());
+        let provider_url = args
+            .provider_url
+            .clone()
+            .or_else(|| std::env::var("RUSTXNG_ENDPOINT").ok())
+            .or_else(|| std::env::var("RUSTSCRAPLING_SEARCH_PROVIDER_URL").ok());
+
+        let mut search_meta = SearchMetadata {
+            engine: None,
+            attempts: Vec::new(),
+        };
+        let mut search_hits: Vec<SearchHit> = Vec::new();
+        let search_limit = args.max_urls.saturating_add(6);
+
+        let mut options = HttpOptions {
+            direct: args.direct,
+            timeout: std::time::Duration::from_secs(args.timeout),
+            ..HttpOptions::default()
+        };
+        crate::policy::guard_http(&mut options);
+        let http = HttpClient::new(options)
+            .map_err(|e| format!("initializing HTTP client: {e}"))?;
+
+        let expanded_queries = if args.expand {
+            crate::verify::expand_research_queries(&effective_query, args.language.as_deref())
+        } else {
+            Vec::new()
+        };
+
+        let mut expanded_angle_counts: Option<serde_json::Value> = None;
+        if args.expand
+            && !expanded_queries.is_empty()
+            && (provider_cmd.is_some()
+                || provider_url.is_some()
+                || candidate_urls.is_empty()
+                || args.search_engine.is_some())
+        {
+            let cfg = crate::verify::SearchConfig {
+                provider_cmd: provider_cmd.clone(),
+                provider_url: provider_url.clone(),
+                search_engine: args.search_engine,
+                categories: args.categories.clone(),
+                language: args.language.clone(),
+                direct: args.direct,
+                timeout: args.timeout,
+            };
+            let per_angle_limit = (search_limit / 2).max(4);
+            let (merged, meta) = crate::verify::run_expanded_search(
+                &cfg,
+                &http,
+                &expanded_queries,
+                per_angle_limit,
+                search_limit,
+            )
+            .await?;
+            search_meta = meta;
+            expanded_angle_counts = Some(merged.angle_counts_json());
+            candidate_urls.extend(merged.hits.iter().map(|h| h.url.clone()));
+            search_hits.extend(merged.hits);
+        } else {
+            if let Some(cmd) = &provider_cmd {
+                if filters.is_multilang() {
+                    let mut cmd_set = JoinSet::new();
+                    for (idx, lang) in filters.langs.iter().cloned().enumerate() {
+                        let cmd_tpl = cmd.replace("{lang}", &lang);
+                        let q = effective_query.clone();
+                        cmd_set.spawn_blocking(move || {
+                            let provider = CommandSearchProvider {
+                                cmd_template: cmd_tpl,
+                            };
+                            (idx, lang, provider.search(&q, search_limit))
+                        });
+                    }
+                    let mut results: Vec<(usize, String, Result<Vec<SearchHit>, String>)> =
+                        Vec::new();
+                    while let Some(joined) = cmd_set.join_next().await {
+                        match joined {
+                            Ok(item) => results.push(item),
+                            Err(e) => return Err(format!("search provider task failed: {e}")),
+                        }
+                    }
+                    results.sort_by_key(|(idx, _, _)| *idx);
+                    let mut last_err = None;
+                    for (_, lang, res) in results {
+                        match res {
+                            Ok(hits) => {
+                                search_meta.engine = Some("provider_cmd".to_string());
+                                search_meta.attempts.push(SearchAttempt {
+                                    engine: format!("provider_cmd[{lang}]"),
+                                    outcome: SearchAttemptOutcome::Ok,
+                                    status: None,
+                                    hits: hits.len(),
+                                    reason: None,
+                                });
+                                lang_buckets
+                                    .push((lang, hits.iter().map(|h| h.url.clone()).collect()));
+                                search_hits.extend(hits);
+                            }
+                            Err(e) => {
+                                search_meta.attempts.push(SearchAttempt {
+                                    engine: format!("provider_cmd[{lang}]"),
+                                    outcome: SearchAttemptOutcome::NetworkError,
+                                    status: None,
+                                    hits: 0,
+                                    reason: Some(e.clone()),
+                                });
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    if lang_buckets.is_empty() {
+                        if let Some(e) = last_err {
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let provider = CommandSearchProvider {
+                        cmd_template: cmd.clone(),
+                    };
+                    let hits = provider.search(&effective_query, search_limit)?;
+                    search_meta.engine = Some("provider_cmd".to_string());
+                    search_meta.attempts.push(SearchAttempt {
+                        engine: "provider_cmd".to_string(),
+                        outcome: SearchAttemptOutcome::Ok,
+                        status: None,
+                        hits: hits.len(),
+                        reason: None,
+                    });
+                    candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+                    search_hits.extend(hits);
+                }
+            }
+        if let Some(endpoint) = &provider_url {
+            // User-configured search providers (--provider-url / RUSTXNG_ENDPOINT /
+            // RUSTSCRAPLING_SEARCH_PROVIDER_URL) are exempt from RUSTSCRAPLING_PUBLIC_ONLY
+            // so local RustXNG/SearXNG endpoints remain usable (#315). Fetched result URLs
+            // and their redirects still go through the guarded `http` client above.
+            let provider_options = HttpOptions {
+                direct: args.direct || crate::policy::public_only(),
+                timeout: std::time::Duration::from_secs(args.timeout),
+                block_internal_destinations: false,
+                ..HttpOptions::default()
+            };
+            let provider_http = Arc::new(
+                HttpClient::new(provider_options)
+                    .map_err(|e| format!("initializing search provider HTTP client: {e}"))?,
+            );
+            if filters.is_multilang() {
+                let mut search_set = JoinSet::new();
+                for (idx, lang) in filters.langs.iter().cloned().enumerate() {
+                    let base_url = build_search_endpoint_url(
+                        endpoint,
+                        &effective_query,
+                        args.categories.as_deref(),
+                        Some(&lang),
+                    )?;
+                    let search_url = crate::research_filters::append_time_range_param(
+                        &base_url,
+                        filters.time_range,
+                    )?;
+                    let client = Arc::clone(&provider_http);
+                    search_set.spawn(async move {
+                        let resp = client
+                            .get(search_url)
+                            .await
+                            .map_err(|e| format_provider_http_error(&e))?;
+                        if !(200..300).contains(&resp.status) {
+                            return Err(format_provider_status_error(resp.status));
+                        }
+                        let raw = String::from_utf8_lossy(&resp.body);
+                        let hits = parse_provider_json(&raw, search_limit)?;
+                        Ok::<_, String>((idx, lang, resp.status, hits))
+                    });
+                }
+                let mut gathered: Vec<(usize, String, u16, Vec<SearchHit>)> = Vec::new();
+                let mut last_err: Option<String> = None;
+                while let Some(joined) = search_set.join_next().await {
+                    match joined {
+                        Ok(Ok(item)) => gathered.push(item),
+                        Ok(Err(e)) => last_err = Some(e),
+                        Err(e) => last_err = Some(format!("search task failed: {e}")),
+                    }
+                }
+                gathered.sort_by_key(|(idx, _, _, _)| *idx);
+                if gathered.is_empty() {
+                    if let Some(e) = last_err {
+                        return Err(e);
+                    }
+                }
+                for (_, lang, status, hits) in gathered {
+                    search_meta.engine = Some("provider_url".to_string());
+                    search_meta.attempts.push(SearchAttempt {
+                        engine: format!("provider_url[{lang}]"),
+                        outcome: SearchAttemptOutcome::Ok,
+                        status: Some(status),
+                        hits: hits.len(),
+                        reason: None,
+                    });
+                    lang_buckets.push((lang, hits.iter().map(|h| h.url.clone()).collect()));
+                    search_hits.extend(hits);
+                }
+            } else {
+                let base_url = build_search_endpoint_url(
+                    endpoint,
+                    &effective_query,
+                    args.categories.as_deref(),
+                    args.language.as_deref(),
+                )?;
+                let search_url = crate::research_filters::append_time_range_param(
+                    &base_url,
+                    filters.time_range,
+                )?;
+                let resp = provider_http
+                    .get(search_url)
+                    .await
+                    .map_err(|e| format_provider_http_error(&e))?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(format_provider_status_error(resp.status));
+                }
+                let raw = String::from_utf8_lossy(&resp.body);
+                let hits = parse_provider_json(&raw, search_limit)?;
+                search_meta.engine = Some("provider_url".to_string());
+                search_meta.attempts.push(SearchAttempt {
+                    engine: "provider_url".to_string(),
+                    outcome: SearchAttemptOutcome::Ok,
+                    status: Some(resp.status),
+                    hits: hits.len(),
+                    reason: None,
+                });
+                candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+                search_hits.extend(hits);
+            }
+        }
+
+        // When --use-brain is enabled without explicit URLs or external providers,
+        // query the local brain first so fresh matching entries answer offline.
+        if provider_cmd.is_none()
+            && provider_url.is_none()
+            && candidate_urls.is_empty()
+            && args.search_engine.is_none()
+        {
+            if let Some(store) = brain_store.as_mut() {
+                let res = store.search_store(
+                    &args.query,
+                    &crate::brain::BrainSearchOptions {
+                        limit: args.max_urls,
+                        domain: None,
+                        include_stale: false,
+                        now_secs: brain_now,
+                        override_ttl: args.brain_ttl,
+                    },
+                );
+                if !res.hits.is_empty() {
+                    search_meta.engine = Some("brain".to_string());
+                    candidate_urls.extend(res.hits.into_iter().map(|h| h.url));
+                }
+            }
+        }
+
+        // Priority: external providers (--provider-url / RUSTXNG_ENDPOINT / --provider-cmd)
+        // keep their exact existing behavior. Otherwise, when no explicit --url seeds are
+        // supplied (or --search-engine is explicitly requested), use built-in keyless search.
+        if provider_cmd.is_none() && provider_url.is_none() {
+            if candidate_urls.is_empty() || args.search_engine.is_some() {
+                let choice = args.search_engine.unwrap_or_default();
+                let specs = Arc::new(BuiltinEngineSpec::default_for(choice));
+                if filters.is_multilang() {
+                    let http_arc = Arc::new(http.clone());
+                    let mut builtin_set = JoinSet::new();
+                    for (idx, lang) in filters.langs.iter().cloned().enumerate() {
+                        let client = Arc::clone(&http_arc);
+                        let specs = Arc::clone(&specs);
+                        let q = effective_query.clone();
+                        builtin_set.spawn(async move {
+                            let res = search_builtin_engines(
+                                &client,
+                                &specs,
+                                &q,
+                                Some(&lang),
+                                search_limit,
+                            )
+                            .await;
+                            (idx, lang, res)
+                        });
+                    }
+                    let mut gathered = Vec::new();
+                    let mut last_err: Option<BuiltinSearchError> = None;
+                    while let Some(joined) = builtin_set.join_next().await {
+                        if let Ok((idx, lang, res)) = joined {
+                            match res {
+                                Ok(r) => gathered.push((idx, lang, r)),
+                                Err(err) => {
+                                    search_meta.attempts.extend(err.attempts.clone());
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    gathered.sort_by_key(|(idx, _, _)| *idx);
+                    if gathered.is_empty() {
+                        if let Some(err) = last_err {
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "schema_version": 1,
+                                    "event": "research_summary",
+                                    "search": search_meta.to_json(),
+                                    "urls_total": 0,
+                                    "urls_emitted": 0,
+                                    "urls_skipped": 0,
+                                })
+                            );
+                            return Err(err.to_string());
+                        }
+                    }
+                    for (_, lang, res) in gathered {
+                        if search_meta.engine.is_none() {
+                            search_meta.engine = Some(res.engine.as_str().to_string());
+                        }
+                        search_meta.attempts.extend(res.attempts);
+                        lang_buckets.push((lang, res.hits.iter().map(|h| h.url.clone()).collect()));
+                        search_hits.extend(res.hits);
+                    }
+                } else {
+                    match search_builtin_engines(
+                        &http,
+                        &specs,
+                        &effective_query,
+                        args.language.as_deref(),
+                        search_limit,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            search_meta.engine = Some(res.engine.as_str().to_string());
+                            search_meta.attempts = res.attempts;
+                            candidate_urls.extend(res.hits.iter().map(|h| h.url.clone()));
+                            search_hits.extend(res.hits);
+                        }
+                        Err(err) => {
+                            search_meta.attempts = err.attempts.clone();
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "schema_version": 1,
+                                    "event": "research_summary",
+                                    "search": search_meta.to_json(),
+                                    "urls_total": 0,
+                                    "urls_emitted": 0,
+                                    "urls_skipped": 0,
+                                })
+                            );
+                            return Err(err.to_string());
+                        }
+                    }
+                }
+            } else if search_meta.engine.is_none() {
+                search_meta.engine = Some("urls".to_string());
+            }
+        }
+        }
+
+        let mut failures: Vec<Skipped> = Vec::new();
+        if filters.has_site_filter() {
+            let mut kept_candidates = Vec::with_capacity(candidate_urls.len());
+            for u in candidate_urls {
+                match filters.check_site(&u) {
+                    Ok(()) => kept_candidates.push(u),
+                    Err(reason) => failures.push(skipped(&u, "filtered_site", reason)),
+                }
+            }
+            candidate_urls = kept_candidates;
+            for (_, bucket_urls) in &mut lang_buckets {
+                let mut kept = Vec::with_capacity(bucket_urls.len());
+                for u in bucket_urls.drain(..) {
+                    match filters.check_site(&u) {
+                        Ok(()) => kept.push(u),
+                        Err(reason) => failures.push(skipped(&u, "filtered_site", reason)),
+                    }
+                }
+                *bucket_urls = kept;
+            }
+        }
+
+        const MAX_PER_HOST: usize = 2;
+        let all_selected_urls: Vec<(String, Option<String>)> = if !lang_buckets.is_empty() {
+            let mut combined: Vec<(String, Option<String>)> =
+                deduplicate_urls(candidate_urls, args.max_urls)
+                    .into_iter()
+                    .map(|u| (u, None))
+                    .collect();
+            let remaining = args.max_urls.saturating_sub(combined.len());
+            let mut existing: HashSet<String> =
+                combined.iter().map(|(u, _)| canonicalize_url(u)).collect();
+            for (u, lang) in crate::research_filters::select_multilang_urls(
+                lang_buckets,
+                remaining,
+                MAX_PER_HOST,
+            ) {
+                if existing.insert(canonicalize_url(&u)) {
+                    combined.push((u, lang));
+                }
+            }
+            combined
+        } else if search_hits.is_empty() {
+            deduplicate_urls(candidate_urls, args.max_urls)
+                .into_iter()
+                .map(|u| (u, None))
+                .collect()
+        } else {
+            select_diverse_urls(candidate_urls, args.max_urls, MAX_PER_HOST)
+                .into_iter()
+                .map(|u| (u, None))
+                .collect()
+        };
+        let (urls, reserve_search_urls) = if args.follow_primary && args.max_urls >= 2 {
+            let hop_reserve = (args.max_urls / 3).clamp(1, 3);
+            let initial_cap = args.max_urls.saturating_sub(hop_reserve).max(1);
+            let mut initial = all_selected_urls;
+            let reserve = if initial.len() > initial_cap {
+                initial.split_off(initial_cap)
+            } else {
+                Vec::new()
+            };
+            (initial, reserve)
+        } else {
+            (all_selected_urls, Vec::new())
+        };
+        let mut fetched_url_set: HashSet<String> =
+            urls.iter().map(|(u, _)| canonicalize_url(u)).collect();
+        let mut host_counts: HashMap<String, usize> = HashMap::new();
+        for (u, _) in &urls {
+            *host_counts.entry(host_of_url(u)).or_insert(0) += 1;
+        }
+        let mut total_urls = urls.len();
+        if urls.is_empty() {
+            for skip in &failures {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "schema_version": 1,
+                        "event": "research_skipped",
+                        "url": skip.url,
+                        "error_kind": skip.kind,
+                        "message": skip.message,
+                    })
+                );
+            }
+            if !failures.is_empty() {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "schema_version": 1,
+                        "event": "research_summary",
+                        "search": search_meta.to_json(),
+                        "urls_total": 0,
+                        "urls_emitted": 0,
+                        "urls_skipped": failures.len(),
+                        "primary_hops_followed": 0,
+                    })
+                );
+                return Err(format!(
+                    "no URL matched active filters ({} skipped; see the research_skipped lines)",
+                    failures.len()
+                ));
+            }
+            return Err("no URLs from search provider or --url; specify --provider-url (or RUSTXNG_ENDPOINT), --provider-cmd, or --url".into());
+        }
+
+        let tier = match args.tier {
+            ResearchTier::Http => FetchTier::Http,
+            ResearchTier::Auto => FetchTier::Auto,
+        };
+        let daemon_client = if daemon_compatible(&args) {
+            crate::daemon::discover_compatible_client(lb.as_deref()).await?
+        } else {
+            None
+        };
+        let timeout = std::time::Duration::from_secs(args.timeout);
+        let (backend, lane) = if let Some(client) = daemon_client {
+            (Arc::new(ResearchBackend::Daemon(client)), None)
+        } else {
+            let mut fetcher = Fetcher::new(
+                http,
+                FetchOptions {
+                    timeout: Some(timeout),
+                    request_budget: Some(timeout),
+                    http_tier_timeout: Some(research_http_tier_budget(timeout)),
+                    archive_fallback: args.archive_fallback,
+                    ..FetchOptions::default()
+                },
+            );
+            if let Some(runtime) = &lb {
+                fetcher = fetcher.with_limitbreak(Arc::clone(runtime));
+            }
+            // `auto` escalates to a browser exactly like `rustscrapling auto`:
+            // Obscura first, Chrome as fallback, whichever is installed.
+            let lane = match args.tier {
+                ResearchTier::Auto => {
+                    crate::browser_adapter::BrowserLane::open(None, None, None, None, None)
+                }
+                ResearchTier::Http => None,
+            };
+            if let Some(lane) = &lane {
+                fetcher = fetcher.with_browser(lane.backend());
+            }
+            (Arc::new(ResearchBackend::Direct(Box::new(fetcher))), lane)
+        };
+        let warc = match &args.warc {
+            Some(path) => Some(Arc::new(WarcWriter::create(path)?)),
+            None => None,
+        };
+        let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
+        let query = Arc::new(args.query.clone());
+
+        let mut fetched: Vec<Fetched> = Vec::new();
+        let mut live_urls: Vec<(usize, String, Option<String>)> = Vec::new();
+        for (order, (url, lang)) in urls.into_iter().enumerate() {
+            if let Some(store) = brain_store.as_mut() {
+                if let Some(cached) = store.get_fresh_by_url(&url, brain_now, args.brain_ttl) {
+                    let doc = cached.to_provenance_document(&args.query);
+                    if !doc.blocks.is_empty() {
+                        let signal = classify_source(&SourceClassificationInput {
+                            url: &doc.source_url,
+                            title: doc.title.as_deref(),
+                            author: None,
+                            published_at: None,
+                            modified_at: None,
+                            text: &cached.body,
+                            headings: &cached.headings,
+                            outbound_link_count: 0,
+                            primary_link_count: 0,
+                            is_pdf: cached.source_kind == "pdf",
+                        });
+                        fetched.push(Fetched {
+                            order,
+                            lang,
+                            digest: cached.content_hash.clone(),
+                            doc,
+                            signal,
+                            primary_links: Vec::new(),
+                            from_brain: true,
+                        });
+                        brain_cache_hits += 1;
+                        continue;
+                    }
+                }
+            }
+            live_urls.push((order, url, lang));
+        }
+        brain_live_fetches += live_urls.len();
+
+        let mut join_set = JoinSet::new();
+        for (order, url, lang) in live_urls {
+            let backend = Arc::clone(&backend);
+            let sem = Arc::clone(&sem);
+            let query = Arc::clone(&query);
+            let warc = warc.clone();
+            let filters = Arc::clone(&filters);
+            join_set.spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
+                let (digest, doc, signal, primary_links) = fetch_one(
+                    &backend,
+                    url,
+                    tier,
+                    timeout,
+                    &query,
+                    warc.as_deref(),
+                    &filters,
+                )
+                .await?;
+                Ok::<_, Skipped>(Fetched {
+                    order,
+                    lang,
+                    digest,
+                    doc,
+                    signal,
+                    primary_links,
+                    from_brain: false,
+                })
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(item)) => fetched.push(item),
+                Ok(Err(skip)) => failures.push(skip),
+                Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
+            }
+        }
+        // Preserve the search ranking despite concurrent completion.
+        fetched.sort_by_key(|f| f.order);
+
+        let mut primary_hops_followed = 0usize;
+        if args.follow_primary {
+            for item in &fetched {
+                fetched_url_set.insert(canonicalize_url(&item.doc.source_url));
+            }
+            let remaining_budget = args.max_urls.saturating_sub(total_urls);
+            let hop_targets = select_primary_hop_urls(
+                &fetched,
+                &fetched_url_set,
+                &host_counts,
+                remaining_budget,
+                MAX_PER_HOST,
+            );
+            if !hop_targets.is_empty() {
+                let mut hop_set = JoinSet::new();
+                let base_order = total_urls;
+                for (idx, target) in hop_targets.into_iter().enumerate() {
+                    if let Err(reason) = filters.check_site(&target.url) {
+                        failures.push(skipped(&target.url, "filtered_site", reason));
+                        continue;
+                    }
+                    fetched_url_set.insert(canonicalize_url(&target.url));
+                    *host_counts.entry(host_of_url(&target.url)).or_insert(0) += 1;
+                    total_urls += 1;
+                    let backend = Arc::clone(&backend);
+                    let sem = Arc::clone(&sem);
+                    let query = Arc::clone(&query);
+                    let warc = warc.clone();
+                    let filters = Arc::clone(&filters);
+                    hop_set.spawn(async move {
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|_| skipped(&target.url, "cancelled", "fetch queue closed"))?;
+                        let (digest, mut doc, signal, _) = fetch_one(
+                            &backend,
+                            target.url,
+                            tier,
+                            timeout,
+                            &query,
+                            warc.as_deref(),
+                            &filters,
+                        )
+                        .await?;
+                        doc.apply_cited_by(target.cited_by);
+                        Ok::<_, Skipped>(Fetched {
+                            order: base_order + idx,
+                            lang: None,
+                            digest,
+                            doc,
+                            signal,
+                            primary_links: Vec::new(),
+                            from_brain: false,
+                        })
+                    });
+                }
+                while let Some(res) = hop_set.join_next().await {
+                    match res {
+                        Ok(Ok(item)) => {
+                            primary_hops_followed += 1;
+                            fetched.push(item);
+                        }
+                        Ok(Err(skip)) => failures.push(skip),
+                        Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
+                    }
+                }
+            }
+
+            // Backfill unused reserve slots with remaining search hits when fewer
+            // 1-hop primary candidates were available than reserved.
+            let leftover = args.max_urls.saturating_sub(total_urls);
+            if leftover > 0 && !reserve_search_urls.is_empty() {
+                let mut backfill_set = JoinSet::new();
+                let base_order = total_urls;
+                let mut queued = 0usize;
+                for (url, lang) in reserve_search_urls {
+                    if queued >= leftover {
+                        break;
+                    }
+                    let canon = canonicalize_url(&url);
+                    if !fetched_url_set.insert(canon) {
+                        continue;
+                    }
+                    let host = host_of_url(&url);
+                    let count = host_counts.entry(host).or_insert(0);
+                    if *count >= MAX_PER_HOST {
+                        continue;
+                    }
+                    *count += 1;
+                    let order = base_order + queued;
+                    queued += 1;
+                    total_urls += 1;
+                    let backend = Arc::clone(&backend);
+                    let sem = Arc::clone(&sem);
+                    let query = Arc::clone(&query);
+                    let warc = warc.clone();
+                    let filters = Arc::clone(&filters);
+                    backfill_set.spawn(async move {
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
+                        let (digest, doc, signal, primary_links) = fetch_one(
+                            &backend,
+                            url,
+                            tier,
+                            timeout,
+                            &query,
+                            warc.as_deref(),
+                            &filters,
+                        )
+                        .await?;
+                        Ok::<_, Skipped>(Fetched {
+                            order,
+                            lang,
+                            digest,
+                            doc,
+                            signal,
+                            primary_links,
+                            from_brain: false,
+                        })
+                    });
+                }
+                while let Some(res) = backfill_set.join_next().await {
+                    match res {
+                        Ok(Ok(item)) => fetched.push(item),
+                        Ok(Err(skip)) => failures.push(skip),
+                        Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
+                    }
+                }
+            }
+        }
+
+        if let Some(lane) = lane {
+            lane.shutdown().await;
+        }
+        if let Some(store) = brain_store.as_mut() {
+            let ttl_secs = crate::brain::resolve_default_ttl(args.brain_ttl);
+            let index_now = crate::brain::now_unix_secs();
+            for item in &fetched {
+                if !item.from_brain {
+                    let entry = crate::brain::doc_from_provenance(
+                        &item.doc,
+                        &args.query,
+                        ttl_secs,
+                        index_now,
+                    );
+                    store.upsert_doc(entry);
+                    brain_indexed += 1;
+                }
+            }
+            if brain_indexed > 0 || brain_cache_hits > 0 {
+                store.save_store()?;
+            }
+        }
+        if args.follow_primary {
+            fetched.sort_by_key(|f| {
+                (
+                    f.signal.tier.priority_rank(),
+                    f.doc.cited_by.is_none(),
+                    f.order,
+                )
+            });
+        } else {
+            fetched.sort_by_key(|f| f.order);
+        }
+
+        // Every skipped URL is reported (stderr, one JSON object per line) so
+        // a short answer is never mistaken for a complete one.
+        for skip in &failures {
+            eprintln!(
+                "{}",
+                json!({
+                    "schema_version": 1,
+                    "event": "research_skipped",
+                    "url": skip.url,
+                    "error_kind": skip.kind,
+                    "message": skip.message,
+                })
+            );
+        }
+
+        let mut remaining_by_lang: HashMap<String, usize> = HashMap::new();
+        if filters.is_multilang() {
+            for item in &fetched {
+                if let Some(lang) = &item.lang {
+                    *remaining_by_lang.entry(lang.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut seen_digests = HashSet::new();
+        let mut seen_text_fingerprints = HashSet::new();
+        let mut emitted = 0usize;
+        let mut total_emitted_chars = 0usize;
+        let mut stdout = std::io::stdout().lock();
+        use std::io::Write as _;
+        for item in fetched {
+            let lang_count_before = item
+                .lang
+                .as_ref()
+                .and_then(|l| remaining_by_lang.get(l).copied())
+                .unwrap_or(1);
+            let distinct_langs_remaining = remaining_by_lang.values().filter(|&&c| c > 0).count();
+            if let Some(lang) = &item.lang {
+                if let Some(c) = remaining_by_lang.get_mut(lang) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+            if !seen_digests.insert(item.digest) {
+                continue;
+            }
+            let text_fingerprint: String = item
+                .doc
+                .blocks
+                .iter()
+                .map(|b| b.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text_fingerprint.is_empty() && !seen_text_fingerprints.insert(text_fingerprint) {
+                continue;
+            }
+            match args.format {
+                ResearchFormat::Jsonl => {
+                    let mut payload = item.doc.to_jsonl()?;
+                    if let Some(lang) = item.lang.as_deref() {
+                        payload = crate::research_filters::annotate_jsonl_lang(&payload, lang)?;
+                    }
+                    emitted += 1;
+                    if let Err(err) = write!(stdout, "{payload}") {
+                        if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(format!("writing stdout: {err}"));
+                    }
+                }
+                ResearchFormat::Md => {
+                    let Some(per_source_cap) = crate::research_filters::balanced_per_source_cap(
+                        args.max_chars_per_url,
+                        args.max_chars,
+                        total_emitted_chars,
+                        lang_count_before,
+                        distinct_langs_remaining,
+                    ) else {
+                        break;
+                    };
+                    let mut rendered = item.doc.to_compact_markdown_capped(per_source_cap);
+                    if let Some(lang) = item.lang.as_deref() {
+                        rendered = crate::research_filters::annotate_markdown_lang(&rendered, lang);
+                    }
+                    emitted += 1;
+                    total_emitted_chars += rendered.chars().count();
+                    if let Err(err) = writeln!(stdout, "{rendered}") {
+                        if err.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(format!("writing stdout: {err}"));
+                    }
+                }
+            }
+        }
+        if args.format == ResearchFormat::Md && emitted > 0 && !search_hits.is_empty() {
+            let mut extra_seen = HashSet::new();
+            let extra_hits: Vec<&SearchHit> = search_hits
+                .iter()
+                .filter(|h| {
+                    let canon = canonicalize_url(&h.url);
+                    !fetched_url_set.contains(&canon)
+                        && filters.check_site(&h.url).is_ok()
+                        && extra_seen.insert(canon)
+                })
+                .take(5)
+                .collect();
+            if !extra_hits.is_empty() {
+                let within_cap = args
+                    .max_chars
+                    .map(|cap| total_emitted_chars + 120 < cap)
+                    .unwrap_or(true);
+                if within_cap {
+                    let _ = writeln!(stdout, "## More search hits (not fetched)");
+                    for hit in extra_hits {
+                        let title = hit.title.trim();
+                        let label = if title.is_empty() {
+                            hit.url.as_str()
+                        } else {
+                            title
+                        };
+                        if writeln!(stdout, "- [{label}]({})", hit.url).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut summary = json!({
+            "schema_version": 1,
+            "event": "research_summary",
+            "search": search_meta.to_json(),
+            "urls_total": total_urls,
+            "urls_emitted": emitted,
+            "urls_skipped": failures.len(),
+            "primary_hops_followed": primary_hops_followed,
+        });
+        if args.expand {
+            summary["expanded_queries"] = json!(expanded_queries
+                .iter()
+                .map(crate::verify::ExpandedQuery::to_json)
+                .collect::<Vec<_>>());
+            if let Some(counts) = expanded_angle_counts {
+                summary["expanded_angle_hits"] = counts;
+            }
+        }
+        if args.use_brain {
+            summary["brain"] = json!({
+                "enabled": true,
+                "cache_hits": brain_cache_hits,
+                "live_fetches": brain_live_fetches,
+                "indexed": brain_indexed,
+            });
+        }
+        eprintln!("{summary}");
+        if failures.iter().any(|f| f.kind == "warc_write_failed") {
+            return Err("the WARC archive is incomplete; see the research_skipped lines".into());
+        }
+        if emitted == 0 {
+            let message = format!(
+                "no page yielded citable text ({} skipped; see the research_skipped lines)",
+                failures.len()
+            );
+            if !failures.is_empty()
+                && failures.iter().all(|f| {
+                    matches!(
+                        f.kind.as_str(),
+                        "blocked" | "blocked_by_policy" | "source_refused"
+                    )
+                })
+            {
+                return Err(json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "blocked_by_policy",
+                        "message": message,
+                        "hint": "Every search result URL was blocked by network policy (RUSTSCRAPLING_PUBLIC_ONLY or destination guard)",
+                    }
+                })
+                .to_string());
+            }
+            if !failures.is_empty()
+                && failures
+                    .iter()
+                    .all(|f| matches!(f.kind.as_str(), "login_wall" | "login_required"))
+            {
+                return Err(json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "login_wall",
+                        "message": message,
+                        "hint": "Every search result was truncated by a login wall; authenticate with `rustscrapling auth add <domain>` or broaden the search query",
+                    }
+                })
+                .to_string());
+            }
+            return Err(message);
+        }
+        Ok(())
+    })
+}
