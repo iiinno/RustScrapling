@@ -532,6 +532,9 @@ fn run_request_with_markdown_preference(
     if options.output_controls.tables && decoded.binary.is_none() {
         inject_extracted_tables(&mut document, &body, None)?;
     }
+    if options.output_controls.charts && decoded.binary.is_none() {
+        inject_extracted_charts(&mut document, &body)?;
+    }
     emit_output(
         document,
         options,
@@ -553,6 +556,9 @@ pub(crate) fn fetch_request_document_with_rate_limiter(
     }
     if options.output_controls.tables && decoded.binary.is_none() {
         inject_extracted_tables(&mut document, &body, None)?;
+    }
+    if options.output_controls.charts && decoded.binary.is_none() {
+        inject_extracted_charts(&mut document, &body)?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
@@ -818,6 +824,9 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if options.output_controls.tables && decoded.binary.is_none() {
         inject_extracted_tables(&mut document, &body, None)?;
     }
+    if options.output_controls.charts && decoded.binary.is_none() {
+        inject_extracted_charts(&mut document, &body)?;
+    }
     emit_output(
         document,
         options,
@@ -838,6 +847,9 @@ pub(crate) fn fetch_tier_document_with_rate_limiter(
     }
     if options.output_controls.tables && decoded.binary.is_none() {
         inject_extracted_tables(&mut document, &body, None)?;
+    }
+    if options.output_controls.charts && decoded.binary.is_none() {
+        inject_extracted_charts(&mut document, &body)?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(
@@ -992,6 +1004,7 @@ fn execute_tier(
             options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
         let pre_extract = rustscrapling_browser::PreExtractOptions {
             unfold: options.unfold,
+            extract_charts: options.output_controls.charts,
             ..Default::default()
         };
         let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
@@ -1218,6 +1231,9 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
     if options.output_controls.tables {
         inject_extracted_tables(&mut document, &raw, None)?;
     }
+    if options.output_controls.charts {
+        inject_extracted_charts(&mut document, &raw)?;
+    }
     emit_output(document, options, Some(&parsed), None)
 }
 
@@ -1404,12 +1420,21 @@ fn format_document(document: &Value, format: OutputFormat) -> Result<String, Str
             .unwrap_or_default()
             .to_owned(),
         OutputFormat::Csv => {
-            let tables: Vec<rustscrapling_extract::ExtractedTable> = document
-                .get("tables")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            rustscrapling_extract::render_tables_csv(&tables)
+            if document.get("charts").is_some() {
+                let charts: Vec<rustscrapling_extract::ExtractedChart> = document
+                    .get("charts")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                rustscrapling_extract::render_charts_csv(&charts)
+            } else {
+                let tables: Vec<rustscrapling_extract::ExtractedTable> = document
+                    .get("tables")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                rustscrapling_extract::render_tables_csv(&tables)
+            }
         }
     };
     Ok(format!("{formatted}\n"))
@@ -1556,6 +1581,24 @@ fn inject_extracted_tables(
     Ok(())
 }
 
+fn inject_extracted_charts(document: &mut Value, raw_body: &[u8]) -> Result<(), String> {
+    let url_hint = document
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (html, _) = rustscrapling_http::decode_body_owned(&[], raw_body.to_vec(), url_hint);
+    let extracted = rustscrapling_extract::extract_charts_from_html(&html)
+        .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?;
+    document["chart_count"] = json!(extracted.total_charts);
+    document["total_series"] = json!(extracted.total_series);
+    document["total_points"] = json!(extracted.total_points);
+    document["charts"] = serde_json::to_value(&extracted.charts).unwrap_or_else(|_| json!([]));
+    document["raster_fallback_count"] = json!(extracted.total_raster_fallbacks);
+    document["raster_fallbacks"] =
+        serde_json::to_value(&extracted.raster_fallbacks).unwrap_or_else(|_| json!([]));
+    Ok(())
+}
+
 pub(crate) fn emit_output(
     mut document: Value,
     options: &RequestOptions,
@@ -1684,6 +1727,11 @@ pub(crate) fn emit_output(
                             doc.get("tables")
                                 .map(|v| v.to_string().chars().count())
                                 .unwrap_or(0),
+                        )
+                        .max(
+                            doc.get("charts")
+                                .map(|v| v.to_string().chars().count())
+                                .unwrap_or(0),
                         );
                     while low < high {
                         let mid = low + (high - low).div_ceil(2);
@@ -1766,6 +1814,8 @@ fn shrink_contents(document: &mut Value, contents: &[String], limit: usize) {
     truncate_json_array(document, "outline", limit);
     truncate_json_array(document, "links", limit);
     truncate_json_array(document, "tables", limit);
+    truncate_json_array(document, "charts", limit);
+    truncate_json_array(document, "raster_fallbacks", limit);
 }
 
 fn truncate_json_array(document: &mut Value, key: &str, limit: usize) {
