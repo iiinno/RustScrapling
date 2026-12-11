@@ -966,6 +966,79 @@ async fn fetch_one(
     Ok((digest, doc))
 }
 
+fn format_provider_http_error(err: &rustscrapling_http::HttpError) -> String {
+    use rustscrapling_http::ErrorKind;
+
+    let (kind, hint) = match err.kind {
+        ErrorKind::ConnectionRefused | ErrorKind::Transport => (
+            "transport",
+            "Search provider connection failed; verify RUSTXNG_ENDPOINT / --provider-url is running and reachable, then retry",
+        ),
+        ErrorKind::Timeout => (
+            "timeout",
+            "Search provider timed out; check provider status or increase --timeout and retry",
+        ),
+        ErrorKind::Dns => (
+            "dns",
+            "Could not resolve search provider host; check RUSTXNG_ENDPOINT / --provider-url and DNS",
+        ),
+        ErrorKind::ConnectionReset => ("connection_reset", err.hint()),
+        ErrorKind::UnexpectedEof => ("unexpected_eof", err.hint()),
+        ErrorKind::Proxy => (
+            "proxy",
+            "Proxy error contacting search provider; verify proxy settings or retry with --direct",
+        ),
+        ErrorKind::Blocked => (
+            "blocked_by_policy",
+            "Search provider URL was blocked by network policy",
+        ),
+        ErrorKind::InvalidRequest => ("invalid_request", err.hint()),
+        other => (other.as_str(), err.hint()),
+    };
+    json!({
+        "schema_version": 1,
+        "error": {
+            "kind": kind,
+            "message": format!("querying search provider URL: {err}"),
+            "hint": hint,
+        }
+    })
+    .to_string()
+}
+
+fn format_provider_status_error(status: u16) -> String {
+    let (kind, hint) = match status {
+        429 => (
+            "rate_limited",
+            "Search provider rate limited the request; wait and retry",
+        ),
+        500..=599 => (
+            "transport",
+            "Search provider returned a server error; check provider health and retry",
+        ),
+        401 | 403 => (
+            "blocked",
+            "Search provider refused access; check provider authentication or permissions",
+        ),
+        _ => (
+            "http_status",
+            "Check search provider endpoint and ensure JSON output format is enabled",
+        ),
+    };
+    json!({
+        "schema_version": 1,
+        "error": {
+            "kind": kind,
+            "message": format!(
+                "search provider answered HTTP {status} (is the JSON format enabled?)"
+            ),
+            "hint": hint,
+            "status": status,
+        }
+    })
+    .to_string()
+}
+
 pub fn run(args: ResearchArgs) -> Result<(), String> {
     let lb = args.limitbreak.resolve()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1028,12 +1101,9 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             let resp = http
                 .get(search_url)
                 .await
-                .map_err(|e| format!("querying search provider URL: {e}"))?;
+                .map_err(|e| format_provider_http_error(&e))?;
             if !(200..300).contains(&resp.status) {
-                return Err(format!(
-                    "search provider answered HTTP {} (is the JSON format enabled?)",
-                    resp.status
-                ));
+                return Err(format_provider_status_error(resp.status));
             }
             let raw = String::from_utf8_lossy(&resp.body);
             let hits = parse_provider_json(&raw, search_limit)?;

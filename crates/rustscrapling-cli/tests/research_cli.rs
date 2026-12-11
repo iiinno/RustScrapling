@@ -353,3 +353,88 @@ fn research_provider_url_takes_priority_over_builtin_search() {
     assert_eq!(summary["search"]["engine"], "provider_url");
     assert_eq!(summary["search"]["attempts"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn research_provider_connection_refused_returns_transient_transport_error() {
+    // Bind and immediately drop a loopback listener so the port refuses connections.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    drop(listener);
+    let dead_endpoint = format!("http://{addr}");
+
+    let out = cli_with_env(
+        &[
+            "research",
+            "caffeine half-life sleep",
+            "--tier",
+            "http",
+            "--direct",
+            "--timeout",
+            "5",
+        ],
+        &[("RUSTXNG_ENDPOINT", &dead_endpoint)],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "expected transient exit code 3, got {:?}; stderr={stderr}",
+        out.status.code()
+    );
+    let err: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("stderr should be valid JSON ({e}): {stderr}"));
+    assert_eq!(err["schema_version"], 1);
+    assert_eq!(err["error"]["kind"], "transport");
+    assert_eq!(err["error"]["retryable"], true);
+    assert_eq!(err["error"]["suggested_action"], "retry");
+    assert_ne!(
+        err["error"]["suggested_command"],
+        serde_json::json!("rustscrapling research --help")
+    );
+    let msg = err["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("querying search provider URL"), "{msg}");
+}
+
+#[test]
+fn research_provider_503_returns_transient_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 503 server");
+    let addr = listener.local_addr().expect("local_addr");
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable";
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                break;
+            }
+        }
+    });
+    let endpoint = format!("http://{addr}");
+
+    let out = cli_with_env(
+        &[
+            "research",
+            "provider 503 test",
+            "--provider-url",
+            &endpoint,
+            "--tier",
+            "http",
+            "--direct",
+        ],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "expected transient exit code 3 for 503, got {:?}; stderr={stderr}",
+        out.status.code()
+    );
+    let err: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("stderr should be valid JSON ({e}): {stderr}"));
+    assert_eq!(err["error"]["kind"], "transport");
+    assert_eq!(err["error"]["retryable"], true);
+    assert_eq!(err["error"]["status"], 503);
+}
