@@ -84,6 +84,7 @@ pub(crate) struct PendingNavTiming {
     pub stop_loading_timeout: Duration,
     pub unresponsive_probe_limit: u32,
     pub stable_loading_probes: u32,
+    pub allow_early_ready: bool,
 }
 
 impl PendingNavTiming {
@@ -95,6 +96,7 @@ impl PendingNavTiming {
         stop_loading_timeout: EARLY_STOP_LOADING_TIMEOUT,
         unresponsive_probe_limit: UNRESPONSIVE_PROBE_LIMIT,
         stable_loading_probes: STABLE_LOADING_PROBES,
+        allow_early_ready: true,
     };
 }
 
@@ -193,13 +195,24 @@ pub(crate) fn parse_nav_probe(value: &Value) -> Option<NavProbe> {
 
 fn is_challenge_probe(href: &str, title: &str) -> bool {
     let href_lower = href.to_ascii_lowercase();
-    if href_lower.contains("js_challenge=") || href_lower.contains("/cdn-cgi/challenge-platform/") {
+    if href_lower.contains("js_challenge=")
+        || href_lower.contains("/cdn-cgi/challenge-platform/")
+        || href_lower.contains("/cdn-cgi/l/chk_jschl")
+        || href_lower.contains("captcha-delivery.com")
+        || href_lower.contains("/_incapsula_resource")
+    {
         return true;
     }
     let title_lower = title.to_ascii_lowercase();
     title_lower.contains("just a moment")
         || title_lower.contains("attention required")
         || title_lower.contains("checking your browser")
+        || title_lower.contains("verify you are human")
+        || title_lower.contains("human verification")
+        || title_lower.contains("pardon our interruption")
+        || title_lower.contains("ddos-guard")
+        || title_lower.contains("one more step")
+        || title_lower.contains("access to this page has been denied")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +454,7 @@ impl BrowserPage {
         classify_probe_result(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn await_navigate_or_ready(
         &self,
         url: &str,
@@ -449,7 +463,12 @@ impl BrowserPage {
         deadline: tokio::time::Instant,
         prior_url: Option<&str>,
         receiver: &mut broadcast::Receiver<CdpEvent>,
+        allow_early_ready: bool,
     ) -> Result<PendingNavOutcome, BrowserError> {
+        let timing = PendingNavTiming {
+            allow_early_ready,
+            ..PendingNavTiming::DEFAULT
+        };
         self.await_navigate_or_ready_with_timing(
             url,
             params,
@@ -457,7 +476,7 @@ impl BrowserPage {
             deadline,
             prior_url,
             receiver,
-            PendingNavTiming::DEFAULT,
+            timing,
         )
         .await
     }
@@ -522,17 +541,32 @@ impl BrowserPage {
                         match self.probe_pending_navigation(probe_budget).await {
                             ProbeAttempt::Responded(maybe_probe) => {
                                 consecutive_probe_timeouts = 0;
-                                if let Some(probe) = maybe_probe {
-                                    if tracker.observe_pending(
-                                        &probe,
-                                        url,
-                                        prior_url,
-                                        timing.stable_loading_probes,
-                                    ) {
-                                        return Ok(PendingNavOutcome::EarlyReady);
+                                // If Page.navigate already replied (including with an
+                                // errorText) while the probe was in flight, honor it
+                                // instead of short-circuiting via EarlyReady.
+                                match nav_rx.try_recv() {
+                                    Ok(Ok(value)) => {
+                                        return Ok(PendingNavOutcome::Acknowledged(value));
                                     }
-                                } else {
-                                    tracker.reset();
+                                    Ok(Err(err)) => return Err(err),
+                                    Err(oneshot::error::TryRecvError::Closed) => {
+                                        return Err(BrowserError::Disconnected);
+                                    }
+                                    Err(oneshot::error::TryRecvError::Empty) => {}
+                                }
+                                if timing.allow_early_ready {
+                                    if let Some(probe) = maybe_probe {
+                                        if tracker.observe_pending(
+                                            &probe,
+                                            url,
+                                            prior_url,
+                                            timing.stable_loading_probes,
+                                        ) {
+                                            return Ok(PendingNavOutcome::EarlyReady);
+                                        }
+                                    } else {
+                                        tracker.reset();
+                                    }
                                 }
                             }
                             ProbeAttempt::OtherError => {
@@ -792,6 +826,7 @@ mod tests {
         stop_loading_timeout: Duration::from_millis(100),
         unresponsive_probe_limit: 3,
         stable_loading_probes: 3,
+        allow_early_ready: true,
     };
 
     const MOCK_TARGET: &str = "unit-nav-tab";
@@ -1114,6 +1149,7 @@ mod tests {
             stop_loading_timeout: Duration::from_millis(100),
             unresponsive_probe_limit: 3,
             stable_loading_probes: 3,
+            allow_early_ready: true,
         };
         let count = Arc::new(AtomicUsize::new(0));
         let endpoint = spawn_mock_cdp(count, |_| MockProbe::Ignore).await;
@@ -1308,5 +1344,77 @@ mod tests {
         assert!(matches!(outcome, PendingNavOutcome::EarlyReady));
         assert_eq!(count.load(Ordering::SeqCst), 5);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn probe_rejects_waf_interstitial_urls_and_titles() {
+        let mut tracker = NavReadinessTracker::default();
+        let cases = [
+            ("https://geo.captcha-delivery.com/captcha/", "Captcha"),
+            (
+                "https://example.test/_incapsula_resource?SWJIYLWA=1",
+                "Site",
+            ),
+            ("https://example.test/cdn-cgi/l/chk_jschl", "Redirect"),
+            ("https://example.test/", "Verify you are human"),
+            ("https://example.test/", "Human Verification"),
+            ("https://example.test/", "Pardon Our Interruption"),
+            ("https://example.test/", "DDoS-Guard"),
+            ("https://example.test/", "One more step"),
+            (
+                "https://example.test/",
+                "Access to this page has been denied",
+            ),
+        ];
+        for (href, title) in cases {
+            let probe = NavProbe {
+                href: href.into(),
+                ready_state: "complete".into(),
+                title: title.into(),
+                text_len: 1200,
+            };
+            assert!(
+                !tracker.observe_pending(
+                    &probe,
+                    "https://example.test/",
+                    None,
+                    STABLE_LOADING_PROBES
+                ),
+                "WAF interstitial ({href}, {title}) must not trigger early readiness"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_timing_disabling_early_ready_waits_for_navigate_ack() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let endpoint = spawn_mock_cdp(count.clone(), |idx| {
+            if idx < 3 {
+                MockProbe::Reply(json!({
+                    "href": "https://example.test/",
+                    "state": "complete",
+                    "title": "Ready",
+                    "len": 2000
+                }))
+            } else {
+                MockProbe::AckNavigate
+            }
+        })
+        .await;
+        let client = crate::BrowserClient::connect(&endpoint).await.unwrap();
+        let page = client.open_page(false).await.unwrap();
+
+        let timing = PendingNavTiming {
+            allow_early_ready: false,
+            ..FAST_TIMING
+        };
+        let outcome = run_with_timing(&page, Duration::from_secs(10), timing)
+            .await
+            .expect("navigation with allow_early_ready=false must await Page.navigate ack");
+        assert!(matches!(outcome, PendingNavOutcome::Acknowledged(_)));
+        assert_eq!(count.load(Ordering::SeqCst), 4);
     }
 }

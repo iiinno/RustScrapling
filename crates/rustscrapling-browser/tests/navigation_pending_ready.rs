@@ -3,7 +3,7 @@
 //! does not reply until full load must not block reading once the target
 //! document has rendered usable, non-interstitial content.
 use futures_util::{SinkExt, StreamExt};
-use rustscrapling_browser::{BrowserClient, BrowserError};
+use rustscrapling_browser::{BrowserClient, BrowserError, BrowserGetOptions, PageWait};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -270,4 +270,281 @@ async fn synchronous_page_navigate_exits_early_when_loading_content_stabilizes()
         .await
         .unwrap()
         .contains("Rendered Rust subreddit posts"));
+}
+
+#[tokio::test]
+async fn explicit_page_wait_disables_early_ready_short_circuit() {
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let nav_replied = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let stop_flag = stop_called.clone();
+    let probes = probe_count.clone();
+    let nav_flag = nav_replied.clone();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (mut sink, mut stream) = accept_async(socket).await.unwrap().split();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if sink.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            if method == "Page.navigate" {
+                let nav_id = request["id"].clone();
+                let tx_nav = tx.clone();
+                let nav_flag = nav_flag.clone();
+                // Emit commit immediately so readiness probes start after READY_LOAD_GRACE,
+                // then reply to Page.navigate after ~1.2s (after probes already saw ready DOM).
+                let commit = json!({
+                    "method": "Page.frameNavigated",
+                    "sessionId": SESSION,
+                    "params": {
+                        "frame": {
+                            "id": TARGET,
+                            "loaderId": "wait-loader",
+                            "url": "https://www.reddit.com/r/rust/"
+                        }
+                    }
+                });
+                let _ = tx.send(Message::Text(commit.to_string().into()));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    nav_flag.store(true, Ordering::SeqCst);
+                    let ack = json!({
+                        "id": nav_id,
+                        "result": {"frameId": TARGET, "loaderId": "wait-loader"}
+                    });
+                    let _ = tx_nav.send(Message::Text(ack.to_string().into()));
+                    let commit2 = json!({
+                        "method": "Page.frameNavigated",
+                        "sessionId": SESSION,
+                        "params": {
+                            "frame": {
+                                "id": TARGET,
+                                "loaderId": "wait-loader",
+                                "url": "https://www.reddit.com/r/rust/"
+                            }
+                        }
+                    });
+                    let _ = tx_nav.send(Message::Text(commit2.to_string().into()));
+                    let load = json!({
+                        "method": "Page.loadEventFired",
+                        "sessionId": SESSION,
+                        "params": {"timestamp": 1.0}
+                    });
+                    let _ = tx_nav.send(Message::Text(load.to_string().into()));
+                });
+                continue;
+            }
+            let result = match method {
+                "Target.createTarget" => json!({"targetId": TARGET}),
+                "Target.attachToTarget" => json!({"sessionId": SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled"
+                | "Network.enable" => json!({}),
+                "Page.stopLoading" => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    json!({})
+                }
+                "Runtime.evaluate" => {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    json!({
+                        "result": {
+                            "type": "object",
+                            "value": {
+                                "href": "https://www.reddit.com/r/rust/",
+                                "state": "complete",
+                                "title": "r/rust",
+                                "len": 2000.0
+                            }
+                        }
+                    })
+                }
+                "DOM.getDocument" => json!({"root": {
+                    "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+                    "localName": "", "nodeValue": ""
+                }}),
+                "DOM.getOuterHTML" => {
+                    json!({"outerHTML": "<html><body><main>Full waited page</main></body></html>"})
+                }
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            let _ = tx.send(Message::Text(
+                json!({"id": request["id"], "result": result})
+                    .to_string()
+                    .into(),
+            ));
+        }
+        drop(tx);
+        let _ = writer.await;
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let options = BrowserGetOptions {
+        navigation_timeout: Duration::from_secs(10),
+        capture_network: false,
+        wait: PageWait {
+            wait_ms: Some(50),
+            ..PageWait::default()
+        },
+        ..BrowserGetOptions::default()
+    };
+    let response = client
+        .get("https://www.reddit.com/r/rust/", options)
+        .await
+        .expect("explicit PageWait should complete after Page.navigate ack");
+    assert!(
+        nav_replied.load(Ordering::SeqCst),
+        "explicit PageWait must wait for Page.navigate reply instead of short-circuiting"
+    );
+    assert!(
+        !stop_called.load(Ordering::SeqCst),
+        "explicit PageWait must not call Page.stopLoading"
+    );
+    assert!(response.body.contains("Full waited page"));
+}
+
+#[tokio::test]
+async fn page_navigate_error_text_fails_immediately_without_early_readiness() {
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let probe_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let stop_flag = stop_called.clone();
+    let probes = probe_count.clone();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Target.createTarget" => json!({"targetId": TARGET}),
+                "Target.attachToTarget" => json!({"sessionId": SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled" => json!({}),
+                "Page.navigate" => {
+                    json!({"frameId": TARGET, "errorText": "net::ERR_NAME_NOT_RESOLVED"})
+                }
+                "Page.stopLoading" => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    json!({})
+                }
+                "Runtime.evaluate" => {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    json!({"result": {"type": "object", "value": {}}})
+                }
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            let _ = ws
+                .send(Message::Text(
+                    json!({"id": request["id"], "result": result})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(false).await.unwrap();
+    let err = page
+        .navigate("https://nonexistent.invalid/", Duration::from_secs(10))
+        .await
+        .expect_err("Page.navigate errorText must fail navigation");
+    assert_eq!(
+        err,
+        BrowserError::Protocol("net::ERR_NAME_NOT_RESOLVED".into())
+    );
+    assert_eq!(probe_count.load(Ordering::SeqCst), 0);
+    assert!(!stop_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn normal_fast_page_navigate_completes_without_probing() {
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let probe_count = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let stop_flag = stop_called.clone();
+    let probes = probe_count.clone();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap_or_default();
+            if method == "Page.navigate" {
+                let ack = json!({
+                    "id": request["id"],
+                    "result": {"frameId": TARGET, "loaderId": "fast-loader"}
+                });
+                let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                let commit = json!({
+                    "method": "Page.frameNavigated",
+                    "sessionId": SESSION,
+                    "params": {
+                        "frame": {
+                            "id": TARGET,
+                            "loaderId": "fast-loader",
+                            "url": "https://example.test/"
+                        }
+                    }
+                });
+                let _ = ws.send(Message::Text(commit.to_string().into())).await;
+                let load = json!({
+                    "method": "Page.loadEventFired",
+                    "sessionId": SESSION,
+                    "params": {"timestamp": 1.0}
+                });
+                let _ = ws.send(Message::Text(load.to_string().into())).await;
+                continue;
+            }
+            let result = match method {
+                "Target.createTarget" => json!({"targetId": TARGET}),
+                "Target.attachToTarget" => json!({"sessionId": SESSION}),
+                "Page.enable"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setFocusEmulationEnabled" => json!({}),
+                "Page.stopLoading" => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    json!({})
+                }
+                "Runtime.evaluate" => {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    json!({"result": {"type": "object", "value": {}}})
+                }
+                other => panic!("unexpected CDP command: {other}"),
+            };
+            let _ = ws
+                .send(Message::Text(
+                    json!({"id": request["id"], "result": result})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+    });
+
+    let client = BrowserClient::connect(&endpoint).await.unwrap();
+    let page = client.open_page(false).await.unwrap();
+    let started = Instant::now();
+    page.navigate("https://example.test/", Duration::from_secs(10))
+        .await
+        .expect("normal fast Page.navigate must succeed");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(probe_count.load(Ordering::SeqCst), 0);
+    assert!(!stop_called.load(Ordering::SeqCst));
 }
