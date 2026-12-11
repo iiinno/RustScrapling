@@ -170,6 +170,23 @@ pub(super) async fn fetch_checked(
     accept: &str,
     max_body_bytes: usize,
 ) -> Result<(HttpResponse, String), ChannelFailure> {
+    fetch_checked_with_ua(
+        client,
+        initial_url,
+        accept,
+        BROWSER_USER_AGENT,
+        max_body_bytes,
+    )
+    .await
+}
+
+pub(super) async fn fetch_checked_with_ua(
+    client: &HttpClient,
+    initial_url: &str,
+    accept: &str,
+    user_agent: &str,
+    max_body_bytes: usize,
+) -> Result<(HttpResponse, String), ChannelFailure> {
     let mut current = Url::parse(initial_url).map_err(|e| {
         ChannelFailure::new(
             ChannelFailureKind::Transport,
@@ -180,7 +197,7 @@ pub(super) async fn fetch_checked(
 
     for _hop in 0..=MAX_REDIRECTS {
         let req = HttpRequest::get(current.as_str())
-            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("User-Agent", user_agent)
             .header("Accept", accept)
             .header("Accept-Language", "ja,en-US;q=0.9,en;q=0.8");
 

@@ -122,8 +122,36 @@ pub(super) fn render_markdown(payload: &Value) -> String {
     if let Some(all) = payload.get("all_terms_matched").and_then(Value::as_bool) {
         out.push_str(&format!("- all_terms_matched: `{all}`\n"));
     }
+    let mut summary_parts = Vec::new();
+    if let Some(rc) = payload
+        .get("result_count")
+        .or_else(|| payload.get("post_count"))
+        .or_else(|| payload.get("trend_count"))
+        .and_then(Value::as_u64)
+    {
+        let label = if payload.get("trend_count").is_some() {
+            "trends"
+        } else {
+            "posts"
+        };
+        summary_parts.push(format!("{label}: `{rc}`"));
+    }
+    if let Some(ua) = payload.get("unique_authors").and_then(Value::as_u64) {
+        summary_parts.push(format!("unique_authors: `{ua}`"));
+    }
     if let Some(hc) = payload.get("hydrated_count").and_then(Value::as_u64) {
-        out.push_str(&format!("- hydrated_count: `{hc}`\n"));
+        summary_parts.push(format!("hydrated: `{hc}`"));
+    }
+    if let Some(ch) = payload.get("cache_hits").and_then(Value::as_u64) {
+        if ch > 0 {
+            summary_parts.push(format!("cache_hits: `{ch}`"));
+        }
+    }
+    if let Some(tl) = payload.get("top_likes").and_then(Value::as_u64) {
+        summary_parts.push(format!("top_likes: `{tl}`"));
+    }
+    if !summary_parts.is_empty() {
+        out.push_str(&format!("- {}\n", summary_parts.join(" | ")));
     }
     out.push('\n');
 
@@ -148,6 +176,30 @@ pub(super) fn render_markdown(payload: &Value) -> String {
             out.push_str(&render_post_md(p));
             out.push('\n');
         }
+    }
+    if let Some(trends) = payload.get("trends").and_then(Value::as_array) {
+        for (i, t) in trends.iter().enumerate() {
+            let rank = t
+                .get("rank")
+                .and_then(Value::as_u64)
+                .unwrap_or((i + 1) as u64);
+            let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+            let ctx = t.get("context").and_then(Value::as_str).unwrap_or("");
+            let vol = t.get("tweet_count").and_then(Value::as_u64);
+            let mut meta = Vec::new();
+            if !ctx.is_empty() {
+                meta.push(ctx.to_owned());
+            }
+            if let Some(v) = vol {
+                meta.push(format!("{v} posts"));
+            }
+            if meta.is_empty() {
+                out.push_str(&format!("{rank}. **{name}**\n"));
+            } else {
+                out.push_str(&format!("{rank}. **{name}** ({})\n", meta.join(" · ")));
+            }
+        }
+        out.push('\n');
     }
     if let Some(posts) = payload
         .get("posts")
