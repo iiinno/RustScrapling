@@ -199,22 +199,23 @@ const routes = [
     </div>
     <div class="agent-facts">
       <p>
-        <strong lang={nonLatin}>−75.3%</strong>
+        <strong lang={nonLatin}>76.4 / 100</strong>
         {t.agent.standard}
       </p>
       <p>
-        <strong lang={nonLatin}>−62.8%</strong>
+        <strong lang={nonLatin}>3.66×</strong>
         {t.agent.live}
       </p>
       <p>
-        <strong lang={nonLatin}>960 B</strong>
+        <strong lang={nonLatin}>955 B</strong>
         {t.agent.skill}
       </p>
     </div>
     <div class="agent-cmd">
       <p class="mono compat-label">{t.agent.exampleLabel}</p>
-      <pre><code>{`rscr research "coffee health effects" --search-url http://127.0.0.1:8080/search --max-urls 6 --query "meta-analysis mortality" --md
-rscr auto https://example.com/long-report --outline
+      <pre><code>{`rscr x search "Rust" --broad --posts-only --limit 30 --sort likes --md
+rscr x read https://x.com/user/status/123 --unroll --md && rscr x trends --md
+rscr research "webgpu wgpu" --max-urls 6 --query "backends" --md
 rscr skills get --compact`}</code></pre>
     </div>
   </section>

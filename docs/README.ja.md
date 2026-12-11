@@ -7,22 +7,52 @@
 
 # RustScrapling 日本語ガイド
 
-英語版の [README.md](../README.md) と同じ構成です。細かいオプションは `rustscrapling --help` を見てください。
+<p align="center">
+  <a href="https://github.com/iiinno/RustScrapling/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-e8794a?style=flat-square"></a>
+  <a href="../LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-3d4650?style=flat-square"></a>
+  <a href="https://iiinno.github.io/RustScrapling/ja/"><img alt="公式サイト" src="https://img.shields.io/badge/site-GitHub_Pages_(JA)-c2501f?style=flat-square"></a>
+  <a href="TECHNICAL_REPORT_v0.2.0.md"><img alt="v0.2.0 技術レポート" src="https://img.shields.io/badge/report-v0.2.0_技術レポート-1d1a15?style=flat-square"></a>
+  <img alt="Static libxml2" src="https://img.shields.io/badge/libxml2-静的リンク_(依存ゼロ)-4a443b?style=flat-square">
+  <img alt="Peak RSS 26.9 MB" src="https://img.shields.io/badge/Peak_RSS-26.9_MB_(fat--LTO)-e8794a?style=flat-square">
+</p>
+
+<p align="center">
+  <strong>すべてのWebとXを、AIの手のひらに。単一バイナリのRust製リサーチ＆取得エンジン。</strong><br>
+  <a href="../README.md">English README</a> ·
+  <a href="https://iiinno.github.io/RustScrapling/ja/">公式サイト</a> ·
+  <a href="TECHNICAL_REPORT_v0.2.0.md">v0.2.0 技術レポート</a> ·
+  <a href="../CHANGELOG.md">変更履歴</a>
+</p>
+
+## v0.2.0 の主なハイライト
+
+| 領域 | 実測成果・新機能 |
+| :--- | :--- |
+| **ログイン不要 X ガチリサーチエンジン** (`rscr x`) | 5並列 RustXNG ファンアウト（`--broad`）、10並列4段ハイドレーション（`FxEmbed v2 → v1 → Syndication → VxTwitter`）、30分ディスクキャッシュで **3.66倍高速化**（`6.56s → 1.79s`）、fat-LTO Peak RSS **`26.9 MB`**、`rscr x trends`、単一コール `/2/thread` `--unroll`、Nitter 高速スキップ。 |
+| **AI エージェント習熟度最適化** (10ループ実測) | 実環境3タスク（フラグ未指定）で AI Mastery Score **`62.1 → 76.4 / 100`**（`+14.3`）、所要時間 **`−46.8%`**（`127.8s → 68.0s`）、ターン数 **`−35.5%`**（`31 → 20`）、`help` 探索 **`7回 → 0回`**、`--md` 採用率 **`100%`** を **`955 B`**（1 KB 未満）スキルで達成。 |
+| **Rung 0 蒸留＆ステルス基盤** | **Auto-API Distiller (#287)** & **HAR-to-API コンパイラ (#309)**（ブラウザ通信を純粋 HTTP/2 API へ自動昇格＆自己修復）、**TLS/HTTP2 輸送層整合 (#312)**、**Persona 一貫性エンジン (#310)**、**Trust Warm-up (#308)**、**Read-Only Auth Vault (#293)**、**実プロファイル選別継承 (#311)**、**モバイルアプリクライアント層 (#313)**。 |
+| **全方位リサーチ＆知識基盤** | **Semantic Web-Git (`rscr ledger`, #288)**（SHA-256 暗号来歴つき意味差分）、**Local Research Brain (#291)**、**Cross-Document Dossier (`rscr dossier`, #292)**、**自動反証 `rscr verify` (#294)**、一次情報アダプタ（**EDINET / EDGAR / e-Gov / e-Stat / World Bank / Bluesky / Mastodon / はてブ / Zenn / Substack**）、Pure-HTTP **YouTube/Podcast 字幕直抜き (#305)**、**CDP グラフ生データ抽出 (#290)**。 |
+| **鉄壁の検証＆品質保証** | **`anomalyco/tear` (`tear-pbt` / 状態遷移 MBT)** を `[dev-dependencies]` 隔離導入（**12/12 不変条件 PASS**）、全面リファクタ（`#350`、Clippy 警告 `0`）、実運用監査（`#96`：**12/12 成功**、p50 `0.43s` vs 本家 `StealthyFetcher` `8.24s`）。 |
 
 ## これで何ができるか（用途別ガイド）
 
-**RustScrapling**（`rustscrapling`、短い別名 `rscr`）は、人間と AI エージェントの両方のために作った Rust 製の単一バイナリ取得・抽出ツールです。[Scrapling](https://github.com/D4Vinci/Scrapling) v0.5（`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`）を再実装しており、**迷ったらまず `auto <URL>`** を使います。
+**RustScrapling**（`rustscrapling`、短い別名 `rscr`）は、人間と AI エージェントの両方のために作った Rust 製の単一バイナリ取得・抽出・リサーチエンジンです。[Scrapling](https://github.com/D4Vinci/Scrapling) v0.5（`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`）を再実装しており、**迷ったらまず `rscr auto <URL>` または `rscr x search`** を使います。
 
 | やりたいこと | コマンド（`rscr` でも同一動作） | 動き |
 |---|---|---|
-| ページ本文をきれいな Markdown / JSON で取る | `rustscrapling auto https://example.com --format md` | まず高速な HTTP で取得し、本文を抽出（既定は `--format json`） |
-| JS 描画が必要なページや WAF 付きサイトを取る | `rustscrapling auto https://example.com`（または `fetch`） | HTTP → Obscura → Chrome（6 WAF ベンダー対応、D-061）へ自動繰り上げ |
+| ログイン不要で X を大量検索・ランキング取得する | `rscr x search "Rust" --broad --posts-only --limit 30 --sort likes --md` | 5並列 RustXNG ファンアウト＋30分キャッシュ＋4段ハイドレーションを Markdown 出力 |
+| X のスレッド全文展開・トレンド取得をする | `rscr x read <tweet-url> --unroll --md` / `rscr x trends --md` | 単一コール `/2/thread` 展開、またはログイン不要の FxEmbed v2 トレンド取得 |
+| ページ本文をきれいな Markdown / JSON で取る | `rustscrapling auto https://example.com --format md` | Rung 0 / 高速 HTTP から開始し、本文を抽出（既定は `--format json`） |
+| JS 描画が必要なページや WAF 付きサイトを取る | `rustscrapling auto https://example.com`（または `fetch`） | Rung 0 → HTTP → Obscura → Chrome（6 WAF ベンダー対応、D-061）へ自動繰り上げ |
+| ブラウザの裏 API を自動蒸留して高速化する | `rscr distill https://example.com` | XHR/GraphQL を学習・機密除去して純粋 HTTP/2 の Rung 0 へ昇格 |
+| 数十ページを1冊の調書へ圧縮・反証検証する | `rscr dossier "テーマ" --md` / `rscr verify "主張"` | 並列収集・重複排除で1調書へ統合、多角展開＆反証ソースを探索 |
+| Web の意味変化を暗号来歴つきで追跡する | `rscr ledger watch https://example.com` | セレクタ自己修復＋SHA-256 来歴つきの意味差分トラッキング |
 | プロンプトインジェクション等の不可視テキストを落とす | `rustscrapling md page.html --format md` | `display:none`・ゼロ幅・画面外テキストを取得層で自動除去 |
 | サイト構造が変わっても同じ要素を取り直す | `rustscrapling select` → `relocate --id <ID>` | 要素の特徴を保存し、HTML 変更後も Adaptive に再特定 |
-| ログイン済みセッションを使い回す | `rustscrapling auth login` / `daemon` / `session` | 専用プロファイル（`0700`）と明示的なドメイン許可（`grants.json`）で管理 |
+| AI にトークンを見せずログイン済み取得する | `rustscrapling auth login` / `--vault-profile` | 暗号化 Read-Only Auth Vault（`0700`）と明示的なドメイン許可（`grants.json`） |
 | 検索して複数ページをまとめて調べる | `rustscrapling research "rust async" --format md` | 検索・並列取得・重複排除を行い、引用付き Markdown / JSONL を出力 |
 | サイトを安全に巡回・中断再開する | `rustscrapling crawl crawl.toml --out pages.jsonl` | 上限付き TOML 設定で逐次 NDJSON 出力、WARC 保存＋`replay` にも対応 |
-| AI エージェント / MCP クライアントから使う | `rustscrapling mcp` / `rustscrapling skills get` | 16 ツールの MCP サーバ起動、または版一致の `SKILL.md` を出力 |
+| AI エージェント / MCP クライアントから使う | `rustscrapling mcp` / `rscr skills get --compact` | 19 ツールの MCP サーバ起動、または 955 B の版一致 `SKILL.md` を出力 |
 
 本家の Python 版はテストの比較対象としてだけ使い、製品のコードは Rust です。未実装のオプションやブロック・空ページは成功を装わず、**型付きの JSON エラー**を返します。設計原則は [docs/PRINCIPLES.md](PRINCIPLES.md)、計画は [Plan.md](../Plan.md)（v5）、現在の状態は [docs/STATUS.md](STATUS.md) にあります。
 
@@ -68,7 +98,7 @@ rustscrapling select /tmp/demo.html --css 'article h1::text' --format text
 
 ## 導入
 
-最新リリース: **[v0.1.4](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.4)**（[v0.1.3 AI-Native ベンチマークレポート](AGENT_EVAL_REPORT_v0.1.3.md)）
+最新リリース: **[v0.2.0](https://github.com/iiinno/RustScrapling/releases/tag/v0.2.0)**（[v0.2.0 技術レポート](TECHNICAL_REPORT_v0.2.0.md) | [v0.1.3 AI-Native レポート](AGENT_EVAL_REPORT_v0.1.3.md)）
 
 ### Linux / macOS（1 行インストーラ・推奨）
 
