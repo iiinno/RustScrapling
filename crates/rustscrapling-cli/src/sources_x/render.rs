@@ -27,6 +27,22 @@ pub(super) fn render_post_md(post: &Value) -> String {
         format!("### {name} (@{handle}, {created})")
     };
     let mut out = format!("{header}\n{url}\n\n{text}\n");
+    let mut stats = Vec::new();
+    if let Some(v) = post.get("likes").and_then(Value::as_u64) {
+        stats.push(format!("likes: {v}"));
+    }
+    if let Some(v) = post.get("retweets").and_then(Value::as_u64) {
+        stats.push(format!("retweets: {v}"));
+    }
+    if let Some(v) = post.get("replies").and_then(Value::as_u64) {
+        stats.push(format!("replies: {v}"));
+    }
+    if let Some(v) = post.get("views").and_then(Value::as_u64) {
+        stats.push(format!("views: {v}"));
+    }
+    if !stats.is_empty() {
+        out.push_str(&format!("\n- {}\n", stats.join(" | ")));
+    }
     if let Some(matched) = post.get("all_terms_matched").and_then(Value::as_bool) {
         let cov = post
             .get("term_coverage")
@@ -36,6 +52,46 @@ pub(super) fn render_post_md(post: &Value) -> String {
             "\n- all_terms_matched: `{matched}` (coverage: {cov:.2})\n"
         ));
     }
+    out
+}
+
+pub(super) fn render_profile_md(profile: &Value) -> String {
+    let handle = profile
+        .get("handle")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let name = profile.get("name").and_then(Value::as_str).unwrap_or("");
+    let header = if name.is_empty() {
+        format!("## @{handle}")
+    } else {
+        format!("## {name} (@{handle})")
+    };
+    let mut out = format!("{header}\n");
+    let mut meta = Vec::new();
+    if let Some(v) = profile.get("followers").and_then(Value::as_u64) {
+        meta.push(format!("followers: {v}"));
+    }
+    if let Some(v) = profile.get("following").and_then(Value::as_u64) {
+        meta.push(format!("following: {v}"));
+    }
+    if let Some(v) = profile.get("tweets").and_then(Value::as_u64) {
+        meta.push(format!("tweets: {v}"));
+    }
+    if let Some(v) = profile.get("likes").and_then(Value::as_u64) {
+        meta.push(format!("likes: {v}"));
+    }
+    if let Some(v) = profile.get("joined").and_then(Value::as_str) {
+        meta.push(format!("joined: {v}"));
+    }
+    if !meta.is_empty() {
+        out.push_str(&format!("- {}\n", meta.join(" | ")));
+    }
+    if let Some(desc) = profile.get("description").and_then(Value::as_str) {
+        if !desc.is_empty() {
+            out.push_str(&format!("\n{desc}\n"));
+        }
+    }
+    out.push('\n');
     out
 }
 
@@ -66,8 +122,14 @@ pub(super) fn render_markdown(payload: &Value) -> String {
     if let Some(all) = payload.get("all_terms_matched").and_then(Value::as_bool) {
         out.push_str(&format!("- all_terms_matched: `{all}`\n"));
     }
+    if let Some(hc) = payload.get("hydrated_count").and_then(Value::as_u64) {
+        out.push_str(&format!("- hydrated_count: `{hc}`\n"));
+    }
     out.push('\n');
 
+    if let Some(profile) = payload.get("profile") {
+        out.push_str(&render_profile_md(profile));
+    }
     if let Some(post) = payload.get("post") {
         out.push_str(&render_post_md(post));
     }
@@ -117,6 +179,27 @@ pub(super) fn render_text(payload: &Value) -> String {
     let mut lines = vec![format!(
         "channel={channel} elapsed_ms={elapsed} freshness={freshness}"
     )];
+    if let Some(profile) = payload.get("profile") {
+        let handle = profile
+            .get("handle")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let name = profile.get("name").and_then(Value::as_str).unwrap_or("");
+        let followers = profile
+            .get("followers")
+            .and_then(Value::as_u64)
+            .map(|n| format!(" followers={n}"))
+            .unwrap_or_default();
+        let desc = profile
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if desc.is_empty() {
+            lines.push(format!("profile=@{handle} ({name}){followers}"));
+        } else {
+            lines.push(format!("profile=@{handle} ({name}){followers}\n{desc}"));
+        }
+    }
     let mut push_post = |p: &Value| {
         let handle = p
             .get("author_handle")

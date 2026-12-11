@@ -135,6 +135,28 @@ pub(super) fn sanitize_post(post: &mut XPost, wrap: bool) -> usize {
         post.author_handle = Some(clean_handle);
         escaped += n3;
     }
+    if let Some(quote) = post.quote.as_deref_mut() {
+        escaped += sanitize_post(quote, wrap);
+    }
+    escaped
+}
+
+pub(super) fn sanitize_profile(profile: &mut XUserProfile, wrap: bool) -> usize {
+    let mut escaped = 0usize;
+    let (clean_handle, n0) = escape_untrusted_markers(&strip_control_chars(&profile.handle));
+    profile.handle = clean_handle;
+    escaped += n0;
+    if let Some(name) = profile.name.take() {
+        let (clean_name, n1) = escape_untrusted_markers(&strip_control_chars(&name));
+        profile.name = Some(clean_name);
+        escaped += n1;
+    }
+    if let Some(desc) = profile.description.take() {
+        let source = format!("https://x.com/{}", profile.handle);
+        let (wrapped_desc, n2) = sanitize_and_wrap_untrusted(&desc, &source, wrap);
+        profile.description = Some(wrapped_desc);
+        escaped += n2;
+    }
     escaped
 }
 
@@ -330,7 +352,50 @@ pub(super) fn value_u64(val: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
+pub(super) fn extract_fx_media_urls(obj: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_url = |u: &str| {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            urls.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(media) = obj.get("media") {
+        if let Some(arr) = media.as_array() {
+            for item in arr {
+                if let Some(u) = item.get("url").and_then(Value::as_str) {
+                    push_url(u);
+                }
+            }
+        } else if let Some(map) = media.as_object() {
+            for key in ["all", "photos", "videos"] {
+                if let Some(arr) = map.get(key).and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(u) = item.get("url").and_then(Value::as_str) {
+                            push_url(u);
+                        }
+                    }
+                }
+            }
+            if let Some(ext) = map
+                .get("external")
+                .and_then(|e| e.get("url"))
+                .and_then(Value::as_str)
+            {
+                push_url(ext);
+            }
+        }
+    }
+    urls
+}
+
 pub(super) fn parse_fx_tweet(obj: &Value, channel: &str) -> Option<XPost> {
+    parse_fx_tweet_inner(obj, channel, 0)
+}
+
+fn parse_fx_tweet_inner(obj: &Value, channel: &str, depth: u8) -> Option<XPost> {
     let id = value_str(obj, &["id", "id_str", "rest_id"])
         .or_else(|| obj.get("id").and_then(Value::as_u64).map(|n| n.to_string()))?;
 
@@ -364,6 +429,33 @@ pub(super) fn parse_fx_tweet(obj: &Value, channel: &str) -> Option<XPost> {
             (None, None)
         };
 
+    let in_reply_to_id = value_str(
+        obj,
+        &[
+            "replying_to_status",
+            "in_reply_to_status_id_str",
+            "in_reply_to_id",
+        ],
+    )
+    .or_else(|| {
+        obj.get("replying_to")
+            .and_then(|r| value_str(r, &["status", "id", "status_id"]))
+    });
+
+    let media_urls = extract_fx_media_urls(obj);
+    let quote = if depth == 0 {
+        obj.get("quote")
+            .or_else(|| obj.get("quoted_status"))
+            .and_then(|q| parse_fx_tweet_inner(q, channel, 1))
+            .map(Box::new)
+    } else {
+        None
+    };
+
+    let author_profile = author
+        .and_then(parse_fx_user_profile)
+        .filter(|p| p.followers.is_some() || p.description.is_some() || p.tweets.is_some());
+
     Some(XPost {
         id,
         url,
@@ -373,15 +465,111 @@ pub(super) fn parse_fx_tweet(obj: &Value, channel: &str) -> Option<XPost> {
         created_at,
         created_epoch,
         likes: value_u64(obj, &["likes", "favorite_count"]),
-        retweets: value_u64(obj, &["retweets", "retweet_count"]),
+        retweets: value_u64(obj, &["retweets", "reposts", "retweet_count"]),
         replies: value_u64(obj, &["replies", "reply_count", "conversation_count"]),
         views: value_u64(obj, &["views", "view_count"]),
         lang: value_str(obj, &["lang"]),
-        in_reply_to_id: value_str(obj, &["replying_to_status", "in_reply_to_status_id_str"]),
+        in_reply_to_id,
+        media_urls,
+        quote,
+        author_profile,
         source_channel: Some(channel.to_owned()),
         kind: Some("post".to_owned()),
         ..Default::default()
     })
+}
+
+pub(super) fn parse_fx_user_profile(root: &Value) -> Option<XUserProfile> {
+    let u = root
+        .get("user")
+        .or_else(|| root.get("author"))
+        .or_else(|| root.get("profile"))
+        .unwrap_or(root);
+    let handle = value_str(u, &["screen_name", "username", "handle"])?;
+    let joined = value_str(u, &["joined", "created_at"])
+        .map(|raw| parse_timestamp(&raw).map(|(_, iso)| iso).unwrap_or(raw));
+    Some(XUserProfile {
+        handle,
+        name: value_str(u, &["name", "display_name"]),
+        description: value_str(u, &["description", "bio"]),
+        followers: value_u64(u, &["followers", "followers_count"]),
+        following: value_u64(u, &["following", "friends_count"]),
+        tweets: value_u64(u, &["tweets", "statuses", "statuses_count"]),
+        likes: value_u64(u, &["likes", "favourites_count"]),
+        media_count: value_u64(u, &["media_count"]),
+        joined,
+        avatar_url: value_str(u, &["avatar_url", "profile_image_url_https"]),
+    })
+}
+
+/// Extract embedded X/Twitter status links from search snippets/content,
+/// including `https://x.com/<user>/status/<id>`, `https://twitter.com/<user>/status/<id>`,
+/// and relative markdown links like `(/<user>/status/<id>)`.
+/// Returns deduplicated `(id, handle, canonical_url)` tuples in order of appearance.
+pub(super) fn extract_embedded_status_urls(text: &str) -> Vec<(String, Option<String>, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = text.as_bytes();
+    let marker = b"/status/";
+    let mut pos = 0usize;
+
+    while pos + marker.len() < bytes.len() {
+        let Some(rel) = text[pos..].find("/status/") else {
+            break;
+        };
+        let status_idx = pos + rel;
+        let id_start = status_idx + marker.len();
+        let mut id_end = id_start;
+        while id_end < bytes.len() && bytes[id_end].is_ascii_digit() {
+            id_end += 1;
+        }
+        pos = id_end.max(id_start + 1);
+        if id_end == id_start {
+            continue;
+        }
+        let id = &text[id_start..id_end];
+
+        // Walk backward to extract the handle segment immediately before `/status/`
+        let mut handle_start = status_idx;
+        while handle_start > 0 {
+            let b = bytes[handle_start - 1];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                handle_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if handle_start == status_idx {
+            continue;
+        }
+        let handle_raw = &text[handle_start..status_idx];
+
+        // Verify the prefix right before the handle is a valid X/Twitter URL or relative link `(/`
+        let prefix = &text[..handle_start];
+        let valid_prefix = prefix.ends_with("x.com/")
+            || prefix.ends_with("twitter.com/")
+            || prefix.ends_with("mobile.x.com/")
+            || prefix.ends_with("mobile.twitter.com/")
+            || prefix.ends_with("(/");
+        if !valid_prefix {
+            continue;
+        }
+
+        let handle =
+            if handle_raw.eq_ignore_ascii_case("i") || handle_raw.eq_ignore_ascii_case("web") {
+                None
+            } else {
+                Some(handle_raw.to_owned())
+            };
+        if seen.insert(id.to_owned()) {
+            let canonical = match &handle {
+                Some(h) => format!("https://x.com/{h}/status/{id}"),
+                None => format!("https://x.com/i/status/{id}"),
+            };
+            out.push((id.to_owned(), handle, canonical));
+        }
+    }
+    out
 }
 
 pub(super) fn syndication_token(tweet_id: &str) -> String {

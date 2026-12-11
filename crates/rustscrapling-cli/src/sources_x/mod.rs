@@ -53,18 +53,15 @@ pub(super) const NITTER_PROBE_MAX_TIMEOUT_SECS: u64 = 4;
 /// Browser User-Agent required by FxEmbed v2 (bare HTTP/Python UAs receive 403).
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-/// Default public Nitter instance table (13 instances; overridable via CLI/env/file).
+/// Default public Nitter instance table (10 instances; overridable via CLI/env/file).
 pub const DEFAULT_NITTER_INSTANCES: &[&str] = &[
     "https://nitter.mie.foundation",
-    "https://nitter.poast.org",
     "https://nitter.privacyredirect.com",
     "https://nitter.catsarch.com",
     "https://xcancel.com",
     "https://nitter.net",
     "https://nitter.tiekoetter.com",
     "https://nitter.space",
-    "https://nitter.lucabased.xyz",
-    "https://nitter.esmailelbob.xyz",
     "https://nitter.uni-sonia.com",
     "https://nitter.perennialte.ch",
     "https://lightbrd.com",
@@ -75,6 +72,15 @@ pub enum XOutputFormat {
     Json,
     Md,
     Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum XSearchSort {
+    #[default]
+    Relevance,
+    Recent,
+    Likes,
+    Views,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -136,6 +142,12 @@ pub enum XAction {
     Read {
         /// X status URL or numeric tweet ID.
         target: String,
+        /// Follow `in_reply_to_id` upward to reconstruct the chronological parent thread.
+        #[arg(long)]
+        unroll: bool,
+        /// Maximum number of posts in an unrolled thread (including the target post).
+        #[arg(long, default_value_t = 10)]
+        max_thread: usize,
     },
     /// Fetch conversation thread and replies via FxEmbed v2 conversation (cursor paginated).
     #[command(alias = "replies", alias = "thread")]
@@ -152,7 +164,7 @@ pub enum XAction {
         #[arg(long, default_value_t = 3)]
         max_pages: usize,
     },
-    /// Fetch a user's recent timeline via FxEmbed v2 profile statuses -> Nitter /<handle>.
+    /// Fetch a user's profile metadata and recent timeline via FxEmbed -> Nitter -> hydrated local search.
     #[command(alias = "user", alias = "timeline")]
     Profile {
         /// X handle (`@user`, `user`, or `https://x.com/user`).
@@ -163,8 +175,15 @@ pub enum XAction {
         /// Exclude replies (`with_replies=0`; default sends `with_replies=1`).
         #[arg(long)]
         no_replies: bool,
+        /// Local search (RustXNG / SearXNG) endpoint for hydrated profile fallback
+        /// (falls back to RUSTXNG_ENDPOINT or RUSTSCRAPLING_SEARCH_PROVIDER_URL).
+        #[arg(long, value_name = "URL")]
+        provider_url: Option<String>,
+        /// Disable the hydrated local search fallback.
+        #[arg(long)]
+        no_local_search: bool,
     },
-    /// Search X posts via Nitter rotation || local site:x.com search -> FxEmbed v2 search.
+    /// Search X posts via Nitter rotation || local site:x.com search (+ parallel hydration) -> FxEmbed v2 search.
     Search {
         /// Search query (keywords and optional operators).
         query: String,
@@ -181,6 +200,21 @@ pub enum XAction {
         /// Disable query decomposition when the full query returns 0 Nitter results.
         #[arg(long)]
         no_decompose: bool,
+        /// Skip parallel FxEmbed/Syndication status hydration for discovered posts.
+        #[arg(long)]
+        no_hydrate: bool,
+        /// Exclude bare profile/hashtag links, keeping only status posts (`kind == "post"`).
+        #[arg(long)]
+        posts_only: bool,
+        /// Sort order for search results.
+        #[arg(long, value_enum, default_value_t = XSearchSort::Relevance)]
+        sort: XSearchSort,
+        /// Keep only posts with at least N likes.
+        #[arg(long)]
+        min_likes: Option<u64>,
+        /// Keep only posts created on or after this date (`YYYY-MM-DD`).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        since: Option<String>,
     },
 }
 
@@ -308,6 +342,10 @@ pub struct XPost {
     pub views: Option<u64>,
     pub lang: Option<String>,
     pub in_reply_to_id: Option<String>,
+    pub media_urls: Vec<String>,
+    pub quote: Option<Box<XPost>>,
+    pub hydrated: Option<bool>,
+    pub(super) author_profile: Option<XUserProfile>,
     pub source_channel: Option<String>,
     pub kind: Option<String>,
     pub all_terms_matched: Option<bool>,
@@ -348,6 +386,15 @@ impl XPost {
         if let Some(v) = &self.in_reply_to_id {
             map.insert("in_reply_to_id".to_owned(), json!(v));
         }
+        if !self.media_urls.is_empty() {
+            map.insert("media_urls".to_owned(), json!(self.media_urls));
+        }
+        if let Some(q) = &self.quote {
+            map.insert("quote".to_owned(), q.to_json());
+        }
+        if let Some(v) = self.hydrated {
+            map.insert("hydrated".to_owned(), json!(v));
+        }
         if let Some(v) = &self.source_channel {
             map.insert("source_channel".to_owned(), json!(v));
         }
@@ -365,6 +412,68 @@ impl XPost {
         }
         Value::Object(map)
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct XUserProfile {
+    pub handle: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub followers: Option<u64>,
+    pub following: Option<u64>,
+    pub tweets: Option<u64>,
+    pub likes: Option<u64>,
+    pub media_count: Option<u64>,
+    pub joined: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+impl XUserProfile {
+    pub(super) fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("handle".to_owned(), json!(self.handle));
+        if let Some(v) = &self.name {
+            map.insert("name".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.description {
+            map.insert("description".to_owned(), json!(v));
+        }
+        if let Some(v) = self.followers {
+            map.insert("followers".to_owned(), json!(v));
+        }
+        if let Some(v) = self.following {
+            map.insert("following".to_owned(), json!(v));
+        }
+        if let Some(v) = self.tweets {
+            map.insert("tweets".to_owned(), json!(v));
+        }
+        if let Some(v) = self.likes {
+            map.insert("likes".to_owned(), json!(v));
+        }
+        if let Some(v) = self.media_count {
+            map.insert("media_count".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.joined {
+            map.insert("joined".to_owned(), json!(v));
+        }
+        if let Some(v) = &self.avatar_url {
+            map.insert("avatar_url".to_owned(), json!(v));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct XSearchOptions<'a> {
+    pub(super) limit: usize,
+    pub(super) provider_url: Option<&'a str>,
+    pub(super) no_local_search: bool,
+    pub(super) no_decompose: bool,
+    pub(super) no_hydrate: bool,
+    pub(super) posts_only: bool,
+    pub(super) sort: XSearchSort,
+    pub(super) min_likes: Option<u64>,
+    pub(super) since: Option<&'a str>,
 }
 
 pub(super) fn posts_to_json(posts: &[XPost]) -> Value {
@@ -642,7 +751,11 @@ pub fn run(args: XArgs) -> Result<(), String> {
 
     let payload = rt.block_on(async move {
         match &args.action {
-            XAction::Read { target } => run_read(&cfg, target).await,
+            XAction::Read {
+                target,
+                unroll,
+                max_thread,
+            } => run_read(&cfg, target, *unroll, *max_thread).await,
             XAction::Comments {
                 target,
                 count,
@@ -653,23 +766,43 @@ pub fn run(args: XArgs) -> Result<(), String> {
                 handle,
                 count,
                 no_replies,
-            } => run_profile(&cfg, handle, *count, !no_replies).await,
+                provider_url,
+                no_local_search,
+            } => {
+                run_profile(
+                    &cfg,
+                    handle,
+                    *count,
+                    !no_replies,
+                    provider_url.as_deref(),
+                    *no_local_search,
+                )
+                .await
+            }
             XAction::Search {
                 query,
                 limit,
                 provider_url,
                 no_local_search,
                 no_decompose,
+                no_hydrate,
+                posts_only,
+                sort,
+                min_likes,
+                since,
             } => {
-                run_search(
-                    &cfg,
-                    query,
-                    *limit,
-                    provider_url.as_deref(),
-                    *no_local_search,
-                    *no_decompose,
-                )
-                .await
+                let opts = XSearchOptions {
+                    limit: *limit,
+                    provider_url: provider_url.as_deref(),
+                    no_local_search: *no_local_search,
+                    no_decompose: *no_decompose,
+                    no_hydrate: *no_hydrate,
+                    posts_only: *posts_only,
+                    sort: *sort,
+                    min_likes: *min_likes,
+                    since: since.as_deref(),
+                };
+                run_search(&cfg, query, &opts).await
             }
         }
     })?;
