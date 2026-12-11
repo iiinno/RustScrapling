@@ -101,6 +101,9 @@ pub struct RequestOptions {
     /// Wait for a CSS selector to become visible in browser tiers.
     #[arg(long, value_name = "CSS")]
     pub wait_selector: Option<String>,
+    /// Non-destructively unfold closed <details>, aria-expanded accordions, [role="tab"] panels, and safe "Show more" controls in browser tiers.
+    #[arg(long)]
+    pub unfold: bool,
     /// Launch Chrome with `--no-sandbox` (unsafe; only for root or containers without a usable sandbox).
     #[arg(long)]
     pub chrome_no_sandbox: bool,
@@ -282,6 +285,13 @@ pub(crate) fn refuse_browser_only_options(options: &RequestOptions) -> Result<()
             "Use `rustscrapling fetch`, `rustscrapling stealth` or `rustscrapling auto`",
         ));
     }
+    if options.unfold {
+        return Err(error(
+            "invalid_arguments",
+            "--unfold needs a browser tier",
+            "Use `rustscrapling fetch`, `rustscrapling stealth` or `rustscrapling auto`",
+        ));
+    }
     Ok(())
 }
 
@@ -457,6 +467,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.network_idle
         && options.wait.is_none()
         && options.wait_selector.is_none()
+        && !options.unfold
         && !options.chrome_no_sandbox
         && options.timezone.is_none()
         && options.locale.is_none()
@@ -968,6 +979,10 @@ fn execute_tier(
         };
         let chrome_no_sandbox =
             options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
+        let pre_extract = rustscrapling_browser::PreExtractOptions {
+            unfold: options.unfold,
+            ..Default::default()
+        };
         let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
             chrome_path: options.chrome_path.clone(),
             obscura_path: options.obscura_path.clone(),
@@ -976,10 +991,10 @@ fn execute_tier(
             init_script,
             wait: wait_policy,
             chrome_no_sandbox,
+            pre_extract,
             limitbreak: lb.clone(),
             fingerprint: browser_lane_fingerprint(options, &fingerprint),
             explicit_timezone,
-            ..Default::default()
         });
         if let Some(lane) = &lane {
             fetcher = fetcher.with_browser(lane.backend());
@@ -992,11 +1007,16 @@ fn execute_tier(
         ) {
             fetcher = fetcher.with_auth(auth_runtime);
         }
+        let effective_tier = if options.unfold && tier == FetchTier::Auto {
+            FetchTier::Browser
+        } else {
+            tier
+        };
         let mut req = HttpRequest::get(target);
-        if should_negotiate_markdown(options, tier == FetchTier::Auto) {
+        if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
             req = req.prefer_markdown();
         }
-        let outcome = tokio::time::timeout_at(deadline, fetcher.fetch(req, tier)).await;
+        let outcome = tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await;
         // Close the browsers before the runtime goes away, so their throwaway
         // profiles are deleted while the child handles are still valid. This
         // also runs after the deadline, so a timed-out browser is not leaked.

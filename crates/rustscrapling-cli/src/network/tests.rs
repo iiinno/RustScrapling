@@ -87,6 +87,7 @@ fn transport_options_scales_read_timeout_with_flag() {
         network_idle: false,
         wait: None,
         wait_selector: None,
+        unfold: false,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,
             profile: None,
