@@ -102,6 +102,7 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--obscura-path",
     "--only-main-content",
     "--out",
+    "--output",
     "--params",
     "--parser",
     "--password-store",
@@ -250,7 +251,11 @@ impl InvocationContext {
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.starts_with('-'))
                 {
-                    ctx.nested_subcommand = Some(nested.to_owned());
+                    if looks_like_http_url(nested) {
+                        ctx.target_url = Some(nested.to_owned());
+                    } else {
+                        ctx.nested_subcommand = Some(nested.to_owned());
+                    }
                     3
                 } else {
                     2
@@ -669,6 +674,22 @@ fn is_proxy_transport(message: &str, hint: &str) -> bool {
     m.contains("proxy") || h.contains("proxy")
 }
 
+fn extract_suggested_command(ctx: &InvocationContext, safe_url: Option<&str>) -> String {
+    const EXTRACT_SUBCOMMANDS: &[&str] = &["get", "post", "put", "delete", "fetch"];
+    let sub = ctx
+        .nested_subcommand
+        .as_deref()
+        .filter(|s| EXTRACT_SUBCOMMANDS.contains(s))
+        .unwrap_or("get");
+    match safe_url {
+        Some(url) => format!(
+            "{CANONICAL_BIN} extract {sub} {} <OUTPUT_FILE>",
+            shell_token(url)
+        ),
+        None => format!("{CANONICAL_BIN} extract {sub} <URL> <OUTPUT_FILE>"),
+    }
+}
+
 fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> RecoveryMeta {
     let kind = error_obj
         .get("kind")
@@ -700,11 +721,16 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
     let (mut exit_code, mut retryable, mut suggested_action) = base_meta_for_kind(kind);
 
     let suggested_command = match kind {
-        "invalid_request" | "invalid_arguments" => ctx
-            .subcommand
-            .as_deref()
-            .filter(|sub| KNOWN_SUBCOMMANDS.contains(sub))
-            .map(|sub| format!("{CANONICAL_BIN} {sub} --help")),
+        "invalid_request" | "invalid_arguments" => {
+            if ctx.subcommand.as_deref() == Some("extract") {
+                Some(extract_suggested_command(ctx, safe_url.as_deref()))
+            } else {
+                ctx.subcommand
+                    .as_deref()
+                    .filter(|sub| KNOWN_SUBCOMMANDS.contains(sub))
+                    .map(|sub| format!("{CANONICAL_BIN} {sub} --help"))
+            }
+        }
 
         "timeout" | "stage_timeout" => {
             if ctx.subcommand.as_deref() == Some("daemon") {
@@ -1324,5 +1350,74 @@ mod tests {
             .iter()
             .any(|e| e["kind"] == "timeout" && e["retryable"] == true));
         assert_eq!(exit_codes_catalog().as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn extract_invalid_arguments_suggests_runnable_extract_usage() {
+        let err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "invalid_arguments",
+                "message": "unrecognized subcommand 'https://example.com'",
+                "hint": "Specify a subcommand"
+            }
+        });
+
+        let (out, code) = enrich(
+            err.clone(),
+            &[
+                "rscr",
+                "extract",
+                "https://example.com/page",
+                "-o",
+                "out.html",
+            ],
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(out["error"]["suggested_action"], "fix_arguments");
+        assert_eq!(
+            out["error"]["suggested_command"],
+            "rustscrapling extract get https://example.com/page <OUTPUT_FILE>"
+        );
+
+        let (out_secret, code) = enrich(
+            err.clone(),
+            &[
+                "rscr",
+                "extract",
+                "https://alice:secret@example.com/page?token=tok123&p=1",
+                "-o",
+                "out.html",
+            ],
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            out_secret["error"]["suggested_command"],
+            "rustscrapling extract get 'https://example.com/page?p=1' <OUTPUT_FILE>"
+        );
+
+        let (out_fetch, code) = enrich(
+            err.clone(),
+            &[
+                "rscr",
+                "extract",
+                "fetch",
+                "--output",
+                "out.md",
+                "https://example.com/app",
+            ],
+        );
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            out_fetch["error"]["suggested_command"],
+            "rustscrapling extract fetch https://example.com/app <OUTPUT_FILE>"
+        );
+
+        let (out_unknown, code) = enrich(err, &["rscr", "extract", "no-such-command"]);
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            out_unknown["error"]["suggested_command"],
+            "rustscrapling extract get <URL> <OUTPUT_FILE>"
+        );
     }
 }

@@ -961,3 +961,207 @@ fn extract_fetch_solve_cloudflare_reports_an_unsolved_challenge_with_real_chrome
     assert!(!out.exists(), "the challenge page was saved");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn extract_accepts_output_flag_and_rejects_positional_conflict() {
+    let base = serve();
+    let dir = std::env::temp_dir().join(format!("rs-extract-outflag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let echo_url = format!("{base}/echo");
+
+    // 1. `-o` short flag on `extract get`
+    let short_out = dir.join("short.html");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "extract",
+            "get",
+            &echo_url,
+            "-o",
+            short_out.to_str().unwrap(),
+        ])
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["saved_to"], short_out.to_str().unwrap());
+    let short_html = std::fs::read_to_string(&short_out).unwrap();
+    assert!(
+        short_html.contains("<h1>Echo</h1>") && short_html.contains("GET"),
+        "unexpected html: {short_html}"
+    );
+
+    // 2. `--output` long flag on `extract get`
+    let long_out = dir.join("long.md");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "extract",
+            "get",
+            &echo_url,
+            "--output",
+            long_out.to_str().unwrap(),
+        ])
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["saved_to"], long_out.to_str().unwrap());
+    assert!(std::fs::read_to_string(&long_out).unwrap().contains("Echo"));
+
+    // 3. `-o` short flag on `extract post`
+    let post_out = dir.join("post.txt");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args([
+            "extract",
+            "post",
+            &echo_url,
+            "-o",
+            post_out.to_str().unwrap(),
+            "-d",
+            "a=1",
+        ])
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_to_string(&post_out).unwrap().contains("POST"));
+
+    // 4. Conflict: both positional output file and `-o` / `--output` -> rc=2 without writing
+    for flag in ["-o", "--output"] {
+        let pos_file = dir.join(format!(
+            "conflict-pos-{}.html",
+            flag.trim_start_matches('-')
+        ));
+        let flag_file = dir.join(format!(
+            "conflict-flag-{}.html",
+            flag.trim_start_matches('-')
+        ));
+        let output = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+            .args([
+                "extract",
+                "get",
+                &echo_url,
+                pos_file.to_str().unwrap(),
+                flag,
+                flag_file.to_str().unwrap(),
+            ])
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "flag={flag}");
+        let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(err["error"]["kind"], "invalid_arguments", "{err}");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("both"),
+            "{err}"
+        );
+        assert_eq!(
+            err["error"]["suggested_command"],
+            format!("rustscrapling extract get {echo_url} <OUTPUT_FILE>"),
+            "{err}"
+        );
+        assert!(!pos_file.exists(), "positional file must not be written");
+        assert!(!flag_file.exists(), "flag file must not be written");
+    }
+
+    // 5. Missing both positional output and `-o`/`--output` -> rc=2 with suggested_command
+    let missing = Command::new(env!("CARGO_BIN_EXE_rustscrapling"))
+        .args(["extract", "get", &echo_url])
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(err["error"]["kind"], "invalid_arguments", "{err}");
+    assert_eq!(
+        err["error"]["suggested_command"],
+        format!("rustscrapling extract get {echo_url} <OUTPUT_FILE>"),
+        "{err}"
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn extract_rc2_parse_errors_emit_suggested_command_and_usage() {
+    let bin = env!("CARGO_BIN_EXE_rustscrapling");
+
+    // 1. Missing subcommand: `extract <URL> -o out.html`
+    let missing_sub = Command::new(bin)
+        .args(["extract", "https://example.com/page", "-o", "out.html"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_sub.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&missing_sub.stderr).unwrap();
+    assert_eq!(err["schema_version"], 1);
+    assert_eq!(err["error"]["kind"], "invalid_arguments", "{err}");
+    assert_eq!(err["error"]["suggested_action"], "fix_arguments", "{err}");
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("extract get <URL> <OUTPUT_FILE>"),
+        "{err}"
+    );
+    assert_eq!(
+        err["error"]["suggested_command"],
+        "rustscrapling extract get https://example.com/page <OUTPUT_FILE>",
+        "{err}"
+    );
+
+    // 2. Secret-bearing URL in missing-subcommand invocation is sanitized
+    let secret_sub = Command::new(bin)
+        .args([
+            "extract",
+            "https://user:s3cr3t@example.com/p?token=tok123",
+            "-o",
+            "out.html",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(secret_sub.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&secret_sub.stderr).unwrap();
+    assert_eq!(
+        err["error"]["suggested_command"],
+        "rustscrapling extract get https://example.com/p <OUTPUT_FILE>",
+        "{err}"
+    );
+
+    // 3. Missing URL on `extract get` and `extract fetch`
+    let missing_url = Command::new(bin).args(["extract", "get"]).output().unwrap();
+    assert_eq!(missing_url.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&missing_url.stderr).unwrap();
+    assert_eq!(err["error"]["kind"], "invalid_arguments", "{err}");
+    assert_eq!(
+        err["error"]["suggested_command"], "rustscrapling extract get <URL> <OUTPUT_FILE>",
+        "{err}"
+    );
+
+    let missing_fetch_url = Command::new(bin)
+        .args(["extract", "fetch", "--output", "out.md"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_fetch_url.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&missing_fetch_url.stderr).unwrap();
+    assert_eq!(err["error"]["kind"], "invalid_arguments", "{err}");
+    assert_eq!(
+        err["error"]["suggested_command"], "rustscrapling extract fetch <URL> <OUTPUT_FILE>",
+        "{err}"
+    );
+}

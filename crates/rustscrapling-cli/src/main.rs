@@ -948,7 +948,22 @@ fn element_ids(selections: Vec<Selection>) -> Vec<NodeId> {
 
 fn run() -> Result<(), String> {
     let args = ai_ergonomics::preprocess_args(std::env::args_os().collect())?;
-    let cli = Cli::parse_from(args);
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if args.get(1).and_then(|s| s.to_str()) == Some("extract")
+                && !matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp
+                        | clap::error::ErrorKind::DisplayVersion
+                        | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                )
+            {
+                return Err(extract::format_parse_error(&err, &args));
+            }
+            err.exit();
+        }
+    };
     match cli.command {
         Command::Daemon(args) => daemon::run(args),
         Command::Session(args) => sessions::run_session(args),
