@@ -52,7 +52,11 @@ enum ExtractCommand {
 #[derive(Args)]
 struct HttpArgs {
     url: String,
-    output_file: PathBuf,
+    /// Output file path (.html/.md/.txt). May also be passed via `-o`/`--output`.
+    output_file: Option<PathBuf>,
+    /// Output file path (.html/.md/.txt); conflicts with positional OUTPUT_FILE.
+    #[arg(short = 'o', long = "output", value_name = "OUTPUT_FILE")]
+    output: Option<PathBuf>,
     /// Extract only main content and sanitize hidden elements for AI consumption.
     #[arg(long)]
     ai_targeted: bool,
@@ -103,7 +107,11 @@ struct HttpArgs {
 #[derive(Args)]
 struct BrowserArgs {
     url: String,
-    output_file: PathBuf,
+    /// Output file path (.html/.md/.txt). May also be passed via `-o`/`--output`.
+    output_file: Option<PathBuf>,
+    /// Output file path (.html/.md/.txt); conflicts with positional OUTPUT_FILE.
+    #[arg(short = 'o', long = "output", value_name = "OUTPUT_FILE")]
+    output: Option<PathBuf>,
     #[arg(long)]
     ai_targeted: bool,
     /// Browser executable (falls back to SCRAPLING_EXECUTABLE_PATH).
@@ -203,6 +211,70 @@ fn format_for(path: &Path) -> Result<(&'static str, &'static str), String> {
             "Choose an output file ending in .md, .html or .txt",
         ))
     }
+}
+
+/// Resolve the output path from either the positional `OUTPUT_FILE` or
+/// `-o`/`--output`, rejecting both together or neither with a typed
+/// `invalid_arguments` error.
+fn resolve_output_file(
+    positional: Option<&PathBuf>,
+    flag: Option<&PathBuf>,
+    subcmd: &str,
+) -> Result<PathBuf, String> {
+    match (positional, flag) {
+        (Some(pos), Some(opt)) => Err(error(
+            "invalid_arguments",
+            format!(
+                "Output file specified both positionally ('{}') and via -o/--output ('{}')",
+                pos.display(),
+                opt.display()
+            ),
+            &format!(
+                "Pass either a positional output file (`rustscrapling extract {subcmd} <URL> <OUTPUT_FILE>`) or `-o <OUTPUT_FILE>`, not both"
+            ),
+        )),
+        (Some(path), None) | (None, Some(path)) => Ok(path.clone()),
+        (None, None) => Err(error(
+            "invalid_arguments",
+            format!("Missing output file for `extract {subcmd}`"),
+            &format!(
+                "Usage: rustscrapling extract {subcmd} <URL> <OUTPUT_FILE> (or `rustscrapling extract {subcmd} <URL> -o <OUTPUT_FILE>`)"
+            ),
+        )),
+    }
+}
+
+/// Format a `clap` argument parse error for `extract` as a structured
+/// `invalid_arguments` JSON error so `error_meta::format_cli_error` can attach
+/// `suggested_command` and exit with `rc=2`.
+pub fn format_parse_error(err: &clap::Error, raw_args: &[std::ffi::OsString]) -> String {
+    let raw_message = err.to_string();
+    let summary: Vec<&str> = raw_message
+        .lines()
+        .take_while(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with("Usage:") && !trimmed.starts_with("For more information")
+        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let message = if summary.is_empty() {
+        "invalid extract arguments".to_owned()
+    } else {
+        let joined = summary.join(" ");
+        joined.strip_prefix("error: ").unwrap_or(&joined).to_owned()
+    };
+    let subcmd = raw_args
+        .get(2)
+        .and_then(|s| s.to_str())
+        .filter(|s| matches!(*s, "get" | "post" | "put" | "delete" | "fetch"));
+    let hint = match subcmd {
+        Some(sub) => format!(
+            "Usage: rustscrapling extract {sub} <URL> <OUTPUT_FILE> (or `rustscrapling extract {sub} <URL> -o <OUTPUT_FILE>`)"
+        ),
+        None => "Specify a subcommand (get, post, put, delete, fetch): `rustscrapling extract get <URL> <OUTPUT_FILE>` or `rustscrapling extract get <URL> -o <OUTPUT_FILE>`".to_owned(),
+    };
+    error("invalid_arguments", message, &hint)
 }
 
 fn object(pairs: Vec<(String, String)>) -> Value {
@@ -434,19 +506,24 @@ async fn fetch_browser(args: &BrowserArgs, format: &str) -> Result<Value, String
 }
 
 pub fn run(args: ExtractArgs) -> Result<(), String> {
-    let (output, format, separator) = match &args.command {
-        ExtractCommand::Get(a)
-        | ExtractCommand::Post(a)
-        | ExtractCommand::Put(a)
-        | ExtractCommand::Delete(a) => {
-            let (format, separator) = format_for(&a.output_file)?;
-            (a.output_file.clone(), format, separator)
+    let output = match &args.command {
+        ExtractCommand::Get(a) => {
+            resolve_output_file(a.output_file.as_ref(), a.output.as_ref(), "get")?
+        }
+        ExtractCommand::Post(a) => {
+            resolve_output_file(a.output_file.as_ref(), a.output.as_ref(), "post")?
+        }
+        ExtractCommand::Put(a) => {
+            resolve_output_file(a.output_file.as_ref(), a.output.as_ref(), "put")?
+        }
+        ExtractCommand::Delete(a) => {
+            resolve_output_file(a.output_file.as_ref(), a.output.as_ref(), "delete")?
         }
         ExtractCommand::Fetch(a) => {
-            let (format, separator) = format_for(&a.output_file)?;
-            (a.output_file.clone(), format, separator)
+            resolve_output_file(a.output_file.as_ref(), a.output.as_ref(), "fetch")?
         }
     };
+    let (format, separator) = format_for(&output)?;
     if let ExtractCommand::Get(a) | ExtractCommand::Delete(a) = &args.command {
         if a.json.is_some() || a.data.is_some() {
             return Err(error(
@@ -583,4 +660,108 @@ pub fn run(args: ExtractArgs) -> Result<(), String> {
         format!("Content successfully saved to '{}'", path.display()),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn resolve_output_file_accepts_positional_or_flag_and_rejects_conflict_or_missing() {
+        let pos = PathBuf::from("a.html");
+        let flag = PathBuf::from("b.html");
+
+        assert_eq!(
+            resolve_output_file(Some(&pos), None, "get").unwrap(),
+            PathBuf::from("a.html")
+        );
+        assert_eq!(
+            resolve_output_file(None, Some(&flag), "get").unwrap(),
+            PathBuf::from("b.html")
+        );
+
+        let conflict: Value =
+            serde_json::from_str(&resolve_output_file(Some(&pos), Some(&flag), "get").unwrap_err())
+                .unwrap();
+        assert_eq!(conflict["error"]["kind"], "invalid_arguments");
+        assert!(conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("both"));
+        assert!(conflict["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("extract get <URL> <OUTPUT_FILE>"));
+
+        let missing: Value =
+            serde_json::from_str(&resolve_output_file(None, None, "fetch").unwrap_err()).unwrap();
+        assert_eq!(missing["error"]["kind"], "invalid_arguments");
+        assert!(missing["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("extract fetch <URL> <OUTPUT_FILE>"));
+    }
+
+    #[test]
+    fn format_parse_error_emits_usage_hint_for_missing_or_known_subcommand() {
+        let cmd = clap::Command::new("rustscrapling").subcommand(
+            clap::Command::new("extract")
+                .subcommand_required(true)
+                .subcommand(
+                    clap::Command::new("get")
+                        .arg(clap::Arg::new("url").value_name("URL").required(true)),
+                ),
+        );
+
+        let err = cmd
+            .clone()
+            .try_get_matches_from([
+                "rustscrapling",
+                "extract",
+                "https://example.com",
+                "-o",
+                "a.html",
+            ])
+            .unwrap_err();
+        let raw_args: Vec<OsString> = [
+            "rustscrapling",
+            "extract",
+            "https://example.com",
+            "-o",
+            "a.html",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let doc: Value = serde_json::from_str(&format_parse_error(&err, &raw_args)).unwrap();
+        assert_eq!(doc["error"]["kind"], "invalid_arguments");
+        assert!(doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.com"));
+        assert!(doc["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("rustscrapling extract get <URL> <OUTPUT_FILE>"));
+
+        let missing_url_err = cmd
+            .try_get_matches_from(["rustscrapling", "extract", "get"])
+            .unwrap_err();
+        let raw_get: Vec<OsString> = ["rustscrapling", "extract", "get"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let doc_get: Value =
+            serde_json::from_str(&format_parse_error(&missing_url_err, &raw_get)).unwrap();
+        assert_eq!(doc_get["error"]["kind"], "invalid_arguments");
+        assert!(doc_get["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("<URL>"));
+        assert!(doc_get["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("rustscrapling extract get <URL> <OUTPUT_FILE>"));
+    }
 }
