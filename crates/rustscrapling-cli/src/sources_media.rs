@@ -28,8 +28,12 @@ use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, HttpResponse};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::network::{OutputFormat, RequestOptions};
+use crate::network::OutputFormat;
 use crate::output_controls::OutputControlArgs;
+use crate::sources_common::{
+    build_passthrough_request_options, classify_status_kind, decode_response_text, env_non_empty,
+    response_header, typed_error, PassthroughRequestOpts, SourceErrorKind,
+};
 
 pub const YOUTUBE_BASE_URL_ENV: &str = "RUSTSCRAPLING_YOUTUBE_BASE_URL";
 
@@ -76,20 +80,11 @@ pub struct MediaArgs {
     /// Custom PEM certificate authority bundle; TLS verification stays on.
     #[arg(long)]
     pub ca_bundle: Option<PathBuf>,
+    /// Allow returning exit 0 when no transcript cues (or podcast show notes) are found.
+    #[arg(long)]
+    pub allow_empty: bool,
     #[command(flatten)]
     pub output_controls: OutputControlArgs,
-}
-
-fn media_error(kind: &str, message: &str, hint: &str) -> String {
-    json!({
-        "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message,
-            "hint": hint,
-        }
-    })
-    .to_string()
 }
 
 fn parse_lang_list(raw: Option<&str>) -> Vec<String> {
@@ -106,12 +101,7 @@ fn resolve_youtube_base_override(explicit: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_owned())
-        .or_else(|| {
-            std::env::var(YOUTUBE_BASE_URL_ENV)
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_owned())
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| env_non_empty(YOUTUBE_BASE_URL_ENV).map(|s| s.trim_end_matches('/').to_owned()))
 }
 
 fn rewrite_host_if_override(raw_url: &str, base_override: Option<&str>) -> String {
@@ -134,17 +124,13 @@ fn rewrite_host_if_override(raw_url: &str, base_override: Option<&str>) -> Strin
     target.into()
 }
 
-fn response_header<'a>(resp: &'a HttpResponse, name: &str) -> Option<&'a str> {
-    resp.headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
-fn decode_response_text(resp: &HttpResponse) -> String {
-    let (decoded, _) =
-        rustscrapling_http::decode_body_owned(&resp.headers, resp.body.clone(), &resp.final_url);
-    decoded
+fn media_http_status_error(status: u16, context: &str, hint: &str) -> String {
+    let kind = classify_status_kind(status, status == 401);
+    typed_error(
+        kind.as_str(),
+        format!("{context} returned HTTP {status}"),
+        hint,
+    )
 }
 
 async fn http_get_text(
@@ -160,7 +146,7 @@ async fn http_get_text(
         );
     req = req.header("Accept", "*/*");
     let resp = client.request(req).await.map_err(|err| {
-        media_error(
+        typed_error(
             err.kind.as_str(),
             &err.message,
             "Check network connectivity, proxy settings, or --youtube-base-url",
@@ -187,7 +173,11 @@ pub(crate) fn is_media_http_response(resp: &HttpResponse) -> bool {
     if ct.contains("text/vtt") || ct.contains("subrip") || ct.contains("application/srt") {
         return true;
     }
-    let prefix = String::from_utf8_lossy(&resp.body[..resp.body.len().min(16_384)]);
+    let (prefix, _) = rustscrapling_http::decode_body_owned(
+        &resp.headers,
+        resp.body[..resp.body.len().min(16_384)].to_vec(),
+        &resp.final_url,
+    );
     let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with("WEBVTT") {
         return true;
@@ -236,14 +226,35 @@ pub(crate) async fn fetch_youtube_document(
     youtube_base_override: Option<&str>,
     query: Option<&str>,
 ) -> Result<(Value, ExtractedPage), String> {
+    fetch_youtube_document_inner(
+        client,
+        original_url,
+        preferred_langs,
+        prefer_auto,
+        youtube_base_override,
+        query,
+        false,
+    )
+    .await
+}
+
+async fn fetch_youtube_document_inner(
+    client: &HttpClient,
+    original_url: &str,
+    preferred_langs: &[String],
+    prefer_auto: bool,
+    youtube_base_override: Option<&str>,
+    query: Option<&str>,
+    allow_empty: bool,
+) -> Result<(Value, ExtractedPage), String> {
     let base_override = resolve_youtube_base_override(youtube_base_override);
     let parsed_input = Url::parse(original_url).ok();
     let video_id = extract_youtube_video_id(original_url)
         .or_else(|| parsed_input.as_ref().and_then(extract_youtube_video_id_any_host))
         .ok_or_else(|| {
-            media_error(
+            typed_error(
                 "invalid_request",
-                &format!("Could not extract YouTube video ID from '{original_url}'"),
+                format!("Could not extract YouTube video ID from '{original_url}'"),
                 "Provide a YouTube URL like https://www.youtube.com/watch?v=<ID> or https://youtu.be/<ID>",
             )
         })?;
@@ -268,17 +279,17 @@ pub(crate) async fn fetch_youtube_document(
     let (watch_resp, watch_html) =
         http_get_text(client, &watch_url, accept_lang.as_deref()).await?;
     if !(200..300).contains(&watch_resp.status) {
-        return Err(media_error(
-            "http_status",
-            &format!("YouTube watch page returned HTTP {}", watch_resp.status),
+        return Err(media_http_status_error(
+            watch_resp.status,
+            "YouTube watch page",
             "Verify the video URL is public and reachable",
         ));
     }
 
     let info = parse_youtube_watch_html(&watch_html, Some(&watch_resp.final_url)).map_err(|e| {
-        media_error(
+        typed_error(
             "parse",
-            &e,
+            e,
             "Ensure the URL points to a public YouTube watch page",
         )
     })?;
@@ -289,6 +300,7 @@ pub(crate) async fn fetch_youtube_document(
     let mut transcript_url = None;
     let mut language = None;
     let mut caption_kind = None;
+    let mut last_track_error: Option<String> = None;
 
     if let Some(track) = selected {
         language = Some(track.language.clone());
@@ -307,23 +319,57 @@ pub(crate) async fn fetch_youtube_document(
         ];
 
         for (candidate_url, hint) in candidates {
-            if let Ok((resp, body)) =
-                http_get_text(client, &candidate_url, accept_lang.as_deref()).await
-            {
-                if (200..300).contains(&resp.status) && !body.trim().is_empty() {
+            match http_get_text(client, &candidate_url, accept_lang.as_deref()).await {
+                Ok((resp, body)) => {
+                    if !(200..300).contains(&resp.status) {
+                        last_track_error = Some(media_http_status_error(
+                            resp.status,
+                            "YouTube timedtext endpoint",
+                            "Retry later or pass --lang to select another caption track",
+                        ));
+                        continue;
+                    }
+                    if body.trim().is_empty() {
+                        continue;
+                    }
                     let ct = response_header(&resp, "content-type");
-                    if let Ok((fmt, parsed_cues)) = parse_transcript(&body, None, ct)
+                    match parse_transcript(&body, None, ct)
                         .or_else(|_| parse_transcript(&body, hint, ct))
                     {
-                        if !parsed_cues.is_empty() {
+                        Ok((fmt, parsed_cues)) if !parsed_cues.is_empty() => {
                             cues = parsed_cues;
                             transcript_format = Some(fmt);
                             transcript_url = Some(candidate_url);
+                            last_track_error = None;
                             break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            last_track_error = Some(typed_error(
+                                "parse",
+                                e,
+                                "Caption track response could not be parsed as JSON3, WebVTT, or XML",
+                            ));
                         }
                     }
                 }
+                Err(e) => {
+                    last_track_error = Some(e);
+                }
             }
+        }
+    }
+
+    if cues.is_empty() {
+        if let Some(err) = last_track_error {
+            return Err(err);
+        }
+        if !allow_empty {
+            return Err(typed_error(
+                SourceErrorKind::Empty.as_str(),
+                "YouTube video returned no extractable caption cues",
+                "Try --prefer-auto, another --lang, or pass --allow-empty to return metadata without cues",
+            ));
         }
     }
 
@@ -365,6 +411,25 @@ pub(crate) async fn extract_media_from_response(
     preferred_langs: &[String],
     query: Option<&str>,
 ) -> Result<(Value, ExtractedPage), String> {
+    extract_media_from_response_inner(
+        client,
+        resp,
+        episode_selector,
+        preferred_langs,
+        query,
+        false,
+    )
+    .await
+}
+
+async fn extract_media_from_response_inner(
+    client: &HttpClient,
+    resp: &HttpResponse,
+    episode_selector: Option<&str>,
+    preferred_langs: &[String],
+    query: Option<&str>,
+    allow_empty: bool,
+) -> Result<(Value, ExtractedPage), String> {
     let ct = response_header(resp, "content-type").map(str::to_owned);
     let body = decode_response_text(resp);
     let accept_lang = if preferred_langs.is_empty() {
@@ -375,9 +440,9 @@ pub(crate) async fn extract_media_from_response(
 
     if is_podcast_rss(&body, ct.as_deref()) {
         let feed = parse_podcast_rss(&body, Some(&resp.final_url))
-            .map_err(|e| media_error("parse", &e, "Verify the Podcast RSS XML is valid"))?;
+            .map_err(|e| typed_error("parse", e, "Verify the Podcast RSS XML is valid"))?;
         let ep = select_podcast_episode(&feed, episode_selector).ok_or_else(|| {
-            media_error(
+            typed_error(
                 "invalid_request",
                 "Requested podcast episode was not found in feed",
                 "Use a 1-based episode index or matching title substring with --episode",
@@ -403,23 +468,55 @@ pub(crate) async fn extract_media_from_response(
         let mut transcript_format = None;
         let mut transcript_url = None;
         let mut language = feed.language.clone();
+        let mut last_transcript_error: Option<String> = None;
 
         if let Some(tr_link) = select_podcast_transcript(&ep.transcripts, preferred_langs) {
             if tr_link.language.is_some() {
                 language = tr_link.language.clone();
             }
-            if let Ok((tr_resp, tr_body)) =
-                http_get_text(client, &tr_link.url, accept_lang.as_deref()).await
-            {
-                if (200..300).contains(&tr_resp.status) {
-                    let tr_ct =
-                        response_header(&tr_resp, "content-type").or(tr_link.mime_type.as_deref());
-                    if let Ok((fmt, parsed_cues)) = parse_transcript(&tr_body, None, tr_ct) {
-                        cues = parsed_cues;
-                        transcript_format = Some(fmt);
-                        transcript_url = Some(tr_link.url.clone());
+            match http_get_text(client, &tr_link.url, accept_lang.as_deref()).await {
+                Ok((tr_resp, tr_body)) => {
+                    if !(200..300).contains(&tr_resp.status) {
+                        last_transcript_error = Some(media_http_status_error(
+                            tr_resp.status,
+                            "Podcast transcript URL",
+                            "Verify the <podcast:transcript> URL is reachable",
+                        ));
+                    } else {
+                        let tr_ct = response_header(&tr_resp, "content-type")
+                            .or(tr_link.mime_type.as_deref());
+                        match parse_transcript(&tr_body, None, tr_ct) {
+                            Ok((fmt, parsed_cues)) => {
+                                cues = parsed_cues;
+                                transcript_format = Some(fmt);
+                                transcript_url = Some(tr_link.url.clone());
+                            }
+                            Err(e) => {
+                                last_transcript_error = Some(typed_error(
+                                    "parse",
+                                    e,
+                                    "Podcast transcript response could not be parsed",
+                                ));
+                            }
+                        }
                     }
                 }
+                Err(e) => {
+                    last_transcript_error = Some(e);
+                }
+            }
+        }
+
+        if cues.is_empty() && ep.show_notes.is_empty() {
+            if let Some(err) = last_transcript_error {
+                return Err(err);
+            }
+            if !allow_empty {
+                return Err(typed_error(
+                    SourceErrorKind::Empty.as_str(),
+                    "Podcast episode contained no transcript cues or show notes",
+                    "Pass --allow-empty to return episode metadata without transcript content",
+                ));
             }
         }
 
@@ -451,12 +548,19 @@ pub(crate) async fn extract_media_from_response(
     }
 
     let (fmt, cues) = parse_transcript(&body, None, ct.as_deref()).map_err(|e| {
-        media_error(
+        typed_error(
             "parse",
-            &e,
+            e,
             "Provide a valid WebVTT, SRT, or JSON transcript",
         )
     })?;
+    if cues.is_empty() && !allow_empty {
+        return Err(typed_error(
+            SourceErrorKind::Empty.as_str(),
+            "Transcript contained no cues",
+            "Pass --allow-empty to accept an empty subtitle track",
+        ));
+    }
     let title = Url::parse(&resp.final_url)
         .ok()
         .and_then(|u| {
@@ -499,7 +603,7 @@ pub(crate) async fn extract_media_from_response(
 pub fn run(args: MediaArgs) -> Result<(), String> {
     args.output_controls.check_options(args.format)?;
     if args.timeout == 0 {
-        return Err(media_error(
+        return Err(typed_error(
             "invalid_request",
             "timeout must be positive",
             "Set --timeout to a positive number",
@@ -518,7 +622,7 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
     crate::policy::guard_http(&mut http_opts);
 
     let client = HttpClient::new(http_opts).map_err(|err| {
-        media_error(
+        typed_error(
             err.kind.as_str(),
             &err.message,
             "Check network/proxy/TLS settings",
@@ -528,7 +632,7 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| media_error("transport", &e.to_string(), "Check async runtime"))?;
+        .map_err(|e| typed_error("transport", e.to_string(), "Check async runtime"))?;
 
     let (document, page) = rt.block_on(async {
         let parsed_url = Url::parse(&args.url).ok();
@@ -540,13 +644,14 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
                     .is_some());
 
         if is_yt {
-            fetch_youtube_document(
+            fetch_youtube_document_inner(
                 &client,
                 &args.url,
                 &preferred_langs,
                 args.prefer_auto,
                 base_override.as_deref(),
                 args.query.as_deref(),
+                args.allow_empty,
             )
             .await
         } else {
@@ -557,85 +662,50 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
             };
             let (resp, _text) = http_get_text(&client, &args.url, accept_lang.as_deref()).await?;
             if !(200..300).contains(&resp.status) {
-                return Err(media_error(
-                    "http_status",
-                    &format!("Media source returned HTTP {}", resp.status),
+                return Err(media_http_status_error(
+                    resp.status,
+                    "Media source",
                     "Verify the URL is reachable",
                 ));
             }
             // If a mock server serves a YouTube watch page at a non-youtube host.
             let body_preview = decode_response_text(&resp);
             if body_preview.contains("ytInitialPlayerResponse") {
-                return fetch_youtube_document(
+                return fetch_youtube_document_inner(
                     &client,
                     &args.url,
                     &preferred_langs,
                     args.prefer_auto,
                     base_override.as_deref(),
                     args.query.as_deref(),
+                    args.allow_empty,
                 )
                 .await;
             }
-            extract_media_from_response(
+            extract_media_from_response_inner(
                 &client,
                 &resp,
                 args.episode.as_deref(),
                 &preferred_langs,
                 args.query.as_deref(),
+                args.allow_empty,
             )
             .await
         }
     })?;
 
-    let req_opts = RequestOptions {
+    let req_opts = build_passthrough_request_options(PassthroughRequestOpts {
         format: args.format,
         out: args.out,
         max_chars: args.max_chars,
         query: args.query,
-        impersonate: None,
         proxy: args.proxy,
-        retries: 0,
         timeout: args.timeout,
-        http3: false,
-        no_redirects: false,
         direct: args.direct,
         ca_bundle: args.ca_bundle,
-        data: None,
-        chrome_path: None,
-        obscura_path: None,
-        cdp_url: None,
-        init_script: None,
-        network_idle: false,
-        wait: None,
-        wait_selector: None,
-        chrome_no_sandbox: false,
-        timezone: None,
-        locale: None,
         accept_language: args.lang,
-        geoip_db: None,
-        persona: None,
-        llms_txt: false,
-        archive_fallback: false,
-        warmup: false,
-        mirror: false,
-        no_mirror: false,
-        mirror_config: None,
-        vault_profile: None,
-        vault_path: None,
-        no_distill: false,
-        distill_dir: None,
-        no_adapter: false,
-        adapter_dir: None,
-        use_brain: false,
-        brain_dir: None,
-        brain_ttl: None,
-        unfold: false,
-        limitbreak: crate::limitbreak::LimitBreakArgs {
-            limitbreak: false,
-            profile: None,
-        },
         output_controls: args.output_controls,
-    };
+    });
 
     crate::network::emit_output(document, &req_opts, Some(&page), None)
 }

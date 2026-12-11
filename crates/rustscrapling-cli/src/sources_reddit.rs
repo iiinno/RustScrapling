@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
@@ -25,6 +25,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 use url::Url;
+
+use crate::sources_common::{
+    decode_response_text, decode_xml_entities, env_non_empty, extract_xml_blocks,
+    extract_xml_tag_attr as extract_xml_attr, strip_cdata, typed_ladder_error, TtlFileCache,
+};
+pub use crate::sources_common::{
+    strip_control_chars, unix_secs_to_iso_utc, validate_redirect_target, wrap_untrusted,
+};
 
 const DEFAULT_REDDIT_RSS_BASE: &str = "https://www.reddit.com";
 const DEFAULT_ARCTIC_SHIFT_BASE: &str = "https://arctic-shift.photon-reddit.com";
@@ -45,12 +53,6 @@ const DEFAULT_REDLIB_INSTANCES: &[&str] = &[
 
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
-
-const RAW_START_PREFIX: &str = "<<<RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const RAW_END_PREFIX: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const UNTRUSTED_END_MARKER: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>";
-const ESCAPED_START_PREFIX: &str = "<<<_ESCAPED_RUSTSCRAPLING_UNTRUSTED_CONTENT";
-const ESCAPED_END_PREFIX: &str = "<<<_ESCAPED_END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
 
 const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS: usize = 3;
@@ -1213,51 +1215,6 @@ fn build_http_client(
     })
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.trim().to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    )
-}
-
-/// Enforce same-host HTTPS-only redirects.
-/// Loopback HTTP (`127.0.0.1` / `localhost` / `::1`) is allowed only when the
-/// initial request itself was loopback HTTP (for local mock testing), and
-/// HTTPS -> HTTP downgrades or cross-host redirects are always rejected.
-pub fn validate_redirect_target(
-    initial: &Url,
-    current: &Url,
-    location: &str,
-) -> Result<Url, String> {
-    let next = current
-        .join(location.trim())
-        .map_err(|e| format!("invalid redirect Location {location:?}: {e}"))?;
-
-    let initial_host = initial
-        .host_str()
-        .ok_or_else(|| "initial URL missing host".to_owned())?;
-    let next_host = next
-        .host_str()
-        .ok_or_else(|| "redirect target missing host".to_owned())?;
-
-    if !initial_host.eq_ignore_ascii_case(next_host)
-        || initial.port_or_known_default() != next.port_or_known_default()
-    {
-        return Err(format!(
-            "cross-host redirect blocked ({initial_host} -> {next_host})"
-        ));
-    }
-
-    let allow_loopback_http = initial.scheme() == "http" && is_loopback_host(initial_host);
-    match next.scheme() {
-        "https" => Ok(next),
-        "http" if allow_loopback_http => Ok(next),
-        other => Err(format!(
-            "non-HTTPS redirect scheme '{other}' blocked (only same-host https is allowed)"
-        )),
-    }
-}
-
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
@@ -1414,7 +1371,7 @@ async fn fetch_checked(
             continue;
         }
 
-        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        let text = decode_response_text(&resp);
 
         if resp.status == 429 {
             let retry_after = header_value(&resp.headers, "retry-after")
@@ -2180,130 +2137,9 @@ fn parse_rss_item(block: &str) -> Option<RawPost> {
     })
 }
 
-fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let mut blocks = Vec::new();
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut cursor = 0usize;
-
-    while let Some(rel_start) = xml[cursor..].find(&open_prefix) {
-        let start = cursor + rel_start;
-        let after_name = start + open_prefix.len();
-        let next_byte = xml.as_bytes().get(after_name).copied();
-        if !matches!(
-            next_byte,
-            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
-        ) {
-            cursor = after_name;
-            continue;
-        }
-        let Some(open_end_rel) = xml[after_name..].find('>') else {
-            break;
-        };
-        let open_end = after_name + open_end_rel;
-        if xml.as_bytes()[open_end.saturating_sub(1)] == b'/' {
-            cursor = open_end + 1;
-            continue;
-        }
-        let content_start = open_end + 1;
-        let Some(close_rel) = xml[content_start..].find(&close_tag) else {
-            break;
-        };
-        let content_end = content_start + close_rel;
-        blocks.push(&xml[content_start..content_end]);
-        cursor = content_end + close_tag.len();
-    }
-    blocks
-}
-
 fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
     let raw = extract_xml_blocks(xml, tag).into_iter().next()?;
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-    {
-        Some(inner.trim().to_owned())
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
-fn extract_xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-    let open_prefix = format!("<{tag}");
-    let mut cursor = 0usize;
-    while let Some(rel_start) = xml[cursor..].find(&open_prefix) {
-        let start = cursor + rel_start;
-        let after_name = start + open_prefix.len();
-        let next_byte = xml.as_bytes().get(after_name).copied();
-        if !matches!(
-            next_byte,
-            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
-        ) {
-            cursor = after_name;
-            continue;
-        }
-        let Some(open_end_rel) = xml[after_name..].find('>') else {
-            break;
-        };
-        let tag_header = &xml[after_name..after_name + open_end_rel];
-        for quote in ['"', '\''] {
-            let needle = format!("{attr}={quote}");
-            if let Some(pos) = tag_header.find(&needle) {
-                let val_start = pos + needle.len();
-                if let Some(val_end) = tag_header[val_start..].find(quote) {
-                    return Some(tag_header[val_start..val_start + val_end].to_owned());
-                }
-            }
-        }
-        cursor = after_name + open_end_rel + 1;
-    }
-    None
-}
-
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.char_indices().peekable();
-    while let Some((i, ch)) = chars.next() {
-        if ch == '&' {
-            if let Some(semi_rel) = input[i..].find(';') {
-                let entity = &input[i + 1..i + semi_rel];
-                let decoded = match entity {
-                    "amp" => Some("&".to_owned()),
-                    "lt" => Some("<".to_owned()),
-                    "gt" => Some(">".to_owned()),
-                    "quot" => Some("\"".to_owned()),
-                    "apos" | "#39" => Some("'".to_owned()),
-                    "nbsp" => Some(" ".to_owned()),
-                    s if s.starts_with("#x") || s.starts_with("#X") => {
-                        u32::from_str_radix(&s[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .map(|c| c.to_string())
-                    }
-                    s if s.starts_with('#') => s[1..]
-                        .parse::<u32>()
-                        .ok()
-                        .and_then(char::from_u32)
-                        .map(|c| c.to_string()),
-                    _ => None,
-                };
-                if let Some(rep) = decoded {
-                    out.push_str(&rep);
-                    let target = i + semi_rel;
-                    while let Some(&(idx, _)) = chars.peek() {
-                        chars.next();
-                        if idx >= target {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-        out.push(ch);
-    }
-    out
+    Some(strip_cdata(raw).trim().to_owned())
 }
 
 fn html_to_plain_text(html: &str) -> String {
@@ -2501,12 +2337,20 @@ fn parse_redlib_post_html(html: &str, target: &PostTarget) -> (Option<RawPost>, 
     let post = select_elements(&dom, root, "#post, .post")
         .into_iter()
         .next()
-        .map(|node| {
+        .and_then(|node| {
             let title = select_elements(&dom, node, ".post_title, h1, h2")
                 .into_iter()
                 .next()
                 .map(|id| node_text(&dom, id))
                 .unwrap_or_default();
+            let body = select_elements(&dom, node, ".post_body, .md")
+                .into_iter()
+                .next()
+                .map(|id| node_text(&dom, id))
+                .unwrap_or_default();
+            if title.trim().is_empty() && body.trim().is_empty() {
+                return None;
+            }
             let author = select_elements(&dom, node, ".post_author")
                 .into_iter()
                 .next()
@@ -2528,17 +2372,12 @@ fn parse_redlib_post_html(html: &str, target: &PostTarget) -> (Option<RawPost>, 
                     node_attr(&dom, id, "datetime").or_else(|| node_attr(&dom, id, "title"))
                 })
                 .map(|s| normalize_timestamp_str(&s));
-            let body = select_elements(&dom, node, ".post_body, .md")
-                .into_iter()
-                .next()
-                .map(|id| node_text(&dom, id))
-                .unwrap_or_default();
 
             let permalink = match &target.subreddit {
                 Some(sub) => Some(format!("/r/{sub}/comments/{}/", target.post_id)),
                 None => Some(format!("/comments/{}/", target.post_id)),
             };
-            RawPost {
+            Some(RawPost {
                 id: Some(target.post_id.clone()),
                 title,
                 author,
@@ -2552,7 +2391,7 @@ fn parse_redlib_post_html(html: &str, target: &PostTarget) -> (Option<RawPost>, 
                 num_comments: None,
                 created_utc,
                 body,
-            }
+            })
         });
 
     let comment_nodes = select_elements(&dom, root, ".comment");
@@ -2938,111 +2777,6 @@ fn url_matches_reddit(url: &str, subreddit: Option<&str>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Untrusted Content Wrapping & Control Character Sanitization
-// ---------------------------------------------------------------------------
-
-/// Strip C0/C1 control characters (preserving `\n` and `\t`), DEL, and
-/// invisible BiDi / zero-width prompt-injection smuggling characters.
-pub fn strip_control_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        let code = ch as u32;
-        let is_forbidden_ctrl = (code <= 0x1F && ch != '\n' && ch != '\t')
-            || code == 0x7F
-            || (0x80..=0x9F).contains(&code)
-            || (0x200B..=0x200F).contains(&code)
-            || (0x202A..=0x202E).contains(&code)
-            || (0x2066..=0x2069).contains(&code)
-            || code == 0xFEFF;
-        if !is_forbidden_ctrl {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn sanitize_marker_attr(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("%22"),
-            '<' => out.push_str("%3C"),
-            '>' => out.push_str("%3E"),
-            '\r' | '\n' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-pub fn escape_untrusted_markers(input: &str) -> (String, usize) {
-    let bytes = input.as_bytes();
-    let start_pat = RAW_START_PREFIX.as_bytes();
-    let end_pat = RAW_END_PREFIX.as_bytes();
-
-    let mut out = String::new();
-    let mut last = 0usize;
-    let mut i = 0usize;
-    let mut escaped = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].len() >= end_pat.len()
-                && bytes[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
-            {
-                if escaped == 0 {
-                    out.reserve(input.len() + 32);
-                }
-                out.push_str(&input[last..i]);
-                out.push_str(ESCAPED_END_PREFIX);
-                i += end_pat.len();
-                last = i;
-                escaped += 1;
-                continue;
-            }
-            if bytes[i..].len() >= start_pat.len()
-                && bytes[i..i + start_pat.len()].eq_ignore_ascii_case(start_pat)
-            {
-                if escaped == 0 {
-                    out.reserve(input.len() + 32);
-                }
-                out.push_str(&input[last..i]);
-                out.push_str(ESCAPED_START_PREFIX);
-                i += start_pat.len();
-                last = i;
-                escaped += 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if escaped == 0 {
-        return (input.to_owned(), 0);
-    }
-    out.push_str(&input[last..]);
-    (out, escaped)
-}
-
-pub fn wrap_untrusted(raw: &str, source: &str) -> (String, usize) {
-    let cleaned = strip_control_chars(raw);
-    let (escaped, collisions) = escape_untrusted_markers(&cleaned);
-    let start_marker = format!(
-        "{RAW_START_PREFIX} source=\"{}\">>>",
-        sanitize_marker_attr(source)
-    );
-    let wrapped = if escaped.is_empty() {
-        format!("{start_marker}\n{UNTRUSTED_END_MARKER}")
-    } else if escaped.ends_with('\n') {
-        format!("{start_marker}\n{escaped}{UNTRUSTED_END_MARKER}")
-    } else {
-        format!("{start_marker}\n{escaped}\n{UNTRUSTED_END_MARKER}")
-    };
-    (wrapped, collisions)
-}
-
-// ---------------------------------------------------------------------------
 // Payload Construction & Output Rendering
 // ---------------------------------------------------------------------------
 
@@ -3411,30 +3145,12 @@ fn all_channels_failed_error(
 }
 
 fn typed_error(kind: &str, message: &str, hint: &str, attempts: Option<Value>) -> String {
-    let mut err_obj = serde_json::Map::new();
-    err_obj.insert("kind".into(), json!(kind));
-    err_obj.insert("message".into(), json!(message));
-    err_obj.insert("hint".into(), json!(hint));
-    if let Some(a) = attempts {
-        err_obj.insert("attempts".into(), a);
-    }
-    json!({
-        "schema_version": 1,
-        "error": Value::Object(err_obj),
-    })
-    .to_string()
+    typed_ladder_error(kind, message, hint, None, attempts)
 }
 
 // ---------------------------------------------------------------------------
 // Disk Caches (Short-TTL Feed Cache & Redlib Health Cache)
 // ---------------------------------------------------------------------------
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn default_cache_dir() -> PathBuf {
     if let Some(xdg) = env_non_empty("XDG_CACHE_HOME") {
@@ -3460,31 +3176,11 @@ fn feed_cache_key(parts: &[&str]) -> String {
 }
 
 fn read_feed_cache(cache_dir: &Path, key: &str, ttl_secs: u64) -> Option<Value> {
-    let path = cache_dir.join(format!("feed_{key}.json"));
-    let raw = std::fs::read_to_string(path).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
-    let cached_at = doc.get("cached_at_unix_secs")?.as_u64()?;
-    if now_unix_secs().saturating_sub(cached_at) > ttl_secs {
-        return None;
-    }
-    doc.get("payload").cloned()
+    TtlFileCache::new(cache_dir).read_field(&format!("feed_{key}.json"), "payload", ttl_secs)
 }
 
 fn write_feed_cache(cache_dir: &Path, key: &str, payload: &Value) {
-    if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
-    let path = cache_dir.join(format!("feed_{key}.json"));
-    let tmp = cache_dir.join(format!("feed_{key}.{}.tmp", std::process::id()));
-    let envelope = json!({
-        "cached_at_unix_secs": now_unix_secs(),
-        "payload": payload,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&envelope) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
+    TtlFileCache::new(cache_dir).write_field(&format!("feed_{key}.json"), "payload", payload);
 }
 
 fn read_redlib_health_cache(
@@ -3492,14 +3188,12 @@ fn read_redlib_health_cache(
     fingerprint: &str,
     ttl_secs: u64,
 ) -> Option<Vec<RedlibInstanceHealth>> {
-    let path = cache_dir.join(format!("redlib_health_{fingerprint}.json"));
-    let raw = std::fs::read_to_string(path).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
-    let cached_at = doc.get("cached_at_unix_secs")?.as_u64()?;
-    if now_unix_secs().saturating_sub(cached_at) > ttl_secs {
-        return None;
-    }
-    let entries = doc.get("instances")?.as_array()?;
+    let entries_val = TtlFileCache::new(cache_dir).read_field(
+        &format!("redlib_health_{fingerprint}.json"),
+        "instances",
+        ttl_secs,
+    )?;
+    let entries = entries_val.as_array()?;
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
         let base_url = e.get("base_url")?.as_str()?.to_owned();
@@ -3539,14 +3233,6 @@ fn write_redlib_health_cache(
     fingerprint: &str,
     instances: &[RedlibInstanceHealth],
 ) {
-    if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
-    let path = cache_dir.join(format!("redlib_health_{fingerprint}.json"));
-    let tmp = cache_dir.join(format!(
-        "redlib_health_{fingerprint}.{}.tmp",
-        std::process::id()
-    ));
     let rows: Vec<Value> = instances
         .iter()
         .map(|i| {
@@ -3561,27 +3247,16 @@ fn write_redlib_health_cache(
             })
         })
         .collect();
-    let envelope = json!({
-        "cached_at_unix_secs": now_unix_secs(),
-        "instances": rows,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&envelope) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
+    TtlFileCache::new(cache_dir).write_field(
+        &format!("redlib_health_{fingerprint}.json"),
+        "instances",
+        &Value::Array(rows),
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Input Normalization, URL Helpers & Timestamp / Freshness Utilities
 // ---------------------------------------------------------------------------
-
-fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
 
 fn has_env_proxy() -> bool {
     [
@@ -3811,29 +3486,6 @@ fn normalize_timestamp_str(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Convert Unix epoch seconds to ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) without extra crates.
-pub fn unix_secs_to_iso_utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let secs_of_day = secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-
-    // Howard Hinnant's civil_from_days algorithm.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
 fn newest_timestamp(timestamps: &[&str]) -> Option<String> {
     let mut best: Option<&str> = None;
     let mut best_key: Option<BTreeMap<usize, String>> = None;
@@ -4037,5 +3689,19 @@ mod tests {
         assert_eq!(comments[0].depth, 0);
         assert_eq!(comments[1].depth, 1);
         assert_eq!(comments[2].depth, 2);
+    }
+
+    #[test]
+    fn parse_redlib_post_html_returns_none_for_empty_shell() {
+        let target = PostTarget {
+            subreddit: Some("rust".into()),
+            post_id: "empty123".into(),
+        };
+        let (post, comments) = parse_redlib_post_html(
+            "<html><body><div class=\"post\"></div></body></html>",
+            &target,
+        );
+        assert!(post.is_none());
+        assert!(comments.is_empty());
     }
 }
