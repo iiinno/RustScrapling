@@ -35,3 +35,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # Obscura ships `.tar.gz` for Linux and macOS.
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+tear-pbt.workspace = true
