@@ -360,9 +360,10 @@ def run_rustscrapling(
                 payload_bytes=payload_bytes,
             )
         content = payload.get("content") or {}
+        metadata = payload.get("metadata") or {}
         text = content.get("text") or ""
         markdown = content.get("markdown") or ""
-        title = payload.get("title") or content.get("title") or ""
+        title = payload.get("title") or metadata.get("title") or content.get("title") or ""
         return _build_row(
             target,
             "rustscrapling_auto",
@@ -438,13 +439,15 @@ def run_rustscrapling_ai_mode(
             )
 
         if tool == "rustscrapling_outline":
-            # outline は意図的にコンパクトな見出し一覧を返すため、本文下限を緩めて成否評価する
+            # outline は意図的にコンパクトな見出し一覧を返すため、本文下限を緩めて成否評価する。
+            # expected_text は維持して、HTTP 403 解説ページの見出し ("403 Forbidden") 等が
+            # verdict.decide の BLOCK_MARKERS に誤判定されないようにする。
             outline_target = ResearchTarget(
                 id=target.id,
                 category=target.category,
                 label=target.label,
                 url=target.url,
-                expected_text="",
+                expected_text=target.expected_text,
                 min_text_chars=10,
                 allowed_status=target.allowed_status,
             )
@@ -463,7 +466,7 @@ def run_rustscrapling_ai_mode(
                 tier_attempts=[],
                 payload_bytes=payload_bytes,
             )
-            # expected_text="" だと verdict.decide が empty を返すため、非空・エラー兆候なしなら ok
+            # 見出し一覧に expected_text が含まれないページでも、非空・ブロック兆候なしなら ok
             if row["verdict"] == "empty" and row["text_chars"] >= 10:
                 row["verdict"] = "ok"
             return row

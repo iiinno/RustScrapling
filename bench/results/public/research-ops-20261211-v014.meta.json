@@ -1,0 +1,42 @@
+{
+  "schema": "rustscrapling-research-ops/1",
+  "theme": "Rust 非同期ランタイム・Web クローリング・ブラウザ自動化エコシステム調査",
+  "measured_at": "2026-12-11T10:27:25Z",
+  "git_sha": "1b895f0",
+  "research_stack_untouched": true,
+  "tools": [
+    "rustscrapling_auto",
+    "scrapling_fetcher",
+    "scrapling_stealthy",
+    "rustscrapling_auto_md",
+    "rustscrapling_outline"
+  ],
+  "targets_count": 12,
+  "target_ids": [
+    "R01",
+    "R02",
+    "R03",
+    "R04",
+    "R05",
+    "R06",
+    "R07",
+    "R08",
+    "R09",
+    "R10",
+    "R11",
+    "R12"
+  ],
+  "iterations": 1,
+  "timeout_s": 25.0,
+  "inter_trial_delay_s": 0.5,
+  "max_chars": null,
+  "rustscrapling": {
+    "bin": "/home/inouemasaki/services/research-stack/bin/rustscrapling",
+    "version": "rustscrapling 0.1.4",
+    "sha256": "4699c7905dde4a9256d70db006f4f1205fe47bdb0d3348a7e338f07f5a0f4ee4"
+  },
+  "python": "3.12.16",
+  "os": "Linux-6.18.67-1-lts-x86_64-with-glibc2.44",
+  "cpu_count": 16,
+  "note": "v0.1.4 production binary audit (research-stack untouched, read-only)"
+}
