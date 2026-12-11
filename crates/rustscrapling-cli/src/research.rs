@@ -162,6 +162,11 @@ pub struct ResearchArgs {
     /// and SSRF guards.
     #[arg(long)]
     pub follow_primary: bool,
+    /// Expand the base query into multiple complementary angles (definition, timeline,
+    /// comparison, primary sources, counter-evidence) and search them in parallel with
+    /// round-robin URL deduplication.
+    #[arg(long)]
+    pub expand: bool,
     /// Direct HTTP without environment proxies.
     #[arg(long)]
     pub direct: bool,
@@ -930,7 +935,7 @@ struct PrimaryHopTarget {
     score: u32,
 }
 
-fn host_of_url(raw: &str) -> String {
+pub(crate) fn host_of_url(raw: &str) -> String {
     Url::parse(raw.trim())
         .ok()
         .and_then(|p| p.host_str().map(|h| h.to_ascii_lowercase()))
@@ -991,13 +996,13 @@ fn select_primary_hop_urls(
 }
 
 /// Why a candidate URL produced no document.
-struct Skipped {
-    url: String,
-    kind: String,
-    message: String,
+pub(crate) struct Skipped {
+    pub(crate) url: String,
+    pub(crate) kind: String,
+    pub(crate) message: String,
 }
 
-fn skipped(url: &str, kind: &str, message: impl Into<String>) -> Skipped {
+pub(crate) fn skipped(url: &str, kind: &str, message: impl Into<String>) -> Skipped {
     Skipped {
         url: url.to_string(),
         kind: kind.to_string(),
@@ -1005,12 +1010,12 @@ fn skipped(url: &str, kind: &str, message: impl Into<String>) -> Skipped {
     }
 }
 
-enum ResearchBackend {
+pub(crate) enum ResearchBackend {
     Daemon(DaemonClient),
     Direct(Box<Fetcher>),
 }
 
-async fn fetch_one(
+pub(crate) async fn fetch_one(
     backend: &ResearchBackend,
     url: String,
     tier: FetchTier,
@@ -1216,7 +1221,7 @@ async fn fetch_one(
     Ok((digest, doc, signal, primary_links))
 }
 
-fn format_provider_http_error(err: &rustscrapling_http::HttpError) -> String {
+pub(crate) fn format_provider_http_error(err: &rustscrapling_http::HttpError) -> String {
     use rustscrapling_http::ErrorKind;
 
     let (kind, hint) = match err.kind {
@@ -1256,7 +1261,7 @@ fn format_provider_http_error(err: &rustscrapling_http::HttpError) -> String {
     .to_string()
 }
 
-fn format_provider_status_error(status: u16) -> String {
+pub(crate) fn format_provider_status_error(status: u16) -> String {
     let (kind, hint) = match status {
         429 => (
             "rate_limited",
@@ -1320,77 +1325,6 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         let mut search_hits: Vec<SearchHit> = Vec::new();
         let search_limit = args.max_urls.saturating_add(6);
 
-        if let Some(cmd) = &provider_cmd {
-            if filters.is_multilang() {
-                let mut cmd_set = JoinSet::new();
-                for (idx, lang) in filters.langs.iter().cloned().enumerate() {
-                    let cmd_tpl = cmd.replace("{lang}", &lang);
-                    let q = effective_query.clone();
-                    cmd_set.spawn_blocking(move || {
-                        let provider = CommandSearchProvider {
-                            cmd_template: cmd_tpl,
-                        };
-                        (idx, lang, provider.search(&q, search_limit))
-                    });
-                }
-                let mut results: Vec<(usize, String, Result<Vec<SearchHit>, String>)> = Vec::new();
-                while let Some(joined) = cmd_set.join_next().await {
-                    match joined {
-                        Ok(item) => results.push(item),
-                        Err(e) => return Err(format!("search provider task failed: {e}")),
-                    }
-                }
-                results.sort_by_key(|(idx, _, _)| *idx);
-                let mut last_err = None;
-                for (_, lang, res) in results {
-                    match res {
-                        Ok(hits) => {
-                            search_meta.engine = Some("provider_cmd".to_string());
-                            search_meta.attempts.push(SearchAttempt {
-                                engine: format!("provider_cmd[{lang}]"),
-                                outcome: SearchAttemptOutcome::Ok,
-                                status: None,
-                                hits: hits.len(),
-                                reason: None,
-                            });
-                            lang_buckets.push((lang, hits.iter().map(|h| h.url.clone()).collect()));
-                            search_hits.extend(hits);
-                        }
-                        Err(e) => {
-                            search_meta.attempts.push(SearchAttempt {
-                                engine: format!("provider_cmd[{lang}]"),
-                                outcome: SearchAttemptOutcome::NetworkError,
-                                status: None,
-                                hits: 0,
-                                reason: Some(e.clone()),
-                            });
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                if lang_buckets.is_empty() {
-                    if let Some(e) = last_err {
-                        return Err(e);
-                    }
-                }
-            } else {
-                let provider = CommandSearchProvider {
-                    cmd_template: cmd.clone(),
-                };
-                let hits = provider.search(&effective_query, search_limit)?;
-                search_meta.engine = Some("provider_cmd".to_string());
-                search_meta.attempts.push(SearchAttempt {
-                    engine: "provider_cmd".to_string(),
-                    outcome: SearchAttemptOutcome::Ok,
-                    status: None,
-                    hits: hits.len(),
-                    reason: None,
-                });
-                candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
-                search_hits.extend(hits);
-            }
-        }
-
         let mut options = HttpOptions {
             direct: args.direct,
             timeout: std::time::Duration::from_secs(args.timeout),
@@ -1400,6 +1334,115 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         let http = HttpClient::new(options)
             .map_err(|e| format!("initializing HTTP client: {e}"))?;
 
+        let expanded_queries = if args.expand {
+            crate::verify::expand_research_queries(&effective_query, args.language.as_deref())
+        } else {
+            Vec::new()
+        };
+
+        let mut expanded_angle_counts: Option<serde_json::Value> = None;
+        if args.expand
+            && !expanded_queries.is_empty()
+            && (provider_cmd.is_some()
+                || provider_url.is_some()
+                || candidate_urls.is_empty()
+                || args.search_engine.is_some())
+        {
+            let cfg = crate::verify::SearchConfig {
+                provider_cmd: provider_cmd.clone(),
+                provider_url: provider_url.clone(),
+                search_engine: args.search_engine,
+                categories: args.categories.clone(),
+                language: args.language.clone(),
+                direct: args.direct,
+                timeout: args.timeout,
+            };
+            let per_angle_limit = (search_limit / 2).max(4);
+            let (merged, meta) = crate::verify::run_expanded_search(
+                &cfg,
+                &http,
+                &expanded_queries,
+                per_angle_limit,
+                search_limit,
+            )
+            .await?;
+            search_meta = meta;
+            expanded_angle_counts = Some(merged.angle_counts_json());
+            candidate_urls.extend(merged.hits.iter().map(|h| h.url.clone()));
+            search_hits.extend(merged.hits);
+        } else {
+            if let Some(cmd) = &provider_cmd {
+                if filters.is_multilang() {
+                    let mut cmd_set = JoinSet::new();
+                    for (idx, lang) in filters.langs.iter().cloned().enumerate() {
+                        let cmd_tpl = cmd.replace("{lang}", &lang);
+                        let q = effective_query.clone();
+                        cmd_set.spawn_blocking(move || {
+                            let provider = CommandSearchProvider {
+                                cmd_template: cmd_tpl,
+                            };
+                            (idx, lang, provider.search(&q, search_limit))
+                        });
+                    }
+                    let mut results: Vec<(usize, String, Result<Vec<SearchHit>, String>)> =
+                        Vec::new();
+                    while let Some(joined) = cmd_set.join_next().await {
+                        match joined {
+                            Ok(item) => results.push(item),
+                            Err(e) => return Err(format!("search provider task failed: {e}")),
+                        }
+                    }
+                    results.sort_by_key(|(idx, _, _)| *idx);
+                    let mut last_err = None;
+                    for (_, lang, res) in results {
+                        match res {
+                            Ok(hits) => {
+                                search_meta.engine = Some("provider_cmd".to_string());
+                                search_meta.attempts.push(SearchAttempt {
+                                    engine: format!("provider_cmd[{lang}]"),
+                                    outcome: SearchAttemptOutcome::Ok,
+                                    status: None,
+                                    hits: hits.len(),
+                                    reason: None,
+                                });
+                                lang_buckets
+                                    .push((lang, hits.iter().map(|h| h.url.clone()).collect()));
+                                search_hits.extend(hits);
+                            }
+                            Err(e) => {
+                                search_meta.attempts.push(SearchAttempt {
+                                    engine: format!("provider_cmd[{lang}]"),
+                                    outcome: SearchAttemptOutcome::NetworkError,
+                                    status: None,
+                                    hits: 0,
+                                    reason: Some(e.clone()),
+                                });
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                    if lang_buckets.is_empty() {
+                        if let Some(e) = last_err {
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    let provider = CommandSearchProvider {
+                        cmd_template: cmd.clone(),
+                    };
+                    let hits = provider.search(&effective_query, search_limit)?;
+                    search_meta.engine = Some("provider_cmd".to_string());
+                    search_meta.attempts.push(SearchAttempt {
+                        engine: "provider_cmd".to_string(),
+                        outcome: SearchAttemptOutcome::Ok,
+                        status: None,
+                        hits: hits.len(),
+                        reason: None,
+                    });
+                    candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
+                    search_hits.extend(hits);
+                }
+            }
         if let Some(endpoint) = &provider_url {
             // User-configured search providers (--provider-url / RUSTXNG_ENDPOINT /
             // RUSTSCRAPLING_SEARCH_PROVIDER_URL) are exempt from RUSTSCRAPLING_PUBLIC_ONLY
@@ -1602,6 +1645,7 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             } else {
                 search_meta.engine = Some("urls".to_string());
             }
+        }
         }
 
         let mut failures: Vec<Skipped> = Vec::new();
@@ -2072,18 +2116,25 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 }
             }
         }
-        eprintln!(
-            "{}",
-            json!({
-                "schema_version": 1,
-                "event": "research_summary",
-                "search": search_meta.to_json(),
-                "urls_total": total_urls,
-                "urls_emitted": emitted,
-                "urls_skipped": failures.len(),
-                "primary_hops_followed": primary_hops_followed,
-            })
-        );
+        let mut summary = json!({
+            "schema_version": 1,
+            "event": "research_summary",
+            "search": search_meta.to_json(),
+            "urls_total": total_urls,
+            "urls_emitted": emitted,
+            "urls_skipped": failures.len(),
+            "primary_hops_followed": primary_hops_followed,
+        });
+        if args.expand {
+            summary["expanded_queries"] = json!(expanded_queries
+                .iter()
+                .map(crate::verify::ExpandedQuery::to_json)
+                .collect::<Vec<_>>());
+            if let Some(counts) = expanded_angle_counts {
+                summary["expanded_angle_hits"] = counts;
+            }
+        }
+        eprintln!("{summary}");
         if failures.iter().any(|f| f.kind == "warc_write_failed") {
             return Err("the WARC archive is incomplete; see the research_skipped lines".into());
         }
