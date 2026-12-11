@@ -558,6 +558,11 @@ pub fn apply(
     }
 
     if !args.outline {
+        if let Some(reason) = rustscrapling_extract::detect_truncated_login_wall(&markdown) {
+            document["partial"] = json!(true);
+            document["login_wall"] = json!(true);
+            document["login_wall_reason"] = json!(reason);
+        }
         if let Some(raw_query) = query {
             let current_md = document
                 .pointer("/content/markdown")

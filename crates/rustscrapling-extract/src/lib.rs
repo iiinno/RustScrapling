@@ -476,6 +476,102 @@ fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) 
         .collect()
 }
 
+/// Detect whether extracted article text ends with a login/registration wall
+/// that truncated the body (e.g. a short teaser followed by "Sign in or create
+/// a free account to keep reading") (#317).
+///
+/// Returns the matched wall phrase when detected, or `None` for normal pages.
+pub fn detect_truncated_login_wall(text: &str) -> Option<&'static str> {
+    const STRONG_PHRASES: &[&str] = &[
+        "sign in or create a free account to keep reading",
+        "sign in to keep reading",
+        "sign in to continue reading",
+        "sign in to read the full",
+        "log in to keep reading",
+        "log in to continue reading",
+        "log in to read the full",
+        "create a free account to keep reading",
+        "create a free account to continue reading",
+        "create a free account to read",
+        "create an account to keep reading",
+        "create an account to continue reading",
+        "create an account to read",
+        "sign up to keep reading",
+        "sign up to continue reading",
+        "sign up to read the full",
+        "subscribe to keep reading",
+        "subscribe to continue reading",
+        "subscribe to read the full",
+        "unlock this article",
+        "members-only story",
+        "member-only story",
+        "続きを読むにはログイン",
+        "続きを読むには会員登録",
+        "続きは会員限定",
+        "ログインして続きを読む",
+        "会員登録して続きを読む",
+        "無料会員登録で続きを読む",
+        "この記事は会員限定です",
+        "ここから先は会員限定",
+        "ここから先は有料会員限定",
+    ];
+    const SUPPORT_PHRASES: &[&str] = &[
+        "already have an account",
+        "terms and privacy policy",
+        "free with an account",
+        "create a free account",
+        "needs no card",
+        "無料会員登録",
+        "会員限定",
+        "ログイン",
+    ];
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    // Inspect the trailing window (up to the last 10 non-empty lines).
+    let tail_start = lines.len().saturating_sub(10);
+    let tail_lines = &lines[tail_start..];
+    let tail_lower = tail_lines.join("\n").to_lowercase();
+
+    let mut matched_strong: Vec<&'static str> = Vec::new();
+    for &phrase in STRONG_PHRASES {
+        if tail_lower.contains(phrase) {
+            matched_strong.push(phrase);
+        }
+    }
+    let first_strong = *matched_strong.first()?;
+
+    let total_chars = text.chars().count();
+    let support_hits = SUPPORT_PHRASES
+        .iter()
+        .filter(|&&p| tail_lower.contains(p))
+        .count();
+
+    // Strong signal at the end of a long (> 5,000 char) full article requires
+    // multiple distinct wall phrases to avoid flagging a stray promo box.
+    if total_chars > 5_000 && matched_strong.len() < 2 {
+        return None;
+    }
+
+    let in_last_three = lines[lines.len().saturating_sub(3)..]
+        .join("\n")
+        .to_lowercase()
+        .contains(first_strong);
+
+    if matched_strong.len() >= 2 || support_hits >= 1 || (total_chars < 2_500 && in_last_three) {
+        Some(first_strong)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod extraction_coverage_tests {
     use super::*;
@@ -585,5 +681,40 @@ mod extraction_coverage_tests {
         let small_page = extract(small, ExtractOptions::default()).expect("extract small nav");
         assert_eq!(small_page.stats.extracted_chars, 0);
         assert!(small_page.text.trim().is_empty());
+    }
+
+    #[test]
+    fn detect_truncated_login_wall_flags_alphasignal_and_japanese_walls_without_false_positives() {
+        let alphasignal = "\
+RustXNG rewrites Python's SearXNG in Rust and cuts query time 10x.
+A short summary of the repository and benchmark claims.
+Sign in or create a free account to keep reading.
+By continuing, you agree to our Terms and Privacy Policy.
+Every news story is free with an account. It takes a minute and needs no card.
+Already have an account?
+Create a free account to read every news story in full.
+";
+        assert!(
+            detect_truncated_login_wall(alphasignal).is_some(),
+            "expected AlphaSignal login wall to be detected"
+        );
+
+        let jp_wall = "\
+国内半導体メーカーが新工場の稼働計画を発表した。
+投資額は総額500億円規模となる見込み。
+この記事は会員限定です。続きを読むにはログインまたは無料会員登録が必要です。
+";
+        assert!(
+            detect_truncated_login_wall(jp_wall).is_some(),
+            "expected Japanese login wall to be detected"
+        );
+
+        // Normal full article with a generic footer link must NOT be flagged.
+        let normal_article = format!(
+            "# Full Technical Article\n\n{}\n\nSign in | Terms and Privacy Policy\n",
+            "Detailed explanation of HTTP/3 framing, QUIC streams, and congestion control. "
+                .repeat(30)
+        );
+        assert_eq!(detect_truncated_login_wall(&normal_article), None);
     }
 }
