@@ -22,6 +22,7 @@ const FORMAT_COMMANDS: &[&str] = &[
     "relocate",
     "selector-gen",
     "research",
+    "brain",
     "verify",
     "dossier",
     "replay",
@@ -150,8 +151,8 @@ fn command_group(name: &str) -> &'static str {
         "auto" | "get" | "fetch" | "stealth" | "post" | "put" | "delete" => "fetch",
         "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen"
         | "media" => "extract",
-        "research" | "verify" | "map" | "dossier" | "ledger" | "crawl" | "replay" | "social"
-        | "official" => "crawl_and_research",
+        "research" | "brain" | "verify" | "map" | "dossier" | "ledger" | "crawl" | "replay"
+        | "social" | "official" => "crawl_and_research",
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
         "install" | "doctor" | "persona" | "help" => "setup",
@@ -293,7 +294,7 @@ pub fn render_skill_md(compact: bool) -> String {
 2. Batch drill-down (1 turn): `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (never re-fetch the same URL with `| grep`).\n\
 3. Long pages/specs: `rscr auto <URL> --query \"<2-4 terms>\" --md` or `--outline --md` -> `--section <slug1,slug2> --md`.\n\
 4. Links / Search URL: `--fields url,markdown,links --max-chars 3000`; direct RustXNG/SearXNG URL with `--md --max-chars 2000` formats as numbered Markdown links (no Python parsing).\n\
-5. Tables: `-o FILE` (saves file + compact receipt). Flags: `--md`, `--query Q`, `--max-chars N`, `--wrap-untrusted`. Schema: `rscr <cmd> --help-json`."
+5. Tables/Brain: `-o FILE` (receipt); opt-in `--use-brain` & `rscr brain search`. Flags: `--md`, `--query Q`, `--max-chars N`. Schema: `rscr <cmd> --help-json`."
         );
     }
 
@@ -326,6 +327,9 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 ## Crawl, Provenance & Research\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --max-chars-per-url 1200 --md`\n\
 - `rscr research \"<query>\" --preset jp-news --provider-url <RUSTXNG_URL> --md` (Japanese news preset: `ja-JP`, `general,news`, primary-source preference, 25s timeout)\n\
+- `rscr research \"<query>\" --use-brain --md` (opt-in local brain: serve fresh cache offline, fetch missing/stale live)\n\
+- `rscr brain search \"<query>\" [--domain <d>] [--include-stale] --md|--json` (local BM25 search)\n\
+- `rscr brain stats` / `rscr brain purge --domain <d>|--topic <t>|--all` / `rscr brain index <file|url>`\n\
 - `rscr research \"<query>\" --expand --provider-url <RUSTXNG_URL> --max-urls 8 --md`\n\
 - `rscr verify \"<claim>\" --provider-url <RUSTXNG_URL> --md`\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n\

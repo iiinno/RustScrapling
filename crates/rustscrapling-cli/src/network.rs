@@ -153,6 +153,15 @@ pub struct RequestOptions {
     /// Override the Auto-API Distiller playbook store directory (default: RUSTSCRAPLING_DISTILL_DIR).
     #[arg(long, value_name = "DIR")]
     pub distill_dir: Option<PathBuf>,
+    /// Opt-in Local Research Brain: auto-index the fetched document into the local BM25 store (default: off).
+    #[arg(long)]
+    pub use_brain: bool,
+    /// Local Research Brain storage directory (overrides RUSTSCRAPLING_BRAIN_DIR).
+    #[arg(long, value_name = "DIR")]
+    pub brain_dir: Option<PathBuf>,
+    /// Freshness TTL in seconds for entries indexed into the Local Research Brain.
+    #[arg(long, value_name = "SECS")]
+    pub brain_ttl: Option<u64>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
@@ -1163,6 +1172,15 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     if options.output_controls.charts && decoded.binary.is_none() {
         inject_extracted_charts(&mut document, &body)?;
     }
+    if options.use_brain {
+        crate::brain::index_cli_document(
+            &document,
+            &body,
+            decoded.binary.is_some(),
+            options.brain_dir.as_deref(),
+            options.brain_ttl,
+        )?;
+    }
     emit_output(
         document,
         options,
@@ -1186,6 +1204,15 @@ pub(crate) fn fetch_tier_document_with_rate_limiter(
     }
     if options.output_controls.charts && decoded.binary.is_none() {
         inject_extracted_charts(&mut document, &body)?;
+    }
+    if options.use_brain {
+        crate::brain::index_cli_document(
+            &document,
+            &body,
+            decoded.binary.is_some(),
+            options.brain_dir.as_deref(),
+            options.brain_ttl,
+        )?;
     }
     if options.output_controls.is_active() || options.query.is_some() {
         let _ = crate::output_controls::apply(

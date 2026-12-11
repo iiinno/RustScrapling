@@ -195,6 +195,15 @@ pub struct ResearchArgs {
     /// Fall back to the latest Wayback Machine 200 snapshot on 404, 410, DNS failure, or connection refused.
     #[arg(long)]
     pub archive_fallback: bool,
+    /// Opt-in Local Research Brain: serve fresh cached hits offline and auto-index newly fetched pages (default: off).
+    #[arg(long)]
+    pub use_brain: bool,
+    /// Local Research Brain storage directory (overrides RUSTSCRAPLING_BRAIN_DIR).
+    #[arg(long, value_name = "DIR")]
+    pub brain_dir: Option<PathBuf>,
+    /// Freshness TTL in seconds for Local Research Brain cache lookups and newly indexed pages.
+    #[arg(long, value_name = "SECS")]
+    pub brain_ttl: Option<u64>,
     #[command(flatten)]
     pub filters: crate::research_filters::ResearchFilterArgs,
     #[command(flatten)]
@@ -985,6 +994,7 @@ struct Fetched {
     doc: ProvenanceDocument,
     signal: SourceSignal,
     primary_links: Vec<PrimaryLinkCandidate>,
+    from_brain: bool,
 }
 
 /// A 1-hop primary source candidate selected for follow-up fetching.
@@ -1366,6 +1376,21 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         .map_err(|e| format!("creating tokio runtime: {e}"))?;
 
     rt.block_on(async move {
+        let mut brain_store = if args.use_brain {
+            let dir = crate::brain::resolve_brain_dir(args.brain_dir.as_deref());
+            Some(crate::brain::BrainStore::open_readonly(dir)?)
+        } else {
+            None
+        };
+        let brain_now = if args.use_brain {
+            crate::brain::now_unix_secs()
+        } else {
+            0
+        };
+        let mut brain_cache_hits = 0usize;
+        let mut brain_live_fetches = 0usize;
+        let mut brain_indexed = 0usize;
+
         let effective_query = filters.build_provider_query(&args.query);
         let mut candidate_urls = args.urls.clone();
         let mut lang_buckets: Vec<(String, Vec<String>)> = Vec::new();
@@ -1606,6 +1631,31 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             }
         }
 
+        // When --use-brain is enabled without explicit URLs or external providers,
+        // query the local brain first so fresh matching entries answer offline.
+        if provider_cmd.is_none()
+            && provider_url.is_none()
+            && candidate_urls.is_empty()
+            && args.search_engine.is_none()
+        {
+            if let Some(store) = brain_store.as_mut() {
+                let res = store.search_store(
+                    &args.query,
+                    &crate::brain::BrainSearchOptions {
+                        limit: args.max_urls,
+                        domain: None,
+                        include_stale: false,
+                        now_secs: brain_now,
+                        override_ttl: args.brain_ttl,
+                    },
+                );
+                if !res.hits.is_empty() {
+                    search_meta.engine = Some("brain".to_string());
+                    candidate_urls.extend(res.hits.into_iter().map(|h| h.url));
+                }
+            }
+        }
+
         // Priority: external providers (--provider-url / RUSTXNG_ENDPOINT / --provider-cmd)
         // keep their exact existing behavior. Otherwise, when no explicit --url seeds are
         // supplied (or --search-engine is explicitly requested), use built-in keyless search.
@@ -1703,7 +1753,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         }
                     }
                 }
-            } else {
+            } else if search_meta.engine.is_none() {
                 search_meta.engine = Some("urls".to_string());
             }
         }
@@ -1862,8 +1912,45 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
         let query = Arc::new(args.query.clone());
 
-        let mut join_set = JoinSet::new();
+        let mut fetched: Vec<Fetched> = Vec::new();
+        let mut live_urls: Vec<(usize, String, Option<String>)> = Vec::new();
         for (order, (url, lang)) in urls.into_iter().enumerate() {
+            if let Some(store) = brain_store.as_mut() {
+                if let Some(cached) = store.get_fresh_by_url(&url, brain_now, args.brain_ttl) {
+                    let doc = cached.to_provenance_document(&args.query);
+                    if !doc.blocks.is_empty() {
+                        let signal = classify_source(&SourceClassificationInput {
+                            url: &doc.source_url,
+                            title: doc.title.as_deref(),
+                            author: None,
+                            published_at: None,
+                            modified_at: None,
+                            text: &cached.body,
+                            headings: &cached.headings,
+                            outbound_link_count: 0,
+                            primary_link_count: 0,
+                            is_pdf: cached.source_kind == "pdf",
+                        });
+                        fetched.push(Fetched {
+                            order,
+                            lang,
+                            digest: cached.content_hash.clone(),
+                            doc,
+                            signal,
+                            primary_links: Vec::new(),
+                            from_brain: true,
+                        });
+                        brain_cache_hits += 1;
+                        continue;
+                    }
+                }
+            }
+            live_urls.push((order, url, lang));
+        }
+        brain_live_fetches += live_urls.len();
+
+        let mut join_set = JoinSet::new();
+        for (order, url, lang) in live_urls {
             let backend = Arc::clone(&backend);
             let sem = Arc::clone(&sem);
             let query = Arc::clone(&query);
@@ -1891,11 +1978,11 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     doc,
                     signal,
                     primary_links,
+                    from_brain: false,
                 })
             });
         }
 
-        let mut fetched: Vec<Fetched> = Vec::new();
         while let Some(res) = join_set.join_next().await {
             match res {
                 Ok(Ok(item)) => fetched.push(item),
@@ -1958,6 +2045,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             doc,
                             signal,
                             primary_links: Vec::new(),
+                            from_brain: false,
                         })
                     });
                 }
@@ -2024,6 +2112,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             doc,
                             signal,
                             primary_links,
+                            from_brain: false,
                         })
                     });
                 }
@@ -2039,6 +2128,25 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
 
         if let Some(lane) = lane {
             lane.shutdown().await;
+        }
+        if let Some(store) = brain_store.as_mut() {
+            let ttl_secs = crate::brain::resolve_default_ttl(args.brain_ttl);
+            let index_now = crate::brain::now_unix_secs();
+            for item in &fetched {
+                if !item.from_brain {
+                    let entry = crate::brain::doc_from_provenance(
+                        &item.doc,
+                        &args.query,
+                        ttl_secs,
+                        index_now,
+                    );
+                    store.upsert_doc(entry);
+                    brain_indexed += 1;
+                }
+            }
+            if brain_indexed > 0 || brain_cache_hits > 0 {
+                store.save_store()?;
+            }
         }
         if args.follow_primary {
             fetched.sort_by_key(|f| {
@@ -2197,6 +2305,14 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             if let Some(counts) = expanded_angle_counts {
                 summary["expanded_angle_hits"] = counts;
             }
+        }
+        if args.use_brain {
+            summary["brain"] = json!({
+                "enabled": true,
+                "cache_hits": brain_cache_hits,
+                "live_fetches": brain_live_fetches,
+                "indexed": brain_indexed,
+            });
         }
         eprintln!("{summary}");
         if failures.iter().any(|f| f.kind == "warc_write_failed") {
@@ -2671,6 +2787,7 @@ mod tests {
                     signals: vec![],
                 },
                 primary_links: links,
+                from_brain: false,
             };
 
         let blog = make_fetched(
