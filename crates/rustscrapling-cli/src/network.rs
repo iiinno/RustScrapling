@@ -592,6 +592,22 @@ fn execute_request(
             "Set --timeout to a positive number",
         ));
     }
+    if method == "GET" {
+        return crate::fetch_handler::run_with_fetch_handler(target, "http", options, || {
+            execute_request_inner(method, target, options, prefer_markdown, rate_limiter, lb)
+        });
+    }
+    execute_request_inner(method, target, options, prefer_markdown, rate_limiter, lb)
+}
+
+fn execute_request_inner(
+    method: &str,
+    target: &str,
+    options: &RequestOptions,
+    prefer_markdown: bool,
+    rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
+    lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
+) -> Result<(Value, DecodedContent, Vec<u8>), String> {
     let fingerprint = resolve_fingerprint(options);
     if method == "GET" && crate::sources_media::is_youtube_target(target) {
         return fetch_youtube_media_fast_path(target, options);
@@ -884,6 +900,25 @@ fn execute_tier(
     // Upstream validates `init_script` while the config is built, so a bad path
     // fails before any browser starts.
     let init_script = browser_init_script(options)?;
+    let tier_name = match tier {
+        FetchTier::Auto => "auto",
+        FetchTier::Http => "http",
+        FetchTier::Browser => "browser",
+        FetchTier::Headed => "headed",
+    };
+    crate::fetch_handler::run_with_fetch_handler(target, tier_name, options, || {
+        execute_tier_inner(target, options, tier, rate_limiter, lb, init_script)
+    })
+}
+
+fn execute_tier_inner(
+    target: &str,
+    options: &RequestOptions,
+    tier: FetchTier,
+    rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
+    lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
+    init_script: Option<rustscrapling_browser::InitScript>,
+) -> Result<(Value, DecodedContent, Vec<u8>), String> {
     let fingerprint = resolve_fingerprint(options);
     if matches!(tier, FetchTier::Auto | FetchTier::Http)
         && crate::sources_media::is_youtube_target(target)

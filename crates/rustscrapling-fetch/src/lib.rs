@@ -95,6 +95,7 @@ pub use limitbreak::{
 pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
 pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSource};
 pub use plugins::{
+    FetchHandlerError, FetchHandlerErrorKind, FetchHandlerOutput, FetchHandlerWhen,
     PlaybookScrollSpec, PlaybookSpec, PluginKind, PluginManifest, PluginProtocol, PluginRegistry,
     PluginRequest, PluginResponse, PLUGIN_CONTRACT_VERSION,
 };
