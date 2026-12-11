@@ -31,6 +31,15 @@ pub struct ProvenanceBlock {
     pub html_byte_offset: Option<usize>,
     /// Byte length of the matched text snippet inside the raw HTML source, if located.
     pub html_byte_len: Option<usize>,
+    /// Advisory source credibility tier (`primary`, `academic`, `official`, `secondary`, `aggregator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tier: Option<crate::source_tier::SourceTier>,
+    /// Concise evidence signal tags supporting `source_tier`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_signals: Vec<String>,
+    /// Parent secondary article URL when this source was reached via `--follow-primary` 1-hop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,6 +50,12 @@ pub struct ProvenanceDocument {
     pub title: Option<String>,
     /// Cryptographic SHA-256 digest of the raw HTML source (`sha256:<hex>`).
     pub document_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tier: Option<crate::source_tier::SourceTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_signals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_by: Option<String>,
     pub blocks: Vec<ProvenanceBlock>,
 }
 
@@ -229,6 +244,9 @@ pub fn extract_with_provenance(
             dom_path,
             html_byte_offset,
             html_byte_len,
+            source_tier: None,
+            source_signals: Vec::new(),
+            cited_by: None,
         });
     }
 
@@ -238,11 +256,83 @@ pub fn extract_with_provenance(
         status: meta.status,
         title: page.metadata.title,
         document_hash: sha256_digest(raw_html.as_bytes()),
+        source_tier: None,
+        source_signals: Vec::new(),
+        cited_by: None,
         blocks,
     })
 }
 
+/// Build a [`ProvenanceDocument`] from an already-extracted [`crate::ExtractedPage`]
+/// (such as a PDF extracted via [`crate::extract_pdf_page`]).
+pub fn provenance_from_extracted_page(
+    page: &crate::ExtractedPage,
+    raw_bytes: &[u8],
+    meta: &ProvenanceMeta,
+    dom_path_label: &str,
+) -> ProvenanceDocument {
+    let sources: Vec<String> = if !page.paragraphs.is_empty() {
+        page.paragraphs.iter().map(|p| p.text.clone()).collect()
+    } else {
+        page.text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let blocks = sources
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let content_hash = sha256_digest(text.as_bytes());
+            ProvenanceBlock {
+                index: idx + 1,
+                text,
+                source_url: meta.source_url.clone(),
+                fetched_at_unix_ms: meta.fetched_at_unix_ms,
+                status: meta.status,
+                content_hash,
+                dom_path: dom_path_label.to_string(),
+                html_byte_offset: None,
+                html_byte_len: None,
+                source_tier: None,
+                source_signals: Vec::new(),
+                cited_by: None,
+            }
+        })
+        .collect();
+    ProvenanceDocument {
+        source_url: meta.source_url.clone(),
+        fetched_at_unix_ms: meta.fetched_at_unix_ms,
+        status: meta.status,
+        title: page.metadata.title.clone(),
+        document_hash: sha256_digest(raw_bytes),
+        source_tier: None,
+        source_signals: Vec::new(),
+        cited_by: None,
+        blocks,
+    }
+}
+
 impl ProvenanceDocument {
+    /// Attach source credibility tier and signal tags to the document and every block.
+    pub fn apply_source_signal(&mut self, signal: &crate::source_tier::SourceSignal) {
+        self.source_tier = Some(signal.tier);
+        self.source_signals = signal.signals.clone();
+        for b in &mut self.blocks {
+            b.source_tier = Some(signal.tier);
+            b.source_signals = signal.signals.clone();
+        }
+    }
+
+    /// Record the parent secondary article URL that cited this 1-hop primary source.
+    pub fn apply_cited_by(&mut self, parent_url: String) {
+        self.cited_by = Some(parent_url.clone());
+        for b in &mut self.blocks {
+            b.cited_by = Some(parent_url.clone());
+        }
+    }
     /// Render as compact cited Markdown (single source header per document
     /// instead of repeating full cryptographic provenance on every paragraph).
     /// Use `--format jsonl` or `to_footnote_markdown()` when per-block byte
@@ -264,7 +354,18 @@ impl ProvenanceDocument {
         if let Some(title) = norm_title {
             let _ = writeln!(out, "# {title}");
         }
-        let _ = writeln!(out, "Source: {} (HTTP {})\n", self.source_url, self.status);
+        let mut meta_line = format!("Source: {} (HTTP {})", self.source_url, self.status);
+        if let Some(tier) = self.source_tier {
+            meta_line.push(' ');
+            meta_line.push_str(&crate::source_tier::format_md_tier_tag(
+                tier,
+                &self.source_signals,
+            ));
+        }
+        if let Some(parent) = self.cited_by.as_deref().filter(|s| !s.is_empty()) {
+            let _ = write!(meta_line, " (cited_by: {parent})");
+        }
+        let _ = writeln!(out, "{meta_line}\n");
 
         let has_prose = self
             .blocks

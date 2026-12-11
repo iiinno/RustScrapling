@@ -11,15 +11,17 @@ use rustscrapling_daemon::{
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::{Dom, NodeId};
 use rustscrapling_extract::{
-    extract_with_provenance, sha256_digest, ProvenanceDocument, ProvenanceMeta, WarcRecord,
-    WarcWriter,
+    classify_source, extract_dom, extract_pdf_page, extract_primary_links_from_dom,
+    extract_with_provenance, is_pdf, provenance_from_extracted_page, sha256_digest, ExtractOptions,
+    PdfExtractOptions, PrimaryLinkCandidate, ProvenanceDocument, ProvenanceMeta,
+    SourceClassificationInput, SourceSignal, WarcRecord, WarcWriter,
 };
 use rustscrapling_fetch::{ContentInput, FetchOptions, FetchResponse, FetchTier, Fetcher};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use rustscrapling_select::css::css;
 use rustscrapling_select::Selection;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
@@ -155,6 +157,11 @@ pub struct ResearchArgs {
     /// Optional total character budget across all sources in `--format md`.
     #[arg(long)]
     pub max_chars: Option<usize>,
+    /// Follow 1 hop from secondary articles to cited primary sources (PDFs, official
+    /// docs, papers, specs, releases) within --max-urls, token budget, max_per_host,
+    /// and SSRF guards.
+    #[arg(long)]
+    pub follow_primary: bool,
     /// Direct HTTP without environment proxies.
     #[arg(long)]
     pub direct: bool,
@@ -905,6 +912,76 @@ struct Fetched {
     order: usize,
     digest: String,
     doc: ProvenanceDocument,
+    signal: SourceSignal,
+    primary_links: Vec<PrimaryLinkCandidate>,
+}
+
+/// A 1-hop primary source candidate selected for follow-up fetching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrimaryHopTarget {
+    url: String,
+    cited_by: String,
+    score: u32,
+}
+
+fn host_of_url(raw: &str) -> String {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|p| p.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+/// Select up to `remaining_budget` 1-hop primary source targets from fetched secondary
+/// articles while strictly respecting deduplication (`fetched_url_set`) and `max_per_host`.
+fn select_primary_hop_urls(
+    fetched: &[Fetched],
+    fetched_url_set: &HashSet<String>,
+    host_counts: &HashMap<String, usize>,
+    remaining_budget: usize,
+    max_per_host: usize,
+) -> Vec<PrimaryHopTarget> {
+    if remaining_budget == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u32, usize, PrimaryHopTarget)> = Vec::new();
+    for item in fetched {
+        if item.signal.tier.is_primary_like() {
+            continue;
+        }
+        for cand in &item.primary_links {
+            ranked.push((
+                cand.score,
+                item.order,
+                PrimaryHopTarget {
+                    url: cand.url.clone(),
+                    cited_by: item.doc.source_url.clone(),
+                    score: cand.score,
+                },
+            ));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen = fetched_url_set.clone();
+    let mut counts = host_counts.clone();
+    let mut selected = Vec::new();
+    for (_, _, target) in ranked {
+        if selected.len() >= remaining_budget {
+            break;
+        }
+        let canon = canonicalize_url(&target.url);
+        if !seen.insert(canon) {
+            continue;
+        }
+        let host = host_of_url(&target.url);
+        let count = counts.entry(host).or_insert(0);
+        if max_per_host > 0 && *count >= max_per_host {
+            continue;
+        }
+        *count += 1;
+        selected.push(target);
+    }
+    selected
 }
 
 /// Why a candidate URL produced no document.
@@ -934,7 +1011,15 @@ async fn fetch_one(
     timeout: std::time::Duration,
     query: &str,
     warc: Option<&WarcWriter>,
-) -> Result<(String, ProvenanceDocument), Skipped> {
+) -> Result<
+    (
+        String,
+        ProvenanceDocument,
+        SourceSignal,
+        Vec<PrimaryLinkCandidate>,
+    ),
+    Skipped,
+> {
     let resp = match backend {
         ResearchBackend::Daemon(client) => {
             let mut req = DaemonFetchRequest::get(url.clone());
@@ -990,21 +1075,57 @@ async fn fetch_one(
             format!("status {}", resp.status),
         ));
     }
+
+    let content_type = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    let prov_meta = ProvenanceMeta {
+        source_url: resp.final_url.clone(),
+        fetched_at_unix_ms: now_ms,
+        status: resp.status,
+    };
+
+    if is_pdf(content_type, &resp.body) {
+        let page = extract_pdf_page(
+            &resp.body,
+            PdfExtractOptions::default(),
+            ExtractOptions {
+                page_url: Some(&resp.final_url),
+                query: Some(query),
+                content_language: None,
+            },
+        )
+        .map_err(|e| skipped(&url, "pdf_extract_failed", e.to_string()))?;
+        let digest = sha256_digest(&resp.body);
+        let mut doc = provenance_from_extracted_page(&page, &resp.body, &prov_meta, "/pdf");
+        if doc.blocks.is_empty() {
+            return Err(skipped(&url, "empty_extraction", "no citable text blocks"));
+        }
+        let signal = classify_source(&SourceClassificationInput {
+            url: &doc.source_url,
+            title: page.metadata.title.as_deref(),
+            author: page.metadata.author.as_deref(),
+            published_at: page.metadata.published_at.as_deref(),
+            modified_at: page.metadata.modified_at.as_deref(),
+            text: &page.text,
+            headings: &page.headings,
+            outbound_link_count: 0,
+            primary_link_count: 0,
+            is_pdf: true,
+        });
+        doc.apply_source_signal(&signal);
+        return Ok((digest, doc, signal, Vec::new()));
+    }
+
     // The same charset resolution as `get`/`auto`: header, <meta>, BOM, UTF-8.
     let html = ContentInput::from(&resp)
         .decode_source()
         .map_err(|e| skipped(&url, e.kind.as_str(), e.message))?;
     let digest = sha256_digest(html.as_bytes());
-    let doc = extract_with_provenance(
-        &html,
-        &ProvenanceMeta {
-            source_url: resp.final_url,
-            fetched_at_unix_ms: now_ms,
-            status: resp.status,
-        },
-        Some(query),
-    )
-    .map_err(|e| skipped(&url, "extract_failed", e))?;
+    let mut doc = extract_with_provenance(&html, &prov_meta, Some(query))
+        .map_err(|e| skipped(&url, "extract_failed", e))?;
     if doc.blocks.is_empty() {
         return Err(skipped(&url, "empty_extraction", "no citable text blocks"));
     }
@@ -1021,7 +1142,47 @@ async fn fetch_one(
             format!("truncated by login wall ({reason})"),
         ));
     }
-    Ok((digest, doc))
+
+    let (outbound_link_count, primary_links, author, published_at, modified_at, headings) =
+        match parse_html5(&html, &Html5Options::default()) {
+            Ok(dom) => {
+                let (outbound, cands) = extract_primary_links_from_dom(&dom, &doc.source_url);
+                match extract_dom(
+                    &dom,
+                    ExtractOptions {
+                        page_url: Some(&doc.source_url),
+                        query: Some(query),
+                        content_language: None,
+                    },
+                ) {
+                    Ok(page) => (
+                        outbound,
+                        cands,
+                        page.metadata.author,
+                        page.metadata.published_at,
+                        page.metadata.modified_at,
+                        page.headings,
+                    ),
+                    Err(_) => (outbound, cands, None, None, None, Vec::new()),
+                }
+            }
+            Err(_) => (0, Vec::new(), None, None, None, Vec::new()),
+        };
+
+    let signal = classify_source(&SourceClassificationInput {
+        url: &doc.source_url,
+        title: doc.title.as_deref(),
+        author: author.as_deref(),
+        published_at: published_at.as_deref(),
+        modified_at: modified_at.as_deref(),
+        text: &full_text,
+        headings: &headings,
+        outbound_link_count,
+        primary_link_count: primary_links.len(),
+        is_pdf: false,
+    });
+    doc.apply_source_signal(&signal);
+    Ok((digest, doc, signal, primary_links))
 }
 
 fn format_provider_http_error(err: &rustscrapling_http::HttpError) -> String {
@@ -1232,13 +1393,32 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             }
         }
 
-        let urls = if search_hits.is_empty() {
+        const MAX_PER_HOST: usize = 2;
+        let all_selected_urls = if search_hits.is_empty() {
             deduplicate_urls(candidate_urls, args.max_urls)
         } else {
-            select_diverse_urls(candidate_urls, args.max_urls, 2)
+            select_diverse_urls(candidate_urls, args.max_urls, MAX_PER_HOST)
         };
-        let fetched_url_set: HashSet<String> = urls.iter().map(|u| canonicalize_url(u)).collect();
-        let total_urls = urls.len();
+        let (urls, reserve_search_urls) = if args.follow_primary && args.max_urls >= 2 {
+            let hop_reserve = (args.max_urls / 3).clamp(1, 3);
+            let initial_cap = args.max_urls.saturating_sub(hop_reserve).max(1);
+            let mut initial = all_selected_urls;
+            let reserve = if initial.len() > initial_cap {
+                initial.split_off(initial_cap)
+            } else {
+                Vec::new()
+            };
+            (initial, reserve)
+        } else {
+            (all_selected_urls, Vec::new())
+        };
+        let mut fetched_url_set: HashSet<String> =
+            urls.iter().map(|u| canonicalize_url(u)).collect();
+        let mut host_counts: HashMap<String, usize> = HashMap::new();
+        for u in &urls {
+            *host_counts.entry(host_of_url(u)).or_insert(0) += 1;
+        }
+        let mut total_urls = urls.len();
         if urls.is_empty() {
             return Err("no URLs from search provider or --url; specify --provider-url (or RUSTXNG_ENDPOINT), --provider-cmd, or --url".into());
         }
@@ -1291,9 +1471,15 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                     .acquire()
                     .await
                     .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
-                let (digest, doc) =
+                let (digest, doc, signal, primary_links) =
                     fetch_one(&backend, url, tier, timeout, &query, warc.as_deref()).await?;
-                Ok::<_, Skipped>(Fetched { order, digest, doc })
+                Ok::<_, Skipped>(Fetched {
+                    order,
+                    digest,
+                    doc,
+                    signal,
+                    primary_links,
+                })
             });
         }
 
@@ -1306,11 +1492,138 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
             }
         }
+        // Preserve the search ranking despite concurrent completion.
+        fetched.sort_by_key(|f| f.order);
+
+        let mut primary_hops_followed = 0usize;
+        if args.follow_primary {
+            for item in &fetched {
+                fetched_url_set.insert(canonicalize_url(&item.doc.source_url));
+            }
+            let remaining_budget = args.max_urls.saturating_sub(total_urls);
+            let hop_targets = select_primary_hop_urls(
+                &fetched,
+                &fetched_url_set,
+                &host_counts,
+                remaining_budget,
+                MAX_PER_HOST,
+            );
+            if !hop_targets.is_empty() {
+                let mut hop_set = JoinSet::new();
+                let base_order = total_urls;
+                for (idx, target) in hop_targets.into_iter().enumerate() {
+                    fetched_url_set.insert(canonicalize_url(&target.url));
+                    *host_counts.entry(host_of_url(&target.url)).or_insert(0) += 1;
+                    total_urls += 1;
+                    let backend = Arc::clone(&backend);
+                    let sem = Arc::clone(&sem);
+                    let query = Arc::clone(&query);
+                    let warc = warc.clone();
+                    hop_set.spawn(async move {
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|_| skipped(&target.url, "cancelled", "fetch queue closed"))?;
+                        let (digest, mut doc, signal, _) = fetch_one(
+                            &backend,
+                            target.url,
+                            tier,
+                            timeout,
+                            &query,
+                            warc.as_deref(),
+                        )
+                        .await?;
+                        doc.apply_cited_by(target.cited_by);
+                        Ok::<_, Skipped>(Fetched {
+                            order: base_order + idx,
+                            digest,
+                            doc,
+                            signal,
+                            primary_links: Vec::new(),
+                        })
+                    });
+                }
+                while let Some(res) = hop_set.join_next().await {
+                    match res {
+                        Ok(Ok(item)) => {
+                            primary_hops_followed += 1;
+                            fetched.push(item);
+                        }
+                        Ok(Err(skip)) => failures.push(skip),
+                        Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
+                    }
+                }
+            }
+
+            // Backfill unused reserve slots with remaining search hits when fewer
+            // 1-hop primary candidates were available than reserved.
+            let leftover = args.max_urls.saturating_sub(total_urls);
+            if leftover > 0 && !reserve_search_urls.is_empty() {
+                let mut backfill_set = JoinSet::new();
+                let base_order = total_urls;
+                let mut queued = 0usize;
+                for url in reserve_search_urls {
+                    if queued >= leftover {
+                        break;
+                    }
+                    let canon = canonicalize_url(&url);
+                    if !fetched_url_set.insert(canon) {
+                        continue;
+                    }
+                    let host = host_of_url(&url);
+                    let count = host_counts.entry(host).or_insert(0);
+                    if *count >= MAX_PER_HOST {
+                        continue;
+                    }
+                    *count += 1;
+                    let order = base_order + queued;
+                    queued += 1;
+                    total_urls += 1;
+                    let backend = Arc::clone(&backend);
+                    let sem = Arc::clone(&sem);
+                    let query = Arc::clone(&query);
+                    let warc = warc.clone();
+                    backfill_set.spawn(async move {
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
+                        let (digest, doc, signal, primary_links) =
+                            fetch_one(&backend, url, tier, timeout, &query, warc.as_deref())
+                                .await?;
+                        Ok::<_, Skipped>(Fetched {
+                            order,
+                            digest,
+                            doc,
+                            signal,
+                            primary_links,
+                        })
+                    });
+                }
+                while let Some(res) = backfill_set.join_next().await {
+                    match res {
+                        Ok(Ok(item)) => fetched.push(item),
+                        Ok(Err(skip)) => failures.push(skip),
+                        Err(e) => failures.push(skipped("", "task_failed", e.to_string())),
+                    }
+                }
+            }
+        }
+
         if let Some(lane) = lane {
             lane.shutdown().await;
         }
-        // Preserve the search ranking despite concurrent completion.
-        fetched.sort_by_key(|f| f.order);
+        if args.follow_primary {
+            fetched.sort_by_key(|f| {
+                (
+                    f.signal.tier.priority_rank(),
+                    f.doc.cited_by.is_none(),
+                    f.order,
+                )
+            });
+        } else {
+            fetched.sort_by_key(|f| f.order);
+        }
 
         // Every skipped URL is reported (stderr, one JSON object per line) so
         // a short answer is never mistaken for a complete one.
@@ -1423,6 +1736,7 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 "urls_total": total_urls,
                 "urls_emitted": emitted,
                 "urls_skipped": failures.len(),
+                "primary_hops_followed": primary_hops_followed,
             })
         );
         if failures.iter().any(|f| f.kind == "warc_write_failed") {
@@ -1870,5 +2184,98 @@ mod tests {
         let default_timeout_explicit =
             Wrapper::parse_from(["test", "rust query", "--timeout", "15"]);
         assert!(daemon_compatible(&default_timeout_explicit.args));
+    }
+
+    #[test]
+    fn select_primary_hop_urls_respects_budget_dedup_and_max_per_host() {
+        use rustscrapling_extract::SourceTier;
+
+        let make_fetched =
+            |order: usize, url: &str, tier: SourceTier, links: Vec<PrimaryLinkCandidate>| Fetched {
+                order,
+                digest: format!("sha256:{order}"),
+                doc: ProvenanceDocument {
+                    source_url: url.to_string(),
+                    fetched_at_unix_ms: 0,
+                    status: 200,
+                    title: None,
+                    document_hash: format!("sha256:{order}"),
+                    source_tier: Some(tier),
+                    source_signals: vec![],
+                    cited_by: None,
+                    blocks: vec![],
+                },
+                signal: SourceSignal {
+                    tier,
+                    signals: vec![],
+                },
+                primary_links: links,
+            };
+
+        let blog = make_fetched(
+            0,
+            "https://blog.example.com/post-1",
+            SourceTier::Secondary,
+            vec![
+                PrimaryLinkCandidate {
+                    url: "https://arxiv.org/pdf/2401.00001.pdf".into(),
+                    anchor_text: "Paper PDF".into(),
+                    tier: SourceTier::Academic,
+                    signals: vec!["pdf".into(), "academic_domain".into()],
+                    score: 95,
+                },
+                PrimaryLinkCandidate {
+                    url: "https://arxiv.org/pdf/2401.00002.pdf".into(),
+                    anchor_text: "Second paper".into(),
+                    tier: SourceTier::Academic,
+                    signals: vec!["pdf".into(), "academic_domain".into()],
+                    score: 90,
+                },
+                PrimaryLinkCandidate {
+                    url: "https://arxiv.org/pdf/2401.00003.pdf".into(),
+                    anchor_text: "Third paper on same host".into(),
+                    tier: SourceTier::Academic,
+                    signals: vec!["pdf".into(), "academic_domain".into()],
+                    score: 85,
+                },
+                PrimaryLinkCandidate {
+                    url: "https://doc.rust-lang.org/book/ch01.html".into(),
+                    anchor_text: "Official Rust Book".into(),
+                    tier: SourceTier::Official,
+                    signals: vec!["official_docs".into()],
+                    score: 70,
+                },
+            ],
+        );
+
+        let already_primary = make_fetched(
+            1,
+            "https://www.e-stat.go.jp/report",
+            SourceTier::Primary,
+            vec![PrimaryLinkCandidate {
+                url: "https://w3.org/TR/spec/".into(),
+                anchor_text: "W3C Spec".into(),
+                tier: SourceTier::Primary,
+                signals: vec!["spec".into()],
+                score: 100,
+            }],
+        );
+
+        let fetched = vec![blog, already_primary];
+        let mut seen = HashSet::new();
+        seen.insert(canonicalize_url("https://blog.example.com/post-1"));
+        seen.insert(canonicalize_url("https://www.e-stat.go.jp/report"));
+        let mut hosts = HashMap::new();
+        hosts.insert("blog.example.com".into(), 1);
+        hosts.insert("www.e-stat.go.jp".into(), 1);
+
+        let selected = select_primary_hop_urls(&fetched, &seen, &hosts, 3, 2);
+        // Should pick at most 2 from arxiv.org (max_per_host=2), skip primary parent's links,
+        // and fill the 3rd slot with doc.rust-lang.org.
+        assert_eq!(selected.len(), 3, "{selected:?}");
+        assert_eq!(selected[0].url, "https://arxiv.org/pdf/2401.00001.pdf");
+        assert_eq!(selected[0].cited_by, "https://blog.example.com/post-1");
+        assert_eq!(selected[1].url, "https://arxiv.org/pdf/2401.00002.pdf");
+        assert_eq!(selected[2].url, "https://doc.rust-lang.org/book/ch01.html");
     }
 }
