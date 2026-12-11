@@ -1,0 +1,391 @@
+use std::time::{Duration, Instant};
+
+use rustscrapling_http::{ErrorKind, HttpClient, HttpOptions, HttpRequest, HttpResponse};
+use tokio::task::JoinSet;
+use url::Url;
+
+use super::render_and_cache::{read_redlib_health_cache, sha256_hex, write_redlib_health_cache};
+use super::*;
+use crate::sources_common::{decode_response_text, env_non_empty};
+
+// ---------------------------------------------------------------------------
+// HTTP Client, Redirect Guard, Body Cap, and Bot-Wall Classification
+// ---------------------------------------------------------------------------
+
+pub(super) fn build_http_client(
+    timeout: Duration,
+    max_body_bytes: usize,
+    direct: bool,
+) -> Result<HttpClient, String> {
+    let mut options = HttpOptions {
+        direct,
+        timeout,
+        connect_timeout: timeout.min(Duration::from_secs(10)),
+        read_timeout: timeout,
+        retries: 0, // Respect 429: never retry in-channel; demote immediately.
+        follow_redirects: false,
+        max_body_bytes,
+        ..Default::default()
+    };
+    crate::policy::guard_http(&mut options);
+    HttpClient::new(options).map_err(|e| {
+        typed_error(
+            "transport",
+            &format!("HTTP client initialization failed: {e}"),
+            "Check network/proxy configuration",
+            None,
+        )
+    })
+}
+
+pub(super) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+pub(super) fn detect_bot_wall_redirect(
+    location: &str,
+    headers: &[(String, String)],
+) -> Option<&'static str> {
+    let loc = location.to_ascii_lowercase();
+    if loc.contains("gandalf") || header_value(headers, "x-gandalf").is_some() {
+        return Some("gandalf");
+    }
+    if loc.contains("anubis") || loc.contains("/.within.website/x/cmd/anubis") {
+        return Some("anubis");
+    }
+    if loc.contains("/cdn-cgi/challenge") || loc.contains("__cf_chl") {
+        return Some("cloudflare");
+    }
+    None
+}
+
+/// Classify bot-wall responses cleanly without confusing them with 429, empty
+/// results, or transport errors.
+pub fn classify_bot_wall(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+) -> Option<&'static str> {
+    if header_value(headers, "x-gandalf").is_some() {
+        return Some("gandalf");
+    }
+    if let Some(cf_mitigated) = header_value(headers, "cf-mitigated") {
+        if cf_mitigated.to_ascii_lowercase().contains("challenge") {
+            return Some("cloudflare");
+        }
+    }
+
+    let lower = body.to_ascii_lowercase();
+    let looks_like_feed_or_listing = lower.contains("<feed")
+        || lower.contains("<rss")
+        || lower.contains("class=\"post\"")
+        || lower.contains("class=\"post ");
+
+    // Strong markers that are unambiguous even on HTTP 200 challenge pages.
+    if lower.contains("/.well-known/gandalf")
+        || lower.contains("gandalf proof of work")
+        || (lower.contains("gandalf") && (status == 403 || status == 307 || lower.contains("pow")))
+    {
+        return Some("gandalf");
+    }
+
+    if lower.contains("making sure you're not a bot")
+        || lower.contains("making sure you&#39;re not a bot")
+        || lower.contains("anubis_challenge")
+        || lower.contains("techaro.lol/anubis")
+        || lower.contains("/.within.website/x/cmd/anubis")
+        || (lower.contains("anubis") && !looks_like_feed_or_listing && lower.contains("oh noes"))
+    {
+        return Some("anubis");
+    }
+
+    if lower.contains("/cdn-cgi/challenge-platform")
+        || lower.contains("cf_chl_opt")
+        || lower.contains("<title>just a moment")
+        || lower.contains("attention required! | cloudflare")
+        || (lower.contains("cloudflare")
+            && (status == 403 || status == 503)
+            && !looks_like_feed_or_listing)
+    {
+        return Some("cloudflare");
+    }
+
+    if lower.contains("whoa there, pardner")
+        || lower.contains("you've been blocked by network security")
+        || lower.contains("blocked by network security")
+        || (status == 403 && lower.contains("reddit") && !looks_like_feed_or_listing)
+    {
+        return Some("reddit_block");
+    }
+
+    None
+}
+
+pub(super) async fn fetch_checked(
+    client: &HttpClient,
+    url_str: &str,
+    accept: &str,
+    max_redirects: usize,
+    max_body_bytes: usize,
+) -> Result<(HttpResponse, String), ChannelFailure> {
+    let initial_url = Url::parse(url_str).map_err(|e| {
+        ChannelFailure::new(
+            FailureKind::Transport,
+            None,
+            format!("invalid URL {url_str}: {e}"),
+        )
+    })?;
+
+    let mut current_url = initial_url.clone();
+    for hop in 0..=max_redirects {
+        let req = HttpRequest::get(current_url.as_str())
+            .header("User-Agent", DEFAULT_USER_AGENT)
+            .header("Accept", accept)
+            .header("Accept-Language", "en-US,en;q=0.9");
+
+        let resp = client.request(req).await.map_err(|err| match err.kind {
+            ErrorKind::BodyTooLarge => ChannelFailure::new(
+                FailureKind::ResponseTooLarge,
+                err.status,
+                format!("response exceeded max_body_bytes ({max_body_bytes})"),
+            ),
+            _ => ChannelFailure::new(FailureKind::Transport, err.status, err.to_string()),
+        })?;
+
+        if resp.body.len() > max_body_bytes {
+            return Err(ChannelFailure::new(
+                FailureKind::ResponseTooLarge,
+                Some(resp.status),
+                format!(
+                    "response body {} bytes exceeds limit {}",
+                    resp.body.len(),
+                    max_body_bytes
+                ),
+            ));
+        }
+
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = header_value(&resp.headers, "location") else {
+                return Err(ChannelFailure::new(
+                    FailureKind::RedirectBlocked,
+                    Some(resp.status),
+                    "redirect response missing Location header",
+                ));
+            };
+            if let Some(provider) = detect_bot_wall_redirect(location, &resp.headers) {
+                return Err(ChannelFailure::new(
+                    FailureKind::BotWall(provider.to_owned()),
+                    Some(resp.status),
+                    format!("bot wall redirect ({provider}) to {location}"),
+                ));
+            }
+            if hop >= max_redirects {
+                return Err(ChannelFailure::new(
+                    FailureKind::RedirectBlocked,
+                    Some(resp.status),
+                    format!("redirect limit ({max_redirects}) exceeded"),
+                ));
+            }
+            current_url = validate_redirect_target(&initial_url, &current_url, location).map_err(
+                |reason| {
+                    ChannelFailure::new(FailureKind::RedirectBlocked, Some(resp.status), reason)
+                },
+            )?;
+            continue;
+        }
+
+        let text = decode_response_text(&resp);
+
+        if resp.status == 429 {
+            let retry_after = header_value(&resp.headers, "retry-after")
+                .map(|v| format!(" (Retry-After: {v})"))
+                .unwrap_or_default();
+            return Err(ChannelFailure::new(
+                FailureKind::RateLimited,
+                Some(429),
+                format!("HTTP 429 rate limited{retry_after}; demoting immediately without retry"),
+            ));
+        }
+
+        if let Some(provider) = classify_bot_wall(resp.status, &resp.headers, &text) {
+            return Err(ChannelFailure::new(
+                FailureKind::BotWall(provider.to_owned()),
+                Some(resp.status),
+                format!("bot wall detected ({provider}, HTTP {})", resp.status),
+            ));
+        }
+
+        if !(200..300).contains(&resp.status) {
+            return Err(ChannelFailure::new(
+                FailureKind::HttpStatus(resp.status),
+                Some(resp.status),
+                format!("HTTP {}", resp.status),
+            ));
+        }
+
+        return Ok((resp, text));
+    }
+
+    Err(ChannelFailure::new(
+        FailureKind::RedirectBlocked,
+        None,
+        format!("redirect limit ({max_redirects}) exceeded"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Redlib Public Instance Health Probe + Cache
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(super) struct RedlibInstanceHealth {
+    pub(super) base_url: String,
+    pub(super) healthy: bool,
+    pub(super) latency_ms: u64,
+    pub(super) status: Option<u16>,
+    pub(super) failure_kind: Option<FailureKind>,
+    pub(super) detail: Option<String>,
+}
+
+pub(super) fn resolve_redlib_instances(cli_override: Option<&str>) -> Result<Vec<String>, String> {
+    if let Some(raw) = cli_override.filter(|s| !s.trim().is_empty()) {
+        return Ok(parse_instance_list(raw));
+    }
+    if let Some(raw) = env_non_empty("RUSTSCRAPLING_REDLIB_INSTANCES") {
+        return Ok(parse_instance_list(&raw));
+    }
+    if let Some(path) = env_non_empty("RUSTSCRAPLING_REDLIB_INSTANCES_FILE") {
+        let content = std::fs::read_to_string(&path).map_err(|e| {
+            typed_error(
+                "invalid_arguments",
+                &format!("failed to read RUSTSCRAPLING_REDLIB_INSTANCES_FILE ({path}): {e}"),
+                "Check the file path and permissions",
+                None,
+            )
+        })?;
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&content) {
+            let urls: Vec<String> = arr
+                .into_iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.get("url").and_then(Value::as_str).map(str::to_owned))
+                })
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                .collect();
+            return Ok(urls);
+        }
+        return Ok(parse_instance_list(&content));
+    }
+    Ok(DEFAULT_REDLIB_INSTANCES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect())
+}
+
+pub(super) fn parse_instance_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '\n', '\r']) {
+        let trimmed = part.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && !out.iter().any(|existing| existing == trimmed)
+        {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+pub(super) async fn probe_redlib_instances(cfg: &ResolvedConfig) -> Vec<RedlibInstanceHealth> {
+    if cfg.redlib_instances.is_empty() {
+        return Vec::new();
+    }
+
+    let list_fingerprint = sha256_hex(&cfg.redlib_instances.join(","));
+    if !cfg.no_cache && cfg.probe_ttl_secs > 0 {
+        if let Some(cached) =
+            read_redlib_health_cache(&cfg.cache_dir, &list_fingerprint, cfg.probe_ttl_secs)
+        {
+            return cached;
+        }
+    }
+
+    let Ok(probe_client) = build_http_client(
+        cfg.probe_timeout,
+        256 * 1024.min(cfg.max_body_bytes),
+        cfg.direct,
+    ) else {
+        return cfg
+            .redlib_instances
+            .iter()
+            .map(|u| RedlibInstanceHealth {
+                base_url: u.clone(),
+                healthy: false,
+                latency_ms: 0,
+                status: None,
+                failure_kind: Some(FailureKind::Transport),
+                detail: Some("probe client init failed".to_owned()),
+            })
+            .collect();
+    };
+
+    let mut set = JoinSet::new();
+    for base in cfg.redlib_instances.clone() {
+        let client = probe_client.clone();
+        let max_redirects = cfg.max_redirects;
+        let max_body = 256 * 1024.min(cfg.max_body_bytes);
+        set.spawn(async move {
+            let probe_url = format!("{base}/settings");
+            let t0 = Instant::now();
+            match fetch_checked(
+                &client,
+                &probe_url,
+                "text/html,*/*;q=0.8",
+                max_redirects,
+                max_body,
+            )
+            .await
+            {
+                Ok((resp, _body)) => RedlibInstanceHealth {
+                    base_url: base,
+                    healthy: true,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    status: Some(resp.status),
+                    failure_kind: None,
+                    detail: None,
+                },
+                Err(failure) => RedlibInstanceHealth {
+                    base_url: base,
+                    healthy: false,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    status: failure.status,
+                    failure_kind: Some(failure.kind),
+                    detail: Some(failure.detail),
+                },
+            }
+        });
+    }
+
+    let mut results = Vec::with_capacity(cfg.redlib_instances.len());
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+
+    // Rank healthy instances first (sorted by lowest latency), then unhealthy instances.
+    results.sort_by_key(|r| (!r.healthy, r.latency_ms, r.base_url.clone()));
+
+    if !cfg.no_cache && cfg.probe_ttl_secs > 0 {
+        write_redlib_health_cache(&cfg.cache_dir, &list_fingerprint, &results);
+    }
+
+    results
+}
