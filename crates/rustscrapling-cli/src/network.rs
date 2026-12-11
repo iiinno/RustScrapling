@@ -125,6 +125,9 @@ pub struct RequestOptions {
     /// Fall back to the latest Wayback Machine 200 snapshot on 404, 410, DNS failure, or connection refused.
     #[arg(long)]
     pub archive_fallback: bool,
+    /// Proactively warm up the session with bounded same-origin read-only hops (max 3) before fetching the target.
+    #[arg(long)]
+    pub warmup: bool,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
@@ -475,6 +478,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.geoip_db.is_none()
         && !options.llms_txt
         && !options.archive_fallback
+        && !options.warmup
 }
 
 async fn request_via_daemon(
@@ -624,8 +628,9 @@ fn execute_request_inner(
         Option<rustscrapling_http::NativeMarkdownSource>,
         Option<rustscrapling_fetch::AttemptMetadata>,
         Option<rustscrapling_fetch::ArchiveMetadata>,
+        Option<rustscrapling_fetch::TrustWarmupMetadata>,
     );
-    let (response, frames, response_source, llms_source, attempt_meta, archive_meta): HttpExecOutcome =
+    let (response, frames, response_source, llms_source, attempt_meta, archive_meta, warmup_meta): HttpExecOutcome =
         runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + total;
         let run_future = async {
@@ -650,6 +655,7 @@ fn execute_request_inner(
                         None,
                         None,
                         None,
+                        None,
                     ));
                 }
             }
@@ -668,7 +674,7 @@ fn execute_request_inner(
                 )
                 .await
                 {
-                    return Ok((resp, Vec::new(), None, Some(source), None, None));
+                    return Ok((resp, Vec::new(), None, Some(source), None, None, None));
                 }
             }
             let mut request = HttpRequest::new(method, target);
@@ -681,12 +687,13 @@ fn execute_request_inner(
             }
             if lb.is_some()
                 || rate_limiter.is_some()
-                || (method == "GET" && options.archive_fallback)
+                || (method == "GET" && (options.archive_fallback || options.warmup))
             {
                 let policy = FetchPolicy {
                     timeout: Some(total),
                     request_budget: Some(total),
                     archive_fallback: options.archive_fallback,
+                    trust_warmup: options.warmup,
                     ..FetchPolicy::default()
                 };
                 let mut fetcher =
@@ -719,6 +726,7 @@ fn execute_request_inner(
                     None,
                     Some(attempt_meta),
                     resp.archive,
+                    resp.warmup,
                 ));
             }
             let mut resp = client.request(request).await.map_err(|err| {
@@ -773,7 +781,7 @@ fn execute_request_inner(
                     }
                 }
             }
-            Ok((resp, frames, None, None, None, None))
+            Ok((resp, frames, None, None, None, None, None))
         };
         tokio::time::timeout_at(deadline, run_future)
             .await
@@ -809,6 +817,9 @@ fn execute_request_inner(
         llms_source.or_else(|| rustscrapling_http::detect_native_markdown_source(&response));
     attach_native_markdown_metadata(&mut document, &decoded.source, native_md_source);
     attach_archive_metadata(&mut document, archive_meta.as_ref());
+    if let Some(warmup) = &warmup_meta {
+        document["warmup"] = json!(warmup);
+    }
     document["fingerprint"] = json!(fingerprint.metadata());
     if !frames.is_empty() {
         document["frames"] = json!(frames);
@@ -1009,6 +1020,7 @@ fn execute_tier_inner(
             timeout: Some(Duration::from_secs(options.timeout)),
             request_budget: Some(Duration::from_secs(options.timeout)),
             archive_fallback: options.archive_fallback,
+            trust_warmup: options.warmup,
             ..FetchPolicy::default()
         };
         if tier == FetchTier::Auto {
@@ -1121,6 +1133,9 @@ fn execute_tier_inner(
         llms_source.or_else(|| rustscrapling_http::detect_native_markdown_source(&proxy));
     attach_native_markdown_metadata(&mut document, &decoded.source, native_md_source);
     attach_archive_metadata(&mut document, response.archive.as_ref());
+    if let Some(warmup) = &response.warmup {
+        document["warmup"] = json!(warmup);
+    }
     if attempt_meta.rate_limit_waits > 0 {
         document["rate_limit_waits"] = json!(attempt_meta.rate_limit_waits);
         document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);

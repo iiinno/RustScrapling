@@ -131,6 +131,7 @@ pub enum FetchTier {
 pub enum FetchAttemptKind {
     Initial,
     HomepageWarmup,
+    TrustWarmup,
     WarmupRetry,
     Escalation,
 }
@@ -254,6 +255,9 @@ pub struct FetchResponse {
     /// Archive provenance metadata when served via `--archive-fallback` (#300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<crate::archive::ArchiveMetadata>,
+    /// Trust warm-up multi-hop trail metadata when `--warmup` is enabled (#308).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<crate::warmup::TrustWarmupMetadata>,
 }
 impl FetchResponse {
     /// Construct a [`FetchResponse`] with optional diagnostic/metadata fields
@@ -286,6 +290,7 @@ impl FetchResponse {
             captured_json: Vec::new(),
             auth: None,
             archive: None,
+            warmup: None,
         }
     }
 
@@ -364,6 +369,11 @@ impl FetchResponse {
 
     pub fn with_archive(mut self, archive: Option<crate::archive::ArchiveMetadata>) -> Self {
         self.archive = archive;
+        self
+    }
+
+    pub fn with_warmup(mut self, warmup: Option<crate::warmup::TrustWarmupMetadata>) -> Self {
+        self.warmup = warmup;
         self
     }
     pub fn blocked(&self) -> bool {
@@ -665,6 +675,9 @@ pub struct FetchOptions {
     /// Opt-in Wayback Machine fallback on 404/410/DNS/connection-refused (#300).
     /// Disabled by default so no external archive queries occur unexpectedly.
     pub archive_fallback: bool,
+    /// Opt-in multi-hop same-origin trust warm-up before fetching the target (#308).
+    /// Disabled by default so standard fetch latency and behavior are unchanged.
+    pub trust_warmup: bool,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -679,6 +692,7 @@ impl Default for FetchOptions {
             timeout: None,
             fingerprint: None,
             archive_fallback: false,
+            trust_warmup: false,
         }
     }
 }

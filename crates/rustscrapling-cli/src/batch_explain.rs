@@ -948,6 +948,9 @@ fn daemon_incompatible_reasons(options: &RequestOptions) -> Vec<&'static str> {
     if options.archive_fallback {
         reasons.push("archive_fallback");
     }
+    if options.warmup {
+        reasons.push("warmup");
+    }
     reasons
 }
 

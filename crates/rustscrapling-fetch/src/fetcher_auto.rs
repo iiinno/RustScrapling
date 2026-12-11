@@ -81,6 +81,7 @@ impl Fetcher {
         } else {
             let start = match playbook_tier {
                 Some(preferred) if preferred != FetchTier::Auto => preferred,
+                _ if self.options.trust_warmup => FetchTier::Http,
                 _ => self
                     .learned_tier(&request.url)
                     .await
@@ -295,7 +296,7 @@ impl Fetcher {
         let mut best_thin: Option<(usize, FetchResponse, FetchTier, u64)> = None;
         let mut last_html: Option<String> = None;
         let mut degraded_reason: Option<(String, FetchTier)> = None;
-        if initial == FetchTier::Http {
+        if initial == FetchTier::Http && !self.options.trust_warmup {
             if let Some(outcome) = self
                 .try_hedged_http_browser(
                     &request,
