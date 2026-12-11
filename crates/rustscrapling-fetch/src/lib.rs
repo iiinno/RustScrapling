@@ -95,7 +95,8 @@ pub use plugins::{
     PluginRequest, PluginResponse, PLUGIN_CONTRACT_VERSION,
 };
 pub use rate_limit::{
-    parse_retry_after, parse_retry_after_value, AimdConfig, HostAimdSnapshot, HostRateController,
+    parse_retry_after, parse_retry_after_value, parse_robots_crawl_delay, AimdConfig,
+    HostAimdSnapshot, HostRateController,
 };
 pub use response::{
     AdaptiveConfig, FollowOptions, FollowRequest, RelocateTarget, RequestContext, Response,
@@ -179,6 +180,12 @@ impl Fetcher {
     }
     pub fn rate_limiter(&self) -> &HostRateController {
         &self.rate_limiter
+    }
+    /// Attach a shared [`HostRateController`] so multiple fetchers (e.g. batch
+    /// workers) coordinate per-host AIMD pacing and backoff state.
+    pub fn with_rate_limiter(mut self, rate_limiter: HostRateController) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
     pub fn with_browser(mut self, backend: Arc<dyn BrowserBackend>) -> Self {
         self.browser = Some(backend);

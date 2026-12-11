@@ -250,6 +250,7 @@ fn aimd_controller_backoff_and_gradual_recovery() {
         interval_backoff_factor: 2.0,
         recovery_success_threshold: 3,
         interval_recovery_step: Duration::from_millis(50),
+        ..AimdConfig::default()
     });
 
     let host = "throttle.example.test";

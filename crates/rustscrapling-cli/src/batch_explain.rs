@@ -8,17 +8,17 @@
 //!   typed JSON summary (`error.kind` is `"partial_failure"` when at least one
 //!   URL succeeded, or `"batch_failed"` when all URLs failed).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
+use std::collections::{HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::Args;
 use rustscrapling_fetch::auth::{daemon_auth_enabled, AuthProvider, AuthStore};
-use rustscrapling_fetch::{FetchTier, LimitBreakRuntime};
+use rustscrapling_fetch::{AimdConfig, FetchTier, HostRateController, LimitBreakRuntime};
 use serde_json::{json, Value};
 use url::{Host, Url};
 
@@ -42,6 +42,9 @@ pub struct BatchArgs {
     /// Minimum delay in milliseconds between consecutive requests to the same host in batch mode.
     #[arg(long, value_name = "MS")]
     pub domain_delay_ms: Option<u64>,
+    /// Path to a resumable checkpoint file for batch mode (atomically records completed URLs and skips them on resume).
+    #[arg(long, value_name = "PATH")]
+    pub checkpoint: Option<PathBuf>,
 }
 
 impl Default for BatchArgs {
@@ -50,6 +53,7 @@ impl Default for BatchArgs {
             stdin: false,
             concurrency: DEFAULT_BATCH_CONCURRENCY,
             domain_delay_ms: None,
+            checkpoint: None,
         }
     }
 }
@@ -343,47 +347,141 @@ fn collect_batch_urls(
     Ok(deduped)
 }
 
-/// Per-host minimum-spacing gate shared across batch worker threads.
-/// Reservations are computed atomically under the mutex; sleeping always
-/// occurs outside the lock so other hosts proceed concurrently.
-struct DomainRateLimiter {
-    delay: Duration,
-    next_allowed: Mutex<HashMap<String, Instant>>,
+/// Atomic, crash-safe checkpoint tracking completed canonical URLs for batch resume.
+struct BatchCheckpoint {
+    path: PathBuf,
+    completed: HashSet<String>,
+    ordered: Vec<String>,
+    write_seq: u64,
 }
 
-impl DomainRateLimiter {
-    fn new(delay_ms: u64) -> Self {
-        Self {
-            delay: Duration::from_millis(delay_ms),
-            next_allowed: Mutex::new(HashMap::new()),
+impl BatchCheckpoint {
+    fn load_or_new(path: PathBuf) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                completed: HashSet::new(),
+                ordered: Vec::new(),
+                write_seq: 0,
+            });
         }
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            typed_error(
+                "io",
+                &format!("reading checkpoint {}: {e}", path.display()),
+                "Check --checkpoint file permissions and path",
+            )
+        })?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+            typed_error(
+                "invalid_checkpoint",
+                &format!("parsing checkpoint {}: {e}", path.display()),
+                "Remove or repair the corrupted --checkpoint file before retrying",
+            )
+        })?;
+        let entries = parsed
+            .get("completed")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                typed_error(
+                    "invalid_checkpoint",
+                    &format!(
+                        "checkpoint {} is missing a 'completed' array",
+                        path.display()
+                    ),
+                    "Remove or repair the corrupted --checkpoint file before retrying",
+                )
+            })?;
+        let mut completed = HashSet::with_capacity(entries.len());
+        let mut ordered = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(url) = entry.as_str() else {
+                return Err(typed_error(
+                    "invalid_checkpoint",
+                    &format!(
+                        "checkpoint {} contains a non-string URL entry",
+                        path.display()
+                    ),
+                    "Remove or repair the corrupted --checkpoint file before retrying",
+                ));
+            };
+            let normalized = normalize_url(url);
+            if completed.insert(normalized.clone()) {
+                ordered.push(normalized);
+            }
+        }
+        Ok(Self {
+            path,
+            completed,
+            ordered,
+            write_seq: 0,
+        })
     }
 
-    fn wait_for(&self, url: &str) {
-        if self.delay.is_zero() {
-            return;
+    fn is_completed(&self, normalized_url: &str) -> bool {
+        self.completed.contains(normalized_url)
+    }
+
+    /// Record `normalized_url` as completed using write-temp + sync + atomic rename.
+    fn mark_completed(&mut self, normalized_url: String) -> Result<(), String> {
+        if !self.completed.insert(normalized_url.clone()) {
+            return Ok(());
         }
-        let key = Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-            .unwrap_or_default();
-        if key.is_empty() {
-            return;
+        self.ordered.push(normalized_url);
+        self.write_seq = self.write_seq.wrapping_add(1);
+
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    typed_error(
+                        "io",
+                        &format!("creating checkpoint directory {}: {e}", parent.display()),
+                        "Check --checkpoint parent directory permissions",
+                    )
+                })?;
+            }
         }
-        let sleep_until = {
-            let mut map = self
-                .next_allowed
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let now = Instant::now();
-            let slot = map.get(&key).copied().map_or(now, |t| t.max(now));
-            map.insert(key, slot + self.delay);
-            slot
-        };
-        let now = Instant::now();
-        if sleep_until > now {
-            std::thread::sleep(sleep_until - now);
+
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("checkpoint");
+        let tmp_name = format!(".{file_name}.tmp.{}.{}", std::process::id(), self.write_seq);
+        let tmp_path = self.path.with_file_name(tmp_name);
+
+        let payload = json!({
+            "schema_version": 1,
+            "completed": &self.ordered,
+        });
+        let serialized = serde_json::to_string_pretty(&payload).map_err(|e| {
+            typed_error(
+                "io",
+                &format!("serializing checkpoint {}: {e}", self.path.display()),
+                "Retry the batch command",
+            )
+        })?;
+
+        let write_result = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+            file.sync_data()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(typed_error(
+                "io",
+                &format!("persisting checkpoint {}: {e}", self.path.display()),
+                "Check --checkpoint disk space and permissions",
+            ));
         }
+        Ok(())
     }
 }
 
@@ -516,10 +614,62 @@ fn run_batch(
         .domain_delay_ms
         .or_else(|| lb.as_deref().and_then(|r| r.profile_spec().delay_ms))
         .unwrap_or(0);
-    let rate_limiter = DomainRateLimiter::new(delay_ms);
+    let rate_limiter = HostRateController::new(AimdConfig {
+        max_concurrency: concurrency,
+        min_concurrency: 1,
+        base_interval: Duration::from_millis(delay_ms),
+        ..AimdConfig::default()
+    });
+
+    let checkpoint = match &batch.checkpoint {
+        Some(path) => Some(Mutex::new(BatchCheckpoint::load_or_new(path.clone())?)),
+        None => None,
+    };
+
+    let total = deduped.urls.len();
+    let mut skipped = 0usize;
+    let mut pending: VecDeque<(usize, String)> = VecDeque::with_capacity(total);
+    if let Some(cp_mutex) = &checkpoint {
+        let cp = cp_mutex.lock().unwrap_or_else(|p| p.into_inner());
+        for (index, url) in deduped.urls.into_iter().enumerate() {
+            if cp.is_completed(&url) {
+                skipped += 1;
+            } else {
+                pending.push_back((index, url));
+            }
+        }
+    } else {
+        for (index, url) in deduped.urls.into_iter().enumerate() {
+            pending.push_back((index, url));
+        }
+    }
+
+    if pending.is_empty() {
+        if let Some(path) = &options.out {
+            println!(
+                "{}",
+                json!({
+                    "schema_version": 1,
+                    "saved_to": path.to_string_lossy(),
+                    "format": "ndjson",
+                    "total": total,
+                    "succeeded": 0,
+                    "failed": 0,
+                    "skipped": skipped,
+                    "deduplicated": deduped.deduplicated,
+                })
+            );
+        }
+        return Ok(());
+    }
 
     let writer: Mutex<Box<dyn Write + Send>> = if let Some(path) = &options.out {
-        let file = File::create(path).map_err(|e| {
+        let file = if checkpoint.is_some() && skipped > 0 {
+            OpenOptions::new().create(true).append(true).open(path)
+        } else {
+            File::create(path)
+        }
+        .map_err(|e| {
             typed_error(
                 "io",
                 &format!("creating {}: {e}", path.display()),
@@ -531,13 +681,12 @@ fn run_batch(
         Mutex::new(Box::new(io::stdout()))
     };
 
-    let total = deduped.urls.len();
-    let queue: Mutex<VecDeque<(usize, String)>> =
-        Mutex::new(deduped.urls.into_iter().enumerate().collect());
+    let pending_count = pending.len();
+    let queue: Mutex<VecDeque<(usize, String)>> = Mutex::new(pending);
     let succeeded = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let write_error: Mutex<Option<String>> = Mutex::new(None);
-    let worker_count = concurrency.min(total);
+    let worker_count = concurrency.min(pending_count);
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -548,18 +697,25 @@ fn run_batch(
                 };
                 let Some((index, url)) = item else { break };
 
-                rate_limiter.wait_for(&url);
-
                 let outcome = match validate_http_url(&url) {
                     Ok(_) => match mode {
-                        BatchMode::Get => network::fetch_request_document("GET", &url, options),
-                        BatchMode::Auto => {
-                            network::fetch_tier_document(&url, options, FetchTier::Auto)
-                        }
+                        BatchMode::Get => network::fetch_request_document_with_rate_limiter(
+                            "GET",
+                            &url,
+                            options,
+                            Some(&rate_limiter),
+                        ),
+                        BatchMode::Auto => network::fetch_tier_document_with_rate_limiter(
+                            &url,
+                            options,
+                            FetchTier::Auto,
+                            Some(&rate_limiter),
+                        ),
                     },
                     Err(err) => Err(err),
                 };
 
+                let is_ok = outcome.is_ok();
                 let record = match outcome {
                     Ok(doc) => {
                         succeeded.fetch_add(1, Ordering::Relaxed);
@@ -612,6 +768,21 @@ fn run_batch(
                     }
                     break;
                 }
+                drop(out);
+
+                if is_ok {
+                    if let Some(cp_mutex) = &checkpoint {
+                        let mut cp = cp_mutex.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Err(err) = cp.mark_completed(url) {
+                            let mut err_slot =
+                                write_error.lock().unwrap_or_else(|p| p.into_inner());
+                            if err_slot.is_none() {
+                                *err_slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
             });
         }
     });
@@ -624,24 +795,25 @@ fn run_batch(
     let err_count = failed.load(Ordering::Relaxed);
 
     if let Some(path) = &options.out {
-        println!(
-            "{}",
-            json!({
-                "schema_version": 1,
-                "saved_to": path.to_string_lossy(),
-                "format": "ndjson",
-                "total": total,
-                "succeeded": ok_count,
-                "failed": err_count,
-                "deduplicated": deduped.deduplicated,
-            })
-        );
+        let mut summary = json!({
+            "schema_version": 1,
+            "saved_to": path.to_string_lossy(),
+            "format": "ndjson",
+            "total": total,
+            "succeeded": ok_count,
+            "failed": err_count,
+            "deduplicated": deduped.deduplicated,
+        });
+        if checkpoint.is_some() {
+            summary["skipped"] = json!(skipped);
+        }
+        println!("{summary}");
     }
 
     if err_count == 0 {
         return Ok(());
     }
-    if ok_count > 0 {
+    if ok_count > 0 || skipped > 0 {
         return Err(batch_summary_error(
             "partial_failure",
             &format!(
@@ -1371,15 +1543,40 @@ mod tests {
     }
 
     #[test]
-    fn domain_rate_limiter_spaces_same_host_requests() {
-        let limiter = DomainRateLimiter::new(35);
-        let start = Instant::now();
-        limiter.wait_for("http://alpha.example.test/1");
-        limiter.wait_for("http://beta.example.test/1");
-        // Distinct host should not have waited.
-        assert!(start.elapsed() < Duration::from_millis(30));
-        limiter.wait_for("http://alpha.example.test/2");
-        assert!(start.elapsed() >= Duration::from_millis(30));
+    fn batch_checkpoint_persists_atomically_and_reloads_normalized_urls() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustscrapling-batch-checkpoint-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cp_path = dir.join("nested").join("progress.json");
+
+        let mut cp = BatchCheckpoint::load_or_new(cp_path.clone()).unwrap();
+        assert!(!cp.is_completed("https://example.com/a"));
+
+        cp.mark_completed(normalize_url("HTTPS://Example.COM/a#frag"))
+            .unwrap();
+        cp.mark_completed(normalize_url("https://example.com/b"))
+            .unwrap();
+        // Duplicate mark is a no-op
+        cp.mark_completed(normalize_url("https://example.com/a"))
+            .unwrap();
+
+        let reloaded = BatchCheckpoint::load_or_new(cp_path.clone()).unwrap();
+        assert!(reloaded.is_completed("https://example.com/a"));
+        assert!(reloaded.is_completed("https://example.com/b"));
+        assert!(!reloaded.is_completed("https://example.com/c"));
+        assert_eq!(reloaded.ordered.len(), 2);
+
+        // Malformed checkpoint returns typed invalid_checkpoint error
+        std::fs::write(&cp_path, "{not-valid-json").unwrap();
+        let err = BatchCheckpoint::load_or_new(cp_path.clone())
+            .err()
+            .expect("corrupt checkpoint must fail");
+        let parsed: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["kind"], "invalid_checkpoint");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

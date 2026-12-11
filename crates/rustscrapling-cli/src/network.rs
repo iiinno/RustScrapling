@@ -464,7 +464,8 @@ fn run_request_with_markdown_preference(
     options: &RequestOptions,
     prefer_markdown: bool,
 ) -> Result<(), String> {
-    let (mut document, decoded, body) = execute_request(method, target, options, prefer_markdown)?;
+    let (mut document, decoded, body) =
+        execute_request(method, target, options, prefer_markdown, None)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
@@ -479,12 +480,14 @@ fn run_request_with_markdown_preference(
     )
 }
 
-pub(crate) fn fetch_request_document(
+pub(crate) fn fetch_request_document_with_rate_limiter(
     method: &str,
     target: &str,
     options: &RequestOptions,
+    rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
 ) -> Result<Value, String> {
-    let (mut document, decoded, body) = execute_request(method, target, options, false)?;
+    let (mut document, decoded, body) =
+        execute_request(method, target, options, false, rate_limiter)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
@@ -511,6 +514,7 @@ fn execute_request(
     target: &str,
     options: &RequestOptions,
     prefer_markdown: bool,
+    rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
     refuse_browser_only_options(options)?;
     options.output_controls.check_options(options.format)?;
@@ -528,11 +532,12 @@ fn execute_request(
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
     let total = Duration::from_secs(options.timeout);
-    let (response, frames, response_source, llms_source): (
+    let (response, frames, response_source, llms_source, attempt_meta): (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
         Option<rustscrapling_fetch::ResponseSource>,
         Option<rustscrapling_http::NativeMarkdownSource>,
+        Option<rustscrapling_fetch::AttemptMetadata>,
     ) = runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + total;
         let run_future = async {
@@ -555,6 +560,7 @@ fn execute_request(
                         Vec::new(),
                         None,
                         None,
+                        None,
                     ));
                 }
             }
@@ -573,7 +579,7 @@ fn execute_request(
                 )
                 .await
                 {
-                    return Ok((resp, Vec::new(), None, Some(source)));
+                    return Ok((resp, Vec::new(), None, Some(source), None));
                 }
             }
             let mut request = HttpRequest::new(method, target);
@@ -584,19 +590,25 @@ fn execute_request(
             if let Some(data) = &options.data {
                 request = request.body(data.as_bytes().to_vec());
             }
-            if let Some(lb_runtime) = &lb {
+            if lb.is_some() || rate_limiter.is_some() {
                 let policy = FetchPolicy {
                     timeout: Some(total),
                     request_budget: Some(total),
                     ..FetchPolicy::default()
                 };
-                let fetcher = Fetcher::new(client, policy)
-                    .with_fingerprint(fingerprint.clone())
-                    .with_limitbreak(std::sync::Arc::clone(lb_runtime));
+                let mut fetcher =
+                    Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
+                if let Some(lb_runtime) = &lb {
+                    fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
+                }
+                if let Some(rl) = rate_limiter {
+                    fetcher = fetcher.with_rate_limiter(rl.clone());
+                }
                 let resp = fetcher
                     .fetch(request, FetchTier::Http)
                     .await
                     .map_err(fetch_error)?;
+                let attempt_meta = resp.attempt_metadata;
                 return Ok((
                     rustscrapling_http::HttpResponse {
                         status: resp.status,
@@ -612,6 +624,7 @@ fn execute_request(
                     resp.frames,
                     resp.source,
                     None,
+                    Some(attempt_meta),
                 ));
             }
             let mut resp = client.request(request).await.map_err(|err| {
@@ -666,7 +679,7 @@ fn execute_request(
                     }
                 }
             }
-            Ok((resp, frames, None, None))
+            Ok((resp, frames, None, None, None))
         };
         tokio::time::timeout_at(deadline, run_future)
             .await
@@ -705,6 +718,12 @@ fn execute_request(
     if let Some(source) = response_source {
         document["source"] = serde_json::to_value(source).unwrap_or(Value::Null);
     }
+    if let Some(meta) = attempt_meta {
+        if meta.rate_limit_waits > 0 {
+            document["rate_limit_waits"] = json!(meta.rate_limit_waits);
+            document["rate_limit_wait_ms"] = json!(meta.rate_limit_wait_ms);
+        }
+    }
     if !decoded.warnings.is_empty() {
         document["warnings"] = json!(decoded.warnings);
     }
@@ -716,7 +735,7 @@ fn execute_request(
 /// Runs the shared acquisition policy. Without a configured BrowserBackend,
 /// blocked HTTP responses are returned as errors, *not* as fake successes.
 pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Result<(), String> {
-    let (mut document, decoded, body) = execute_tier(target, options, tier)?;
+    let (mut document, decoded, body) = execute_tier(target, options, tier, None)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
@@ -731,12 +750,13 @@ pub fn run_tier(target: &str, options: &RequestOptions, tier: FetchTier) -> Resu
     )
 }
 
-pub(crate) fn fetch_tier_document(
+pub(crate) fn fetch_tier_document_with_rate_limiter(
     target: &str,
     options: &RequestOptions,
     tier: FetchTier,
+    rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
 ) -> Result<Value, String> {
-    let (mut document, decoded, body) = execute_tier(target, options, tier)?;
+    let (mut document, decoded, body) = execute_tier(target, options, tier, rate_limiter)?;
     if options.output_controls.wants_links() && decoded.binary.is_none() {
         inject_page_links(&mut document, &body);
     }
@@ -762,6 +782,7 @@ fn execute_tier(
     target: &str,
     options: &RequestOptions,
     tier: FetchTier,
+    rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
     options.output_controls.check_options(options.format)?;
     let lb = options.limitbreak.resolve()?;
@@ -869,6 +890,9 @@ fn execute_tier(
         let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
+        }
+        if let Some(rl) = rate_limiter {
+            fetcher = fetcher.with_rate_limiter(rl.clone());
         }
         // Obscura is the default browser and Chrome the fallback; an explicit
         // engine flag pins the run to that engine alone.

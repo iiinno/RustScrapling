@@ -19,17 +19,30 @@ pub struct AimdConfig {
     pub min_concurrency: usize,
     /// Baseline minimum interval between requests to a healthy host.
     pub base_interval: Duration,
-    /// Interval applied on the first 429/503 when `base_interval` is zero.
+    /// Interval applied on the first 429/503 or latency spike when `base_interval` is zero.
     pub initial_backoff_interval: Duration,
-    /// Upper bound on the AIMD pacing interval.
+    /// Upper bound on the AIMD pacing interval (unless a host's `robots.txt`
+    /// `Crawl-delay` floor is higher).
     pub max_interval: Duration,
-    /// Multiplicative increase factor applied to the interval on 429/503.
+    /// Multiplicative increase factor applied to the interval on 429/503 or latency spikes.
     pub interval_backoff_factor: f64,
     /// Consecutive non-throttled successes required before one additive
     /// recovery step.
     pub recovery_success_threshold: u32,
     /// Additive reduction applied to the pacing interval on each recovery step.
     pub interval_recovery_step: Duration,
+    /// Response latency multiplier relative to the host's EWMA baseline above
+    /// which a latency spike triggers AIMD backoff (`<= 1.0` disables detection).
+    pub latency_spike_factor: f64,
+    /// Minimum absolute response latency required before a latency spike can
+    /// trigger, avoiding false positives on tiny sub-millisecond jitter.
+    pub latency_spike_min_latency: Duration,
+    /// Minimum healthy response samples required to establish a host's latency
+    /// baseline before spike detection activates.
+    pub latency_warmup_samples: u32,
+    /// EWMA smoothing factor in `(0.0, 1.0]` used to update the per-host
+    /// latency baseline on healthy responses.
+    pub latency_ewma_alpha: f64,
 }
 
 impl Default for AimdConfig {
@@ -43,6 +56,10 @@ impl Default for AimdConfig {
             interval_backoff_factor: 2.0,
             recovery_success_threshold: 3,
             interval_recovery_step: Duration::from_millis(100),
+            latency_spike_factor: 3.0,
+            latency_spike_min_latency: Duration::from_millis(500),
+            latency_warmup_samples: 3,
+            latency_ewma_alpha: 0.25,
         }
     }
 }
@@ -54,6 +71,10 @@ pub struct HostAimdSnapshot {
     pub in_flight: usize,
     pub interval: Duration,
     pub consecutive_successes: u32,
+    pub crawl_delay_floor: Duration,
+    pub baseline_latency: Option<Duration>,
+    pub latency_samples: u32,
+    pub latency_spikes: u32,
 }
 
 /// Returned when waiting for a host's pacing/Retry-After window would exceed
@@ -67,8 +88,12 @@ struct HostState {
     concurrency_limit: usize,
     in_flight: usize,
     interval: Duration,
+    crawl_delay_floor: Duration,
     next_allowed_at: Option<Instant>,
     consecutive_successes: u32,
+    baseline_latency_ms: Option<f64>,
+    latency_samples: u32,
+    latency_spikes: u32,
     notify: Arc<Notify>,
 }
 
@@ -80,9 +105,64 @@ impl HostState {
             concurrency_limit: max_c.max(min_c),
             in_flight: 0,
             interval: config.base_interval.min(config.max_interval),
+            crawl_delay_floor: Duration::ZERO,
             next_allowed_at: None,
             consecutive_successes: 0,
+            baseline_latency_ms: None,
+            latency_samples: 0,
+            latency_spikes: 0,
             notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn effective_min_interval(&self, config: &AimdConfig) -> Duration {
+        config.base_interval.max(self.crawl_delay_floor)
+    }
+
+    fn effective_max_interval(&self, config: &AimdConfig) -> Duration {
+        config.max_interval.max(self.effective_min_interval(config))
+    }
+
+    fn apply_multiplicative_backoff(&mut self, config: &AimdConfig) {
+        self.consecutive_successes = 0;
+
+        let min_c = config.min_concurrency.max(1);
+        self.concurrency_limit = (self.concurrency_limit / 2).max(min_c);
+
+        let factor =
+            if config.interval_backoff_factor.is_finite() && config.interval_backoff_factor > 1.0 {
+                config.interval_backoff_factor
+            } else {
+                2.0
+            };
+        let next_interval = if self.interval.is_zero() {
+            config.initial_backoff_interval
+        } else {
+            let scaled = (self.interval.as_millis() as f64) * factor;
+            let ms = scaled.ceil().min(u64::MAX as f64) as u64;
+            Duration::from_millis(ms.max(1))
+        };
+        let floor = self.effective_min_interval(config);
+        let ceiling = self.effective_max_interval(config);
+        self.interval = next_interval.max(floor).min(ceiling);
+    }
+
+    fn apply_additive_recovery(&mut self, config: &AimdConfig) -> Option<Arc<Notify>> {
+        self.consecutive_successes = self.consecutive_successes.saturating_add(1);
+        let threshold = config.recovery_success_threshold.max(1);
+        if self.consecutive_successes >= threshold {
+            self.consecutive_successes = 0;
+            let max_c = config.max_concurrency.max(1);
+            let grew = self.concurrency_limit < max_c;
+            self.concurrency_limit = (self.concurrency_limit + 1).min(max_c);
+            let floor = self.effective_min_interval(config);
+            self.interval = self
+                .interval
+                .saturating_sub(config.interval_recovery_step)
+                .max(floor);
+            grew.then(|| Arc::clone(&self.notify))
+        } else {
+            None
         }
     }
 
@@ -92,6 +172,12 @@ impl HostState {
             in_flight: self.in_flight,
             interval: self.interval,
             consecutive_successes: self.consecutive_successes,
+            crawl_delay_floor: self.crawl_delay_floor,
+            baseline_latency: self
+                .baseline_latency_ms
+                .map(|ms| Duration::from_secs_f64((ms / 1000.0).max(0.0))),
+            latency_samples: self.latency_samples,
+            latency_spikes: self.latency_spikes,
         }
     }
 }
@@ -149,6 +235,40 @@ impl HostRateController {
             .unwrap_or_else(|| HostState::new(&self.config).snapshot())
     }
 
+    /// Set a per-host `robots.txt` `Crawl-delay` lower bound.
+    ///
+    /// AIMD additive recovery will never reduce the host's pacing interval
+    /// below `crawl_delay`, and the current interval is raised immediately if
+    /// it was lower than the floor.
+    pub fn set_crawl_delay(&self, host: &str, crawl_delay: Duration) {
+        let key = host.to_ascii_lowercase();
+        let mut map = self
+            .hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map
+            .entry(key)
+            .or_insert_with(|| HostState::new(&self.config));
+        entry.crawl_delay_floor = crawl_delay;
+        let floor = entry.effective_min_interval(&self.config);
+        if entry.interval < floor {
+            entry.interval = floor;
+        }
+    }
+
+    /// Parse `robots.txt` for `user_agent` and apply any `Crawl-delay`
+    /// directive as the host's pacing floor. Returns the applied floor, if any.
+    pub fn apply_robots_txt(
+        &self,
+        host: &str,
+        robots_txt: &str,
+        user_agent: &str,
+    ) -> Option<Duration> {
+        let delay = parse_robots_crawl_delay(robots_txt, user_agent)?;
+        self.set_crawl_delay(host, delay);
+        Some(delay)
+    }
+
     /// Apply multiplicative decrease to concurrency and multiplicative increase
     /// to pacing interval on HTTP 429/503, updating the host's earliest next
     /// request time. Returns the recommended wait duration.
@@ -171,28 +291,11 @@ impl HostRateController {
             .entry(key)
             .or_insert_with(|| HostState::new(&self.config));
 
-        entry.consecutive_successes = 0;
+        entry.apply_multiplicative_backoff(&self.config);
 
-        let min_c = self.config.min_concurrency.max(1);
-        entry.concurrency_limit = (entry.concurrency_limit / 2).max(min_c);
-
-        let factor = if self.config.interval_backoff_factor.is_finite()
-            && self.config.interval_backoff_factor > 1.0
-        {
-            self.config.interval_backoff_factor
-        } else {
-            2.0
-        };
-        let next_interval = if entry.interval.is_zero() {
-            self.config.initial_backoff_interval
-        } else {
-            let scaled = (entry.interval.as_millis() as f64) * factor;
-            let ms = scaled.ceil().min(u64::MAX as f64) as u64;
-            Duration::from_millis(ms.max(1))
-        };
-        entry.interval = next_interval.min(self.config.max_interval);
-
-        let wait = retry_after.unwrap_or(entry.interval);
+        let wait = retry_after
+            .unwrap_or(entry.interval)
+            .max(entry.crawl_delay_floor);
         if !wait.is_zero() {
             if let Some(target) = now.checked_add(wait) {
                 entry.next_allowed_at = Some(
@@ -208,7 +311,7 @@ impl HostRateController {
     /// Record a non-throttled response. Once `recovery_success_threshold`
     /// consecutive successes accumulate, additively increase concurrency by 1
     /// (up to `max_concurrency`) and reduce interval by `interval_recovery_step`
-    /// (down to `base_interval`).
+    /// (down to `base_interval.max(crawl_delay_floor)`).
     pub fn record_success(&self, host: &str) {
         let key = host.to_ascii_lowercase();
         let notify = {
@@ -219,25 +322,86 @@ impl HostRateController {
             let Some(entry) = map.get_mut(&key) else {
                 return;
             };
-            entry.consecutive_successes = entry.consecutive_successes.saturating_add(1);
-            let threshold = self.config.recovery_success_threshold.max(1);
-            if entry.consecutive_successes >= threshold {
-                entry.consecutive_successes = 0;
-                let max_c = self.config.max_concurrency.max(1);
-                let grew = entry.concurrency_limit < max_c;
-                entry.concurrency_limit = (entry.concurrency_limit + 1).min(max_c);
-                entry.interval = entry
-                    .interval
-                    .saturating_sub(self.config.interval_recovery_step)
-                    .max(self.config.base_interval);
-                grew.then(|| Arc::clone(&entry.notify))
+            entry.apply_additive_recovery(&self.config)
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// Record a non-throttled response along with its observed latency.
+    ///
+    /// Maintains an EWMA baseline latency per host. Once `latency_warmup_samples`
+    /// healthy responses have been observed, any response whose latency is at
+    /// least `latency_spike_min_latency` and exceeds
+    /// `baseline * latency_spike_factor` triggers AIMD multiplicative backoff
+    /// and returns `true`. Otherwise updates the baseline, advances additive
+    /// recovery, and returns `false`.
+    pub fn record_success_with_latency(&self, host: &str, latency: Duration) -> bool {
+        self.record_success_with_latency_at(host, latency, Instant::now())
+    }
+
+    pub fn record_success_with_latency_at(
+        &self,
+        host: &str,
+        latency: Duration,
+        now: Instant,
+    ) -> bool {
+        let key = host.to_ascii_lowercase();
+        let (spiked, notify) = {
+            let mut map = self
+                .hosts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map
+                .entry(key)
+                .or_insert_with(|| HostState::new(&self.config));
+
+            let latency_ms = latency.as_secs_f64() * 1000.0;
+            let spike_enabled = self.config.latency_spike_factor.is_finite()
+                && self.config.latency_spike_factor > 1.0;
+            let is_spike = spike_enabled
+                && entry.latency_samples >= self.config.latency_warmup_samples
+                && latency >= self.config.latency_spike_min_latency
+                && entry.baseline_latency_ms.is_some_and(|baseline| {
+                    baseline > 0.0 && latency_ms >= baseline * self.config.latency_spike_factor
+                });
+
+            if is_spike {
+                entry.latency_spikes = entry.latency_spikes.saturating_add(1);
+                entry.apply_multiplicative_backoff(&self.config);
+                if !entry.interval.is_zero() {
+                    if let Some(target) = now.checked_add(entry.interval) {
+                        entry.next_allowed_at = Some(
+                            entry
+                                .next_allowed_at
+                                .map_or(target, |prev| prev.max(target)),
+                        );
+                    }
+                }
+                (true, None)
             } else {
-                None
+                let alpha = if self.config.latency_ewma_alpha.is_finite()
+                    && self.config.latency_ewma_alpha > 0.0
+                    && self.config.latency_ewma_alpha <= 1.0
+                {
+                    self.config.latency_ewma_alpha
+                } else {
+                    0.25
+                };
+                entry.baseline_latency_ms = Some(match entry.baseline_latency_ms {
+                    Some(prev) => prev * (1.0 - alpha) + latency_ms * alpha,
+                    None => latency_ms,
+                });
+                entry.latency_samples = entry.latency_samples.saturating_add(1);
+                let notify = entry.apply_additive_recovery(&self.config);
+                (false, notify)
             }
         };
         if let Some(notify) = notify {
             notify.notify_one();
         }
+        spiked
     }
 
     /// Acquire a per-host concurrency slot and wait out any active pacing or
@@ -545,6 +709,83 @@ fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+/// Parse the effective `Crawl-delay` directive for `user_agent` from a
+/// `robots.txt` document.
+///
+/// Follows standard group precedence: if one or more groups match `user_agent`
+/// (case-insensitive), the maximum `Crawl-delay` across those groups is
+/// returned; otherwise the maximum `Crawl-delay` across wildcard `*` groups is
+/// returned.
+pub fn parse_robots_crawl_delay(robots_txt: &str, user_agent: &str) -> Option<Duration> {
+    #[derive(Default)]
+    struct Group {
+        agents: Vec<String>,
+        crawl_delay: Option<Duration>,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    let mut current = Group::default();
+    let mut agents: Vec<String> = Vec::new();
+    let mut group_has_directives = false;
+
+    for raw in robots_txt.lines() {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if key == "user-agent" {
+            if group_has_directives {
+                current.agents = std::mem::take(&mut agents);
+                groups.push(std::mem::take(&mut current));
+                group_has_directives = false;
+            }
+            if !value.is_empty() {
+                agents.push(value.to_ascii_lowercase());
+            }
+        } else if !agents.is_empty() {
+            if key == "crawl-delay" {
+                if let Ok(secs) = value.parse::<f64>() {
+                    if secs.is_finite() && secs >= 0.0 {
+                        let delay = Duration::from_secs_f64(secs);
+                        current.crawl_delay =
+                            Some(current.crawl_delay.map_or(delay, |prev| prev.max(delay)));
+                    }
+                }
+            }
+            group_has_directives = true;
+        }
+    }
+    if !agents.is_empty() {
+        current.agents = agents;
+        groups.push(current);
+    }
+
+    let target_ua = user_agent.trim().to_ascii_lowercase();
+    let has_specific = !target_ua.is_empty()
+        && groups
+            .iter()
+            .any(|g| g.agents.iter().any(|a| a == &target_ua));
+
+    let mut selected: Option<Duration> = None;
+    for group in groups {
+        let matches = group.agents.iter().any(|a| {
+            if has_specific {
+                a == &target_ua
+            } else {
+                a == "*"
+            }
+        });
+        if matches {
+            if let Some(delay) = group.crawl_delay {
+                selected = Some(selected.map_or(delay, |prev| prev.max(delay)));
+            }
+        }
+    }
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,6 +838,7 @@ mod tests {
             interval_backoff_factor: 2.0,
             recovery_success_threshold: 2,
             interval_recovery_step: Duration::from_millis(100),
+            ..AimdConfig::default()
         });
 
         let initial = ctrl.snapshot("api.example.test");
@@ -635,5 +877,125 @@ mod tests {
         let other = ctrl.snapshot("other.example.test");
         assert_eq!(other.concurrency_limit, 4);
         assert_eq!(other.interval, Duration::ZERO);
+    }
+
+    #[test]
+    fn latency_spike_triggers_aimd_backoff_and_healthy_responses_recover() {
+        let ctrl = HostRateController::new(AimdConfig {
+            max_concurrency: 4,
+            min_concurrency: 1,
+            base_interval: Duration::ZERO,
+            initial_backoff_interval: Duration::from_millis(200),
+            max_interval: Duration::from_secs(5),
+            interval_backoff_factor: 2.0,
+            recovery_success_threshold: 2,
+            interval_recovery_step: Duration::from_millis(100),
+            latency_spike_factor: 3.0,
+            latency_spike_min_latency: Duration::from_millis(100),
+            latency_warmup_samples: 3,
+            latency_ewma_alpha: 0.25,
+        });
+
+        let host = "latency.example.test";
+        let t0 = Instant::now();
+
+        // Warm up baseline at ~50ms (3 samples)
+        for _ in 0..3 {
+            assert!(!ctrl.record_success_with_latency_at(host, Duration::from_millis(50), t0));
+        }
+        let warm = ctrl.snapshot(host);
+        assert_eq!(warm.concurrency_limit, 4);
+        assert_eq!(warm.interval, Duration::ZERO);
+        assert_eq!(warm.latency_samples, 3);
+        assert_eq!(warm.latency_spikes, 0);
+        assert_eq!(warm.baseline_latency, Some(Duration::from_millis(50)));
+
+        // Small jitter below min_latency floor (e.g. 90ms) does not spike
+        assert!(!ctrl.record_success_with_latency_at(host, Duration::from_millis(90), t0));
+        assert_eq!(ctrl.snapshot(host).latency_spikes, 0);
+
+        // Sudden 500ms spike (> 3x baseline and >= 100ms floor) triggers backoff
+        assert!(ctrl.record_success_with_latency_at(host, Duration::from_millis(500), t0));
+        let spiked = ctrl.snapshot(host);
+        assert_eq!(spiked.concurrency_limit, 2);
+        assert_eq!(spiked.interval, Duration::from_millis(200));
+        assert_eq!(spiked.latency_spikes, 1);
+        assert_eq!(spiked.consecutive_successes, 0);
+
+        // Two consecutive healthy 50ms responses recover one additive step
+        assert!(!ctrl.record_success_with_latency_at(host, Duration::from_millis(50), t0));
+        assert!(!ctrl.record_success_with_latency_at(host, Duration::from_millis(50), t0));
+        let rec1 = ctrl.snapshot(host);
+        assert_eq!(rec1.concurrency_limit, 3);
+        assert_eq!(rec1.interval, Duration::from_millis(100));
+
+        // Two more healthy responses recover back to original pace
+        assert!(!ctrl.record_success_with_latency_at(host, Duration::from_millis(50), t0));
+        assert!(!ctrl.record_success_with_latency_at(host, Duration::from_millis(50), t0));
+        let rec2 = ctrl.snapshot(host);
+        assert_eq!(rec2.concurrency_limit, 4);
+        assert_eq!(rec2.interval, Duration::ZERO);
+
+        // Unrelated host remains completely unaffected
+        let other = ctrl.snapshot("healthy.example.test");
+        assert_eq!(other.concurrency_limit, 4);
+        assert_eq!(other.latency_spikes, 0);
+    }
+
+    #[test]
+    fn robots_crawl_delay_is_parsed_and_enforced_as_aimd_lower_bound() {
+        let robots = "\
+User-agent: *
+Crawl-delay: 2
+
+User-agent: RustScrapling
+Crawl-delay: 0.5 # polite fractional delay
+";
+        assert_eq!(
+            parse_robots_crawl_delay(robots, "RustScrapling"),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            parse_robots_crawl_delay(robots, "OtherBot"),
+            Some(Duration::from_secs(2))
+        );
+
+        let ctrl = HostRateController::new(AimdConfig {
+            max_concurrency: 4,
+            min_concurrency: 1,
+            base_interval: Duration::from_millis(50),
+            initial_backoff_interval: Duration::from_millis(200),
+            max_interval: Duration::from_secs(10),
+            interval_backoff_factor: 2.0,
+            recovery_success_threshold: 1,
+            interval_recovery_step: Duration::from_millis(300),
+            ..AimdConfig::default()
+        });
+
+        let host = "polite.example.test";
+        let applied = ctrl.apply_robots_txt(host, robots, "RustScrapling");
+        assert_eq!(applied, Some(Duration::from_millis(500)));
+
+        // Floor raises initial interval immediately to Crawl-delay (500ms)
+        let s0 = ctrl.snapshot(host);
+        assert_eq!(s0.crawl_delay_floor, Duration::from_millis(500));
+        assert_eq!(s0.interval, Duration::from_millis(500));
+
+        // 429 backs off multiplicatively from 500ms -> 1000ms
+        let wait = ctrl.record_rate_limited(host, None);
+        assert_eq!(wait, Duration::from_millis(1000));
+        assert_eq!(ctrl.snapshot(host).interval, Duration::from_millis(1000));
+
+        // Explicit Retry-After: 0 still respects Crawl-delay lower bound
+        let wait_zero = ctrl.record_rate_limited(host, Some(Duration::ZERO));
+        assert_eq!(wait_zero, Duration::from_millis(500));
+
+        // Repeated additive recovery never drops interval below Crawl-delay floor (500ms)
+        for _ in 0..10 {
+            ctrl.record_success(host);
+        }
+        let recovered = ctrl.snapshot(host);
+        assert_eq!(recovered.concurrency_limit, 4);
+        assert_eq!(recovered.interval, Duration::from_millis(500));
     }
 }
