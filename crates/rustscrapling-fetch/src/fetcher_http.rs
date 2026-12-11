@@ -472,6 +472,7 @@ impl Fetcher {
             rate_limit_waits = rate_limit_waits.saturating_add(pace_waits);
             rate_limit_wait_ms = rate_limit_wait_ms.saturating_add(pace_wait_ms);
 
+            let req_started = Instant::now();
             let result = tokio::time::timeout_at(async_deadline, self.http_request_once(req))
                 .await
                 .unwrap_or_else(|_| {
@@ -482,6 +483,7 @@ impl Fetcher {
                     )
                     .with_deadline(DEADLINE_TIER_HTTP.to_owned()))
                 });
+            let req_latency = req_started.elapsed();
             drop(permit);
 
             let mut resp = result?;
@@ -546,7 +548,8 @@ impl Fetcher {
             }
 
             if (200..400).contains(&resp.status) {
-                self.rate_limiter.record_success(&host);
+                self.rate_limiter
+                    .record_success_with_latency(&host, req_latency);
             }
             resp.attempt_metadata = AttemptMetadata {
                 total: total_attempts,
