@@ -41,7 +41,31 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
         }
     }
     let count = paragraphs.len() as f64;
-    for ((doc, length), paragraph) in doc_terms.iter().zip(doc_lengths).zip(&mut result) {
+    let norm_texts: Vec<String> = paragraphs.iter().map(|p| normalize_for_dedup(p)).collect();
+    let mut norm_counts = BTreeMap::<&str, usize>::new();
+    let mut max_non_ws_chars = 0usize;
+    let non_ws_lens: Vec<usize> = paragraphs
+        .iter()
+        .map(|p| {
+            let len = p.chars().filter(|c| !c.is_whitespace()).count();
+            if len > max_non_ws_chars {
+                max_non_ws_chars = len;
+            }
+            len
+        })
+        .collect();
+    for norm in &norm_texts {
+        if !norm.is_empty() {
+            *norm_counts.entry(norm.as_str()).or_default() += 1;
+        }
+    }
+    let mut seen_norms = BTreeSet::<&str>::new();
+    for (idx, ((doc, length), paragraph)) in doc_terms
+        .iter()
+        .zip(doc_lengths)
+        .zip(&mut result)
+        .enumerate()
+    {
         let mut tf = BTreeMap::<&str, usize>::new();
         for term in doc {
             *tf.entry(term).or_default() += 1;
@@ -56,12 +80,46 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
             paragraph.score +=
                 idf * (freq * 2.2) / (freq + 1.2 * (0.25 + 0.75 * length / avg_length));
         }
-        if paragraph.score > 0.0 && looks_like_citation(&paragraph.text) {
-            paragraph.score *= 0.15;
+        if paragraph.score > 0.0 {
+            if looks_like_citation(&paragraph.text) {
+                paragraph.score *= 0.15;
+            }
+            let non_ws = non_ws_lens[idx];
+            let norm = norm_texts[idx].as_str();
+            let dup_count = *norm_counts.get(norm).unwrap_or(&0);
+            // Repeated short lines (>=3x, <=80 chars) are typically PDF running headers/footers.
+            if non_ws <= 80 && dup_count >= 3 {
+                paragraph.score *= 0.05;
+            } else if !norm.is_empty() && !seen_norms.insert(norm) {
+                // Keep exact duplicates from crowding unique paragraphs out of top-K.
+                paragraph.score *= 0.08;
+            }
+            // Downweight lone 1-2 token fragments (e.g., standalone year "2023" or label)
+            // when the document has substantive prose paragraphs.
+            if doc.len() <= 2 && non_ws < 18 && max_non_ws_chars >= 30 {
+                paragraph.score *= 0.25;
+            }
         }
     }
     result.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
     result
+}
+
+fn normalize_for_dedup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(128));
+    let mut prev_space = true;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Detect academic bibliography / reference list lines that pack query keywords
@@ -231,6 +289,30 @@ mod tests {
         assert_eq!(
             ranked[0].index, 2,
             "prose should outrank bibliography citations: {ranked:?}"
+        );
+    }
+
+    #[test]
+    fn downweights_repeated_pdf_running_headers_and_short_year_fragments() {
+        let mut docs = vec![
+            "2023".to_string(),
+            "2023".to_string(),
+            "2023".to_string(),
+            "2023".to_string(),
+            "健康づくりのための睡眠ガイド2023".to_string(),
+            "健康づくりのための睡眠ガイド2023".to_string(),
+            "健康づくりのための睡眠ガイド2023".to_string(),
+        ];
+        let substantive_idx = docs.len();
+        docs.push(
+            "健康づくりのための睡眠ガイド2023では、成人は6時間以上の睡眠時間を確保し、高齢者は床上時間が8時間以上にならないことを目安としている。"
+                .to_string(),
+        );
+        let ranked = rank_paragraphs(&docs, "健康づくりのための睡眠ガイド2023 成人 6時間");
+        assert_eq!(ranked.len(), docs.len());
+        assert_eq!(
+            ranked[0].index, substantive_idx,
+            "substantive prose must outrank repeated PDF running headers: {ranked:?}"
         );
     }
 }

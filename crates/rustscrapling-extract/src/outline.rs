@@ -1281,10 +1281,13 @@ fn is_boilerplate_section_heading(heading: Option<&str>) -> bool {
     matches!(
         stripped,
         "references"
+            | "key references"
+            | "selected references"
             | "external links"
             | "see also"
             | "bibliography"
             | "further reading"
+            | "recommended reading"
             | "footnotes"
             | "notes"
             | "citations"
@@ -1298,10 +1301,20 @@ fn is_boilerplate_section_heading(heading: Option<&str>) -> bool {
             | "table of contents"
             | "changelog"
             | "release notes"
+            | "参考文献"
+            | "引用文献"
+            | "参考資料"
+            | "脚注"
+            | "注釈"
+            | "関連リンク"
     ) || stripped.starts_with("references ")
+        || stripped.ends_with(" references")
+        || stripped.ends_with(" bibliography")
         || stripped.starts_with("iana ")
         || stripped.contains("new registries")
         || stripped.contains("external links")
+        || stripped.contains("参考文献")
+        || stripped.contains("引用文献")
 }
 
 fn is_lead_or_summary_heading(heading: Option<&str>) -> bool {

@@ -225,8 +225,7 @@ pub(super) fn render_text(payload: &Value) -> String {
 pub(super) fn emit_output(cfg: &XConfig, payload: &Value) -> Result<(), String> {
     let rendered = match cfg.format {
         XOutputFormat::Json => {
-            serde_json::to_string_pretty(payload).map_err(|e| format!("serializing JSON: {e}"))?
-                + "\n"
+            serde_json::to_string(payload).map_err(|e| format!("serializing JSON: {e}"))? + "\n"
         }
         XOutputFormat::Md => render_markdown(payload),
         XOutputFormat::Text => render_text(payload),

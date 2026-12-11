@@ -928,7 +928,12 @@ pub(super) async fn run_profile(
                         elapsed_ms: step.elapsed().as_millis() as u64,
                         detail: Some(fail.detail),
                     });
-                    if fail.kind == ChannelFailureKind::RedirectBlocked {
+                    if matches!(
+                        fail.kind,
+                        ChannelFailureKind::RedirectBlocked
+                            | ChannelFailureKind::NotFound
+                            | ChannelFailureKind::Forbidden
+                    ) {
                         break;
                     }
                 }
@@ -937,8 +942,43 @@ pub(super) async fn run_profile(
         (v2_posts, v2_attempts)
     };
 
-    let ((mut profile_meta, profile_attempt), (mut v2_posts, v2_attempts)) =
-        tokio::join!(fetch_fx_user_profile(&client, cfg, &handle), v2_fut);
+    let local_fut = async {
+        let provider = local_provider.as_deref()?;
+        let query = format!("site:x.com \"status\" {handle}");
+        let mut leg = run_local_site_x_leg(cfg, provider, &query, count.max(10)).await;
+        // Keep only status posts authored by this handle (or unknown handle pending hydration)
+        let mut candidates: Vec<XPost> = leg
+            .posts
+            .into_iter()
+            .filter(|p| {
+                p.kind.as_deref() == Some("post")
+                    && p.author_handle
+                        .as_deref()
+                        .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
+            })
+            .collect();
+        let hydrated = hydrate_posts(cfg, &mut candidates, count.saturating_mul(2).min(24)).await;
+        candidates.retain(|p| {
+            p.author_handle
+                .as_deref()
+                .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
+        });
+        candidates.sort_by(|a, b| {
+            b.created_epoch
+                .unwrap_or(0)
+                .cmp(&a.created_epoch.unwrap_or(0))
+                .then_with(|| b.likes.unwrap_or(0).cmp(&a.likes.unwrap_or(0)))
+        });
+        candidates.truncate(count);
+        leg.posts = candidates;
+        Some((leg, hydrated))
+    };
+
+    let ((mut profile_meta, profile_attempt), (mut v2_posts, v2_attempts), local_hit) = tokio::join!(
+        fetch_fx_user_profile(&client, cfg, &handle),
+        v2_fut,
+        local_fut
+    );
 
     if profile_meta.is_some() {
         attempts.push(profile_attempt.clone());
@@ -975,138 +1015,7 @@ pub(super) async fn run_profile(
         return Ok(Value::Object(payload));
     }
 
-    // 2. Fallback: Nitter /<handle> (in parallel with local RustXNG hydrated leg if configured)
-    let nitter_cap = if local_provider.is_some() {
-        2
-    } else {
-        usize::MAX
-    };
-    let nitter_fut = async {
-        let mut nitter_attempts = Vec::new();
-        let instances = select_ordered_nitter_instances(cfg).await;
-        for inst in instances.into_iter().take(nitter_cap) {
-            let nitter_url = format!("{}/{handle}", inst.trim_end_matches('/'));
-            let step = Instant::now();
-            match fetch_checked(
-                &client,
-                &nitter_url,
-                "text/html,application/xhtml+xml,*/*;q=0.8",
-                cfg.max_body_bytes,
-            )
-            .await
-            {
-                Ok((resp, body)) => {
-                    let mut posts = parse_nitter_timeline_html(&body, &inst);
-                    posts.truncate(count);
-                    if !posts.is_empty() {
-                        nitter_attempts.push(ChannelAttempt {
-                            channel: "nitter_profile".to_owned(),
-                            target: nitter_url,
-                            status: Some(resp.status),
-                            outcome: "ok".to_owned(),
-                            error_kind: None,
-                            elapsed_ms: step.elapsed().as_millis() as u64,
-                            detail: None,
-                        });
-                        return (Some((posts, inst)), nitter_attempts);
-                    }
-                    nitter_attempts.push(ChannelAttempt {
-                        channel: "nitter_profile".to_owned(),
-                        target: nitter_url,
-                        status: Some(resp.status),
-                        outcome: "empty".to_owned(),
-                        error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: Some("0 timeline items parsed".to_owned()),
-                    });
-                }
-                Err(fail) => {
-                    demote_nitter_instance(
-                        &cfg.cache_path,
-                        &inst,
-                        &format!("{}: {}", fail.kind.as_str(), fail.detail),
-                    );
-                    nitter_attempts.push(ChannelAttempt {
-                        channel: "nitter_profile".to_owned(),
-                        target: nitter_url,
-                        status: fail.status,
-                        outcome: "failed".to_owned(),
-                        error_kind: Some(fail.kind.as_str().to_owned()),
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: Some(fail.detail),
-                    });
-                }
-            }
-        }
-        (None, nitter_attempts)
-    };
-
-    let local_fut = async {
-        let provider = local_provider.as_deref()?;
-        let query = format!("site:x.com {handle}");
-        let mut leg = run_local_site_x_leg(cfg, provider, &query, count.max(10)).await;
-        // Keep only status posts authored by this handle (or unknown handle pending hydration)
-        let mut candidates: Vec<XPost> = leg
-            .posts
-            .into_iter()
-            .filter(|p| {
-                p.kind.as_deref() == Some("post")
-                    && p.author_handle
-                        .as_deref()
-                        .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
-            })
-            .collect();
-        let hydrated = hydrate_posts(cfg, &mut candidates, count.saturating_mul(2).min(24)).await;
-        candidates.retain(|p| {
-            p.author_handle
-                .as_deref()
-                .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
-        });
-        candidates.sort_by(|a, b| {
-            b.created_epoch
-                .unwrap_or(0)
-                .cmp(&a.created_epoch.unwrap_or(0))
-                .then_with(|| b.likes.unwrap_or(0).cmp(&a.likes.unwrap_or(0)))
-        });
-        candidates.truncate(count);
-        leg.posts = candidates;
-        Some((leg, hydrated))
-    };
-
-    let ((nitter_hit, nitter_attempts), local_hit) = tokio::join!(nitter_fut, local_fut);
-    attempts.extend(nitter_attempts);
-
-    if let Some((mut posts, inst)) = nitter_hit {
-        let freshness = compute_freshness(&posts);
-        let mut escaped = 0usize;
-        if let Some(ref mut prof) = profile_meta {
-            escaped += sanitize_profile(prof, cfg.wrap_untrusted);
-        }
-        for p in &mut posts {
-            escaped += sanitize_post(p, cfg.wrap_untrusted);
-        }
-        let mut payload = Map::new();
-        payload.insert("schema_version".to_owned(), json!(1));
-        payload.insert("command".to_owned(), json!("x.profile"));
-        payload.insert("handle".to_owned(), json!(handle));
-        payload.insert("channel".to_owned(), json!("nitter_profile"));
-        payload.insert("instance".to_owned(), json!(inst));
-        payload.insert(
-            "elapsed_ms".to_owned(),
-            json!(total_start.elapsed().as_millis() as u64),
-        );
-        payload.insert("freshness".to_owned(), json!(freshness));
-        payload.insert("untrusted_wrapped".to_owned(), json!(cfg.wrap_untrusted));
-        payload.insert("untrusted_markers_escaped".to_owned(), json!(escaped));
-        if let Some(prof) = profile_meta {
-            payload.insert("profile".to_owned(), prof.to_json());
-        }
-        payload.insert("post_count".to_owned(), json!(posts.len()));
-        payload.insert("posts".to_owned(), posts_to_json(&posts));
-        payload.insert("attempts".to_owned(), attempts_to_json(&attempts));
-        return Ok(Value::Object(payload));
-    }
-
+    // 2. Fast path: return hydrated local search results immediately without waiting on Nitter
     if let Some((leg, _hydrated_total)) = local_hit {
         attempts.extend(leg.attempts);
         let mut posts = leg.posts;
@@ -1148,6 +1057,90 @@ pub(super) async fn run_profile(
             payload.insert("posts".to_owned(), posts_to_json(&posts));
             payload.insert("attempts".to_owned(), attempts_to_json(&attempts));
             return Ok(Value::Object(payload));
+        }
+    }
+
+    // 3. Fallback: Nitter /<handle> when FxEmbed v2 and local search yielded no posts
+    let instances = select_ordered_nitter_instances(cfg).await;
+    for inst in instances {
+        let nitter_url = format!("{}/{handle}", inst.trim_end_matches('/'));
+        let step = Instant::now();
+        match fetch_checked(
+            &client,
+            &nitter_url,
+            "text/html,application/xhtml+xml,*/*;q=0.8",
+            cfg.max_body_bytes,
+        )
+        .await
+        {
+            Ok((resp, body)) => {
+                let mut posts = parse_nitter_timeline_html(&body, &inst);
+                posts.truncate(count);
+                if !posts.is_empty() {
+                    attempts.push(ChannelAttempt {
+                        channel: "nitter_profile".to_owned(),
+                        target: nitter_url,
+                        status: Some(resp.status),
+                        outcome: "ok".to_owned(),
+                        error_kind: None,
+                        elapsed_ms: step.elapsed().as_millis() as u64,
+                        detail: None,
+                    });
+                    let freshness = compute_freshness(&posts);
+                    let mut escaped = 0usize;
+                    if let Some(ref mut prof) = profile_meta {
+                        escaped += sanitize_profile(prof, cfg.wrap_untrusted);
+                    }
+                    for p in &mut posts {
+                        escaped += sanitize_post(p, cfg.wrap_untrusted);
+                    }
+                    let mut payload = Map::new();
+                    payload.insert("schema_version".to_owned(), json!(1));
+                    payload.insert("command".to_owned(), json!("x.profile"));
+                    payload.insert("handle".to_owned(), json!(handle));
+                    payload.insert("channel".to_owned(), json!("nitter_profile"));
+                    payload.insert("instance".to_owned(), json!(inst));
+                    payload.insert(
+                        "elapsed_ms".to_owned(),
+                        json!(total_start.elapsed().as_millis() as u64),
+                    );
+                    payload.insert("freshness".to_owned(), json!(freshness));
+                    payload.insert("untrusted_wrapped".to_owned(), json!(cfg.wrap_untrusted));
+                    payload.insert("untrusted_markers_escaped".to_owned(), json!(escaped));
+                    if let Some(prof) = profile_meta {
+                        payload.insert("profile".to_owned(), prof.to_json());
+                    }
+                    payload.insert("post_count".to_owned(), json!(posts.len()));
+                    payload.insert("posts".to_owned(), posts_to_json(&posts));
+                    payload.insert("attempts".to_owned(), attempts_to_json(&attempts));
+                    return Ok(Value::Object(payload));
+                }
+                attempts.push(ChannelAttempt {
+                    channel: "nitter_profile".to_owned(),
+                    target: nitter_url,
+                    status: Some(resp.status),
+                    outcome: "empty".to_owned(),
+                    error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
+                    elapsed_ms: step.elapsed().as_millis() as u64,
+                    detail: Some("0 timeline items parsed".to_owned()),
+                });
+            }
+            Err(fail) => {
+                demote_nitter_instance(
+                    &cfg.cache_path,
+                    &inst,
+                    &format!("{}: {}", fail.kind.as_str(), fail.detail),
+                );
+                attempts.push(ChannelAttempt {
+                    channel: "nitter_profile".to_owned(),
+                    target: nitter_url,
+                    status: fail.status,
+                    outcome: "failed".to_owned(),
+                    error_kind: Some(fail.kind.as_str().to_owned()),
+                    elapsed_ms: step.elapsed().as_millis() as u64,
+                    detail: Some(fail.detail),
+                });
+            }
         }
     }
 
@@ -1744,14 +1737,48 @@ pub(super) async fn run_search(
             .or_else(|| env_non_empty("RUSTSCRAPLING_SEARCH_PROVIDER_URL"))
     };
 
-    // Execute Nitter rotation || local site:x.com search in parallel
+    // Execute Nitter rotation || local site:x.com search in parallel.
+    // When --posts-only is set, scope the local search leg directly to `/status/` posts
+    // so broad queries (e.g. single Japanese keywords) don't return only profile/hashtag pages.
+    let local_query =
+        if opts.posts_only && !trimmed_query.to_ascii_lowercase().contains("site:x.com") {
+            format!("site:x.com \"status\" {trimmed_query}")
+        } else {
+            trimmed_query.to_owned()
+        };
+
     let (nitter_leg, local_leg) = match &local_provider {
         Some(provider) => {
-            let (n, l) = tokio::join!(
-                run_nitter_search_leg(cfg, &plan, !opts.no_decompose),
-                run_local_site_x_leg(cfg, provider, trimmed_query, limit)
-            );
-            (n, Some(l))
+            let nitter_fut = run_nitter_search_leg(cfg, &plan, !opts.no_decompose);
+            let local_fut = run_local_site_x_leg(cfg, provider, &local_query, limit);
+            tokio::pin!(nitter_fut);
+            tokio::pin!(local_fut);
+            tokio::select! {
+                l = &mut local_fut => {
+                    // When local search already returned hits, allow Nitter only a brief grace
+                    // window so slow/rate-limited mirrors never stall `x search` for 5-10s.
+                    let n = if !l.posts.is_empty() {
+                        match tokio::time::timeout(Duration::from_millis(500), &mut nitter_fut).await {
+                            Ok(n_res) => n_res,
+                            Err(_) => SearchLegOutcome {
+                                posts: Vec::new(),
+                                succeeded: false,
+                                instance: None,
+                                query_decomposed: false,
+                                sub_queries_used: Vec::new(),
+                                attempts: Vec::new(),
+                            },
+                        }
+                    } else {
+                        nitter_fut.await
+                    };
+                    (n, Some(l))
+                }
+                n = &mut nitter_fut => {
+                    let l = local_fut.await;
+                    (n, Some(l))
+                }
+            }
         }
         None => (
             run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await,

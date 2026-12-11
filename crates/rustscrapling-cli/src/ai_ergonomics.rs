@@ -295,7 +295,7 @@ pub fn render_skill_md(compact: bool) -> String {
 2. Batch drill-down (1 turn): `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` (never re-fetch the same URL with `| grep`).\n\
 3. Long pages/specs: `rscr auto <URL> --query \"<2-4 terms>\" --md` or `--outline --md` -> `--section <slug1,slug2> --md`.\n\
 4. Links / Search URL: `--fields url,markdown,links --max-chars 3000`; direct RustXNG/SearXNG URL with `--md --max-chars 2000` formats as numbered Markdown links (no Python parsing).\n\
-5. Tables/Brain: `-o FILE` (receipt); opt-in `--use-brain` & `rscr brain search`. Flags: `--md`, `--query Q`, `--max-chars N`. Schema: `rscr <cmd> --help-json`."
+5. Tables/X/Brain: `rscr x search|profile|read --md`; `-o FILE`; `--use-brain` & `rscr brain search`. Flags: `--md`, `--query Q`, `--max-chars N`. Schema: `rscr <cmd> --help-json`."
         );
     }
 
