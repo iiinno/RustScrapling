@@ -34,6 +34,7 @@ mod ladder;
 pub mod learning;
 pub mod limitbreak;
 pub mod login_wall;
+pub mod mirror_router;
 pub mod playbook;
 pub mod plugins;
 mod private_file;
@@ -93,6 +94,10 @@ pub use limitbreak::{
     ProxySelection, ProxyStats, WeightedProxyRotator,
 };
 pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
+pub use mirror_router::{
+    builtin_mirror_rules, MirrorAttempt, MirrorConfig, MirrorFormat, MirrorHealthSnapshot,
+    MirrorMetadata, MirrorRouter, MirrorRule, ResolvedMirrorCandidate, MIRROR_CONFIG_ENV,
+};
 pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSource};
 pub use plugins::{
     FetchHandlerError, FetchHandlerErrorKind, FetchHandlerOutput, FetchHandlerWhen,
@@ -164,11 +169,16 @@ pub struct Fetcher {
     rate_limiter: HostRateController,
     /// Opt-in authenticated acquisition runtime (#122 M1/M2). `None` by default.
     auth: Option<Arc<AuthRuntime>>,
+    /// Opt-in public mirror & native endpoint router (#303). `None` by default.
+    mirror_router: Option<Arc<MirrorRouter>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
         let max_hedges = options.max_speculative_hedges;
         let rate_limiter = HostRateController::new(options.aimd.clone());
+        let mirror_router = options
+            .mirror_routing
+            .then(|| Arc::new(MirrorRouter::default()));
         Self {
             http: http.without_rate_limit_retries(),
             browser: None,
@@ -185,6 +195,7 @@ impl Fetcher {
             speculative_permits: Arc::new(tokio::sync::Semaphore::new(max_hedges)),
             rate_limiter,
             auth: None,
+            mirror_router,
         }
     }
     pub fn rate_limiter(&self) -> &HostRateController {
@@ -227,6 +238,15 @@ impl Fetcher {
     }
     pub fn auth_runtime(&self) -> Option<&Arc<AuthRuntime>> {
         self.auth.as_ref()
+    }
+    /// Attach an explicit [`MirrorRouter`] for login-free public mirror & native
+    /// endpoint routing (#303).
+    pub fn with_mirror_router(mut self, router: Arc<MirrorRouter>) -> Self {
+        self.mirror_router = Some(router);
+        self
+    }
+    pub fn mirror_router(&self) -> Option<&Arc<MirrorRouter>> {
+        self.mirror_router.as_ref()
     }
     /// Attach an explicit resolved geo-locale fingerprint profile (#137).
     pub fn with_fingerprint(mut self, profile: FingerprintProfile) -> Self {

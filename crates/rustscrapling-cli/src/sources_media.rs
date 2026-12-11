@@ -616,6 +616,9 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
         llms_txt: false,
         archive_fallback: false,
         warmup: false,
+        mirror: false,
+        no_mirror: false,
+        mirror_config: None,
         unfold: false,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,
