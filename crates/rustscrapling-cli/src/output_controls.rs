@@ -7,6 +7,10 @@
 use std::collections::HashSet;
 
 use clap::Args;
+use rustscrapling_extract::charts::{
+    render_charts_csv, render_charts_html, render_charts_jsonl, render_charts_markdown,
+    ExtractedChart, RasterChartFallback,
+};
 #[cfg(test)]
 use rustscrapling_extract::outline::select_section as extract_select_section;
 use rustscrapling_extract::outline::{
@@ -50,14 +54,17 @@ const OPTIONAL_HTTP_RESPONSE_KEYS: &[&str] = &[
 #[derive(Clone, Debug, Default, Args)]
 pub struct OutputControlArgs {
     /// Emit only the Markdown heading outline (index, level, title, chars) as compact JSON or bullet Markdown.
-    #[arg(long, conflicts_with_all = ["section", "tables"])]
+    #[arg(long, conflicts_with_all = ["section", "tables", "charts"])]
     pub outline: bool,
     /// Emit only the section matching a 1-based outline index or case-insensitive heading substring.
-    #[arg(long, value_name = "QUERY_OR_INDEX", conflicts_with_all = ["outline", "tables"])]
+    #[arg(long, value_name = "QUERY_OR_INDEX", conflicts_with_all = ["outline", "tables", "charts"])]
     pub section: Option<String>,
     /// Emit only extracted structured tables (HTML tables, `<dl>`, key-value lists, PDF tables) with inferred column types.
-    #[arg(long, conflicts_with_all = ["outline", "section"])]
+    #[arg(long, conflicts_with_all = ["outline", "section", "charts"])]
     pub tables: bool,
+    /// Emit only extracted chart & canvas data (Chart.js, ECharts, Highcharts, Plotly, SVG charts, raster fallbacks).
+    #[arg(long, conflicts_with_all = ["outline", "section", "tables"])]
+    pub charts: bool,
     /// Comma-separated whitelist of top-level JSON keys to keep (`schema_version` is always retained).
     #[arg(long, value_name = "FIELDS")]
     pub fields: Option<String>,
@@ -73,6 +80,7 @@ impl OutputControlArgs {
         self.outline
             || self.section.is_some()
             || self.tables
+            || self.charts
             || self.fields.is_some()
             || self.wrap_untrusted
     }
@@ -93,18 +101,25 @@ impl OutputControlArgs {
                 "Pass either --outline to list headings or --section <query_or_index> to read one section",
             ));
         }
-        if self.tables && (self.outline || self.section.is_some()) {
+        if self.tables && (self.outline || self.section.is_some() || self.charts) {
             return Err(typed_error(
                 "invalid_arguments",
-                "--tables cannot be combined with --outline or --section",
+                "--tables cannot be combined with --outline, --section, or --charts",
                 "Pass --tables alone (optionally with --format json|csv|md|ndjson) to extract structured tables",
             ));
         }
-        if matches!(format, OutputFormat::Csv) && !self.tables {
+        if self.charts && (self.outline || self.section.is_some() || self.tables) {
             return Err(typed_error(
                 "invalid_arguments",
-                "--format csv is only supported with --tables",
-                "Add --tables to export extracted tables as CSV",
+                "--charts cannot be combined with --outline, --section, or --tables",
+                "Pass --charts alone (optionally with --format json|csv|md|ndjson) to extract chart and canvas data",
+            ));
+        }
+        if matches!(format, OutputFormat::Csv) && !(self.tables || self.charts) {
+            return Err(typed_error(
+                "invalid_arguments",
+                "--format csv is only supported with --tables or --charts",
+                "Add --tables or --charts to export extracted data as CSV",
             ));
         }
         if let Some(section) = &self.section {
@@ -615,6 +630,79 @@ pub fn apply(
             }
             OutputFormat::Html => {
                 formatted_override = Some(wrap_if_needed(render_tables_html(&extracted_tables)));
+            }
+        }
+    } else if args.charts {
+        let extracted_charts: Vec<ExtractedChart> = document
+            .get("charts")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let raster_fallbacks: Vec<RasterChartFallback> = document
+            .get("raster_fallbacks")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let total_series: usize = extracted_charts.iter().map(|c| c.series.len()).sum();
+        let total_points: usize = extracted_charts
+            .iter()
+            .flat_map(|c| c.series.iter())
+            .map(|s| s.values.len().max(s.points.len()))
+            .sum();
+        let title = document
+            .pointer("/metadata/title")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let charts_json = serde_json::to_value(&extracted_charts).unwrap_or_else(|_| json!([]));
+        let fallbacks_json = serde_json::to_value(&raster_fallbacks).unwrap_or_else(|_| json!([]));
+        *document = json!({
+            "schema_version": document.get("schema_version").cloned().unwrap_or_else(|| json!(1)),
+            "url": document.get("url").cloned().unwrap_or(Value::Null),
+            "status": document.get("status").cloned().unwrap_or(Value::Null),
+            "tier": document.get("tier").cloned().unwrap_or(Value::Null),
+            "title": title,
+            "chart_count": extracted_charts.len(),
+            "total_series": total_series,
+            "total_points": total_points,
+            "charts": charts_json,
+            "raster_fallback_count": raster_fallbacks.len(),
+            "raster_fallbacks": fallbacks_json,
+            "truncated": false,
+        });
+
+        let wrap_if_needed = |rendered: String| -> String {
+            let final_text = if args.wrap_untrusted {
+                let start = open_marker(source_url.as_deref());
+                wrap_untrusted_content(&rendered, &start).0
+            } else {
+                rendered
+            };
+            if final_text.is_empty() {
+                String::new()
+            } else {
+                format!("{final_text}\n")
+            }
+        };
+
+        match format {
+            OutputFormat::Json => {}
+            OutputFormat::Ndjson => {
+                let rendered = render_charts_jsonl(&extracted_charts);
+                formatted_override = Some(if rendered.is_empty() {
+                    String::new()
+                } else {
+                    format!("{rendered}\n")
+                });
+            }
+            OutputFormat::Csv => {
+                formatted_override = Some(wrap_if_needed(render_charts_csv(&extracted_charts)));
+            }
+            OutputFormat::Md | OutputFormat::Text => {
+                formatted_override =
+                    Some(wrap_if_needed(render_charts_markdown(&extracted_charts)));
+            }
+            OutputFormat::Html => {
+                formatted_override = Some(wrap_if_needed(render_charts_html(&extracted_charts)));
             }
         }
     } else if let Some(query) = &args.section {

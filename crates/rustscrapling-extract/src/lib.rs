@@ -6,6 +6,7 @@
 //! determine whether visible article prose is an instruction to an LLM.
 
 pub mod binary;
+pub mod charts;
 pub mod compat;
 pub mod dossier;
 pub mod dual_path;
@@ -23,6 +24,13 @@ pub mod tables;
 pub mod warc;
 
 pub use binary::{detect_binary_info, is_non_text_binary, sniff_binary_media_type, BinaryInfo};
+pub use charts::{
+    chart_to_table_rows, extract_charts_from_dom, extract_charts_from_html, infer_unit_from_text,
+    parse_cdp_charts_payload, parse_numeric_value, render_charts_csv, render_charts_html,
+    render_charts_jsonl, render_charts_markdown, ChartAxis, ChartBounds, ChartExtractionResult,
+    ChartPoint, ChartSeries, ChartSource, ChartType, ExtractedChart, RasterChartFallback,
+    CDP_CHARTS_SCRIPT_ATTR,
+};
 pub use dossier::{
     build_dossier, classify_source_tier, Dossier, DossierDuplicate, DossierFact, DossierInput,
     DossierOptions, DossierSource, DossierStats, DEFAULT_MAX_TOKENS as DEFAULT_DOSSIER_MAX_TOKENS,
