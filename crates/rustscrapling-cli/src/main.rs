@@ -27,6 +27,7 @@ mod sessions;
 mod shell;
 mod sources_media;
 mod sources_reddit;
+mod sources_social;
 mod sources_x;
 
 use std::path::PathBuf;
@@ -207,7 +208,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  map  dossier  crawl  replay  x  reddit
+  research  map  dossier  crawl  replay  x  reddit  social
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -355,6 +356,8 @@ enum Command {
     X(sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
     Reddit(sources_reddit::RedditArgs),
+    /// Fetch Bluesky, Mastodon, Telegram, Hatena Bookmark, Zenn, note, Qiita, and Substack without login.
+    Social(sources_social::SocialArgs),
     /// Extract transcripts, chapters, and links from YouTube, Podcast RSS, or subtitle URLs over pure HTTP.
     Media(sources_media::MediaArgs),
     /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.
@@ -1116,6 +1119,7 @@ fn run() -> Result<(), String> {
         Command::Dossier(args) => dossier::run(args, cli.no_input),
         Command::X(args) => sources_x::run(args),
         Command::Reddit(args) => sources_reddit::run(args),
+        Command::Social(args) => sources_social::run(args),
         Command::Media(args) => sources_media::run(args),
         Command::Replay {
             warc,

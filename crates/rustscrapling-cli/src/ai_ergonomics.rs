@@ -25,6 +25,7 @@ const FORMAT_COMMANDS: &[&str] = &[
     "dossier",
     "replay",
     "media",
+    "social",
 ];
 
 const UPSTREAM_PASSTHROUGH_COMMANDS: &[&str] = &["extract", "shell"];
@@ -147,7 +148,7 @@ fn command_group(name: &str) -> &'static str {
         "auto" | "get" | "fetch" | "stealth" | "post" | "put" | "delete" => "fetch",
         "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen"
         | "media" => "extract",
-        "research" | "map" | "dossier" | "crawl" | "replay" => "crawl_and_research",
+        "research" | "map" | "dossier" | "crawl" | "replay" | "social" => "crawl_and_research",
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
         "install" | "doctor" | "help" => "setup",
