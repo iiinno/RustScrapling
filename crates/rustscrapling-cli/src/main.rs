@@ -6,6 +6,7 @@ mod ai_ergonomics;
 mod auth;
 mod auth_cdp;
 mod batch_explain;
+mod brain;
 mod browser_adapter;
 mod crawler;
 mod curl;
@@ -215,7 +216,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  verify  map  dossier  ledger  crawl  replay  x  reddit  social  official
+  research  brain  verify  map  dossier  ledger  crawl  replay  x  reddit  social  official
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -357,6 +358,8 @@ enum Command {
     },
     /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
     Research(research::ResearchArgs),
+    /// Opt-in Local Research Brain: fast offline BM25 search, stats, indexing, and TTL/LRU cache management.
+    Brain(brain::BrainArgs),
     /// Fact-check a claim by collecting supporting, refuting, and primary/newer sources in parallel.
     Verify(verify::VerifyArgs),
     /// Map a site's URLs quickly via llms.txt, sitemaps, feeds, and top-page links (no TOML needed).
@@ -1078,6 +1081,7 @@ fn run() -> Result<(), String> {
             })
         }
         Command::Research(args) => research::run(args),
+        Command::Brain(args) => brain::run_brain(args),
         Command::Verify(args) => verify::run(args, cli.no_input),
         Command::Map(args) => map::run(args),
         Command::Dossier(args) => dossier::run(args, cli.no_input),

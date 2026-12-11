@@ -624,6 +624,9 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
         vault_path: None,
         no_distill: false,
         distill_dir: None,
+        use_brain: false,
+        brain_dir: None,
+        brain_ttl: None,
         unfold: false,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,
