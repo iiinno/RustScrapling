@@ -22,6 +22,7 @@ mod open_browser;
 mod output_controls;
 mod policy;
 mod research;
+mod research_filters;
 mod sessions;
 mod shell;
 mod sources_media;
