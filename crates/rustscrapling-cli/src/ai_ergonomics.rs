@@ -26,6 +26,7 @@ const FORMAT_COMMANDS: &[&str] = &[
     "replay",
     "media",
     "social",
+    "official",
 ];
 
 const UPSTREAM_PASSTHROUGH_COMMANDS: &[&str] = &["extract", "shell"];
@@ -148,7 +149,9 @@ fn command_group(name: &str) -> &'static str {
         "auto" | "get" | "fetch" | "stealth" | "post" | "put" | "delete" => "fetch",
         "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen"
         | "media" => "extract",
-        "research" | "map" | "dossier" | "crawl" | "replay" | "social" => "crawl_and_research",
+        "research" | "map" | "dossier" | "crawl" | "replay" | "social" | "official" => {
+            "crawl_and_research"
+        }
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
         "install" | "doctor" | "help" => "setup",
@@ -326,6 +329,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 - `printf '%s\\n' U1 U2 ... | rscr dossier --stdin --max-tokens 4000 --md`\n\
 - `rscr crawl <spec.toml> -o pages.jsonl --warc <out.warc.gz>`\n\
 - `rscr replay <file.warc.gz> --format md|jsonl`\n\
+- `rscr official <edgar|egov|worldbank|edinet|estat> ... --md|--csv` (primary official filings, laws, stats)\n\
 \n\
 ## Adaptive Selection & Calibration\n\
 - `rscr select <HTML> --css <SEL> --id <ID> --auto-save`\n\
