@@ -7,22 +7,52 @@
 
 # RustScrapling
 
-[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/iiinno/RustScrapling/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-e8794a?style=flat-square"></a>
+  <a href="LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-3d4650?style=flat-square"></a>
+  <a href="https://iiinno.github.io/RustScrapling/"><img alt="Website" src="https://img.shields.io/badge/site-GitHub_Pages-c2501f?style=flat-square"></a>
+  <a href="docs/TECHNICAL_REPORT_v0.2.0.md"><img alt="Technical Report v0.2.0" src="https://img.shields.io/badge/report-v0.2.0_Benchmarks-1d1a15?style=flat-square"></a>
+  <img alt="Static libxml2" src="https://img.shields.io/badge/libxml2-static_(zero_deps)-4a443b?style=flat-square">
+  <img alt="Peak RSS 26.9 MB" src="https://img.shields.io/badge/Peak_RSS-26.9_MB_(fat--LTO)-e8794a?style=flat-square">
+</p>
+
+<p align="center">
+  <strong>Single-binary Rust web &amp; X research engine engineered for humans and AI agents.</strong><br>
+  <a href="docs/README.ja.md">日本語ガイド</a> ·
+  <a href="https://iiinno.github.io/RustScrapling/">Official Site</a> ·
+  <a href="docs/TECHNICAL_REPORT_v0.2.0.md">v0.2.0 Technical Report</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+## What's New in v0.2.0
+
+| Highlight | Measured Impact / Capabilities |
+| :--- | :--- |
+| **Login-Free X Serious Research** (`rscr x`) | 5-leg parallel RustXNG fan-out (`--broad`), 10-way concurrent hydration (`FxEmbed v2 → v1 → Syndication → VxTwitter`), 30-min atomic disk cache (**`3.66×` speedup**: `6.56s → 1.79s`), **`26.9 MB`** fat-LTO Peak RSS, `rscr x trends`, single-call `/2/thread` `--unroll`, and Nitter fast-skip. |
+| **AI Agent Tool-Use Mastery** (10-Loop Eval) | Live 3-task X+Web Mastery Score **`62.1 → 76.4 / 100`** (`+14.3`), wall-clock **`−46.8%`** (`127.8s → 68.0s`), turns **`−35.5%`** (`31 → 20`), `help` exploration **`7 → 0`**, **`100%`** `--md` & idiomatic adoption via a **`955 B`** (`< 1 KB`) compact skill. |
+| **Rung 0 & Stealth Architecture** | **Auto-API Distiller (#287)** & **HAR-to-API Compiler (#309)** (browser-less HTTP/2 replay + drift self-healing), **TLS/H2 Alignment (#312)**, **Persona Engine (#310)**, **Trust Warm-up (#308)**, **Read-Only Auth Vault (#293)**, **Selective Profile (#311)**, and **Mobile App Client Layer (#313)**. |
+| **Omniscient Research Stack** | **Semantic Web-Git (`rscr ledger`, #288)** with SHA-256 provenance, **Local Research Brain (#291)**, **Cross-Document Dossier (`rscr dossier`, #292)**, **`rscr verify` (#294)**, Official/Social adapters (**EDINET / EDGAR / e-Gov / e-Stat / World Bank / Bluesky / Mastodon / Hatena / Zenn / Substack**), pure-HTTP **YouTube/Podcast transcripts (#305)**, and **CDP Chart/Canvas JSON (#290)**. |
+| **Ironclad Verification** | **`anomalyco/tear` (`tear-pbt` / stateful MBT)** isolated in `[dev-dependencies]` (**12/12 invariants**), full modular refactor (`#350`, `0` Clippy warnings), and live production stack audit (`#96`: **12/12 PASS**, p50 `0.43s` vs Scrapling `StealthyFetcher` `8.24s`). |
 
 ## What you can do
 
-**RustScrapling** (`rustscrapling`, short alias `rscr`) is a single-binary web fetcher and extractor written in Rust ([日本語ガイド](docs/README.ja.md)). It reimplements [Scrapling](https://github.com/D4Vinci/Scrapling) v0.5 (`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`) and is engineered for both **humans and AI agents**: **when in doubt, start with `auto <URL>`**.
+**RustScrapling** (`rustscrapling`, short alias `rscr`) is a single-binary web fetcher, X research engine, and extractor written in Rust ([日本語ガイド](docs/README.ja.md)). It reimplements [Scrapling](https://github.com/D4Vinci/Scrapling) v0.5 (`95cf9019ab5a5d6f3e9654b7ef1c6a26e29dc5c0`) and is engineered for both **humans and AI agents**: **when in doubt, start with `rscr auto <URL>` or `rscr x search`**.
 
 | Goal | Command (`rscr` works identically) | What happens |
 |---|---|---|
-| Extract a clean article as Markdown or JSON | `rustscrapling auto https://example.com --format md` | Starts with fast HTTP, returns clean article Markdown (`--format json` by default) |
-| Fetch a JavaScript-rendered or WAF-protected page | `rustscrapling auto https://example.com` (or `fetch`) | Escalates HTTP → Obscura (headless) → Chrome across 6 WAF vendors (D-061) |
+| Bulk login-free X research & ranking | `rscr x search "Rust" --broad --posts-only --limit 30 --sort likes --md` | 5-leg RustXNG fan-out + 30m disk cache + 4-tier hydration in Markdown |
+| Unroll an X thread or fetch live trends | `rscr x read <tweet-url> --unroll --md` / `rscr x trends --md` | Single-call `/2/thread` unroll or login-free FxEmbed v2 trends |
+| Extract a clean article as Markdown or JSON | `rustscrapling auto https://example.com --format md` | Starts with Rung 0 / fast HTTP, returns clean article Markdown (`--format json` default) |
+| Fetch a JavaScript-rendered or WAF-protected page | `rustscrapling auto https://example.com` (or `fetch`) | Escalates Rung 0 → HTTP → Obscura → Chrome across 6 WAF vendors (D-061) |
+| Distill browser XHR/GraphQL into pure HTTP/2 API | `rscr distill https://example.com` | Captures hidden JSON APIs, redacts secrets, and promotes to Rung 0 |
+| Compile a multi-source research dossier & verify | `rscr dossier "topic" --md` / `rscr verify "claim"` | Deduplicates dozens of pages into 1 dossier and hunts counter-evidence |
+| Track semantic web changes with SHA-256 provenance | `rscr ledger watch https://example.com` | Adaptive selector healing + cryptographic semantic diff history |
 | Strip hidden prompt-injection text automatically | `rustscrapling md page.html --format md` | Removes `display:none`, zero-width, and off-screen text before returning prose |
 | Keep scraping even when HTML structure changes | `rustscrapling select` → `relocate --id <ID>` | Saves element fingerprints and relocates moved elements adaptively |
-| Reuse a logged-in session across requests | `rustscrapling auth login` / `daemon` / `session` | Isolated auth profile (`0700`) with explicit per-domain grants (`grants.json`) |
+| Reuse a logged-in session safely (zero token leak) | `rustscrapling auth login` / `--vault-profile` | Encrypted Read-Only Auth Vault (`0700`) with explicit per-domain grants |
 | Search the web and fetch cited results in parallel | `rustscrapling research "rust async" --format md` | Searches, fetches concurrently, deduplicates, and emits cited Markdown/JSONL |
 | Crawl a site safely with pause/resume | `rustscrapling crawl crawl.toml --out pages.jsonl` | Bounded TOML spec, incremental NDJSON, optional WARC archive for `replay` |
-| Connect to AI coding agents & MCP clients | `rustscrapling mcp` / `rustscrapling skills get` | Runs the 16-tool MCP server or emits the version-matched `SKILL.md` |
+| Connect to AI coding agents & MCP clients | `rustscrapling mcp` / `rscr skills get --compact` | Runs the 16-tool MCP server (+ `auto_fetch` / `auth_*`) or emits the 955 B `SKILL.md` |
 
 The original Python Scrapling is used only as a test oracle; production code is Rust. Unimplemented options and blocked/empty pages return **typed JSON errors** instead of fake success. See [docs/PRINCIPLES.md](docs/PRINCIPLES.md), [Plan.md](Plan.md) (v5), and [docs/STATUS.md](docs/STATUS.md).
 
@@ -68,7 +98,7 @@ rustscrapling select /tmp/demo.html --css 'article h1::text' --format text
 
 ## Install
 
-Latest release: **[v0.1.4](https://github.com/iiinno/RustScrapling/releases/tag/v0.1.4)** ([日本語ガイド](docs/README.ja.md) | [v0.1.3 AI-Native Benchmark Report](docs/AGENT_EVAL_REPORT_v0.1.3.md)).
+Latest release: **[v0.2.0](https://github.com/iiinno/RustScrapling/releases/tag/v0.2.0)** ([日本語ガイド](docs/README.ja.md) | [v0.2.0 Technical Report](docs/TECHNICAL_REPORT_v0.2.0.md) | [v0.1.3 AI-Native Report](docs/AGENT_EVAL_REPORT_v0.1.3.md)).
 
 ### Linux & macOS (one-line installer, recommended)
 

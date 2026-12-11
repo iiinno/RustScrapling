@@ -13,6 +13,37 @@ archives (each with its third-party license texts), the CycloneDX SBOM and
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-12
+
+Full technical analysis and measured benchmarks: [`docs/TECHNICAL_REPORT_v0.2.0.md`](docs/TECHNICAL_REPORT_v0.2.0.md).
+
+### Added
+- **Login-Free X (Twitter) Serious Research Engine (PRs #371, #372, #373, #374)**:
+  - **5-Leg Parallel RustXNG Fan-Out (`--broad`, auto-enabled when `--limit > 10`)** with 10-way concurrent status hydration, precision filters (`--from`, `--until`, `--lang`, `--exclude`, `--posts-only`, `--min-likes`, `--since`, `--sort <relevance|recent|likes|views>`), and compact Markdown summary headers (`posts`, `unique_authors`, `hydrated`, `cache_hits`, `top_likes`).
+  - **30-Minute / 500-Entry Atomic Disk Status Cache** (`x_status_cache.json`): warm cache runs cut 30-post `x search --broad` latency from `6.56s -> 1.79s` (**3.66× speedup**, 0 external FxEmbed HTTP calls); fat-LTO Peak RSS **`26.9 MB`** (`-31.4%` vs thin-LTO).
+  - **4-Tier Read Ladder & Fast-Paths**: `FxEmbed v2 -> FxEmbed v1 -> X Syndication -> api.vxtwitter.com`, single-call `/2/thread/{id}` unrolling in `rscr x read --unroll`, login-free **`rscr x trends`** (FxEmbed v2 `/2/trends` with empty-200 retry), parallel `tokio::join!` `rscr x profile` (`7.0s -> 2.86s`, `-75.1%` bytes with `--md`), and Nitter fast-skip when local RustXNG is configured.
+- **AI Agent Tool-Use Mastery & 10-Loop Engineering (`bench/agent_eval/analyze.py`, `ai_ergonomics.rs`, PRs #372–#374)**:
+  - Added 0–100 **Agent Tool-Use Mastery Score** (Pass / Idiomatic / Zero-Waste / Fetch Hygiene / Token Efficiency) + `_safe_domains()` malformed-URL guard.
+  - Rewrote compact skill (`rscr skills get --compact`, **`955 B`** `< 1,024 B`): lifted live 3-task X+Web Mastery Score **`62.1 -> 76.4/100`** (`+14.3`), cut duration **`127.8s -> 68.0s`** (`-46.8%`), turns `31 -> 20` (`-35.5%`), `help_exploration` `7 -> 0`, shell pipe hacks `36 -> 15` (`-58.3%`), and reached **`100.0%`** `--md` & idiomatic flag adoption.
+- **Protocol Evolution & Stealth Architecture (#287, #293, #303, #308–#314; PRs #344–#348, #352, #355–#359, #361–#362)**:
+  - **Rung 0 Auto-API Distiller (#287)** & **HAR-to-API Compiler (#309)**: distills browser XHR/GraphQL exchanges into pure HTTP/2 Rung 0 adapters with secret redaction and schema-drift self-healing.
+  - **Transport TLS/HTTP2 Alignment (#312)**, **Persona Consistency Engine (#310)**, and **Trust Warm-up (`--warmup`, #308)**.
+  - **Read-Only Auth Vault (#293)** & **Selective Real-Profile Inheritance (`--vault-profile`, #311)** with default-deny guards and zero token exposure to AI agents.
+  - **Opt-in Mobile App Client Layer (#313)**, **Mirror & Native Endpoint Router (#303)**, and custom **`fetch_handler` plugin dispatch (#314)**.
+- **Omniscient Research Stack (#285, #288, #290–#292, #294, #301, #304–#307; PRs #336–#343, #351, #353–#354, #363)**:
+  - **Semantic Web-Git (`rscr ledger`, #288)** with adaptive healing and SHA-256 cryptographic provenance.
+  - **Local Research Brain (#291)** opt-in fetch-wired local knowledge base with cache-first hybrid search.
+  - **Cross-Document Dossier (`rscr dossier`, #292)** and **Multi-Angle Expansion (`--expand`) + Adversarial Verifier (`rscr verify`, #294)**.
+  - **Official & Emerging Source Adapters (#307, #306)**: EDINET, SEC EDGAR, e-Gov, e-Stat, World Bank, Bluesky, Mastodon, public Telegram, Hatena Bookmark, Zenn, note, Substack.
+  - **Pure-HTTP YouTube/Podcast Transcript & Chapter Extraction (#305)**, **CDP Chart/Canvas Raw JSON Extractor (#290)**, **Auto-Unfold (`--unfold`, #301)**, **Multilingual Precision Filters (`--langs`/`--since`/`--site`/`--filetype`, #304)**, **JP News Preset (#285)**, and **Reddit JSON/RSS Fast-Path (#85)**.
+- **Formal Property-Based & Stateful MBT Verification (`anomalyco/tear`, PRs #370, #372, #373)**:
+  - Pinned `tear-pbt` strictly in `[dev-dependencies]` (zero distributed binary footprint) with **12 invariants** covering HTML/PDF extraction, SSRF guards, untrusted boundaries, broad query dedup, cache TTL/eviction caps, and stateful mirror-ladder demotion.
+
+### Changed
+- **Full Modular Refactor & Hot-Path Optimization (#350, PRs #364–#369)**: Split monolithic CLI modules (`network.rs`, `research.rs`, `main.rs`, `sources_x.rs`, `sources_reddit.rs`), eliminated silent empty-success paths, unified route consistency (`docs/ROUTE_CONSISTENCY_MATRIX.md`), and published before/after benchmarks (`docs/REFACTOR_350_BENCHMARKS.md`).
+- **PDF & Extraction Noise Hardening (PR #372)**: Downweighted repeated PDF running headers (`>=3x`, `<=80` chars), exact duplicates, 1–2 token fragments, and `Key References` / `参考文献` sections; switched `rscr x` JSON output to compact single-line JSON.
+- **Production Operations Audit (#96, PR #360)**: Audited live `research-stack` deployment and finalized 60-trial comparison against upstream Scrapling v0.5 (`docs/RESEARCH_OPS_AUDIT_v0.1.4.md`).
+
 ## [0.1.4] - 2026-12-09
 
 ### Added

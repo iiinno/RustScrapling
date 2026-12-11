@@ -374,7 +374,7 @@ pub(super) async fn fetch_single_post(
             client,
             &vx_url,
             "application/json",
-            "RustScrapling/0.1.4",
+            concat!("RustScrapling/", env!("CARGO_PKG_VERSION")),
             cfg.max_body_bytes,
         )
         .await
