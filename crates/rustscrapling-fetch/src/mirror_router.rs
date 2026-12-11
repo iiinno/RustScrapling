@@ -663,7 +663,8 @@ pub fn builtin_mirror_rules() -> Vec<MirrorRule> {
         MirrorRule {
             id: "twitter_syndication".to_owned(),
             platform: "x".to_owned(),
-            template: "https://cdn.syndication.twimg.com/tweet-result?id={id}&lang=en".to_owned(),
+            template: "https://cdn.syndication.twimg.com/tweet-result?id={id}&lang=en&token={syndication_token}"
+                .to_owned(),
             format: MirrorFormat::SyndicationJson,
             priority: 20,
             enabled: true,
@@ -899,33 +900,45 @@ fn match_rule(
     }
 }
 
+fn x_syndication_token(tweet_id: &str) -> String {
+    if let Ok(id_num) = tweet_id.parse::<f64>() {
+        let val = (id_num / 1e15) * std::f64::consts::PI;
+        let scaled = (val * 1_000_000.0).round() as u64;
+        format!("{scaled:x}")
+    } else {
+        "0".to_owned()
+    }
+}
+
 fn extract_x_vars(path: &str, vars: &mut HashMap<String, String>) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     // /<user>/status/<id>
-    if segs.len() >= 3 && segs[1].eq_ignore_ascii_case("status") && is_ascii_digits(segs[2]) {
-        vars.insert("user".to_owned(), segs[0].to_owned());
-        vars.insert("id".to_owned(), segs[2].to_owned());
-        return true;
-    }
-    // /i/web/status/<id>
-    if segs.len() >= 4
+    let matched =
+        if segs.len() >= 3 && segs[1].eq_ignore_ascii_case("status") && is_ascii_digits(segs[2]) {
+            Some((segs[0], segs[2]))
+        } else if segs.len() >= 4
+        // /i/web/status/<id>
         && segs[0].eq_ignore_ascii_case("i")
         && segs[1].eq_ignore_ascii_case("web")
         && segs[2].eq_ignore_ascii_case("status")
         && is_ascii_digits(segs[3])
-    {
-        vars.insert("user".to_owned(), "i".to_owned());
-        vars.insert("id".to_owned(), segs[3].to_owned());
-        return true;
-    }
-    // /i/status/<id>
-    if segs.len() >= 3
+        {
+            Some(("i", segs[3]))
+        } else if segs.len() >= 3
+        // /i/status/<id>
         && segs[0].eq_ignore_ascii_case("i")
         && segs[1].eq_ignore_ascii_case("status")
         && is_ascii_digits(segs[2])
-    {
-        vars.insert("user".to_owned(), "i".to_owned());
-        vars.insert("id".to_owned(), segs[2].to_owned());
+        {
+            Some(("i", segs[2]))
+        } else {
+            None
+        };
+
+    if let Some((user, id)) = matched {
+        vars.insert("user".to_owned(), user.to_owned());
+        vars.insert("id".to_owned(), id.to_owned());
+        vars.insert("syndication_token".to_owned(), x_syndication_token(id));
         return true;
     }
     false
@@ -1802,9 +1815,13 @@ mod tests {
             "https://api.fxtwitter.com/rustlang/status/1888888888888888888"
         );
         assert_eq!(x[1].id, "twitter_syndication");
+        let expected_token = x_syndication_token("1888888888888888888");
+        assert!(!expected_token.is_empty() && expected_token != "0");
         assert_eq!(
             x[1].mirror_url,
-            "https://cdn.syndication.twimg.com/tweet-result?id=1888888888888888888&lang=en"
+            format!(
+                "https://cdn.syndication.twimg.com/tweet-result?id=1888888888888888888&lang=en&token={expected_token}"
+            )
         );
         assert_eq!(x[2].id, "twitter_oembed");
 
@@ -2007,5 +2024,34 @@ enabled = false
         let gh_str = String::from_utf8(gh_html).unwrap();
         assert!(gh_str.contains("iiinno/RustScrapling"));
         assert!(gh_str.contains("Fast Rust scraper"));
+    }
+
+    #[test]
+    fn twitter_syndication_token_matches_formula_across_x_url_forms() {
+        let id = "1888888888888888888";
+        let expected_scaled =
+            ((1888888888888888888.0_f64 / 1e15) * std::f64::consts::PI * 1_000_000.0).round()
+                as u64;
+        let expected = format!("{expected_scaled:x}");
+        assert_eq!(x_syndication_token(id), expected);
+        assert_eq!(x_syndication_token("not-a-number"), "0");
+
+        let router = MirrorRouter::default();
+        for url in [
+            format!("https://x.com/rustlang/status/{id}"),
+            format!("https://x.com/i/web/status/{id}"),
+            format!("https://twitter.com/i/status/{id}"),
+        ] {
+            let cands = router.resolve_candidates(&url);
+            let synd = cands
+                .iter()
+                .find(|c| c.id == "twitter_syndication")
+                .expect("twitter_syndication candidate");
+            assert_eq!(
+                synd.mirror_url,
+                format!("https://cdn.syndication.twimg.com/tweet-result?id={id}&lang=en&token={expected}"),
+                "for {url}"
+            );
+        }
     }
 }

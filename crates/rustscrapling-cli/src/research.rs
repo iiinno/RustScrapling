@@ -1085,6 +1085,185 @@ pub(crate) enum ResearchBackend {
     Direct(Box<Fetcher>),
 }
 
+fn discover_research_fetch_handlers() -> Option<Arc<rustscrapling_fetch::PluginRegistry>> {
+    let registry = rustscrapling_fetch::PluginRegistry::discover_default().ok()?;
+    if registry.plugins_with_capability("fetch_handler").is_empty() {
+        None
+    } else {
+        Some(Arc::new(registry))
+    }
+}
+
+fn push_html_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn handler_output_to_fetch_response(
+    plugin_id: &str,
+    output: rustscrapling_fetch::FetchHandlerOutput,
+    tier: FetchTier,
+) -> FetchResponse {
+    let mut html = String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\">");
+    if let Some(title) = output.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        html.push_str("<title>");
+        push_html_escaped(&mut html, title);
+        html.push_str("</title>");
+    }
+    html.push_str("</head><body><article>");
+    let mut paragraph_buf: Vec<&str> = Vec::new();
+    let flush_para = |html: &mut String, buf: &mut Vec<&str>| {
+        if !buf.is_empty() {
+            html.push_str("<p>");
+            push_html_escaped(html, &buf.join(" "));
+            html.push_str("</p>");
+            buf.clear();
+        }
+    };
+    for line in output.markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_para(&mut html, &mut paragraph_buf);
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                flush_para(&mut html, &mut paragraph_buf);
+                let heading = rest.trim().trim_end_matches('#').trim();
+                if !heading.is_empty() {
+                    html.push_str(&format!("<h{hashes}>"));
+                    push_html_escaped(&mut html, heading);
+                    html.push_str(&format!("</h{hashes}>"));
+                }
+                continue;
+            }
+        }
+        paragraph_buf.push(trimmed);
+    }
+    flush_para(&mut html, &mut paragraph_buf);
+    html.push_str("</article></body></html>");
+    FetchResponse::new(
+        output.status,
+        output.url,
+        vec![(
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        )],
+        html.into_bytes(),
+        tier,
+    )
+    .with_optional_protocol(Some(format!("handler:{plugin_id}")))
+}
+
+async fn invoke_research_fetch_handler(
+    registry: Arc<rustscrapling_fetch::PluginRegistry>,
+    plugin_id: String,
+    url: String,
+    tier: FetchTier,
+    timeout: std::time::Duration,
+) -> Result<FetchResponse, Skipped> {
+    let tier_name = match tier {
+        FetchTier::Auto => "auto",
+        FetchTier::Http => "http",
+        FetchTier::Browser => "browser",
+        FetchTier::Headed => "headed",
+    };
+    let url_bg = url.clone();
+    let plugin_id_bg = plugin_id.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let Some(plugin) = registry.find_plugin(&plugin_id_bg) else {
+            return Err(format!("fetch_handler plugin '{plugin_id_bg}' not found"));
+        };
+        let output = registry
+            .invoke_fetch_handler(plugin, &url_bg, tier_name, Some(timeout))
+            .map_err(|e| e.to_string())?;
+        Ok(handler_output_to_fetch_response(
+            &plugin_id_bg,
+            output,
+            tier,
+        ))
+    })
+    .await
+    .map_err(|e| skipped(&url, "plugin", format!("fetch_handler join error: {e}")))?;
+    joined.map_err(|msg| skipped(&url, "plugin", msg))
+}
+
+async fn fetch_direct_with_handlers(
+    fetcher: &Fetcher,
+    url: &str,
+    tier: FetchTier,
+    timeout: std::time::Duration,
+    plugins: Option<Arc<rustscrapling_fetch::PluginRegistry>>,
+) -> Result<FetchResponse, Skipped> {
+    if let Some(registry) = plugins {
+        match registry.match_fetch_handler(url) {
+            Err(err) => return Err(skipped(url, "plugin", err.to_string())),
+            Ok(Some(plugin)) => {
+                let plugin_id = plugin.id.clone();
+                let when = plugin.effective_when();
+                match when {
+                    rustscrapling_fetch::FetchHandlerWhen::Always => {
+                        return invoke_research_fetch_handler(
+                            registry,
+                            plugin_id,
+                            url.to_owned(),
+                            tier,
+                            timeout,
+                        )
+                        .await;
+                    }
+                    rustscrapling_fetch::FetchHandlerWhen::Prefer => {
+                        if let Ok(resp) = invoke_research_fetch_handler(
+                            Arc::clone(&registry),
+                            plugin_id,
+                            url.to_owned(),
+                            tier,
+                            timeout,
+                        )
+                        .await
+                        {
+                            return Ok(resp);
+                        }
+                        return fetcher
+                            .fetch(HttpRequest::get(url.to_owned()), tier)
+                            .await
+                            .map_err(|e| skipped(url, e.kind.as_str(), e.message));
+                    }
+                    rustscrapling_fetch::FetchHandlerWhen::Fallback => {
+                        return match fetcher.fetch(HttpRequest::get(url.to_owned()), tier).await {
+                            Ok(resp) => Ok(resp),
+                            Err(_) => {
+                                invoke_research_fetch_handler(
+                                    registry,
+                                    plugin_id,
+                                    url.to_owned(),
+                                    tier,
+                                    timeout,
+                                )
+                                .await
+                            }
+                        };
+                    }
+                }
+            }
+            Ok(None) => {}
+        }
+    }
+    fetcher
+        .fetch(HttpRequest::get(url.to_owned()), tier)
+        .await
+        .map_err(|e| skipped(url, e.kind.as_str(), e.message))
+}
+
 pub(crate) async fn fetch_one(
     backend: &ResearchBackend,
     url: String,
@@ -1129,10 +1308,16 @@ pub(crate) async fn fetch_one(
             )
             .with_optional_protocol(result.protocol)
         }
-        ResearchBackend::Direct(fetcher) => fetcher
-            .fetch(HttpRequest::get(url.clone()), tier)
-            .await
-            .map_err(|e| skipped(&url, e.kind.as_str(), e.message))?,
+        ResearchBackend::Direct(fetcher) => {
+            fetch_direct_with_handlers(
+                fetcher,
+                &url,
+                tier,
+                timeout,
+                discover_research_fetch_handlers(),
+            )
+            .await?
+        }
     };
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2932,5 +3117,72 @@ mod tests {
         apply_research_preset(&mut multilang.args);
         assert_eq!(multilang.args.language, None);
         assert_eq!(multilang.args.filters.langs, vec!["ja", "en"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_research_fetch_dispatches_matching_fetch_handler() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustscrapling-research-handler-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("handler.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"contract_version\":1,\"ok\":true,\"data\":{\"status\":200,\"url\":\"https://research.example/doc\",\"title\":\"Research Doc\",\"markdown\":\"# Research Heading\\\\n\\\\nKey finding from handler plugin.\"}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = format!(
+            r#"{{"contract_version":1,"id":"research-test-handler","kind":"provider","version":"0.1.0","entry":"{}","capabilities":["fetch_handler"],"domain_patterns":["research.example"],"when":"always","enabled":true,"timeout_ms":5000}}"#,
+            script.display()
+        );
+        std::fs::write(dir.join("handler.plugin.json"), manifest).unwrap();
+
+        let registry = Arc::new(
+            rustscrapling_fetch::PluginRegistry::load_from_dir(&dir).expect("load plugin"),
+        );
+        let http = HttpClient::new(HttpOptions {
+            direct: true,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let fetcher = Fetcher::new(http, FetchOptions::default());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resp = rt
+            .block_on(fetch_direct_with_handlers(
+                &fetcher,
+                "https://research.example/doc",
+                FetchTier::Auto,
+                std::time::Duration::from_secs(10),
+                Some(registry),
+            ))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "handler should fulfill research fetch: {}: {}",
+                    e.kind, e.message
+                )
+            });
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.protocol.as_deref(),
+            Some("handler:research-test-handler")
+        );
+        let html = String::from_utf8(resp.body).unwrap();
+        assert!(html.contains("<title>Research Doc</title>"));
+        assert!(html.contains("<h1>Research Heading</h1>"));
+        assert!(html.contains("Key finding from handler plugin."));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

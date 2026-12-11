@@ -62,74 +62,211 @@ struct HttpBackend {
     spec_delay: Duration,
     planned_pages: Option<usize>,
     notified_origins: Mutex<HashSet<String>>,
+    rate_limiter: rustscrapling_fetch::HostRateController,
+    plugins: Option<Arc<rustscrapling_fetch::PluginRegistry>>,
+}
+
+fn discover_fetch_handler_plugins() -> Option<Arc<rustscrapling_fetch::PluginRegistry>> {
+    let registry = rustscrapling_fetch::PluginRegistry::discover_default().ok()?;
+    if registry.plugins_with_capability("fetch_handler").is_empty() {
+        None
+    } else {
+        Some(Arc::new(registry))
+    }
+}
+
+async fn invoke_crawl_handler(
+    registry: Arc<rustscrapling_fetch::PluginRegistry>,
+    plugin_id: String,
+    url: String,
+) -> Result<FetchPage, String> {
+    tokio::task::spawn_blocking(move || {
+        let Some(plugin) = registry.find_plugin(&plugin_id) else {
+            return Err(format!("fetch_handler plugin '{plugin_id}' not found"));
+        };
+        let output = registry
+            .invoke_fetch_handler(plugin, &url, "crawl", None)
+            .map_err(|e| e.to_string())?;
+        Ok(FetchPage {
+            headers: Default::default(),
+            status: output.status,
+            url: output.url,
+            content_type: "text/markdown; charset=utf-8".to_owned(),
+            body: output.markdown,
+        })
+    })
+    .await
+    .map_err(|e| format!("fetch_handler join error: {e}"))?
+}
+
+impl HttpBackend {
+    async fn fetch_http(
+        &self,
+        url: &str,
+        parsed: Option<&Url>,
+        is_robots: bool,
+    ) -> Result<FetchPage, String> {
+        let host = parsed.and_then(|p| p.host_str());
+        let _permit = if !is_robots {
+            if let Some(h) = host {
+                let snap = self.rate_limiter.snapshot(h);
+                let budget = snap.interval.saturating_mul(2).max(Duration::from_secs(60));
+                let deadline = Instant::now() + budget;
+                Some(self.rate_limiter.acquire(h, deadline).await.map_err(|e| {
+                    format!(
+                        "rate_limited: crawl delay budget exceeded ({:?})",
+                        e.required_wait
+                    )
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let response = self
+            .client
+            .get(url)
+            .await
+            .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
+
+        if !is_robots {
+            if let Some(h) = host {
+                if response.status == 429 || response.status == 503 {
+                    let retry_after = rustscrapling_fetch::parse_retry_after(&response.headers);
+                    self.rate_limiter.record_rate_limited(h, retry_after);
+                } else if response.status < 400 {
+                    self.rate_limiter.record_success(h);
+                }
+            }
+        }
+
+        let content_type = response
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if let Some(warc) = &self.warc {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let rec = rustscrapling_extract::WarcRecord::new(
+                response.final_url.clone(),
+                now_ms,
+                response.status,
+                response.headers.clone(),
+                response.body.clone(),
+            );
+            // A page missing from the archive must not look archived.
+            warc.append(&rec)
+                .map_err(|e| format!("warc_write_failed: {e}"))?;
+        }
+        let body = rustscrapling_fetch::ContentInput::from(&response)
+            .decode_source()
+            .map_err(|error| format!("{}: {}", error.kind.as_str(), error.message))?;
+        if self.obey_robots && is_robots && (200..300).contains(&response.status) {
+            if let Some(parsed) = parsed {
+                let pacing = parse_robots_pacing(&body);
+                if let Some(h) = host {
+                    if !pacing.minimum_delay.is_zero() {
+                        self.rate_limiter.set_crawl_delay(h, pacing.minimum_delay);
+                    } else {
+                        self.rate_limiter
+                            .apply_robots_txt(h, &body, "rustscrapling");
+                    }
+                }
+                if !self.quiet {
+                    let origin = parsed.origin().ascii_serialization();
+                    let should_notify = self
+                        .notified_origins
+                        .lock()
+                        .map(|mut set| set.insert(origin.clone()))
+                        .unwrap_or(false);
+                    if should_notify && !pacing.minimum_delay.is_zero() {
+                        let applied_delay = pacing.minimum_delay.max(self.spec_delay);
+                        let line = format_robots_delay_notice(
+                            &origin,
+                            &pacing,
+                            applied_delay,
+                            self.planned_pages,
+                        );
+                        eprintln!("{line}");
+                        let _ = io::stderr().flush();
+                    }
+                }
+            }
+        }
+        Ok(FetchPage {
+            headers: Default::default(),
+            status: response.status,
+            url: response.final_url,
+            content_type,
+            body,
+        })
+    }
 }
 
 impl Fetcher for HttpBackend {
     fn fetch<'a>(&'a self, url: &'a str) -> FetchFuture<'a> {
         Box::pin(async move {
-            let response = self
-                .client
-                .get(url)
-                .await
-                .map_err(|e| format!("{}: {}", e.kind.as_str(), e.message))?;
-            let content_type = response
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            if let Some(warc) = &self.warc {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let rec = rustscrapling_extract::WarcRecord::new(
-                    response.final_url.clone(),
-                    now_ms,
-                    response.status,
-                    response.headers.clone(),
-                    response.body.clone(),
-                );
-                // A page missing from the archive must not look archived.
-                warc.append(&rec)
-                    .map_err(|e| format!("warc_write_failed: {e}"))?;
-            }
-            let body = rustscrapling_fetch::ContentInput::from(&response)
-                .decode_source()
-                .map_err(|error| format!("{}: {}", error.kind.as_str(), error.message))?;
-            if self.obey_robots && !self.quiet && (200..300).contains(&response.status) {
-                if let Ok(parsed) = Url::parse(url) {
-                    if parsed.path() == "/robots.txt" && parsed.query().is_none() {
-                        let origin = parsed.origin().ascii_serialization();
-                        let should_notify = self
-                            .notified_origins
-                            .lock()
-                            .map(|mut set| set.insert(origin.clone()))
-                            .unwrap_or(false);
-                        if should_notify {
-                            let pacing = parse_robots_pacing(&body);
-                            if !pacing.minimum_delay.is_zero() {
-                                let applied_delay = pacing.minimum_delay.max(self.spec_delay);
-                                let line = format_robots_delay_notice(
-                                    &origin,
-                                    &pacing,
-                                    applied_delay,
-                                    self.planned_pages,
-                                );
-                                eprintln!("{line}");
-                                let _ = io::stderr().flush();
+            let parsed = Url::parse(url).ok();
+            let is_robots = parsed
+                .as_ref()
+                .is_some_and(|p| p.path() == "/robots.txt" && p.query().is_none());
+
+            if !is_robots {
+                if let Some(registry) = &self.plugins {
+                    match registry.match_fetch_handler(url) {
+                        Err(err) => return Err(err.to_string()),
+                        Ok(Some(plugin)) => {
+                            let plugin_id = plugin.id.clone();
+                            let when = plugin.effective_when();
+                            match when {
+                                rustscrapling_fetch::FetchHandlerWhen::Always => {
+                                    return invoke_crawl_handler(
+                                        Arc::clone(registry),
+                                        plugin_id,
+                                        url.to_owned(),
+                                    )
+                                    .await;
+                                }
+                                rustscrapling_fetch::FetchHandlerWhen::Prefer => {
+                                    if let Ok(page) = invoke_crawl_handler(
+                                        Arc::clone(registry),
+                                        plugin_id,
+                                        url.to_owned(),
+                                    )
+                                    .await
+                                    {
+                                        return Ok(page);
+                                    }
+                                    return self.fetch_http(url, parsed.as_ref(), false).await;
+                                }
+                                rustscrapling_fetch::FetchHandlerWhen::Fallback => {
+                                    return match self.fetch_http(url, parsed.as_ref(), false).await
+                                    {
+                                        Ok(page) => Ok(page),
+                                        Err(_) => {
+                                            invoke_crawl_handler(
+                                                Arc::clone(registry),
+                                                plugin_id,
+                                                url.to_owned(),
+                                            )
+                                            .await
+                                        }
+                                    };
+                                }
                             }
                         }
+                        Ok(None) => {}
                     }
                 }
             }
-            Ok(FetchPage {
-                headers: Default::default(),
-                status: response.status,
-                url: response.final_url,
-                content_type,
-                body,
-            })
+
+            self.fetch_http(url, parsed.as_ref(), is_robots).await
         })
     }
 }
@@ -188,6 +325,12 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         None => None,
     };
     let planned_pages = planned_max_pages(&spec);
+    let rate_limiter =
+        rustscrapling_fetch::HostRateController::new(rustscrapling_fetch::AimdConfig {
+            max_concurrency: spec.concurrency.max(1),
+            base_interval: Duration::from_millis(spec.delay_ms),
+            ..rustscrapling_fetch::AimdConfig::default()
+        });
     let backend = Arc::new(HttpBackend {
         client,
         warc,
@@ -196,6 +339,8 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         spec_delay: Duration::from_millis(spec.delay_ms),
         planned_pages,
         notified_origins: Mutex::new(HashSet::new()),
+        rate_limiter,
+        plugins: discover_fetch_handler_plugins(),
     });
     let crawl_started = Instant::now();
     let mut fetched_pages = 0usize;
@@ -661,5 +806,121 @@ Request-rate: 2/1
         assert!(notice.contains("applied delay=0.5s"), "{notice}");
         assert!(notice.contains("max_pages=5"), "{notice}");
         assert!(notice.contains("eta~2s"), "{notice}");
+    }
+
+    #[test]
+    fn http_backend_wires_robots_crawl_delay_into_host_rate_controller() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "User-agent: *\nCrawl-delay: 0.35\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let rate_limiter = rustscrapling_fetch::HostRateController::new(
+            rustscrapling_fetch::AimdConfig::default(),
+        );
+        let backend = HttpBackend {
+            client,
+            warc: None,
+            obey_robots: true,
+            quiet: true,
+            spec_delay: Duration::ZERO,
+            planned_pages: None,
+            notified_origins: Mutex::new(HashSet::new()),
+            rate_limiter: rate_limiter.clone(),
+            plugins: None,
+        };
+
+        let url = format!("http://{addr}/robots.txt");
+        let page = rt.block_on(backend.fetch(&url)).expect("fetch robots.txt");
+        assert_eq!(page.status, 200);
+        let snap = rate_limiter.snapshot("127.0.0.1");
+        assert_eq!(snap.crawl_delay_floor, Duration::from_millis(350));
+        assert!(snap.interval >= Duration::from_millis(350));
+        let _ = server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_backend_dispatches_fetch_handler_for_pages_but_not_robots_txt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustscrapling-crawl-handler-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("handler.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"contract_version\":1,\"ok\":true,\"data\":{\"status\":200,\"url\":\"https://handler.example/article\",\"markdown\":\"# Handled Crawl Page\\\\n\\\\nBody text.\"}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = format!(
+            r#"{{"contract_version":1,"id":"crawl-test-handler","kind":"provider","version":"0.1.0","entry":"{}","capabilities":["fetch_handler"],"domain_patterns":["handler.example"],"when":"always","enabled":true,"timeout_ms":5000}}"#,
+            script.display()
+        );
+        std::fs::write(dir.join("handler.plugin.json"), manifest).unwrap();
+
+        let registry = Arc::new(
+            rustscrapling_fetch::PluginRegistry::load_from_dir(&dir).expect("load plugin"),
+        );
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let backend = HttpBackend {
+            client,
+            warc: None,
+            obey_robots: true,
+            quiet: true,
+            spec_delay: Duration::ZERO,
+            planned_pages: None,
+            notified_origins: Mutex::new(HashSet::new()),
+            rate_limiter: rustscrapling_fetch::HostRateController::new(
+                rustscrapling_fetch::AimdConfig::default(),
+            ),
+            plugins: Some(registry),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = rt
+            .block_on(backend.fetch("https://handler.example/article"))
+            .expect("handler should fulfill page fetch");
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type, "text/markdown; charset=utf-8");
+        assert!(page.body.contains("Handled Crawl Page"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
