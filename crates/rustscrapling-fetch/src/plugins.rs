@@ -49,18 +49,48 @@ pub enum PluginProtocol {
     Ndjson,
 }
 
+/// When a `fetch_handler` plugin runs relative to the normal fetch ladder (#314).
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchHandlerWhen {
+    /// Always delegate matching URLs to the handler; never fall back on failure.
+    Always,
+    /// Try the handler first; fall back to normal fetch on failure.
+    #[default]
+    Prefer,
+    /// Run normal fetch first; invoke the handler only when normal fetch fails.
+    Fallback,
+}
+
+impl FetchHandlerWhen {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Prefer => "prefer",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {
     #[serde(alias = "schema_version")]
     pub contract_version: u32,
     pub id: String,
     pub kind: PluginKind,
+    #[serde(default)]
     pub version: String,
     /// Command executed when invoking this plugin, split on whitespace (no
     /// shell, no quoting). It runs with the plugin root as working directory.
     pub entry: String,
     #[serde(default)]
     pub domain_patterns: Vec<String>,
+    /// Optional regex matched against the target URL for `fetch_handler` plugins (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_pattern: Option<String>,
+    /// Invocation policy for `fetch_handler` plugins (`always`, `prefer`, `fallback`) (#314).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<FetchHandlerWhen>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default = "default_true")]
@@ -76,6 +106,102 @@ pub struct PluginManifest {
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
 }
+
+impl PluginManifest {
+    /// Whether this manifest is an enabled `fetch_handler` plugin (#314).
+    pub fn is_fetch_handler(&self) -> bool {
+        self.enabled && self.capabilities.iter().any(|c| c == "fetch_handler")
+    }
+
+    /// Effective `when` policy for a `fetch_handler` plugin (defaults to `prefer`).
+    pub fn effective_when(&self) -> FetchHandlerWhen {
+        self.when.unwrap_or(FetchHandlerWhen::Prefer)
+    }
+}
+
+/// Structured document returned by a `fetch_handler` plugin (#314).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FetchHandlerOutput {
+    pub status: u16,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub markdown: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+/// Typed failure classification for `fetch_handler` plugin execution (#314).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchHandlerErrorKind {
+    InvalidPattern,
+    Spawn,
+    Timeout,
+    NonZeroExit,
+    OutputLimit,
+    InvalidJson,
+    HandlerFailed,
+    InvalidResponse,
+}
+
+impl FetchHandlerErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidPattern => "invalid_pattern",
+            Self::Spawn => "spawn",
+            Self::Timeout => "timeout",
+            Self::NonZeroExit => "non_zero_exit",
+            Self::OutputLimit => "output_limit",
+            Self::InvalidJson => "invalid_json",
+            Self::HandlerFailed => "handler_failed",
+            Self::InvalidResponse => "invalid_response",
+        }
+    }
+}
+
+/// Typed error returned when matching or executing a `fetch_handler` plugin (#314).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchHandlerError {
+    pub plugin_id: String,
+    pub kind: FetchHandlerErrorKind,
+    pub exit_code: Option<i32>,
+    pub message: String,
+}
+
+impl FetchHandlerError {
+    pub fn new(
+        plugin_id: impl Into<String>,
+        kind: FetchHandlerErrorKind,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            kind,
+            exit_code: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn with_exit_code(mut self, exit_code: Option<i32>) -> Self {
+        self.exit_code = exit_code;
+        self
+    }
+}
+
+impl std::fmt::Display for FetchHandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "fetch_handler '{}' ({}): {}",
+            self.plugin_id,
+            self.kind.as_str(),
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for FetchHandlerError {}
 
 fn default_true() -> bool {
     true
@@ -506,6 +632,86 @@ impl PluginRegistry {
             .collect()
     }
 
+    /// Find the first enabled `fetch_handler` plugin matching `target_url` (#314).
+    ///
+    /// Matching checks `domain_patterns` against the parsed URL host (via
+    /// [`domain_matches`]) and, when present, `url_pattern` as a regex against
+    /// `target_url`. A handler with neither `domain_patterns` nor `url_pattern`
+    /// is skipped so it cannot accidentally hijack unrelated URLs.
+    pub fn match_fetch_handler(
+        &self,
+        target_url: &str,
+    ) -> Result<Option<&PluginManifest>, FetchHandlerError> {
+        let Ok(parsed) = url::Url::parse(target_url) else {
+            return Ok(None);
+        };
+        let Some(host) = parsed.host_str() else {
+            return Ok(None);
+        };
+        for plugin in self.plugins.iter().filter(|p| p.is_fetch_handler()) {
+            if !plugin.domain_patterns.is_empty() {
+                if !plugin
+                    .domain_patterns
+                    .iter()
+                    .any(|pat| domain_matches(pat, host))
+                {
+                    continue;
+                }
+            } else if plugin.url_pattern.is_none() {
+                continue;
+            }
+            if let Some(raw_pattern) = &plugin.url_pattern {
+                let re = regex::Regex::new(raw_pattern).map_err(|e| {
+                    FetchHandlerError::new(
+                        &plugin.id,
+                        FetchHandlerErrorKind::InvalidPattern,
+                        format!("invalid url_pattern '{raw_pattern}': {e}"),
+                    )
+                })?;
+                if !re.is_match(target_url) {
+                    continue;
+                }
+            }
+            return Ok(Some(plugin));
+        }
+        Ok(None)
+    }
+
+    /// Invoke a `fetch_handler` plugin without a shell, enforcing timeout and
+    /// output-size limits, and returning a structured [`FetchHandlerOutput`]
+    /// or a typed [`FetchHandlerError`] (#314).
+    pub fn invoke_fetch_handler(
+        &self,
+        plugin: &PluginManifest,
+        target_url: &str,
+        tier: &str,
+        timeout_override: Option<Duration>,
+    ) -> Result<FetchHandlerOutput, FetchHandlerError> {
+        let request = PluginRequest::new(
+            "fetch",
+            serde_json::json!({
+                "url": target_url,
+                "tier": tier,
+            }),
+        );
+        let plugin_timeout = Duration::from_millis(plugin.timeout_ms.max(1));
+        let effective_timeout = match timeout_override {
+            Some(limit) if !limit.is_zero() => plugin_timeout.min(limit),
+            _ => plugin_timeout,
+        };
+        match plugin.protocol {
+            PluginProtocol::Ndjson => {
+                let resp = self
+                    .invoke_ndjson_with_timeout(plugin, &request, effective_timeout)
+                    .map_err(|msg| classify_worker_error(&plugin.id, msg))?;
+                parse_fetch_handler_plugin_response(&plugin.id, target_url, resp)
+            }
+            PluginProtocol::Oneshot => {
+                invoke_fetch_handler_oneshot(plugin, target_url, &request, effective_timeout)
+            }
+        }
+    }
+
     pub fn match_playbook(&self, domain: &str) -> Option<&PlaybookSpec> {
         let low = domain.to_ascii_lowercase();
         self.playbooks
@@ -614,10 +820,18 @@ impl PluginRegistry {
         plugin: &PluginManifest,
         request: &PluginRequest,
     ) -> Result<PluginResponse, String> {
+        self.invoke_ndjson_with_timeout(plugin, request, Duration::from_millis(plugin.timeout_ms))
+    }
+
+    fn invoke_ndjson_with_timeout(
+        &self,
+        plugin: &PluginManifest,
+        request: &PluginRequest,
+        timeout: Duration,
+    ) -> Result<PluginResponse, String> {
         let mut req_line = serde_json::to_string(request)
             .map_err(|e| format!("serializing plugin request: {e}"))?;
         req_line.push('\n');
-        let timeout = Duration::from_millis(plugin.timeout_ms);
         let slot = self.workers.slot(&plugin.id);
         let mut guard = slot
             .lock()
@@ -694,6 +908,197 @@ fn invoke_oneshot(
     let stdout = String::from_utf8_lossy(&output.stdout);
     serde_json::from_str::<PluginResponse>(&stdout)
         .map_err(|e| format!("invalid JSON response from plugin '{}': {e}", plugin.id))
+}
+
+fn invoke_fetch_handler_oneshot(
+    plugin: &PluginManifest,
+    target_url: &str,
+    request: &PluginRequest,
+    timeout: Duration,
+) -> Result<FetchHandlerOutput, FetchHandlerError> {
+    let mut cmd = build_plugin_command(plugin)
+        .map_err(|msg| FetchHandlerError::new(&plugin.id, FetchHandlerErrorKind::Spawn, msg))?;
+    let req_json = serde_json::to_string(request).map_err(|e| {
+        FetchHandlerError::new(
+            &plugin.id,
+            FetchHandlerErrorKind::Spawn,
+            format!("serializing plugin request: {e}"),
+        )
+    })?;
+    let mut child = cmd.spawn().map_err(|e| {
+        FetchHandlerError::new(
+            &plugin.id,
+            FetchHandlerErrorKind::Spawn,
+            format!("spawning plugin '{}' ({}): {e}", plugin.id, plugin.entry),
+        )
+    })?;
+    let output = run_bounded(&mut child, req_json.into_bytes(), timeout).map_err(|msg| {
+        let kind = if msg.contains("timed out") {
+            FetchHandlerErrorKind::Timeout
+        } else if msg.contains("output exceeded") {
+            FetchHandlerErrorKind::OutputLimit
+        } else {
+            FetchHandlerErrorKind::Spawn
+        };
+        FetchHandlerError::new(&plugin.id, kind, msg)
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_trimmed = stderr.trim();
+        let detail = if stderr_trimmed.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            let truncated: String = stderr_trimmed.chars().take(400).collect();
+            format!("exited with {}: {truncated}", output.status)
+        };
+        return Err(
+            FetchHandlerError::new(&plugin.id, FetchHandlerErrorKind::NonZeroExit, detail)
+                .with_exit_code(output.status.code()),
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let raw: Value = serde_json::from_str(&stdout).map_err(|e| {
+        FetchHandlerError::new(
+            &plugin.id,
+            FetchHandlerErrorKind::InvalidJson,
+            format!("invalid JSON response: {e}"),
+        )
+    })?;
+    parse_fetch_handler_value(&plugin.id, target_url, raw)
+}
+
+fn classify_worker_error(plugin_id: &str, msg: String) -> FetchHandlerError {
+    let kind = if msg.contains("timed out") {
+        FetchHandlerErrorKind::Timeout
+    } else if msg.contains("output exceeded") {
+        FetchHandlerErrorKind::OutputLimit
+    } else if msg.contains("invalid JSON") {
+        FetchHandlerErrorKind::InvalidJson
+    } else {
+        FetchHandlerErrorKind::Spawn
+    };
+    FetchHandlerError::new(plugin_id, kind, msg)
+}
+
+fn parse_fetch_handler_plugin_response(
+    plugin_id: &str,
+    target_url: &str,
+    resp: PluginResponse,
+) -> Result<FetchHandlerOutput, FetchHandlerError> {
+    if !resp.ok {
+        return Err(FetchHandlerError::new(
+            plugin_id,
+            FetchHandlerErrorKind::HandlerFailed,
+            resp.error
+                .unwrap_or_else(|| "fetch_handler returned ok=false".to_owned()),
+        ));
+    }
+    parse_fetch_handler_payload(plugin_id, target_url, &resp.data)
+}
+
+fn parse_fetch_handler_value(
+    plugin_id: &str,
+    target_url: &str,
+    raw: Value,
+) -> Result<FetchHandlerOutput, FetchHandlerError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(FetchHandlerError::new(
+            plugin_id,
+            FetchHandlerErrorKind::InvalidResponse,
+            "handler response must be a JSON object",
+        ));
+    };
+    if obj.get("ok").and_then(Value::as_bool).is_some() {
+        let resp: PluginResponse = serde_json::from_value(raw).map_err(|e| {
+            FetchHandlerError::new(
+                plugin_id,
+                FetchHandlerErrorKind::InvalidJson,
+                format!("invalid plugin envelope: {e}"),
+            )
+        })?;
+        return parse_fetch_handler_plugin_response(plugin_id, target_url, resp);
+    }
+    parse_fetch_handler_payload(plugin_id, target_url, &raw)
+}
+
+fn parse_fetch_handler_payload(
+    plugin_id: &str,
+    target_url: &str,
+    payload: &Value,
+) -> Result<FetchHandlerOutput, FetchHandlerError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(FetchHandlerError::new(
+            plugin_id,
+            FetchHandlerErrorKind::InvalidResponse,
+            "handler payload must be a JSON object",
+        ));
+    };
+    let status = match obj.get("status") {
+        None | Some(Value::Null) => 200u16,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| {
+                FetchHandlerError::new(
+                    plugin_id,
+                    FetchHandlerErrorKind::InvalidResponse,
+                    "handler 'status' must be an HTTP status code integer",
+                )
+            })?,
+    };
+    if !(200..300).contains(&status) {
+        return Err(FetchHandlerError::new(
+            plugin_id,
+            FetchHandlerErrorKind::HandlerFailed,
+            format!("handler returned non-2xx status {status}"),
+        ));
+    }
+    let markdown = obj
+        .get("markdown")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if markdown.trim().is_empty() {
+        return Err(FetchHandlerError::new(
+            plugin_id,
+            FetchHandlerErrorKind::InvalidResponse,
+            "handler response missing non-empty 'markdown' field",
+        ));
+    }
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(target_url)
+        .to_owned();
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut metadata = BTreeMap::new();
+    if let Some(meta_val) = obj.get("metadata") {
+        if let Some(meta_obj) = meta_val.as_object() {
+            for (k, v) in meta_obj {
+                metadata.insert(k.clone(), v.clone());
+            }
+        } else if !meta_val.is_null() {
+            return Err(FetchHandlerError::new(
+                plugin_id,
+                FetchHandlerErrorKind::InvalidResponse,
+                "handler 'metadata' must be a JSON object",
+            ));
+        }
+    }
+    Ok(FetchHandlerOutput {
+        status,
+        url,
+        title,
+        markdown,
+        metadata,
+    })
 }
 
 struct BoundedOutput {
@@ -1064,6 +1469,216 @@ mod tests {
         assert!(responses
             .iter()
             .all(|r| r.ok && r.data["pid"].as_u64() == Some(pid)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_handler_manifest_matches_domain_and_url_pattern_and_invokes() {
+        let dir = scratch("fetch-handler-ok");
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/yt.py"),
+            concat!(
+                "import sys, json\n",
+                "req = json.load(sys.stdin)\n",
+                "url = req['payload']['url']\n",
+                "print(json.dumps({\n",
+                "    'contract_version': 1,\n",
+                "    'ok': True,\n",
+                "    'data': {\n",
+                "        'status': 200,\n",
+                "        'url': url,\n",
+                "        'title': 'Demo Video',\n",
+                "        'markdown': '# Demo Video\\n\\nFirst transcript paragraph.\\n\\nSecond paragraph about Rust.',\n",
+                "        'metadata': {'author': 'Channel A', 'published_at': '2026-12-01'}\n",
+                "    }\n",
+                "}))\n",
+            ),
+        )
+        .unwrap();
+        // Exact Issue #314 manifest shape (note: omits optional "version" field).
+        std::fs::write(
+            dir.join("providers/yt.plugin.json"),
+            r#"{
+                "contract_version": 1,
+                "id": "youtube-transcript",
+                "kind": "provider",
+                "entry": "python3 providers/yt.py",
+                "capabilities": ["fetch_handler"],
+                "domain_patterns": ["*.youtube.com", "youtu.be"],
+                "url_pattern": "/watch|/shorts/|youtu\\.be/",
+                "when": "prefer",
+                "timeout_ms": 10000
+            }"#,
+        )
+        .unwrap();
+
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let matched = reg
+            .match_fetch_handler("https://www.youtube.com/watch?v=abc123")
+            .unwrap()
+            .expect("should match youtube watch url");
+        assert_eq!(matched.id, "youtube-transcript");
+        assert_eq!(matched.effective_when(), FetchHandlerWhen::Prefer);
+
+        // Domain matches, but url_pattern does not match channel page.
+        assert!(reg
+            .match_fetch_handler("https://www.youtube.com/@somechannel")
+            .unwrap()
+            .is_none());
+        // Unrelated domain does not match.
+        assert!(reg
+            .match_fetch_handler("https://example.com/watch?v=abc123")
+            .unwrap()
+            .is_none());
+
+        let out = reg
+            .invoke_fetch_handler(
+                matched,
+                "https://www.youtube.com/watch?v=abc123",
+                "auto",
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.title.as_deref(), Some("Demo Video"));
+        assert!(out.markdown.contains("Second paragraph about Rust."));
+        assert_eq!(
+            out.metadata.get("author").and_then(Value::as_str),
+            Some("Channel A")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_handler_accepts_flat_json_and_reports_typed_errors() {
+        let dir = scratch("fetch-handler-errors");
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/flat.py"),
+            concat!(
+                "import sys, json\n",
+                "req = json.load(sys.stdin)\n",
+                "url = req['payload']['url']\n",
+                "if 'exit42' in url:\n",
+                "    sys.stderr.write('boom on stderr\\n')\n",
+                "    sys.exit(42)\n",
+                "if 'badjson' in url:\n",
+                "    print('not-json')\n",
+                "    sys.exit(0)\n",
+                "if 'failok' in url:\n",
+                "    print(json.dumps({'contract_version': 1, 'ok': False, 'error': 'auth expired'}))\n",
+                "    sys.exit(0)\n",
+                "if 'empty' in url:\n",
+                "    print(json.dumps({'status': 200, 'url': url, 'markdown': '   '}))\n",
+                "    sys.exit(0)\n",
+                "print(json.dumps({'status': 200, 'url': url, 'title': 'Flat Title', 'markdown': '# Flat Title\\n\\nBody text.'}))\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("providers/flat.plugin.json"),
+            r#"{
+                "contract_version": 1,
+                "id": "flat-handler",
+                "kind": "provider",
+                "entry": "python3 providers/flat.py",
+                "capabilities": ["fetch_handler"],
+                "domain_patterns": ["example.test"],
+                "when": "always",
+                "timeout_ms": 5000
+            }"#,
+        )
+        .unwrap();
+
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let plugin = reg
+            .match_fetch_handler("https://example.test/ok")
+            .unwrap()
+            .unwrap();
+        assert_eq!(plugin.effective_when(), FetchHandlerWhen::Always);
+
+        let ok = reg
+            .invoke_fetch_handler(plugin, "https://example.test/ok", "auto", None)
+            .unwrap();
+        assert_eq!(ok.title.as_deref(), Some("Flat Title"));
+        assert!(ok.markdown.contains("Body text."));
+
+        let err = reg
+            .invoke_fetch_handler(plugin, "https://example.test/exit42", "auto", None)
+            .unwrap_err();
+        assert_eq!(err.kind, FetchHandlerErrorKind::NonZeroExit);
+        assert_eq!(err.exit_code, Some(42));
+        assert!(err.message.contains("boom on stderr"), "{}", err.message);
+
+        let err = reg
+            .invoke_fetch_handler(plugin, "https://example.test/badjson", "auto", None)
+            .unwrap_err();
+        assert_eq!(err.kind, FetchHandlerErrorKind::InvalidJson);
+
+        let err = reg
+            .invoke_fetch_handler(plugin, "https://example.test/failok", "auto", None)
+            .unwrap_err();
+        assert_eq!(err.kind, FetchHandlerErrorKind::HandlerFailed);
+        assert!(err.message.contains("auth expired"), "{}", err.message);
+
+        let err = reg
+            .invoke_fetch_handler(plugin, "https://example.test/empty", "auto", None)
+            .unwrap_err();
+        assert_eq!(err.kind, FetchHandlerErrorKind::InvalidResponse);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_handler_enforces_timeout_and_invalid_pattern() {
+        let dir = scratch("fetch-handler-timeout");
+        std::fs::write(
+            dir.join("slow.plugin.json"),
+            r#"{
+                "contract_version": 1,
+                "id": "slow-handler",
+                "kind": "provider",
+                "entry": "sleep 30",
+                "capabilities": ["fetch_handler"],
+                "domain_patterns": ["slow.test"],
+                "when": "always",
+                "timeout_ms": 150
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("badre.plugin.json"),
+            r#"{
+                "contract_version": 1,
+                "id": "badre-handler",
+                "kind": "provider",
+                "entry": "true",
+                "capabilities": ["fetch_handler"],
+                "domain_patterns": ["badre.test"],
+                "url_pattern": "[unclosed",
+                "when": "fallback"
+            }"#,
+        )
+        .unwrap();
+
+        let reg = PluginRegistry::load_from_dir(&dir).unwrap();
+        let slow = reg
+            .match_fetch_handler("https://slow.test/page")
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let err = reg
+            .invoke_fetch_handler(slow, "https://slow.test/page", "auto", None)
+            .unwrap_err();
+        assert_eq!(err.kind, FetchHandlerErrorKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let bad_re_err = reg
+            .match_fetch_handler("https://badre.test/page")
+            .unwrap_err();
+        assert_eq!(bad_re_err.kind, FetchHandlerErrorKind::InvalidPattern);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

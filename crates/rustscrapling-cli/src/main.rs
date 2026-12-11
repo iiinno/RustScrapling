@@ -13,6 +13,7 @@ mod daemon;
 mod dossier;
 mod error_meta;
 mod extract;
+mod fetch_handler;
 mod install;
 mod limitbreak;
 mod logging;
