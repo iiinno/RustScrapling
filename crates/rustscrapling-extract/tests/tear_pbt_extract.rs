@@ -9,8 +9,8 @@
 //!    counts (#289 invariant).
 
 use rustscrapling_extract::{
-    extract, extract_outline, extract_tables_from_html, parse_markdown_sections, select_sections,
-    ExtractOptions, TableKind,
+    extract, extract_outline, extract_tables_from_html, filter_markdown_by_query,
+    parse_markdown_sections, rank_paragraphs, select_sections, ExtractOptions, TableKind,
 };
 use tear_pbt::gen::{self, Charset, Gen};
 
@@ -471,6 +471,81 @@ fn tear_pbt_irregular_colspan_rowspan_tables_never_panic_and_stay_rectangular() 
                     "every normalized row must have uniform width matching headers"
                 );
             }
+        }
+    })
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn tear_pbt_rank_paragraphs_repeated_running_headers_never_outrank_substantive_prose() {
+    let spec_gen = gen::tuple((
+        gen::usize_range(3..=20),
+        gen::usize_range(0..=10),
+        gen::constant_from([
+            "2023",
+            "健康づくりのための睡眠ガイド2023",
+            "Sleep Guide 2023",
+            "厚生労働省",
+        ])
+        .map(str::to_owned),
+    ));
+
+    tear_pbt::property(spec_gen, |_cx, (repeat_count, insert_pos, header)| {
+        let mut docs: Vec<String> = vec![header.clone(); repeat_count];
+        let pos = insert_pos.min(docs.len());
+        let prose = format!(
+            "{header} recommends adults get at least 6 hours of sleep and limit time in bed for older adults to under 8 hours for better health."
+        );
+        docs.insert(pos, prose.clone());
+
+        let ranked1 = rank_paragraphs(&docs, &format!("{header} adults sleep 6 hours"));
+        let ranked2 = rank_paragraphs(&docs, &format!("{header} adults sleep 6 hours"));
+
+        assert_eq!(ranked1, ranked2, "BM25 ranking must be deterministic");
+        assert_eq!(
+            ranked1.len(),
+            docs.len(),
+            "rank_paragraphs must preserve paragraph count without dropping items"
+        );
+        assert_eq!(
+            ranked1[0].index, pos,
+            "substantive prose must outrank repeated running header '{header}' ({repeat_count}x)"
+        );
+        assert_eq!(ranked1[0].text, prose);
+    })
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn tear_pbt_query_filter_downweights_key_references_and_japanese_bibliography() {
+    let heading_gen = gen::constant_from([
+        "## Key References",
+        "## Selected References",
+        "## Additional References",
+        "## 参考文献",
+        "## 引用文献",
+    ]);
+
+    tear_pbt::property(heading_gen, |_cx, bib_heading| {
+        let md = format!(
+            "# Melatonin Overview\n\n\
+             ## How Melatonin Works\n\n\
+             Melatonin is a hormone that regulates the circadian rhythm and sleep-wake cycle in humans when darkness occurs.\n\n\
+             {bib_heading}\n\n\
+             Smith J et al. Melatonin circadian rhythm regulation and sleep outcomes. Sleep Med. June 12, 2023.\n"
+        );
+        let filtered = filter_markdown_by_query(&md, "melatonin circadian rhythm sleep");
+        let main_pos = filtered
+            .markdown
+            .find("How Melatonin Works")
+            .expect("main explanatory prose section must be selected");
+        if let Some(bib_pos) = filtered.markdown.find(bib_heading) {
+            assert!(
+                main_pos < bib_pos,
+                "main prose must precede boilerplate bibliography heading '{bib_heading}'"
+            );
         }
     })
     .failure_dir("none")
