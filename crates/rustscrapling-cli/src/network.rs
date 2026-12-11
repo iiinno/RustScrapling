@@ -587,6 +587,9 @@ fn execute_request(
         ));
     }
     let fingerprint = resolve_fingerprint(options);
+    if method == "GET" && crate::sources_media::is_youtube_target(target) {
+        return fetch_youtube_media_fast_path(target, options);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -767,6 +770,9 @@ fn execute_request(
                 ))
             })
     })?;
+    if method == "GET" && crate::sources_media::is_media_http_response(&response) {
+        return upgrade_media_http_response(&response, options);
+    }
     let decoded = validate_and_extract(
         ContentInput::from(&response).with_method(method),
         options.query.as_deref(),
@@ -867,6 +873,11 @@ fn execute_tier(
     // fails before any browser starts.
     let init_script = browser_init_script(options)?;
     let fingerprint = resolve_fingerprint(options);
+    if matches!(tier, FetchTier::Auto | FetchTier::Http)
+        && crate::sources_media::is_youtube_target(target)
+    {
+        return fetch_youtube_media_fast_path(target, options);
+    }
     let explicit_timezone = options.timezone.is_some();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1047,6 +1058,11 @@ fn execute_tier(
         ip_family: None,
         ip_family_failed_over: false,
     };
+    if matches!(tier, FetchTier::Auto | FetchTier::Http)
+        && crate::sources_media::is_media_http_response(&proxy)
+    {
+        return upgrade_media_http_response(&proxy, options);
+    }
     let mut document = response_document(
         &proxy,
         &decoded.source,
@@ -1540,7 +1556,7 @@ fn inject_extracted_tables(
     Ok(())
 }
 
-fn emit_output(
+pub(crate) fn emit_output(
     mut document: Value,
     options: &RequestOptions,
     extracted: Option<&ExtractedPage>,
@@ -1764,6 +1780,103 @@ fn truncate_json_array(document: &mut Value, key: &str, limit: usize) {
             .count();
         items.truncate(keep);
     }
+}
+
+fn fetch_youtube_media_fast_path(
+    target: &str,
+    options: &RequestOptions,
+) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+    let client = HttpClient::new(transport_options(options)).map_err(|err| {
+        error(
+            err.kind.as_str(),
+            &err.message,
+            "Check network/proxy/TLS settings",
+        )
+    })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| error("transport", &e.to_string(), "Check Tokio runtime"))?;
+    let langs: Vec<String> = options
+        .accept_language
+        .as_deref()
+        .unwrap_or_default()
+        .split([',', ';'])
+        .map(|p| p.split('=').next().unwrap_or(p).trim())
+        .filter(|s| !s.is_empty() && *s != "*")
+        .map(str::to_owned)
+        .collect();
+    let (doc, page) = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(options.timeout),
+                crate::sources_media::fetch_youtube_document(
+                    &client,
+                    target,
+                    &langs,
+                    false,
+                    None,
+                    options.query.as_deref(),
+                ),
+            )
+            .await
+        })
+        .map_err(|_| over_budget(options))??;
+    let decoded = DecodedContent {
+        source: page.markdown.clone(),
+        extracted: Some(page),
+        binary: None,
+        warnings: Vec::new(),
+    };
+    Ok((doc, decoded, Vec::new()))
+}
+
+fn upgrade_media_http_response(
+    response: &rustscrapling_http::HttpResponse,
+    options: &RequestOptions,
+) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+    let client = HttpClient::new(transport_options(options)).map_err(|err| {
+        error(
+            err.kind.as_str(),
+            &err.message,
+            "Check network/proxy/TLS settings",
+        )
+    })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| error("transport", &e.to_string(), "Check Tokio runtime"))?;
+    let langs: Vec<String> = options
+        .accept_language
+        .as_deref()
+        .unwrap_or_default()
+        .split([',', ';'])
+        .map(|p| p.split('=').next().unwrap_or(p).trim())
+        .filter(|s| !s.is_empty() && *s != "*")
+        .map(str::to_owned)
+        .collect();
+    let (doc, page) = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(options.timeout),
+                crate::sources_media::extract_media_from_response(
+                    &client,
+                    response,
+                    None,
+                    &langs,
+                    options.query.as_deref(),
+                ),
+            )
+            .await
+        })
+        .map_err(|_| over_budget(options))??;
+    let decoded = DecodedContent {
+        source: page.markdown.clone(),
+        extracted: Some(page),
+        binary: None,
+        warnings: Vec::new(),
+    };
+    Ok((doc, decoded, response.body.clone()))
 }
 
 #[cfg(test)]

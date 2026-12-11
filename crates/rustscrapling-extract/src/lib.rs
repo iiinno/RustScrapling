@@ -9,6 +9,7 @@ pub mod binary;
 pub mod compat;
 pub mod dual_path;
 mod markdownify;
+pub mod media;
 mod metadata;
 pub mod outline;
 pub mod pdf;
