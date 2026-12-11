@@ -97,7 +97,7 @@ pub use frameset::{
 pub use handoff::{HandoffCookie, SessionHandoff};
 pub use har_adapter::{
     compile_har, execute_adapter, is_noise_url, is_sensitive_header_name, is_sensitive_query_param,
-    map_item, parse_link_header_rel, render_items_markdown, resolve_dot_path,
+    map_item, parse_link_header_rel, render_items_html, render_items_markdown, resolve_dot_path,
     validate_response_schema, AdapterAuthRef, AdapterBroken, AdapterItem, AdapterRunOptions,
     AdapterRunResult, AdapterStore, CompiledHarAdapter, DriftDetail, DriftKind, ExtractedSecrets,
     FieldMapping, HarCompileOptions, HarCompileStats, JsonValueType, PaginationStrategy,
@@ -207,6 +207,8 @@ pub struct Fetcher {
     mirror_router: Option<Arc<MirrorRouter>>,
     /// Opt-in Auto-API Distiller store for Ladder Rung 0 promotion (#287). `None` by default.
     distill_store: Option<Arc<DistillStore>>,
+    /// Opt-in HAR-to-API compiled adapter store (#309). `None` by default.
+    adapter_store: Option<Arc<AdapterStore>>,
 }
 impl Fetcher {
     pub fn new(http: HttpClient, options: FetchOptions) -> Self {
@@ -233,6 +235,7 @@ impl Fetcher {
             auth: None,
             mirror_router,
             distill_store: None,
+            adapter_store: None,
         }
     }
     pub fn rate_limiter(&self) -> &HostRateController {
@@ -293,6 +296,15 @@ impl Fetcher {
     }
     pub fn distill_store(&self) -> Option<&Arc<DistillStore>> {
         self.distill_store.as_ref()
+    }
+    /// Attach a HAR-to-API [`AdapterStore`] to enable API-layer site adapter
+    /// execution ahead of HTTP/browser tiers with learning stats & fallback (#309).
+    pub fn with_adapter_store(mut self, store: Arc<AdapterStore>) -> Self {
+        self.adapter_store = Some(store);
+        self
+    }
+    pub fn adapter_store(&self) -> Option<&Arc<AdapterStore>> {
+        self.adapter_store.as_ref()
     }
     /// Attach an explicit resolved geo-locale fingerprint profile (#137).
     pub fn with_fingerprint(mut self, profile: FingerprintProfile) -> Self {

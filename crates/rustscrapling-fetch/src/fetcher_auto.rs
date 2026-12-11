@@ -3,6 +3,7 @@
 //! split out of `lib.rs` (#187).
 
 use crate::escalate::*;
+use crate::learning::{BanditArm, BlockKind};
 use crate::*;
 
 impl Fetcher {
@@ -40,6 +41,15 @@ impl Fetcher {
         // backing JSON API over pure HTTP/2 before touching Rung 1/2, falling
         // back to the normal ladder on auth failure, schema drift, or empty data.
         if let Some(mut resp) = self.try_distilled_rung0(&request).await {
+            if resp.fingerprint.is_none() {
+                resp.fingerprint = Some(fingerprint.metadata());
+            }
+            return Ok(resp);
+        }
+        // HAR-to-API Adapter layer (#309). Executes a learned declarative site
+        // adapter above HTTP/browser tiers, recording outcomes in learning stats
+        // and falling back automatically on schema drift, auth error, or failure.
+        if let Some(mut resp) = self.try_har_adapter(&request).await {
             if resp.fingerprint.is_none() {
                 resp.fingerprint = Some(fingerprint.metadata());
             }
@@ -158,6 +168,12 @@ impl Fetcher {
             }
         }
         if let Some(mut resp) = self.try_distilled_rung0(&request).await {
+            if resp.fingerprint.is_none() {
+                resp.fingerprint = Some(fingerprint.metadata());
+            }
+            return Ok(resp);
+        }
+        if let Some(mut resp) = self.try_har_adapter(&request).await {
             if resp.fingerprint.is_none() {
                 resp.fingerprint = Some(fingerprint.metadata());
             }
@@ -969,6 +985,113 @@ impl Fetcher {
             }
             Err(_) => {
                 let _ = store.record_failure(&playbook.id, "distilled Rung 0 timed out");
+                None
+            }
+        }
+    }
+
+    /// API Layer: Attempt to serve the request using a compiled HAR-to-API
+    /// [`SiteAdapter`] above the HTTP/browser ladder (#309).
+    ///
+    /// Records success and failure outcomes into domain learning stats, and
+    /// returns `None` on schema drift, auth rejection, empty payload, or timeout
+    /// so `auto` falls back automatically to the existing HTTP/browser tiers.
+    async fn try_har_adapter(&self, request: &HttpRequest) -> Option<FetchResponse> {
+        if request.method != "GET" || request.body.is_some() {
+            return None;
+        }
+        let store = self.adapter_store.as_ref()?;
+        let (adapter, _) = store.find_for_url(&request.url).ok()??;
+        let started = Instant::now();
+        let budget = self.overall_budget();
+        let opts = crate::har_adapter::AdapterRunOptions {
+            target_url: None,
+            max_pages: 1,
+            extra_headers: request
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        match tokio::time::timeout(
+            budget,
+            crate::har_adapter::execute_adapter(&self.http, &adapter, &opts),
+        )
+        .await
+        {
+            Ok(Ok(result)) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let html = crate::har_adapter::render_items_html(&adapter, &result.items);
+                let text_chars = result.markdown.chars().count() as u64;
+                self.record_request_outcome(
+                    &request.url,
+                    FetchTier::Http,
+                    BanditArm::Http,
+                    true,
+                    elapsed_ms,
+                    text_chars,
+                    BlockKind::None,
+                )
+                .await;
+                let mut fetch_response = FetchResponse::new(
+                    200,
+                    request.url.clone(),
+                    vec![(
+                        "content-type".to_owned(),
+                        "text/html; charset=utf-8".to_owned(),
+                    )],
+                    html.into_bytes(),
+                    FetchTier::Http,
+                );
+                fetch_response.protocol = Some("HTTP (har_adapter)".to_owned());
+                fetch_response.source = Some(ResponseSource {
+                    url: result.final_url,
+                    via: "har_adapter".to_owned(),
+                    alternate_id: Some(adapter.id),
+                });
+                Some(fetch_response)
+            }
+            Ok(Err(broken)) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let block_kind = if broken
+                    .drifts
+                    .iter()
+                    .any(|d| d.kind == crate::har_adapter::DriftKind::HttpAuthError)
+                {
+                    BlockKind::HttpRefusal
+                } else if broken
+                    .drifts
+                    .iter()
+                    .any(|d| d.kind == crate::har_adapter::DriftKind::TransportError)
+                {
+                    BlockKind::Transport
+                } else {
+                    BlockKind::ThinContent
+                };
+                self.record_request_outcome(
+                    &request.url,
+                    FetchTier::Http,
+                    BanditArm::Http,
+                    false,
+                    elapsed_ms,
+                    0,
+                    block_kind,
+                )
+                .await;
+                None
+            }
+            Err(_) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                self.record_request_outcome(
+                    &request.url,
+                    FetchTier::Http,
+                    BanditArm::Http,
+                    false,
+                    elapsed_ms,
+                    0,
+                    BlockKind::Timeout,
+                )
+                .await;
                 None
             }
         }

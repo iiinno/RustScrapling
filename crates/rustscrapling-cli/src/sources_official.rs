@@ -2218,6 +2218,8 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
         vault_path: None,
         no_distill: false,
         distill_dir: None,
+        no_adapter: false,
+        adapter_dir: None,
         use_brain: false,
         brain_dir: None,
         brain_ttl: None,

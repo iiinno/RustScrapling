@@ -1732,6 +1732,70 @@ pub fn render_items_markdown(adapter: &SiteAdapter, items: &[AdapterItem]) -> St
     out.trim_end().to_owned() + "\n"
 }
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Render mapped adapter items into semantic HTML suitable for downstream
+/// `FetchResponse` extraction pipelines (`rscr auto`, `--md`, `--query`, etc.).
+pub fn render_items_html(adapter: &SiteAdapter, items: &[AdapterItem]) -> String {
+    let mut out = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+    out.push_str(&escape_html(&adapter.id));
+    out.push_str("</title></head><body><main><h1>");
+    out.push_str(&escape_html(&adapter.id));
+    out.push_str("</h1>");
+    for item in items {
+        let heading = item
+            .title
+            .as_deref()
+            .or(item.id.as_deref())
+            .unwrap_or("Item");
+        out.push_str("<article><h2>");
+        if let Some(ref url) = item.url {
+            out.push_str(&format!(
+                "<a href=\"{}\">{}</a>",
+                escape_html(url),
+                escape_html(heading)
+            ));
+        } else {
+            out.push_str(&escape_html(heading));
+        }
+        out.push_str("</h2>");
+        let mut meta = Vec::new();
+        if let Some(ref author) = item.author {
+            meta.push(format!("Author: {}", escape_html(author)));
+        }
+        if let Some(ref date) = item.date {
+            meta.push(format!("Date: {}", escape_html(date)));
+        }
+        if !meta.is_empty() {
+            out.push_str(&format!("<p><em>{}</em></p>", meta.join(" &middot; ")));
+        }
+        if let Some(ref body) = item.body {
+            out.push_str(&format!("<p>{}</p>", escape_html(body)));
+        } else if !item.fields.is_empty() {
+            out.push_str("<ul>");
+            for (k, v) in &item.fields {
+                if let Some(s) = value_to_string(v) {
+                    out.push_str(&format!(
+                        "<li><strong>{}</strong>: {}</li>",
+                        escape_html(k),
+                        escape_html(&s)
+                    ));
+                }
+            }
+            out.push_str("</ul>");
+        }
+        out.push_str("</article>");
+    }
+    out.push_str("</main></body></html>");
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Live HTTP execution with pagination
 // ---------------------------------------------------------------------------
@@ -1965,6 +2029,10 @@ pub struct AdapterStore {
 impl AdapterStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
+    }
+
+    pub fn open_default() -> Self {
+        Self::new(Self::default_dir())
     }
 
     pub fn default_dir() -> PathBuf {
@@ -2324,5 +2392,168 @@ mod tests {
         assert!(drift_type
             .iter()
             .any(|d| d.kind == DriftKind::ItemFieldTypeMismatch && d.path.contains("title")));
+    }
+
+    #[tokio::test]
+    async fn fetcher_uses_har_adapter_records_learning_stats_and_falls_back_on_drift() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let break_api = Arc::new(AtomicBool::new(false));
+        let break_api_bg = Arc::clone(&break_api);
+
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ct, body) = if path.starts_with("/api/feed") {
+                    if break_api_bg.load(Ordering::Relaxed) {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({"broken_schema": [{"wrong": 123}]}).to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "items": [
+                                    {"id": "1", "title": "Rich API Title", "body": "Rich API body content from internal JSON endpoint."}
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        "<!doctype html><html><head><title>Page</title></head><body><main><article><h1>Fallback HTML Shell</h1><p>This is the fallback HTML page served after adapter drift detection.</p></article></main></body></html>".to_owned(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let har = json!({
+            "log": {
+                "version": "1.2",
+                "entries": [{
+                    "request": {
+                        "method": "GET",
+                        "url": format!("{base}/api/feed"),
+                        "headers": [{"name": "Accept", "value": "application/json"}]
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "content": {
+                            "mimeType": "application/json",
+                            "text": json!({
+                                "items": [
+                                    {"id": "1", "title": "Rich API Title", "body": "Rich API body content from internal JSON endpoint."}
+                                ]
+                            }).to_string()
+                        }
+                    }
+                }]
+            }
+        })
+        .to_string();
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rscr-har-fetcher-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(AdapterStore::new(&dir));
+        let compiled = compile_har(
+            &har,
+            &HarCompileOptions {
+                name: Some("local-feed".into()),
+                vault_profile: None,
+            },
+        )
+        .expect("compile HAR");
+        store.save_adapter(&compiled.adapter, false).expect("save");
+
+        let db_path = dir.join("learning.sqlite");
+        let client = HttpClient::new(rustscrapling_http::HttpOptions {
+            direct: true,
+            retries: 0,
+            ..Default::default()
+        })
+        .expect("http client");
+        let fetcher = crate::Fetcher::new(client, crate::FetchOptions::default())
+            .with_learning_db(&db_path)
+            .expect("learning db")
+            .with_adapter_store(Arc::clone(&store));
+
+        // 1. Adapter succeeds ahead of HTML layer and records learning success.
+        let page_url = format!("{base}/feed");
+        let resp1 = fetcher
+            .fetch(HttpRequest::get(page_url.clone()), crate::FetchTier::Auto)
+            .await
+            .expect("fetch via adapter");
+        assert_eq!(
+            resp1.source.as_ref().map(|s| s.via.as_str()),
+            Some("har_adapter")
+        );
+        let body1 = String::from_utf8_lossy(&resp1.body);
+        assert!(body1.contains("Rich API Title"));
+
+        let learning_ro = crate::LearningStore::open(&db_path).expect("open learning db");
+        let export_ok = learning_ro.load_all().expect("load_all");
+        let http_stats_ok = export_ok
+            .domains
+            .get("127.0.0.1")
+            .and_then(|t| t.get(&crate::FetchTier::Http))
+            .expect("domain http stats");
+        assert_eq!(http_stats_ok.successes, 1);
+        assert_eq!(http_stats_ok.failures, 0);
+
+        // 2. Adapter API drifts -> failure recorded in learning stats & automatic fallback to HTML layer.
+        break_api.store(true, Ordering::Relaxed);
+        let resp2 = fetcher
+            .fetch(HttpRequest::get(page_url.clone()), crate::FetchTier::Auto)
+            .await
+            .expect("fetch fallback after drift");
+        assert_ne!(
+            resp2.source.as_ref().map(|s| s.via.as_str()),
+            Some("har_adapter")
+        );
+        let body2 = String::from_utf8_lossy(&resp2.body);
+        assert!(body2.contains("Fallback HTML Shell"));
+
+        let export_fb = learning_ro.load_all().expect("load_all after fallback");
+        let http_stats_fb = export_fb
+            .domains
+            .get("127.0.0.1")
+            .and_then(|t| t.get(&crate::FetchTier::Http))
+            .expect("domain http stats after fallback");
+        assert!(http_stats_fb.failures >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

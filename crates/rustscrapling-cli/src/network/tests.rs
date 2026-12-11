@@ -90,6 +90,8 @@ fn transport_options_scales_read_timeout_with_flag() {
         vault_path: None,
         no_distill: false,
         distill_dir: None,
+        no_adapter: false,
+        adapter_dir: None,
         use_brain: false,
         brain_dir: None,
         brain_ttl: None,
