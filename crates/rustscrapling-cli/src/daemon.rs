@@ -61,6 +61,35 @@ pub(crate) fn state_file() -> PathBuf {
         .unwrap_or_else(|| DaemonConfig::default().state_file)
 }
 
+/// Discover a running local daemon that matches this process's network policy
+/// and LimitBreak configuration. Returns `Ok(None)` when no daemon is running
+/// or when policy/LimitBreak settings differ; authentication and state-file
+/// errors propagate so tampered credentials never silently fall back.
+pub(crate) async fn discover_compatible_client(
+    limitbreak: Option<&rustscrapling_fetch::LimitBreakRuntime>,
+) -> Result<Option<DaemonClient>, String> {
+    let state = state_file();
+    let Some(client) = DaemonClient::discover(&state)
+        .await
+        .map_err(|e| typed_error(&e))?
+    else {
+        return Ok(None);
+    };
+    let status = client.status().await.map_err(|e| typed_error(&e))?;
+    // A daemon started without RUSTSCRAPLING_PUBLIC_ONLY would fetch what
+    // this process must refuse; the request is fetched directly instead (D-042).
+    if crate::policy::public_only() && !status.public_only {
+        return Ok(None);
+    }
+    // Never silently mix a LimitBreak-enabled daemon with a disabled CLI call,
+    // or serve a different LimitBreak profile than the caller requested (D-060).
+    let expected_lb = crate::limitbreak::daemon_info(limitbreak);
+    if status.limitbreak != expected_lb {
+        return Ok(None);
+    }
+    Ok(Some(client))
+}
+
 pub(crate) fn typed_error(err: &DaemonError) -> String {
     // Backend error descriptions can contain URLs/credentials. Preserve the
     // typed kind and fixed hint, but never echo untrusted upstream text.

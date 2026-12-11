@@ -5,13 +5,16 @@
 //! from §4.1 provenance.
 
 use clap::{Args, ValueEnum};
+use rustscrapling_daemon::{
+    DaemonClient, FetchRequest as DaemonFetchRequest, FetchTier as DaemonTier,
+};
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::{Dom, NodeId};
 use rustscrapling_extract::{
     extract_with_provenance, sha256_digest, ProvenanceDocument, ProvenanceMeta, WarcRecord,
     WarcWriter,
 };
-use rustscrapling_fetch::{ContentInput, FetchOptions, FetchTier, Fetcher};
+use rustscrapling_fetch::{ContentInput, FetchOptions, FetchResponse, FetchTier, Fetcher};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use rustscrapling_select::css::css;
 use rustscrapling_select::Selection;
@@ -25,6 +28,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
+
+const DEFAULT_RESEARCH_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ResearchFormat {
@@ -154,10 +159,16 @@ pub struct ResearchArgs {
     #[arg(long)]
     pub direct: bool,
     /// Request timeout in seconds.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = DEFAULT_RESEARCH_TIMEOUT_SECS)]
     pub timeout: u64,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
+}
+
+/// Do not silently ignore transport options that the daemon cannot represent
+/// in its typed request (matching `network::daemon_compatible`).
+pub(crate) fn daemon_compatible(args: &ResearchArgs) -> bool {
+    !args.direct && args.timeout == DEFAULT_RESEARCH_TIMEOUT_SECS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -911,17 +922,51 @@ fn skipped(url: &str, kind: &str, message: impl Into<String>) -> Skipped {
     }
 }
 
+enum ResearchBackend {
+    Daemon(DaemonClient),
+    Direct(Box<Fetcher>),
+}
+
 async fn fetch_one(
-    fetcher: &Fetcher,
+    backend: &ResearchBackend,
     url: String,
     tier: FetchTier,
+    timeout: std::time::Duration,
     query: &str,
     warc: Option<&WarcWriter>,
 ) -> Result<(String, ProvenanceDocument), Skipped> {
-    let resp = fetcher
-        .fetch(HttpRequest::get(url.clone()), tier)
-        .await
-        .map_err(|e| skipped(&url, e.kind.as_str(), e.message))?;
+    let resp = match backend {
+        ResearchBackend::Daemon(client) => {
+            let mut req = DaemonFetchRequest::get(url.clone());
+            req.tier = match tier {
+                FetchTier::Auto => DaemonTier::Auto,
+                FetchTier::Http => DaemonTier::Http,
+                FetchTier::Browser => DaemonTier::Browser,
+                FetchTier::Headed => DaemonTier::Headed,
+            };
+            let result = tokio::time::timeout(timeout, client.fetch(req))
+                .await
+                .map_err(|_| skipped(&url, "timeout", "daemon fetch timed out"))?
+                .map_err(|e| skipped(&url, &e.kind, e.message))?;
+            FetchResponse::new(
+                result.status,
+                result.final_url,
+                result.headers,
+                result.body,
+                match result.tier {
+                    DaemonTier::Auto => FetchTier::Auto,
+                    DaemonTier::Http => FetchTier::Http,
+                    DaemonTier::Browser => FetchTier::Browser,
+                    DaemonTier::Headed => FetchTier::Headed,
+                },
+            )
+            .with_optional_protocol(result.protocol)
+        }
+        ResearchBackend::Direct(fetcher) => fetcher
+            .fetch(HttpRequest::get(url.clone()), tier)
+            .await
+            .map_err(|e| skipped(&url, e.kind.as_str(), e.message))?,
+    };
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1202,30 +1247,42 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             ResearchTier::Http => FetchTier::Http,
             ResearchTier::Auto => FetchTier::Auto,
         };
-        let mut fetcher = Fetcher::new(http, FetchOptions::default());
-        if let Some(runtime) = &lb {
-            fetcher = fetcher.with_limitbreak(Arc::clone(runtime));
-        }
-        // `auto` escalates to a browser exactly like `rustscrapling auto`:
-        // Obscura first, Chrome as fallback, whichever is installed.
-        let lane = match args.tier {
-            ResearchTier::Auto => crate::browser_adapter::BrowserLane::open(None, None, None, None, None),
-            ResearchTier::Http => None,
+        let daemon_client = if daemon_compatible(&args) {
+            crate::daemon::discover_compatible_client(lb.as_deref()).await?
+        } else {
+            None
         };
-        if let Some(lane) = &lane {
-            fetcher = fetcher.with_browser(lane.backend());
-        }
-        let fetcher = Arc::new(fetcher);
+        let (backend, lane) = if let Some(client) = daemon_client {
+            (Arc::new(ResearchBackend::Daemon(client)), None)
+        } else {
+            let mut fetcher = Fetcher::new(http, FetchOptions::default());
+            if let Some(runtime) = &lb {
+                fetcher = fetcher.with_limitbreak(Arc::clone(runtime));
+            }
+            // `auto` escalates to a browser exactly like `rustscrapling auto`:
+            // Obscura first, Chrome as fallback, whichever is installed.
+            let lane = match args.tier {
+                ResearchTier::Auto => {
+                    crate::browser_adapter::BrowserLane::open(None, None, None, None, None)
+                }
+                ResearchTier::Http => None,
+            };
+            if let Some(lane) = &lane {
+                fetcher = fetcher.with_browser(lane.backend());
+            }
+            (Arc::new(ResearchBackend::Direct(Box::new(fetcher))), lane)
+        };
         let warc = match &args.warc {
             Some(path) => Some(Arc::new(WarcWriter::create(path)?)),
             None => None,
         };
         let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
         let query = Arc::new(args.query.clone());
+        let timeout = std::time::Duration::from_secs(args.timeout);
 
         let mut join_set = JoinSet::new();
         for (order, url) in urls.into_iter().enumerate() {
-            let fetcher = Arc::clone(&fetcher);
+            let backend = Arc::clone(&backend);
             let sem = Arc::clone(&sem);
             let query = Arc::clone(&query);
             let warc = warc.clone();
@@ -1234,7 +1291,8 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                     .acquire()
                     .await
                     .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
-                let (digest, doc) = fetch_one(&fetcher, url, tier, &query, warc.as_deref()).await?;
+                let (digest, doc) =
+                    fetch_one(&backend, url, tier, timeout, &query, warc.as_deref()).await?;
                 Ok::<_, Skipped>(Fetched { order, digest, doc })
             });
         }
@@ -1788,5 +1846,29 @@ mod tests {
         assert!(msg.contains("ddg (blocked:"), "{msg}");
         assert!(msg.contains("mojeek (http_status: HTTP 503)"), "{msg}");
         assert!(msg.contains("bing (empty_results:"), "{msg}");
+    }
+
+    #[test]
+    fn daemon_compatible_respects_direct_and_timeout_overrides() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ResearchArgs,
+        }
+
+        let default_args = Wrapper::parse_from(["test", "rust query"]);
+        assert!(daemon_compatible(&default_args.args));
+
+        let direct_args = Wrapper::parse_from(["test", "rust query", "--direct"]);
+        assert!(!daemon_compatible(&direct_args.args));
+
+        let custom_timeout = Wrapper::parse_from(["test", "rust query", "--timeout", "10"]);
+        assert!(!daemon_compatible(&custom_timeout.args));
+
+        let default_timeout_explicit =
+            Wrapper::parse_from(["test", "rust query", "--timeout", "15"]);
+        assert!(daemon_compatible(&default_timeout_explicit.args));
     }
 }

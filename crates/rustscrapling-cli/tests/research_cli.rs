@@ -81,6 +81,16 @@ fn cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
         .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL")
         .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL")
         .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL");
+    if !envs
+        .iter()
+        .any(|(k, _)| *k == "RUSTSCRAPLING_DAEMON_STATE_FILE")
+    {
+        let isolated_state = std::env::temp_dir().join(format!(
+            "rustscrapling-research-no-daemon-{}.json",
+            std::process::id()
+        ));
+        cmd.env("RUSTSCRAPLING_DAEMON_STATE_FILE", isolated_state);
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -620,4 +630,392 @@ fn research_skips_truncated_login_wall_and_exits_5_when_all_walled() {
         stderr_m.contains("\"error_kind\":\"login_wall\""),
         "expected login_wall skip on stderr: {stderr_m}"
     );
+}
+
+struct DaemonFixture {
+    addr: String,
+    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    conditional: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DaemonFixture {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind daemon fixture");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let total = Arc::new(AtomicUsize::new(0));
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (t, c, s) = (
+            Arc::clone(&total),
+            Arc::clone(&conditional),
+            Arc::clone(&stop),
+        );
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let (t, c) = (Arc::clone(&t), Arc::clone(&c));
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                            let mut received = Vec::new();
+                            let mut buf = [0u8; 2048];
+                            while received.len() < 8192
+                                && !received.windows(4).any(|w| w == b"\r\n\r\n")
+                            {
+                                let Ok(n) = stream.read(&mut buf) else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                received.extend_from_slice(&buf[..n]);
+                            }
+                            let req = String::from_utf8_lossy(&received);
+                            if !req.starts_with("GET ") {
+                                return;
+                            }
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            t.fetch_add(1, Ordering::SeqCst);
+                            let is_conditional = req.lines().any(|line| {
+                                line.to_ascii_lowercase().starts_with("if-none-match:")
+                                    && line.contains("\"r-v1\"")
+                            });
+                            let (status, body) = if is_conditional {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                ("304 Not Modified", "")
+                            } else if path.starts_with("/article-2") {
+                                (
+                                    "200 OK",
+                                    "<html><head><title>Daemon Article Two</title></head><body><article><p>Second daemon-routed research article with distinct citable text.</p></article></body></html>",
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    "<html><head><title>Daemon Article One</title></head><body><article><p>First daemon-routed research article proving shared daemon cache and learning.</p></article></body></html>",
+                                )
+                            };
+                            let reply = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nETag: \"r-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            total,
+            conditional,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for DaemonFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn daemon_cli(
+    args: &[&str],
+    state: &std::path::Path,
+    extra_envs: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustscrapling"));
+    cmd.args(args)
+        .env("RUSTSCRAPLING_DAEMON_STATE_FILE", state)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("RUSTXNG_ENDPOINT")
+        .env_remove("RUSTSCRAPLING_SEARCH_PROVIDER_URL")
+        .env_remove("RUSTSCRAPLING_SEARCH_PROVIDER_CMD")
+        .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL")
+        .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL")
+        .env_remove("RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL");
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn rustscrapling CLI")
+}
+
+struct DaemonGuard(PathBuf);
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = daemon_cli(&["daemon", "stop"], &self.0, &[]);
+    }
+}
+
+fn wait_for_daemon_stop(state: &std::path::Path) {
+    for _ in 0..100 {
+        if !state.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    panic!("daemon did not remove state file on stop");
+}
+
+#[test]
+fn research_routes_through_running_daemon_and_falls_back_when_stopped() {
+    use std::sync::atomic::Ordering;
+
+    let fixture = DaemonFixture::new();
+    let dir = scratch("daemon-reuse");
+    let state = dir.join("private").join("daemon.json");
+
+    let started = daemon_cli(&["daemon", "start", "--direct"], &state, &[]);
+    let _guard = DaemonGuard(state.clone());
+    assert!(
+        started.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let url1 = format!("http://{}/article-1", fixture.addr);
+    let url2 = format!("http://{}/article-2", fixture.addr);
+
+    // 1. Default `research` (no --direct, default --timeout 15) must route through daemon.
+    let first = daemon_cli(
+        &[
+            "research",
+            "daemon reuse",
+            "--url",
+            &url1,
+            "--url",
+            &url2,
+            "--tier",
+            "auto",
+            "--format",
+            "jsonl",
+        ],
+        &state,
+        &[],
+    );
+    let stdout1 = String::from_utf8_lossy(&first.stdout);
+    let stderr1 = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{stderr1}");
+    assert!(
+        stdout1.contains("First daemon-routed research article"),
+        "{stdout1}"
+    );
+    assert!(
+        stdout1.contains("Second daemon-routed research article"),
+        "{stdout1}"
+    );
+
+    let status1: serde_json::Value =
+        serde_json::from_slice(&daemon_cli(&["daemon", "status"], &state, &[]).stdout)
+            .expect("daemon status json");
+    assert_eq!(status1["daemon"]["running"], true);
+    let reqs_after_first = status1["daemon"]["status"]["requests"].as_u64().unwrap();
+    assert!(
+        reqs_after_first >= 2,
+        "expected daemon requests >= 2 after research of 2 URLs, got {status1}"
+    );
+    assert!(
+        status1["daemon"]["status"]["learned_sites"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "expected daemon to record learned route from research, got {status1}"
+    );
+
+    // 2. Repeating research on url1 reuses the daemon's cache/conditional revalidation.
+    let second = daemon_cli(
+        &[
+            "research",
+            "daemon reuse",
+            "--url",
+            &url1,
+            "--tier",
+            "auto",
+            "--format",
+            "jsonl",
+        ],
+        &state,
+        &[],
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let status2: serde_json::Value =
+        serde_json::from_slice(&daemon_cli(&["daemon", "status"], &state, &[]).stdout)
+            .expect("daemon status json");
+    let reqs_after_second = status2["daemon"]["status"]["requests"].as_u64().unwrap();
+    assert!(
+        reqs_after_second > reqs_after_first,
+        "expected daemon requests to increase on second research call"
+    );
+    assert!(
+        fixture.conditional.load(Ordering::SeqCst) >= 1,
+        "expected conditional revalidation (304) through daemon cache"
+    );
+
+    // 3. Explicit --direct or non-default --timeout must bypass the daemon.
+    let direct_out = daemon_cli(
+        &[
+            "research",
+            "daemon bypass",
+            "--url",
+            &url1,
+            "--tier",
+            "http",
+            "--direct",
+            "--format",
+            "jsonl",
+        ],
+        &state,
+        &[],
+    );
+    assert!(
+        direct_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    let timeout_out = daemon_cli(
+        &[
+            "research",
+            "daemon bypass",
+            "--url",
+            &url1,
+            "--tier",
+            "http",
+            "--timeout",
+            "10",
+            "--format",
+            "jsonl",
+        ],
+        &state,
+        &[],
+    );
+    assert!(
+        timeout_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&timeout_out.stderr)
+    );
+    let status3: serde_json::Value =
+        serde_json::from_slice(&daemon_cli(&["daemon", "status"], &state, &[]).stdout)
+            .expect("daemon status json");
+    assert_eq!(
+        status3["daemon"]["status"]["requests"].as_u64().unwrap(),
+        reqs_after_second,
+        "incompatible --direct / --timeout overrides must not hit daemon"
+    );
+
+    // 4. Stop the daemon and verify research falls back cleanly to direct fetch.
+    let stopped = daemon_cli(&["daemon", "stop"], &state, &[]);
+    assert!(stopped.status.success());
+    wait_for_daemon_stop(&state);
+
+    let total_before_fallback = fixture.total.load(Ordering::SeqCst);
+    let fallback = daemon_cli(
+        &[
+            "research",
+            "daemon fallback",
+            "--url",
+            &url1,
+            "--tier",
+            "http",
+            "--format",
+            "jsonl",
+        ],
+        &state,
+        &[],
+    );
+    let fallback_stdout = String::from_utf8_lossy(&fallback.stdout);
+    let fallback_stderr = String::from_utf8_lossy(&fallback.stderr);
+    assert!(fallback.status.success(), "{fallback_stderr}");
+    assert!(
+        fallback_stdout.contains("First daemon-routed research article"),
+        "{fallback_stdout}"
+    );
+    assert!(
+        fixture.total.load(Ordering::SeqCst) > total_before_fallback,
+        "expected direct fetch fallback to reach origin after daemon stopped"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn research_public_only_bypasses_non_public_only_daemon_and_blocks_loopback() {
+    let fixture = DaemonFixture::new();
+    let dir = scratch("daemon-public-only");
+    let state = dir.join("private").join("daemon.json");
+
+    // Start daemon WITHOUT RUSTSCRAPLING_PUBLIC_ONLY.
+    let started = daemon_cli(&["daemon", "start", "--direct"], &state, &[]);
+    let _guard = DaemonGuard(state.clone());
+    assert!(
+        started.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let url = format!("http://{}/article-1", fixture.addr);
+    let out = daemon_cli(
+        &[
+            "research",
+            "public only check",
+            "--url",
+            &url,
+            "--tier",
+            "http",
+            "--format",
+            "jsonl",
+        ],
+        &state,
+        &[("RUSTSCRAPLING_PUBLIC_ONLY", "1")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "expected exit code 4 (blocked_by_policy), got {:?}; stderr={stderr}",
+        out.status.code()
+    );
+    assert!(stderr.contains("\"blocked_by_policy\""), "{stderr}");
+
+    let status: serde_json::Value =
+        serde_json::from_slice(&daemon_cli(&["daemon", "status"], &state, &[]).stdout)
+            .expect("daemon status json");
+    assert_eq!(
+        status["daemon"]["status"]["requests"].as_u64().unwrap(),
+        0,
+        "RUSTSCRAPLING_PUBLIC_ONLY research must not route through non-public-only daemon"
+    );
+
+    let _ = daemon_cli(&["daemon", "stop"], &state, &[]);
+    wait_for_daemon_stop(&state);
+    let _ = std::fs::remove_dir_all(&dir);
 }
