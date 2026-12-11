@@ -21,6 +21,7 @@ mod map;
 mod network;
 mod open_browser;
 mod output_controls;
+mod persona_cmd;
 mod policy;
 mod research;
 mod research_filters;
@@ -220,7 +221,7 @@ AI & Integration:
   mcp  skills  shell  plugin  vault
 
 Setup & Diagnostics:
-  install  doctor  help
+  install  doctor  persona  help
 
 Options:
 {options}
@@ -260,6 +261,8 @@ enum Command {
     Install(install::InstallArgs),
     /// Check installed browsers, shared libraries, and Chrome sandbox health.
     Doctor,
+    /// Inspect built-in personas and run cross-layer consistency self-checks.
+    Persona(persona_cmd::PersonaArgs),
     /// Open the interactive scraping console.
     Shell(shell::ShellArgs),
     /// Search recent upstream requests recorded by the daemon.
@@ -995,6 +998,7 @@ fn run() -> Result<(), String> {
         }
         Command::Install(args) => install::run(args),
         Command::Doctor => install::run_doctor(),
+        Command::Persona(args) => persona_cmd::run(args),
         Command::Extract(args) => extract::run(args),
         Command::Get {
             urls,

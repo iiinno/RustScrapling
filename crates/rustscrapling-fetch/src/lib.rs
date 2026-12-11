@@ -35,6 +35,7 @@ pub mod learning;
 pub mod limitbreak;
 pub mod login_wall;
 pub mod mirror_router;
+pub mod persona;
 pub mod playbook;
 pub mod plugins;
 mod private_file;
@@ -97,6 +98,11 @@ pub use login_wall::{detect_login_wall, is_login_url, LoginWallReason};
 pub use mirror_router::{
     builtin_mirror_rules, MirrorAttempt, MirrorConfig, MirrorFormat, MirrorHealthSnapshot,
     MirrorMetadata, MirrorRouter, MirrorRule, ResolvedMirrorCandidate, MIRROR_CONFIG_ENV,
+};
+pub use persona::{
+    diff_personas, BrowserFamily, ClientHints, HardwareSignals, OsFamily, Persona,
+    PersonaAuditReport, PersonaError, PersonaIssue, PersonaLayerSummary, PersonaMetadata,
+    PersonaSeverity, PersonaSignalDiff, Viewport, BUILTIN_PRESET_NAMES,
 };
 pub use playbook::{AlternateFormat, AlternateRule, AlternateTrigger, ResponseSource};
 pub use plugins::{

@@ -613,6 +613,7 @@ pub fn run(args: MediaArgs) -> Result<(), String> {
         locale: None,
         accept_language: args.lang,
         geoip_db: None,
+        persona: None,
         llms_txt: false,
         archive_fallback: false,
         warmup: false,

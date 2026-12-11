@@ -155,7 +155,7 @@ fn command_group(name: &str) -> &'static str {
         }
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
-        "install" | "doctor" | "help" => "setup",
+        "install" | "doctor" | "persona" | "help" => "setup",
         _ => "other",
     }
 }

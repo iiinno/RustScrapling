@@ -2206,6 +2206,7 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
         locale: None,
         accept_language: None,
         geoip_db: None,
+        persona: None,
         llms_txt: false,
         archive_fallback: false,
         unfold: false,
