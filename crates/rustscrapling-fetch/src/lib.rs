@@ -31,6 +31,7 @@ pub mod distill;
 pub mod fingerprint;
 pub mod frameset;
 pub mod handoff;
+pub mod har_adapter;
 mod ladder;
 pub mod learning;
 pub mod limitbreak;
@@ -93,6 +94,15 @@ pub use frameset::{
     MAX_FRAME_DEPTH,
 };
 pub use handoff::{HandoffCookie, SessionHandoff};
+pub use har_adapter::{
+    compile_har, execute_adapter, is_noise_url, is_sensitive_header_name, is_sensitive_query_param,
+    map_item, parse_link_header_rel, render_items_markdown, resolve_dot_path,
+    validate_response_schema, AdapterAuthRef, AdapterBroken, AdapterItem, AdapterRunOptions,
+    AdapterRunResult, AdapterStore, CompiledHarAdapter, DriftDetail, DriftKind, ExtractedSecrets,
+    FieldMapping, HarCompileOptions, HarCompileStats, JsonValueType, PaginationStrategy,
+    SchemaFingerprint, SecretSlot, SecretSlotKind, SiteAdapter, ADAPTER_DIR_ENV,
+    ADAPTER_SCHEMA_VERSION,
+};
 pub use learning::{
     AlternateStats, BanditRecommendation, LearnedExport, LearningStore, TierStats, Ucb1ArmScore,
     WarmupPreference, WarmupStats,

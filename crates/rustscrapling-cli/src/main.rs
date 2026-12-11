@@ -2,6 +2,7 @@
 //! Stage 2 adds the local selection commands: select, similar, relocate.
 //! Fetching commands arrive with the fetch crates in later stages.
 
+mod adapter;
 mod ai_ergonomics;
 mod auth;
 mod auth_cdp;
@@ -222,7 +223,7 @@ Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
 
 AI & Integration:
-  mcp  skills  shell  plugin  vault
+  mcp  skills  shell  plugin  vault  adapter
 
 Setup & Diagnostics:
   install  doctor  persona  help
@@ -409,6 +410,8 @@ enum Command {
     },
     /// Auto-API Distiller: capture backing JSON APIs from SPAs and manage Ladder Rung 0 playbooks.
     Distill(distill::DistillArgs),
+    /// Compile HAR 1.2 traffic into reusable site API adapters with secret isolation and drift fallback.
+    Adapter(adapter::AdapterArgs),
     /// List, validate, or invoke external plugins and domain playbooks.
     Plugin {
         #[command(subcommand)]
@@ -1120,6 +1123,7 @@ fn run() -> Result<(), String> {
         }
         Command::Vault { action } => vault::run(action, cli.no_input),
         Command::Distill(args) => distill::run(args),
+        Command::Adapter(args) => adapter::run(args, cli.no_input),
         Command::Plugin { action } => match action {
             PluginAction::List { dir } => {
                 let reg = match dir {
