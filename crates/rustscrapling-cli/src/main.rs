@@ -43,6 +43,8 @@ mod sources_official;
 mod sources_reddit;
 mod sources_social;
 mod sources_x;
+#[cfg(test)]
+mod tear_pbt_tests;
 mod vault;
 mod verify;
 
