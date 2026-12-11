@@ -15,6 +15,7 @@ pub mod pdf;
 pub mod provenance;
 mod rank;
 mod sanitize;
+pub mod source_tier;
 pub mod structured;
 pub mod warc;
 
@@ -33,10 +34,14 @@ pub use pdf::{
     DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PAGES, DEFAULT_MAX_PDF_BYTES,
 };
 pub use provenance::{
-    deterministic_hash, extract_with_provenance, sha256_digest, ProvenanceBlock,
-    ProvenanceDocument, ProvenanceMeta,
+    deterministic_hash, extract_with_provenance, provenance_from_extracted_page, sha256_digest,
+    ProvenanceBlock, ProvenanceDocument, ProvenanceMeta,
 };
 pub use rank::{rank_paragraphs, RankedParagraph};
+pub use source_tier::{
+    classify_source, classify_url_tier, extract_primary_links, extract_primary_links_from_dom,
+    format_md_tier_tag, PrimaryLinkCandidate, SourceClassificationInput, SourceSignal, SourceTier,
+};
 pub use structured::{extract_structured, extract_structured_from_raw, StructuredData};
 pub use warc::{
     append_warc_response, read_warc_responses, replay_warc_provenance, warc_date_from_unix_ms,

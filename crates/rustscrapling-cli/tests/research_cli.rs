@@ -1019,3 +1019,285 @@ fn research_public_only_bypasses_non_public_only_daemon_and_blocks_loopback() {
     wait_for_daemon_stop(&state);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Spawn a local HTTP server hosting a secondary blog article that links to an
+/// official spec doc (1-hop), which in turn links to a release page (2-hop),
+/// plus an extra primary link to test `--max-urls` and `max_per_host`.
+fn serve_primary_hop_fixture() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind primary hop fixture");
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_for_thread = base.clone();
+    let hop2_hits = Arc::new(AtomicUsize::new(0));
+    let hop2_for_thread = Arc::clone(&hop2_hits);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body) = if path.starts_with("/blog/overview") {
+                (
+                    "200 OK",
+                    format!(
+                        "<html><head><title>Rust Async Overview Blog</title>\
+                        <meta name=\"author\" content=\"Alice Writer\">\
+                        <meta property=\"article:published_time\" content=\"2026-10-01\"></head>\
+                        <body><article>\
+                        <p>This secondary blog summarizes the new async specification and points to primary references.</p>\
+                        <p>Read the <a href=\"{base_for_thread}/docs/official-spec\">official specification docs</a> \
+                        and the <a href=\"{base_for_thread}/releases/v2.0\">official release notes</a> for details.</p>\
+                        </article></body></html>"
+                    ),
+                )
+            } else if path.starts_with("/docs/official-spec") {
+                (
+                    "200 OK",
+                    format!(
+                        "<html><head><title>Official Async Specification Docs</title></head>\
+                        <body><article>\
+                        <p>Normative primary specification detailing async cancellation semantics and memory guarantees.</p>\
+                        <p>See also <a href=\"{base_for_thread}/releases/v99-two-hop\">two-hop release page</a>.</p>\
+                        </article></body></html>"
+                    ),
+                )
+            } else if path.starts_with("/releases/v99-two-hop") {
+                hop2_for_thread.fetch_add(1, Ordering::SeqCst);
+                (
+                    "200 OK",
+                    "<html><head><title>Two Hop Release</title></head><body><article>\
+                    <p>This two-hop release must not be fetched during 1-hop follow-primary.</p>\
+                    </article></body></html>"
+                        .to_string(),
+                )
+            } else if path.starts_with("/releases/v2.0") {
+                (
+                    "200 OK",
+                    "<html><head><title>Release v2.0 Notes</title></head><body><article>\
+                    <p>Official v2.0 release notes introducing deterministic provenance and zero-copy parsing.</p>\
+                    </article></body></html>"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "404 Not Found",
+                    "<html><body>not found</body></html>".to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    (base, hop2_hits)
+}
+
+#[test]
+fn research_emits_source_tier_and_signals_in_md_and_jsonl() {
+    let (base, _) = serve_primary_hop_fixture();
+    let doc_url = format!("{base}/docs/official-spec");
+    let blog_url = format!("{base}/blog/overview");
+
+    let md_out = cli(&[
+        "research",
+        "specification",
+        "--url",
+        &doc_url,
+        "--url",
+        &blog_url,
+        "--tier",
+        "http",
+        "--direct",
+        "--md",
+    ]);
+    let md_stdout = String::from_utf8_lossy(&md_out.stdout);
+    let md_stderr = String::from_utf8_lossy(&md_out.stderr);
+    assert!(md_out.status.success(), "{md_stderr}");
+    assert!(
+        md_stdout.contains("[tier: official | official_docs"),
+        "expected official tier header in --md output:\n{md_stdout}"
+    );
+    assert!(
+        md_stdout.contains("[tier: secondary | "),
+        "expected secondary tier header in --md output:\n{md_stdout}"
+    );
+
+    let jsonl_out = cli(&[
+        "research",
+        "specification",
+        "--url",
+        &doc_url,
+        "--url",
+        &blog_url,
+        "--tier",
+        "http",
+        "--direct",
+        "--format",
+        "jsonl",
+    ]);
+    let jsonl_stdout = String::from_utf8_lossy(&jsonl_out.stdout);
+    let jsonl_stderr = String::from_utf8_lossy(&jsonl_out.stderr);
+    assert!(jsonl_out.status.success(), "{jsonl_stderr}");
+    let rows: Vec<serde_json::Value> = jsonl_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl row"))
+        .collect();
+    assert!(!rows.is_empty());
+    let official_row = rows
+        .iter()
+        .find(|r| r["source_url"].as_str() == Some(doc_url.as_str()))
+        .expect("official doc row");
+    assert_eq!(official_row["source_tier"], "official");
+    assert!(
+        official_row["source_signals"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "official_docs")),
+        "{official_row}"
+    );
+    let secondary_row = rows
+        .iter()
+        .find(|r| r["source_url"].as_str() == Some(blog_url.as_str()))
+        .expect("secondary blog row");
+    assert_eq!(secondary_row["source_tier"], "secondary");
+}
+
+#[test]
+fn research_follow_primary_hops_one_level_prioritizes_primary_and_records_cited_by() {
+    use std::sync::atomic::Ordering;
+
+    let (base, hop2_hits) = serve_primary_hop_fixture();
+    let blog_url = format!("{base}/blog/overview");
+    let release_url = format!("{base}/releases/v2.0");
+
+    // With --follow-primary from a single secondary blog on 127.0.0.1:
+    // - host_counts starts at 1 for 127.0.0.1, so max_per_host=2 allows 1 primary hop.
+    // - The highest-scoring primary link (/releases/v2.0, Primary) is followed in 1 hop.
+    // - Primary source is emitted BEFORE the secondary blog with cited_by recorded.
+    // - 2-hop links are never fetched.
+    let md_out = cli(&[
+        "research",
+        "specification",
+        "--url",
+        &blog_url,
+        "--follow-primary",
+        "--max-urls",
+        "4",
+        "--tier",
+        "http",
+        "--direct",
+        "--md",
+    ]);
+    let md_stdout = String::from_utf8_lossy(&md_out.stdout);
+    let md_stderr = String::from_utf8_lossy(&md_out.stderr);
+    assert!(md_out.status.success(), "{md_stderr}");
+
+    let primary_pos = md_stdout
+        .find(&format!("Source: {release_url}"))
+        .unwrap_or_else(|| panic!("expected 1-hop primary source in --md:\n{md_stdout}"));
+    let blog_pos = md_stdout
+        .find(&format!("Source: {blog_url}"))
+        .unwrap_or_else(|| panic!("expected secondary blog in --md:\n{md_stdout}"));
+    assert!(
+        primary_pos < blog_pos,
+        "primary source must be prioritized before secondary blog:\n{md_stdout}"
+    );
+    assert!(
+        md_stdout.contains(&format!("(cited_by: {blog_url})")),
+        "expected cited_by metadata in --md header:\n{md_stdout}"
+    );
+    assert_eq!(
+        hop2_hits.load(Ordering::SeqCst),
+        0,
+        "follow-primary must stop at 1 hop"
+    );
+
+    let summary: serde_json::Value = md_stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["event"] == "research_summary")
+        .expect("research_summary event");
+    assert_eq!(summary["primary_hops_followed"], 1, "{summary}");
+    assert!(summary["urls_total"].as_u64().unwrap() <= 2, "{summary}");
+
+    // Verify JSONL output carries cited_by and source_tier on the 1-hop primary source.
+    let jsonl_out = cli(&[
+        "research",
+        "specification",
+        "--url",
+        &blog_url,
+        "--follow-primary",
+        "--max-urls",
+        "4",
+        "--tier",
+        "http",
+        "--direct",
+        "--format",
+        "jsonl",
+    ]);
+    let jsonl_stdout = String::from_utf8_lossy(&jsonl_out.stdout);
+    assert!(jsonl_out.status.success());
+    let rows: Vec<serde_json::Value> = jsonl_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl row"))
+        .collect();
+    let hopped = rows
+        .iter()
+        .find(|r| r["source_url"].as_str() == Some(release_url.as_str()))
+        .expect("1-hop primary row in jsonl");
+    assert_eq!(hopped["source_tier"], "primary");
+    assert_eq!(hopped["cited_by"], blog_url.as_str());
+}
+
+#[test]
+fn research_follow_primary_respects_max_urls_and_token_budget() {
+    let (base, _) = serve_primary_hop_fixture();
+    let blog_url = format!("{base}/blog/overview");
+
+    // --max-urls 1 leaves 0 budget for 1-hop, so only the seed URL is fetched.
+    let out = cli(&[
+        "research",
+        "specification",
+        "--url",
+        &blog_url,
+        "--follow-primary",
+        "--max-urls",
+        "1",
+        "--max-chars",
+        "260",
+        "--tier",
+        "http",
+        "--direct",
+        "--md",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let summary: serde_json::Value = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["event"] == "research_summary")
+        .expect("research_summary event");
+    assert_eq!(summary["urls_total"], 1, "{summary}");
+    assert_eq!(summary["primary_hops_followed"], 0, "{summary}");
+    assert!(
+        stdout.chars().count() <= 450,
+        "output should stay bounded by --max-chars:\n{stdout}"
+    );
+}
