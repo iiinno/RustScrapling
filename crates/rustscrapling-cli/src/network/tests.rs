@@ -79,6 +79,7 @@ fn transport_options_scales_read_timeout_with_flag() {
         locale: None,
         accept_language: None,
         geoip_db: None,
+        persona: None,
         llms_txt: false,
         archive_fallback: false,
         warmup: false,

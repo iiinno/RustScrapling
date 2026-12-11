@@ -21,6 +21,7 @@ use rustscrapling_extract::{
 use rustscrapling_fetch::{
     is_interstitial, ContentInput, DecodedContent, FetchError, FetchErrorKind,
     FetchOptions as FetchPolicy, FetchTier, Fetcher, FingerprintOverrides, FingerprintProfile,
+    Persona, PersonaAuditReport,
 };
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, Protocol};
 use serde_json::{json, Value};
@@ -122,6 +123,9 @@ pub struct RequestOptions {
     /// Probe `<origin>/llms.txt` and `<origin>/llms-full.txt` first (Rung -1), falling back to the target URL.
     #[arg(long)]
     pub llms_txt: bool,
+    /// Consistent cross-layer persona preset name (e.g. chrome_mac_ja, firefox_linux_en) or JSON file path.
+    #[arg(long, value_name = "NAME")]
+    pub persona: Option<String>,
     /// Fall back to the latest Wayback Machine 200 snapshot on 404, 410, DNS failure, or connection refused.
     #[arg(long)]
     pub archive_fallback: bool,
@@ -294,7 +298,52 @@ pub(crate) fn archive_header_line(document: &Value) -> Option<String> {
     }
 }
 
+fn resolve_persona(
+    options: &RequestOptions,
+) -> Result<Option<(Persona, PersonaAuditReport)>, String> {
+    let Some(spec) = options
+        .persona
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let base = Persona::load(spec).map_err(|e| {
+        error(
+            "invalid_arguments",
+            &e.to_string(),
+            "Run `rscr persona list` to see available presets, or pass a valid persona JSON file",
+        )
+    })?;
+    let persona = base.with_overrides(
+        options.impersonate.as_deref(),
+        options.timezone.as_deref(),
+        options.locale.as_deref(),
+        options.accept_language.as_deref(),
+    );
+    let audit = persona.audit();
+    for issue in &audit.issues {
+        eprintln!(
+            "WARNING: persona '{}' [{}]: {} ({})",
+            persona.id, issue.code, issue.message, issue.hint
+        );
+    }
+    Ok(Some((persona, audit)))
+}
+
+#[cfg(test)]
 fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
+    resolve_fingerprint_with_persona(options, None)
+}
+
+fn resolve_fingerprint_with_persona(
+    options: &RequestOptions,
+    persona: Option<&Persona>,
+) -> FingerprintProfile {
+    if let Some(p) = persona {
+        return p.to_fingerprint_profile();
+    }
     let overrides = FingerprintOverrides {
         timezone: options.timezone.clone(),
         locale: options.locale.clone(),
@@ -311,7 +360,7 @@ fn resolve_fingerprint(options: &RequestOptions) -> FingerprintProfile {
 
 /// Only emit CDP geo-locale emulation overrides (`Emulation.setTimezoneOverride`,
 /// `Emulation.setLocaleOverride`, `Accept-Language`) when the caller requested a
-/// proxy or explicit fingerprint override (#261). For unproxied default runs,
+/// proxy, persona, or explicit fingerprint override (#261). For unproxied default runs,
 /// leaving `BrowserLaneOptions::fingerprint` as `None` (matching `daemon.rs`)
 /// lets Chrome keep its native OS timezone/locale consistently across the main
 /// frame, cross-origin Turnstile OOPIFs, and Workers.
@@ -320,6 +369,7 @@ fn browser_lane_fingerprint(
     fingerprint: &FingerprintProfile,
 ) -> Option<FingerprintProfile> {
     let has_override = (!options.direct && options.proxy.is_some())
+        || options.persona.is_some()
         || options.timezone.is_some()
         || options.locale.is_some()
         || options.accept_language.is_some()
@@ -371,6 +421,10 @@ pub(crate) fn refuse_browser_only_options(options: &RequestOptions) -> Result<()
 }
 
 fn transport_options(args: &RequestOptions) -> HttpOptions {
+    transport_options_with_persona(args, None)
+}
+
+fn transport_options_with_persona(args: &RequestOptions, persona: Option<&Persona>) -> HttpOptions {
     let total = Duration::from_secs(args.timeout);
     let mut options = HttpOptions {
         proxy: args.proxy.clone(),
@@ -389,7 +443,9 @@ fn transport_options(args: &RequestOptions) -> HttpOptions {
         direct: args.direct,
         ..HttpOptions::default()
     };
-    if let Some(profile) = &args.impersonate {
+    if let Some(p) = persona {
+        options.impersonate = Some(p.impersonate_profile().to_owned());
+    } else if let Some(profile) = &args.impersonate {
         options.impersonate = Some(profile.clone());
     }
     crate::policy::guard_http(&mut options);
@@ -548,6 +604,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.locale.is_none()
         && options.accept_language.is_none()
         && options.geoip_db.is_none()
+        && options.persona.is_none()
         && !options.llms_txt
         && !options.archive_fallback
         && !options.warmup
@@ -688,7 +745,8 @@ fn execute_request_inner(
     rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
     lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
-    let fingerprint = resolve_fingerprint(options);
+    let persona = resolve_persona(options)?;
+    let fingerprint = resolve_fingerprint_with_persona(options, persona.as_ref().map(|(p, _)| p));
     if method == "GET" && crate::sources_media::is_youtube_target(target) {
         return fetch_youtube_media_fast_path(target, options);
     }
@@ -746,7 +804,11 @@ fn execute_request_inner(
                     ));
                 }
             }
-            let client = HttpClient::new(transport_options(options)).map_err(|err| {
+            let client = HttpClient::new(transport_options_with_persona(
+                options,
+                persona.as_ref().map(|(p, _)| p),
+            ))
+            .map_err(|err| {
                 error(
                     err.kind.as_str(),
                     &err.message,
@@ -765,7 +827,11 @@ fn execute_request_inner(
                 }
             }
             let mut request = HttpRequest::new(method, target);
-            fingerprint.apply_to_http_request(&mut request);
+            if let Some((p, _)) = &persona {
+                p.apply_to_http_request(&mut request);
+            } else {
+                fingerprint.apply_to_http_request(&mut request);
+            }
             if method == "GET" && should_negotiate_markdown(options, prefer_markdown) {
                 request = request.prefer_markdown();
             }
@@ -926,8 +992,18 @@ fn execute_request_inner(
             document["rate_limit_wait_ms"] = json!(meta.rate_limit_wait_ms);
         }
     }
-    if !decoded.warnings.is_empty() {
-        document["warnings"] = json!(decoded.warnings);
+    let mut warnings = decoded.warnings.clone();
+    if let Some((p, audit)) = &persona {
+        document["persona"] = json!(p.metadata_from_audit(audit));
+        for issue in &audit.issues {
+            let msg = format!("persona_{}: {}", issue.code, issue.message);
+            if !warnings.contains(&msg) {
+                warnings.push(msg);
+            }
+        }
+    }
+    if !warnings.is_empty() {
+        document["warnings"] = json!(warnings);
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
@@ -1023,13 +1099,14 @@ fn execute_tier_inner(
     lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
     init_script: Option<rustscrapling_browser::InitScript>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
-    let fingerprint = resolve_fingerprint(options);
+    let persona = resolve_persona(options)?;
+    let fingerprint = resolve_fingerprint_with_persona(options, persona.as_ref().map(|(p, _)| p));
     if matches!(tier, FetchTier::Auto | FetchTier::Http)
         && crate::sources_media::is_youtube_target(target)
     {
         return fetch_youtube_media_fast_path(target, options);
     }
-    let explicit_timezone = options.timezone.is_some();
+    let explicit_timezone = options.timezone.is_some() || persona.is_some();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1088,8 +1165,11 @@ fn execute_tier_inner(
                 None,
             ));
         }
-        let client = HttpClient::new(transport_options(options))
-            .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
+        let client = HttpClient::new(transport_options_with_persona(
+            options,
+            persona.as_ref().map(|(p, _)| p),
+        ))
+        .map_err(|e| error(e.kind.as_str(), &e.message, "Check network options"))?;
         if options.llms_txt {
             let llms_probe = tokio::time::timeout_at(
                 deadline,
@@ -1181,6 +1261,9 @@ fn execute_tier_inner(
             tier
         };
         let mut req = HttpRequest::get(target);
+        if let Some((p, _)) = &persona {
+            p.apply_to_http_request(&mut req);
+        }
         if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
             req = req.prefer_markdown();
         }
@@ -1264,6 +1347,15 @@ fn execute_tier_inner(
         let sandbox_warn = rustscrapling_browser::CHROME_SANDBOX_DISABLED_WARNING.to_owned();
         if !warnings.contains(&sandbox_warn) {
             warnings.push(sandbox_warn);
+        }
+    }
+    if let Some((p, audit)) = &persona {
+        document["persona"] = json!(p.metadata_from_audit(audit));
+        for issue in &audit.issues {
+            let msg = format!("persona_{}: {}", issue.code, issue.message);
+            if !warnings.contains(&msg) {
+                warnings.push(msg);
+            }
         }
     }
     if !warnings.is_empty() {
