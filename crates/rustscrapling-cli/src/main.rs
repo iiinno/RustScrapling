@@ -16,6 +16,7 @@ mod error_meta;
 mod extract;
 mod fetch_handler;
 mod install;
+mod ledger;
 mod limitbreak;
 mod logging;
 mod map;
@@ -214,7 +215,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  verify  map  dossier  crawl  replay  x  reddit  social  official
+  research  verify  map  dossier  ledger  crawl  replay  x  reddit  social  official
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -362,6 +363,11 @@ enum Command {
     Map(map::MapArgs),
     /// Fetch dozens of URLs concurrently, cluster duplicates, and compress into one cited dossier.
     Dossier(dossier::DossierArgs),
+    /// Semantic Web-Git tracker: watch pages, self-heal selectors, diff semantics, and verify SHA-256 provenance.
+    Ledger {
+        #[command(subcommand)]
+        action: ledger::LedgerAction,
+    },
     /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
     X(sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
@@ -1075,6 +1081,7 @@ fn run() -> Result<(), String> {
         Command::Verify(args) => verify::run(args, cli.no_input),
         Command::Map(args) => map::run(args),
         Command::Dossier(args) => dossier::run(args, cli.no_input),
+        Command::Ledger { action } => ledger::run(action),
         Command::X(args) => sources_x::run(args),
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Social(args) => sources_social::run(args),
