@@ -438,3 +438,72 @@ fn research_provider_503_returns_transient_transport_error() {
     assert_eq!(err["error"]["retryable"], true);
     assert_eq!(err["error"]["status"], 503);
 }
+
+#[test]
+fn research_public_only_allows_local_provider_but_blocks_internal_result_urls() {
+    let base = serve_search_and_article();
+    let provider = format!("{base}/provider");
+
+    let out = cli_with_env(
+        &[
+            "research",
+            "public only provider exemption",
+            "--tier",
+            "http",
+            "--format",
+            "jsonl",
+        ],
+        &[
+            ("RUSTXNG_ENDPOINT", &provider),
+            ("RUSTSCRAPLING_PUBLIC_ONLY", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The local provider query itself must succeed, while the loopback result URL
+    // returned by the provider must still be blocked by RUSTSCRAPLING_PUBLIC_ONLY.
+    let events: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let summary = events
+        .iter()
+        .find(|v| v["event"] == "research_summary")
+        .unwrap_or_else(|| panic!("expected research_summary event on stderr: {stderr}"));
+    assert_eq!(summary["search"]["engine"], "provider_url");
+    assert_eq!(summary["urls_total"], 1);
+    assert_eq!(summary["urls_emitted"], 0);
+    assert_eq!(summary["urls_skipped"], 1);
+
+    let skipped = events
+        .iter()
+        .find(|v| v["event"] == "research_skipped")
+        .unwrap_or_else(|| panic!("expected research_skipped event on stderr: {stderr}"));
+    assert!(
+        matches!(
+            skipped["error_kind"].as_str(),
+            Some("blocked" | "blocked_by_policy" | "source_refused")
+        ),
+        "expected blocked-class error_kind, got {skipped}"
+    );
+    assert!(
+        skipped["url"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(&base),
+        "{skipped}"
+    );
+
+    // Since every result URL was blocked by policy, the final error must be a
+    // blocked-class error (exit code 4), never invalid_arguments (exit code 2).
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "expected exit code 4 (blocked_by_policy), got {:?}; stderr={stderr}",
+        out.status.code()
+    );
+    let final_err = events
+        .iter()
+        .find(|v| v.get("error").is_some())
+        .unwrap_or_else(|| panic!("expected final error JSON on stderr: {stderr}"));
+    assert_eq!(final_err["error"]["kind"], "blocked_by_policy");
+}

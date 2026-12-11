@@ -1098,7 +1098,19 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                 args.categories.as_deref(),
                 args.language.as_deref(),
             )?;
-            let resp = http
+            // User-configured search providers (--provider-url / RUSTXNG_ENDPOINT /
+            // RUSTSCRAPLING_SEARCH_PROVIDER_URL) are exempt from RUSTSCRAPLING_PUBLIC_ONLY
+            // so local RustXNG/SearXNG endpoints remain usable (#315). Fetched result URLs
+            // and their redirects still go through the guarded `http` client above.
+            let provider_options = HttpOptions {
+                direct: args.direct || crate::policy::public_only(),
+                timeout: std::time::Duration::from_secs(args.timeout),
+                block_internal_destinations: false,
+                ..HttpOptions::default()
+            };
+            let provider_http = HttpClient::new(provider_options)
+                .map_err(|e| format!("initializing search provider HTTP client: {e}"))?;
+            let resp = provider_http
                 .get(search_url)
                 .await
                 .map_err(|e| format_provider_http_error(&e))?;
@@ -1346,10 +1358,29 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
             return Err("the WARC archive is incomplete; see the research_skipped lines".into());
         }
         if emitted == 0 {
-            return Err(format!(
+            let message = format!(
                 "no page yielded citable text ({} skipped; see the research_skipped lines)",
                 failures.len()
-            ));
+            );
+            if !failures.is_empty()
+                && failures.iter().all(|f| {
+                    matches!(
+                        f.kind.as_str(),
+                        "blocked" | "blocked_by_policy" | "source_refused"
+                    )
+                })
+            {
+                return Err(json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "blocked_by_policy",
+                        "message": message,
+                        "hint": "Every search result URL was blocked by network policy (RUSTSCRAPLING_PUBLIC_ONLY or destination guard)",
+                    }
+                })
+                .to_string());
+            }
+            return Err(message);
         }
         Ok(())
     })
