@@ -29,6 +29,7 @@ const FORMAT_COMMANDS: &[&str] = &[
     "media",
     "social",
     "official",
+    "adapter",
 ];
 
 const UPSTREAM_PASSTHROUGH_COMMANDS: &[&str] = &["extract", "shell"];
@@ -154,7 +155,7 @@ fn command_group(name: &str) -> &'static str {
         "research" | "brain" | "verify" | "map" | "dossier" | "ledger" | "crawl" | "replay"
         | "social" | "official" => "crawl_and_research",
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
-        "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
+        "mcp" | "skills" | "shell" | "plugin" | "vault" | "adapter" => "ai_and_integration",
         "install" | "doctor" | "persona" | "help" => "setup",
         _ => "other",
     }
@@ -348,6 +349,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 - `rscr daemon start|stop|status` and `rscr session open|list|close`\n\
 - `rscr learning export|import|stats`\n\
 - `rscr vault add|set|list|status|remove|delete` (`--vault-profile` read-only) and `rscr plugin list|run`\n\
+- `rscr adapter learn --har <file.har>` and `rscr adapter list|show|check|run|remove` (HAR-to-API compiler with secret isolation & drift fallback)\n\
 - `rscr mcp` (16 upstream-compatible tools over stdio or `--http`)\n\
 - `rscr <cmd> --help-json` (pretty-printed machine-readable schema, exit codes & error kinds)\n\
 - `rscr skills get --compact` (minimal low-token prompt version)\n\

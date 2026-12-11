@@ -64,6 +64,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "shell",
     "plugin",
     "vault",
+    "adapter",
     "install",
     "doctor",
 ];
@@ -416,7 +417,9 @@ pub fn exit_code_for_kind(kind: &str) -> u8 {
         | "auth_required"
         | "auth_consent_required"
         | "auth_scope" => EXIT_AUTH_REQUIRED,
-        "empty" | "needs_rendering" | "render_failed" | "thin" => EXIT_CONTENT_INSUFFICIENT,
+        "empty" | "needs_rendering" | "render_failed" | "thin" | "adapter_broken" => {
+            EXIT_CONTENT_INSUFFICIENT
+        }
         _ => EXIT_OTHER,
     }
 }

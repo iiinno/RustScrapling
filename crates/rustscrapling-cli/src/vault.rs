@@ -777,6 +777,47 @@ fn read_secret_input(
     }
 }
 
+/// Store an extracted bundle of credentials (cookie, bearer token, custom
+/// sensitive headers) under a domain-scoped Read-Only Auth Vault profile.
+/// Secrets are encrypted immediately and never echoed to stdout or stderr.
+pub fn store_bundle_profile(
+    profile: &str,
+    domain: &str,
+    cookie: Option<String>,
+    bearer: Option<String>,
+    headers: Vec<(String, String)>,
+    vault_path: Option<&Path>,
+    passphrase_file: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let profile = validate_profile_name(profile)?;
+    let domain = normalize_domain(domain)?;
+    let pass = read_passphrase(passphrase_file)?;
+    for (name, _) in &headers {
+        validate_header_name(name)?;
+    }
+    let payload = VaultAuthPayload {
+        version: 1,
+        profile: profile.clone(),
+        domain: domain.clone(),
+        kind: AuthCredentialKind::Bundle,
+        cookie,
+        bearer,
+        headers,
+        read_only: true,
+        created_at_unix: now_unix_secs(),
+        expires_at_unix: None,
+    };
+    let encoded = payload.to_json_string()?;
+    let path = resolve_vault_path(vault_path);
+    let v = LocalVault::new(VaultConfig {
+        vault_path: path.clone(),
+        audit_log_path: None,
+    });
+    let scope = auth_scope_for_domain(&domain);
+    v.set_secret(pass.as_bytes(), &scope, &profile, &encoded)?;
+    Ok(path)
+}
+
 /// Resolve and decrypt a vault auth profile for an outgoing CLI request,
 /// enforcing Read-Only and domain-boundary guards before decryption.
 pub fn resolve_profile_for_request(
