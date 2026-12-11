@@ -1641,9 +1641,9 @@ fn render_github_json_html(val: &Value, original_url: &str) -> Result<Vec<u8>, S
     Err("unrecognized github json payload".to_owned())
 }
 
-fn render_atom_rss_html(xml: &str, mirror_url: &str) -> Result<Vec<u8>, String> {
-    let feed_title =
-        normalize_ws(&extract_xml_tag(xml, "title").unwrap_or_else(|| "Feed".to_owned()));
+pub(crate) fn render_atom_rss_html(xml: &str, mirror_url: &str) -> Result<Vec<u8>, String> {
+    let raw_feed_title = extract_xml_tag(xml, "title").unwrap_or_else(|| "Feed".to_owned());
+    let feed_title = normalize_ws(&unescape_xml_entities(strip_cdata(&raw_feed_title)));
     let mut entries = extract_all_xml_tags(xml, "entry");
     if entries.is_empty() {
         entries = extract_all_xml_tags(xml, "item");
@@ -1653,13 +1653,13 @@ fn render_atom_rss_html(xml: &str, mirror_url: &str) -> Result<Vec<u8>, String> 
     }
     let mut body = format!("<article><h1>{}</h1><ul>", escape_html(&feed_title));
     for entry in entries.iter().take(25) {
-        let title = normalize_ws(&extract_xml_tag(entry, "title").unwrap_or_default());
-        let summary = normalize_ws(
-            &extract_xml_tag(entry, "content")
-                .or_else(|| extract_xml_tag(entry, "summary"))
-                .or_else(|| extract_xml_tag(entry, "description"))
-                .unwrap_or_default(),
-        );
+        let raw_title = extract_xml_tag(entry, "title").unwrap_or_default();
+        let title = normalize_ws(&unescape_xml_entities(strip_cdata(&raw_title)));
+        let raw_summary = extract_xml_tag(entry, "content")
+            .or_else(|| extract_xml_tag(entry, "summary"))
+            .or_else(|| extract_xml_tag(entry, "description"))
+            .unwrap_or_default();
+        let summary = normalize_ws(strip_cdata(&raw_summary));
         let clean_summary = strip_html_tags(&unescape_xml_entities(&summary));
         body.push_str(&format!("<li><strong>{}</strong>", escape_html(&title)));
         if !clean_summary.is_empty() {
@@ -1673,6 +1673,16 @@ fn render_atom_rss_html(xml: &str, mirror_url: &str) -> Result<Vec<u8>, String> 
         escape_html(mirror_url)
     ));
     Ok(wrap_html_document(&feed_title, &body))
+}
+
+fn strip_cdata(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("<![CDATA[") {
+        if let Some(inner) = rest.strip_suffix("]]>") {
+            return inner;
+        }
+    }
+    trimmed
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {

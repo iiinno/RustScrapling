@@ -10,6 +10,12 @@
       "when": "blocked_or_timeout"
     },
     {
+      "id": "reddit_rss",
+      "rewrite": "{url}.rss",
+      "format": "rss",
+      "when": "blocked_or_timeout"
+    },
+    {
       "id": "reddit_old",
       "rewrite": "https://old.reddit.com{path}",
       "format": "html",

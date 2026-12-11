@@ -32,6 +32,8 @@ pub enum AlternateFormat {
     Oembed,
     #[serde(alias = "amphtml")]
     AmpHtml,
+    #[serde(alias = "atom", alias = "atom_rss")]
+    Rss,
 }
 
 impl AlternateFormat {
@@ -41,6 +43,7 @@ impl AlternateFormat {
             Self::Html => "html",
             Self::Oembed => "oembed",
             Self::AmpHtml => "amp_html",
+            Self::Rss => "rss",
         }
     }
 }
@@ -192,22 +195,32 @@ pub fn rewrite_alternate_url(
         return None;
     }
 
-    // Special-case `{url}.json` so trailing slashes and query strings produce
-    // clean official JSON endpoints (e.g. `/r/rust/?t=day` -> `/r/rust.json?t=day`).
-    if template == "{url}.json" {
-        if parsed.path().ends_with(".json") {
+    // Special-case `{url}.json` and `{url}.rss` so trailing slashes and query
+    // strings produce clean official endpoints (e.g. `/r/rust/?t=day` ->
+    // `/r/rust.json?t=day` or `/r/rust.rss?t=day`).
+    if template == "{url}.json" || template == "{url}.rss" {
+        let suffix = if template == "{url}.json" {
+            ".json"
+        } else {
+            ".rss"
+        };
+        let lower_path = parsed.path().to_ascii_lowercase();
+        if lower_path.ends_with(".json")
+            || lower_path.ends_with(".rss")
+            || lower_path.ends_with(".xml")
+        {
             return None;
         }
         let mut rewritten = parsed.clone();
         rewritten.set_fragment(None);
         let trimmed = rewritten.path().trim_end_matches('/');
         let new_path = if trimmed.is_empty() {
-            "/.json".to_owned()
+            format!("/{suffix}")
         } else {
-            format!("{trimmed}.json")
+            format!("{trimmed}{suffix}")
         };
         rewritten.set_path(&new_path);
-        let out = rewritten.into();
+        let out: String = rewritten.into();
         return if out == original_url { None } else { Some(out) };
     }
 
@@ -222,6 +235,7 @@ pub fn rewrite_alternate_url(
         None => format!("{scheme}://{host}"),
     };
     let path_only = parsed.path();
+    let path_trimmed = path_only.trim_end_matches('/');
     let path_with_query = match parsed.query() {
         Some(q) if !q.is_empty() => format!("{path_only}?{q}"),
         _ => path_only.to_owned(),
@@ -243,6 +257,7 @@ pub fn rewrite_alternate_url(
             "origin" => out.push_str(&origin),
             "path" => out.push_str(&path_with_query),
             "path_only" => out.push_str(path_only),
+            "path_trimmed" => out.push_str(path_trimmed),
             "query" => out.push_str(raw_query),
             other if other.starts_with("query:") => {
                 let param_name = &other["query:".len()..];
@@ -386,6 +401,14 @@ pub fn format_alternate_payload(
             let html = render_json_as_html(format, &value, alt_url, alt_id)?;
             let out_headers = vec![("content-type".into(), "text/html; charset=utf-8".into())];
             Ok((html.into_bytes(), out_headers))
+        }
+        AlternateFormat::Rss => {
+            let xml = std::str::from_utf8(body)
+                .map_err(|e| format!("alternate '{alt_id}' RSS UTF-8 decode failed: {e}"))?;
+            let html = crate::mirror_router::render_atom_rss_html(xml, alt_url)
+                .map_err(|e| format!("alternate '{alt_id}' RSS parse failed: {e}"))?;
+            let out_headers = vec![("content-type".into(), "text/html; charset=utf-8".into())];
+            Ok((html, out_headers))
         }
     }
 }
@@ -701,13 +724,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reddit_builtin_rewrites_json_and_old_reddit() {
+    fn reddit_builtin_rewrites_json_rss_and_old_reddit() {
         let index = builtin_playbook_index();
         let pb = index
             .match_url("https://www.reddit.com/r/rust/?t=week")
             .expect("reddit playbook must match");
         assert_eq!(pb.spec.id, "reddit");
-        assert_eq!(pb.spec.alternates.len(), 2);
+        assert_eq!(pb.spec.alternates.len(), 3);
 
         let json_url = rewrite_alternate_url(
             &pb.spec.alternates[0],
@@ -717,8 +740,34 @@ mod tests {
         .expect("reddit json rewrite");
         assert_eq!(json_url, "https://www.reddit.com/r/rust.json?t=week");
 
-        let old_url = rewrite_alternate_url(
+        let rss_url = rewrite_alternate_url(
             &pb.spec.alternates[1],
+            "https://www.reddit.com/r/rust/?t=week",
+            None,
+        )
+        .expect("reddit rss rewrite");
+        assert_eq!(rss_url, "https://www.reddit.com/r/rust.rss?t=week");
+
+        // Already an RSS or JSON endpoint should not double-suffix.
+        assert_eq!(
+            rewrite_alternate_url(
+                &pb.spec.alternates[1],
+                "https://www.reddit.com/r/rust.rss",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_alternate_url(
+                &pb.spec.alternates[1],
+                "https://www.reddit.com/r/rust.json",
+                None
+            ),
+            None
+        );
+
+        let old_url = rewrite_alternate_url(
+            &pb.spec.alternates[2],
             "https://www.reddit.com/r/rust/?t=week",
             None,
         )
@@ -728,7 +777,7 @@ mod tests {
         // Already on old.reddit.com should not self-loop.
         assert_eq!(
             rewrite_alternate_url(
-                &pb.spec.alternates[1],
+                &pb.spec.alternates[2],
                 "https://old.reddit.com/r/rust/",
                 None
             ),
@@ -857,5 +906,60 @@ mod tests {
         let html = String::from_utf8(bytes).unwrap();
         assert!(html.contains("Show HN: RustScrapling"));
         assert!(html.contains("Fast Rust fetcher."));
+    }
+
+    #[test]
+    fn format_alternate_payload_normalizes_rss_and_cdata_feeds() {
+        let atom = br#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>r/rust: Rust programming</title>
+  <entry>
+    <title>Async Rust &amp; Tokio 2026</title>
+    <content type="html">&lt;p&gt;Zero-cost abstractions for fast networking.&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+        let (bytes, headers) = format_alternate_payload(
+            AlternateFormat::Rss,
+            atom,
+            &[],
+            "https://www.reddit.com/r/rust.rss",
+            "reddit_rss",
+        )
+        .expect("atom rss format");
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("<title>r/rust: Rust programming</title>"));
+        assert!(html.contains("Async Rust &amp; Tokio 2026"));
+        assert!(html.contains("Zero-cost abstractions for fast networking."));
+        assert_eq!(headers[0].0, "content-type");
+
+        let rss_cdata = br#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title><![CDATA[Rust & Systems]]></title>
+  <item>
+    <title><![CDATA[Fast Path Optimization]]></title>
+    <description><![CDATA[<p>Skips heavy browser stalls completely.</p>]]></description>
+  </item>
+</channel></rss>"#;
+        let (bytes, _) = format_alternate_payload(
+            AlternateFormat::Rss,
+            rss_cdata,
+            &[],
+            "https://example.test/feed.rss",
+            "feed_rss",
+        )
+        .expect("cdata rss format");
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("<title>Rust &amp; Systems</title>"));
+        assert!(html.contains("Fast Path Optimization"));
+        assert!(html.contains("Skips heavy browser stalls completely."));
+
+        assert!(format_alternate_payload(
+            AlternateFormat::Rss,
+            b"<html><body>not a feed</body></html>",
+            &[],
+            "https://www.reddit.com/r/rust.rss",
+            "reddit_rss",
+        )
+        .is_err());
     }
 }
