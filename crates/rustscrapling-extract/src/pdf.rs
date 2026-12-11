@@ -17,6 +17,10 @@ use std::rc::Rc;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::Serialize;
 
+use crate::tables::{
+    build_extracted_table, collapse_whitespace, infer_cell_type, split_inferred_headers,
+    ColumnType, TableExtractionResult, TableKind,
+};
 use crate::{build_stats, rank, ExtractOptions, ExtractedPage, Metadata};
 
 /// Default upper bound on raw PDF payload size (32 MiB).
@@ -241,6 +245,76 @@ pub fn extract_pdf_page(
         stats,
         structured: None,
     })
+}
+
+/// Extract structured tables from a PDF byte slice using text coordinates,
+/// column alignment clustering, and cross-page repeating-header merging (#289).
+///
+/// Reuses the same memory caps and empty-password R2-R6 decryption pipeline as
+/// [`extract_pdf`].
+pub fn extract_tables_from_pdf(
+    bytes: &[u8],
+    options: PdfExtractOptions,
+) -> Result<TableExtractionResult, PdfError> {
+    if bytes.len() > options.max_bytes {
+        return Err(PdfError::TooLarge {
+            size: bytes.len(),
+            max_bytes: options.max_bytes,
+        });
+    }
+    if !has_pdf_magic(bytes) {
+        return Err(PdfError::Invalid("missing %PDF- header".into()));
+    }
+
+    let doc = PdfDoc::parse(bytes, options)?;
+    let page_entries = doc.collect_pages(options.max_pages);
+    let page_count = if !page_entries.is_empty() {
+        page_entries.len()
+    } else {
+        doc.pages_tree_count().unwrap_or(0)
+    };
+    if page_count == 0 {
+        return Err(PdfError::Invalid("no pages found in PDF".into()));
+    }
+
+    let mut raw_tables: Vec<RawPdfTable> = Vec::new();
+    let mut any_text = false;
+    for (idx, entry) in page_entries.iter().enumerate() {
+        let page_num = idx + 1;
+        let spans = doc.extract_page_spans(entry)?;
+        if !spans.is_empty() {
+            any_text = true;
+        }
+        raw_tables.extend(detect_page_tables(&spans, page_num));
+    }
+
+    if !any_text {
+        return Err(PdfError::ImageOnly { page_count });
+    }
+
+    let merged = merge_multipage_pdf_tables(raw_tables);
+    let extracted = merged
+        .into_iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let num_cols = raw.rows.iter().map(Vec::len).max().unwrap_or(0);
+            let (headers, data_rows) = split_pdf_headers(raw.rows, num_cols);
+            let page_end = (raw.page_end > raw.page_start).then_some(raw.page_end);
+            build_extracted_table(
+                i + 1,
+                TableKind::PdfTable,
+                raw.heading,
+                None,
+                None,
+                Some(raw.page_start),
+                page_end,
+                headers,
+                data_rows,
+            )
+        })
+        .collect();
+
+    Ok(TableExtractionResult::from_tables(extracted))
 }
 
 fn build_markdown(title: Option<&str>, pages: &[&str]) -> String {
@@ -1316,6 +1390,596 @@ impl PdfDoc {
         };
         self.interpret_content_stream(&form_bytes, &scope, &resources.forms, depth + 1)
     }
+
+    fn extract_page_spans(&self, entry: &PageEntry) -> Result<Vec<PdfTextSpan>, PdfError> {
+        let Some(page_dict) = self.objects.get(&entry.obj_num).and_then(Obj::as_dict) else {
+            return Ok(Vec::new());
+        };
+        let owner = if page_dict.contains_key("Resources") {
+            Some(entry.obj_num)
+        } else {
+            entry.resources_owner
+        };
+        let resources = self.resources_of(owner)?;
+
+        let Some(contents) = page_dict.get("Contents") else {
+            return Ok(Vec::new());
+        };
+        let entries: &[Obj] = match self.resolve(contents, 0) {
+            Some(Obj::Array(arr)) => arr,
+            Some(other) => std::slice::from_ref(other),
+            None => &[],
+        };
+
+        let mut combined = Vec::new();
+        for item in entries {
+            self.charge_decoded(1)?;
+            let Some(Obj::Stream { dict, data }) = self.resolve(item, 0) else {
+                continue;
+            };
+            let decoded = self.decode_stream(dict, data)?;
+            if !combined.is_empty() {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(&decoded);
+        }
+
+        let scope = FontScope {
+            fonts: &resources.fonts,
+            parent: None,
+        };
+        let mut spans = Vec::new();
+        self.interpret_content_stream_spans(
+            &combined,
+            &scope,
+            &resources.forms,
+            IDENTITY_MATRIX,
+            0,
+            &mut spans,
+        )?;
+        Ok(spans)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn interpret_content_stream_spans(
+        &self,
+        stream: &[u8],
+        fonts: &FontScope<'_>,
+        forms: &HashMap<String, u32>,
+        initial_ctm: [f64; 6],
+        depth: usize,
+        spans: &mut Vec<PdfTextSpan>,
+    ) -> Result<(), PdfError> {
+        if depth > 8 {
+            return Ok(());
+        }
+        let mut operands: Vec<ContentToken> = Vec::new();
+        let mut current_font: Option<&FontDecoder> = None;
+        let mut font_size: f64 = 10.0;
+        let mut leading: f64 = 12.0;
+        let mut ctm = initial_ctm;
+        let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+        let mut tm = IDENTITY_MATRIX;
+        let mut tlm = IDENTITY_MATRIX;
+
+        let decode_bytes = |bytes: &[u8], font: Option<&FontDecoder>| -> Result<String, PdfError> {
+            let remaining = MAX_EXPANSION_BYTES.saturating_sub(self.expansion_used.get());
+            match decode_text_bytes(bytes, font, remaining) {
+                Some(text) => {
+                    self.charge_expansion(text.len())?;
+                    Ok(text)
+                }
+                None => {
+                    self.charge_expansion(remaining.saturating_add(1))?;
+                    Ok(String::new())
+                }
+            }
+        };
+
+        for tok in content_tokens(stream) {
+            match tok {
+                ContentToken::Op(op) => {
+                    match op.as_str() {
+                        "q" => {
+                            if ctm_stack.len() < 64 {
+                                ctm_stack.push(ctm);
+                            }
+                        }
+                        "Q" => {
+                            if let Some(prev) = ctm_stack.pop() {
+                                ctm = prev;
+                            }
+                        }
+                        "cm" => {
+                            if operands.len() >= 6 {
+                                let base = operands.len() - 6;
+                                let m = [
+                                    operands[base].as_f64().unwrap_or(1.0),
+                                    operands[base + 1].as_f64().unwrap_or(0.0),
+                                    operands[base + 2].as_f64().unwrap_or(0.0),
+                                    operands[base + 3].as_f64().unwrap_or(1.0),
+                                    operands[base + 4].as_f64().unwrap_or(0.0),
+                                    operands[base + 5].as_f64().unwrap_or(0.0),
+                                ];
+                                ctm = mul_matrix(m, ctm);
+                            }
+                        }
+                        "BT" => {
+                            tm = IDENTITY_MATRIX;
+                            tlm = IDENTITY_MATRIX;
+                        }
+                        "ET" => {
+                            tm = IDENTITY_MATRIX;
+                            tlm = IDENTITY_MATRIX;
+                        }
+                        "Tf" => {
+                            if operands.len() >= 2 {
+                                if let ContentToken::Name(ref fname) = operands[operands.len() - 2]
+                                {
+                                    current_font = fonts.get(fname);
+                                }
+                                let sz =
+                                    operands[operands.len() - 1].as_f64().unwrap_or(10.0).abs();
+                                if sz > 0.1 {
+                                    font_size = sz;
+                                }
+                            }
+                        }
+                        "TL" => {
+                            if let Some(val) = operands.last().and_then(ContentToken::as_f64) {
+                                leading = val;
+                            }
+                        }
+                        "T*" => {
+                            tlm = mul_matrix([1.0, 0.0, 0.0, 1.0, 0.0, -leading], tlm);
+                            tm = tlm;
+                        }
+                        "Td" => {
+                            if operands.len() >= 2 {
+                                let tx = operands[operands.len() - 2].as_f64().unwrap_or(0.0);
+                                let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
+                                tlm = mul_matrix([1.0, 0.0, 0.0, 1.0, tx, ty], tlm);
+                                tm = tlm;
+                            }
+                        }
+                        "TD" => {
+                            if operands.len() >= 2 {
+                                let tx = operands[operands.len() - 2].as_f64().unwrap_or(0.0);
+                                let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
+                                leading = -ty;
+                                tlm = mul_matrix([1.0, 0.0, 0.0, 1.0, tx, ty], tlm);
+                                tm = tlm;
+                            }
+                        }
+                        "Tm" => {
+                            if operands.len() >= 6 {
+                                let base = operands.len() - 6;
+                                tm = [
+                                    operands[base].as_f64().unwrap_or(1.0),
+                                    operands[base + 1].as_f64().unwrap_or(0.0),
+                                    operands[base + 2].as_f64().unwrap_or(0.0),
+                                    operands[base + 3].as_f64().unwrap_or(1.0),
+                                    operands[base + 4].as_f64().unwrap_or(0.0),
+                                    operands[base + 5].as_f64().unwrap_or(0.0),
+                                ];
+                                tlm = tm;
+                            }
+                        }
+                        "Tj" | "'" | "\"" => {
+                            if op == "'" || op == "\"" {
+                                tlm = mul_matrix([1.0, 0.0, 0.0, 1.0, 0.0, -leading], tlm);
+                                tm = tlm;
+                            }
+                            if let Some(ContentToken::Str(bytes)) = operands.last() {
+                                let decoded = decode_bytes(bytes, current_font)?;
+                                let eff_size = effective_font_size(font_size, tm, ctm);
+                                let combined = mul_matrix(tm, ctm);
+                                let width = approx_text_width(&decoded, eff_size);
+                                let trimmed = collapse_whitespace(&decoded);
+                                if !trimmed.is_empty() {
+                                    spans.push(PdfTextSpan {
+                                        x: combined[4],
+                                        y: combined[5],
+                                        end_x: combined[4] + width,
+                                        font_size: eff_size,
+                                        text: trimmed,
+                                    });
+                                }
+                                tm[4] += approx_text_width(&decoded, font_size);
+                            }
+                        }
+                        "TJ" => {
+                            if let Some(ContentToken::Array(items)) = operands.last() {
+                                let eff_size = effective_font_size(font_size, tm, ctm);
+                                let mut buf = String::new();
+                                let mut start_x = mul_matrix(tm, ctm)[4];
+                                let mut start_y = mul_matrix(tm, ctm)[5];
+                                let mut seg_width = 0.0;
+
+                                let flush_buf = |buf: &mut String,
+                                                 start_x: f64,
+                                                 start_y: f64,
+                                                 seg_width: f64,
+                                                 spans: &mut Vec<PdfTextSpan>| {
+                                    let trimmed = collapse_whitespace(buf);
+                                    if !trimmed.is_empty() {
+                                        spans.push(PdfTextSpan {
+                                            x: start_x,
+                                            y: start_y,
+                                            end_x: start_x + seg_width,
+                                            font_size: eff_size,
+                                            text: trimmed,
+                                        });
+                                    }
+                                    buf.clear();
+                                };
+
+                                for item in items {
+                                    match item {
+                                        ContentToken::Str(bytes) => {
+                                            let decoded = decode_bytes(bytes, current_font)?;
+                                            if buf.is_empty() {
+                                                let combined = mul_matrix(tm, ctm);
+                                                start_x = combined[4];
+                                                start_y = combined[5];
+                                                seg_width = 0.0;
+                                            }
+                                            let w = approx_text_width(&decoded, eff_size);
+                                            buf.push_str(&decoded);
+                                            seg_width += w;
+                                            tm[4] += approx_text_width(&decoded, font_size);
+                                        }
+                                        ContentToken::Num(kern) => {
+                                            let shift = -kern / 1000.0 * font_size;
+                                            if *kern <= -600.0 {
+                                                flush_buf(
+                                                    &mut buf, start_x, start_y, seg_width, spans,
+                                                );
+                                                tm[4] += shift;
+                                                seg_width = 0.0;
+                                            } else if *kern <= -180.0 {
+                                                push_space_if_needed(&mut buf);
+                                                tm[4] += shift;
+                                                seg_width += -kern / 1000.0 * eff_size;
+                                            } else {
+                                                tm[4] += shift;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                flush_buf(&mut buf, start_x, start_y, seg_width, spans);
+                            }
+                        }
+                        "Do" => {
+                            if let Some(ContentToken::Name(ref name)) = operands.last() {
+                                if let Some(&form_num) = forms.get(name) {
+                                    self.interpret_form_spans(form_num, fonts, ctm, depth, spans)?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    operands.clear();
+                }
+                other => {
+                    if operands.len() == MAX_OPERANDS {
+                        operands.remove(0);
+                    }
+                    operands.push(other);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn interpret_form_spans(
+        &self,
+        form_num: u32,
+        caller_fonts: &FontScope<'_>,
+        ctm: [f64; 6],
+        depth: usize,
+        spans: &mut Vec<PdfTextSpan>,
+    ) -> Result<(), PdfError> {
+        let Some(Obj::Stream { dict, data }) = self.objects.get(&form_num) else {
+            return Ok(());
+        };
+        let Ok(resources) = self.resources_of(Some(form_num)) else {
+            return Ok(());
+        };
+        let Ok(form_bytes) = self.decode_stream(dict, data) else {
+            return Ok(());
+        };
+        let scope = FontScope {
+            fonts: &resources.fonts,
+            parent: Some(caller_fonts),
+        };
+        self.interpret_content_stream_spans(
+            &form_bytes,
+            &scope,
+            &resources.forms,
+            ctm,
+            depth + 1,
+            spans,
+        )
+    }
+}
+
+const IDENTITY_MATRIX: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn mul_matrix(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
+    [
+        m1[0] * m2[0] + m1[1] * m2[2],
+        m1[0] * m2[1] + m1[1] * m2[3],
+        m1[2] * m2[0] + m1[3] * m2[2],
+        m1[2] * m2[1] + m1[3] * m2[3],
+        m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
+        m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+    ]
+}
+
+fn effective_font_size(font_size: f64, tm: [f64; 6], ctm: [f64; 6]) -> f64 {
+    let combined = mul_matrix(tm, ctm);
+    let scale = (combined[0].hypot(combined[1]) + combined[2].hypot(combined[3])) * 0.5;
+    let sz = font_size * if scale > 0.01 { scale } else { 1.0 };
+    sz.clamp(4.0, 72.0)
+}
+
+fn approx_text_width(text: &str, font_size: f64) -> f64 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                font_size * 0.52
+            } else {
+                font_size * 0.95
+            }
+        })
+        .sum()
+}
+
+#[derive(Clone, Debug)]
+struct PdfTextSpan {
+    x: f64,
+    y: f64,
+    end_x: f64,
+    font_size: f64,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct PdfVisualRow {
+    y: f64,
+    cells: Vec<(f64, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct RawPdfTable {
+    page_start: usize,
+    page_end: usize,
+    heading: Option<String>,
+    col_xs: Vec<f64>,
+    rows: Vec<Vec<String>>,
+}
+
+fn detect_page_tables(spans: &[PdfTextSpan], page_num: usize) -> Vec<RawPdfTable> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let avg_font = spans.iter().map(|s| s.font_size).sum::<f64>() / spans.len() as f64;
+    let row_tol = (avg_font * 0.45).clamp(2.5, 8.0);
+    let cell_gap = (avg_font * 1.1).clamp(6.0, 20.0);
+
+    // 1. Sort top-to-bottom (descending y), then left-to-right (ascending x).
+    let mut sorted: Vec<&PdfTextSpan> = spans.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.y.partial_cmp(&a.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    // 2. Group spans into visual rows by y proximity.
+    let mut row_groups: Vec<(f64, Vec<&PdfTextSpan>)> = Vec::new();
+    for span in sorted {
+        if let Some((row_y, group)) = row_groups.last_mut() {
+            if (*row_y - span.y).abs() <= row_tol {
+                group.push(span);
+                continue;
+            }
+        }
+        row_groups.push((span.y, vec![span]));
+    }
+
+    // 3. Within each visual row, merge horizontally adjacent spans into cells.
+    let mut visual_rows: Vec<PdfVisualRow> = Vec::with_capacity(row_groups.len());
+    for (row_y, mut group) in row_groups {
+        group.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cells: Vec<(f64, f64, String)> = Vec::new();
+        for span in group {
+            if let Some((_, prev_end_x, prev_text)) = cells.last_mut() {
+                if span.x - *prev_end_x <= cell_gap {
+                    if !prev_text.is_empty() && !span.text.is_empty() {
+                        prev_text.push(' ');
+                    }
+                    prev_text.push_str(&span.text);
+                    *prev_end_x = prev_end_x.max(span.end_x);
+                    continue;
+                }
+            }
+            cells.push((span.x, span.end_x, span.text.clone()));
+        }
+        visual_rows.push(PdfVisualRow {
+            y: row_y,
+            cells: cells.into_iter().map(|(x, _, t)| (x, t)).collect(),
+        });
+    }
+
+    // 4. Segment contiguous runs of multi-column rows (>= 2 cells) into table blocks.
+    let mut tables = Vec::new();
+    let mut idx = 0usize;
+    let mut last_heading: Option<String> = None;
+
+    while idx < visual_rows.len() {
+        if visual_rows[idx].cells.len() < 2 {
+            if visual_rows[idx].cells.len() == 1 {
+                let candidate = visual_rows[idx].cells[0].1.trim();
+                if !candidate.is_empty() && candidate.chars().count() <= 80 {
+                    last_heading = Some(candidate.to_owned());
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < visual_rows.len() && visual_rows[idx].cells.len() >= 2 {
+            // Break if vertical spacing jumps dramatically (> 4x typical line height).
+            if idx > start {
+                let dy = (visual_rows[idx - 1].y - visual_rows[idx].y).abs();
+                if dy > (avg_font * 4.5).max(48.0) {
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        let block = &visual_rows[start..idx];
+        if block.len() >= 2 {
+            if let Some(raw_table) = align_pdf_block(block, page_num, avg_font, last_heading.take())
+            {
+                tables.push(raw_table);
+            }
+        }
+    }
+
+    tables
+}
+
+fn align_pdf_block(
+    block: &[PdfVisualRow],
+    page_num: usize,
+    avg_font: f64,
+    heading: Option<String>,
+) -> Option<RawPdfTable> {
+    let col_tol = (avg_font * 1.6).clamp(12.0, 28.0);
+    let mut all_xs: Vec<f64> = block
+        .iter()
+        .flat_map(|row| row.cells.iter().map(|(x, _)| *x))
+        .collect();
+    all_xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Cluster cell x-coordinates into column anchors.
+    let mut clusters: Vec<(f64, usize)> = Vec::new();
+    for x in all_xs {
+        if let Some((mean, count)) = clusters.last_mut() {
+            if (x - *mean).abs() <= col_tol {
+                *mean = (*mean * *count as f64 + x) / (*count as f64 + 1.0);
+                *count += 1;
+                continue;
+            }
+        }
+        clusters.push((x, 1));
+    }
+
+    let col_xs: Vec<f64> = clusters.into_iter().map(|(mean, _)| mean).collect();
+    if col_xs.len() < 2 {
+        return None;
+    }
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(block.len());
+    for vrow in block {
+        let mut cells = vec![String::new(); col_xs.len()];
+        for (x, text) in &vrow.cells {
+            let best_col = col_xs
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (*a - *x)
+                        .abs()
+                        .partial_cmp(&(*b - *x).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            if !cells[best_col].is_empty() && !text.is_empty() {
+                cells[best_col].push(' ');
+            }
+            cells[best_col].push_str(text);
+        }
+        rows.push(cells);
+    }
+
+    // Drop any column that ended up empty across all rows.
+    let active_cols: Vec<usize> = (0..col_xs.len())
+        .filter(|&c| rows.iter().any(|r| !r[c].trim().is_empty()))
+        .collect();
+    if active_cols.len() < 2 {
+        return None;
+    }
+    let filtered_xs: Vec<f64> = active_cols.iter().map(|&c| col_xs[c]).collect();
+    let filtered_rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|r| active_cols.iter().map(|&c| r[c].clone()).collect())
+        .collect();
+
+    Some(RawPdfTable {
+        page_start: page_num,
+        page_end: page_num,
+        heading,
+        col_xs: filtered_xs,
+        rows: filtered_rows,
+    })
+}
+
+fn merge_multipage_pdf_tables(tables: Vec<RawPdfTable>) -> Vec<RawPdfTable> {
+    let mut merged: Vec<RawPdfTable> = Vec::new();
+    for next in tables {
+        let can_merge = merged.last().is_some_and(|prev| {
+            let adjacent_page = prev.page_end + 1 == next.page_start;
+            let same_cols = !prev.rows.is_empty()
+                && !next.rows.is_empty()
+                && prev.rows[0].len() == next.rows[0].len();
+            if !adjacent_page || !same_cols {
+                return false;
+            }
+            let same_header = prev.rows[0] == next.rows[0];
+            let aligned_cols = prev.col_xs.len() == next.col_xs.len()
+                && prev
+                    .col_xs
+                    .iter()
+                    .zip(next.col_xs.iter())
+                    .all(|(a, b)| (a - b).abs() <= 18.0);
+            same_header || (aligned_cols && next.heading.is_none())
+        });
+
+        if can_merge {
+            let prev = merged.last_mut().expect("checked non-empty");
+            let skip = usize::from(prev.rows[0] == next.rows[0]);
+            prev.rows.extend(next.rows.into_iter().skip(skip));
+            prev.page_end = next.page_end;
+        } else {
+            merged.push(next);
+        }
+    }
+    merged
+}
+
+fn split_pdf_headers(
+    mut rows: Vec<Vec<String>>,
+    num_cols: usize,
+) -> (Vec<String>, Vec<Vec<String>>) {
+    if rows.len() >= 2 {
+        let first_all_non_empty_text = rows[0].iter().all(|cell| {
+            let t = cell.trim();
+            !t.is_empty()
+                && matches!(
+                    infer_cell_type(t).map(|(ty, _)| ty),
+                    Some(ColumnType::String)
+                )
+        });
+        if first_all_non_empty_text {
+            let headers = rows.remove(0);
+            return (headers, rows);
+        }
+    }
+    split_inferred_headers(rows, num_cols)
 }
 
 fn push_newline(out: &mut String) {

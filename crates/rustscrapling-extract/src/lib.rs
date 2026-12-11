@@ -17,6 +17,7 @@ mod rank;
 mod sanitize;
 pub mod source_tier;
 pub mod structured;
+pub mod tables;
 pub mod warc;
 
 pub use binary::{detect_binary_info, is_non_text_binary, sniff_binary_media_type, BinaryInfo};
@@ -30,8 +31,9 @@ pub use outline::{
     MarkdownSection, OutlineSection, QueryFilterResult, SectionSelectError, SectionSelection,
 };
 pub use pdf::{
-    extract_pdf, extract_pdf_page, is_pdf, ExtractedPdf, PdfError, PdfExtractOptions, PdfMetadata,
-    DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PAGES, DEFAULT_MAX_PDF_BYTES,
+    extract_pdf, extract_pdf_page, extract_tables_from_pdf, is_pdf, ExtractedPdf, PdfError,
+    PdfExtractOptions, PdfMetadata, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_PAGES,
+    DEFAULT_MAX_PDF_BYTES,
 };
 pub use provenance::{
     deterministic_hash, extract_with_provenance, provenance_from_extracted_page, sha256_digest,
@@ -43,6 +45,12 @@ pub use source_tier::{
     format_md_tier_tag, PrimaryLinkCandidate, SourceClassificationInput, SourceSignal, SourceTier,
 };
 pub use structured::{extract_structured, extract_structured_from_raw, StructuredData};
+pub use tables::{
+    build_extracted_table, extract_tables_from_dom, extract_tables_from_html, infer_cell_type,
+    infer_column_meta, normalize_jp_ascii, render_tables_csv, render_tables_html,
+    render_tables_jsonl, render_tables_markdown, ColumnMeta, ColumnType, ExtractedTable,
+    TableExtractionResult, TableKind,
+};
 pub use warc::{
     append_warc_response, read_warc_responses, replay_warc_provenance, warc_date_from_unix_ms,
     WarcRecord, WarcWriter,
