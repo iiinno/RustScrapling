@@ -26,7 +26,7 @@ pub mod waf;
 pub use actions::{
     ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
 };
-pub use ad_domains::{ad_domains, resolve_blocked_domains, AD_DOMAINS};
+pub use ad_domains::{ad_domains, is_ad_domain, resolve_blocked_domains, AD_DOMAINS};
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
 pub use init_script::{InitScript, InitScriptError, INIT_SCRIPT_CDP_METHOD};
 pub use net_guard::{

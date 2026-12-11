@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustscrapling_http::{HttpClient, HttpRequest};
 use serde::{Deserialize, Serialize};
@@ -33,59 +32,7 @@ pub const APP_STORE_DIR_ENV: &str = "RUSTSCRAPLING_APP_STORE_DIR";
 pub const DEFAULT_BROKEN_THRESHOLD: u32 = 3;
 
 /// Marker used when redacting secret values from text or JSON outputs.
-pub const REDACTED_MARKER: &str = "[REDACTED]";
-
-const SECRET_HEADER_EXACT: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-auth-token",
-    "x-api-key",
-    "x-csrf-token",
-    "x-xsrf-token",
-    "x-access-token",
-    "x-session-token",
-    "x-signature",
-    "x-sign",
-    "x-hmac",
-    "x-hmac-signature",
-    "x-signing-key",
-    "x-secret",
-    "x-client-secret",
-];
-
-const SECRET_HEADER_SUBSTRINGS: &[&str] = &[
-    "auth",
-    "token",
-    "cookie",
-    "secret",
-    "signature",
-    "signing",
-    "apikey",
-    "api-key",
-    "password",
-    "passwd",
-    "credential",
-    "private-key",
-    "hmac",
-];
-
-const SECRET_QUERY_SUBSTRINGS: &[&str] = &[
-    "token",
-    "secret",
-    "auth",
-    "apikey",
-    "api_key",
-    "sig",
-    "signature",
-    "signing",
-    "key",
-    "password",
-    "passwd",
-    "session",
-    "cookie",
-];
+pub const REDACTED_MARKER: &str = crate::util::REDACTED_MARKER;
 
 const CERT_PINNING_INDICATORS: &[&str] = &[
     "certificate pinning",
@@ -534,10 +481,7 @@ pub enum AppFetchOutcome {
 
 /// Returns current Unix timestamp in seconds.
 pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::util::now_unix_s()
 }
 
 /// Validate an adapter name so it is safe as a filename without path traversal.
@@ -563,72 +507,22 @@ pub fn validate_adapter_name(name: &str) -> Result<String, String> {
 /// Returns `true` when an HTTP header name carries credentials, tokens, cookies,
 /// or signing material that must be isolated into the vault.
 pub fn is_secret_header(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    if SECRET_HEADER_EXACT.contains(&lower.as_str()) {
-        return true;
-    }
-    SECRET_HEADER_SUBSTRINGS
-        .iter()
-        .any(|needle| lower.contains(needle))
+    crate::util::is_sensitive_header_name(name)
 }
 
 /// Returns `true` when a URL query parameter name looks like a credential or signature.
 pub fn is_secret_query_param(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    SECRET_QUERY_SUBSTRINGS
-        .iter()
-        .any(|needle| lower == *needle || lower.contains(needle))
+    crate::util::is_sensitive_query_param(name)
 }
 
 /// Replace any occurrence of `secrets` in `text` with `[REDACTED]`.
 pub fn redact_secrets_from_str(text: &str, secrets: &[String]) -> String {
-    if text.is_empty() || secrets.is_empty() {
-        return text.to_owned();
-    }
-    let mut sorted: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|s| s.len() >= 4)
-        .collect();
-    sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    sorted.dedup();
-    let mut out = text.to_owned();
-    for secret in sorted {
-        if out.contains(secret) {
-            out = out.replace(secret, REDACTED_MARKER);
-        }
-    }
-    out
+    crate::util::redact_known_secrets_in_text(text, secrets)
 }
 
 /// Recursively redact `secrets` from a `serde_json::Value`.
 pub fn redact_secrets_from_json(value: &mut Value, secrets: &[String]) {
-    if secrets.is_empty() {
-        return;
-    }
-    match value {
-        Value::String(s) => {
-            let redacted = redact_secrets_from_str(s, secrets);
-            if redacted != *s {
-                *s = redacted;
-            }
-        }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                redact_secrets_from_json(item, secrets);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if is_secret_header(k) && v.is_string() {
-                    *v = Value::String(REDACTED_MARKER.to_owned());
-                } else {
-                    redact_secrets_from_json(v, secrets);
-                }
-            }
-        }
-        _ => {}
-    }
+    crate::util::redact_known_secrets_in_json(value, secrets);
 }
 
 /// Check if a text string indicates TLS certificate pinning or proxy capture rejection.

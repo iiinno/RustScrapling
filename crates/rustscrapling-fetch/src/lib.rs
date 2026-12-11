@@ -47,6 +47,7 @@ pub mod response;
 pub mod sticky_proxy;
 pub mod transport_profile;
 mod types;
+pub(crate) mod util;
 pub mod vault;
 pub mod waf;
 pub mod warmup;

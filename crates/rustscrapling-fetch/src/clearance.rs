@@ -18,13 +18,14 @@
 //! log raw cookie values or proxy credentials.
 
 use crate::handoff::{HandoffCookie, SessionHandoff};
+use crate::util::now_unix_s;
 use crate::waf::WafVendor;
 use rustscrapling_http::{HttpRequest, IpFamily};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// The cookie Cloudflare issues once a challenge is passed.
@@ -561,7 +562,6 @@ impl ClearanceStore {
     }
 
     /// `request` with the direct-egress clearance that applies to it, if any.
-    #[allow(dead_code)]
     pub(crate) fn prepare(
         &mut self,
         request: &HttpRequest,
@@ -572,7 +572,7 @@ impl ClearanceStore {
     /// `request` with the clearance that applies to it for `proxy_or_label`, if
     /// any, the text the browser read on that page, and the clearance's WAF
     /// vendor. A clearance from a different egress is never replayed (#69, #130).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn prepare_for_egress(
         &mut self,
         request: &HttpRequest,
@@ -627,15 +627,9 @@ impl ClearanceStore {
     }
 
     /// The direct-egress replay to `url` was accepted.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn confirm(&mut self, url: &str) {
         self.confirm_for_egress_and_family(url, None, None);
-    }
-
-    /// The replay to `url` on `proxy_or_label` was accepted (#69).
-    #[allow(dead_code)]
-    pub(crate) fn confirm_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
-        self.confirm_for_egress_and_family(url, proxy_or_label, None);
     }
 
     /// The replay to `url` on `(proxy_or_label, ip_family)` was accepted (#69, #135).
@@ -658,7 +652,7 @@ impl ClearanceStore {
     }
 
     /// The direct-egress replay to `url` was refused.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn refuse(&mut self, url: &str) {
         self.refuse_for_egress_and_family(url, None, None);
     }
@@ -666,7 +660,7 @@ impl ClearanceStore {
     /// The replay to `url` on `proxy_or_label` was refused: its clearance for
     /// that egress is immediately evicted. One that never worked rests only
     /// `(host, egress)` without affecting other egresses (#69, #130).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn refuse_for_egress(&mut self, url: &str, proxy_or_label: Option<&str>) {
         self.refuse_for_egress_and_family(url, proxy_or_label, None);
     }
@@ -736,13 +730,6 @@ fn first_party_partition(partition: Option<&Value>, page: &Url) -> bool {
             || host
                 .strip_suffix(&site_host)
                 .is_some_and(|prefix| prefix.ends_with('.')))
-}
-
-fn now_unix_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 /// Default maximum number of per-request telemetry rows retained in SQLite.
 pub const DEFAULT_MAX_TELEMETRY_ROWS: usize = 50_000;
@@ -483,10 +483,7 @@ pub struct LearnedExport {
 }
 
 pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    crate::util::now_unix_ms()
 }
 
 fn tier_to_str(t: FetchTier) -> &'static str {

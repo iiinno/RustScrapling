@@ -91,48 +91,6 @@ const ANALYTICS_PATH_PATTERNS: &[&str] = &[
     "/service-worker.js",
 ];
 
-const SENSITIVE_HEADER_NAMES: &[&str] = &[
-    "cookie",
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-access-token",
-    "x-session-token",
-    "x-csrf-token",
-    "x-xsrf-token",
-    "csrf-token",
-    "xsrf-token",
-    "x-token",
-    "x-secret",
-    "x-amz-security-token",
-    "x-goog-api-key",
-    "ocp-apim-subscription-key",
-];
-
-const SENSITIVE_QUERY_PARAMS: &[&str] = &[
-    "api_key",
-    "apikey",
-    "token",
-    "access_token",
-    "auth",
-    "authorization",
-    "secret",
-    "key",
-    "session",
-    "session_id",
-    "sid",
-    "sig",
-    "signature",
-    "password",
-    "passwd",
-    "jwt",
-    "bearer",
-    "csrf",
-    "xsrf",
-];
-
 const IGNORED_TRANSPORT_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -620,23 +578,11 @@ pub struct AdapterRunResult {
 // ---------------------------------------------------------------------------
 
 pub fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    SENSITIVE_HEADER_NAMES.contains(&lower.as_str())
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("auth")
+    crate::util::is_sensitive_header_name(name)
 }
 
 pub fn is_sensitive_query_param(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("password")
+    crate::util::is_sensitive_query_param(name)
 }
 
 fn is_ignored_transport_header(name: &str) -> bool {
@@ -1732,13 +1678,7 @@ pub fn render_items_markdown(adapter: &SiteAdapter, items: &[AdapterItem]) -> St
     out.trim_end().to_owned() + "\n"
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+use crate::util::escape_html;
 
 /// Render mapped adapter items into semantic HTML suitable for downstream
 /// `FetchResponse` extraction pipelines (`rscr auto`, `--md`, `--query`, etc.).

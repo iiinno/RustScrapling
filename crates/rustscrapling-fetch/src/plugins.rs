@@ -512,6 +512,10 @@ impl WorkerCallError {
 pub struct PluginRegistry {
     pub plugins: Vec<PluginManifest>,
     pub playbooks: Vec<PlaybookSpec>,
+    /// Precompiled `url_pattern` regexes keyed by plugin ID (`Result<Regex, String>`
+    /// so invalid patterns are recorded once at load time and surfaced on dispatch
+    /// as `FetchHandlerErrorKind::InvalidPattern`).
+    compiled_url_patterns: HashMap<String, Result<regex::Regex, String>>,
     workers: Arc<WorkerPool>,
 }
 
@@ -598,6 +602,12 @@ impl PluginRegistry {
                 }
                 manifest.base_dir = Some(root.to_path_buf());
                 if !self.plugins.iter().any(|p| p.id == manifest.id) {
+                    if let Some(raw_pattern) = &manifest.url_pattern {
+                        let compiled = regex::Regex::new(raw_pattern)
+                            .map_err(|e| format!("invalid url_pattern '{raw_pattern}': {e}"));
+                        self.compiled_url_patterns
+                            .insert(manifest.id.clone(), compiled);
+                    }
                     self.plugins.push(manifest);
                 }
             } else if name.ends_with(".playbook.json") {
@@ -661,14 +671,27 @@ impl PluginRegistry {
                 continue;
             }
             if let Some(raw_pattern) = &plugin.url_pattern {
-                let re = regex::Regex::new(raw_pattern).map_err(|e| {
-                    FetchHandlerError::new(
-                        &plugin.id,
-                        FetchHandlerErrorKind::InvalidPattern,
-                        format!("invalid url_pattern '{raw_pattern}': {e}"),
-                    )
-                })?;
-                if !re.is_match(target_url) {
+                let matched = match self.compiled_url_patterns.get(&plugin.id) {
+                    Some(Ok(re)) => re.is_match(target_url),
+                    Some(Err(msg)) => {
+                        return Err(FetchHandlerError::new(
+                            &plugin.id,
+                            FetchHandlerErrorKind::InvalidPattern,
+                            msg.clone(),
+                        ));
+                    }
+                    None => {
+                        let re = regex::Regex::new(raw_pattern).map_err(|e| {
+                            FetchHandlerError::new(
+                                &plugin.id,
+                                FetchHandlerErrorKind::InvalidPattern,
+                                format!("invalid url_pattern '{raw_pattern}': {e}"),
+                            )
+                        })?;
+                        re.is_match(target_url)
+                    }
+                };
+                if !matched {
                     continue;
                 }
             }
@@ -1170,15 +1193,7 @@ fn run_bounded(
 }
 
 pub fn domain_matches(pattern: &str, domain: &str) -> bool {
-    let pat = pattern.trim().to_ascii_lowercase();
-    let dom = domain.trim().to_ascii_lowercase();
-    if pat == "*" || pat == dom {
-        return true;
-    }
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        return dom == suffix || dom.ends_with(&format!(".{suffix}"));
-    }
-    false
+    crate::util::domain_pattern_matches(pattern, domain)
 }
 
 #[cfg(test)]

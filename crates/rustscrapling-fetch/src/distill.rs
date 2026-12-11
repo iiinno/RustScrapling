@@ -34,49 +34,6 @@ pub const DEFAULT_MIN_DISTILL_SCORE: f64 = 0.12;
 /// Maximum consecutive Rung 0 failures before a playbook is marked stale.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 1;
 
-/// Header names (lowercase) that may carry credentials or session secrets and
-/// must NEVER be persisted in a distilled playbook or emitted in plain logs.
-const SENSITIVE_HEADER_SUBSTRINGS: &[&str] = &[
-    "authorization",
-    "cookie",
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "x-key",
-    "auth",
-    "csrf",
-    "xsrf",
-    "session",
-    "passwd",
-    "password",
-    "signature",
-    "credential",
-    "bearer",
-];
-
-/// Query parameter names (lowercase) that may carry secrets and must be stripped.
-const SENSITIVE_QUERY_SUBSTRINGS: &[&str] = &[
-    "token",
-    "secret",
-    "key",
-    "apikey",
-    "api_key",
-    "auth",
-    "password",
-    "passwd",
-    "pwd",
-    "sig",
-    "signature",
-    "session",
-    "jwt",
-    "bearer",
-    "credential",
-    "access_token",
-    "refresh_token",
-    "id_token",
-];
-
 /// Non-essential tracking / cache-busting query parameter names stripped during
 /// query minimization.
 const TRACKING_QUERY_KEYS: &[&str] = &[
@@ -1306,28 +1263,12 @@ fn build_playbook_id(host: &str, page_path_pattern: &str) -> String {
     }
 }
 
-fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SENSITIVE_HEADER_SUBSTRINGS
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
+use crate::util::{
+    is_sensitive_header_name, looks_like_secret_value, redact_json_secrets, redact_secrets_in_text,
+};
 
 fn is_sensitive_query_param(key_lower: &str, value: &str) -> bool {
-    SENSITIVE_QUERY_SUBSTRINGS
-        .iter()
-        .any(|needle| key_lower == *needle || key_lower.contains(needle))
-        || looks_like_secret_value(value)
-}
-
-fn looks_like_secret_value(val: &str) -> bool {
-    let trimmed = val.trim();
-    trimmed.len() >= 16
-        && (trimmed.starts_with("Bearer ")
-            || trimmed.starts_with("Basic ")
-            || trimmed.starts_with("sk_")
-            || trimmed.starts_with("ghp_")
-            || trimmed.starts_with("eyJ"))
+    crate::util::is_sensitive_query_param(key_lower) || looks_like_secret_value(value)
 }
 
 fn sanitize_request_body(raw: &str) -> (String, usize) {
@@ -1338,31 +1279,6 @@ fn sanitize_request_body(raw: &str) -> (String, usize) {
     redact_json_secrets(&mut val, &mut count);
     let out = serde_json::to_string(&val).unwrap_or_else(|_| raw.to_owned());
     (out, count)
-}
-
-fn redact_json_secrets(val: &mut Value, count: &mut usize) {
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if is_sensitive_header_name(k) {
-                    *v = Value::String("[REDACTED]".into());
-                    *count += 1;
-                } else {
-                    redact_json_secrets(v, count);
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                redact_json_secrets(item, count);
-            }
-        }
-        Value::String(s) if looks_like_secret_value(s) => {
-            *s = "[REDACTED]".into();
-            *count += 1;
-        }
-        _ => {}
-    }
 }
 
 fn redact_url_for_display(raw: &str) -> String {
@@ -1387,19 +1303,6 @@ fn redact_url_for_display(raw: &str) -> String {
     }
     u.set_fragment(None);
     u.to_string()
-}
-
-fn redact_secrets_in_text(text: &str) -> String {
-    text.split_whitespace()
-        .map(|tok| {
-            if looks_like_secret_value(tok) {
-                "[REDACTED]"
-            } else {
-                tok
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn collect_json_strings(val: &Value, path: &str, out: &mut Vec<(String, String)>, depth: usize) {

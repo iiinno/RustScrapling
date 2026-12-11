@@ -8,6 +8,7 @@
 //! the same passphrase. The audit log records operations without secret
 //! values. Nothing is sent anywhere: the vault has no network code.
 
+use crate::util::now_unix_ms;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::pbkdf2;
@@ -17,7 +18,6 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use crate::private_file;
@@ -78,13 +78,6 @@ impl Default for StoredVault {
             entries: BTreeMap::new(),
         }
     }
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Entries are stored under `scope::key_id`; a scope containing `::` would

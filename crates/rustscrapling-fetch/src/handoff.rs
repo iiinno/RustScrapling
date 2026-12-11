@@ -47,13 +47,7 @@ pub struct SessionHandoff {
     pub captured_at_unix_ms: u64,
 }
 
-/// RFC 6265 §5.1.3 domain-match: `host` equals `domain` or is a subdomain of it.
-fn domain_matches(host: &str, domain: &str) -> bool {
-    host == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
+use crate::util::domain_matches;
 
 /// RFC 6265 §5.1.4 path-match: `/app` matches `/app` and `/app/x`, not `/apple`.
 fn path_matches(request_path: &str, cookie_path: &str) -> bool {

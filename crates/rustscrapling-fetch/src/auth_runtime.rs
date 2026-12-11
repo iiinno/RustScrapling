@@ -28,6 +28,7 @@ use crate::blocked_page;
 use crate::escalate::{domain, overall_timeout_error, visible_text_len};
 use crate::login_wall::is_login_url;
 use crate::types::{FetchError, FetchErrorKind, FetchResponse, FetchTier, TierAttemptTrace};
+use crate::util::now_unix_s;
 use crate::{Fetcher, Learned};
 use rustscrapling_http::{HttpClient, HttpRequest};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 use zeroize::Zeroize;
@@ -380,13 +381,6 @@ fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
 
 fn has_header_ctl(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
-}
-
-fn now_unix_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn is_provider_host(grant: &AuthGrant, url: &str) -> bool {

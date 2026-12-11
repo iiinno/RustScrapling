@@ -5,8 +5,8 @@
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use md5::{Digest, Md5};
-use sha2::{Sha256, Sha384, Sha512};
+use md5::{Digest as _, Md5};
+use sha2::{Digest as _, Sha256, Sha384, Sha512};
 
 /// Algorithm 2, step a: the padding that stands in for a short password.
 const PASSWORD_PAD: [u8; 32] = [

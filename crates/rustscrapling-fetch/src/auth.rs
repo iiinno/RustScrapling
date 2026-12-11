@@ -20,13 +20,13 @@
 use crate::login_wall::{detect_login_wall, has_main_password_input};
 use crate::private_file;
 use crate::types::{FetchError, FetchErrorKind};
+use crate::util::now_unix_s;
 use rustscrapling_dom::html5_backend::{parse_html, Html5Options};
 use rustscrapling_select::css::css;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 /// Environment variable opting the daemon into authenticated profile usage (D-063).
@@ -863,13 +863,6 @@ fn ensure_private_dir(path: &Path) -> Result<(), FetchError> {
             .map_err(|e| auth_store_error(format!("setting 0700 on {}: {e}", path.display())))?;
     }
     Ok(())
-}
-
-fn now_unix_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 pub fn auth_required_error(
