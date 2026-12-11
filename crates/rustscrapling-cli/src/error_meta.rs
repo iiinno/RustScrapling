@@ -394,9 +394,11 @@ pub fn exit_code_for_kind(kind: &str) -> u8 {
         "timeout" | "stage_timeout" | "rate_limited" | "dns" | "connection_reset"
         | "unexpected_eof" | "proxy" | "auth_busy" | "transport" => EXIT_TRANSIENT,
         "source_refused" | "blocked" | "blocked_by_policy" => EXIT_BLOCKED,
-        "login_required" | "auth_required" | "auth_consent_required" | "auth_scope" => {
-            EXIT_AUTH_REQUIRED
-        }
+        "login_required"
+        | "login_wall"
+        | "auth_required"
+        | "auth_consent_required"
+        | "auth_scope" => EXIT_AUTH_REQUIRED,
         "empty" | "needs_rendering" | "render_failed" | "thin" => EXIT_CONTENT_INSUFFICIENT,
         _ => EXIT_OTHER,
     }
@@ -413,9 +415,11 @@ fn base_meta_for_kind(kind: &str) -> (u8, bool, &'static str) {
         "dns" | "connection_reset" | "unexpected_eof" | "auth_busy" => (code, true, "retry"),
         "proxy" => (code, true, "check_proxy"),
         "source_refused" | "blocked" | "blocked_by_policy" => (code, false, "respect_block"),
-        "login_required" | "auth_required" | "auth_consent_required" | "auth_scope" => {
-            (code, false, "auth_add")
-        }
+        "login_required"
+        | "login_wall"
+        | "auth_required"
+        | "auth_consent_required"
+        | "auth_scope" => (code, false, "auth_add"),
         "empty" | "needs_rendering" | "thin" => (code, false, "escalate_browser"),
         "render_failed" => (code, true, "escalate_browser"),
         "unavailable" | "browser_unavailable" | "browser_sandbox_unavailable" | "browser" => {
@@ -763,7 +767,11 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
 
         "blocked_by_policy" => None,
 
-        "login_required" | "auth_required" | "auth_consent_required" | "auth_scope" => safe_host
+        "login_required"
+        | "login_wall"
+        | "auth_required"
+        | "auth_consent_required"
+        | "auth_scope" => safe_host
             .as_deref()
             .map(|host| format!("{CANONICAL_BIN} auth add {}", shell_token(host))),
 
@@ -932,6 +940,7 @@ pub fn error_kinds_catalog() -> Value {
         "blocked",
         "blocked_by_policy",
         "login_required",
+        "login_wall",
         "auth_required",
         "auth_consent_required",
         "auth_scope",
@@ -1015,6 +1024,7 @@ mod tests {
             ("blocked", 4),
             ("blocked_by_policy", 4),
             ("login_required", 5),
+            ("login_wall", 5),
             ("auth_required", 5),
             ("auth_consent_required", 5),
             ("auth_scope", 5),

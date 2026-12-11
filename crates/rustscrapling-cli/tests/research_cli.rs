@@ -507,3 +507,117 @@ fn research_public_only_allows_local_provider_but_blocks_internal_result_urls() 
         .unwrap_or_else(|| panic!("expected final error JSON on stderr: {stderr}"));
     assert_eq!(final_err["error"]["kind"], "blocked_by_policy");
 }
+
+#[test]
+fn research_skips_truncated_login_wall_and_exits_5_when_all_walled() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind login wall server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://{addr}");
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path.starts_with("/walled") {
+                "<html><body><article><h1>RustXNG cuts query time 10x</h1>\
+                 <p>A brief teaser summary of the project.</p>\
+                 <p>Sign in or create a free account to keep reading.</p>\
+                 <p>By continuing, you agree to our Terms and Privacy Policy.</p>\
+                 <p>Every news story is free with an account. It takes a minute and needs no card.</p>\
+                 <p>Already have an account?</p>\
+                 <p>Create a free account to read every news story in full.</p>\
+                 </article></body></html>"
+            } else {
+                "<html><body><article><h1>Full RustXNG Benchmark</h1>\
+                 <p>RustXNG is an open-source Rust rewrite of SearXNG that executes metasearch queries with low memory overhead and fast response times.</p>\
+                 </article></body></html>"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 1. Only a login-walled URL -> research_skipped (login_wall) + exit code 5.
+    let walled_url = format!("{base}/walled");
+    let out_walled = cli_with_env(
+        &[
+            "research",
+            "RustXNG rewrite",
+            "--url",
+            &walled_url,
+            "--tier",
+            "http",
+            "--direct",
+            "--format",
+            "jsonl",
+        ],
+        &[],
+    );
+    let stderr_w = String::from_utf8_lossy(&out_walled.stderr);
+    assert_eq!(
+        out_walled.status.code(),
+        Some(5),
+        "expected auth exit code 5 when every page is login-walled, got {:?}; stderr={stderr_w}",
+        out_walled.status.code()
+    );
+    let events_w: Vec<serde_json::Value> = stderr_w
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let skipped = events_w
+        .iter()
+        .find(|v| v["event"] == "research_skipped")
+        .unwrap_or_else(|| panic!("expected research_skipped on stderr: {stderr_w}"));
+    assert_eq!(skipped["error_kind"], "login_wall");
+    let err_w = events_w
+        .iter()
+        .find(|v| v.get("error").is_some())
+        .unwrap_or_else(|| panic!("expected error JSON on stderr: {stderr_w}"));
+    assert_eq!(err_w["error"]["kind"], "login_wall");
+
+    // 2. Mixed walled + open article -> open article succeeds, walled one is skipped.
+    let open_url = format!("{base}/open");
+    let out_mixed = cli_with_env(
+        &[
+            "research",
+            "RustXNG rewrite",
+            "--url",
+            &walled_url,
+            "--url",
+            &open_url,
+            "--tier",
+            "http",
+            "--direct",
+            "--format",
+            "jsonl",
+        ],
+        &[],
+    );
+    let stdout_m = String::from_utf8_lossy(&out_mixed.stdout);
+    let stderr_m = String::from_utf8_lossy(&out_mixed.stderr);
+    assert!(out_mixed.status.success(), "{stderr_m}");
+    assert!(
+        stdout_m.contains("open-source Rust rewrite of SearXNG"),
+        "{stdout_m}"
+    );
+    assert!(
+        !stdout_m.contains("create a free account to keep reading"),
+        "walled teaser must not leak into emitted output: {stdout_m}"
+    );
+    assert!(
+        stderr_m.contains("\"error_kind\":\"login_wall\""),
+        "expected login_wall skip on stderr: {stderr_m}"
+    );
+}

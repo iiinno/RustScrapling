@@ -963,6 +963,19 @@ async fn fetch_one(
     if doc.blocks.is_empty() {
         return Err(skipped(&url, "empty_extraction", "no citable text blocks"));
     }
+    let full_text: String = doc
+        .blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(reason) = rustscrapling_extract::detect_truncated_login_wall(&full_text) {
+        return Err(skipped(
+            &url,
+            "login_wall",
+            format!("truncated by login wall ({reason})"),
+        ));
+    }
     Ok((digest, doc))
 }
 
@@ -1376,6 +1389,21 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
                         "kind": "blocked_by_policy",
                         "message": message,
                         "hint": "Every search result URL was blocked by network policy (RUSTSCRAPLING_PUBLIC_ONLY or destination guard)",
+                    }
+                })
+                .to_string());
+            }
+            if !failures.is_empty()
+                && failures
+                    .iter()
+                    .all(|f| matches!(f.kind.as_str(), "login_wall" | "login_required"))
+            {
+                return Err(json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "login_wall",
+                        "message": message,
+                        "hint": "Every search result was truncated by a login wall; authenticate with `rustscrapling auth add <domain>` or broaden the search query",
                     }
                 })
                 .to_string());
