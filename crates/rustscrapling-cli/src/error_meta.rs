@@ -645,9 +645,13 @@ fn shell_token(arg: &str) -> String {
     }
 }
 
-fn bumped_timeout_secs(current: Option<u64>) -> u64 {
+fn bumped_timeout_secs_for(subcommand: Option<&str>, current: Option<u64>) -> u64 {
     match current {
-        None | Some(0..=15) => 30,
+        None => match subcommand {
+            Some("auto" | "get" | "fetch" | "stealth") => 60,
+            _ => 30,
+        },
+        Some(0..=15) => 30,
         Some(s) if s < 60 => s.saturating_mul(2).min(120),
         Some(s) => s.saturating_add(60).min(600),
     }
@@ -675,6 +679,29 @@ fn is_proxy_transport(message: &str, hint: &str) -> bool {
     let m = message.to_ascii_lowercase();
     let h = hint.to_ascii_lowercase();
     m.contains("proxy") || h.contains("proxy")
+}
+
+fn is_redirect_loop(message: &str, hint: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    let h = hint.to_ascii_lowercase();
+    m.contains("too many redirects")
+        || m.contains("err_too_many_redirects")
+        || m.contains("redirect loop")
+        || h.contains("redirect loop")
+}
+
+fn canonical_root_for_redirect(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+        return None;
+    }
+    parsed.set_path("/");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
 }
 
 fn extract_suggested_command(ctx: &InvocationContext, safe_url: Option<&str>) -> String {
@@ -719,7 +746,7 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         .or_else(|| final_url.and_then(extract_safe_host));
     let browser_already_tried = ctx.is_browser_command() || attempts_include_browser(error_obj);
     let retry_cmd = ctx.safe_retry_command();
-    let bumped = bumped_timeout_secs(ctx.timeout_secs);
+    let bumped = bumped_timeout_secs_for(ctx.subcommand.as_deref(), ctx.timeout_secs);
 
     let (mut exit_code, mut retryable, mut suggested_action) = base_meta_for_kind(kind);
 
@@ -767,7 +794,18 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             .map(|(cmd, url)| format!("{CANONICAL_BIN} {cmd} {} --direct", shell_token(url))),
 
         "transport" => {
-            if is_proxy_transport(message, hint) {
+            if is_redirect_loop(message, hint) {
+                retryable = false;
+                suggested_action = "check_redirects";
+                safe_url.as_deref().map(|url| {
+                    if let Some(root) = canonical_root_for_redirect(url) {
+                        let cmd = retry_cmd.unwrap_or("auto");
+                        format!("{CANONICAL_BIN} {cmd} {}", shell_token(&root))
+                    } else {
+                        format!("{CANONICAL_BIN} get {} --no-redirects", shell_token(url))
+                    }
+                })
+            } else if is_proxy_transport(message, hint) {
                 exit_code = EXIT_TRANSIENT;
                 suggested_action = "check_proxy";
                 retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
@@ -1421,6 +1459,73 @@ mod tests {
         assert_eq!(
             out_unknown["error"]["suggested_command"],
             "rustscrapling extract get <URL> <OUTPUT_FILE>"
+        );
+    }
+
+    #[test]
+    fn redirect_loop_error_suggests_canonical_root_and_check_redirects() {
+        let err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "transport",
+                "message": "Browser navigation hit a redirect loop (too many redirects) at https://gigazine.net/news/",
+                "hint": "Target URL triggered a browser redirect loop; try the canonical URL (https://gigazine.net/) or inspect redirects with `rscr get --no-redirects`"
+            }
+        });
+        let (out, code) = enrich(err, &["rscr", "auto", "https://gigazine.net/news/"]);
+        assert_eq!(code, ExitCode::from(3));
+        assert_eq!(out["error"]["retryable"], false);
+        assert_eq!(out["error"]["suggested_action"], "check_redirects");
+        assert_eq!(
+            out["error"]["suggested_command"],
+            "rustscrapling auto https://gigazine.net/"
+        );
+
+        let root_err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "transport",
+                "message": "Browser navigation hit a redirect loop (too many redirects) at https://gigazine.net/",
+                "hint": "Target URL triggered a browser redirect loop"
+            }
+        });
+        let (root_out, _) = enrich(root_err, &["rscr", "auto", "https://gigazine.net/"]);
+        assert_eq!(root_out["error"]["suggested_action"], "check_redirects");
+        assert_eq!(
+            root_out["error"]["suggested_command"],
+            "rustscrapling get https://gigazine.net/ --no-redirects"
+        );
+    }
+
+    #[test]
+    fn default_auto_timeout_suggests_60s_while_research_suggests_30s() {
+        let err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "stage_timeout",
+                "message": "HTTP tier timed out after 15000ms",
+                "hint": "Increase --timeout or retry later"
+            }
+        });
+        let (auto_out, _) = enrich(err.clone(), &["rscr", "auto", "https://gigazine.net/news/"]);
+        assert_eq!(
+            auto_out["error"]["suggested_command"],
+            "rustscrapling auto https://gigazine.net/news/ --timeout 60"
+        );
+
+        let (explicit_out, _) = enrich(
+            err,
+            &[
+                "rscr",
+                "auto",
+                "https://gigazine.net/news/",
+                "--timeout",
+                "10",
+            ],
+        );
+        assert_eq!(
+            explicit_out["error"]["suggested_command"],
+            "rustscrapling auto https://gigazine.net/news/ --timeout 30"
         );
     }
 }

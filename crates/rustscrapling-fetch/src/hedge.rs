@@ -6,7 +6,7 @@
 //! first usable result and cancelling the other in-flight request.
 
 use crate::{
-    auto_http_tier_budget, content, content_defect, content_metrics, domain, escalatable,
+    content, content_defect, content_metrics, domain, effective_auto_http_tier_budget, escalatable,
     note_failure, overall_timeout_error, tier_name, FetchError, FetchErrorKind, FetchResponse,
     FetchTier, Fetcher, TierAttempt, TierAttemptTrace, TierStats, WafVendor, DEADLINE_TIER_HTTP,
 };
@@ -261,8 +261,9 @@ impl Fetcher {
             return None;
         };
 
-        let http_budget = auto_http_tier_budget(overall_budget, true)
-            .min(overall_deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let http_budget =
+            effective_auto_http_tier_budget(overall_budget, true, self.options.http_tier_timeout)
+                .min(overall_deadline.saturating_duration_since(tokio::time::Instant::now()));
         let http_deadline = tokio::time::Instant::now() + http_budget;
         let http_started = Instant::now();
         let browser_started = Instant::now();

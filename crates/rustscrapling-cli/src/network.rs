@@ -489,6 +489,63 @@ fn failure(
     document.to_string()
 }
 
+/// Returns `true` when an explicit `--proxy` or an environment proxy variable
+/// is active for this request (i.e. `--direct` was not passed) (#285).
+pub(crate) fn has_effective_proxy(options: &RequestOptions) -> bool {
+    if options.direct {
+        return false;
+    }
+    if options
+        .proxy
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+    {
+        return true;
+    }
+    const PROXY_ENV_VARS: &[&str] = &[
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    PROXY_ENV_VARS
+        .iter()
+        .any(|var| std::env::var(var).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// Compute the adaptive HTTP-tier budget for `rscr auto` (#285).
+///
+/// Compared to the baseline 1/3 split (10 s out of 30 s), heavy domestic news
+/// portals and proxied egress environments need more HTTP headroom before
+/// escalating to a browser:
+/// - Unproxied: 1/2 of total timeout, capped at 15 s (15 s HTTP + 15 s browser
+///   at default `--timeout 30`).
+/// - Proxy egress active: 3/5 of total timeout, capped at 20 s (18 s HTTP +
+///   12 s browser at default `--timeout 30`), still reserving browser headroom.
+pub(crate) fn auto_cli_http_tier_budget(overall: Duration, proxy_active: bool) -> Duration {
+    let (share, cap) = if proxy_active {
+        (overall.saturating_mul(3) / 5, Duration::from_secs(20))
+    } else {
+        (overall / 2, rustscrapling_fetch::AUTO_HTTP_TIER_CAP)
+    };
+    let bounded = share.min(cap).min(overall);
+    if bounded.is_zero() && !overall.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        bounded
+    }
+}
+
+pub(crate) fn timeout_hint(proxy_active: bool) -> &'static str {
+    if proxy_active {
+        "Increase --timeout (proxy egress detected; try a larger --timeout or --direct if the proxy is slow)"
+    } else {
+        "Increase --timeout or retry later"
+    }
+}
+
 fn over_budget(options: &RequestOptions) -> String {
     failure(
         FetchErrorKind::Timeout.as_str(),
@@ -496,12 +553,19 @@ fn over_budget(options: &RequestOptions) -> String {
             "The acquisition did not finish within --timeout {}s",
             options.timeout
         ),
-        "Increase --timeout or retry later",
+        timeout_hint(has_effective_proxy(options)),
         None,
         None,
         &[],
         Some(rustscrapling_fetch::DEADLINE_OVERALL),
     )
+}
+
+pub(crate) fn fetch_error_with_proxy_context(mut err: FetchError, proxy_active: bool) -> String {
+    if err.kind == FetchErrorKind::Timeout && proxy_active {
+        err.hint = timeout_hint(true).to_string();
+    }
+    fetch_error(err)
 }
 
 pub(crate) fn fetch_error(err: FetchError) -> String {
@@ -1244,6 +1308,7 @@ fn execute_tier_inner(
                     ));
                 }
             }
+            let proxy_active = has_effective_proxy(options);
             let mut policy = FetchPolicy {
                 timeout: Some(Duration::from_secs(options.timeout)),
                 request_budget: Some(Duration::from_secs(options.timeout)),
@@ -1254,6 +1319,7 @@ fn execute_tier_inner(
             if tier == FetchTier::Auto {
                 let total = Duration::from_secs(options.timeout);
                 let margin = Duration::from_secs(3).min(total / 4);
+                policy.http_tier_timeout = Some(auto_cli_http_tier_budget(total, proxy_active));
                 policy.browser_timeout =
                     Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
             }
@@ -1342,9 +1408,9 @@ fn execute_tier_inner(
                         if let Some(status @ (401 | 403)) = err.status {
                             return va.session_expired_error(status);
                         }
-                        return va.redact_text(&fetch_error(err));
+                        return va.redact_text(&fetch_error_with_proxy_context(err, proxy_active));
                     }
-                    fetch_error(err)
+                    fetch_error_with_proxy_context(err, proxy_active)
                 })
         })
         .map_err(|err| match &vault_auth {

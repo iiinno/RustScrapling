@@ -32,6 +32,20 @@ use tokio::task::JoinSet;
 use url::Url;
 
 const DEFAULT_RESEARCH_TIMEOUT_SECS: u64 = 15;
+/// Default per-source timeout applied by `--preset jp-news` when `--timeout`
+/// is not explicitly overridden (#285).
+const DEFAULT_JP_NEWS_TIMEOUT_SECS: u64 = 25;
+
+/// Ergonomic opt-in research presets (#285).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ResearchPreset {
+    /// Japanese domestic news & primary-source preset: sets `ja-JP` language,
+    /// `general,news` categories (keeping general web engines alongside news
+    /// when RustXNG/SearXNG news engines are sparse), primary-source preference
+    /// (`--follow-primary`), and a 25s per-source timeout budget unless overridden.
+    #[value(name = "jp-news")]
+    JpNews,
+}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ResearchFormat {
@@ -132,6 +146,11 @@ pub struct ResearchArgs {
     /// Optional language code passed to RustXNG/SearXNG (e.g. "ja-JP", "en-US").
     #[arg(long)]
     pub language: Option<String>,
+    /// Opt-in research preset (e.g. `jp-news` for Japanese news queries with
+    /// RustXNG/SearXNG: defaults to `ja-JP`, `general,news`, primary-source
+    /// preference, and a generous timeout budget without overriding explicit flags).
+    #[arg(long, value_enum)]
+    pub preset: Option<ResearchPreset>,
     /// Explicit seed URLs (combinable with or used without a search provider).
     #[arg(long = "url")]
     pub urls: Vec<String>,
@@ -182,10 +201,51 @@ pub struct ResearchArgs {
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
 }
 
+/// Apply opt-in preset defaults without overriding any explicit user flags (#285).
+pub(crate) fn apply_research_preset(args: &mut ResearchArgs) {
+    let Some(preset) = args.preset else {
+        return;
+    };
+    match preset {
+        ResearchPreset::JpNews => {
+            if args.language.is_none() && args.filters.langs.is_empty() {
+                args.language = Some("ja-JP".to_string());
+            }
+            if args.categories.is_none() {
+                args.categories = Some("general,news".to_string());
+            }
+            args.follow_primary = true;
+            if args.timeout == DEFAULT_RESEARCH_TIMEOUT_SECS {
+                args.timeout = DEFAULT_JP_NEWS_TIMEOUT_SECS;
+            }
+        }
+    }
+}
+
+/// Compute the per-source HTTP tier budget for `rscr research` in `auto` mode (#285).
+///
+/// Heavy domestic news portals routinely take 6-10 s on cold TLS/proxy hops,
+/// so the default 1/3 share (5 s out of 15 s) drops primary sources too
+/// aggressively. Give HTTP 2/3 of the per-source `--timeout` budget (10 s at
+/// the 15 s default), capped at `AUTO_HTTP_TIER_CAP` (15 s), while preserving
+/// at least 1/3 headroom for browser fallback.
+pub(crate) fn research_http_tier_budget(overall: std::time::Duration) -> std::time::Duration {
+    let two_thirds = overall.saturating_mul(2) / 3;
+    let bounded = two_thirds.min(rustscrapling_fetch::AUTO_HTTP_TIER_CAP);
+    if bounded.is_zero() && !overall.is_zero() {
+        std::time::Duration::from_millis(1)
+    } else {
+        bounded
+    }
+}
+
 /// Do not silently ignore transport options that the daemon cannot represent
 /// in its typed request (matching `network::daemon_compatible`).
 pub(crate) fn daemon_compatible(args: &ResearchArgs) -> bool {
-    !args.direct && args.timeout == DEFAULT_RESEARCH_TIMEOUT_SECS && !args.archive_fallback
+    !args.direct
+        && args.timeout == DEFAULT_RESEARCH_TIMEOUT_SECS
+        && !args.archive_fallback
+        && args.preset.is_none()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1294,7 +1354,8 @@ pub(crate) fn format_provider_status_error(status: u16) -> String {
     .to_string()
 }
 
-pub fn run(args: ResearchArgs) -> Result<(), String> {
+pub fn run(mut args: ResearchArgs) -> Result<(), String> {
+    apply_research_preset(&mut args);
     let lb = args.limitbreak.resolve()?;
     let filters = Arc::new(crate::research_filters::ResolvedResearchFilters::resolve(
         &args.filters,
@@ -1764,12 +1825,16 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         } else {
             None
         };
+        let timeout = std::time::Duration::from_secs(args.timeout);
         let (backend, lane) = if let Some(client) = daemon_client {
             (Arc::new(ResearchBackend::Daemon(client)), None)
         } else {
             let mut fetcher = Fetcher::new(
                 http,
                 FetchOptions {
+                    timeout: Some(timeout),
+                    request_budget: Some(timeout),
+                    http_tier_timeout: Some(research_http_tier_budget(timeout)),
                     archive_fallback: args.archive_fallback,
                     ..FetchOptions::default()
                 },
@@ -1796,7 +1861,6 @@ pub fn run(args: ResearchArgs) -> Result<(), String> {
         };
         let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
         let query = Arc::new(args.query.clone());
-        let timeout = std::time::Duration::from_secs(args.timeout);
 
         let mut join_set = JoinSet::new();
         for (order, (url, lang)) in urls.into_iter().enumerate() {
@@ -2674,5 +2738,82 @@ mod tests {
         assert_eq!(selected[0].cited_by, "https://blog.example.com/post-1");
         assert_eq!(selected[1].url, "https://arxiv.org/pdf/2401.00002.pdf");
         assert_eq!(selected[2].url, "https://doc.rust-lang.org/book/ch01.html");
+    }
+
+    #[test]
+    fn research_http_tier_budget_gives_generous_share_with_browser_headroom() {
+        use std::time::Duration;
+        // Default 15s -> 10s HTTP (up from 5s) + 5s browser headroom.
+        assert_eq!(
+            research_http_tier_budget(Duration::from_secs(15)),
+            Duration::from_secs(10)
+        );
+        // jp-news default 25s -> capped at 15s HTTP + 10s browser headroom.
+        assert_eq!(
+            research_http_tier_budget(Duration::from_secs(25)),
+            rustscrapling_fetch::AUTO_HTTP_TIER_CAP
+        );
+        // Custom 9s -> 6s HTTP + 3s browser headroom.
+        assert_eq!(
+            research_http_tier_budget(Duration::from_secs(9)),
+            Duration::from_secs(6)
+        );
+        // Sub-nanosecond rounding stays non-zero.
+        assert_eq!(
+            research_http_tier_budget(Duration::from_nanos(1)),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn jp_news_preset_applies_defaults_without_clobbering_explicit_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ResearchArgs,
+        }
+
+        let mut defaults =
+            Wrapper::parse_from(["test", "AI 人工知能 最新ニュース", "--preset", "jp-news"]);
+        assert!(!daemon_compatible(&defaults.args));
+        apply_research_preset(&mut defaults.args);
+        assert_eq!(defaults.args.language.as_deref(), Some("ja-JP"));
+        assert_eq!(defaults.args.categories.as_deref(), Some("general,news"));
+        assert!(defaults.args.follow_primary);
+        assert_eq!(defaults.args.timeout, DEFAULT_JP_NEWS_TIMEOUT_SECS);
+
+        // Explicit flags win over preset defaults.
+        let mut overrides = Wrapper::parse_from([
+            "test",
+            "半導体 ニュース",
+            "--preset",
+            "jp-news",
+            "--language",
+            "ja",
+            "--categories",
+            "general,it",
+            "--timeout",
+            "40",
+        ]);
+        apply_research_preset(&mut overrides.args);
+        assert_eq!(overrides.args.language.as_deref(), Some("ja"));
+        assert_eq!(overrides.args.categories.as_deref(), Some("general,it"));
+        assert!(overrides.args.follow_primary);
+        assert_eq!(overrides.args.timeout, 40);
+
+        // Multi-lang `--langs` is preserved without injecting single `--language`.
+        let mut multilang = Wrapper::parse_from([
+            "test",
+            "AI policy",
+            "--preset",
+            "jp-news",
+            "--langs",
+            "ja,en",
+        ]);
+        apply_research_preset(&mut multilang.args);
+        assert_eq!(multilang.args.language, None);
+        assert_eq!(multilang.args.filters.langs, vec!["ja", "en"]);
     }
 }

@@ -374,8 +374,12 @@ impl Fetcher {
             }
             let started = Instant::now();
             let tier_result = if choice == FetchTier::Http {
-                let http_budget =
-                    auto_http_tier_budget(overall_budget, self.browser.is_some()).min(remaining);
+                let http_budget = effective_auto_http_tier_budget(
+                    overall_budget,
+                    self.browser.is_some(),
+                    self.options.http_tier_timeout,
+                )
+                .min(remaining);
                 let tier_deadline = tokio::time::Instant::now() + http_budget;
                 match tokio::time::timeout_at(
                     tier_deadline,

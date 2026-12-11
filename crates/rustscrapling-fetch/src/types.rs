@@ -50,6 +50,29 @@ pub fn auto_http_tier_budget(overall: Duration, has_browser: bool) -> Duration {
     }
 }
 
+/// Resolve the effective HTTP tier budget in `auto` mode, honoring an optional
+/// caller-specified `http_tier_timeout` cap while still respecting `overall` (#285).
+pub fn effective_auto_http_tier_budget(
+    overall: Duration,
+    has_browser: bool,
+    http_tier_timeout: Option<Duration>,
+) -> Duration {
+    if !has_browser {
+        return overall;
+    }
+    match http_tier_timeout {
+        Some(custom) => {
+            let bounded = custom.min(overall);
+            if bounded.is_zero() && !overall.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                bounded
+            }
+        }
+        None => auto_http_tier_budget(overall, true),
+    }
+}
+
 /// Record of one tier attempt during an acquisition (#147).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TierAttemptTrace {
@@ -663,6 +686,10 @@ pub struct FetchOptions {
     pub learning_ttl: Duration,
     pub detect_blocks: bool,
     pub max_speculative_hedges: usize,
+    /// Optional override for the HTTP tier's share of the overall budget in
+    /// `auto` mode when a browser fallback is available (#285). When `None`,
+    /// [`auto_http_tier_budget`] (1/3 of overall, capped at 15 s) is used.
+    pub http_tier_timeout: Option<Duration>,
     /// Optional per-attempt budget for browser tiers so `auto` can stop an
     /// unresponsive browser before the caller's overall deadline and carry
     /// over a usable HTTP result with `degraded` metadata (#124).
@@ -696,6 +723,7 @@ impl Default for FetchOptions {
             learning_ttl: Duration::from_secs(86400),
             detect_blocks: true,
             max_speculative_hedges: env_max_speculative_hedges(),
+            http_tier_timeout: None,
             browser_timeout: None,
             request_budget: None,
             max_rate_limit_retries: 3,

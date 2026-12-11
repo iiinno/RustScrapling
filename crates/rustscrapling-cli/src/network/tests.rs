@@ -239,3 +239,54 @@ fn md_pdf_errors_use_typed_kinds_matching_get() {
         assert_eq!(json["error"]["kind"], expected_kind);
     }
 }
+
+#[test]
+fn auto_cli_http_tier_budget_adapts_for_unproxied_and_proxied_egress() {
+    // Unproxied default 30s -> 15s HTTP (up from 10s), 15s left for browser.
+    assert_eq!(
+        auto_cli_http_tier_budget(Duration::from_secs(30), false),
+        Duration::from_secs(15)
+    );
+    // Proxied default 30s -> 18s HTTP, 12s left for browser.
+    assert_eq!(
+        auto_cli_http_tier_budget(Duration::from_secs(30), true),
+        Duration::from_secs(18)
+    );
+    // High timeouts remain capped so browser fallback retains headroom.
+    assert_eq!(
+        auto_cli_http_tier_budget(Duration::from_secs(120), false),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        auto_cli_http_tier_budget(Duration::from_secs(120), true),
+        Duration::from_secs(20)
+    );
+    // Short timeouts scale proportionally and stay bounded.
+    assert_eq!(
+        auto_cli_http_tier_budget(Duration::from_secs(3), false),
+        Duration::from_millis(1500)
+    );
+}
+
+#[test]
+fn timeout_error_hint_is_proxy_aware_and_preserves_timeout_guidance() {
+    let err = FetchError::new(
+        FetchErrorKind::Timeout,
+        "HTTP tier timed out after 18000ms",
+        "increase --timeout",
+    )
+    .with_deadline(rustscrapling_fetch::DEADLINE_TIER_HTTP);
+
+    let proxied: Value =
+        serde_json::from_str(&fetch_error_with_proxy_context(err.clone(), true)).unwrap();
+    let proxied_hint = proxied["error"]["hint"].as_str().unwrap();
+    assert!(
+        proxied_hint.contains("Increase --timeout"),
+        "{proxied_hint}"
+    );
+    assert!(proxied_hint.contains("proxy"), "{proxied_hint}");
+    assert!(proxied_hint.contains("--direct"), "{proxied_hint}");
+
+    let direct: Value = serde_json::from_str(&fetch_error_with_proxy_context(err, false)).unwrap();
+    assert_eq!(direct["error"]["hint"], "increase --timeout");
+}
