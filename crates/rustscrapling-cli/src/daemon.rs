@@ -301,6 +301,18 @@ fn should_prewarm_with_env(env_value: Option<&str>, has_learned_cloudflare_host:
     }
 }
 
+fn resolve_distill_store_if_present(
+    store: rustscrapling_fetch::DistillStore,
+) -> Option<std::sync::Arc<rustscrapling_fetch::DistillStore>> {
+    store.dir().exists().then(|| std::sync::Arc::new(store))
+}
+
+fn resolve_adapter_store_if_present(
+    store: rustscrapling_fetch::AdapterStore,
+) -> Option<std::sync::Arc<rustscrapling_fetch::AdapterStore>> {
+    store.dir().exists().then(|| std::sync::Arc::new(store))
+}
+
 async fn serve(
     mut cfg: DaemonConfig,
     direct: bool,
@@ -320,6 +332,16 @@ async fn serve(
     crate::policy::guard_http(&mut options);
     let http = HttpClient::new(options).map_err(|e| json!({"schema_version":1,"error":{"kind":e.kind.as_str(),"message":"Could not initialize daemon HTTP client","hint":"Check proxy and TLS configuration"}}).to_string())?;
     let mut fetcher = Fetcher::new(http, FetchOptions::default());
+    if let Some(store) =
+        resolve_distill_store_if_present(rustscrapling_fetch::DistillStore::open_default())
+    {
+        fetcher = fetcher.with_distill_store(store);
+    }
+    if let Some(store) =
+        resolve_adapter_store_if_present(rustscrapling_fetch::AdapterStore::open_default())
+    {
+        fetcher = fetcher.with_adapter_store(store);
+    }
     if let Some(runtime) = &lb {
         fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(runtime));
     }
@@ -407,5 +429,45 @@ mod tests {
         assert!(should_prewarm_with_env(Some("1"), false));
         assert!(should_prewarm_with_env(Some("true"), false));
         assert!(should_prewarm_with_env(Some("on"), false));
+    }
+
+    #[test]
+    fn default_stores_attach_only_when_directory_exists() {
+        let missing = std::env::temp_dir().join(format!(
+            "rustscrapling-daemon-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(
+            super::resolve_distill_store_if_present(rustscrapling_fetch::DistillStore::new(
+                missing.clone()
+            ))
+            .is_none()
+        );
+        assert!(
+            super::resolve_adapter_store_if_present(rustscrapling_fetch::AdapterStore::new(
+                missing.clone()
+            ))
+            .is_none()
+        );
+
+        let existing = std::env::temp_dir().join(format!(
+            "rustscrapling-daemon-existing-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&existing).expect("create temp store dir");
+        assert!(
+            super::resolve_distill_store_if_present(rustscrapling_fetch::DistillStore::new(
+                existing.clone()
+            ))
+            .is_some()
+        );
+        assert!(
+            super::resolve_adapter_store_if_present(rustscrapling_fetch::AdapterStore::new(
+                existing.clone()
+            ))
+            .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&existing);
     }
 }

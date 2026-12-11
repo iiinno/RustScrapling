@@ -311,7 +311,10 @@ fn resolve_distill_store(
         Some(dir) => rustscrapling_fetch::DistillStore::new(dir.clone()),
         None => rustscrapling_fetch::DistillStore::open_default(),
     };
-    if options.distill_dir.is_some() || store.dir().exists() {
+    if options.distill_dir.is_some()
+        || std::env::var_os(rustscrapling_fetch::DISTILL_DIR_ENV).is_some()
+        || store.dir().exists()
+    {
         Some(std::sync::Arc::new(store))
     } else {
         None
@@ -430,17 +433,44 @@ fn resolve_fingerprint_with_persona(
 /// leaving `BrowserLaneOptions::fingerprint` as `None` (matching `daemon.rs`)
 /// lets Chrome keep its native OS timezone/locale consistently across the main
 /// frame, cross-origin Turnstile OOPIFs, and Workers.
+#[cfg(test)]
 fn browser_lane_fingerprint(
     options: &RequestOptions,
     fingerprint: &FingerprintProfile,
 ) -> Option<FingerprintProfile> {
+    browser_lane_fingerprint_with_persona(options, false, fingerprint)
+}
+
+fn browser_lane_fingerprint_with_persona(
+    options: &RequestOptions,
+    persona_active: bool,
+    fingerprint: &FingerprintProfile,
+) -> Option<FingerprintProfile> {
     let has_override = (!options.direct && options.proxy.is_some())
         || options.persona.is_some()
+        || persona_active
         || options.timezone.is_some()
         || options.locale.is_some()
         || options.accept_language.is_some()
         || options.geoip_db.is_some();
     has_override.then(|| fingerprint.clone())
+}
+
+/// Prepend a resolved persona's deterministic `browser_init_script()` before any
+/// caller-supplied `--init-script` so navigator/screen overrides run first (#310).
+fn compose_browser_init_script(
+    persona: Option<&Persona>,
+    user_script: Option<InitScript>,
+) -> Option<InitScript> {
+    match (persona, user_script) {
+        (Some(p), Some(user)) => Some(InitScript::from_source(format!(
+            "{}\n{}",
+            p.browser_init_script(),
+            user.source()
+        ))),
+        (Some(p), None) => Some(InitScript::from_source(p.browser_init_script())),
+        (None, user) => user,
+    }
 }
 
 /// Validate `--init-script` before a browser is started, so a bad path is an
@@ -736,6 +766,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.geoip_db.is_none()
         && !options.no_distill
         && options.distill_dir.is_none()
+        && std::env::var_os(rustscrapling_fetch::DISTILL_DIR_ENV).is_none()
         && !options.no_adapter
         && options.adapter_dir.is_none()
         && std::env::var_os(rustscrapling_fetch::ADAPTER_DIR_ENV).is_none()
@@ -1462,17 +1493,23 @@ fn execute_tier_inner(
                 extract_charts: options.output_controls.charts,
                 ..Default::default()
             };
+            let effective_init_script =
+                compose_browser_init_script(persona.as_ref().map(|(p, _)| p), init_script);
             let lane = BrowserLane::open_configured(crate::browser_adapter::BrowserLaneOptions {
                 chrome_path: options.chrome_path.clone(),
                 obscura_path: options.obscura_path.clone(),
                 endpoint: options.cdp_url.clone(),
                 proxy: options.proxy.clone(),
-                init_script,
+                init_script: effective_init_script,
                 wait: wait_policy,
                 chrome_no_sandbox,
                 pre_extract,
                 limitbreak: lb.clone(),
-                fingerprint: browser_lane_fingerprint(options, &fingerprint),
+                fingerprint: browser_lane_fingerprint_with_persona(
+                    options,
+                    persona.is_some(),
+                    &fingerprint,
+                ),
                 explicit_timezone,
             });
             if let Some(lane) = &lane {
@@ -2434,3 +2471,81 @@ fn upgrade_media_http_response(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+
+    #[test]
+    fn compose_browser_init_script_prepends_persona_before_user_script() {
+        let persona = Persona::load("chrome_mac_ja").expect("builtin persona");
+        let user = InitScript::from_source("window.__userMarker = 42;");
+
+        let only_persona = compose_browser_init_script(Some(&persona), None)
+            .expect("persona init script should be produced");
+        assert!(only_persona.source().contains("navigator"));
+        assert!(only_persona.source().contains("ja-JP"));
+
+        let combined = compose_browser_init_script(Some(&persona), Some(user.clone()))
+            .expect("combined init script");
+        let persona_pos = combined
+            .source()
+            .find("Object.defineProperty(navigator, 'language'")
+            .expect("persona override present");
+        let user_pos = combined
+            .source()
+            .find("window.__userMarker = 42;")
+            .expect("user script present");
+        assert!(
+            persona_pos < user_pos,
+            "persona init script must run before user --init-script"
+        );
+
+        let only_user = compose_browser_init_script(None, Some(user))
+            .expect("user script preserved without persona");
+        assert_eq!(only_user.source(), "window.__userMarker = 42;");
+        assert!(compose_browser_init_script(None, None).is_none());
+    }
+
+    #[test]
+    fn browser_lane_fingerprint_activates_for_vault_resolved_persona() {
+        let plain = Wrapper::parse_from(["test"]);
+        let persona = Persona::load("chrome_mac_ja").expect("builtin persona");
+        let fp = resolve_fingerprint_with_persona(&plain.opts, Some(&persona));
+
+        // Without persona_active (and no CLI flags), no override is emitted.
+        assert!(browser_lane_fingerprint_with_persona(&plain.opts, false, &fp).is_none());
+        // With persona resolved via --vault-profile, CDP fingerprint override is populated.
+        let resolved = browser_lane_fingerprint_with_persona(&plain.opts, true, &fp)
+            .expect("vault-resolved persona must populate BrowserLaneOptions::fingerprint");
+        assert_eq!(resolved.timezone, fp.timezone);
+        assert_eq!(resolved.locale, fp.locale);
+    }
+
+    #[test]
+    fn daemon_compatible_rejects_custom_distill_dir_flag_and_env() {
+        let plain = Wrapper::parse_from(["test"]);
+        let prev = std::env::var_os(rustscrapling_fetch::DISTILL_DIR_ENV);
+        // SAFETY: serialized within this test; restored immediately after check.
+        std::env::set_var(rustscrapling_fetch::DISTILL_DIR_ENV, "/tmp/custom-distill");
+        let compat_with_env = daemon_compatible(&plain.opts);
+        match prev {
+            Some(v) => std::env::set_var(rustscrapling_fetch::DISTILL_DIR_ENV, v),
+            None => std::env::remove_var(rustscrapling_fetch::DISTILL_DIR_ENV),
+        }
+        assert!(
+            !compat_with_env,
+            "RUSTSCRAPLING_DISTILL_DIR must bypass daemon routing"
+        );
+
+        let flagged = Wrapper::parse_from(["test", "--distill-dir", "/tmp/custom-distill"]);
+        assert!(!daemon_compatible(&flagged.opts));
+    }
+}
