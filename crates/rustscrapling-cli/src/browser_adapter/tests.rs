@@ -692,3 +692,46 @@ fn get_options_scales_navigation_timeout_beyond_30s() {
     let opts = backend.get_options(false, std::time::Duration::from_secs(120));
     assert_eq!(opts.navigation_timeout, std::time::Duration::from_secs(120));
 }
+
+#[test]
+fn redirect_loop_detection_and_canonical_retry_helpers_handle_cdp_errors() {
+    assert!(is_redirect_loop_error(
+        "protocol error -32000: Network error: Too many redirects: https://gigazine.net/news/"
+    ));
+    assert!(is_redirect_loop_error(
+        "navigation failed: net::ERR_TOO_MANY_REDIRECTS"
+    ));
+    assert!(!is_redirect_loop_error("timeout waiting for load event"));
+
+    assert_eq!(
+        canonical_redirect_retry_url("https://gigazine.net/news/").as_deref(),
+        Some("https://gigazine.net/news")
+    );
+    assert_eq!(
+        canonical_redirect_retry_url("https://gigazine.net/news/?utm_source=x#top").as_deref(),
+        Some("https://gigazine.net/news/")
+    );
+    assert_eq!(canonical_redirect_retry_url("https://gigazine.net/"), None);
+
+    assert_eq!(
+        canonical_origin_root_url("https://gigazine.net/news/").as_deref(),
+        Some("https://gigazine.net/")
+    );
+    assert_eq!(canonical_origin_root_url("https://gigazine.net/"), None);
+
+    let err = redirect_loop_error("https://gigazine.net/news/");
+    assert_eq!(err.kind, FetchErrorKind::Transport);
+    assert!(err.message.contains("redirect loop"), "{}", err.message);
+    assert!(!err.message.contains("-32000"), "{}", err.message);
+    assert!(
+        err.hint.contains("https://gigazine.net/"),
+        "hint should suggest canonical root: {}",
+        err.hint
+    );
+    assert!(
+        err.hint.contains("--no-redirects"),
+        "hint should mention --no-redirects: {}",
+        err.hint
+    );
+    assert_eq!(err.final_url.as_deref(), Some("https://gigazine.net/news/"));
+}

@@ -53,10 +53,11 @@ pub use ladder::{
     FallbackNote, FallbackReason, FALLBACK_PROTOCOL_KEY,
 };
 pub use types::{
-    auto_http_tier_budget, AttemptMetadata, BrowserBackend, BrowserFuture, DegradedInfo,
-    FetchAttempt, FetchAttemptKind, FetchError, FetchErrorKind, FetchOptions, FetchResponse,
-    FetchTier, PerformedAction, PerformedActionKind, TierAttempt, TierAttemptTrace,
-    AUTO_HTTP_TIER_CAP, DEADLINE_NAVIGATION, DEADLINE_OVERALL, DEADLINE_TIER_HTTP,
+    auto_http_tier_budget, effective_auto_http_tier_budget, AttemptMetadata, BrowserBackend,
+    BrowserFuture, DegradedInfo, FetchAttempt, FetchAttemptKind, FetchError, FetchErrorKind,
+    FetchOptions, FetchResponse, FetchTier, PerformedAction, PerformedActionKind, TierAttempt,
+    TierAttemptTrace, AUTO_HTTP_TIER_CAP, DEADLINE_NAVIGATION, DEADLINE_OVERALL,
+    DEADLINE_TIER_HTTP,
 };
 
 pub use archive::{

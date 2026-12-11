@@ -331,3 +331,40 @@ async fn explicit_http_tier_with_retries_honors_overall_timeout_budget() {
         "HTTP tier with retries=2 must not multiply 220ms budget; elapsed={elapsed:?}"
     );
 }
+
+#[test]
+fn effective_auto_http_tier_budget_honors_custom_override_within_overall() {
+    use rustscrapling_fetch::effective_auto_http_tier_budget;
+
+    assert_eq!(
+        effective_auto_http_tier_budget(
+            Duration::from_secs(15),
+            true,
+            Some(Duration::from_secs(10))
+        ),
+        Duration::from_secs(10)
+    );
+    // Custom override cannot exceed the overall budget.
+    assert_eq!(
+        effective_auto_http_tier_budget(
+            Duration::from_secs(8),
+            true,
+            Some(Duration::from_secs(20))
+        ),
+        Duration::from_secs(8)
+    );
+    // Without browser, overall budget is used directly.
+    assert_eq!(
+        effective_auto_http_tier_budget(
+            Duration::from_secs(15),
+            false,
+            Some(Duration::from_secs(10))
+        ),
+        Duration::from_secs(15)
+    );
+    // None falls back to auto_http_tier_budget.
+    assert_eq!(
+        effective_auto_http_tier_budget(Duration::from_secs(30), true, None),
+        Duration::from_secs(10)
+    );
+}

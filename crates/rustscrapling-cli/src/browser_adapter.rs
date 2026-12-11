@@ -1023,6 +1023,45 @@ impl CdpBackend {
                 }
             },
         };
+        let fetched = match fetched {
+            Ok(response) => Ok(response),
+            Err(error) if is_redirect_loop_error(&error.to_string()) => {
+                if let Some(retry_url) = canonical_redirect_retry_url(url) {
+                    let retry_options = self.get_options_for_url(Some(&retry_url), headed, timeout);
+                    match self.source {
+                        BrowserSource::Obscura(_) => client.get(&retry_url, retry_options).await,
+                        BrowserSource::Chrome(_) | BrowserSource::Endpoint(_) => match waf_vendor {
+                            Some(vendor) => {
+                                let (browser_vendor, strategy) = browser_waf_config(vendor);
+                                let timeout_ms = (strategy.challenge_settle_timeout_ms as f64)
+                                    .min(solve_budget_ms);
+                                client
+                                    .get_solving_waf(
+                                        &retry_url,
+                                        retry_options,
+                                        browser_vendor,
+                                        strategy,
+                                        timeout_ms,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                client
+                                    .get_solving_cloudflare(
+                                        &retry_url,
+                                        retry_options,
+                                        solve_budget_ms,
+                                    )
+                                    .await
+                            }
+                        },
+                    }
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        };
         // The guard refused a destination this page reached for (a
         // redirect hop, a subresource, a script's request): the fetch is
         // refused as a whole, as the MCP server does (D-027).
@@ -1220,6 +1259,71 @@ fn waf_blocked_error(
         }).with_optional_status(status).with_waf_vendor(vendor)
 }
 
+/// Detect CDP / browser redirect-loop failures such as
+/// `CDP error -32000: Network error: Too many redirects` or `ERR_TOO_MANY_REDIRECTS` (#285).
+pub(crate) fn is_redirect_loop_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("too many redirects") || lower.contains("err_too_many_redirects")
+}
+
+/// Derive a safe same-resource canonical URL to retry once when browser
+/// navigation hits a redirect loop (e.g. stripping query/fragment or toggling a
+/// trailing slash on a non-root path like `/news/` -> `/news`) (#285).
+pub(crate) fn canonical_redirect_retry_url(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let candidate = parsed.to_string();
+        if candidate != url {
+            return Some(candidate);
+        }
+    }
+    let path = parsed.path().to_string();
+    if path.len() > 1 && path.ends_with('/') {
+        let trimmed = path.trim_end_matches('/');
+        parsed.set_path(if trimmed.is_empty() { "/" } else { trimmed });
+        let candidate = parsed.to_string();
+        if candidate != url {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Return the origin root URL (e.g. `https://gigazine.net/`) when `url` points
+/// to a non-root path, for actionable redirect-loop recovery hints (#285).
+pub(crate) fn canonical_origin_root_url(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+        return None;
+    }
+    parsed.set_path("/");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
+/// Build a clean, structured redirect-loop [`FetchError`] instead of an opaque
+/// CDP `-32000` browser failure (#285).
+pub(crate) fn redirect_loop_error(url: &str) -> FetchError {
+    let hint = match canonical_origin_root_url(url) {
+        Some(root) => format!(
+            "Target URL triggered a browser redirect loop; try the canonical URL ({root}) or inspect redirects with `rscr get --no-redirects`"
+        ),
+        None => "Target URL triggered a browser redirect loop; inspect redirects with `rscr get --no-redirects` or check cookies/canonical URL".to_string(),
+    };
+    FetchError::new(
+        FetchErrorKind::Transport,
+        format!("Browser navigation hit a redirect loop (too many redirects) at {url}"),
+        hint,
+    )
+    .with_final_url(url)
+}
+
 /// Classify a CDP error, inspecting the last observed document response when
 /// Obscura/CDP disconnects or errors mid-response during a WAF challenge (#149).
 async fn classify_cdp_error(
@@ -1228,6 +1332,9 @@ async fn classify_cdp_error(
     requested_waf: Option<WafVendor>,
     error: rustscrapling_browser::BrowserError,
 ) -> FetchError {
+    if is_redirect_loop_error(&error.to_string()) {
+        return redirect_loop_error(url);
+    }
     match error {
         rustscrapling_browser::BrowserError::Blocked(message) => {
             let observed = client.last_observed_document(url).await;

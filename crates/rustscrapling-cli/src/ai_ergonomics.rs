@@ -326,6 +326,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 \n\
 ## Crawl, Provenance & Research\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --max-chars-per-url 1200 --md`\n\
+- `rscr research \"<query>\" --preset jp-news --provider-url <RUSTXNG_URL> --md` (Japanese news preset: `ja-JP`, `general,news`, primary-source preference, 25s timeout)\n\
 - `rscr research \"<query>\" --expand --provider-url <RUSTXNG_URL> --max-urls 8 --md`\n\
 - `rscr verify \"<claim>\" --provider-url <RUSTXNG_URL> --md`\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n\
