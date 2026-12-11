@@ -308,6 +308,36 @@ class CompareResearchOpsTests(unittest.TestCase):
         self.assertIn("`scrapling_fetcher` | 11/12 (91.7%) | 0 | 0.61 / 1.67 | 4,764 |", md)
         self.assertIn("`scrapling_stealthy` | 8/12 (66.7%) | 0 | 7.92 / 12.71 | 8,976 |", md)
 
+    def test_outline_preserves_expected_text_on_http_403_doc_page(self) -> None:
+        target = ops.ResearchTarget(
+            id="R03",
+            category="docs",
+            label="MDN HTTP 403",
+            url="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/403",
+            expected_text="Forbidden",
+            min_text_chars=400,
+        )
+        outline = "- [1] 403 Forbidden (H1, id=403-forbidden, ~621 tok)\n  - [2] Status (H2, id=status, ~10 tok)\n"
+        outline_target = ops.ResearchTarget(
+            id=target.id,
+            category=target.category,
+            label=target.label,
+            url=target.url,
+            expected_text=target.expected_text,
+            min_text_chars=10,
+            allowed_status=target.allowed_status,
+        )
+        row = ops._build_row(
+            outline_target,
+            "rustscrapling_outline",
+            0.12,
+            {"status": 200, "final_url": target.url, "text": outline, "tier": "auto-outline"},
+            timed_out=False,
+            markdown=outline,
+            tier_attempts=[],
+        )
+        self.assertEqual(row["verdict"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,14 +58,14 @@
 - scrapingcourse.com/cloudflare-challenge と stackoverflow.com は、Chrome の既定タブを使い回した後に 30 秒の制限に当たることがありました。#89（D-057）と #90（D-058）で直し、run12 ではどちらも約 12 秒で通りました。本家は cloudflare-challenge に 18.5 秒かかります。
 - run10〜run12 では、Router の DNS 解決が 4 秒で時間切れになる失敗が毎回 1〜3 件出ています（run12 では nhk.or.jp、itmedia.co.jp、g2.com）。取得層に届く前の失敗で、原因は調べていません。
 
-### 実運用テーマ比較・`v0.1.3` 総括（#96）
+### 実運用テーマ比較・本番 `v0.1.4` 監査（#96）
 
-- 12 URL × 3 ツール（36 試行）の実測比較は [`bench/results/public/research-ops-20261207.md`](../bench/results/public/research-ops-20261207.md)（PR #260）にあり、そこで見つかった Cloudflare ヘッドレスタイムアウト（R11）と `nowsecure.nl` 遅延（R12）は #261 / #110（PR #259・#262）で修正・5/5 ok（p50 `6.17s` / `6.27s`）を検証済みです。
-- `v0.1.3`（`rscr` AI-Native 改善）を含めた統合比較と再現・切替手順は [`docs/RESEARCH_OPS_COMPARISON_v0.1.3.md`](RESEARCH_OPS_COMPARISON_v0.1.3.md) にまとめています。
+- 12 URL × 3 ツール（36 試行）の初期比較は [`bench/results/public/research-ops-20261207.md`](../bench/results/public/research-ops-20261207.md)（PR #260）、`v0.1.3` 総括は [`docs/RESEARCH_OPS_COMPARISON_v0.1.3.md`](RESEARCH_OPS_COMPARISON_v0.1.3.md) にあります。
+- 2026-12-10 に本番 `~/services/research-stack/` が `v0.1.4`（`1b895f0`）へ更新済みであることを受け、2026-12-11 に読み取り専用の本番稼働監査（`daemon status` 750 リクエスト / エラー 8 件・成功率 98.93%、`doctor` 正常）と 12 URL × 5 ツール（60 試行）の本家 Scrapling v0.5 再比較を完了しました（[`docs/RESEARCH_OPS_AUDIT_v0.1.4.md`](RESEARCH_OPS_AUDIT_v0.1.4.md)、[`bench/results/public/research-ops-20261211-v014.md`](../bench/results/public/research-ops-20261211-v014.md)）。`rustscrapling_auto_md` は **12/12 (100.0%)**（p50 `0.43s`）、`rustscrapling_auto` は p50 `0.34s`（R11 `ok` 9.98s / R12 `ok` 6.93s、本家 `StealthyFetcher` は 8/12・p50 `8.24s`）を確認しています。
 
 ## 主な開いている issue
 
-- 性能・運用: #85（Obscura 側の再計算調査）、#96（リサーチスタックでの実運用比較・`v0.1.3` 切替確認）。
+- 性能・運用: #85（Obscura 側の再計算調査）。
 
 ## 作業の決まり
 
