@@ -454,3 +454,191 @@ fn adapter_help_json_and_compact_skills_budget_pass() {
         compact.stdout.len()
     );
 }
+
+#[test]
+fn auto_prioritizes_learned_adapter_respects_no_adapter_and_falls_back_on_drift() {
+    use std::sync::atomic::AtomicBool;
+
+    let bin = env!("CARGO_BIN_EXE_rustscrapling");
+    let dir = temp_dir("auto-integration");
+    let store_dir = dir.join("adapters");
+    let har_path = dir.join("feed.har");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let break_api = Arc::new(AtomicBool::new(false));
+    let break_api_bg = Arc::clone(&break_api);
+
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, ct, body) = if path.starts_with("/api/feed") {
+                if break_api_bg.load(Ordering::Relaxed) {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({"unexpected_key": [{"bad": 99}]}).to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        json!({
+                            "items": [
+                                {
+                                    "id": "a1",
+                                    "title": "Internal API Headline",
+                                    "body": "Rich structured data from internal JSON API."
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!doctype html><html><head><title>Feed Page</title></head><body><main><article><h1>Thin HTML Shell</h1><p>Fallback HTML content recovered after adapter drift.</p></article></main></body></html>".to_owned(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let har_doc = json!({
+        "log": {
+            "version": "1.2",
+            "entries": [{
+                "request": {
+                    "method": "GET",
+                    "url": format!("{base_url}/api/feed"),
+                    "headers": [{"name": "Accept", "value": "application/json"}]
+                },
+                "response": {
+                    "status": 200,
+                    "headers": [{"name": "Content-Type", "value": "application/json"}],
+                    "content": {
+                        "mimeType": "application/json",
+                        "text": json!({
+                            "items": [
+                                {
+                                    "id": "a1",
+                                    "title": "Internal API Headline",
+                                    "body": "Rich structured data from internal JSON API."
+                                }
+                            ]
+                        }).to_string()
+                    }
+                }
+            }]
+        }
+    });
+    std::fs::write(&har_path, har_doc.to_string()).expect("write HAR");
+
+    let learn = Command::new(bin)
+        .args([
+            "adapter",
+            "learn",
+            "--har",
+            har_path.to_str().unwrap(),
+            "--name",
+            "auto-feed",
+            "--store",
+            store_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("learn adapter");
+    assert!(
+        learn.status.success(),
+        "learn failed: {}",
+        String::from_utf8_lossy(&learn.stderr)
+    );
+
+    let page_url = format!("{base_url}/feed");
+
+    // 1. `rscr auto` prioritizes the learned HAR adapter over the thin HTML page.
+    let auto_adapter = Command::new(bin)
+        .args([
+            "auto",
+            &page_url,
+            "--adapter-dir",
+            store_dir.to_str().unwrap(),
+            "--direct",
+            "--md",
+        ])
+        .output()
+        .expect("rscr auto with adapter");
+    assert!(
+        auto_adapter.status.success(),
+        "auto failed: {}",
+        String::from_utf8_lossy(&auto_adapter.stderr)
+    );
+    let out1 = String::from_utf8_lossy(&auto_adapter.stdout);
+    assert!(
+        out1.contains("Internal API Headline"),
+        "expected adapter output, got: {out1}"
+    );
+    assert!(!out1.contains("Thin HTML Shell"));
+
+    // 2. `--no-adapter` bypasses the adapter and fetches the page directly.
+    let auto_bypass = Command::new(bin)
+        .args([
+            "auto",
+            &page_url,
+            "--adapter-dir",
+            store_dir.to_str().unwrap(),
+            "--no-adapter",
+            "--direct",
+            "--md",
+        ])
+        .output()
+        .expect("rscr auto --no-adapter");
+    assert!(auto_bypass.status.success());
+    let out2 = String::from_utf8_lossy(&auto_bypass.stdout);
+    assert!(
+        out2.contains("Thin HTML Shell"),
+        "expected HTML shell when --no-adapter is set, got: {out2}"
+    );
+
+    // 3. When the API schema drifts, `rscr auto` detects drift and falls back automatically.
+    break_api.store(true, Ordering::Relaxed);
+    let auto_fallback = Command::new(bin)
+        .args([
+            "auto",
+            &page_url,
+            "--adapter-dir",
+            store_dir.to_str().unwrap(),
+            "--direct",
+            "--md",
+        ])
+        .output()
+        .expect("rscr auto drift fallback");
+    assert!(
+        auto_fallback.status.success(),
+        "auto fallback failed: {}",
+        String::from_utf8_lossy(&auto_fallback.stderr)
+    );
+    let out3 = String::from_utf8_lossy(&auto_fallback.stdout);
+    assert!(
+        out3.contains("Thin HTML Shell"),
+        "expected automatic fallback to HTML layer on drift, got: {out3}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

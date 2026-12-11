@@ -153,6 +153,12 @@ pub struct RequestOptions {
     /// Override the Auto-API Distiller playbook store directory (default: RUSTSCRAPLING_DISTILL_DIR).
     #[arg(long, value_name = "DIR")]
     pub distill_dir: Option<PathBuf>,
+    /// Disable automatic HAR-to-API site adapter execution even when a stored adapter matches.
+    #[arg(long)]
+    pub no_adapter: bool,
+    /// Override the HAR-to-API site adapter store directory (default: RUSTSCRAPLING_ADAPTER_DIR).
+    #[arg(long, value_name = "DIR")]
+    pub adapter_dir: Option<PathBuf>,
     /// Opt-in Local Research Brain: auto-index the fetched document into the local BM25 store (default: off).
     #[arg(long)]
     pub use_brain: bool,
@@ -306,6 +312,26 @@ fn resolve_distill_store(
         None => rustscrapling_fetch::DistillStore::open_default(),
     };
     if options.distill_dir.is_some() || store.dir().exists() {
+        Some(std::sync::Arc::new(store))
+    } else {
+        None
+    }
+}
+
+fn resolve_adapter_store(
+    options: &RequestOptions,
+) -> Option<std::sync::Arc<rustscrapling_fetch::AdapterStore>> {
+    if options.no_adapter {
+        return None;
+    }
+    let store = match &options.adapter_dir {
+        Some(dir) => rustscrapling_fetch::AdapterStore::new(dir.clone()),
+        None => rustscrapling_fetch::AdapterStore::open_default(),
+    };
+    if options.adapter_dir.is_some()
+        || std::env::var_os(rustscrapling_fetch::ADAPTER_DIR_ENV).is_some()
+        || store.dir().exists()
+    {
         Some(std::sync::Arc::new(store))
     } else {
         None
@@ -708,6 +734,9 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.geoip_db.is_none()
         && !options.no_distill
         && options.distill_dir.is_none()
+        && !options.no_adapter
+        && options.adapter_dir.is_none()
+        && std::env::var_os(rustscrapling_fetch::ADAPTER_DIR_ENV).is_none()
         && options.persona.is_none()
         && !options.llms_txt
         && !options.archive_fallback
@@ -872,6 +901,7 @@ fn execute_request_inner(
     let total = Duration::from_secs(options.timeout);
     let mirror_router = resolve_mirror_router(options)?;
     let distill_store = resolve_distill_store(options);
+    let adapter_store = resolve_adapter_store(options);
     type HttpExecOutcome = (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
@@ -964,7 +994,8 @@ fn execute_request_inner(
                         && (options.archive_fallback
                             || options.warmup
                             || mirror_router.is_some()
-                            || distill_store.is_some()))
+                            || distill_store.is_some()
+                            || adapter_store.is_some()))
                 {
                     let policy = FetchPolicy {
                         timeout: Some(total),
@@ -980,6 +1011,9 @@ fn execute_request_inner(
                     }
                     if let Some(store) = &distill_store {
                         fetcher = fetcher.with_distill_store(std::sync::Arc::clone(store));
+                    }
+                    if let Some(store) = &adapter_store {
+                        fetcher = fetcher.with_adapter_store(std::sync::Arc::clone(store));
                     }
                     if let Some(lb_runtime) = &lb {
                         fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
@@ -1384,12 +1418,16 @@ fn execute_tier_inner(
             }
             let mirror_router = resolve_mirror_router(options)?;
             let distill_store = resolve_distill_store(options);
+            let adapter_store = resolve_adapter_store(options);
             let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
             if let Some(router) = &mirror_router {
                 fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
             }
             if let Some(store) = &distill_store {
                 fetcher = fetcher.with_distill_store(std::sync::Arc::clone(store));
+            }
+            if let Some(store) = &adapter_store {
+                fetcher = fetcher.with_adapter_store(std::sync::Arc::clone(store));
             }
             if let Some(lb_runtime) = &lb {
                 fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
