@@ -22,6 +22,7 @@ const FORMAT_COMMANDS: &[&str] = &[
     "relocate",
     "selector-gen",
     "research",
+    "dossier",
     "replay",
     "media",
 ];
@@ -146,7 +147,7 @@ fn command_group(name: &str) -> &'static str {
         "auto" | "get" | "fetch" | "stealth" | "post" | "put" | "delete" => "fetch",
         "md" | "extract" | "scrape" | "select" | "similar" | "relocate" | "selector-gen"
         | "media" => "extract",
-        "research" | "map" | "crawl" | "replay" => "crawl_and_research",
+        "research" | "map" | "dossier" | "crawl" | "replay" => "crawl_and_research",
         "auth" | "daemon" | "session" | "network" | "learning" => "auth_daemon_sessions",
         "mcp" | "skills" | "shell" | "plugin" | "vault" => "ai_and_integration",
         "install" | "doctor" | "help" => "setup",
@@ -321,6 +322,7 @@ Both `rustscrapling` and the short alias `rscr` behave identically.\n\
 ## Crawl, Provenance & Research\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --max-chars-per-url 1200 --md`\n\
 - `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n\
+- `printf '%s\\n' U1 U2 ... | rscr dossier --stdin --max-tokens 4000 --md`\n\
 - `rscr crawl <spec.toml> -o pages.jsonl --warc <out.warc.gz>`\n\
 - `rscr replay <file.warc.gz> --format md|jsonl`\n\
 \n\
