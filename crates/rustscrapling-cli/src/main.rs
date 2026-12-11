@@ -22,6 +22,7 @@ mod policy;
 mod research;
 mod sessions;
 mod shell;
+mod sources_x;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -200,7 +201,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  crawl  replay
+  research  crawl  replay  x
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -340,6 +341,8 @@ enum Command {
     },
     /// Search the web, fetch top results concurrently, deduplicate, and emit cited Markdown/JSONL.
     Research(research::ResearchArgs),
+    /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
+    X(sources_x::XArgs),
     /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.
     Replay {
         /// Path to the WARC/1.1 archive file (.warc or .warc.gz).
@@ -939,6 +942,7 @@ fn run() -> Result<(), String> {
             })
         }
         Command::Research(args) => research::run(args),
+        Command::X(args) => sources_x::run(args),
         Command::Replay {
             warc,
             query,
