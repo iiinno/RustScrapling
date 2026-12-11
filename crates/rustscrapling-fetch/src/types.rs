@@ -258,6 +258,9 @@ pub struct FetchResponse {
     /// Trust warm-up multi-hop trail metadata when `--warmup` is enabled (#308).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup: Option<crate::warmup::TrustWarmupMetadata>,
+    /// Mirror provenance metadata when served via `--mirror` / `MirrorRouter` (#303).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<crate::mirror_router::MirrorMetadata>,
 }
 impl FetchResponse {
     /// Construct a [`FetchResponse`] with optional diagnostic/metadata fields
@@ -291,6 +294,7 @@ impl FetchResponse {
             auth: None,
             archive: None,
             warmup: None,
+            mirror: None,
         }
     }
 
@@ -374,6 +378,10 @@ impl FetchResponse {
 
     pub fn with_warmup(mut self, warmup: Option<crate::warmup::TrustWarmupMetadata>) -> Self {
         self.warmup = warmup;
+        self
+    }
+    pub fn with_mirror(mut self, mirror: Option<crate::mirror_router::MirrorMetadata>) -> Self {
+        self.mirror = mirror;
         self
     }
     pub fn blocked(&self) -> bool {
@@ -678,6 +686,9 @@ pub struct FetchOptions {
     /// Opt-in multi-hop same-origin trust warm-up before fetching the target (#308).
     /// Disabled by default so standard fetch latency and behavior are unchanged.
     pub trust_warmup: bool,
+    /// Opt-in login-free public mirror & native endpoint routing (#303).
+    /// Disabled by default unless explicitly enabled via `--mirror` / `MirrorRouter`.
+    pub mirror_routing: bool,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -693,6 +704,7 @@ impl Default for FetchOptions {
             fingerprint: None,
             archive_fallback: false,
             trust_warmup: false,
+            mirror_routing: false,
         }
     }
 }

@@ -2210,6 +2210,9 @@ pub fn run(args: OfficialArgs) -> Result<(), String> {
         archive_fallback: false,
         unfold: false,
         warmup: false,
+        mirror: false,
+        no_mirror: false,
+        mirror_config: None,
         limitbreak: crate::limitbreak::LimitBreakArgs {
             limitbreak: false,
             profile: None,

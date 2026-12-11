@@ -128,6 +128,15 @@ pub struct RequestOptions {
     /// Proactively warm up the session with bounded same-origin read-only hops (max 3) before fetching the target.
     #[arg(long)]
     pub warmup: bool,
+    /// Route supported platform URLs (X, Reddit, HN, arXiv, GitHub) through login-free public mirrors and native APIs.
+    #[arg(long, conflicts_with = "no_mirror")]
+    pub mirror: bool,
+    /// Disable public mirror and native endpoint routing even when RUSTSCRAPLING_MIRROR_CONFIG is set.
+    #[arg(long, conflicts_with = "mirror")]
+    pub no_mirror: bool,
+    /// Custom TOML mirror router configuration file (overrides built-in mirror URLs, priorities, and rules).
+    #[arg(long, value_name = "PATH", conflicts_with = "no_mirror")]
+    pub mirror_config: Option<PathBuf>,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
@@ -184,6 +193,13 @@ fn attach_archive_metadata(
     let Some(archive) = archive else {
         return;
     };
+    attach_archive_metadata_fields(document, archive);
+}
+
+fn attach_archive_metadata_fields(
+    document: &mut Value,
+    archive: &rustscrapling_fetch::ArchiveMetadata,
+) {
     document["archived"] = json!(true);
     document["archive_source"] = json!(archive.source);
     document["archive_timestamp"] = json!(archive.timestamp);
@@ -196,6 +212,62 @@ fn attach_archive_metadata(
         meta.insert("archive_date".to_owned(), json!(archive.date));
         meta.insert("archive_url".to_owned(), json!(archive.archive_url));
     }
+}
+
+fn attach_mirror_metadata(
+    document: &mut Value,
+    mirror: Option<&rustscrapling_fetch::MirrorMetadata>,
+) {
+    let Some(mirror) = mirror else {
+        return;
+    };
+    document["mirror_routed"] = json!(true);
+    document["mirror_id"] = json!(mirror.mirror_id);
+    document["mirror_platform"] = json!(mirror.platform);
+    document["mirror_url"] = json!(mirror.mirror_url);
+    document["mirror_format"] = json!(mirror.format);
+    if !mirror.attempts.is_empty() {
+        document["mirror_attempts"] = json!(mirror.attempts);
+    }
+    if let Some(meta) = document.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("mirror_routed".to_owned(), json!(true));
+        meta.insert("mirror_id".to_owned(), json!(mirror.mirror_id));
+        meta.insert("mirror_platform".to_owned(), json!(mirror.platform));
+        meta.insert("mirror_url".to_owned(), json!(mirror.mirror_url));
+    }
+}
+
+fn resolve_mirror_router(
+    options: &RequestOptions,
+) -> Result<Option<std::sync::Arc<rustscrapling_fetch::MirrorRouter>>, String> {
+    if options.no_mirror {
+        return Ok(None);
+    }
+    if let Some(path) = &options.mirror_config {
+        let router = rustscrapling_fetch::MirrorRouter::from_toml_file(path).map_err(|msg| {
+            error(
+                "invalid_arguments",
+                &msg,
+                "Check the --mirror-config TOML file path and syntax",
+            )
+        })?;
+        return Ok(Some(std::sync::Arc::new(router)));
+    }
+    if let Some(router) = rustscrapling_fetch::MirrorRouter::from_env().map_err(|msg| {
+        error(
+            "invalid_arguments",
+            &msg,
+            "Check RUSTSCRAPLING_MIRROR_CONFIG TOML file path and syntax",
+        )
+    })? {
+        return Ok(Some(std::sync::Arc::new(router)));
+    }
+    if options.mirror {
+        return Ok(Some(std::sync::Arc::new(
+            rustscrapling_fetch::MirrorRouter::default(),
+        )));
+    }
+    Ok(None)
 }
 
 pub(crate) fn archive_header_line(document: &Value) -> Option<String> {
@@ -479,6 +551,10 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && !options.llms_txt
         && !options.archive_fallback
         && !options.warmup
+        && !options.mirror
+        && !options.no_mirror
+        && options.mirror_config.is_none()
+        && std::env::var_os(rustscrapling_fetch::MIRROR_CONFIG_ENV).is_none()
 }
 
 async fn request_via_daemon(
@@ -621,6 +697,7 @@ fn execute_request_inner(
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
     let total = Duration::from_secs(options.timeout);
+    let mirror_router = resolve_mirror_router(options)?;
     type HttpExecOutcome = (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
@@ -629,9 +706,18 @@ fn execute_request_inner(
         Option<rustscrapling_fetch::AttemptMetadata>,
         Option<rustscrapling_fetch::ArchiveMetadata>,
         Option<rustscrapling_fetch::TrustWarmupMetadata>,
+        Option<rustscrapling_fetch::MirrorMetadata>,
     );
-    let (response, frames, response_source, llms_source, attempt_meta, archive_meta, warmup_meta): HttpExecOutcome =
-        runtime.block_on(async {
+    let (
+        response,
+        frames,
+        response_source,
+        llms_source,
+        attempt_meta,
+        archive_meta,
+        warmup_meta,
+        mirror_meta,
+    ): HttpExecOutcome = runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + total;
         let run_future = async {
             if method == "GET" {
@@ -656,6 +742,7 @@ fn execute_request_inner(
                         None,
                         None,
                         None,
+                        None,
                     ));
                 }
             }
@@ -674,7 +761,7 @@ fn execute_request_inner(
                 )
                 .await
                 {
-                    return Ok((resp, Vec::new(), None, Some(source), None, None, None));
+                    return Ok((resp, Vec::new(), None, Some(source), None, None, None, None));
                 }
             }
             let mut request = HttpRequest::new(method, target);
@@ -687,7 +774,8 @@ fn execute_request_inner(
             }
             if lb.is_some()
                 || rate_limiter.is_some()
-                || (method == "GET" && (options.archive_fallback || options.warmup))
+                || (method == "GET"
+                    && (options.archive_fallback || options.warmup || mirror_router.is_some()))
             {
                 let policy = FetchPolicy {
                     timeout: Some(total),
@@ -698,6 +786,9 @@ fn execute_request_inner(
                 };
                 let mut fetcher =
                     Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
+                if let Some(router) = &mirror_router {
+                    fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
+                }
                 if let Some(lb_runtime) = &lb {
                     fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
                 }
@@ -727,6 +818,7 @@ fn execute_request_inner(
                     Some(attempt_meta),
                     resp.archive,
                     resp.warmup,
+                    resp.mirror,
                 ));
             }
             let mut resp = client.request(request).await.map_err(|err| {
@@ -781,7 +873,7 @@ fn execute_request_inner(
                     }
                 }
             }
-            Ok((resp, frames, None, None, None, None, None))
+            Ok((resp, frames, None, None, None, None, None, None))
         };
         tokio::time::timeout_at(deadline, run_future)
             .await
@@ -820,6 +912,7 @@ fn execute_request_inner(
     if let Some(warmup) = &warmup_meta {
         document["warmup"] = json!(warmup);
     }
+    attach_mirror_metadata(&mut document, mirror_meta.as_ref());
     document["fingerprint"] = json!(fingerprint.metadata());
     if !frames.is_empty() {
         document["frames"] = json!(frames);
@@ -1028,7 +1121,11 @@ fn execute_tier_inner(
             let margin = Duration::from_secs(3).min(total / 4);
             policy.browser_timeout = Some(total.saturating_sub(margin).max(Duration::from_secs(1)));
         }
+        let mirror_router = resolve_mirror_router(options)?;
         let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
+        if let Some(router) = &mirror_router {
+            fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
+        }
         if let Some(lb_runtime) = &lb {
             fetcher = fetcher.with_limitbreak(std::sync::Arc::clone(lb_runtime));
         }
@@ -1136,6 +1233,7 @@ fn execute_tier_inner(
     if let Some(warmup) = &response.warmup {
         document["warmup"] = json!(warmup);
     }
+    attach_mirror_metadata(&mut document, response.mirror.as_ref());
     if attempt_meta.rate_limit_waits > 0 {
         document["rate_limit_waits"] = json!(attempt_meta.rate_limit_waits);
         document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);

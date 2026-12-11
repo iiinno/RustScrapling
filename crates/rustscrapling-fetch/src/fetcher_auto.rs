@@ -22,6 +22,20 @@ impl Fetcher {
         }
         let fingerprint = self.effective_fingerprint();
         fingerprint.apply_to_http_request(&mut request);
+        if let Some(router) = &self.mirror_router {
+            let budget = self.overall_budget();
+            if let Ok(Some(mut resp)) = tokio::time::timeout(
+                budget,
+                router.try_fetch(&self.http, &self.rate_limiter, &request),
+            )
+            .await
+            {
+                if resp.fingerprint.is_none() {
+                    resp.fingerprint = Some(fingerprint.metadata());
+                }
+                return Ok(resp);
+            }
+        }
         let playbook_tier = self.apply_limitbreak_playbook(&host, &mut request);
         // Learned-first alternate shortcut: when a host has a proven alternate,
         // try it directly before spending time on the primary URL (Issue #132).
@@ -120,6 +134,20 @@ impl Fetcher {
         }
         let fingerprint = self.effective_fingerprint();
         fingerprint.apply_to_http_request(&mut request);
+        if let Some(router) = &self.mirror_router {
+            let budget = self.overall_budget();
+            if let Ok(Some(mut resp)) = tokio::time::timeout(
+                budget,
+                router.try_fetch(&self.http, &self.rate_limiter, &request),
+            )
+            .await
+            {
+                if resp.fingerprint.is_none() {
+                    resp.fingerprint = Some(fingerprint.metadata());
+                }
+                return Ok(resp);
+            }
+        }
         let _ = self.apply_limitbreak_playbook(&host, &mut request);
         let mut tried_alternate: Option<String> = None;
         if request.method == "GET" && request.body.is_none() {
