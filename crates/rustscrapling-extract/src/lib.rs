@@ -7,6 +7,7 @@
 
 pub mod binary;
 pub mod compat;
+pub mod dossier;
 pub mod dual_path;
 mod markdownify;
 pub mod media;
@@ -22,6 +23,11 @@ pub mod tables;
 pub mod warc;
 
 pub use binary::{detect_binary_info, is_non_text_binary, sniff_binary_media_type, BinaryInfo};
+pub use dossier::{
+    build_dossier, classify_source_tier, Dossier, DossierDuplicate, DossierFact, DossierInput,
+    DossierOptions, DossierSource, DossierStats, DEFAULT_MAX_TOKENS as DEFAULT_DOSSIER_MAX_TOKENS,
+    DEFAULT_SENTENCE_DEDUP_THRESHOLD, DEFAULT_SIMILARITY_THRESHOLD,
+};
 pub use dual_path::{
     extract_dual_path_text, extract_feed_items, CapturedJson, DualPathResult, FeedItem,
 };

@@ -10,6 +10,7 @@ mod browser_adapter;
 mod crawler;
 mod curl;
 mod daemon;
+mod dossier;
 mod error_meta;
 mod extract;
 mod install;
@@ -205,7 +206,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  map  crawl  replay  x  reddit
+  research  map  dossier  crawl  replay  x  reddit
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -347,6 +348,8 @@ enum Command {
     Research(research::ResearchArgs),
     /// Map a site's URLs quickly via llms.txt, sitemaps, feeds, and top-page links (no TOML needed).
     Map(map::MapArgs),
+    /// Fetch dozens of URLs concurrently, cluster duplicates, and compress into one cited dossier.
+    Dossier(dossier::DossierArgs),
     /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
     X(sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
@@ -1109,6 +1112,7 @@ fn run() -> Result<(), String> {
         }
         Command::Research(args) => research::run(args),
         Command::Map(args) => map::run(args),
+        Command::Dossier(args) => dossier::run(args, cli.no_input),
         Command::X(args) => sources_x::run(args),
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Media(args) => sources_media::run(args),
