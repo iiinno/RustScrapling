@@ -251,6 +251,9 @@ pub struct FetchResponse {
     /// Cookie-value-free metadata emitted on authenticated fetches (#122 §4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<crate::auth::AuthMetadata>,
+    /// Archive provenance metadata when served via `--archive-fallback` (#300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::archive::ArchiveMetadata>,
 }
 impl FetchResponse {
     /// Construct a [`FetchResponse`] with optional diagnostic/metadata fields
@@ -282,6 +285,7 @@ impl FetchResponse {
             fingerprint: None,
             captured_json: Vec::new(),
             auth: None,
+            archive: None,
         }
     }
 
@@ -355,6 +359,11 @@ impl FetchResponse {
 
     pub fn with_auth(mut self, auth: Option<crate::auth::AuthMetadata>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    pub fn with_archive(mut self, archive: Option<crate::archive::ArchiveMetadata>) -> Self {
+        self.archive = archive;
         self
     }
     pub fn blocked(&self) -> bool {
@@ -653,6 +662,9 @@ pub struct FetchOptions {
     /// Optional resolved geo-locale fingerprint applied to HTTP requests and
     /// attached to [`FetchResponse::fingerprint`] (#137).
     pub fingerprint: Option<FingerprintProfile>,
+    /// Opt-in Wayback Machine fallback on 404/410/DNS/connection-refused (#300).
+    /// Disabled by default so no external archive queries occur unexpectedly.
+    pub archive_fallback: bool,
 }
 impl Default for FetchOptions {
     fn default() -> Self {
@@ -666,6 +678,7 @@ impl Default for FetchOptions {
             aimd: AimdConfig::default(),
             timeout: None,
             fingerprint: None,
+            archive_fallback: false,
         }
     }
 }

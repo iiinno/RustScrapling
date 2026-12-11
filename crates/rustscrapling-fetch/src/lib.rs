@@ -6,6 +6,7 @@
 // (`final_url`, `attempts`, `retry_after_s`, `deadline`) and now spans 144 bytes.
 #![allow(clippy::result_large_err)]
 
+pub mod archive;
 pub mod auth;
 pub mod auth_runtime;
 pub mod auth_sso;
@@ -56,6 +57,9 @@ pub use types::{
     AUTO_HTTP_TIER_CAP, DEADLINE_NAVIGATION, DEADLINE_OVERALL, DEADLINE_TIER_HTTP,
 };
 
+pub use archive::{
+    ArchiveMetadata, WAYBACK_BASE_URL_ENV, WAYBACK_CDX_URL_ENV, WAYBACK_WEB_BASE_ENV,
+};
 pub use auth::{
     AuthCookie, AuthGrant, AuthMetadata, AuthProfileLock, AuthProvider, AuthStore,
     PlaybookAuthSpec, AUTH_DIR_ENV, AUTH_ENABLED_ENV, DEFAULT_AUTH_SESSION,

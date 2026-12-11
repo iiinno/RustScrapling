@@ -119,6 +119,9 @@ pub struct RequestOptions {
     /// Probe `<origin>/llms.txt` and `<origin>/llms-full.txt` first (Rung -1), falling back to the target URL.
     #[arg(long)]
     pub llms_txt: bool,
+    /// Fall back to the latest Wayback Machine 200 snapshot on 404, 410, DNS failure, or connection refused.
+    #[arg(long)]
+    pub archive_fallback: bool,
     #[command(flatten)]
     pub limitbreak: crate::limitbreak::LimitBreakArgs,
     #[command(flatten)]
@@ -165,6 +168,51 @@ fn attach_native_markdown_metadata(
                     .or_insert_with(|| json!(h1.title));
             }
         }
+    }
+}
+
+fn attach_archive_metadata(
+    document: &mut Value,
+    archive: Option<&rustscrapling_fetch::ArchiveMetadata>,
+) {
+    let Some(archive) = archive else {
+        return;
+    };
+    document["archived"] = json!(true);
+    document["archive_source"] = json!(archive.source);
+    document["archive_timestamp"] = json!(archive.timestamp);
+    document["archive_date"] = json!(archive.date);
+    document["archive_url"] = json!(archive.archive_url);
+    if let Some(meta) = document.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.insert("archived".to_owned(), json!(true));
+        meta.insert("archive_source".to_owned(), json!(archive.source));
+        meta.insert("archive_timestamp".to_owned(), json!(archive.timestamp));
+        meta.insert("archive_date".to_owned(), json!(archive.date));
+        meta.insert("archive_url".to_owned(), json!(archive.archive_url));
+    }
+}
+
+pub(crate) fn archive_header_line(document: &Value) -> Option<String> {
+    if document.get("archived").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let source = document
+        .get("archive_source")
+        .and_then(Value::as_str)
+        .unwrap_or("wayback");
+    let date = document
+        .get("archive_date")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            document
+                .get("archive_timestamp")
+                .and_then(Value::as_str)
+                .map(|ts| ts.get(..10).unwrap_or(ts))
+        })
+        .unwrap_or("unknown");
+    match document.get("archive_url").and_then(Value::as_str) {
+        Some(url) if !url.is_empty() => Some(format!("[archived: {date} | {source}] {url}")),
+        _ => Some(format!("[archived: {date} | {source}]")),
     }
 }
 
@@ -415,6 +463,7 @@ pub(crate) fn daemon_compatible(options: &RequestOptions) -> bool {
         && options.accept_language.is_none()
         && options.geoip_db.is_none()
         && !options.llms_txt
+        && !options.archive_fallback
 }
 
 async fn request_via_daemon(
@@ -532,13 +581,16 @@ fn execute_request(
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check the runtime"))?;
     let total = Duration::from_secs(options.timeout);
-    let (response, frames, response_source, llms_source, attempt_meta): (
+    type HttpExecOutcome = (
         rustscrapling_http::HttpResponse,
         Vec<rustscrapling_fetch::FrameSummary>,
         Option<rustscrapling_fetch::ResponseSource>,
         Option<rustscrapling_http::NativeMarkdownSource>,
         Option<rustscrapling_fetch::AttemptMetadata>,
-    ) = runtime.block_on(async {
+        Option<rustscrapling_fetch::ArchiveMetadata>,
+    );
+    let (response, frames, response_source, llms_source, attempt_meta, archive_meta): HttpExecOutcome =
+        runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + total;
         let run_future = async {
             if method == "GET" {
@@ -561,6 +613,7 @@ fn execute_request(
                         None,
                         None,
                         None,
+                        None,
                     ));
                 }
             }
@@ -579,7 +632,7 @@ fn execute_request(
                 )
                 .await
                 {
-                    return Ok((resp, Vec::new(), None, Some(source), None));
+                    return Ok((resp, Vec::new(), None, Some(source), None, None));
                 }
             }
             let mut request = HttpRequest::new(method, target);
@@ -590,10 +643,14 @@ fn execute_request(
             if let Some(data) = &options.data {
                 request = request.body(data.as_bytes().to_vec());
             }
-            if lb.is_some() || rate_limiter.is_some() {
+            if lb.is_some()
+                || rate_limiter.is_some()
+                || (method == "GET" && options.archive_fallback)
+            {
                 let policy = FetchPolicy {
                     timeout: Some(total),
                     request_budget: Some(total),
+                    archive_fallback: options.archive_fallback,
                     ..FetchPolicy::default()
                 };
                 let mut fetcher =
@@ -625,6 +682,7 @@ fn execute_request(
                     resp.source,
                     None,
                     Some(attempt_meta),
+                    resp.archive,
                 ));
             }
             let mut resp = client.request(request).await.map_err(|err| {
@@ -679,7 +737,7 @@ fn execute_request(
                     }
                 }
             }
-            Ok((resp, frames, None, None, None))
+            Ok((resp, frames, None, None, None, None))
         };
         tokio::time::timeout_at(deadline, run_future)
             .await
@@ -711,6 +769,7 @@ fn execute_request(
     let native_md_source =
         llms_source.or_else(|| rustscrapling_http::detect_native_markdown_source(&response));
     attach_native_markdown_metadata(&mut document, &decoded.source, native_md_source);
+    attach_archive_metadata(&mut document, archive_meta.as_ref());
     document["fingerprint"] = json!(fingerprint.metadata());
     if !frames.is_empty() {
         document["frames"] = json!(frames);
@@ -880,6 +939,7 @@ fn execute_tier(
         let mut policy = FetchPolicy {
             timeout: Some(Duration::from_secs(options.timeout)),
             request_budget: Some(Duration::from_secs(options.timeout)),
+            archive_fallback: options.archive_fallback,
             ..FetchPolicy::default()
         };
         if tier == FetchTier::Auto {
@@ -976,6 +1036,7 @@ fn execute_tier(
     let native_md_source =
         llms_source.or_else(|| rustscrapling_http::detect_native_markdown_source(&proxy));
     attach_native_markdown_metadata(&mut document, &decoded.source, native_md_source);
+    attach_archive_metadata(&mut document, response.archive.as_ref());
     if attempt_meta.rate_limit_waits > 0 {
         document["rate_limit_waits"] = json!(attempt_meta.rate_limit_waits);
         document["rate_limit_wait_ms"] = json!(attempt_meta.rate_limit_wait_ms);
@@ -1282,13 +1343,25 @@ fn format_document(document: &Value, format: OutputFormat) -> Result<String, Str
                 .pointer("/content/markdown")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            try_format_search_json_as_markdown(raw).unwrap_or_else(|| raw.to_owned())
+            let body = try_format_search_json_as_markdown(raw).unwrap_or_else(|| raw.to_owned());
+            match archive_header_line(document) {
+                Some(header) if !body.is_empty() => format!("{header}\n\n{body}"),
+                Some(header) => header,
+                None => body,
+            }
         }
-        OutputFormat::Text => document
-            .pointer("/content/text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        OutputFormat::Text => {
+            let body = document
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            match archive_header_line(document) {
+                Some(header) if !body.is_empty() => format!("{header}\n\n{body}"),
+                Some(header) => header,
+                None => body,
+            }
+        }
         OutputFormat::Html => document
             .pointer("/content/html")
             .and_then(Value::as_str)
