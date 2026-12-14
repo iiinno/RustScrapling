@@ -3,7 +3,8 @@
 //! disabled resource types. Everything goes through CDP domain commands; no
 //! script is injected into the page's main world.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
@@ -366,15 +367,15 @@ impl SmartResourceFilter {
         if !self.is_active() {
             return false;
         }
-        if is_waf_challenge_url(url) {
+        let type_blocked = self.disable_resources
+            && resource_type.is_some_and(|kind| DISABLED_RESOURCE_TYPES.contains(&kind));
+        let Some((host, path)) = split_url_host_path(url) else {
+            return type_blocked;
+        };
+        if !type_blocked && !(self.block_trackers && is_tracker_host_path(host, path)) {
             return false;
         }
-        if self.disable_resources
-            && resource_type.is_some_and(|kind| DISABLED_RESOURCE_TYPES.contains(&kind))
-        {
-            return true;
-        }
-        self.block_trackers && is_tracker_url(url)
+        !is_waf_challenge_host_path(host, path)
     }
 }
 
@@ -445,16 +446,15 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path.as_bytes()[prefix.len()] == b'/'
 }
 
-/// Returns `true` when `url` belongs to a known WAF challenge or bot-defense
-/// endpoint that must stay allowed during resource/tracker filtering.
-pub fn is_waf_challenge_url(url: &str) -> bool {
-    let Some((host, path)) = split_url_host_path(url) else {
-        return false;
-    };
-    if WAF_ALLOWLIST_HOSTS
-        .iter()
-        .any(|domain| host_matches_domain(host, domain))
-    {
+static WAF_ALLOWLIST_HOST_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+static TRACKER_BLOCKLIST_HOST_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+
+#[inline]
+fn is_waf_challenge_host_path(host: &str, path: &str) -> bool {
+    let set = WAF_ALLOWLIST_HOST_SET.get_or_init(|| WAF_ALLOWLIST_HOSTS.iter().copied().collect());
+    if crate::net_guard::host_matches_normalized_suffixes(host, false, |suffix| {
+        set.contains(suffix)
+    }) {
         return true;
     }
     if WAF_ALLOWLIST_HOST_PATHS.iter().any(|(domain, prefix)| {
@@ -467,21 +467,36 @@ pub fn is_waf_challenge_url(url: &str) -> bool {
         .any(|prefix| path_matches_prefix(path, prefix))
 }
 
+#[inline]
+fn is_tracker_host_path(host: &str, path: &str) -> bool {
+    let set = TRACKER_BLOCKLIST_HOST_SET
+        .get_or_init(|| TRACKER_BLOCKLIST_HOSTS.iter().copied().collect());
+    if crate::net_guard::host_matches_normalized_suffixes(host, false, |suffix| {
+        set.contains(suffix)
+    }) {
+        return true;
+    }
+    TRACKER_BLOCKLIST_HOST_PATHS.iter().any(|(domain, prefix)| {
+        host_matches_domain(host, domain) && path_matches_prefix(path, prefix)
+    })
+}
+
+/// Returns `true` when `url` belongs to a known WAF challenge or bot-defense
+/// endpoint that must stay allowed during resource/tracker filtering.
+pub fn is_waf_challenge_url(url: &str) -> bool {
+    let Some((host, path)) = split_url_host_path(url) else {
+        return false;
+    };
+    is_waf_challenge_host_path(host, path)
+}
+
 /// Returns `true` when `url` targets a known heavy third-party analytics, ad,
 /// or tracker endpoint.
 pub fn is_tracker_url(url: &str) -> bool {
     let Some((host, path)) = split_url_host_path(url) else {
         return false;
     };
-    if TRACKER_BLOCKLIST_HOSTS
-        .iter()
-        .any(|domain| host_matches_domain(host, domain))
-    {
-        return true;
-    }
-    TRACKER_BLOCKLIST_HOST_PATHS.iter().any(|(domain, prefix)| {
-        host_matches_domain(host, domain) && path_matches_prefix(path, prefix)
-    })
+    is_tracker_host_path(host, path)
 }
 
 /// A browser identity whose parts really co-occur in the wild. The table is
@@ -1260,7 +1275,7 @@ impl BrowserPage {
     /// Block requests to these domains and their subdomains (and nothing
     /// else); an empty list removes the block.
     pub async fn set_blocked_domains(&self, domains: &[String]) -> Result<(), BrowserError> {
-        let mut patterns = Vec::with_capacity(domains.len() * 2);
+        let mut patterns = Vec::with_capacity(domains.len() * 4);
         for domain in domains {
             let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
             if domain.is_empty()

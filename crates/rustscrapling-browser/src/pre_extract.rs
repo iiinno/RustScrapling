@@ -602,49 +602,109 @@ const FORBIDDEN_ONCLICK_TOKENS: &[&str] = &[
     "confirm(",
 ];
 
-fn normalize_text(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+fn normalize_text_into(raw: &str, out: &mut String) {
+    out.clear();
+    if raw.is_ascii() {
+        let mut need_space = false;
+        for &b in raw.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if !out.is_empty() {
+                    need_space = true;
+                }
+            } else {
+                if need_space {
+                    out.push(' ');
+                    need_space = false;
+                }
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return;
+    }
+    let mut first = true;
+    for part in raw.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        for ch in part.chars() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
 }
 
-/// Returns true if a consent candidate appears to be an accept-all / agree button.
-pub fn is_accept_all_candidate(c: &ConsentCandidate) -> bool {
-    let text = normalize_text(&c.text);
-    // Reject-prefixed phrases like "do not accept" or "同意しない" are NOT accept-all.
-    if is_reject_or_essential_text(&text) {
-        return false;
-    }
-    if ACCEPT_ALL_PHRASES.iter().any(|p| text.contains(p)) {
-        return true;
-    }
-    let attrs = format!("{} {} {}", c.id, c.classes, c.selector).to_ascii_lowercase();
-    if ACCEPT_ALL_ATTR_TOKENS.iter().any(|tok| attrs.contains(tok)) {
-        return true;
-    }
-    // Quantcast primary mode button is Accept All.
-    if c.cmp == "quantcast" && attrs.contains("mode=\"primary\"") {
-        return true;
+fn normalize_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    normalize_text_into(raw, &mut out);
+    out
+}
+
+#[inline]
+fn fields_contain_any_ascii_token(fields: &[&str], tokens: &[&str]) -> bool {
+    for &field in fields {
+        if field.is_empty() {
+            continue;
+        }
+        let bytes = field.as_bytes();
+        for &tok in tokens {
+            if crate::network::contains_ascii_ignore_case(bytes, tok.as_bytes()) {
+                return true;
+            }
+        }
     }
     false
 }
 
-/// Returns true if text explicitly indicates rejecting or keeping essential-only cookies.
-pub fn is_reject_or_essential_text(raw: &str) -> bool {
-    let text = normalize_text(raw);
+#[inline]
+fn is_reject_or_essential_normalized(text: &str) -> bool {
     if text.is_empty() || text.chars().count() > 80 {
         return false;
     }
     REJECT_PHRASES.iter().any(|p| text.contains(p))
 }
 
+fn is_accept_all_candidate_with_normalized(c: &ConsentCandidate, normalized_text: &str) -> bool {
+    // Reject-prefixed phrases like "do not accept" or "同意しない" are NOT accept-all.
+    if is_reject_or_essential_normalized(normalized_text) {
+        return false;
+    }
+    if ACCEPT_ALL_PHRASES
+        .iter()
+        .any(|p| normalized_text.contains(p))
+    {
+        return true;
+    }
+    let fields = [c.id.as_str(), c.classes.as_str(), c.selector.as_str()];
+    if fields_contain_any_ascii_token(&fields, ACCEPT_ALL_ATTR_TOKENS) {
+        return true;
+    }
+    // Quantcast primary mode button is Accept All.
+    if c.cmp == "quantcast" && fields_contain_any_ascii_token(&fields, &["mode=\"primary\""]) {
+        return true;
+    }
+    false
+}
+
+/// Returns true if a consent candidate appears to be an accept-all / agree button.
+pub fn is_accept_all_candidate(c: &ConsentCandidate) -> bool {
+    let text = normalize_text(&c.text);
+    is_accept_all_candidate_with_normalized(c, &text)
+}
+
+/// Returns true if text explicitly indicates rejecting or keeping essential-only cookies.
+pub fn is_reject_or_essential_text(raw: &str) -> bool {
+    let text = normalize_text(raw);
+    is_reject_or_essential_normalized(&text)
+}
+
 /// Returns true if a candidate matches a known CMP reject-only selector/id/class.
 pub fn is_known_cmp_reject_candidate(c: &ConsentCandidate) -> bool {
-    let attrs = format!("{} {} {}", c.id, c.classes, c.selector).to_ascii_lowercase();
-    KNOWN_CMP_REJECT_TOKENS
-        .iter()
-        .any(|tok| attrs.contains(tok))
+    fields_contain_any_ascii_token(
+        &[c.id.as_str(), c.classes.as_str(), c.selector.as_str()],
+        KNOWN_CMP_REJECT_TOKENS,
+    )
 }
 
 /// Select the safest consent dismissal action from DOM candidates.
@@ -657,41 +717,49 @@ pub fn is_known_cmp_reject_candidate(c: &ConsentCandidate) -> bool {
 ///
 /// NEVER selects an accept-all button.
 pub fn select_consent_action(candidates: &[ConsentCandidate]) -> Option<ConsentDecision> {
+    let mut text_buf = String::new();
+
     // 1. Custom playbook selector (reject-only safety invariant still enforced).
     for c in candidates {
-        if c.cmp == "playbook" && c.is_clickable_control && !is_accept_all_candidate(c) {
-            return Some(ConsentDecision::Click {
-                index: c.index,
-                target: format!("playbook:{}", display_target(&c.selector, &c.text)),
-            });
+        if c.cmp == "playbook" && c.is_clickable_control {
+            normalize_text_into(&c.text, &mut text_buf);
+            if !is_accept_all_candidate_with_normalized(c, &text_buf) {
+                return Some(ConsentDecision::Click {
+                    index: c.index,
+                    target: format!("playbook:{}", display_target(&c.selector, &c.text)),
+                });
+            }
         }
     }
 
     // 2. Known CMP reject / essential-only buttons.
     for c in candidates {
-        if KNOWN_CMPS.contains(&c.cmp.as_str())
-            && c.is_clickable_control
-            && !is_accept_all_candidate(c)
-            && (is_known_cmp_reject_candidate(c) || is_reject_or_essential_text(&c.text))
-        {
-            return Some(ConsentDecision::Click {
-                index: c.index,
-                target: format!("{}:{}", c.cmp, display_target(&c.selector, &c.text)),
-            });
+        if c.is_clickable_control && KNOWN_CMPS.contains(&c.cmp.as_str()) {
+            normalize_text_into(&c.text, &mut text_buf);
+            if !is_accept_all_candidate_with_normalized(c, &text_buf)
+                && (is_known_cmp_reject_candidate(c)
+                    || is_reject_or_essential_normalized(&text_buf))
+            {
+                return Some(ConsentDecision::Click {
+                    index: c.index,
+                    target: format!("{}:{}", c.cmp, display_target(&c.selector, &c.text)),
+                });
+            }
         }
     }
 
     // 3. Generic consent banner reject / essential-only buttons.
     for c in candidates {
-        if c.cmp == "generic"
-            && c.is_clickable_control
-            && !is_accept_all_candidate(c)
-            && is_reject_or_essential_text(&c.text)
-        {
-            return Some(ConsentDecision::Click {
-                index: c.index,
-                target: display_target(&c.selector, &c.text),
-            });
+        if c.is_clickable_control && c.cmp == "generic" {
+            normalize_text_into(&c.text, &mut text_buf);
+            if is_reject_or_essential_normalized(&text_buf)
+                && !is_accept_all_candidate_with_normalized(c, &text_buf)
+            {
+                return Some(ConsentDecision::Click {
+                    index: c.index,
+                    target: display_target(&c.selector, &c.text),
+                });
+            }
         }
     }
 
@@ -708,25 +776,35 @@ pub fn select_consent_action(candidates: &[ConsentCandidate]) -> Option<ConsentD
     None
 }
 
-/// Returns true if button text matches one of the safe prose expand labels.
-pub fn is_expand_button_text(raw: &str) -> bool {
-    let text = normalize_text(raw);
+#[inline]
+fn is_expand_button_text_normalized(text: &str) -> bool {
     if text.is_empty() || text.chars().count() > 40 {
         return false;
     }
     EXPAND_PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
-/// Returns true if button text matches one of the extended read-only unfold labels
-/// enabled only when `--unfold` is explicitly requested.
-pub fn is_unfold_expand_button_text(raw: &str) -> bool {
-    let text = normalize_text(raw);
+#[inline]
+fn is_unfold_expand_button_text_normalized(text: &str) -> bool {
     if text.is_empty() || text.chars().count() > 48 {
         return false;
     }
     UNFOLD_EXPAND_PHRASES
         .iter()
         .any(|phrase| text.contains(phrase))
+}
+
+/// Returns true if button text matches one of the safe prose expand labels.
+pub fn is_expand_button_text(raw: &str) -> bool {
+    let text = normalize_text(raw);
+    is_expand_button_text_normalized(&text)
+}
+
+/// Returns true if button text matches one of the extended read-only unfold labels
+/// enabled only when `--unfold` is explicitly requested.
+pub fn is_unfold_expand_button_text(raw: &str) -> bool {
+    let text = normalize_text(raw);
+    is_unfold_expand_button_text_normalized(&text)
 }
 
 fn contains_ascii_word(haystack: &str, word: &str) -> bool {
@@ -757,28 +835,33 @@ struct ControlGuard<'a> {
     disabled: bool,
 }
 
-fn is_non_destructive_control(
+fn is_non_destructive_control_with_buf(
     c: &ControlGuard<'_>,
     page_url: &str,
+    parsed_page_url: &mut Option<Option<Url>>,
     strict_expand_words: bool,
+    text_buf: &mut String,
 ) -> bool {
     if c.disabled {
         return false;
     }
 
-    let tag = c.tag.to_ascii_lowercase();
-    let button_type = c.button_type.to_ascii_lowercase();
-
     // Never click form submit/image/reset controls.
-    if tag == "input" && matches!(button_type.as_str(), "submit" | "image" | "reset") {
+    if c.tag.eq_ignore_ascii_case("input")
+        && (c.button_type.eq_ignore_ascii_case("submit")
+            || c.button_type.eq_ignore_ascii_case("image")
+            || c.button_type.eq_ignore_ascii_case("reset"))
+    {
         return false;
     }
-    if tag == "button" {
-        if button_type == "submit" || button_type == "reset" {
+    if c.tag.eq_ignore_ascii_case("button") {
+        if c.button_type.eq_ignore_ascii_case("submit")
+            || c.button_type.eq_ignore_ascii_case("reset")
+        {
             return false;
         }
         // HTML default <button> inside <form> without explicit type="button" submits the form.
-        if c.in_form && button_type != "button" {
+        if c.in_form && !c.button_type.eq_ignore_ascii_case("button") {
             return false;
         }
     }
@@ -786,10 +869,8 @@ fn is_non_destructive_control(
         return false;
     }
 
-    let onclick_lower = c.onclick.to_ascii_lowercase();
-    if FORBIDDEN_ONCLICK_TOKENS
-        .iter()
-        .any(|tok| onclick_lower.contains(tok))
+    if !c.onclick.is_empty()
+        && fields_contain_any_ascii_token(&[c.onclick], FORBIDDEN_ONCLICK_TOKENS)
     {
         return false;
     }
@@ -798,65 +879,73 @@ fn is_non_destructive_control(
     if c.target_attr.eq_ignore_ascii_case("_blank") {
         return false;
     }
-    if tag == "a" {
+    if c.tag.eq_ignore_ascii_case("a") {
         if let Some(raw_href) = c.href {
-            if !is_safe_in_page_href(raw_href, c.resolved_href, page_url) {
+            if !is_safe_in_page_href_cached(raw_href, c.resolved_href, page_url, parsed_page_url) {
                 return false;
             }
         }
     }
 
     // Never click login, purchase, checkout, delete, POST, or submit controls.
-    let text = normalize_text(c.text);
+    normalize_text_into(c.text, text_buf);
     if strict_expand_words {
         if FORBIDDEN_EXPAND_TEXT_TOKENS
             .iter()
-            .any(|tok| text.contains(tok))
+            .any(|tok| text_buf.contains(tok))
         {
             return false;
         }
     } else if FORBIDDEN_UNFOLD_TEXT_SUBSTRINGS
         .iter()
-        .any(|tok| text.contains(tok))
+        .any(|tok| text_buf.contains(tok))
         || FORBIDDEN_UNFOLD_TEXT_WORDS
             .iter()
-            .any(|word| contains_ascii_word(&text, word))
+            .any(|word| contains_ascii_word(text_buf, word))
     {
         return false;
     }
 
-    let attrs = format!(
-        "{} {} {} {}",
-        c.id,
-        c.classes,
-        c.selector,
-        c.href.unwrap_or("")
+    !fields_contain_any_ascii_token(
+        &[c.id, c.classes, c.selector, c.href.unwrap_or("")],
+        FORBIDDEN_EXPAND_ATTR_TOKENS,
     )
-    .to_ascii_lowercase();
-    !FORBIDDEN_EXPAND_ATTR_TOKENS
-        .iter()
-        .any(|tok| attrs.contains(tok))
 }
 
-fn is_safe_in_page_href(raw_href: &str, resolved_href: Option<&str>, page_url: &str) -> bool {
+fn is_safe_in_page_href_cached(
+    raw_href: &str,
+    resolved_href: Option<&str>,
+    page_url: &str,
+    parsed_page_url: &mut Option<Option<Url>>,
+) -> bool {
     let trimmed = raw_href.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "javascript:void(0)"
-        || lower == "javascript:void(0);"
-        || lower == "javascript:;"
-        || lower == "javascript:"
+    if trimmed.eq_ignore_ascii_case("javascript:void(0)")
+        || trimmed.eq_ignore_ascii_case("javascript:void(0);")
+        || trimmed.eq_ignore_ascii_case("javascript:;")
+        || trimmed.eq_ignore_ascii_case("javascript:")
     {
         return true;
     }
     // Check if resolved URL stays on the exact same page (ignoring fragment).
-    if let (Ok(mut current), Some(resolved)) = (Url::parse(page_url), resolved_href) {
+    let Some(resolved) = resolved_href else {
+        return false;
+    };
+    if !resolved.contains('#') {
+        return false;
+    }
+    let current = parsed_page_url.get_or_insert_with(|| {
+        Url::parse(page_url).ok().map(|mut u| {
+            u.set_fragment(None);
+            u
+        })
+    });
+    if let Some(current) = current.as_ref() {
         if let Ok(mut target) = Url::parse(resolved) {
-            current.set_fragment(None);
             target.set_fragment(None);
-            if current == target && resolved.contains('#') {
+            if current == &target {
                 return true;
             }
         }
@@ -869,11 +958,12 @@ pub fn is_safe_expand_candidate(c: &ExpandCandidate, page_url: &str) -> bool {
     is_safe_expand_candidate_for_mode(c, page_url, false)
 }
 
-/// Returns true if an expand candidate is safe to click under the given `unfold` mode.
-pub fn is_safe_expand_candidate_for_mode(
+fn is_safe_expand_candidate_cached(
     c: &ExpandCandidate,
     page_url: &str,
+    parsed_page_url: &mut Option<Option<Url>>,
     unfold: bool,
+    text_buf: &mut String,
 ) -> bool {
     let guard = ControlGuard {
         tag: &c.tag,
@@ -891,14 +981,25 @@ pub fn is_safe_expand_candidate_for_mode(
         selector: &c.selector,
         disabled: c.disabled,
     };
-    if !is_non_destructive_control(&guard, page_url, true) {
+    if !is_non_destructive_control_with_buf(&guard, page_url, parsed_page_url, true, text_buf) {
         return false;
     }
 
     // Must match playbook selector or safe expand button text.
     c.from_playbook
-        || is_expand_button_text(&c.text)
-        || (unfold && is_unfold_expand_button_text(&c.text))
+        || is_expand_button_text_normalized(text_buf)
+        || (unfold && is_unfold_expand_button_text_normalized(text_buf))
+}
+
+/// Returns true if an expand candidate is safe to click under the given `unfold` mode.
+pub fn is_safe_expand_candidate_for_mode(
+    c: &ExpandCandidate,
+    page_url: &str,
+    unfold: bool,
+) -> bool {
+    let mut parsed_page_url = None;
+    let mut text_buf = String::new();
+    is_safe_expand_candidate_cached(c, page_url, &mut parsed_page_url, unfold, &mut text_buf)
 }
 
 /// Choose the next safe in-page expand button to click.
@@ -915,9 +1016,19 @@ pub fn select_expand_candidate_for_mode(
     page_url: &str,
     unfold: bool,
 ) -> Option<ExpandDecision> {
+    let mut parsed_page_url = None;
+    let mut text_buf = String::new();
     candidates
         .iter()
-        .find(|c| is_safe_expand_candidate_for_mode(c, page_url, unfold))
+        .find(|c| {
+            is_safe_expand_candidate_cached(
+                c,
+                page_url,
+                &mut parsed_page_url,
+                unfold,
+                &mut text_buf,
+            )
+        })
         .map(|c| ExpandDecision {
             index: c.index,
             target: display_target(&c.selector, &c.text),
@@ -945,8 +1056,12 @@ pub fn select_unfold_details(
         .collect()
 }
 
-/// Returns true if an `aria-expanded="false"` accordion/FAQ toggle is safe to click.
-pub fn is_safe_unfold_accordion_candidate(c: &AccordionCandidate, page_url: &str) -> bool {
+fn is_safe_unfold_accordion_candidate_cached(
+    c: &AccordionCandidate,
+    page_url: &str,
+    parsed_page_url: &mut Option<Option<Url>>,
+    text_buf: &mut String,
+) -> bool {
     if !c.aria_expanded.eq_ignore_ascii_case("false") {
         return false;
     }
@@ -976,7 +1091,14 @@ pub fn is_safe_unfold_accordion_candidate(c: &AccordionCandidate, page_url: &str
         selector: &c.selector,
         disabled: c.disabled,
     };
-    is_non_destructive_control(&guard, page_url, false)
+    is_non_destructive_control_with_buf(&guard, page_url, parsed_page_url, false, text_buf)
+}
+
+/// Returns true if an `aria-expanded="false"` accordion/FAQ toggle is safe to click.
+pub fn is_safe_unfold_accordion_candidate(c: &AccordionCandidate, page_url: &str) -> bool {
+    let mut parsed_page_url = None;
+    let mut text_buf = String::new();
+    is_safe_unfold_accordion_candidate_cached(c, page_url, &mut parsed_page_url, &mut text_buf)
 }
 
 /// Choose the next safe `aria-expanded="false"` accordion toggle to click.
@@ -984,17 +1106,30 @@ pub fn select_unfold_accordion_candidate(
     candidates: &[AccordionCandidate],
     page_url: &str,
 ) -> Option<ExpandDecision> {
+    let mut parsed_page_url = None;
+    let mut text_buf = String::new();
     candidates
         .iter()
-        .find(|c| is_safe_unfold_accordion_candidate(c, page_url))
+        .find(|c| {
+            is_safe_unfold_accordion_candidate_cached(
+                c,
+                page_url,
+                &mut parsed_page_url,
+                &mut text_buf,
+            )
+        })
         .map(|c| ExpandDecision {
             index: c.index,
             target: format!("accordion:{}", display_target(&c.selector, &c.text)),
         })
 }
 
-/// Returns true if a `[role="tab"]` control is safe to click for tab harvesting.
-pub fn is_safe_unfold_tab_candidate(c: &TabCandidate, page_url: &str) -> bool {
+fn is_safe_unfold_tab_candidate_cached(
+    c: &TabCandidate,
+    page_url: &str,
+    parsed_page_url: &mut Option<Option<Url>>,
+    text_buf: &mut String,
+) -> bool {
     let guard = ControlGuard {
         tag: &c.tag,
         button_type: &c.button_type,
@@ -1011,7 +1146,14 @@ pub fn is_safe_unfold_tab_candidate(c: &TabCandidate, page_url: &str) -> bool {
         selector: &c.selector,
         disabled: c.disabled,
     };
-    is_non_destructive_control(&guard, page_url, false)
+    is_non_destructive_control_with_buf(&guard, page_url, parsed_page_url, false, text_buf)
+}
+
+/// Returns true if a `[role="tab"]` control is safe to click for tab harvesting.
+pub fn is_safe_unfold_tab_candidate(c: &TabCandidate, page_url: &str) -> bool {
+    let mut parsed_page_url = None;
+    let mut text_buf = String::new();
+    is_safe_unfold_tab_candidate_cached(c, page_url, &mut parsed_page_url, &mut text_buf)
 }
 
 /// Select safe `[role="tab"]` controls in document order for tablists that have
@@ -1024,13 +1166,15 @@ pub fn select_unfold_tabs(
     if max_tabs == 0 {
         return Vec::new();
     }
-    let safe: Vec<&TabCandidate> = candidates
-        .iter()
-        .filter(|c| is_safe_unfold_tab_candidate(c, page_url))
-        .collect();
+    let mut parsed_page_url = None;
+    let mut text_buf = String::new();
+    let mut safe: Vec<&TabCandidate> = Vec::with_capacity(candidates.len());
     let mut group_counts = std::collections::HashMap::<usize, usize>::new();
-    for c in &safe {
-        *group_counts.entry(c.group_id).or_insert(0) += 1;
+    for c in candidates {
+        if is_safe_unfold_tab_candidate_cached(c, page_url, &mut parsed_page_url, &mut text_buf) {
+            *group_counts.entry(c.group_id).or_insert(0) += 1;
+            safe.push(c);
+        }
     }
     safe.into_iter()
         .filter(|c| group_counts.get(&c.group_id).copied().unwrap_or(0) >= 2)
@@ -1039,39 +1183,62 @@ pub fn select_unfold_tabs(
         .collect()
 }
 
-fn escape_html_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
+fn push_escaped_html(out: &mut String, raw: &str) {
+    let bytes = raw.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&raw[last..i]);
         }
+        out.push_str(esc);
+        last = i + 1;
     }
-    out
+    if last < bytes.len() {
+        out.push_str(&raw[last..]);
+    }
 }
 
 /// Render harvested tab panels as a visible semantic `<section>` with `<h3>`
 /// headings so `rustscrapling-extract` captures every tab in document order.
 pub fn build_tab_harvest_html(tabs: &[HarvestedTab]) -> String {
-    let non_empty: Vec<&HarvestedTab> = tabs.iter().filter(|t| !t.html.trim().is_empty()).collect();
-    if non_empty.is_empty() {
+    let mut total_bytes = 0usize;
+    let mut non_empty_count = 0usize;
+    for t in tabs {
+        let html = t.html.trim();
+        if !html.is_empty() {
+            non_empty_count += 1;
+            total_bytes += html.len() + t.label.len() + 48;
+        }
+    }
+    if non_empty_count == 0 {
         return String::new();
     }
-    let mut out = String::from("<section data-rs-unfolded-tabs=\"1\">");
-    for (idx, tab) in non_empty.iter().enumerate() {
-        let label = tab.label.trim();
-        let heading = if label.is_empty() {
-            format!("Tab {}", idx + 1)
-        } else {
-            escape_html_text(label)
-        };
+    let mut out = String::with_capacity(total_bytes + 56);
+    out.push_str("<section data-rs-unfolded-tabs=\"1\">");
+    let mut idx = 0usize;
+    for tab in tabs {
+        let html = tab.html.trim();
+        if html.is_empty() {
+            continue;
+        }
+        idx += 1;
         out.push_str("<div data-rs-unfolded-tab=\"1\"><h3>");
-        out.push_str(&heading);
+        let label = tab.label.trim();
+        if label.is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "Tab {idx}");
+        } else {
+            push_escaped_html(&mut out, label);
+        }
         out.push_str("</h3>");
-        out.push_str(tab.html.trim());
+        out.push_str(html);
         out.push_str("</div>");
     }
     out.push_str("</section>");
@@ -1108,18 +1275,41 @@ pub fn evaluate_scroll_step(before: ScrollMetrics, after: ScrollMetrics) -> Scro
 
 fn display_target(selector: &str, label: &str) -> String {
     let sel = selector.trim();
-    let lbl = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_chars = if sel.is_empty() { 48 } else { 32 };
+    let mut lbl = String::with_capacity(label.len().min(max_chars * 4));
+    let mut count = 0usize;
+    let mut need_space = false;
+    for ch in label.chars() {
+        if ch.is_whitespace() {
+            if !lbl.is_empty() {
+                need_space = true;
+            }
+        } else {
+            if need_space {
+                if count >= max_chars {
+                    break;
+                }
+                lbl.push(' ');
+                count += 1;
+                need_space = false;
+            }
+            if count >= max_chars {
+                break;
+            }
+            lbl.push(ch);
+            count += 1;
+        }
+    }
     match (sel.is_empty(), lbl.is_empty()) {
         (false, false) => {
-            let short_lbl: String = lbl.chars().take(32).collect();
-            if sel.contains(&short_lbl) {
+            if sel.contains(&lbl) {
                 sel.to_owned()
             } else {
-                format!("{sel} ({short_lbl})")
+                format!("{sel} ({lbl})")
             }
         }
         (false, true) => sel.to_owned(),
-        (true, false) => lbl.chars().take(48).collect(),
+        (true, false) => lbl,
         (true, true) => "element".to_owned(),
     }
 }
@@ -1192,8 +1382,8 @@ async fn run_consent_pass(
     options: &PreExtractOptions,
 ) -> Option<PerformedAction> {
     let probe_js = build_consent_probe_js(&options.consent_selectors);
-    let value = page.evaluate(&probe_js).await.ok()?;
-    let candidates_val = value.get("candidates")?.clone();
+    let mut value = page.evaluate(&probe_js).await.ok()?;
+    let candidates_val = value.get_mut("candidates")?.take();
     let candidates: Vec<ConsentCandidate> = serde_json::from_value(candidates_val).ok()?;
     let decision = select_consent_action(&candidates)?;
     let (action_js, target) = match decision {
@@ -1221,10 +1411,10 @@ async fn run_unfold_details_pass(
     options: &PreExtractOptions,
 ) -> Vec<PerformedAction> {
     let probe_js = build_unfold_details_probe_js();
-    let Ok(value) = page.evaluate(&probe_js).await else {
+    let Ok(mut value) = page.evaluate(&probe_js).await else {
         return Vec::new();
     };
-    let Some(candidates_val) = value.get("candidates").cloned() else {
+    let Some(candidates_val) = value.get_mut("candidates").map(Value::take) else {
         return Vec::new();
     };
     let Ok(candidates) = serde_json::from_value::<Vec<DetailsCandidate>>(candidates_val) else {
@@ -1262,10 +1452,10 @@ async fn run_unfold_accordion_pass(
     let mut performed = Vec::new();
     let probe_js = build_unfold_accordion_probe_js();
     for _ in 0..options.max_unfold_accordions {
-        let Ok(value) = page.evaluate(&probe_js).await else {
+        let Ok(mut value) = page.evaluate(&probe_js).await else {
             break;
         };
-        let Some(candidates_val) = value.get("candidates").cloned() else {
+        let Some(candidates_val) = value.get_mut("candidates").map(Value::take) else {
             break;
         };
         let page_url = value
@@ -1306,10 +1496,10 @@ async fn run_unfold_tabs_pass(
 ) -> Vec<PerformedAction> {
     let mut performed = Vec::new();
     let probe_js = build_unfold_tabs_probe_js();
-    let Ok(value) = page.evaluate(&probe_js).await else {
+    let Ok(mut value) = page.evaluate(&probe_js).await else {
         return performed;
     };
-    let Some(candidates_val) = value.get("candidates").cloned() else {
+    let Some(candidates_val) = value.get_mut("candidates").map(Value::take) else {
         return performed;
     };
     let page_url = value
@@ -1393,10 +1583,10 @@ async fn run_expand_pass(
     let mut performed = Vec::new();
     let probe_js = build_expand_probe_js(&options.expand_selectors);
     for _ in 0..max_clicks {
-        let Ok(value) = page.evaluate(&probe_js).await else {
+        let Ok(mut value) = page.evaluate(&probe_js).await else {
             break;
         };
-        let Some(candidates_val) = value.get("candidates").cloned() else {
+        let Some(candidates_val) = value.get_mut("candidates").map(Value::take) else {
             break;
         };
         let page_url = value

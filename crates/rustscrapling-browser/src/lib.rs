@@ -30,8 +30,9 @@ pub use ad_domains::{ad_domains, is_ad_domain, resolve_blocked_domains, AD_DOMAI
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
 pub use init_script::{InitScript, InitScriptError, INIT_SCRIPT_CDP_METHOD};
 pub use net_guard::{
-    AddressPolicy, DestinationResolver, GuardResolving, NetGuard, RelayLimits, RunningNetGuard,
-    SystemResolver, MAX_CONCURRENT_CONNECTIONS, RELAY_IDLE_TIMEOUT, RELAY_MAX_LIFETIME,
+    is_ad_domain_or_subdomain, AddressPolicy, DestinationResolver, GuardResolving, NetGuard,
+    RelayLimits, RunningNetGuard, SystemResolver, MAX_CONCURRENT_CONNECTIONS, RELAY_IDLE_TIMEOUT,
+    RELAY_MAX_LIFETIME,
 };
 pub use network::{
     NetworkRecord, UPSTREAM_MAX_BODY_BYTES, UPSTREAM_MAX_RECORDED_REQUESTS,
@@ -3789,7 +3790,8 @@ async fn read_debugging_endpoint(
 /// starting — logging to stderr — when it ran out (issue #49).
 const CHROME_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
-mod nav_ready;
+#[doc(hidden)]
+pub mod nav_ready;
 
 #[cfg(test)]
 mod tests;

@@ -65,19 +65,21 @@
 //! for HTTPS still applies per origin (each hop is a new `CONNECT`), and
 //! non-proxied transports are disabled by the launch flags the caller adds.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
+use crate::ad_domains::is_ad_domain;
 use crate::proxy::base64;
 use crate::transport::BrowserError;
 
@@ -199,13 +201,22 @@ pub struct NetGuard {
     resolver: Arc<dyn DestinationResolver>,
     policy: Arc<dyn AddressPolicy>,
     allowed_hosts: Vec<String>,
+    allowed_hosts_set: Arc<HashSet<String>>,
+    /// When true, block built-in ad/tracker domains (and their subdomains) in
+    /// O(1) via right-to-left domain-suffix lookup against `AD_DOMAIN_SET`.
+    block_ads: bool,
+    /// Optional custom blocked domains (and their subdomains), normalized to
+    /// lowercase without leading/trailing dots, checked in O(1).
+    blocked_domains: Arc<HashSet<String>>,
+    /// True if `blocked_domains` contains any single-label hostname (no `.`).
+    blocked_domains_has_single_label: bool,
     blocked: Arc<Mutex<Vec<String>>>,
     limits: RelayLimits,
     /// Require [`NetGuard`]'s per-guard token in `Proxy-Authorization`.
     require_token: bool,
     /// Set by [`NetGuard::start`]: the guard's own listener, which is never a
     /// dial target even when its host is allowlisted.
-    listener: Arc<Mutex<Option<SocketAddr>>>,
+    listener: Arc<OnceLock<SocketAddr>>,
     /// The token of a started guard; `None` unless `require_token` was set.
     token: Option<GuardToken>,
     /// Live relayed connections, so tests can wait for the ceiling to be
@@ -260,10 +271,14 @@ impl NetGuard {
             resolver: Arc::new(SystemResolver),
             policy,
             allowed_hosts: Vec::new(),
+            allowed_hosts_set: Arc::new(HashSet::new()),
+            block_ads: false,
+            blocked_domains: Arc::new(HashSet::new()),
+            blocked_domains_has_single_label: false,
             blocked: Arc::new(Mutex::new(Vec::new())),
             limits: RelayLimits::default(),
             require_token: false,
-            listener: Arc::new(Mutex::new(None)),
+            listener: Arc::new(OnceLock::new()),
             token: None,
             active: Arc::new(AtomicUsize::new(0)),
         }
@@ -287,13 +302,75 @@ impl NetGuard {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        let mut set = (*self.allowed_hosts_set).clone();
         for host in hosts {
             let host = normalize_host(host.as_ref());
-            if !host.is_empty() && !self.allowed_hosts.contains(&host) {
+            if !host.is_empty() && set.insert(host.clone()) {
                 self.allowed_hosts.push(host);
             }
         }
+        self.allowed_hosts_set = Arc::new(set);
         self
+    }
+
+    /// Enable or disable O(1) blocking of the built-in ad/tracker domain list
+    /// (and all of their subdomains) at the guard layer.
+    #[must_use]
+    pub fn with_block_ads(mut self, block_ads: bool) -> Self {
+        self.block_ads = block_ads;
+        self
+    }
+
+    /// Block `domains` (and all of their subdomains) in O(1) before DNS
+    /// resolution or dialing.
+    #[must_use]
+    pub fn with_blocked_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = (*self.blocked_domains).clone();
+        for domain in domains {
+            let normalized = normalize_domain_rule(domain.as_ref());
+            if !normalized.is_empty() {
+                if !normalized.contains('.') {
+                    self.blocked_domains_has_single_label = true;
+                }
+                set.insert(normalized);
+            }
+        }
+        self.blocked_domains = Arc::new(set);
+        self
+    }
+
+    /// Zero-allocation O(1) check whether `host` matches the built-in ad list
+    /// (when `block_ads` is enabled) or any custom blocked domain (exact match
+    /// or subdomain).
+    #[inline]
+    pub fn is_domain_blocked(&self, host: &str) -> bool {
+        if !self.block_ads && self.blocked_domains.is_empty() {
+            return false;
+        }
+        let check_single = self.blocked_domains_has_single_label;
+        let block_ads = self.block_ads;
+        let custom = &self.blocked_domains;
+        let has_custom = !custom.is_empty();
+        host_matches_normalized_suffixes(host, check_single, |suffix| {
+            (block_ads && is_ad_domain(suffix)) || (has_custom && custom.contains(suffix))
+        })
+    }
+
+    /// Zero-allocation O(1) check whether `url`'s host matches the guard's
+    /// ad-block or custom blocked-domain rules without invoking `Url::parse`.
+    #[inline]
+    pub fn is_url_blocked(&self, url: &str) -> bool {
+        if !self.block_ads && self.blocked_domains.is_empty() {
+            return false;
+        }
+        let Some(host) = extract_url_host(url) else {
+            return false;
+        };
+        self.is_domain_blocked(host)
     }
 
     /// Shorten the relay and dial budgets (see [`RelayLimits`]).
@@ -332,17 +409,31 @@ impl NetGuard {
     /// proxy port could otherwise make the guard dial itself and hold the
     /// sockets open.
     pub async fn check(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-        let normalized_buf;
+        let mut stack_buf = [0u8; 256];
+        let heap_buf;
         let host = if is_normalized_host(host) {
             host
         } else {
-            normalized_buf = normalize_host(host);
-            normalized_buf.as_str()
+            let trimmed = trim_host_decorations(host);
+            if trimmed.len() <= stack_buf.len() && trimmed.is_ascii() {
+                for (dst, &src) in stack_buf.iter_mut().zip(trimmed.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                // SAFETY: `trimmed` is ASCII and `to_ascii_lowercase` preserves ASCII/UTF-8.
+                std::str::from_utf8(&stack_buf[..trimmed.len()]).unwrap_or_default()
+            } else {
+                heap_buf = trimmed.to_ascii_lowercase();
+                heap_buf.as_str()
+            }
         };
         if host.is_empty() {
             return Err("the request has no destination host".to_owned());
         }
-        let allowed = self.allowed_hosts.iter().any(|h| h == host);
+        if self.is_domain_blocked(host) {
+            self.record_blocked(host);
+            return Err(format!("{host} is blocked by domain policy"));
+        }
+        let allowed = !self.allowed_hosts_set.is_empty() && self.allowed_hosts_set.contains(host);
         let addresses = match host.parse::<IpAddr>() {
             Ok(address) => vec![SocketAddr::new(address, port)],
             Err(_) => {
@@ -353,11 +444,7 @@ impl NetGuard {
                 addresses
             }
         };
-        if let Some(listener) = *self
-            .listener
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
+        if let Some(&listener) = self.listener.get() {
             if addresses
                 .iter()
                 .any(|address| SocketAddr::new(address.ip(), port) == listener)
@@ -418,10 +505,7 @@ impl NetGuard {
         let token = self.require_token.then(GuardToken::random);
         let credential = token.as_ref().map(|token| token.secret.clone());
         let mut guard = self;
-        *guard
-            .listener
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local);
+        let _ = guard.listener.set(local);
         guard.token = token;
         let port = local.port();
         let blocked = Arc::clone(&guard.blocked);
@@ -498,14 +582,14 @@ impl NetGuard {
             respond(&mut stream, 407).await;
             return;
         }
-        let Some((method, target, _version)) = parse_request_line(&head) else {
+        let Some((method, target, _version)) = parse_request_line_borrowed(&head) else {
             respond(&mut stream, 400).await;
             return;
         };
         if method.eq_ignore_ascii_case("CONNECT") {
-            self.tunnel(stream, &target, limits).await;
+            self.tunnel(stream, target, limits).await;
         } else {
-            self.forward(stream, &head, &tail, &method, &target, limits)
+            self.forward(stream, &head, &tail, method, target, limits)
                 .await;
         }
     }
@@ -546,11 +630,11 @@ impl NetGuard {
     /// `CONNECT host:port`: check, dial the checked address, then relay the
     /// tunnel (TLS for HTTPS/WSS stays opaque, as it must).
     async fn tunnel(self: &Arc<Self>, mut stream: TcpStream, target: &str, limits: RelayLimits) {
-        let Some((host, port)) = split_authority(target) else {
+        let Some((host, port)) = split_authority_borrowed(target) else {
             respond(&mut stream, 400).await;
             return;
         };
-        let addresses = match self.check(&host, port).await {
+        let addresses = match self.check(host, port).await {
             Ok(addresses) => addresses,
             Err(_) => {
                 respond(&mut stream, 403).await;
@@ -598,12 +682,12 @@ impl NetGuard {
             respond(&mut stream, 400).await;
             return;
         }
-        let Some(host) = url.host_str().map(normalize_host) else {
+        let Some(host) = url.host_str() else {
             respond(&mut stream, 400).await;
             return;
         };
         let port = url.port_or_known_default().unwrap_or(80);
-        let addresses = match self.check(&host, port).await {
+        let addresses = match self.check(host, port).await {
             Ok(addresses) => addresses,
             Err(_) => {
                 respond(&mut stream, 403).await;
@@ -872,8 +956,10 @@ fn uid_in_table(
     peer: std::net::SocketAddrV4,
     guard: std::net::SocketAddrV4,
 ) -> Option<u32> {
-    let local = proc_address(peer);
-    let remote = proc_address(guard);
+    let local_buf = proc_address_bytes(peer);
+    let remote_buf = proc_address_bytes(guard);
+    let local = std::str::from_utf8(&local_buf).ok()?;
+    let remote = std::str::from_utf8(&remote_buf).ok()?;
     for line in table.lines().skip(1) {
         let mut fields = line.split_ascii_whitespace();
         let (Some(_sl), Some(local_addr), Some(rem_addr), Some(state)) =
@@ -890,15 +976,30 @@ fn uid_in_table(
     None
 }
 
+/// An IPv4 socket address as `/proc/net/tcp` prints it, formatted into a
+/// 13-byte stack buffer with zero heap allocation.
+#[cfg(target_os = "linux")]
+fn proc_address_bytes(address: std::net::SocketAddrV4) -> [u8; 13] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let ip = u32::from_le_bytes(address.ip().octets());
+    let port = address.port();
+    let mut out = [0u8; 13];
+    for i in 0..8 {
+        out[i] = HEX[((ip >> ((7 - i) * 4)) & 0xf) as usize];
+    }
+    out[8] = b':';
+    for i in 0..4 {
+        out[9 + i] = HEX[((port >> ((3 - i) * 4)) & 0xf) as usize];
+    }
+    out
+}
+
 /// An IPv4 socket address as `/proc/net/tcp` prints it: the address as a
 /// little-endian 32-bit hex number, then the port in hex.
 #[cfg(target_os = "linux")]
 fn proc_address(address: std::net::SocketAddrV4) -> String {
-    format!(
-        "{:08X}:{:04X}",
-        u32::from_le_bytes(address.ip().octets()),
-        address.port()
-    )
+    let buf = proc_address_bytes(address);
+    std::str::from_utf8(&buf).unwrap_or_default().to_owned()
 }
 
 /// `host` without IPv6 brackets, trailing dot or uppercase.
@@ -906,6 +1007,7 @@ fn proc_address(address: std::net::SocketAddrV4) -> String {
 /// The HTTP layer compares allowlists through
 /// `rustscrapling_http::normalize_host`; this is the same rule, kept here
 /// because the browser crate cannot depend on that crate (D-027).
+#[inline]
 fn is_normalized_host(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('[')
@@ -916,17 +1018,127 @@ fn is_normalized_host(host: &str) -> bool {
             .all(|b| !b.is_ascii_uppercase() && !b.is_ascii_whitespace())
 }
 
-fn normalize_host(host: &str) -> String {
+#[inline]
+fn trim_host_decorations(host: &str) -> &str {
     let host = host.trim().trim_end_matches('.');
     let host = host.strip_prefix('[').unwrap_or(host);
-    let host = host.strip_suffix(']').unwrap_or(host);
-    host.to_ascii_lowercase()
+    host.strip_suffix(']').unwrap_or(host)
 }
 
-/// Split `CONNECT`'s `host:port` authority.
+fn normalize_host(host: &str) -> String {
+    trim_host_decorations(host).to_ascii_lowercase()
+}
+
+fn normalize_domain_rule(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Zero-allocation O(1) check whether `host` matches any built-in ad/tracker
+/// domain in [`crate::AD_DOMAINS`] or any subdomain thereof, walking `.`
+/// labels from right to left without heap allocation.
+#[inline]
+pub fn is_ad_domain_or_subdomain(host: &str) -> bool {
+    host_matches_normalized_suffixes(host, false, is_ad_domain)
+}
+
+/// Walk `.` labels of `host` from right to left without heap allocation
+/// (lowercasing into a 256-byte stack buffer when uppercase ASCII is present)
+/// and invoke `lookup` on each candidate domain suffix.
+#[inline]
+pub(crate) fn host_matches_normalized_suffixes<F>(
+    host: &str,
+    check_single_label: bool,
+    mut lookup: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let host = trim_host_decorations(host).trim_start_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let bytes = host.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+        return walk_suffixes_rtl(host, check_single_label, &mut lookup);
+    }
+    if bytes.len() <= 256 && host.is_ascii() {
+        let mut stack_buf = [0u8; 256];
+        for (dst, &src) in stack_buf.iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&stack_buf[..bytes.len()]) {
+            return walk_suffixes_rtl(lower, check_single_label, &mut lookup);
+        }
+    }
+    let lower = host.to_ascii_lowercase();
+    walk_suffixes_rtl(&lower, check_single_label, &mut lookup)
+}
+
+#[inline]
+fn walk_suffixes_rtl<F>(host: &str, check_single_label: bool, lookup: &mut F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let bytes = host.as_bytes();
+    let Some(last_dot) = bytes.iter().rposition(|&b| b == b'.') else {
+        return check_single_label && lookup(host);
+    };
+    if check_single_label && lookup(&host[last_dot + 1..]) {
+        return true;
+    }
+    let mut i = last_dot;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'.' && lookup(&host[i + 1..]) {
+            return true;
+        }
+    }
+    lookup(host)
+}
+
+/// Extract the host slice from an absolute URL (`scheme://[user@]host[:port]/...`)
+/// without allocating or calling `url::Url::parse`.
+#[inline]
+fn extract_url_host(url: &str) -> Option<&str> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let auth_end = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let host_port = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let host = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[1..end],
+            None => host_port,
+        }
+    } else {
+        match host_port.rfind(':') {
+            Some(colon) => &host_port[..colon],
+            None => host_port,
+        }
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Zero-allocation split of `CONNECT`'s `host:port` authority.
 ///
 /// A missing port is 443, which is what a browser means by a bare authority.
-fn split_authority(authority: &str) -> Option<(String, u16)> {
+fn split_authority_borrowed(authority: &str) -> Option<(&str, u16)> {
     let authority = authority.trim();
     if authority.is_empty() {
         return None;
@@ -944,21 +1156,36 @@ fn split_authority(authority: &str) -> Option<(String, u16)> {
             None => (authority, 443),
         }
     };
-    let host = normalize_host(host);
+    let host = trim_host_decorations(host);
     if host.is_empty() {
         return None;
     }
     Some((host, port))
 }
 
-fn parse_request_line(head: &[u8]) -> Option<(String, String, String)> {
+/// Split `CONNECT`'s `host:port` authority.
+///
+/// A missing port is 443, which is what a browser means by a bare authority.
+#[cfg(test)]
+fn split_authority(authority: &str) -> Option<(String, u16)> {
+    let (host, port) = split_authority_borrowed(authority)?;
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn parse_request_line_borrowed(head: &[u8]) -> Option<(&str, &str, &str)> {
     let end = head.iter().position(|byte| *byte == b'\n')?;
-    let line = String::from_utf8_lossy(&head[..end]);
+    let line = std::str::from_utf8(&head[..end]).ok()?;
     let mut parts = line.split_whitespace();
-    let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
-    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next().unwrap_or("HTTP/1.1");
     Some((method, target, version))
+}
+
+#[cfg(test)]
+fn parse_request_line(head: &[u8]) -> Option<(String, String, String)> {
+    let (method, target, version) = parse_request_line_borrowed(head)?;
+    Some((method.to_owned(), target.to_owned(), version.to_owned()))
 }
 
 /// Replace the absolute-form request line with the origin form and drop
@@ -1343,5 +1570,50 @@ mod tests {
             .map(|line| format!("{line}\n"))
             .collect();
         assert_eq!(uid_in_table(&lingering, peer, guard), None);
+    }
+
+    #[test]
+    fn o1_ad_domain_and_custom_suffix_blocking_handles_subdomains_and_case() {
+        assert!(is_ad_domain_or_subdomain("doubleclick.net"));
+        assert!(is_ad_domain_or_subdomain("ad.doubleclick.net"));
+        assert!(is_ad_domain_or_subdomain("A.B.C.DOUBLECLICK.NET."));
+        assert!(!is_ad_domain_or_subdomain("notdoubleclick.net"));
+        assert!(!is_ad_domain_or_subdomain("example.com"));
+
+        let guard = NetGuard::new(Arc::new(|ip: IpAddr| ip.is_loopback()))
+            .with_block_ads(true)
+            .with_blocked_domains([".Custom-Tracker.TEST.", "intranet"]);
+        assert!(guard.is_url_blocked("https://PIXEL.ADS.DOUBLECLICK.NET/t.gif?a=1"));
+        assert!(guard.is_url_blocked("https://sub.custom-tracker.test:8443/beacon"));
+        assert!(guard.is_domain_blocked("intranet"));
+        assert!(guard.is_domain_blocked("api.intranet"));
+        assert!(!guard.is_url_blocked("https://www.example.com/article"));
+        assert!(!guard.is_url_blocked("data:text/html,<h1>ok</h1>"));
+    }
+
+    #[tokio::test]
+    async fn check_refuses_blocked_ad_domains_before_dns_resolution() {
+        struct PanicResolver;
+        impl DestinationResolver for PanicResolver {
+            fn resolve(&self, host: &str, _port: u16) -> GuardResolving {
+                let host = host.to_owned();
+                Box::pin(async move { panic!("DNS must not be queried for blocked host {host}") })
+            }
+        }
+        let guard = NetGuard::new(Arc::new(|ip: IpAddr| ip.is_loopback()))
+            .with_resolver(Arc::new(PanicResolver))
+            .with_block_ads(true)
+            .with_blocked_domains(["custom.blocked.test"]);
+        let err = guard.check("ads.doubleclick.net", 443).await.unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        let err2 = guard
+            .check("sub.custom.blocked.test", 443)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("blocked"), "{err2}");
+        assert_eq!(
+            guard.blocked_hosts(),
+            vec!["ads.doubleclick.net", "sub.custom.blocked.test"]
+        );
     }
 }
