@@ -21,6 +21,8 @@ pub(crate) use format::{emit_output, validate_and_extract, validate_extracted_co
 pub(crate) use options::{archive_header_line, refuse_browser_only_options};
 
 #[cfg(test)]
+use execute::{auto_http_fast_path_eligible, classify_auto_http_response, AutoHttpEscalation};
+#[cfg(test)]
 use format::*;
 #[cfg(test)]
 use options::*;
@@ -29,7 +31,7 @@ use rustscrapling_browser::InitScript;
 #[cfg(test)]
 use rustscrapling_extract::PdfError;
 #[cfg(test)]
-use rustscrapling_fetch::{FetchError, FetchErrorKind, Persona};
+use rustscrapling_fetch::{FetchError, FetchErrorKind, FetchTier, Persona};
 #[cfg(test)]
 use serde_json::{json, Value};
 #[cfg(test)]

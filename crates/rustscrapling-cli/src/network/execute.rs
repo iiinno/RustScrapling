@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use rustscrapling_daemon::FetchTier as DaemonTier;
 use rustscrapling_extract::{extract, extract_pdf_page, is_pdf, ExtractOptions, PdfExtractOptions};
 use rustscrapling_fetch::{
-    ContentInput, DecodedContent, FetchErrorKind, FetchOptions as FetchPolicy, FetchTier, Fetcher,
+    content_defect, effective_text_score, useful_text_threshold, ContentInput, DecodedContent,
+    DegradedInfo, FetchErrorKind, FetchOptions as FetchPolicy, FetchResponse, FetchTier, Fetcher,
+    TierAttemptTrace,
 };
 use rustscrapling_http::{HttpClient, HttpRequest};
 use serde_json::{json, Value};
@@ -549,6 +551,263 @@ fn execute_tier(
     })
 }
 
+/// Fast-path escalation decision for `FetchTier::Auto` HTTP responses (#386).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoHttpEscalation {
+    /// Clean HTTP response (or definitive non-block non-2xx like 404/410) —
+    /// return immediately on the HTTP tier without probing or initializing any
+    /// browser lane.
+    StayHttp,
+    /// Concrete bot-wall, WAF challenge, empty body, decode error, client
+    /// redirect, or thin JavaScript shell — escalate to the browser tier.
+    EscalateBrowser(&'static str),
+}
+
+/// Fast visible-text threshold above which an HTML body is accepted directly on
+/// the HTTP tier without running a secondary DOM extraction pass (#386).
+const AUTO_FAST_ACCEPT_VISIBLE_CHARS: usize = 1_200;
+
+fn body_looks_html(body: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&body[..body.len().min(65_536)]).to_ascii_lowercase();
+    let bytes = head.as_bytes();
+    bytes.windows(5).any(|w| w == b"<html")
+        || bytes.windows(9).any(|w| w == b"<!doctype")
+        || bytes.windows(5).any(|w| w == b"<body")
+        || (bytes.windows(4).any(|w| w == b"<div") && bytes.windows(5).any(|w| w == b"</div"))
+}
+
+fn body_has_meta_refresh(body: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&body[..body.len().min(8_192)]).to_ascii_lowercase();
+    head.contains("http-equiv") && head.contains("refresh")
+}
+
+fn body_mentions_frameset(body: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&body[..body.len().min(32_768)]).to_ascii_lowercase();
+    head.contains("<frameset")
+}
+
+fn fast_html_visible_chars(body: &[u8]) -> usize {
+    let source = String::from_utf8_lossy(body);
+    let bytes = source.as_bytes();
+    let mut count = 0usize;
+    let mut skipping: u8 = 0; // 1 = tag, 2 = script, 3 = style
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    let add_slice = |slice: &str, total: &mut usize| {
+        *total += slice
+            .chars()
+            .filter(|&ch| {
+                !ch.is_whitespace()
+                    && !matches!(
+                        ch,
+                        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}' | '\u{180e}'
+                    )
+            })
+            .count();
+    };
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let starts_ci = |needle: &[u8]| {
+            rest.len() >= needle.len() && rest[..needle.len()].eq_ignore_ascii_case(needle)
+        };
+        if starts_ci(b"<script") {
+            if skipping == 0 && text_start < i {
+                add_slice(&source[text_start..i], &mut count);
+                if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
+                    return count;
+                }
+            }
+            skipping = 2;
+            i += 7;
+            text_start = i;
+            continue;
+        }
+        if starts_ci(b"</script") {
+            skipping = 0;
+            i += 8;
+            text_start = i;
+            continue;
+        }
+        if starts_ci(b"<style") {
+            if skipping == 0 && text_start < i {
+                add_slice(&source[text_start..i], &mut count);
+                if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
+                    return count;
+                }
+            }
+            skipping = 3;
+            i += 6;
+            text_start = i;
+            continue;
+        }
+        if starts_ci(b"</style") {
+            skipping = 0;
+            i += 7;
+            text_start = i;
+            continue;
+        }
+        if skipping == 2 || skipping == 3 {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if skipping == 0 && text_start < i {
+                add_slice(&source[text_start..i], &mut count);
+                if count >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
+                    return count;
+                }
+            }
+            skipping = 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'>' && skipping == 1 {
+            skipping = 0;
+            i += 1;
+            text_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if skipping == 0 && text_start < bytes.len() {
+        add_slice(&source[text_start..], &mut count);
+    }
+    count
+}
+
+fn html_has_executable_script(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let mut search = lower.as_str();
+    while let Some(pos) = search.find("<script") {
+        let after = &search[pos + 7..];
+        let end = after.find('>').unwrap_or(after.len());
+        let attrs = &after[..end];
+        let is_non_exec = attrs.contains("application/ld+json")
+            || attrs.contains("application/json")
+            || attrs.contains("text/template")
+            || attrs.contains("text/html")
+            || attrs.contains("importmap");
+        if !is_non_exec {
+            return true;
+        }
+        search = &after[end..];
+    }
+    false
+}
+
+/// Classify whether a `FetchTier::Auto` HTTP response can return immediately on
+/// the HTTP tier or must escalate to a browser (#386).
+pub(crate) fn classify_auto_http_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    final_url: &str,
+) -> AutoHttpEscalation {
+    if let Some(err) = content_defect(status, headers, body, FetchTier::Http, final_url) {
+        if !(200..300).contains(&status) && err.kind != FetchErrorKind::Blocked {
+            return AutoHttpEscalation::StayHttp;
+        }
+        return AutoHttpEscalation::EscalateBrowser(err.kind.as_str());
+    }
+    if !(200..300).contains(&status) {
+        return AutoHttpEscalation::StayHttp;
+    }
+    if !body_looks_html(body) {
+        return AutoHttpEscalation::StayHttp;
+    }
+    if body_has_meta_refresh(body) {
+        return AutoHttpEscalation::EscalateBrowser("client_redirect");
+    }
+    if fast_html_visible_chars(body) >= AUTO_FAST_ACCEPT_VISIBLE_CHARS {
+        return AutoHttpEscalation::StayHttp;
+    }
+    let decoded = ContentInput::new(status, headers, body, FetchTier::Http, final_url)
+        .decode_source()
+        .ok();
+    let source = decoded
+        .as_deref()
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| String::from_utf8_lossy(body));
+    let (score, threshold) = extract(&source, ExtractOptions::default())
+        .map(|page| {
+            let weighted = effective_text_score(&page.markdown);
+            let score = weighted.max(page.stats.page_chars);
+            let threshold = useful_text_threshold(&page.markdown);
+            (score, threshold)
+        })
+        .unwrap_or((fast_html_visible_chars(body), 120));
+    if score < threshold && html_has_executable_script(&source) {
+        AutoHttpEscalation::EscalateBrowser("js_shell")
+    } else {
+        AutoHttpEscalation::StayHttp
+    }
+}
+
+/// Whether `execute_tier_inner` may run the zero-browser-setup HTTP fast path
+/// before probing/initializing `BrowserLane` (#386).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn auto_http_fast_path_eligible(
+    tier: FetchTier,
+    options: &RequestOptions,
+    has_mirror: bool,
+    has_distill: bool,
+    has_adapter: bool,
+    has_rate_limiter: bool,
+    has_auth_grant: bool,
+    lb: Option<&rustscrapling_fetch::LimitBreakRuntime>,
+    target: &str,
+) -> bool {
+    if tier != FetchTier::Auto {
+        return false;
+    }
+    if options.unfold
+        || options.warmup
+        || options.archive_fallback
+        || options.cdp_url.is_some()
+        || options.network_idle
+        || options.wait.is_some()
+        || options.wait_selector.is_some()
+        || has_mirror
+        || has_distill
+        || has_adapter
+        || has_rate_limiter
+        || has_auth_grant
+    {
+        return false;
+    }
+    if let Some(runtime) = lb {
+        if let Some(pb) = runtime.match_playbook_url(target) {
+            if pb.spec.wait_selector.is_some()
+                || pb.spec.preferred_tier.as_deref().is_some_and(|t| {
+                    t.eq_ignore_ascii_case("browser") || t.eq_ignore_ascii_case("headed")
+                })
+                || !pb.spec.alternates.is_empty()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn http_error_is_escalatable(err: &rustscrapling_http::HttpError) -> bool {
+    match err.kind {
+        rustscrapling_http::ErrorKind::Dns | rustscrapling_http::ErrorKind::ConnectionRefused => {
+            false
+        }
+        rustscrapling_http::ErrorKind::Tls => {
+            !rustscrapling_http::is_tls_cert_verification_error(&err.message.to_ascii_lowercase())
+        }
+        rustscrapling_http::ErrorKind::Transport => !err.is_connection_refused(),
+        rustscrapling_http::ErrorKind::Timeout
+        | rustscrapling_http::ErrorKind::TlsHandshake
+        | rustscrapling_http::ErrorKind::ConnectionReset
+        | rustscrapling_http::ErrorKind::UnexpectedEof
+        | rustscrapling_http::ErrorKind::Proxy => true,
+        _ => false,
+    }
+}
+
 fn execute_tier_inner(
     target: &str,
     options: &RequestOptions,
@@ -681,6 +940,208 @@ fn execute_tier_inner(
             let mirror_router = resolve_mirror_router(options)?;
             let distill_store = resolve_distill_store(options);
             let adapter_store = resolve_adapter_store(options);
+            let chrome_no_sandbox =
+                options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
+            let auth_runtime = crate::auth_cdp::runtime_for_url(
+                target,
+                options.chrome_path.clone(),
+                chrome_no_sandbox,
+                Duration::from_secs(options.timeout),
+            );
+            let effective_tier = if options.unfold && tier == FetchTier::Auto {
+                FetchTier::Browser
+            } else {
+                tier
+            };
+            let mut req = HttpRequest::get(target);
+            if let Some((p, _)) = &persona {
+                p.apply_to_http_request(&mut req);
+            } else {
+                fingerprint.apply_to_http_request(&mut req);
+            }
+            if let Some(ref va) = vault_auth {
+                req = va.apply_to_http_request(req);
+            }
+            if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
+                req = req.prefer_markdown();
+            }
+
+            let map_fetch_err = |err: rustscrapling_fetch::FetchError| -> String {
+                if let Some(ref va) = vault_auth {
+                    if let Some(status @ (401 | 403)) = err.status {
+                        return va.session_expired_error(status);
+                    }
+                    return va.redact_text(&fetch_error_with_proxy_context(err, proxy_active));
+                }
+                fetch_error_with_proxy_context(err, proxy_active)
+            };
+
+            // Fast path for `FetchTier::Auto` (#386): try HTTP first without
+            // probing/initializing `BrowserLane` on disk. Clean HTTP responses
+            // return immediately; concrete bot-wall / JS-shell / empty-body /
+            // escalatable transport errors lazily open `BrowserLane` and
+            // escalate directly to `FetchTier::Browser` without repeating the
+            // HTTP round-trip.
+            let mut pre_browser_trace: Option<TierAttemptTrace> = None;
+            let mut thin_http_fallback: Option<FetchResponse> = None;
+            let mut defect_fallback: Option<rustscrapling_fetch::FetchError> = None;
+            let mut escalate_from_browser = false;
+
+            if auto_http_fast_path_eligible(
+                tier,
+                options,
+                mirror_router.is_some(),
+                distill_store.is_some(),
+                adapter_store.is_some(),
+                rate_limiter.is_some(),
+                auth_runtime.is_some(),
+                lb.as_deref(),
+                target,
+            ) {
+                let remaining =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                let http_budget = policy
+                    .http_tier_timeout
+                    .unwrap_or(Duration::from_secs(options.timeout))
+                    .min(remaining);
+                let http_started = Instant::now();
+                let fast_outcome =
+                    tokio::time::timeout(http_budget, client.request(req.clone())).await;
+                let http_ms = http_started.elapsed().as_millis() as u64;
+
+                match fast_outcome {
+                    Ok(Ok(mut http_resp)) => {
+                        let mut frames = Vec::new();
+                        if (200..300).contains(&http_resp.status)
+                            && !rustscrapling_http::has_markdown_content_type(&http_resp.headers)
+                            && body_mentions_frameset(&http_resp.body)
+                        {
+                            if let Ok(decoded) = ContentInput::from(&http_resp).decode_source() {
+                                if let Some(fs) = rustscrapling_fetch::fetch_frameset_html(
+                                    &client,
+                                    &decoded,
+                                    &http_resp.final_url,
+                                )
+                                .await
+                                {
+                                    http_resp.body = fs.combined_html.into_bytes();
+                                    http_resp.headers.retain(|(k, _)| {
+                                        !k.eq_ignore_ascii_case("content-type")
+                                    });
+                                    http_resp.headers.push((
+                                        "Content-Type".into(),
+                                        "text/html; charset=utf-8".into(),
+                                    ));
+                                    frames = fs.frames;
+                                }
+                            }
+                        }
+
+                        match classify_auto_http_response(
+                            http_resp.status,
+                            &http_resp.headers,
+                            &http_resp.body,
+                            &http_resp.final_url,
+                        ) {
+                            AutoHttpEscalation::StayHttp => {
+                                let mut resp = FetchResponse::from(http_resp)
+                                    .with_fingerprint(Some(fingerprint.metadata()));
+                                resp.frames = frames;
+                                resp.tier_attempts.push(TierAttemptTrace {
+                                    tier: FetchTier::Http,
+                                    outcome: "ok".into(),
+                                    deadline: None,
+                                    elapsed_ms: http_ms,
+                                });
+                                return Ok((resp, None));
+                            }
+                            AutoHttpEscalation::EscalateBrowser(reason) => {
+                                pre_browser_trace = Some(TierAttemptTrace {
+                                    tier: FetchTier::Http,
+                                    outcome: reason.into(),
+                                    deadline: None,
+                                    elapsed_ms: http_ms,
+                                });
+                                if reason == "js_shell" {
+                                    let mut thin = FetchResponse::from(http_resp)
+                                        .with_fingerprint(Some(fingerprint.metadata()));
+                                    thin.frames = frames;
+                                    thin_http_fallback = Some(thin);
+                                    escalate_from_browser = true;
+                                } else if reason == "client_redirect" {
+                                    // Let Fetcher follow client-side meta-refresh over HTTP.
+                                    escalate_from_browser = false;
+                                } else {
+                                    defect_fallback = content_defect(
+                                        http_resp.status,
+                                        &http_resp.headers,
+                                        &http_resp.body,
+                                        FetchTier::Http,
+                                        &http_resp.final_url,
+                                    );
+                                    escalate_from_browser = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(http_err)) => {
+                        if !http_error_is_escalatable(&http_err) {
+                            let hint = if http_err.is_connection_refused() {
+                                "Check that the target host and port are reachable and accepting connections"
+                            } else {
+                                match http_err.kind {
+                                    rustscrapling_http::ErrorKind::Dns => "Check DNS and hostname",
+                                    rustscrapling_http::ErrorKind::Tls => {
+                                        "Check CA trust; do not disable certificate verification"
+                                    }
+                                    _ => http_err.hint(),
+                                }
+                            };
+                            return Err(failure(
+                                http_err.kind.as_str(),
+                                &http_err.message,
+                                hint,
+                                http_err.status,
+                                None,
+                                &[],
+                                None,
+                            ));
+                        }
+                        pre_browser_trace = Some(TierAttemptTrace {
+                            tier: FetchTier::Http,
+                            outcome: http_err.kind.as_str().into(),
+                            deadline: (http_err.kind == rustscrapling_http::ErrorKind::Timeout)
+                                .then(|| rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
+                            elapsed_ms: http_ms,
+                        });
+                        let err_hint = http_err.hint().to_string();
+                        defect_fallback = Some(rustscrapling_fetch::FetchError::new(
+                            FetchErrorKind::Transport,
+                            http_err.message,
+                            err_hint,
+                        ));
+                        escalate_from_browser = true;
+                    }
+                    Err(_) => {
+                        pre_browser_trace = Some(TierAttemptTrace {
+                            tier: FetchTier::Http,
+                            outcome: FetchErrorKind::Timeout.as_str().into(),
+                            deadline: Some(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
+                            elapsed_ms: http_ms,
+                        });
+                        defect_fallback = Some(
+                            rustscrapling_fetch::FetchError::new(
+                                FetchErrorKind::Timeout,
+                                format!("HTTP tier timed out after {}ms", http_budget.as_millis()),
+                                "increase --timeout",
+                            )
+                            .with_deadline(rustscrapling_fetch::DEADLINE_TIER_HTTP.to_owned()),
+                        );
+                        escalate_from_browser = true;
+                    }
+                }
+            }
+
             let mut fetcher = Fetcher::new(client, policy).with_fingerprint(fingerprint.clone());
             if let Some(router) = &mirror_router {
                 fetcher = fetcher.with_mirror_router(std::sync::Arc::clone(router));
@@ -709,8 +1170,6 @@ fn execute_tier_inner(
                 wait_ms: options.wait,
                 wait_selector: effective_wait_selector,
             };
-            let chrome_no_sandbox =
-                options.chrome_no_sandbox || rustscrapling_browser::chrome_no_sandbox_from_env();
             let pre_extract = rustscrapling_browser::PreExtractOptions {
                 unfold: options.unfold,
                 extract_charts: options.output_controls.charts,
@@ -735,52 +1194,68 @@ fn execute_tier_inner(
                 ),
                 explicit_timezone,
             });
+            if lane.is_none() && escalate_from_browser {
+                if let Some(mut thin) = thin_http_fallback {
+                    if let Some(trace) = pre_browser_trace {
+                        thin.tier_attempts.push(trace);
+                    }
+                    return Ok((thin, None));
+                }
+                if let Some(err) = defect_fallback {
+                    return Err(map_fetch_err(err));
+                }
+            }
             if let Some(lane) = &lane {
                 fetcher = fetcher.with_browser(lane.backend());
             }
-            if let Some(auth_runtime) = crate::auth_cdp::runtime_for_url(
-                target,
-                options.chrome_path.clone(),
-                chrome_no_sandbox,
-                Duration::from_secs(options.timeout),
-            ) {
+            if let Some(auth_runtime) = auth_runtime {
                 fetcher = fetcher.with_auth(auth_runtime);
             }
-            let effective_tier = if options.unfold && tier == FetchTier::Auto {
-                FetchTier::Browser
+            let outcome = if escalate_from_browser {
+                tokio::time::timeout_at(deadline, fetcher.fetch_from(req, FetchTier::Browser)).await
             } else {
-                tier
+                tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await
             };
-            let mut req = HttpRequest::get(target);
-            if let Some((p, _)) = &persona {
-                p.apply_to_http_request(&mut req);
-            }
-            if let Some(ref va) = vault_auth {
-                req = va.apply_to_http_request(req);
-            }
-            if should_negotiate_markdown(options, effective_tier == FetchTier::Auto) {
-                req = req.prefer_markdown();
-            }
-            let outcome =
-                tokio::time::timeout_at(deadline, fetcher.fetch(req, effective_tier)).await;
             // Close the browsers before the runtime goes away, so their throwaway
             // profiles are deleted while the child handles are still valid. This
             // also runs after the deadline, so a timed-out browser is not leaked.
             if let Some(lane) = lane {
                 lane.shutdown().await;
             }
-            outcome
-                .map_err(|_| over_budget(options))?
-                .map(|resp| (resp, None))
-                .map_err(|err| {
-                    if let Some(ref va) = vault_auth {
-                        if let Some(status @ (401 | 403)) = err.status {
-                            return va.session_expired_error(status);
-                        }
-                        return va.redact_text(&fetch_error_with_proxy_context(err, proxy_active));
+            match outcome {
+                Ok(Ok(mut resp)) => {
+                    if let Some(trace) = pre_browser_trace {
+                        resp.tier_attempts.insert(0, trace);
                     }
-                    fetch_error_with_proxy_context(err, proxy_active)
-                })
+                    Ok((resp, None))
+                }
+                Ok(Err(err)) => {
+                    if let Some(mut thin) = thin_http_fallback {
+                        thin.degraded = Some(DegradedInfo {
+                            reason: format!("browser_{}", err.kind.as_str()),
+                            tier_tried: "browser".into(),
+                        });
+                        if let Some(trace) = pre_browser_trace {
+                            thin.tier_attempts.push(trace);
+                        }
+                        return Ok((thin, None));
+                    }
+                    Err(map_fetch_err(err))
+                }
+                Err(_) => {
+                    if let Some(mut thin) = thin_http_fallback {
+                        thin.degraded = Some(DegradedInfo {
+                            reason: "browser_timeout".into(),
+                            tier_tried: "browser".into(),
+                        });
+                        if let Some(trace) = pre_browser_trace {
+                            thin.tier_attempts.push(trace);
+                        }
+                        return Ok((thin, None));
+                    }
+                    Err(over_budget(options))
+                }
+            }
         })
         .map_err(|err| match &vault_auth {
             Some(va) => va.redact_text(&err),
