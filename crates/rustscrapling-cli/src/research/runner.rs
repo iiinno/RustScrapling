@@ -13,8 +13,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::fetch::{
-    fetch_one_timed, format_provider_http_error, format_provider_status_error, skipped,
-    FetchOneTimings, Fetched, ResearchBackend, Skipped,
+    discover_research_fetch_handlers, fetch_one_timed, format_provider_http_error,
+    format_provider_status_error, skipped, FetchOneTimings, Fetched, ResearchBackend, Skipped,
 };
 
 use super::search_builtin::{
@@ -590,11 +590,15 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         } else {
             (all_selected_urls, Vec::new())
         };
-        let mut fetched_url_set: HashSet<String> =
-            urls.iter().map(|(u, _)| canonicalize_url(u)).collect();
-        let mut host_counts: HashMap<String, usize> = HashMap::new();
+        let mut fetched_url_set: HashSet<String> = HashSet::with_capacity(urls.len());
+        let mut host_counts: HashMap<String, usize> = HashMap::with_capacity(urls.len());
         for (u, _) in &urls {
-            *host_counts.entry(host_of_url(u)).or_insert(0) += 1;
+            let canon = canonicalize_url(u);
+            let host = super::host_from_canonical(&canon)
+                .map(str::to_owned)
+                .unwrap_or_else(|| host_of_url(u));
+            fetched_url_set.insert(canon);
+            *host_counts.entry(host).or_insert(0) += 1;
         }
         stages_ms.dedup_rank_ms = dedup_rank_started.elapsed().as_millis() as u64;
         stages_ms.search_stage_total_ms = search_stage_started.elapsed().as_millis() as u64;
@@ -710,6 +714,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         }
         brain_live_fetches += live_urls.len();
 
+        let fetch_plugins = match backend.as_ref() {
+            ResearchBackend::Direct(_) => discover_research_fetch_handlers(),
+            ResearchBackend::Daemon(_) => None,
+        };
         let fetch_stage_started = Instant::now();
         let mut join_set = JoinSet::new();
         for (order, url, lang) in live_urls {
@@ -718,6 +726,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             let query = Arc::clone(&query);
             let warc = warc.clone();
             let filters = Arc::clone(&filters);
+            let plugins = fetch_plugins.clone();
             join_set.spawn(async move {
                 let _permit = sem
                     .acquire()
@@ -731,6 +740,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     &query,
                     warc.as_deref(),
                     &filters,
+                    plugins,
                 )
                 .await?;
                 Ok::<_, Skipped>(Fetched {
@@ -785,6 +795,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     let query = Arc::clone(&query);
                     let warc = warc.clone();
                     let filters = Arc::clone(&filters);
+                    let plugins = fetch_plugins.clone();
                     hop_set.spawn(async move {
                         let _permit = sem
                             .acquire()
@@ -798,6 +809,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             &query,
                             warc.as_deref(),
                             &filters,
+                            plugins,
                         )
                         .await?;
                         doc.apply_cited_by(target.cited_by);
@@ -854,6 +866,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     let query = Arc::clone(&query);
                     let warc = warc.clone();
                     let filters = Arc::clone(&filters);
+                    let plugins = fetch_plugins.clone();
                     backfill_set.spawn(async move {
                         let _permit = sem
                             .acquire()
@@ -867,6 +880,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             &query,
                             warc.as_deref(),
                             &filters,
+                            plugins,
                         )
                         .await?;
                         Ok::<_, Skipped>(Fetched {
@@ -965,8 +979,8 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             }
         }
 
-        let mut seen_digests = HashSet::new();
-        let mut seen_text_fingerprints = HashSet::new();
+        let mut seen_digests = HashSet::with_capacity(fetched.len());
+        let mut seen_text_fingerprints = HashSet::with_capacity(fetched.len());
         let mut emitted = 0usize;
         let mut total_emitted_chars = 0usize;
         let mut stdout = std::io::stdout().lock();
@@ -986,14 +1000,17 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             if !seen_digests.insert(item.digest) {
                 continue;
             }
-            let text_fingerprint: String = item
-                .doc
-                .blocks
-                .iter()
-                .map(|b| b.text.trim())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let fp_cap: usize = item.doc.blocks.iter().map(|b| b.text.len() + 1).sum();
+            let mut text_fingerprint = String::with_capacity(fp_cap);
+            for b in &item.doc.blocks {
+                let t = b.text.trim();
+                if !t.is_empty() {
+                    if !text_fingerprint.is_empty() {
+                        text_fingerprint.push('\n');
+                    }
+                    text_fingerprint.push_str(t);
+                }
+            }
             if !text_fingerprint.is_empty() && !seen_text_fingerprints.insert(text_fingerprint) {
                 continue;
             }

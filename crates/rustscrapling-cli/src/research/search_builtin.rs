@@ -4,15 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::process::Command as StdCommand;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
-use rustscrapling_dom::{Dom, NodeId};
+use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use rustscrapling_fetch::ContentInput;
 use rustscrapling_http::HttpClient;
 use rustscrapling_http::HttpRequest;
-use rustscrapling_select::css::css;
-use rustscrapling_select::Selection;
 use serde_json::json;
 use tokio::task::JoinSet;
 use url::Url;
@@ -207,49 +206,556 @@ impl SearchProvider for CommandSearchProvider {
     }
 }
 
-pub fn parse_provider_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid search provider JSON: {e}"))?;
-    let mut hits = Vec::new();
-    let arr_opt = val
-        .as_array()
-        .or_else(|| val.get("results").and_then(|v| v.as_array()))
-        .or_else(|| val.get("urls").and_then(|v| v.as_array()));
-    let Some(arr) = arr_opt else {
-        return Err("search provider JSON must be an array or object with `results`/`urls`".into());
-    };
-    for item in arr {
-        if let Some(u) = item.as_str() {
-            hits.push(SearchHit {
-                url: u.to_string(),
-                title: String::new(),
-                snippet: String::new(),
-            });
-        } else if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let snippet = item
-                .get("snippet")
-                .or_else(|| item.get("content"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            hits.push(SearchHit {
-                url: u.to_string(),
-                title,
-                snippet,
-            });
-        }
-    }
-    hits.truncate(limit);
-    Ok(hits)
+/// Zero-DOM streaming JSON cursor for `parse_provider_json`.
+/// Extracts only `url`, `title`, `snippet`/`content` up to `limit` and skips all other
+/// fields without allocating `serde_json::Value` trees. Any syntax error falls back to
+/// `serde_json::from_str::<serde_json::Value>` so error reporting stays identical.
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
 }
 
+impl<'a> JsonCursor<'a> {
+    #[inline]
+    fn new(raw: &'a str) -> Self {
+        Self {
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn read_str_borrowed_or_owned(&mut self) -> Result<std::borrow::Cow<'a, str>, ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let slice = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+                self.pos += 1;
+                return Ok(std::borrow::Cow::Borrowed(slice));
+            }
+            if b == b'\\' {
+                return self.read_str_escaped(start);
+            }
+            if b < 0x20 {
+                return Err(());
+            }
+            self.pos += 1;
+        }
+        Err(())
+    }
+
+    fn read_str_escaped(&mut self, start: usize) -> Result<std::borrow::Cow<'a, str>, ()> {
+        let prefix = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())?;
+        let mut out = String::with_capacity(prefix.len() + 32);
+        out.push_str(prefix);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(std::borrow::Cow::Owned(out));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(());
+                }
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.read_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err(());
+                            }
+                            self.pos += 2;
+                            let low = self.read_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            out.push(char::from_u32(cp).ok_or(())?);
+                        } else {
+                            out.push(char::from_u32(u32::from(code)).ok_or(())?);
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            } else if b < 0x20 {
+                return Err(());
+            } else {
+                let seg_start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c == b'"' || c == b'\\' || c < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let seg = std::str::from_utf8(&self.bytes[seg_start..self.pos]).map_err(|_| ())?;
+                out.push_str(seg);
+            }
+        }
+        Err(())
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, ()> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(());
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let n = hex_nibble(self.bytes[self.pos]).ok_or(())?;
+            val = (val << 4) | u16::from(n);
+            self.pos += 1;
+        }
+        Ok(val)
+    }
+
+    fn skip_string(&mut self) -> Result<(), ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(());
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(());
+                }
+                if self.bytes[self.pos] == b'u' {
+                    self.pos += 1;
+                    let _ = self.read_hex4()?;
+                } else {
+                    self.pos += 1;
+                }
+            } else if b < 0x20 {
+                return Err(());
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(())
+    }
+
+    fn skip_value(&mut self) -> Result<(), ()> {
+        self.skip_ws();
+        match self.peek().ok_or(())? {
+            b'"' => self.skip_string(),
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.skip_string()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b't' => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            b'f' => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            b'n' => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if self.bytes[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                    return Err(());
+                }
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+                if self.peek() == Some(b'.') {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                        return Err(());
+                    }
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                }
+                if matches!(self.peek(), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                        return Err(());
+                    }
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn parse_opt_string(&mut self) -> Result<Option<String>, ()> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            Ok(Some(self.read_str_borrowed_or_owned()?.into_owned()))
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn parse_hit_array(&mut self, limit: usize) -> Result<Option<Vec<SearchHit>>, ()> {
+        self.skip_ws();
+        if self.peek() != Some(b'[') {
+            self.skip_value()?;
+            return Ok(None);
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut hits = Vec::with_capacity(limit.min(64));
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Some(hits));
+        }
+        loop {
+            self.skip_ws();
+            if hits.len() >= limit {
+                self.skip_value()?;
+            } else {
+                match self.peek().ok_or(())? {
+                    b'"' => {
+                        let url = self.read_str_borrowed_or_owned()?.into_owned();
+                        hits.push(SearchHit {
+                            url,
+                            title: String::new(),
+                            snippet: String::new(),
+                        });
+                    }
+                    b'{' => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        let mut url: Option<String> = None;
+                        let mut title: Option<String> = None;
+                        let mut snippet: Option<String> = None;
+                        let mut content: Option<String> = None;
+                        if self.peek() == Some(b'}') {
+                            self.pos += 1;
+                        } else {
+                            loop {
+                                self.skip_ws();
+                                let key = self.read_str_borrowed_or_owned()?;
+                                self.skip_ws();
+                                if self.peek() != Some(b':') {
+                                    return Err(());
+                                }
+                                self.pos += 1;
+                                match key.as_ref() {
+                                    "url" => url = self.parse_opt_string()?,
+                                    "title" => title = self.parse_opt_string()?,
+                                    "snippet" => snippet = self.parse_opt_string()?,
+                                    "content" => content = self.parse_opt_string()?,
+                                    _ => self.skip_value()?,
+                                }
+                                self.skip_ws();
+                                match self.peek() {
+                                    Some(b',') => self.pos += 1,
+                                    Some(b'}') => {
+                                        self.pos += 1;
+                                        break;
+                                    }
+                                    _ => return Err(()),
+                                }
+                            }
+                        }
+                        if let Some(u) = url {
+                            hits.push(SearchHit {
+                                url: u,
+                                title: title.unwrap_or_default(),
+                                snippet: snippet.or(content).unwrap_or_default(),
+                            });
+                        }
+                    }
+                    _ => self.skip_value()?,
+                }
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Some(hits));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_root(&mut self, limit: usize) -> Result<Option<Vec<SearchHit>>, ()> {
+        self.skip_ws();
+        let res = match self.peek().ok_or(())? {
+            b'[' => self.parse_hit_array(limit)?,
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                let mut results: Option<Vec<SearchHit>> = None;
+                let mut urls: Option<Vec<SearchHit>> = None;
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        self.skip_ws();
+                        let key = self.read_str_borrowed_or_owned()?;
+                        self.skip_ws();
+                        if self.peek() != Some(b':') {
+                            return Err(());
+                        }
+                        self.pos += 1;
+                        match key.as_ref() {
+                            "results" => results = self.parse_hit_array(limit)?,
+                            "urls" if results.is_none() => urls = self.parse_hit_array(limit)?,
+                            _ => self.skip_value()?,
+                        }
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                results.or(urls)
+            }
+            _ => {
+                self.skip_value()?;
+                None
+            }
+        };
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(());
+        }
+        Ok(res)
+    }
+}
+
+pub fn parse_provider_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    let mut cursor = JsonCursor::new(raw);
+    match cursor.parse_root(limit) {
+        Ok(Some(hits)) => Ok(hits),
+        Ok(None) => {
+            Err("search provider JSON must be an array or object with `results`/`urls`".into())
+        }
+        Err(()) => {
+            // Fall back to serde_json for exact syntax error reporting.
+            let val: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| format!("invalid search provider JSON: {e}"))?;
+            let arr_opt = val
+                .as_array()
+                .or_else(|| val.get("results").and_then(|v| v.as_array()))
+                .or_else(|| val.get("urls").and_then(|v| v.as_array()));
+            let Some(arr) = arr_opt else {
+                return Err(
+                    "search provider JSON must be an array or object with `results`/`urls`".into(),
+                );
+            };
+            let mut hits = Vec::with_capacity(limit.min(arr.len()));
+            for item in arr {
+                if hits.len() >= limit {
+                    break;
+                }
+                if let Some(u) = item.as_str() {
+                    hits.push(SearchHit {
+                        url: u.to_string(),
+                        title: String::new(),
+                        snippet: String::new(),
+                    });
+                } else if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let snippet = item
+                        .get("snippet")
+                        .or_else(|| item.get("content"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    hits.push(SearchHit {
+                        url: u.to_string(),
+                        title,
+                        snippet,
+                    });
+                }
+            }
+            Ok(hits)
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if start < i {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&s[start..i]);
+            }
+        }
+        return out;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            in_ws = true;
+        } else {
+            if in_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            in_ws = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn push_normalized_dom_text(dom: &Dom, id: NodeId, out: &mut String, in_ws: &mut bool) {
+    for &child in dom.children(id) {
+        let node = dom.node(child);
+        match node.kind {
+            NodeKind::Text => {
+                for ch in node.data.chars() {
+                    if ch.is_whitespace() {
+                        *in_ws = true;
+                    } else {
+                        if *in_ws && !out.is_empty() {
+                            out.push(' ');
+                        }
+                        *in_ws = false;
+                        out.push(ch);
+                    }
+                }
+            }
+            NodeKind::Element => push_normalized_dom_text(dom, child, out, in_ws),
+            _ => {}
+        }
+    }
+}
+
+fn normalize_dom_text(dom: &Dom, id: NodeId) -> String {
+    let mut out = String::with_capacity(64);
+    let mut in_ws = true;
+    push_normalized_dom_text(dom, id, &mut out, &mut in_ws);
+    out
 }
 
 pub(super) fn decode_base64url(input: &str) -> Option<String> {
@@ -278,6 +784,133 @@ pub(super) fn decode_base64url(input: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[inline]
+fn cached_engine_base_url(engine: BuiltinSearchEngine) -> &'static Url {
+    static DDG_BASE: OnceLock<Url> = OnceLock::new();
+    static MOJEEK_BASE: OnceLock<Url> = OnceLock::new();
+    static BING_BASE: OnceLock<Url> = OnceLock::new();
+    match engine {
+        BuiltinSearchEngine::Ddg => DDG_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::Ddg.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::Mojeek => MOJEEK_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::Mojeek.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::Bing => BING_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::Bing.default_endpoint()).unwrap()),
+    }
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a form-urlencoded query value (`+` -> space, `%XX` -> byte).
+fn form_percent_decode(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < b.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[inline]
+fn find_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_clean_absolute_http_url(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let rest = if bytes.starts_with(b"https://") {
+        &s[8..]
+    } else if bytes.starts_with(b"http://") {
+        &s[7..]
+    } else {
+        return false;
+    };
+    let auth_end = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    if auth.is_empty()
+        || !auth
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let tail = &rest[auth_end..];
+    // Reject empty path (Url::parse appends `/` to origin-only URLs), dot segments, or non-ASCII/special chars.
+    if tail.is_empty() || !tail.starts_with('/') {
+        return false;
+    }
+    for (i, &c) in tail.as_bytes().iter().enumerate() {
+        if c <= 0x20
+            || c >= 0x7f
+            || matches!(c, b'\\' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'^')
+        {
+            return false;
+        }
+        if c == b'.' && i > 0 && tail.as_bytes()[i - 1] == b'/' {
+            let next = tail.as_bytes().get(i + 1).copied();
+            if matches!(next, None | Some(b'/') | Some(b'?') | Some(b'#')) {
+                return false;
+            }
+            if next == Some(b'.')
+                && matches!(
+                    tail.as_bytes().get(i + 2).copied(),
+                    None | Some(b'/') | Some(b'?') | Some(b'#')
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn host_is_or_sub(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || (host.len() > domain.len()
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+            && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain))
+}
+
 /// Unwrap search engine redirect wrappers (such as DuckDuckGo `/l/?uddg=...`
 /// and Bing `/ck/a?...&u=a1...`) to their clean HTTP(S) target URL.
 pub fn unwrap_search_redirect_url(engine: BuiltinSearchEngine, raw_href: &str) -> Option<String> {
@@ -286,24 +919,95 @@ pub fn unwrap_search_redirect_url(engine: BuiltinSearchEngine, raw_href: &str) -
         return None;
     }
 
-    let normalized = if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
+    // Fast path for DDG `//duckduckgo.com/l/?uddg=...` and `https://duckduckgo.com/l/?uddg=...`
+    if let Some(after_host) = trimmed
+        .strip_prefix("//duckduckgo.com")
+        .or_else(|| trimmed.strip_prefix("https://duckduckgo.com"))
+        .or_else(|| trimmed.strip_prefix("https://html.duckduckgo.com"))
+    {
+        if let Some(q) = after_host
+            .strip_prefix("/l/?")
+            .or_else(|| after_host.strip_prefix("/l?"))
+        {
+            let q = q.split('#').next().unwrap_or(q);
+            let raw_uddg = find_query_param(q, "uddg")?;
+            let decoded = form_percent_decode(raw_uddg)?;
+            if is_clean_absolute_http_url(&decoded) {
+                return Some(decoded);
+            }
+            let target_url = Url::parse(&decoded).ok()?;
+            return matches!(target_url.scheme(), "http" | "https").then(|| target_url.into());
+        }
+        if after_host.starts_with("/y.js") {
+            return None;
+        }
+    }
+
+    // Fast path for Bing `https://www.bing.com/ck/a?...&u=a1...`
+    if let Some(after_host) = trimmed
+        .strip_prefix("https://www.bing.com")
+        .or_else(|| trimmed.strip_prefix("https://bing.com"))
+    {
+        if let Some(rest) = after_host.strip_prefix("/ck/a") {
+            if let Some((_, q)) = rest.split_once('?') {
+                let q = q.split('#').next().unwrap_or(q);
+                let raw_u = find_query_param(q, "u")?;
+                let decoded_param = if raw_u.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+                    form_percent_decode(raw_u)?
+                } else {
+                    raw_u.to_owned()
+                };
+                let decoded = if let Some(b64) = decoded_param.strip_prefix("a1") {
+                    decode_base64url(b64)?
+                } else {
+                    decoded_param
+                };
+                if is_clean_absolute_http_url(&decoded) {
+                    return Some(decoded);
+                }
+                let target_url = Url::parse(&decoded).ok()?;
+                return matches!(target_url.scheme(), "http" | "https").then(|| target_url.into());
+            }
+        }
+    }
+
+    // Fast path for direct clean HTTP(S) URLs (no redirect wrapper).
+    if is_clean_absolute_http_url(trimmed) {
+        let rest = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap();
+        let slash = rest.find('/').unwrap_or(rest.len());
+        let host = &rest[..slash];
+        let path_part = rest[slash..].split(['?', '#']).next().unwrap_or("");
+        let is_ddg_special = (engine == BuiltinSearchEngine::Ddg
+            || host_is_or_sub(host, "duckduckgo.com"))
+            && (path_part == "/l/" || path_part == "/l" || path_part == "/y.js");
+        let is_bing_special = (engine == BuiltinSearchEngine::Bing
+            || host_is_or_sub(host, "bing.com"))
+            && path_part.starts_with("/ck/a");
+        if !is_ddg_special && !is_bing_special {
+            return Some(trimmed.to_owned());
+        }
+    }
+
+    let base = cached_engine_base_url(engine);
+    let parsed = if trimmed.starts_with("//") {
+        let mut normalized = String::with_capacity(6 + trimmed.len());
+        normalized.push_str("https:");
+        normalized.push_str(trimmed);
+        Url::parse(&normalized)
+            .or_else(|_| base.join(&normalized))
+            .ok()?
     } else {
-        trimmed.to_string()
+        Url::parse(trimmed).or_else(|_| base.join(trimmed)).ok()?
     };
 
-    let base = Url::parse(engine.default_endpoint()).ok()?;
-    let parsed = Url::parse(&normalized)
-        .or_else(|_| base.join(&normalized))
-        .ok()?;
-
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or("");
     let path = parsed.path();
 
     // DuckDuckGo redirect wrapper: /l/?uddg=<percent-encoded-url>
-    if (engine == BuiltinSearchEngine::Ddg
-        || host == "duckduckgo.com"
-        || host.ends_with(".duckduckgo.com"))
+    if (engine == BuiltinSearchEngine::Ddg || host_is_or_sub(host, "duckduckgo.com"))
         && (path == "/l/" || path == "/l")
     {
         let target = parsed
@@ -311,16 +1015,16 @@ pub fn unwrap_search_redirect_url(engine: BuiltinSearchEngine, raw_href: &str) -
             .find(|(k, _)| k == "uddg")
             .map(|(_, v)| v.into_owned())?;
         let target_url = Url::parse(&target).ok()?;
-        return matches!(target_url.scheme(), "http" | "https").then(|| target_url.to_string());
+        return matches!(target_url.scheme(), "http" | "https").then(|| target_url.into());
     }
 
     // Skip DuckDuckGo ad redirects.
-    if (host == "duckduckgo.com" || host.ends_with(".duckduckgo.com")) && path == "/y.js" {
+    if host_is_or_sub(host, "duckduckgo.com") && path == "/y.js" {
         return None;
     }
 
     // Bing click redirect wrapper: /ck/a?...&u=a1<base64url>
-    if (engine == BuiltinSearchEngine::Bing || host == "bing.com" || host.ends_with(".bing.com"))
+    if (engine == BuiltinSearchEngine::Bing || host_is_or_sub(host, "bing.com"))
         && path.starts_with("/ck/a")
     {
         let u_val = parsed
@@ -333,108 +1037,332 @@ pub fn unwrap_search_redirect_url(engine: BuiltinSearchEngine, raw_href: &str) -
             u_val
         };
         let target_url = Url::parse(&decoded).ok()?;
-        return matches!(target_url.scheme(), "http" | "https").then(|| target_url.to_string());
+        return matches!(target_url.scheme(), "http" | "https").then(|| target_url.into());
     }
 
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
 
-    Some(parsed.to_string())
+    Some(parsed.into())
 }
 
-fn select_elements(dom: &Dom, scope: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
-    let matches =
-        css(dom, scope, selector).map_err(|e| format!("CSS selector '{selector}': {e}"))?;
-    Ok(matches
-        .into_iter()
-        .filter_map(|sel| match sel {
-            Selection::Element(id) => Some(id),
-            Selection::Text(_) => None,
-        })
-        .collect())
+#[inline]
+fn has_class(dom: &Dom, id: NodeId, target: &str) -> bool {
+    let Some(classes) = dom.attr(id, "class") else {
+        return false;
+    };
+    classes.split_ascii_whitespace().any(|tok| tok == target)
 }
 
-fn select_first_element(
-    dom: &Dom,
-    scope: NodeId,
-    selectors: &[&str],
-) -> Result<Option<NodeId>, String> {
-    for selector in selectors {
-        let elems = select_elements(dom, scope, selector)?;
-        if let Some(first) = elems.into_iter().next() {
-            return Ok(Some(first));
+fn collect_ddg_containers(dom: &Dom, root: NodeId, stack: &mut Vec<NodeId>) -> Vec<NodeId> {
+    let mut containers = Vec::with_capacity(32);
+    stack.clear();
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+        let node = dom.node(id);
+        if node.is_element() {
+            if let Some(classes) = dom.attr(id, "class") {
+                let mut is_result = false;
+                let mut is_ad_or_more = false;
+                for tok in classes.split_ascii_whitespace() {
+                    if tok == "result" {
+                        is_result = true;
+                    } else if tok == "result--ad" || tok == "result--more" {
+                        is_ad_or_more = true;
+                    }
+                }
+                if is_result && !is_ad_or_more {
+                    containers.push(id);
+                }
+            }
+            for &c in node.children.iter().rev() {
+                if dom.node(c).is_element() {
+                    stack.push(c);
+                }
+            }
         }
     }
-    Ok(None)
+    containers
+}
+
+fn collect_mojeek_containers(dom: &Dom, root: NodeId, stack: &mut Vec<NodeId>) -> Vec<NodeId> {
+    // Priority 0: `ul.results-standard > li`
+    // Priority 1: `.results-standard li`
+    // Priority 2: `li.result`
+    let mut p0 = Vec::new();
+    let mut p1 = Vec::new();
+    let mut p2 = Vec::new();
+    stack.clear();
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+        let node = dom.node(id);
+        if !node.is_element() {
+            continue;
+        }
+        let tag: &str = &node.tag;
+        if has_class(dom, id, "results-standard") {
+            if tag == "ul" {
+                for &c in &node.children {
+                    let cn = dom.node(c);
+                    if cn.is_element() && &*cn.tag == "li" {
+                        p0.push(c);
+                    }
+                }
+            }
+            if p0.is_empty() {
+                let mut sub_stack = Vec::with_capacity(32);
+                for &c in node.children.iter().rev() {
+                    if dom.node(c).is_element() {
+                        sub_stack.push(c);
+                    }
+                }
+                while let Some(sub) = sub_stack.pop() {
+                    let sn = dom.node(sub);
+                    if &*sn.tag == "li" {
+                        p1.push(sub);
+                    }
+                    for &c in sn.children.iter().rev() {
+                        if dom.node(c).is_element() {
+                            sub_stack.push(c);
+                        }
+                    }
+                }
+            }
+        } else if p0.is_empty() && p1.is_empty() && tag == "li" && has_class(dom, id, "result") {
+            p2.push(id);
+        }
+        for &c in node.children.iter().rev() {
+            if dom.node(c).is_element() {
+                stack.push(c);
+            }
+        }
+    }
+    if !p0.is_empty() {
+        p0
+    } else if !p1.is_empty() {
+        p1
+    } else {
+        p2
+    }
+}
+
+fn collect_bing_containers(dom: &Dom, root: NodeId, stack: &mut Vec<NodeId>) -> Vec<NodeId> {
+    let mut containers = Vec::with_capacity(32);
+    stack.clear();
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+        let node = dom.node(id);
+        if node.is_element() {
+            if &*node.tag == "li" && has_class(dom, id, "b_algo") {
+                containers.push(id);
+            }
+            for &c in node.children.iter().rev() {
+                if dom.node(c).is_element() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    containers
+}
+
+/// Single-pass descendant scan inside a result container that locates both the highest-priority
+/// link element and highest-priority snippet element without parsing CSS selectors.
+fn find_container_link_and_snippet(
+    dom: &Dom,
+    engine: BuiltinSearchEngine,
+    container: NodeId,
+    stack: &mut Vec<(NodeId, u8)>,
+) -> (Option<NodeId>, Option<NodeId>) {
+    // Bitflags carried down the DFS stack:
+    const FLAG_IN_RESULT_TITLE: u8 = 1 << 0;
+    const FLAG_IN_H2: u8 = 1 << 1;
+    const FLAG_IN_B_TITLE: u8 = 1 << 2;
+    const FLAG_IN_B_CAPTION: u8 = 1 << 3;
+
+    let mut best_link: Option<(u8, NodeId)> = None;
+    let mut best_snip: Option<(u8, NodeId)> = None;
+
+    stack.clear();
+    let root_node = dom.node(container);
+    for &c in root_node.children.iter().rev() {
+        if dom.node(c).is_element() {
+            stack.push((c, 0));
+        }
+    }
+
+    while let Some((id, flags)) = stack.pop() {
+        let node = dom.node(id);
+        let tag: &str = &node.tag;
+        let classes = dom.attr(id, "class");
+
+        let mut next_flags = flags;
+        match engine {
+            BuiltinSearchEngine::Ddg => {
+                if let Some(cls) = classes {
+                    for tok in cls.split_ascii_whitespace() {
+                        match tok {
+                            "result__a" if tag == "a" => {
+                                if best_link.is_none_or(|(p, _)| 0 < p) {
+                                    best_link = Some((0, id));
+                                }
+                            }
+                            "result__title" => next_flags |= FLAG_IN_RESULT_TITLE,
+                            "result__snippet" => {
+                                if best_snip.is_none_or(|(p, _)| 0 < p) {
+                                    best_snip = Some((0, id));
+                                }
+                            }
+                            "result__body" if best_snip.is_none_or(|(p, _)| 1 < p) => {
+                                best_snip = Some((1, id));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if tag == "a"
+                    && (flags & FLAG_IN_RESULT_TITLE) != 0
+                    && best_link.is_none_or(|(p, _)| 1 < p)
+                {
+                    best_link = Some((1, id));
+                }
+            }
+            BuiltinSearchEngine::Mojeek => {
+                if tag == "h2" {
+                    next_flags |= FLAG_IN_H2;
+                }
+                if let Some(cls) = classes {
+                    for tok in cls.split_ascii_whitespace() {
+                        match tok {
+                            "title" if tag == "a" => {
+                                if best_link.is_none_or(|(p, _)| 0 < p) {
+                                    best_link = Some((0, id));
+                                }
+                            }
+                            "ob" if tag == "a" => {
+                                if best_link.is_none_or(|(p, _)| 2 < p) {
+                                    best_link = Some((2, id));
+                                }
+                            }
+                            "s" => {
+                                let prio = if tag == "p" { 0 } else { 1 };
+                                if best_snip.is_none_or(|(p, _)| prio < p) {
+                                    best_snip = Some((prio, id));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if tag == "a" && (flags & FLAG_IN_H2) != 0 && best_link.is_none_or(|(p, _)| 1 < p) {
+                    best_link = Some((1, id));
+                }
+                if tag == "p" && best_snip.is_none_or(|(p, _)| 2 < p) {
+                    best_snip = Some((2, id));
+                }
+            }
+            BuiltinSearchEngine::Bing => {
+                if tag == "h2" {
+                    next_flags |= FLAG_IN_H2;
+                }
+                if let Some(cls) = classes {
+                    for tok in cls.split_ascii_whitespace() {
+                        match tok {
+                            "b_title" => next_flags |= FLAG_IN_B_TITLE,
+                            "b_caption" => next_flags |= FLAG_IN_B_CAPTION,
+                            "b_lineclamp2" if tag == "p" => {
+                                if best_snip.is_none_or(|(p, _)| 1 < p) {
+                                    best_snip = Some((1, id));
+                                }
+                            }
+                            "b_lineclamp3" if tag == "p" => {
+                                if best_snip.is_none_or(|(p, _)| 2 < p) {
+                                    best_snip = Some((2, id));
+                                }
+                            }
+                            "b_lineclamp4" if tag == "p" => {
+                                if best_snip.is_none_or(|(p, _)| 3 < p) {
+                                    best_snip = Some((3, id));
+                                }
+                            }
+                            "b_snippet" if best_snip.is_none_or(|(p, _)| 4 < p) => {
+                                best_snip = Some((4, id));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if tag == "a" {
+                    let prio = if (flags & FLAG_IN_H2) != 0 {
+                        0
+                    } else if (flags & FLAG_IN_B_TITLE) != 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    if best_link.is_none_or(|(p, _)| prio < p) {
+                        best_link = Some((prio, id));
+                    }
+                } else if tag == "p" {
+                    let prio = if (flags & FLAG_IN_B_CAPTION) != 0 {
+                        0
+                    } else {
+                        5
+                    };
+                    if best_snip.is_none_or(|(p, _)| prio < p) {
+                        best_snip = Some((prio, id));
+                    }
+                }
+            }
+        }
+
+        // Stop early when both highest-priority targets are already found.
+        if matches!(best_link, Some((0, _))) && matches!(best_snip, Some((0, _))) {
+            break;
+        }
+
+        for &c in node.children.iter().rev() {
+            if dom.node(c).is_element() {
+                stack.push((c, next_flags));
+            }
+        }
+    }
+
+    (best_link.map(|(_, id)| id), best_snip.map(|(_, id)| id))
 }
 
 /// Extract `(url, title, snippet)` search hits from a built-in engine's HTML
-/// response using `rustscrapling-select` CSS selectors.
+/// response using direct DOM traversal.
 pub fn parse_builtin_search_html(
     engine: BuiltinSearchEngine,
     html: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let dom = parse_html5(html, &Html5Options::default())?;
     let Some(root) = dom.document_element() else {
         return Ok(Vec::new());
     };
 
-    let (container_selectors, link_selectors, snippet_selectors): (&[&str], &[&str], &[&str]) =
-        match engine {
-            BuiltinSearchEngine::Ddg => (
-                &[".result"],
-                &["a.result__a", ".result__title a"],
-                &[".result__snippet", ".result__body"],
-            ),
-            BuiltinSearchEngine::Mojeek => (
-                &[
-                    "ul.results-standard > li",
-                    ".results-standard li",
-                    "li.result",
-                ],
-                &["a.title", "h2 a", "a.ob"],
-                &["p.s", ".s", "p"],
-            ),
-            BuiltinSearchEngine::Bing => (
-                &["li.b_algo"],
-                &["h2 a", ".b_title a", "a"],
-                &[
-                    ".b_caption p",
-                    "p.b_lineclamp2",
-                    "p.b_lineclamp3",
-                    "p.b_lineclamp4",
-                    ".b_snippet",
-                    "p",
-                ],
-            ),
-        };
+    let mut walk_stack: Vec<NodeId> = Vec::with_capacity(64);
+    let containers = match engine {
+        BuiltinSearchEngine::Ddg => collect_ddg_containers(&dom, root, &mut walk_stack),
+        BuiltinSearchEngine::Mojeek => collect_mojeek_containers(&dom, root, &mut walk_stack),
+        BuiltinSearchEngine::Bing => collect_bing_containers(&dom, root, &mut walk_stack),
+    };
 
-    let mut containers = Vec::new();
-    for sel in container_selectors {
-        let found = select_elements(&dom, root, sel)?;
-        if !found.is_empty() {
-            containers = found;
-            break;
-        }
-    }
+    let cap = limit.min(containers.len());
+    let mut seen = HashSet::with_capacity(cap);
+    let mut hits = Vec::with_capacity(cap);
+    let mut sub_stack: Vec<(NodeId, u8)> = Vec::with_capacity(32);
 
-    let mut seen = HashSet::new();
-    let mut hits = Vec::new();
     for container in containers {
-        if engine == BuiltinSearchEngine::Ddg {
-            if let Some(classes) = dom.attr(container, "class") {
-                if classes
-                    .split_whitespace()
-                    .any(|tok| tok == "result--ad" || tok == "result--more")
-                {
-                    continue;
-                }
-            }
-        }
-
-        let Some(link_id) = select_first_element(&dom, container, link_selectors)? else {
+        let (Some(link_id), snip_opt) =
+            find_container_link_and_snippet(&dom, engine, container, &mut sub_stack)
+        else {
             continue;
         };
         let Some(raw_href) = dom.attr(link_id, "href") else {
@@ -448,9 +1376,9 @@ pub fn parse_builtin_search_html(
             continue;
         }
 
-        let title = normalize_ws(&dom.text_content(link_id));
-        let snippet = match select_first_element(&dom, container, snippet_selectors)? {
-            Some(snip_id) => normalize_ws(&dom.text_content(snip_id)),
+        let title = normalize_dom_text(&dom, link_id);
+        let snippet = match snip_opt {
+            Some(snip_id) => normalize_dom_text(&dom, snip_id),
             None => String::new(),
         };
 
@@ -471,33 +1399,78 @@ pub fn build_builtin_search_url(endpoint: &str, query: &str) -> Result<String, S
     let mut parsed = Url::parse(endpoint)
         .map_err(|e| format!("invalid built-in search endpoint '{endpoint}': {e}"))?;
     parsed.query_pairs_mut().append_pair("q", query);
-    Ok(parsed.to_string())
+    Ok(parsed.into())
 }
 
 pub(super) fn detect_block_reason(status: u16, html: &str) -> Option<String> {
     if status == 202 {
         return Some("HTTP 202 anti-bot challenge".to_string());
     }
-    let lower = html.to_ascii_lowercase();
-    let markers = [
-        ("anomaly.js", "anti-bot anomaly challenge"),
-        ("bots use duckduckgo", "DuckDuckGo bot challenge"),
-        ("please complete the following challenge", "bot challenge"),
-        ("g-recaptcha", "reCAPTCHA challenge"),
-        ("h-captcha", "hCaptcha challenge"),
-        ("cf-chl-", "Cloudflare challenge"),
-        ("verify you are human", "human verification challenge"),
-        ("unusual traffic", "unusual traffic block"),
-        ("are you a robot", "robot verification challenge"),
-        ("captcha", "CAPTCHA challenge"),
-        ("access denied", "access denied"),
+    let bytes = html.as_bytes();
+    const MARKERS: [(&[u8], &str); 11] = [
+        (b"anomaly.js", "anti-bot anomaly challenge"),
+        (b"bots use duckduckgo", "DuckDuckGo bot challenge"),
+        (b"please complete the following challenge", "bot challenge"),
+        (b"g-recaptcha", "reCAPTCHA challenge"),
+        (b"h-captcha", "hCaptcha challenge"),
+        (b"cf-chl-", "Cloudflare challenge"),
+        (b"verify you are human", "human verification challenge"),
+        (b"unusual traffic", "unusual traffic block"),
+        (b"are you a robot", "robot verification challenge"),
+        (b"captcha", "CAPTCHA challenge"),
+        (b"access denied", "access denied"),
     ];
-    for (needle, label) in markers {
-        if lower.contains(needle) {
-            return Some(format!("{label} detected"));
+    // Single-pass 256-entry first-byte bitmask scan: preserves exact priority
+    // order while reading the HTML buffer only once instead of 11 times.
+    const FIRST_MASK: [u16; 256] = {
+        let mut table = [0u16; 256];
+        let mut idx = 0usize;
+        while idx < MARKERS.len() {
+            let b = MARKERS[idx].0[0];
+            let bit = 1u16 << idx;
+            table[b as usize] |= bit;
+            if b >= b'a' && b <= b'z' {
+                table[(b - 32) as usize] |= bit;
+            }
+            idx += 1;
+        }
+        table
+    };
+    let len = bytes.len();
+    if len < 7 {
+        return None;
+    }
+    let mut best_idx = MARKERS.len();
+    let mut active_mask: u16 = (1u16 << MARKERS.len()) - 1;
+    for (i, &b) in bytes.iter().enumerate() {
+        let mut mask = FIRST_MASK[b as usize] & active_mask;
+        if mask == 0 {
+            continue;
+        }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let needle = MARKERS[idx].0;
+            let nlen = needle.len();
+            if i + nlen <= len
+                && bytes[i + 1].eq_ignore_ascii_case(&needle[1])
+                && bytes[i + nlen - 1].eq_ignore_ascii_case(&needle[nlen - 1])
+                && bytes[i..i + nlen].eq_ignore_ascii_case(needle)
+            {
+                best_idx = idx;
+                if idx == 0 {
+                    return Some(format!("{} detected", MARKERS[0].1));
+                }
+                active_mask = (1u16 << idx) - 1;
+                break;
+            }
         }
     }
-    None
+    if best_idx < MARKERS.len() {
+        Some(format!("{} detected", MARKERS[best_idx].1))
+    } else {
+        None
+    }
 }
 
 /// Default hedge delay before speculatively launching backup built-in search
@@ -770,9 +1743,10 @@ pub async fn search_builtin_engines_with_policy(
         .to_string();
 
     let mut join_set: JoinSet<(usize, SingleEngineOutcome)> = JoinSet::new();
-    let mut in_flight: HashMap<usize, (String, Instant)> = HashMap::new();
-    let mut completed: Vec<(usize, SingleEngineOutcome)> = Vec::with_capacity(specs.len());
-    let mut unique_urls: HashSet<String> = HashSet::new();
+    let mut in_flight: HashMap<usize, (String, Instant)> = HashMap::with_capacity(specs.len());
+    let mut completed: Vec<(usize, SingleEngineOutcome, Vec<String>)> =
+        Vec::with_capacity(specs.len());
+    let mut unique_urls: HashSet<String> = HashSet::with_capacity(effective_limit);
 
     let spawn_spec = |idx: usize,
                       join_set: &mut JoinSet<(usize, SingleEngineOutcome)>,
@@ -851,16 +1825,20 @@ pub async fn search_builtin_engines_with_policy(
                                 elapsed_ms: started.elapsed().as_millis() as u64,
                             },
                         },
+                        Vec::new(),
                     ));
                 }
                 break;
             }
             BuiltinQuorumEvent::Joined(Some(Ok((idx, outcome)))) => {
                 in_flight.remove(&idx);
+                let mut canons = Vec::with_capacity(outcome.hits.len());
                 for hit in &outcome.hits {
-                    unique_urls.insert(canonicalize_url(&hit.url));
+                    let c = canonicalize_url(&hit.url);
+                    unique_urls.insert(c.clone());
+                    canons.push(c);
                 }
-                completed.push((idx, outcome));
+                completed.push((idx, outcome, canons));
 
                 if unique_urls.len() >= quorum_target {
                     if join_set.is_empty() {
@@ -887,6 +1865,7 @@ pub async fn search_builtin_engines_with_policy(
                                             elapsed_ms: started.elapsed().as_millis() as u64,
                                         },
                                     },
+                                    Vec::new(),
                                 ));
                             }
                             break;
@@ -907,24 +1886,24 @@ pub async fn search_builtin_engines_with_policy(
         }
     }
 
-    completed.sort_by_key(|(idx, _)| *idx);
+    completed.sort_by_key(|(idx, _, _)| *idx);
 
     let mut attempts = Vec::with_capacity(completed.len());
     let mut winning_engine: Option<BuiltinSearchEngine> = None;
-    let mut merged_hits: Vec<SearchHit> = Vec::new();
-    let mut seen_merged: HashSet<String> = HashSet::new();
+    let mut merged_hits: Vec<SearchHit> = Vec::with_capacity(effective_limit);
+    let mut seen_merged: HashSet<String> = HashSet::with_capacity(effective_limit);
 
-    for (_, outcome) in completed {
+    for (_, outcome, canons) in completed {
         attempts.push(outcome.attempt);
         if !outcome.hits.is_empty() {
             if winning_engine.is_none() {
                 winning_engine = Some(outcome.engine);
             }
-            for hit in outcome.hits {
+            for (hit, canon) in outcome.hits.into_iter().zip(canons) {
                 if merged_hits.len() >= effective_limit {
                     break;
                 }
-                if seen_merged.insert(canonicalize_url(&hit.url)) {
+                if seen_merged.insert(canon) {
                     merged_hits.push(hit);
                 }
             }
@@ -983,5 +1962,5 @@ pub fn build_search_endpoint_url(
             }
         }
     }
-    Ok(parsed.to_string())
+    Ok(parsed.into())
 }

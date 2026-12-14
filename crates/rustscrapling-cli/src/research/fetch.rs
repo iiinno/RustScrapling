@@ -82,7 +82,8 @@ pub(super) fn handler_output_to_fetch_response(
     output: rustscrapling_fetch::FetchHandlerOutput,
     tier: FetchTier,
 ) -> FetchResponse {
-    let mut html = String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\">");
+    let mut html = String::with_capacity(output.markdown.len() + 192);
+    html.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\">");
     if let Some(title) = output.title.as_deref().filter(|t| !t.trim().is_empty()) {
         html.push_str("<title>");
         push_html_escaped(&mut html, title);
@@ -93,7 +94,12 @@ pub(super) fn handler_output_to_fetch_response(
     let flush_para = |html: &mut String, buf: &mut Vec<&str>| {
         if !buf.is_empty() {
             html.push_str("<p>");
-            push_html_escaped(html, &buf.join(" "));
+            for (i, line) in buf.iter().enumerate() {
+                if i > 0 {
+                    html.push(' ');
+                }
+                push_html_escaped(html, line);
+            }
             html.push_str("</p>");
             buf.clear();
         }
@@ -111,9 +117,14 @@ pub(super) fn handler_output_to_fetch_response(
                 flush_para(&mut html, &mut paragraph_buf);
                 let heading = rest.trim().trim_end_matches('#').trim();
                 if !heading.is_empty() {
-                    html.push_str(&format!("<h{hashes}>"));
+                    let level = (b'0' + hashes as u8) as char;
+                    html.push_str("<h");
+                    html.push(level);
+                    html.push('>');
                     push_html_escaped(&mut html, heading);
-                    html.push_str(&format!("</h{hashes}>"));
+                    html.push_str("</h");
+                    html.push(level);
+                    html.push('>');
                 }
                 continue;
             }
@@ -252,11 +263,21 @@ pub(crate) async fn fetch_one(
     ),
     Skipped,
 > {
-    let (digest, doc, signal, primary_links, _timings) =
-        fetch_one_timed(backend, url, tier, timeout, query, warc, filters).await?;
+    let (digest, doc, signal, primary_links, _timings) = fetch_one_timed(
+        backend,
+        url,
+        tier,
+        timeout,
+        query,
+        warc,
+        filters,
+        discover_research_fetch_handlers(),
+    )
+    .await?;
     Ok((digest, doc, signal, primary_links))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_one_timed(
     backend: &ResearchBackend,
     url: String,
@@ -265,6 +286,7 @@ pub(super) async fn fetch_one_timed(
     query: &str,
     warc: Option<&WarcWriter>,
     filters: &crate::research_filters::ResolvedResearchFilters,
+    plugins: Option<Arc<rustscrapling_fetch::PluginRegistry>>,
 ) -> Result<
     (
         String,
@@ -304,14 +326,7 @@ pub(super) async fn fetch_one_timed(
             .with_optional_protocol(result.protocol)
         }
         ResearchBackend::Direct(fetcher) => {
-            fetch_direct_with_handlers(
-                fetcher,
-                &url,
-                tier,
-                timeout,
-                discover_research_fetch_handlers(),
-            )
-            .await?
+            fetch_direct_with_handlers(fetcher, &url, tier, timeout, plugins).await?
         }
     };
     let fetch_ms = fetch_started.elapsed().as_millis() as u64;
@@ -419,12 +434,14 @@ pub(super) async fn fetch_one_timed(
     if doc.blocks.is_empty() {
         return Err(skipped(&url, "empty_extraction", "no citable text blocks"));
     }
-    let full_text: String = doc
-        .blocks
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let full_text_cap: usize = doc.blocks.iter().map(|b| b.text.len() + 1).sum();
+    let mut full_text = String::with_capacity(full_text_cap);
+    for (i, b) in doc.blocks.iter().enumerate() {
+        if i > 0 {
+            full_text.push('\n');
+        }
+        full_text.push_str(&b.text);
+    }
     if let Some(reason) = rustscrapling_extract::detect_truncated_login_wall(&full_text) {
         return Err(skipped(
             &url,

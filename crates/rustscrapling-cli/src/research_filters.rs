@@ -16,7 +16,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
-use crate::research::canonicalize_url;
+use crate::research::{
+    canonicalize_url, extract_host_slice_fast, host_from_canonical, host_of_url,
+};
 
 const SECS_PER_DAY: i64 = 86_400;
 
@@ -160,29 +162,50 @@ impl ResolvedResearchFilters {
 
     /// Build the effective search query with precision operators (`site:`, `-site:`, `filetype:`).
     pub fn build_provider_query(&self, base_query: &str) -> String {
-        let mut parts: Vec<String> = Vec::new();
         let trimmed = base_query.trim();
+        let est_cap = trimmed.len()
+            + self.sites.len() * 24
+            + self.exclude_sites.len() * 20
+            + self.filetype.as_ref().map_or(0, |f| f.len() + 10);
+        let mut out = String::with_capacity(est_cap);
         if !trimmed.is_empty() {
-            parts.push(trimmed.to_string());
+            out.push_str(trimmed);
         }
         if self.sites.len() == 1 {
-            parts.push(format!("site:{}", self.sites[0]));
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("site:");
+            out.push_str(&self.sites[0]);
         } else if self.sites.len() > 1 {
-            let group = self
-                .sites
-                .iter()
-                .map(|d| format!("site:{d}"))
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            parts.push(format!("({group})"));
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push('(');
+            for (i, d) in self.sites.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" OR ");
+                }
+                out.push_str("site:");
+                out.push_str(d);
+            }
+            out.push(')');
         }
         for d in &self.exclude_sites {
-            parts.push(format!("-site:{d}"));
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("-site:");
+            out.push_str(d);
         }
         if let Some(ft) = &self.filetype {
-            parts.push(format!("filetype:{ft}"));
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("filetype:");
+            out.push_str(ft);
         }
-        parts.join(" ")
+        out
     }
 
     /// Check whether a URL satisfies `--site` and `--exclude-site`.
@@ -190,25 +213,35 @@ impl ResolvedResearchFilters {
         if !self.has_site_filter() {
             return Ok(());
         }
-        let host = Url::parse(raw_url.trim())
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-            .unwrap_or_default();
+        let owned_host;
+        let host: &str = if let Some(fast) = extract_host_slice_fast(raw_url) {
+            fast
+        } else {
+            owned_host = Url::parse(raw_url.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .unwrap_or_default();
+            &owned_host
+        };
         if host.is_empty() {
             return Err("URL has no host".to_string());
         }
-        if !self.sites.is_empty() && !self.sites.iter().any(|d| host_matches_domain(&host, d)) {
+        if !self.sites.is_empty() && !self.sites.iter().any(|d| host_matches_domain(host, d)) {
             return Err(format!(
-                "host '{host}' does not match --site ({})",
+                "host '{}' does not match --site ({})",
+                host.to_ascii_lowercase(),
                 self.sites.join(", ")
             ));
         }
         if let Some(excluded) = self
             .exclude_sites
             .iter()
-            .find(|d| host_matches_domain(&host, d))
+            .find(|d| host_matches_domain(host, d))
         {
-            return Err(format!("host '{host}' matched --exclude-site '{excluded}'"));
+            return Err(format!(
+                "host '{}' matched --exclude-site '{excluded}'",
+                host.to_ascii_lowercase()
+            ));
         }
         Ok(())
     }
@@ -228,41 +261,66 @@ impl ResolvedResearchFilters {
             .split(';')
             .next()
             .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let url_ext = Url::parse(final_url.trim())
-            .ok()
-            .and_then(|u| {
-                u.path_segments()
-                    .and_then(|mut s| s.next_back())
-                    .and_then(|seg| seg.rsplit_once('.'))
-                    .map(|(_, ext)| ext.to_ascii_lowercase())
-            })
-            .unwrap_or_default();
+            .trim();
+        let owned_ext;
+        let url_ext: &str = if let Some(ext) = extract_url_ext_fast(final_url) {
+            ext
+        } else {
+            owned_ext = Url::parse(final_url.trim())
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .and_then(|seg| seg.rsplit_once('.'))
+                        .map(|(_, ext)| ext.to_ascii_lowercase())
+                })
+                .unwrap_or_default();
+            &owned_ext
+        };
 
         let matched = match ft {
-            "pdf" => is_pdf_body || ct == "application/pdf" || url_ext == "pdf",
+            "pdf" => {
+                is_pdf_body
+                    || ct.eq_ignore_ascii_case("application/pdf")
+                    || url_ext.eq_ignore_ascii_case("pdf")
+            }
             "html" | "htm" => {
-                ct == "text/html"
-                    || ct == "application/xhtml+xml"
-                    || matches!(url_ext.as_str(), "html" | "htm")
+                ct.eq_ignore_ascii_case("text/html")
+                    || ct.eq_ignore_ascii_case("application/xhtml+xml")
+                    || url_ext.eq_ignore_ascii_case("html")
+                    || url_ext.eq_ignore_ascii_case("htm")
             }
-            "json" => ct.contains("json") || url_ext == "json",
-            "xml" => ct.contains("xml") || url_ext == "xml",
-            "txt" | "text" => ct == "text/plain" || url_ext == "txt",
+            "json" => contains_ascii_ci(ct, "json") || url_ext.eq_ignore_ascii_case("json"),
+            "xml" => contains_ascii_ci(ct, "xml") || url_ext.eq_ignore_ascii_case("xml"),
+            "txt" | "text" => {
+                ct.eq_ignore_ascii_case("text/plain") || url_ext.eq_ignore_ascii_case("txt")
+            }
             "md" | "markdown" => {
-                ct.contains("markdown") || matches!(url_ext.as_str(), "md" | "markdown")
+                contains_ascii_ci(ct, "markdown")
+                    || url_ext.eq_ignore_ascii_case("md")
+                    || url_ext.eq_ignore_ascii_case("markdown")
             }
-            "csv" => ct == "text/csv" || url_ext == "csv",
-            other => url_ext == other || ct.ends_with(&format!("/{other}")),
+            "csv" => ct.eq_ignore_ascii_case("text/csv") || url_ext.eq_ignore_ascii_case("csv"),
+            other => {
+                url_ext.eq_ignore_ascii_case(other)
+                    || (ct.len() > other.len()
+                        && ct.as_bytes()[ct.len() - other.len() - 1] == b'/'
+                        && ct[ct.len() - other.len()..].eq_ignore_ascii_case(other))
+            }
         };
         if matched {
             Ok(())
         } else {
+            let ct_low = ct.to_ascii_lowercase();
+            let ext_low = url_ext.to_ascii_lowercase();
             Err(format!(
                 "response (content-type='{}', url_ext='{}') does not match --filetype '{ft}'",
-                if ct.is_empty() { "unknown" } else { &ct },
-                if url_ext.is_empty() { "none" } else { &url_ext },
+                if ct_low.is_empty() {
+                    "unknown"
+                } else {
+                    &ct_low
+                },
+                if ext_low.is_empty() { "none" } else { &ext_low },
             ))
         }
     }
@@ -345,15 +403,16 @@ pub fn select_multilang_urls(
 
     struct LangQueue {
         lang: String,
-        primary: VecDeque<String>,
-        overflow: VecDeque<String>,
+        primary: VecDeque<(String, String)>,
+        overflow: VecDeque<(String, String)>,
     }
 
     let mut queues: Vec<LangQueue> = Vec::with_capacity(buckets.len());
     for (lang, urls) in buckets {
-        let mut lang_seen = HashSet::new();
-        let mut host_counts: HashMap<String, usize> = HashMap::new();
-        let mut primary = VecDeque::new();
+        let cap = urls.len().min(limit.saturating_mul(2)).max(16);
+        let mut lang_seen = HashSet::with_capacity(cap);
+        let mut host_counts: HashMap<String, usize> = HashMap::with_capacity(limit.clamp(16, 256));
+        let mut primary = VecDeque::with_capacity(limit.min(urls.len()));
         let mut overflow = VecDeque::new();
         for u in urls {
             let trimmed = u.trim();
@@ -361,19 +420,43 @@ pub fn select_multilang_urls(
                 continue;
             }
             let canon = canonicalize_url(trimmed);
-            if !lang_seen.insert(canon) {
+            if lang_seen.contains(&canon) {
                 continue;
             }
-            let host = Url::parse(trimmed)
-                .ok()
-                .and_then(|p| p.host_str().map(|h| h.to_ascii_lowercase()))
-                .unwrap_or_default();
-            let count = host_counts.entry(host).or_insert(0);
-            if max_per_host == 0 || *count < max_per_host {
-                *count += 1;
-                primary.push_back(trimmed.to_string());
+            let owned_host;
+            let host_ref: &str = match host_from_canonical(&canon) {
+                Some(h) => h,
+                None => {
+                    owned_host = host_of_url(trimmed);
+                    &owned_host
+                }
+            };
+            let count_ok = if max_per_host == 0 {
+                true
+            } else if let Some(c) = host_counts.get_mut(host_ref) {
+                if *c < max_per_host {
+                    *c += 1;
+                    true
+                } else {
+                    false
+                }
             } else {
-                overflow.push_back(trimmed.to_string());
+                host_counts.insert(host_ref.to_owned(), 1);
+                true
+            };
+            let url_owned = if trimmed.len() == u.len() {
+                u
+            } else {
+                trimmed.to_string()
+            };
+            lang_seen.insert(canon.clone());
+            if count_ok {
+                primary.push_back((url_owned, canon));
+                if primary.len() >= limit {
+                    break;
+                }
+            } else if overflow.len() < limit.saturating_sub(primary.len()) {
+                overflow.push_back((url_owned, canon));
             }
         }
         queues.push(LangQueue {
@@ -383,8 +466,8 @@ pub fn select_multilang_urls(
         });
     }
 
-    let mut global_seen = HashSet::new();
-    let mut selected: Vec<(String, Option<String>)> = Vec::new();
+    let mut global_seen = HashSet::with_capacity(limit);
+    let mut selected: Vec<(String, Option<String>)> = Vec::with_capacity(limit);
 
     // Pass 1: round-robin across each language's domain-diverse primary queue.
     loop {
@@ -396,8 +479,8 @@ pub fn select_multilang_urls(
             if selected.len() >= limit {
                 break;
             }
-            while let Some(u) = q.primary.pop_front() {
-                if global_seen.insert(canonicalize_url(&u)) {
+            while let Some((u, canon)) = q.primary.pop_front() {
+                if global_seen.insert(canon) {
                     selected.push((u, Some(q.lang.clone())));
                     progressed = true;
                     break;
@@ -419,8 +502,8 @@ pub fn select_multilang_urls(
             if selected.len() >= limit {
                 break;
             }
-            while let Some(u) = q.overflow.pop_front() {
-                if global_seen.insert(canonicalize_url(&u)) {
+            while let Some((u, canon)) = q.overflow.pop_front() {
+                if global_seen.insert(canon) {
                     selected.push((u, Some(q.lang.clone())));
                     progressed = true;
                     break;
@@ -553,11 +636,76 @@ fn normalize_domains(raw: &[String]) -> Vec<String> {
     out
 }
 
+#[inline]
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-    host == domain
-        || (host.len() > domain.len()
-            && host.ends_with(domain)
-            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+    if host.len() == domain.len() {
+        host.eq_ignore_ascii_case(domain)
+    } else if host.len() > domain.len() {
+        let split = host.len() - domain.len();
+        host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(domain)
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast zero-allocation URL file extension extractor for clean HTTP(S) URLs.
+/// Returns `Some("")` when the URL is valid HTTP(S) with no extension, or `None` to fall back to `Url::parse`.
+#[inline]
+fn extract_url_ext_fast(raw_url: &str) -> Option<&str> {
+    let trimmed = raw_url.trim();
+    let bytes = trimmed.as_bytes();
+    let after_scheme = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let path_start = match after_scheme
+        .as_bytes()
+        .iter()
+        .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+    {
+        Some(pos) if after_scheme.as_bytes()[pos] == b'/' => pos,
+        _ => return Some(""),
+    };
+    let rest = &after_scheme[path_start..];
+    let path_end = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| b == b'?' || b == b'#')
+        .unwrap_or(rest.len());
+    let path = &rest[..path_end];
+    if path.as_bytes().contains(&b'\\') {
+        return None;
+    }
+    let last_seg = path.rsplit('/').next().unwrap_or("");
+    match last_seg.rsplit_once('.') {
+        Some((_, ext)) => Some(ext),
+        None => Some(""),
+    }
 }
 
 fn infer_time_range(after_epoch: i64, now_epoch: i64) -> Option<&'static str> {
@@ -767,15 +915,23 @@ fn parse_http_date(s: &str) -> Option<i64> {
     // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
     // RFC 850:     "Sunday, 06-Nov-94 08:49:37 GMT"
     // asctime:     "Sun Nov  6 08:49:37 1994"
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() == 6 && tokens[0].ends_with(',') {
+    let mut tokens = [""; 7];
+    let mut count = 0usize;
+    for tok in trimmed.split_whitespace() {
+        if count >= 7 {
+            return None;
+        }
+        tokens[count] = tok;
+        count += 1;
+    }
+    if count == 6 && tokens[0].ends_with(',') {
         let day: u32 = tokens[1].parse().ok()?;
         let month = parse_month_abbr(tokens[2])?;
         let year: i64 = tokens[3].parse().ok()?;
         let (h, m, sec) = parse_hms(tokens[4])?;
         return civil_to_epoch(year, month, day, h, m, sec);
     }
-    if tokens.len() == 4 && tokens[0].ends_with(',') && tokens[1].contains('-') {
+    if count == 4 && tokens[0].ends_with(',') && tokens[1].contains('-') {
         let mut parts = tokens[1].split('-');
         let day: u32 = parts.next()?.parse().ok()?;
         let month = parse_month_abbr(parts.next()?)?;
@@ -792,7 +948,7 @@ fn parse_http_date(s: &str) -> Option<i64> {
         let (h, m, sec) = parse_hms(tokens[2])?;
         return civil_to_epoch(year, month, day, h, m, sec);
     }
-    if tokens.len() == 5 {
+    if count == 5 {
         let month = parse_month_abbr(tokens[1])?;
         let day: u32 = tokens[2].parse().ok()?;
         let (h, m, sec) = parse_hms(tokens[3])?;
@@ -813,21 +969,37 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
     Some((h, m, sec))
 }
 
+#[inline]
 fn parse_month_abbr(s: &str) -> Option<u32> {
-    match s.to_ascii_lowercase().as_str() {
-        "jan" | "january" => Some(1),
-        "feb" | "february" => Some(2),
-        "mar" | "march" => Some(3),
-        "apr" | "april" => Some(4),
-        "may" => Some(5),
-        "jun" | "june" => Some(6),
-        "jul" | "july" => Some(7),
-        "aug" | "august" => Some(8),
-        "sep" | "sept" | "september" => Some(9),
-        "oct" | "october" => Some(10),
-        "nov" | "november" => Some(11),
-        "dec" | "december" => Some(12),
-        _ => None,
+    if s.eq_ignore_ascii_case("jan") || s.eq_ignore_ascii_case("january") {
+        Some(1)
+    } else if s.eq_ignore_ascii_case("feb") || s.eq_ignore_ascii_case("february") {
+        Some(2)
+    } else if s.eq_ignore_ascii_case("mar") || s.eq_ignore_ascii_case("march") {
+        Some(3)
+    } else if s.eq_ignore_ascii_case("apr") || s.eq_ignore_ascii_case("april") {
+        Some(4)
+    } else if s.eq_ignore_ascii_case("may") {
+        Some(5)
+    } else if s.eq_ignore_ascii_case("jun") || s.eq_ignore_ascii_case("june") {
+        Some(6)
+    } else if s.eq_ignore_ascii_case("jul") || s.eq_ignore_ascii_case("july") {
+        Some(7)
+    } else if s.eq_ignore_ascii_case("aug") || s.eq_ignore_ascii_case("august") {
+        Some(8)
+    } else if s.eq_ignore_ascii_case("sep")
+        || s.eq_ignore_ascii_case("sept")
+        || s.eq_ignore_ascii_case("september")
+    {
+        Some(9)
+    } else if s.eq_ignore_ascii_case("oct") || s.eq_ignore_ascii_case("october") {
+        Some(10)
+    } else if s.eq_ignore_ascii_case("nov") || s.eq_ignore_ascii_case("november") {
+        Some(11)
+    } else if s.eq_ignore_ascii_case("dec") || s.eq_ignore_ascii_case("december") {
+        Some(12)
+    } else {
+        None
     }
 }
 
