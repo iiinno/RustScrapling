@@ -8,9 +8,12 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustscrapling_http::HttpClient;
 use serde_json::{json, Value};
+use tokio::task::JoinSet;
 
 use super::http_and_nitter::{build_http_client, fetch_checked, load_nitter_cache};
 use super::yahoo_realtime::DEFAULT_YAHOO_REALTIME_BASE;
@@ -471,27 +474,13 @@ fn normalize_nitter_list(raw: Vec<String>) -> Vec<String> {
     out
 }
 
-async fn probe_single_url(
+async fn probe_single_url_with_client(
+    client: Arc<HttpClient>,
     probe_url: String,
     accept: &'static str,
-    timeout: Duration,
-    direct: bool,
+    max_bytes: usize,
 ) -> XBackendProbeResult {
     let started = Instant::now();
-    let max_bytes = MAX_X_PROBE_BODY_BYTES.min(DEFAULT_MAX_BODY_BYTES);
-    let client = match build_http_client(timeout, direct, max_bytes) {
-        Ok(c) => c,
-        Err(err) => {
-            return XBackendProbeResult {
-                reachable: false,
-                http_status: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                error_kind: Some("transport".to_owned()),
-                error: Some(err),
-            };
-        }
-    };
-
     match fetch_checked(&client, &probe_url, accept, max_bytes).await {
         Ok((resp, _body)) => XBackendProbeResult {
             reachable: true,
@@ -510,16 +499,38 @@ async fn probe_single_url(
     }
 }
 
-/// Concurrently probe all configured X backends and Nitter instances and populate
-/// live reachability, HTTP status, and latency on the report.
+/// Concurrently probe all configured X backends and Nitter instances using a
+/// single shared HTTP client and `JoinSet`, populating live reachability, HTTP
+/// status, and latency on the report in deterministic index order.
 pub async fn probe_x_backends_health(
     mut report: XBackendsHealthReport,
     timeout: Duration,
     direct: bool,
 ) -> XBackendsHealthReport {
     let effective_timeout = timeout.max(Duration::from_secs(1));
+    let max_bytes = MAX_X_PROBE_BODY_BYTES.min(DEFAULT_MAX_BODY_BYTES);
+    let client = match build_http_client(effective_timeout, direct, max_bytes) {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            let init_fail = XBackendProbeResult {
+                reachable: false,
+                http_status: None,
+                latency_ms: 0,
+                error_kind: Some("transport".to_owned()),
+                error: Some(err),
+            };
+            for entry in &mut report.backends {
+                entry.probe = Some(init_fail.clone());
+            }
+            for inst in &mut report.nitter_instances {
+                inst.probe = Some(init_fail.clone());
+            }
+            report.probed = true;
+            return report;
+        }
+    };
 
-    let mut backend_handles = Vec::with_capacity(report.backends.len());
+    let mut join_set: JoinSet<(bool, usize, XBackendProbeResult)> = JoinSet::new();
     for (idx, backend) in report.backends.iter().enumerate() {
         let url = backend.probe_url.clone();
         let accept = if backend.id == "yahoo_realtime" {
@@ -527,37 +538,35 @@ pub async fn probe_x_backends_health(
         } else {
             "application/json,text/html;q=0.9,*/*;q=0.8"
         };
-        backend_handles.push(tokio::spawn(async move {
-            let res = probe_single_url(url, accept, effective_timeout, direct).await;
-            (idx, res)
-        }));
+        let c = Arc::clone(&client);
+        join_set.spawn(async move {
+            let res = probe_single_url_with_client(c, url, accept, max_bytes).await;
+            (true, idx, res)
+        });
     }
 
-    let mut nitter_handles = Vec::with_capacity(report.nitter_instances.len());
     for (idx, inst) in report.nitter_instances.iter().enumerate() {
         let url = inst.probe_url.clone();
-        nitter_handles.push(tokio::spawn(async move {
-            let res = probe_single_url(
+        let c = Arc::clone(&client);
+        join_set.spawn(async move {
+            let res = probe_single_url_with_client(
+                c,
                 url,
                 "text/html,application/xhtml+xml,*/*;q=0.8",
-                effective_timeout,
-                direct,
+                max_bytes,
             )
             .await;
-            (idx, res)
-        }));
+            (false, idx, res)
+        });
     }
 
-    for handle in backend_handles {
-        if let Ok((idx, probe)) = handle.await {
-            if let Some(entry) = report.backends.get_mut(idx) {
-                entry.probe = Some(probe);
-            }
-        }
-    }
-    for handle in nitter_handles {
-        if let Ok((idx, probe)) = handle.await {
-            if let Some(inst) = report.nitter_instances.get_mut(idx) {
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((is_primary, idx, probe)) = joined {
+            if is_primary {
+                if let Some(entry) = report.backends.get_mut(idx) {
+                    entry.probe = Some(probe);
+                }
+            } else if let Some(inst) = report.nitter_instances.get_mut(idx) {
                 inst.probe = Some(probe);
             }
         }
