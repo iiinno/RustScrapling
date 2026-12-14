@@ -101,17 +101,19 @@ impl FallbackNote {
     }
 
     fn render(&self, base: Option<&str>) -> String {
-        let mut value = match base {
-            Some(base) if !base.is_empty() => base.to_owned(),
-            _ => "CDP".to_owned(),
+        use std::fmt::Write as _;
+        let base_str = match base {
+            Some(base) if !base.is_empty() => base,
+            _ => "CDP",
         };
+        let mut value = String::with_capacity(base_str.len() + self.browser.len() + 48);
+        value.push_str(base_str);
         value.push_str("; fallback=");
         value.push_str(&self.browser);
         value.push_str("; reason=");
         value.push_str(self.reason.label());
         if let Some(status) = self.primary_status {
-            value.push_str("; status=");
-            value.push_str(&status.to_string());
+            let _ = write!(value, "; status={status}");
         }
         value
     }
@@ -154,11 +156,17 @@ pub fn ladder_page_improves(fallback: (u16, &[u8]), primary: (u16, &[u8])) -> bo
     if post_render_failed(fallback.0, fallback.1) {
         return false;
     }
-    usable_page(fallback.0, fallback.1)
-        || (blocked_page(primary.0, primary.1) && !blocked_page(fallback.0, fallback.1))
+    let fallback_blocked = blocked_page(fallback.0, fallback.1);
+    if !fallback_blocked
+        && crate::escalate::visible_text_len_bounded(fallback.1, MIN_USEFUL_TEXT)
+            .is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
+    {
+        return true;
+    }
+    (blocked_page(primary.0, primary.1) && !fallback_blocked)
         || (post_render_failed(primary.0, primary.1)
             && (200..300).contains(&fallback.0)
-            && !blocked_page(fallback.0, fallback.1))
+            && !fallback_blocked)
         || visible_text_len(fallback.1).unwrap_or_default()
             > visible_text_len(primary.1).unwrap_or_default()
 }
@@ -214,14 +222,16 @@ impl BrowserLadder {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
-        hosts.retain(|_, (_, seen)| now.duration_since(*seen) < WAF_HOST_TTL);
         if hosts.len() >= MAX_WAF_HOSTS && !hosts.contains_key(&host) {
-            if let Some(oldest) = hosts
-                .iter()
-                .min_by_key(|(_, (_, seen))| *seen)
-                .map(|(host, _)| host.clone())
-            {
-                hosts.remove(&oldest);
+            hosts.retain(|_, (_, seen)| now.duration_since(*seen) < WAF_HOST_TTL);
+            if hosts.len() >= MAX_WAF_HOSTS {
+                if let Some(oldest) = hosts
+                    .iter()
+                    .min_by_key(|(_, (_, seen))| *seen)
+                    .map(|(host, _)| host.clone())
+                {
+                    hosts.remove(&oldest);
+                }
             }
         }
         hosts.insert(host, (vendor, now));
@@ -490,20 +500,9 @@ fn ladder_defect(response: &FetchResponse) -> Option<(FallbackReason, Option<Waf
     None
 }
 
-/// A page a caller can work with: not a refusal, not a post-render failure,
-/// and not a JavaScript shell.
-fn usable_page(status: u16, body: &[u8]) -> bool {
-    !blocked_page(status, body)
-        && !post_render_failed(status, body)
-        && visible_text_len(body).is_none_or(|visible| visible >= MIN_USEFUL_TEXT)
-}
-
 /// A refusal: a 403/429 status, a challenge document, or a recognized WAF block.
 pub(crate) fn blocked_page(status: u16, body: &[u8]) -> bool {
-    status == 403
-        || status == 429
-        || is_challenge(body)
-        || classify_waf(status, &[], body).is_some()
+    status == 403 || status == 429 || classify_waf(status, &[], body).is_some()
 }
 
 /// A primary failure worth the second engine: an engine that cannot start, a

@@ -226,22 +226,29 @@ pub(crate) fn content_text_len(body: &[u8]) -> Option<usize> {
 }
 
 pub(crate) fn visible_text_len(body: &[u8]) -> Option<usize> {
+    visible_text_len_bounded(body, usize::MAX)
+}
+
+pub(crate) fn visible_text_len_bounded(body: &[u8], stop_at: usize) -> Option<usize> {
     // Markup is recognised from the head, but the text is counted over the
     // whole document: news and app pages carry more than 64 KiB of inline CSS,
     // JSON and scripts before the first paragraph, and counting only the head
     // called those pages thin and sent them to the browser.
-    let head = String::from_utf8_lossy(&body[..body.len().min(65_536)]).to_ascii_lowercase();
-    let head = head.as_bytes();
+    let head = &body[..body.len().min(65_536)];
     // Partial documents often omit <html> and <!doctype>, so any tag pair is
     // enough evidence that this is markup rather than JSON or an image.
-    let markup = head.windows(5).any(|w| w == b"<html")
-        || head.windows(9).any(|w| w == b"<!doctype")
-        || head.windows(5).any(|w| w == b"<body")
-        || (head.windows(4).any(|w| w == b"<div") && head.windows(5).any(|w| w == b"</div"));
+    let markup = crate::util::contains_ascii_ci(head, b"<html")
+        || crate::util::contains_ascii_ci(head, b"<!doctype")
+        || crate::util::contains_ascii_ci(head, b"<body")
+        || (crate::util::contains_ascii_ci(head, b"<div")
+            && crate::util::contains_ascii_ci(head, b"</div"));
     if !markup {
         return None;
     }
-    let source = String::from_utf8_lossy(body);
+    let source = match std::str::from_utf8(body) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(body),
+    };
     let bytes = source.as_bytes();
     const SCRIPT: &[u8] = b"<script";
     const SCRIPT_END: &[u8] = b"</script";
@@ -252,56 +259,103 @@ pub(crate) fn visible_text_len(body: &[u8]) -> Option<usize> {
     let mut index = 0;
     let mut text_start = 0;
     while index < bytes.len() {
-        let rest = &bytes[index..];
-        let starts_ci = |needle: &[u8]| {
-            rest.len() >= needle.len() && rest[..needle.len()].eq_ignore_ascii_case(needle)
+        if skipping == 2 || skipping == 3 {
+            // Inside <script> or <style>: jump directly to next '<'
+            let Some(rel) = bytes[index..].iter().position(|&b| b == b'<') else {
+                break;
+            };
+            index += rel;
+            let rest = &bytes[index..];
+            if crate::util::starts_with_ascii_ci(rest, SCRIPT_END) {
+                skipping = 0;
+                index += SCRIPT_END.len();
+                text_start = index;
+                continue;
+            }
+            if crate::util::starts_with_ascii_ci(rest, STYLE_END) {
+                skipping = 0;
+                index += STYLE_END.len();
+                text_start = index;
+                continue;
+            }
+            if crate::util::starts_with_ascii_ci(rest, SCRIPT) {
+                skipping = 2;
+                index += SCRIPT.len();
+                text_start = index;
+                continue;
+            }
+            if crate::util::starts_with_ascii_ci(rest, STYLE) {
+                skipping = 3;
+                index += STYLE.len();
+                text_start = index;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if skipping == 1 {
+            // Inside an open tag: jump directly to next '>'
+            let Some(rel) = bytes[index..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            index += rel + 1;
+            skipping = 0;
+            text_start = index;
+            continue;
+        }
+        // skipping == 0: jump directly to next '<' or '>'
+        let Some(rel) = bytes[index..].iter().position(|&b| b == b'<' || b == b'>') else {
+            break;
         };
-        if starts_ci(SCRIPT) {
-            if skipping == 0 && text_start < index {
+        index += rel;
+        let byte = bytes[index];
+        if byte == b'>' {
+            text_start = index + 1;
+            index += 1;
+            continue;
+        }
+        let rest = &bytes[index..];
+        if crate::util::starts_with_ascii_ci(rest, SCRIPT) {
+            if text_start < index {
                 count += content::meaningful_char_count(&source[text_start..index]);
+                if count >= stop_at {
+                    return Some(count);
+                }
             }
             skipping = 2;
             index += SCRIPT.len();
             text_start = index;
             continue;
         }
-        if starts_ci(SCRIPT_END) {
-            skipping = 0;
+        if crate::util::starts_with_ascii_ci(rest, SCRIPT_END) {
             index += SCRIPT_END.len();
             text_start = index;
             continue;
         }
-        if starts_ci(STYLE) {
-            if skipping == 0 && text_start < index {
+        if crate::util::starts_with_ascii_ci(rest, STYLE) {
+            if text_start < index {
                 count += content::meaningful_char_count(&source[text_start..index]);
+                if count >= stop_at {
+                    return Some(count);
+                }
             }
             skipping = 3;
             index += STYLE.len();
             text_start = index;
             continue;
         }
-        if starts_ci(STYLE_END) {
-            skipping = 0;
+        if crate::util::starts_with_ascii_ci(rest, STYLE_END) {
             index += STYLE_END.len();
             text_start = index;
             continue;
         }
-        let byte = bytes[index];
-        // Inside <script> or <style>, a '<' is code, not a tag opener; letting it
-        // reset the state leaked the whole script body into the visible count.
-        if skipping == 2 || skipping == 3 {
-            index += 1;
-            continue;
-        }
-        if byte == b'<' {
-            if skipping == 0 && text_start < index {
-                count += content::meaningful_char_count(&source[text_start..index]);
+        if text_start < index {
+            count += content::meaningful_char_count(&source[text_start..index]);
+            if count >= stop_at {
+                return Some(count);
             }
-            skipping = 1;
-        } else if byte == b'>' {
-            skipping = 0;
-            text_start = index + 1;
         }
+        skipping = 1;
         index += 1;
     }
     if skipping == 0 && text_start < bytes.len() {
@@ -314,37 +368,51 @@ pub(crate) fn visible_text_len(body: &[u8]) -> Option<usize> {
 /// (Cloudflare challenge, Turnstile, CAPTCHA/bot interstitial). Ordinary 200
 /// pages and plain non-challenge 403/404 refusals return `false`.
 pub fn challenge_detected(headers: &[(String, String)], body: &[u8]) -> bool {
-    if cloudflare_challenge(headers, body) || is_challenge(body) {
+    if headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("cf-mitigated") && value.trim().eq_ignore_ascii_case("challenge")
+    }) || is_challenge(body)
+    {
         return true;
     }
     let prefix = &body[..body.len().min(65_536)];
-    let source = String::from_utf8_lossy(prefix);
-    content::is_interstitial(&source)
+    match std::str::from_utf8(prefix) {
+        Ok(source) => content::is_interstitial(source),
+        Err(_) => {
+            let source = String::from_utf8_lossy(prefix);
+            content::is_interstitial(&source)
+        }
+    }
 }
 
-pub(crate) fn is_challenge(body: &[u8]) -> bool {
-    if crate::waf::is_rich_content_html(body) {
-        return false;
-    }
-    let prefix = &body[..body.len().min(16384)];
-    let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+/// Fast zero-allocation check for Cloudflare / Turnstile challenge markers in
+/// the first 16 KiB of `body` (without checking `is_rich_content_html`).
+pub(crate) fn has_challenge_markers(body: &[u8]) -> bool {
+    let page = &body[..body.len().min(16384)];
     // `/cdn-cgi/challenge-platform/` and `cf-chl-` appear in ordinary pages of
     // Cloudflare-protected sites (Bot Fight Mode's jsd/main.js, an embedded
     // Turnstile form). Only the interstitial's own markers are evidence; the
     // status-based 403/429 check in `blocked()` still covers real refusals.
-    (page.contains("<title>just a moment") && page.contains("cloudflare"))
-        || (page.contains("<title>attention required") && page.contains("cloudflare"))
-        || page.contains("checking your browser before accessing")
-        || page.contains("_cf_chl_opt")
-        || (page.contains("cf-turnstile")
-            && (page.contains("just a moment")
-                || page.contains("verify you are human")
-                || page.contains("checking if the site connection is secure")))
-        || [
-            "ctype: 'non-interactive'",
-            "ctype: 'managed'",
-            "ctype: 'interactive'",
-        ]
-        .iter()
-        .any(|needle| page.contains(needle))
+    (crate::util::contains_ascii_ci(page, b"<title>just a moment")
+        && crate::util::contains_ascii_ci(page, b"cloudflare"))
+        || (crate::util::contains_ascii_ci(page, b"<title>attention required")
+            && crate::util::contains_ascii_ci(page, b"cloudflare"))
+        || crate::util::contains_ascii_ci(page, b"checking your browser before accessing")
+        || crate::util::contains_ascii_ci(page, b"_cf_chl_opt")
+        || (crate::util::contains_ascii_ci(page, b"cf-turnstile")
+            && (crate::util::contains_ascii_ci(page, b"just a moment")
+                || crate::util::contains_ascii_ci(page, b"verify you are human")
+                || crate::util::contains_ascii_ci(
+                    page,
+                    b"checking if the site connection is secure",
+                )))
+        || crate::util::contains_ascii_ci(page, b"ctype: 'non-interactive'")
+        || crate::util::contains_ascii_ci(page, b"ctype: 'managed'")
+        || crate::util::contains_ascii_ci(page, b"ctype: 'interactive'")
+}
+
+pub(crate) fn is_challenge(body: &[u8]) -> bool {
+    if !has_challenge_markers(body) {
+        return false;
+    }
+    !crate::waf::is_rich_content_html(body)
 }
