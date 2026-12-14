@@ -26,8 +26,8 @@
 //!   an impersonation profile is selected.
 
 use crate::{
-    ErrorKind, HttpClient, HttpError, HttpOptions, HttpRequest, HttpResponse, Protocol,
-    ProxyRotator,
+    CoherentFingerprintProfile, ErrorKind, HttpClient, HttpError, HttpOptions, HttpRequest,
+    HttpResponse, Protocol, ProxyRotator, SessionHandoffJar,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -460,6 +460,16 @@ impl FetcherConfig {
         config
     }
 
+    /// Deterministically derive the [`CoherentFingerprintProfile`] matching
+    /// this config's `impersonate` profile, or `Ok(None)` when impersonation is
+    /// disabled.
+    pub fn coherent_profile(&self) -> Result<Option<CoherentFingerprintProfile>, HttpError> {
+        self.impersonate
+            .as_deref()
+            .map(CoherentFingerprintProfile::from_impersonate)
+            .transpose()
+    }
+
     /// `_headers_job`: session headers merged with request headers (the request
     /// wins case-insensitively), plus the Google referer when stealth is on.
     pub fn headers_for(
@@ -692,6 +702,28 @@ impl FetcherSession {
 
     pub fn config(&self) -> &FetcherConfig {
         &self.config
+    }
+
+    /// Underlying [`HttpClient`] used by this session.
+    pub fn client(&self) -> &HttpClient {
+        &self.client
+    }
+
+    /// Attach a shared [`SessionHandoffJar`] so browser-cleared origins replay
+    /// their cookies and coherent Chrome fingerprint headers on this session.
+    pub fn with_handoff_jar(mut self, jar: SessionHandoffJar) -> Self {
+        self.client = self.client.with_handoff_jar(jar);
+        self
+    }
+
+    /// Return the attached [`SessionHandoffJar`], if any.
+    pub fn handoff_jar(&self) -> Option<&SessionHandoffJar> {
+        self.client.handoff_jar()
+    }
+
+    /// Return the active [`CoherentFingerprintProfile`] for this session.
+    pub fn coherent_profile(&self) -> Option<CoherentFingerprintProfile> {
+        self.client.coherent_profile()
     }
 
     pub async fn get(&self, url: &str, args: RequestArgs) -> Result<HttpResponse, HttpError> {

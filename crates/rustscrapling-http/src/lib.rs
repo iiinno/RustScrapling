@@ -33,8 +33,10 @@ pub mod fetcher;
 pub mod proxy_rotation;
 
 pub use coherence::{
-    infer_ua_mobile, infer_ua_platform, parse_ua_token_major, validate_header_coherence,
-    validate_request_coherence, HeaderCoherenceIssue, HeaderCoherenceReport,
+    check_header_coherence_zero_alloc, infer_ua_mobile, infer_ua_platform, parse_ua_token_major,
+    validate_header_coherence, validate_request_coherence, BrowserFamily, CoherenceMismatch,
+    CoherentFingerprintProfile, HandoffCookie, HeaderCoherenceIssue, HeaderCoherenceReport,
+    PlatformMetadata, SessionHandoffJar,
 };
 pub(crate) use decode::header_value_to_string;
 pub use decode::{
@@ -553,6 +555,10 @@ pub struct HttpClient {
     /// When true, leave HTTP 429/503 retries to the caller (`rustscrapling-fetch`)
     /// so it can honor `Retry-After`, WAF classification, and AIMD backoff.
     suppress_rate_limit_retries: bool,
+    /// Optional explicit TLS ↔ Chrome coherent fingerprint profile bound to this client.
+    coherent_profile: Option<CoherentFingerprintProfile>,
+    /// Optional bounded browser-to-HTTP session handoff jar shared across clones.
+    handoff_jar: Option<SessionHandoffJar>,
 }
 
 /// The production resolver, used when neither a DoH endpoint nor a test
@@ -752,7 +758,98 @@ impl HttpClient {
             resolver,
             trace,
             suppress_rate_limit_retries: false,
+            coherent_profile: None,
+            handoff_jar: None,
         })
+    }
+
+    /// Return the active [`CoherentFingerprintProfile`] for this client: either
+    /// the explicitly bound profile (via [`Self::with_coherent_profile`]) or
+    /// the profile deterministically derived from `options.impersonate`.
+    pub fn coherent_profile(&self) -> Option<CoherentFingerprintProfile> {
+        if let Some(ref profile) = self.coherent_profile {
+            return Some(profile.clone());
+        }
+        self.options
+            .impersonate
+            .as_deref()
+            .and_then(|name| CoherentFingerprintProfile::from_impersonate(name).ok())
+    }
+
+    /// Build a sibling client whose TLS/HTTP2 impersonation profile and
+    /// coherent header identity are locked to `profile`.
+    pub fn with_coherent_profile(
+        &self,
+        profile: CoherentFingerprintProfile,
+    ) -> Result<Self, HttpError> {
+        let mut options = self.options.clone();
+        options.impersonate = Some(profile.impersonate_profile.clone());
+        let mut client = Self::new(options)?;
+        client.suppress_rate_limit_retries = self.suppress_rate_limit_retries;
+        client.coherent_profile = Some(profile);
+        client.handoff_jar = self.handoff_jar.clone();
+        Ok(client)
+    }
+
+    /// Clone this client (reusing its connection pools) with a shared
+    /// [`SessionHandoffJar`] attached so pages 2..N on browser-cleared origins
+    /// automatically replay browser-earned cookies and coherent headers.
+    pub fn with_handoff_jar(&self, jar: SessionHandoffJar) -> Self {
+        let mut cloned = self.clone();
+        cloned.handoff_jar = Some(jar);
+        cloned
+    }
+
+    /// Return the attached [`SessionHandoffJar`], if any.
+    pub fn handoff_jar(&self) -> Option<&SessionHandoffJar> {
+        self.handoff_jar.as_ref()
+    }
+
+    /// Zero-allocation pre-flight check verifying that `request` headers are
+    /// coherent with this client's TLS impersonation profile.
+    pub fn validate_coherence(&self, request: &HttpRequest) -> Result<(), CoherenceMismatch> {
+        if let Some(profile) = self.coherent_profile() {
+            profile.check_request_zero_alloc(request)
+        } else {
+            check_header_coherence_zero_alloc(
+                request
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+                None,
+                None,
+            )
+        }
+    }
+
+    /// Explicitly execute `request` with any matching [`SessionHandoffJar`]
+    /// cookies and coherent profile headers applied.
+    pub async fn request_with_handoff(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, HttpError> {
+        self.request(request).await
+    }
+
+    fn prepare_request_for_send(&self, mut request: HttpRequest) -> Result<HttpRequest, HttpError> {
+        let mut handoff_applied = false;
+        if let Some(ref jar) = self.handoff_jar {
+            if let Ok(parsed) = Url::parse(&request.url) {
+                if jar.has_active_session(&parsed) {
+                    handoff_applied = jar.apply_to_request(&mut request)?;
+                }
+            }
+        }
+        if !handoff_applied {
+            if let Some(ref profile) = self.coherent_profile {
+                for (name, value) in profile.to_header_pairs() {
+                    if !request.headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                        request.headers.insert(name.to_owned(), value.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(request)
     }
 
     /// Clone this client with 429/503 status retries suppressed while preserving
@@ -1028,6 +1125,11 @@ impl HttpClient {
     }
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let request = if self.handoff_jar.is_some() || self.coherent_profile.is_some() {
+            self.prepare_request_for_send(request)?
+        } else {
+            request
+        };
         let deadline = tokio::time::Instant::now() + self.options.timeout;
         let response = self.request_inner(&request, false, deadline).await?;
         if self.options.ip_family_failover && matches!(response.status, 403 | 429) {
@@ -1633,11 +1735,7 @@ fn canonical_header_order(profile_key: &str) -> &'static [&'static str] {
     }
 }
 
-fn emulation(
-    profile: &str,
-    headers: bool,
-    protocol: Protocol,
-) -> Result<wreq::Emulation, HttpError> {
+pub(crate) fn resolve_impersonate_profile(profile: &str) -> Result<(String, Profile), HttpError> {
     let trimmed = profile.trim();
     let mut normalized = String::with_capacity(trimmed.len());
     for b in trimmed.bytes() {
@@ -1653,12 +1751,21 @@ fn emulation(
         "opera" => "opera130",
         other => other,
     };
-    let Some(&profile) = profile_map().get(key) else {
+    let Some(&wreq_profile) = profile_map().get(key) else {
         return Err(HttpError::new(
             ErrorKind::InvalidRequest,
             format!("unsupported impersonate profile: {key}"),
         ));
     };
+    Ok((key.to_owned(), wreq_profile))
+}
+
+fn emulation(
+    profile: &str,
+    headers: bool,
+    protocol: Protocol,
+) -> Result<wreq::Emulation, HttpError> {
+    let (key, profile) = resolve_impersonate_profile(profile)?;
 
     let mut emu = Emulation::builder()
         .profile(profile)
@@ -1690,7 +1797,7 @@ fn emulation(
     // browser headers are enabled (only headers present on a request are sent).
     if headers && emu.orig_headers.is_empty() {
         let mut order = OrigHeaderMap::new();
-        for name in canonical_header_order(key) {
+        for name in canonical_header_order(&key) {
             order.insert(*name);
         }
         emu.orig_headers = order;
