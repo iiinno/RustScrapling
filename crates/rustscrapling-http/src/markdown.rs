@@ -32,23 +32,16 @@ impl NativeMarkdownSource {
     }
 }
 
-/// Extract the lowercase media type (before any `;` parameter) from a
-/// `Content-Type` header value.
-fn media_type(content_type: &str) -> String {
-    content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
+/// Extract the trimmed media type (before any `;` parameter) from a
+/// `Content-Type` header value without allocating.
+fn media_type_slice(content_type: &str) -> &str {
+    content_type.split(';').next().unwrap_or_default().trim()
 }
 
 /// Returns `true` when `content_type` declares `text/markdown` or `text/x-markdown`.
 pub fn is_markdown_content_type(content_type: &str) -> bool {
-    matches!(
-        media_type(content_type).as_str(),
-        "text/markdown" | "text/x-markdown"
-    )
+    let mt = media_type_slice(content_type);
+    mt.eq_ignore_ascii_case("text/markdown") || mt.eq_ignore_ascii_case("text/x-markdown")
 }
 
 /// Returns `true` when response headers declare a Markdown `Content-Type`.
@@ -59,17 +52,23 @@ pub fn has_markdown_content_type(headers: &[(String, String)]) -> bool {
         .is_some_and(|(_, v)| is_markdown_content_type(v))
 }
 
+fn llms_txt_source_for_path(path: &str) -> Option<NativeMarkdownSource> {
+    if path.eq_ignore_ascii_case("/llms.txt") {
+        Some(NativeMarkdownSource::LlmsTxt)
+    } else if path.eq_ignore_ascii_case("/llms-full.txt") {
+        Some(NativeMarkdownSource::LlmsFullTxt)
+    } else {
+        None
+    }
+}
+
 /// Recognize an explicit `/llms.txt` or `/llms-full.txt` URL path.
 pub fn llms_txt_source_for_url(url: &str) -> Option<NativeMarkdownSource> {
     let parsed = Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    match parsed.path().to_ascii_lowercase().as_str() {
-        "/llms.txt" => Some(NativeMarkdownSource::LlmsTxt),
-        "/llms-full.txt" => Some(NativeMarkdownSource::LlmsFullTxt),
-        _ => None,
-    }
+    llms_txt_source_for_path(parsed.path())
 }
 
 /// Build ordered `/llms.txt` and `/llms-full.txt` candidate URLs for `target_url`'s origin.
@@ -80,7 +79,7 @@ pub fn llms_txt_candidates(target_url: &str) -> Vec<(NativeMarkdownSource, Strin
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
         return Vec::new();
     }
-    if let Some(explicit) = llms_txt_source_for_url(target_url) {
+    if let Some(explicit) = llms_txt_source_for_path(parsed.path()) {
         return vec![(explicit, target_url.to_owned())];
     }
     let mut base = parsed;
@@ -98,6 +97,22 @@ pub fn llms_txt_candidates(target_url: &str) -> Vec<(NativeMarkdownSource, Strin
     ]
 }
 
+fn starts_with_html_or_xml_prefix(bytes: &[u8]) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"<!doctype",
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<script",
+        b"<?xml",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
 /// Returns `true` when an HTTP response to `/llms.txt` or `/llms-full.txt`
 /// looks like a genuine plain-text/Markdown document rather than an HTML
 /// error/SPA fallback page.
@@ -109,27 +124,43 @@ pub fn is_usable_llms_txt(status: u16, headers: &[(String, String)], body: &[u8]
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
     {
-        let mt = media_type(ct);
-        if !matches!(
-            mt.as_str(),
-            "" | "text/plain" | "text/markdown" | "text/x-markdown"
-        ) {
+        let mt = media_type_slice(ct);
+        if !(mt.is_empty()
+            || mt.eq_ignore_ascii_case("text/plain")
+            || mt.eq_ignore_ascii_case("text/markdown")
+            || mt.eq_ignore_ascii_case("text/x-markdown"))
+        {
             return false;
         }
     }
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
+    let mut slice = body;
+    while let Some(rest) = slice.strip_prefix(b"\xEF\xBB\xBF") {
+        slice = rest;
+    }
+    let start = slice
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(slice.len());
+    let rest = &slice[start..];
+    if rest.is_empty() {
         return false;
     }
-    let prefix: String = trimmed.chars().take(64).collect();
-    let lower = prefix.to_ascii_lowercase();
-    !(lower.starts_with("<!doctype")
-        || lower.starts_with("<html")
-        || lower.starts_with("<head")
-        || lower.starts_with("<body")
-        || lower.starts_with("<script")
-        || lower.starts_with("<?xml"))
+    // Fast path: if the first non-ASCII-whitespace byte is ASCII, we can check
+    // HTML/XML prefixes directly in O(1) without scanning or decoding the body.
+    if rest[0].is_ascii() {
+        return !starts_with_html_or_xml_prefix(rest);
+    }
+    // Fallback for leading non-ASCII bytes (e.g. Unicode whitespace): inspect
+    // only a bounded prefix unless the prefix is entirely whitespace.
+    let head = &rest[..rest.len().min(256)];
+    let text = String::from_utf8_lossy(head);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.is_empty() {
+        return !starts_with_html_or_xml_prefix(trimmed.as_bytes());
+    }
+    let full = String::from_utf8_lossy(rest);
+    let full_trimmed = full.trim_start_matches('\u{feff}').trim();
+    !full_trimmed.is_empty() && !starts_with_html_or_xml_prefix(full_trimmed.as_bytes())
 }
 
 /// Detect whether `response` delivered native Markdown directly from the origin.

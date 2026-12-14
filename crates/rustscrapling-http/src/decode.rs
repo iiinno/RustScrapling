@@ -23,7 +23,7 @@ fn sniff_meta_charset(body: &[u8]) -> Option<&'static Encoding> {
     while i + 8 <= head.len() {
         let rel = head[i..head.len() - 7]
             .iter()
-            .position(|&b| b == b'c' || b == b'C')?;
+            .position(|&b| (b | 0x20) == b'c')?;
         i += rel;
         let boundary_ok = i == 0 || !(head[i - 1].is_ascii_alphanumeric() || head[i - 1] == b'_');
         if boundary_ok && head[i..i + 7].eq_ignore_ascii_case(b"charset") {
@@ -60,6 +60,40 @@ fn sniff_meta_charset(body: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
+/// Statistical charset guesser using `chardetng` with early-stop chunked feeding.
+/// Starts near the first non-UTF-8 byte (when preceded by a large ASCII head)
+/// and stops once enough non-ASCII signal has been accumulated, avoiding a full
+/// 64 KiB bigram scan on typical documents while still scanning up to 64 KiB on
+/// mostly-ASCII pages.
+fn guess_encoding(body: &[u8], valid_up_to: usize, url: &str) -> &'static Encoding {
+    const CHUNK_SIZE: usize = 4096;
+    const MAX_SCAN_BYTES: usize = 64 * 1024;
+    const NON_ASCII_TARGET: usize = 2048;
+
+    let mut detector = chardetng::EncodingDetector::new();
+    let start = if valid_up_to > CHUNK_SIZE {
+        valid_up_to - 512
+    } else {
+        0
+    };
+    let max_end = body.len().min(start + MAX_SCAN_BYTES);
+    let slice = &body[start..max_end];
+    let mut offset = 0;
+    let mut non_ascii_seen = 0usize;
+    while offset < slice.len() {
+        let end = (offset + CHUNK_SIZE).min(slice.len());
+        let chunk = &slice[offset..end];
+        non_ascii_seen += chunk.iter().filter(|&&b| b >= 0x80).count();
+        let reached_eof = start + end == body.len();
+        detector.feed(chunk, reached_eof);
+        if non_ascii_seen >= NON_ASCII_TARGET {
+            break;
+        }
+        offset = end;
+    }
+    detector.guess(tld_hint_bytes(url), true)
+}
+
 fn resolve_explicit_encoding(
     headers: &[(String, String)],
     body: &[u8],
@@ -82,13 +116,10 @@ pub fn decode_body_cow<'a>(
         None => {
             // `Encoding::for_bom` already ran and found no BOM, so we can
             // validate UTF-8 directly without stripping a prefix.
-            if let Ok(utf8) = std::str::from_utf8(body) {
-                return (Cow::Borrowed(utf8), encoding_rs::UTF_8.name());
+            match std::str::from_utf8(body) {
+                Ok(utf8) => return (Cow::Borrowed(utf8), encoding_rs::UTF_8.name()),
+                Err(err) => guess_encoding(body, err.valid_up_to(), url),
             }
-            let mut detector = chardetng::EncodingDetector::new();
-            let sample = &body[..body.len().min(64 * 1024)];
-            detector.feed(sample, sample.len() == body.len());
-            detector.guess(tld_hint_bytes(url), true)
         }
     };
     if encoding == encoding_rs::UTF_8 {
@@ -113,42 +144,45 @@ pub fn decode_body(headers: &[(String, String)], body: &[u8], url: &str) -> (Str
 }
 
 /// Owned-buffer variant of [`decode_body`]: reuses the `Vec<u8>` allocation in
-/// place without copying when the response is valid UTF-8 without a BOM.
+/// place without copying when the response is valid UTF-8 (including with a
+/// leading UTF-8 BOM, which is stripped in place).
 pub fn decode_body_owned(
     headers: &[(String, String)],
-    body: Vec<u8>,
+    mut body: Vec<u8>,
     url: &str,
 ) -> (String, &'static str) {
     let explicit = resolve_explicit_encoding(headers, &body);
-    let can_reuse_utf8 = match explicit {
-        None => true,
-        Some(enc) => enc == encoding_rs::UTF_8 && !body.starts_with(b"\xEF\xBB\xBF"),
-    };
-    if can_reuse_utf8 {
-        match String::from_utf8(body) {
-            Ok(utf8) => return (utf8, encoding_rs::UTF_8.name()),
+    match explicit {
+        None => match String::from_utf8(body) {
+            Ok(utf8) => (utf8, encoding_rs::UTF_8.name()),
             Err(err) => {
+                let valid_up_to = err.utf8_error().valid_up_to();
                 let bytes = err.into_bytes();
-                let encoding = explicit.unwrap_or_else(|| {
-                    let mut detector = chardetng::EncodingDetector::new();
-                    let sample = &bytes[..bytes.len().min(64 * 1024)];
-                    detector.feed(sample, sample.len() == bytes.len());
-                    detector.guess(tld_hint_bytes(url), true)
-                });
+                let encoding = guess_encoding(&bytes, valid_up_to, url);
                 let (text, _, _) = encoding.decode(&bytes);
-                return (text.into_owned(), encoding.name());
+                (text.into_owned(), encoding.name())
+            }
+        },
+        Some(encoding) if encoding == encoding_rs::UTF_8 => {
+            let had_bom = body.starts_with(b"\xEF\xBB\xBF");
+            if had_bom {
+                body.copy_within(3.., 0);
+                body.truncate(body.len() - 3);
+            }
+            match String::from_utf8(body) {
+                Ok(utf8) => (utf8, encoding.name()),
+                Err(err) => {
+                    let bytes = err.into_bytes();
+                    let (text, _) = encoding.decode_without_bom_handling(&bytes);
+                    (text.into_owned(), encoding.name())
+                }
             }
         }
-    }
-    let encoding = explicit.expect("explicit encoding is Some when can_reuse_utf8 is false");
-    if encoding == encoding_rs::UTF_8 {
-        let trimmed = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&body);
-        if let Ok(utf8) = std::str::from_utf8(trimmed) {
-            return (utf8.to_owned(), encoding.name());
+        Some(encoding) => {
+            let (text, _, _) = encoding.decode(&body);
+            (text.into_owned(), encoding.name())
         }
     }
-    let (text, _, _) = encoding.decode(&body);
-    (text.into_owned(), encoding.name())
 }
 
 fn charset_from_headers_ref(headers: &[(String, String)]) -> Option<&str> {

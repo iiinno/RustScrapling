@@ -466,31 +466,7 @@ impl FetcherConfig {
         &self,
         request_headers: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        let mut headers: BTreeMap<String, String> = if request_headers.is_empty() {
-            self.headers.clone()
-        } else {
-            let mut map = BTreeMap::new();
-            for (name, value) in &self.headers {
-                if !request_headers
-                    .keys()
-                    .any(|other| other.eq_ignore_ascii_case(name))
-                {
-                    map.insert(name.clone(), value.clone());
-                }
-            }
-            for (name, value) in request_headers {
-                map.insert(name.clone(), value.clone());
-            }
-            map
-        };
-        if self.stealthy_headers
-            && !headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("referer"))
-        {
-            headers.insert("referer".into(), STEALTH_REFERER.into());
-        }
-        headers
+        headers_for_parts(&self.headers, self.stealthy_headers, request_headers)
     }
 
     /// Map the upstream defaults onto the Rust client.
@@ -743,9 +719,64 @@ impl FetcherSession {
         url: &str,
         args: RequestArgs,
     ) -> Result<HttpResponse, HttpError> {
-        let config = self.config.merged(&args);
-        dispatch(&self.client, method, url, &args, &config).await
+        let stealthy_headers = args
+            .stealthy_headers
+            .unwrap_or(self.config.stealthy_headers);
+        dispatch_parts(
+            &self.client,
+            method,
+            url,
+            &args,
+            &self.config.headers,
+            stealthy_headers,
+        )
+        .await
     }
+}
+
+fn headers_for_parts(
+    session_headers: &BTreeMap<String, String>,
+    stealthy_headers: bool,
+    request_headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut has_referer = false;
+    let mut headers: BTreeMap<String, String> = if request_headers.is_empty() {
+        let map = session_headers.clone();
+        if stealthy_headers {
+            has_referer = map.keys().any(|name| name.eq_ignore_ascii_case("referer"));
+        }
+        map
+    } else if session_headers.is_empty() {
+        let map = request_headers.clone();
+        if stealthy_headers {
+            has_referer = map.keys().any(|name| name.eq_ignore_ascii_case("referer"));
+        }
+        map
+    } else {
+        let mut map = BTreeMap::new();
+        for (name, value) in session_headers {
+            if !request_headers
+                .keys()
+                .any(|other| other.eq_ignore_ascii_case(name))
+            {
+                if stealthy_headers && !has_referer && name.eq_ignore_ascii_case("referer") {
+                    has_referer = true;
+                }
+                map.insert(name.clone(), value.clone());
+            }
+        }
+        for (name, value) in request_headers {
+            if stealthy_headers && !has_referer && name.eq_ignore_ascii_case("referer") {
+                has_referer = true;
+            }
+            map.insert(name.clone(), value.clone());
+        }
+        map
+    };
+    if stealthy_headers && !has_referer {
+        headers.insert("referer".into(), STEALTH_REFERER.into());
+    }
+    headers
 }
 
 async fn dispatch(
@@ -755,8 +786,27 @@ async fn dispatch(
     args: &RequestArgs,
     config: &FetcherConfig,
 ) -> Result<HttpResponse, HttpError> {
+    dispatch_parts(
+        client,
+        method,
+        url,
+        args,
+        &config.headers,
+        config.stealthy_headers,
+    )
+    .await
+}
+
+async fn dispatch_parts(
+    client: &HttpClient,
+    method: &str,
+    url: &str,
+    args: &RequestArgs,
+    session_headers: &BTreeMap<String, String>,
+    stealthy_headers: bool,
+) -> Result<HttpResponse, HttpError> {
     let url = with_params(url, &args.params);
-    let mut headers = config.headers_for(&args.headers);
+    let mut headers = headers_for_parts(session_headers, stealthy_headers, &args.headers);
     if !args.cookies.is_empty()
         && !headers
             .keys()
