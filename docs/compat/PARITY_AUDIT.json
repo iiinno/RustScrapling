@@ -2076,6 +2076,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -2782,6 +2789,13 @@
       "rust_crate_candidate": "rustscrapling-fetch",
       "rust_entrypoint": null,
       "same_name_candidates": [
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "save"
+        },
         {
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
@@ -4929,6 +4943,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -5450,6 +5471,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -5637,6 +5665,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/protocol.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
           "symbol": "get"
         },
         {
@@ -6308,6 +6343,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -6514,6 +6556,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/protocol.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
           "symbol": "get"
         },
         {
@@ -7352,6 +7401,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -7690,6 +7746,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-select/src/public_selector.rs",
+          "symbol": "save"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
           "symbol": "save"
         },
         {
@@ -8358,6 +8421,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -8488,6 +8558,13 @@
           "crate": "rustscrapling-fetch",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-fetch/src/response.rs",
           "symbol": "get"
         },
@@ -8612,6 +8689,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/protocol.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
           "symbol": "get"
         },
         {
@@ -9303,6 +9387,13 @@
           "symbol": "remove"
         },
         {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
+          "symbol": "remove"
+        },
+        {
           "crate": "rustscrapling-mcp",
           "occurrence": 1,
           "qualified_symbol_unknown": true,
@@ -9435,6 +9526,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/protocol.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
           "symbol": "get"
         },
         {
@@ -10935,6 +11033,13 @@
           "occurrence": 1,
           "qualified_symbol_unknown": true,
           "source": "crates/rustscrapling-daemon/src/protocol.rs",
+          "symbol": "get"
+        },
+        {
+          "crate": "rustscrapling-fetch",
+          "occurrence": 1,
+          "qualified_symbol_unknown": true,
+          "source": "crates/rustscrapling-fetch/src/distill.rs",
           "symbol": "get"
         },
         {
