@@ -16,6 +16,17 @@ use serde_json::{json, Value};
 /// reports from different batteries are never conflated.
 pub const BATTERY_VERSION: u32 = 1;
 
+/// Roadmap #380 speed winning threshold: warm p50 strictly under 1,000 ms.
+pub const COMPARE_SPEED_WARM_P50_TARGET_MS: u64 = 1_000;
+/// Minimum overall battery success rate required to claim a speed win without sacrificing quality.
+pub const COMPARE_SPEED_MIN_SUCCESS_PCT: f64 = 80.0;
+/// Minimum local adversarial (`hostile`) battery success rate before leaving `not_yet_winning`.
+pub const COMPARE_ADVERSARIAL_TARGET_PCT: f64 = 80.0;
+/// Minimum JP freshness / discovery category success rate to claim `parity` on `discovery_search`.
+pub const COMPARE_DISCOVERY_TARGET_PCT: f64 = 80.0;
+/// Roadmap #380 compact skill size budget (`rscr skills get --compact` < 1 KB).
+pub const COMPARE_COMPACT_SKILL_MAX_BYTES: usize = 1_024;
+
 // No doc comments on variants: clap would switch `--help` to its long layout,
 // which `scripts/check_docs_cli_schema.py` does not read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -50,6 +61,9 @@ pub struct DoctorArgs {
     /// Optional category filter (comma-separated, e.g. general_web,jp_news).
     #[arg(long)]
     pub category: Option<String>,
+    /// Include the 7-axis Exa/Firecrawl comparison scorecard (Roadmap #380) in --bench reports.
+    #[arg(long)]
+    pub compare: bool,
     /// Optional base URL override for deterministic localhost testing (`<base>/<case_id>`).
     #[arg(long, hide = true)]
     pub battery_url: Option<String>,
@@ -537,6 +551,111 @@ pub struct CategorySummary {
     pub failures: BTreeMap<String, usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareVerdict {
+    Winning,
+    Parity,
+    NotYetWinning,
+}
+
+impl CompareVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Winning => "winning",
+            Self::Parity => "parity",
+            Self::NotYetWinning => "not_yet_winning",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparisonAxis {
+    pub id: &'static str,
+    pub label_ja: &'static str,
+    pub label_en: &'static str,
+    pub baseline: &'static str,
+    pub status: CompareVerdict,
+    pub measured: String,
+    pub threshold: &'static str,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparisonScorecard {
+    pub roadmap_ref: &'static str,
+    pub axes: Vec<ComparisonAxis>,
+}
+
+impl ComparisonScorecard {
+    pub fn count_by_status(&self, verdict: CompareVerdict) -> usize {
+        self.axes.iter().filter(|a| a.status == verdict).count()
+    }
+
+    #[cfg(test)]
+    pub fn axis(&self, id: &str) -> Option<&ComparisonAxis> {
+        self.axes.iter().find(|a| a.id == id)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let axes_json: Vec<Value> = self
+            .axes
+            .iter()
+            .map(|a| {
+                json!({
+                    "id": a.id,
+                    "label_ja": a.label_ja,
+                    "label_en": a.label_en,
+                    "baseline": a.baseline,
+                    "status": a.status.as_str(),
+                    "measured": a.measured,
+                    "threshold": a.threshold,
+                    "notes": a.notes,
+                })
+            })
+            .collect();
+        json!({
+            "roadmap_ref": self.roadmap_ref,
+            "summary": {
+                "total_axes": self.axes.len(),
+                "winning": self.count_by_status(CompareVerdict::Winning),
+                "parity": self.count_by_status(CompareVerdict::Parity),
+                "not_yet_winning": self.count_by_status(CompareVerdict::NotYetWinning),
+            },
+            "axes": axes_json,
+        })
+    }
+
+    pub fn to_markdown(&self) -> String {
+        let mut md = String::new();
+        md.push_str(&format!(
+            "### 7-Axis Exa / Firecrawl Comparison Scorecard (Roadmap {})\n\n",
+            self.roadmap_ref
+        ));
+        md.push_str(&format!(
+            "Summary: `winning`: {} / `parity`: {} / `not_yet_winning`: {} ({} axes)\n\n",
+            self.count_by_status(CompareVerdict::Winning),
+            self.count_by_status(CompareVerdict::Parity),
+            self.count_by_status(CompareVerdict::NotYetWinning),
+            self.axes.len(),
+        ));
+        md.push_str("| Axis | Baseline | Status | Measured | Notes |\n");
+        md.push_str("|---|---|---|---|---|\n");
+        for axis in &self.axes {
+            md.push_str(&format!(
+                "| {} (`{}`) | {} | `{}` | {} | {} |\n",
+                axis.label_ja,
+                axis.id,
+                axis.baseline,
+                axis.status.as_str(),
+                axis.measured,
+                axis.notes,
+            ));
+        }
+        md.push('\n');
+        md
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BenchReport {
     pub env: BenchEnvInfo,
@@ -549,6 +668,7 @@ pub struct BenchReport {
     pub categories: Vec<CategorySummary>,
     pub failure_breakdown: BTreeMap<String, usize>,
     pub cases: Vec<BenchCaseResult>,
+    pub comparison_scorecard: Option<ComparisonScorecard>,
 }
 
 fn compute_pass_stats(results: &[&BenchCaseResult]) -> PassLatencyStats {
@@ -647,10 +767,266 @@ pub fn aggregate_report(
         categories,
         failure_breakdown,
         cases,
+        comparison_scorecard: None,
     }
 }
 
 impl BenchReport {
+    /// Evaluate the 7-axis Exa/Firecrawl comparison scorecard (Roadmap #380)
+    /// dynamically from the measured benchmark report and binary-bundled metadata.
+    pub fn evaluate_comparison_scorecard(&self) -> ComparisonScorecard {
+        let total_cases = self.cases.len();
+        let ok_cases = self
+            .cases
+            .iter()
+            .filter(|c| c.status == BenchStatus::Ok)
+            .count();
+        let overall_success_pct = if total_cases == 0 {
+            0.0
+        } else {
+            ((ok_cases as f64) * 1000.0 / (total_cases as f64)).round() / 10.0
+        };
+
+        // 1. 発見・検索 (discovery_search)
+        const DISCOVERY_CATS: &[&str] = &[
+            "jp_news",
+            "x_search",
+            "x_trends",
+            "research_ja",
+            "research_en",
+            "official",
+        ];
+        let mut disc_total = 0usize;
+        let mut disc_ok = 0usize;
+        for cat in &self.categories {
+            if DISCOVERY_CATS.contains(&cat.category.as_str()) {
+                disc_total += cat.total;
+                disc_ok += cat.ok;
+            }
+        }
+        let (discovery_status, discovery_measured, discovery_notes) = if disc_total == 0 {
+            (
+                CompareVerdict::NotYetWinning,
+                "discovery categories not run".to_string(),
+                "JP freshness (Yahoo Realtime leg) & discovery->fetch->ledger pipeline unmeasured in this filtered run; English semantic-index gap vs Exa/Tavily not yet measured/won.".to_string(),
+            )
+        } else {
+            let pct = ((disc_ok as f64) * 1000.0 / (disc_total as f64)).round() / 10.0;
+            let status = if pct >= COMPARE_DISCOVERY_TARGET_PCT {
+                CompareVerdict::Parity
+            } else {
+                CompareVerdict::NotYetWinning
+            };
+            (
+                status,
+                format!("discovery/JP cases {disc_ok}/{disc_total} ({pct:.1}%)"),
+                "Strong on JP freshness (Yahoo Realtime leg) & local discovery->fetch->ledger pipeline; English semantic-index gap vs Exa/Tavily is not yet measured/won.".to_string(),
+            )
+        };
+
+        // 2. 敵対的ページ取得 (adversarial_fetch)
+        let hostile_cat = self.categories.iter().find(|c| c.category == "hostile");
+        let (adversarial_status, adversarial_measured, adversarial_notes) = match hostile_cat {
+            Some(cat) if cat.total > 0 => {
+                if cat.success_rate_pct >= COMPARE_ADVERSARIAL_TARGET_PCT {
+                    (
+                        CompareVerdict::Parity,
+                        format!(
+                            "hostile {}/{} ({:.1}%)",
+                            cat.ok, cat.total, cat.success_rate_pct
+                        ),
+                        "Meets local adversarial battery target; hosted residential-IP + CAPTCHA solvers (Firecrawl/Bright Data) still hold an edge on heavy paid anti-bot walls.".to_string(),
+                    )
+                } else {
+                    (
+                        CompareVerdict::NotYetWinning,
+                        format!(
+                            "hostile {}/{} ({:.1}%)",
+                            cat.ok, cat.total, cat.success_rate_pct
+                        ),
+                        format!(
+                            "Below {:.0}% local adversarial target vs hosted residential-IP + CAPTCHA solvers (Firecrawl/Bright Data).",
+                            COMPARE_ADVERSARIAL_TARGET_PCT
+                        ),
+                    )
+                }
+            }
+            _ => (
+                CompareVerdict::NotYetWinning,
+                "hostile category not run".to_string(),
+                "Local adversarial battery not executed in this run; hosted residential-IP + CAPTCHA solvers (Firecrawl/Bright Data) remain ahead on anti-bot walls.".to_string(),
+            ),
+        };
+
+        // 3. 速度 (speed)
+        let (speed_status, speed_measured, speed_notes) = match self
+            .warm
+            .as_ref()
+            .and_then(|w| w.p50_ms)
+        {
+            Some(warm_p50) => {
+                let fast_enough = warm_p50 < COMPARE_SPEED_WARM_P50_TARGET_MS;
+                let quality_preserved =
+                    total_cases > 0 && overall_success_pct >= COMPARE_SPEED_MIN_SUCCESS_PCT;
+                let status = if fast_enough && quality_preserved {
+                    CompareVerdict::Winning
+                } else {
+                    CompareVerdict::NotYetWinning
+                };
+                let notes = if status == CompareVerdict::Winning {
+                    "Warm p50 is under 1,000 ms with battery success rate preserved (auto / research search-stage target).".to_string()
+                } else if !fast_enough {
+                    format!(
+                        "Warm p50 ({warm_p50} ms) is at or above the {COMPARE_SPEED_WARM_P50_TARGET_MS} ms target."
+                    )
+                } else {
+                    format!(
+                        "Warm p50 ({warm_p50} ms) is fast, but overall success rate ({overall_success_pct:.1}%) is below the {COMPARE_SPEED_MIN_SUCCESS_PCT:.0}% quality floor."
+                    )
+                };
+                (
+                    status,
+                    format!("warm p50 {warm_p50} ms, ok {ok_cases}/{total_cases} ({overall_success_pct:.1}%)"),
+                    notes,
+                )
+            }
+            None => {
+                let cold_p50 = self
+                    .cold
+                    .p50_ms
+                    .map(|v| format!("{v} ms"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                (
+                    CompareVerdict::NotYetWinning,
+                    format!("warm pass disabled (cold p50 {cold_p50})"),
+                    "Run with --cold-warm true to measure warm p50 against the < 1,000 ms target."
+                        .to_string(),
+                )
+            }
+        };
+
+        // 4. コスト (cost)
+        let cost_axis = ComparisonAxis {
+            id: "cost",
+            label_ja: "コスト",
+            label_en: "Cost",
+            baseline: "Exa / Firecrawl per-request API",
+            status: CompareVerdict::Winning,
+            measured: "$0 marginal API cost; unlimited local runs".to_string(),
+            threshold: "$0 marginal API cost",
+            notes: "Zero per-request API fees or credit caps; runs locally with no hosted meter."
+                .to_string(),
+        };
+
+        // 5. プライバシー (privacy)
+        let privacy_axis = ComparisonAxis {
+            id: "privacy",
+            label_ja: "プライバシー",
+            label_en: "Privacy",
+            baseline: "Hosted SaaS scrapers",
+            status: CompareVerdict::Winning,
+            measured: "100% local execution + brain/ledger provenance".to_string(),
+            threshold: "100% local execution, zero third-party telemetry",
+            notes: "Queries, fetched bodies, and SHA-256 brain/ledger provenance stay on-device; bench output is strictly anonymized."
+                .to_string(),
+        };
+
+        // 6. 配置 (deployment)
+        let rss_label = match self.peak_rss_kib {
+            Some(kib) => format!("{:.1} MiB peak RSS", (kib as f64) / 1024.0),
+            None => "peak RSS n/a".to_string(),
+        };
+        let deployment_axis = ComparisonAxis {
+            id: "deployment",
+            label_ja: "配置",
+            label_en: "Deployment",
+            baseline: "Cloud API + SDK runtime",
+            status: CompareVerdict::Winning,
+            measured: format!("single binary ({}/{}, {rss_label})", self.env.os, self.env.arch),
+            threshold: "Single binary + shared MCP across agents",
+            notes: "Single binary on Linux/macOS, Raspberry Pi / ARM Android, or Tailscale + MCP shared across agents."
+                .to_string(),
+        };
+
+        // 7. エージェント適合 (agent_fit)
+        let compact_bytes = crate::skills_bundle::render_skill(None, true)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX);
+        let version_locked = crate::skills_bundle::BUNDLED_VERSION == self.env.rscr_version;
+        let agent_fit_status = if compact_bytes < COMPARE_COMPACT_SKILL_MAX_BYTES && version_locked
+        {
+            CompareVerdict::Winning
+        } else {
+            CompareVerdict::Parity
+        };
+        let agent_fit_measured = if compact_bytes == usize::MAX {
+            "compact skill unavailable".to_string()
+        } else {
+            format!(
+                "compact skill {compact_bytes} B (< {COMPARE_COMPACT_SKILL_MAX_BYTES} B), version-locked={version_locked}, typed JSON errors"
+            )
+        };
+        let agent_fit_notes = if agent_fit_status == CompareVerdict::Winning {
+            "Binary-bundled version-locked Skills (`rscr skills get --compact` < 1 KB) + typed JSON errors and exit codes.".to_string()
+        } else {
+            "Bundled Skills or version-lock check exceeded compact budget; typed JSON errors still active.".to_string()
+        };
+
+        ComparisonScorecard {
+            roadmap_ref: "#380",
+            axes: vec![
+                ComparisonAxis {
+                    id: "discovery_search",
+                    label_ja: "発見・検索",
+                    label_en: "Discovery & Search",
+                    baseline: "Exa / Tavily",
+                    status: discovery_status,
+                    measured: discovery_measured,
+                    threshold: "JP freshness + discovery->fetch->ledger; EN semantic index parity",
+                    notes: discovery_notes,
+                },
+                ComparisonAxis {
+                    id: "adversarial_fetch",
+                    label_ja: "敵対的ページ取得",
+                    label_en: "Adversarial Page Fetch",
+                    baseline: "Firecrawl / Bright Data",
+                    status: adversarial_status,
+                    measured: adversarial_measured,
+                    threshold: "hostile battery >= 80.0% pass rate",
+                    notes: adversarial_notes,
+                },
+                ComparisonAxis {
+                    id: "speed",
+                    label_ja: "速度",
+                    label_en: "Speed",
+                    baseline: "Exa / Firecrawl API",
+                    status: speed_status,
+                    measured: speed_measured,
+                    threshold: "warm p50 < 1,000 ms with >= 80.0% success rate",
+                    notes: speed_notes,
+                },
+                cost_axis,
+                privacy_axis,
+                deployment_axis,
+                ComparisonAxis {
+                    id: "agent_fit",
+                    label_ja: "エージェント適合",
+                    label_en: "Agent Fit",
+                    baseline: "External docs + unstructured errors",
+                    status: agent_fit_status,
+                    measured: agent_fit_measured,
+                    threshold:
+                        "rscr skills get --compact < 1,024 B + version-locked + typed JSON errors",
+                    notes: agent_fit_notes,
+                },
+            ],
+        }
+    }
+
+    pub fn with_comparison_scorecard(mut self) -> Self {
+        self.comparison_scorecard = Some(self.evaluate_comparison_scorecard());
+        self
+    }
     /// Strictly anonymized JSON representation. Contains ONLY OS, arch, rscr
     /// version, browser tier availability, battery version, static case IDs,
     /// categories, status taxonomy, latencies, stages_ms, and peak RSS.
@@ -709,7 +1085,7 @@ impl BenchReport {
                 })
             })
             .collect();
-        json!({
+        let mut root = json!({
             "schema_version": 1,
             "report_kind": "doctor_bench",
             "anonymized": true,
@@ -739,7 +1115,13 @@ impl BenchReport {
             "categories": categories_json,
             "failure_breakdown": self.failure_breakdown,
             "cases": cases_json,
-        })
+        });
+        if let Some(scorecard) = &self.comparison_scorecard {
+            if let Some(obj) = root.as_object_mut() {
+                obj.insert("comparison_scorecard".to_string(), scorecard.to_json());
+            }
+        }
+        root
     }
 
     /// Render a GitHub-Issue-ready Markdown report with environment table,
@@ -846,6 +1228,10 @@ impl BenchReport {
             ));
         }
         md.push('\n');
+
+        if let Some(scorecard) = &self.comparison_scorecard {
+            md.push_str(&scorecard.to_markdown());
+        }
 
         let json_pretty =
             serde_json::to_string_pretty(&self.to_json()).unwrap_or_else(|_| "{}".to_string());
@@ -1061,7 +1447,11 @@ pub fn run_bench(args: &DoctorArgs) -> Result<BenchReport, String> {
 
     let total_ms = bench_started.elapsed().as_millis() as u64;
     let rss = peak_rss_kib();
-    Ok(aggregate_report(env, results, rss, total_ms))
+    let mut report = aggregate_report(env, results, rss, total_ms);
+    if args.compare {
+        report = report.with_comparison_scorecard();
+    }
+    Ok(report)
 }
 
 /// Entry point for `Command::Doctor(DoctorArgs)`.
@@ -1318,6 +1708,7 @@ mod tests {
             out: None,
             timeout: 5,
             category: Some("general_web".to_string()),
+            compare: false,
             battery_url: Some(format!("http://{addr}?api_key=leak_me&token=secret123")),
         };
         let report = run_bench(&args).expect("run_bench against mock server");
@@ -1474,5 +1865,257 @@ mod tests {
         let sample = "Name:\trustscrapling\nVmPeak:\t  123456 kB\nVmHWM:\t   48120 kB\nVmRSS:\t   40000 kB\n";
         assert_eq!(parse_proc_status_vm_hwm_kib(sample), Some(48120));
         assert_eq!(parse_proc_status_vm_hwm_kib("Name:\tfoo\n"), None);
+    }
+
+    fn sample_bench_env() -> BenchEnvInfo {
+        BenchEnvInfo {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            rscr_version: env!("CARGO_PKG_VERSION").into(),
+            battery_version: BATTERY_VERSION,
+            chrome_installed: false,
+            obscura_installed: true,
+            chrome_sandbox_usable: true,
+            chrome_no_sandbox_env: false,
+            cold_warm: true,
+            timeout_secs: 15,
+        }
+    }
+
+    fn sample_case(
+        case_id: &str,
+        category: &str,
+        pass: &'static str,
+        status: BenchStatus,
+        total_ms: u64,
+    ) -> BenchCaseResult {
+        let extract_ms = total_ms.min(12);
+        let fetch_ms = total_ms.saturating_sub(extract_ms);
+        BenchCaseResult {
+            case_id: case_id.into(),
+            category: category.into(),
+            pass,
+            status,
+            fetch_ms,
+            extract_ms,
+            total_ms,
+            text_chars: if status == BenchStatus::Ok { 500 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn compare_scorecard_emits_all_7_axes_in_markdown_and_json() {
+        let cases = vec![
+            sample_case("gw_01", "general_web", "cold", BenchStatus::Ok, 420),
+            sample_case("gw_01", "general_web", "warm", BenchStatus::Ok, 180),
+            sample_case("jp_01", "jp_news", "cold", BenchStatus::Ok, 510),
+            sample_case("jp_01", "jp_news", "warm", BenchStatus::Ok, 240),
+            sample_case("hs_01", "hostile", "cold", BenchStatus::Ok, 890),
+            sample_case("hs_01", "hostile", "warm", BenchStatus::Ok, 320),
+        ];
+        let report = aggregate_report(sample_bench_env(), cases, Some(49152), 2560)
+            .with_comparison_scorecard();
+
+        let json = report.to_json();
+        let scorecard_json = json
+            .get("comparison_scorecard")
+            .expect("comparison_scorecard present when enabled");
+        assert_eq!(scorecard_json["roadmap_ref"], "#380");
+        assert_eq!(scorecard_json["summary"]["total_axes"], 7);
+
+        let axes = scorecard_json["axes"]
+            .as_array()
+            .expect("axes array in JSON");
+        assert_eq!(axes.len(), 7);
+
+        let expected_ids = [
+            "discovery_search",
+            "adversarial_fetch",
+            "speed",
+            "cost",
+            "privacy",
+            "deployment",
+            "agent_fit",
+        ];
+        let expected_ja = [
+            "発見・検索",
+            "敵対的ページ取得",
+            "速度",
+            "コスト",
+            "プライバシー",
+            "配置",
+            "エージェント適合",
+        ];
+        let md = report.to_markdown();
+        assert!(md.contains("### 7-Axis Exa / Firecrawl Comparison Scorecard (Roadmap #380)"));
+
+        for (id, ja) in expected_ids.iter().zip(expected_ja.iter()) {
+            assert!(
+                axes.iter().any(|a| a["id"] == *id),
+                "missing axis '{id}' in JSON"
+            );
+            assert!(md.contains(id), "missing axis id '{id}' in Markdown");
+            assert!(md.contains(ja), "missing Japanese label '{ja}' in Markdown");
+        }
+
+        // Fixed architectural wins + dynamic speed/agent_fit checks.
+        let scorecard = report.comparison_scorecard.as_ref().expect("scorecard");
+        assert_eq!(
+            scorecard.axis("discovery_search").unwrap().status,
+            CompareVerdict::Parity
+        );
+        assert!(scorecard
+            .axis("discovery_search")
+            .unwrap()
+            .notes
+            .contains("English semantic-index gap"));
+        assert_eq!(
+            scorecard.axis("adversarial_fetch").unwrap().status,
+            CompareVerdict::Parity
+        );
+        assert_eq!(
+            scorecard.axis("speed").unwrap().status,
+            CompareVerdict::Winning
+        );
+        assert_eq!(
+            scorecard.axis("cost").unwrap().status,
+            CompareVerdict::Winning
+        );
+        assert_eq!(
+            scorecard.axis("privacy").unwrap().status,
+            CompareVerdict::Winning
+        );
+        assert_eq!(
+            scorecard.axis("deployment").unwrap().status,
+            CompareVerdict::Winning
+        );
+        assert_eq!(
+            scorecard.axis("agent_fit").unwrap().status,
+            CompareVerdict::Winning
+        );
+    }
+
+    #[test]
+    fn compare_speed_flips_across_1000ms_warm_p50_threshold() {
+        let fast_cases = vec![
+            sample_case("gw_01", "general_web", "cold", BenchStatus::Ok, 1200),
+            sample_case("gw_01", "general_web", "warm", BenchStatus::Ok, 999),
+        ];
+        let fast_report = aggregate_report(sample_bench_env(), fast_cases, Some(32768), 2199)
+            .with_comparison_scorecard();
+        assert_eq!(
+            fast_report
+                .comparison_scorecard
+                .as_ref()
+                .unwrap()
+                .axis("speed")
+                .unwrap()
+                .status,
+            CompareVerdict::Winning
+        );
+
+        let slow_cases = vec![
+            sample_case("gw_01", "general_web", "cold", BenchStatus::Ok, 1500),
+            sample_case("gw_01", "general_web", "warm", BenchStatus::Ok, 1000),
+        ];
+        let slow_report = aggregate_report(sample_bench_env(), slow_cases, Some(32768), 2500)
+            .with_comparison_scorecard();
+        assert_eq!(
+            slow_report
+                .comparison_scorecard
+                .as_ref()
+                .unwrap()
+                .axis("speed")
+                .unwrap()
+                .status,
+            CompareVerdict::NotYetWinning
+        );
+
+        // Fast latency with broken success rate must NOT claim winning.
+        let degraded_cases = vec![
+            sample_case(
+                "gw_01",
+                "general_web",
+                "cold",
+                BenchStatus::ThinSuccess,
+                120,
+            ),
+            sample_case("gw_01", "general_web", "warm", BenchStatus::ThinSuccess, 80),
+        ];
+        let degraded_report =
+            aggregate_report(sample_bench_env(), degraded_cases, Some(32768), 200)
+                .with_comparison_scorecard();
+        assert_eq!(
+            degraded_report
+                .comparison_scorecard
+                .as_ref()
+                .unwrap()
+                .axis("speed")
+                .unwrap()
+                .status,
+            CompareVerdict::NotYetWinning
+        );
+    }
+
+    #[test]
+    fn compare_adversarial_fetch_marks_not_yet_winning_below_threshold() {
+        let cases = vec![
+            sample_case("gw_01", "general_web", "cold", BenchStatus::Ok, 300),
+            sample_case("gw_01", "general_web", "warm", BenchStatus::Ok, 120),
+            sample_case("hs_01", "hostile", "cold", BenchStatus::BotWall, 650),
+            sample_case("hs_01", "hostile", "warm", BenchStatus::BotWall, 540),
+        ];
+        let report = aggregate_report(sample_bench_env(), cases, Some(40960), 1610)
+            .with_comparison_scorecard();
+        let adv = report
+            .comparison_scorecard
+            .as_ref()
+            .unwrap()
+            .axis("adversarial_fetch")
+            .unwrap();
+        assert_eq!(adv.status, CompareVerdict::NotYetWinning);
+        assert!(adv.measured.contains("0/2 (0.0%)"));
+
+        let md = report.to_markdown();
+        assert!(md.contains("`not_yet_winning`"));
+    }
+
+    #[test]
+    fn compare_flag_is_backward_compatible_when_omitted() {
+        // Default CLI parsing keeps compare == false.
+        let cli_default = Cli::try_parse_from(["rscr", "doctor", "--bench"])
+            .expect("parse doctor --bench without --compare");
+        match cli_default.command {
+            Command::Doctor(args) => {
+                assert!(args.bench);
+                assert!(!args.compare);
+            }
+            _ => panic!("expected Command::Doctor"),
+        }
+
+        // Explicit `--compare` sets compare == true.
+        let cli_compare =
+            Cli::try_parse_from(["rscr", "doctor", "--bench", "--compare", "--format", "json"])
+                .expect("parse doctor --bench --compare --format json");
+        match cli_compare.command {
+            Command::Doctor(args) => {
+                assert!(args.bench);
+                assert!(args.compare);
+                assert_eq!(args.format, DoctorBenchFormat::Json);
+            }
+            _ => panic!("expected Command::Doctor"),
+        }
+
+        // Without `--compare`, JSON and Markdown omit the scorecard completely.
+        let cases = vec![
+            sample_case("gw_01", "general_web", "cold", BenchStatus::Ok, 250),
+            sample_case("gw_01", "general_web", "warm", BenchStatus::Ok, 110),
+        ];
+        let report = aggregate_report(sample_bench_env(), cases, Some(32768), 360);
+        assert!(report.comparison_scorecard.is_none());
+        let json = report.to_json();
+        assert!(json.get("comparison_scorecard").is_none());
+        let md = report.to_markdown();
+        assert!(!md.contains("Comparison Scorecard"));
     }
 }
