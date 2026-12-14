@@ -34,6 +34,7 @@ pub struct Node {
 }
 
 impl Node {
+    #[inline]
     fn new(kind: NodeKind) -> Self {
         Node {
             kind,
@@ -46,6 +47,7 @@ impl Node {
         }
     }
 
+    #[inline]
     pub fn is_element(&self) -> bool {
         self.kind == NodeKind::Element
     }
@@ -74,6 +76,7 @@ impl Dom {
         dom
     }
 
+    #[inline]
     fn push(&mut self, node: Node) -> NodeId {
         let id = self.nodes.len() as NodeId;
         self.nodes.push(node);
@@ -81,6 +84,7 @@ impl Dom {
     }
 
     /// Append a child node under `parent` and return its id.
+    #[inline]
     pub fn append_child(&mut self, parent: NodeId, mut node: Node) -> NodeId {
         node.parent = Some(parent);
         let id = self.push(node);
@@ -101,6 +105,7 @@ impl Dom {
     }
 
     /// Create a node that is not attached anywhere yet.
+    #[inline]
     pub fn create_detached(&mut self, kind: NodeKind) -> NodeId {
         self.push(Node::new(kind))
     }
@@ -113,6 +118,7 @@ impl Dom {
     }
 
     /// Attach a detached node as the last child of `parent`.
+    #[inline]
     pub fn attach(&mut self, parent: NodeId, child: NodeId) {
         self.detach(child);
         self.nodes[child as usize].parent = Some(parent);
@@ -135,6 +141,7 @@ impl Dom {
     }
 
     /// Remove a node from its parent (the node stays in the arena).
+    #[inline]
     pub fn detach(&mut self, child: NodeId) {
         if let Some(parent) = self.nodes[child as usize].parent.take() {
             self.nodes[parent as usize].children.retain(|c| *c != child);
@@ -172,6 +179,7 @@ impl Dom {
         self.nodes[parent as usize].children.insert(pos, id);
     }
 
+    #[inline]
     pub fn add_text(&mut self, parent: NodeId, data: &str) -> NodeId {
         // Consecutive character data is merged into one text node, the way
         // libxml2 and html5ever both coalesce adjacent text.
@@ -198,18 +206,22 @@ impl Dom {
         self.append_child(parent, node)
     }
 
+    #[inline]
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id as usize]
     }
 
+    #[inline]
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.node(id).parent
     }
 
+    #[inline]
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         &self.node(id).children
     }
 
+    #[inline]
     pub fn document_element(&self) -> Option<NodeId> {
         self.children(self.root)
             .iter()
@@ -217,20 +229,25 @@ impl Dom {
             .find(|&c| self.node(c).is_element())
     }
 
+    #[inline]
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
-        self.node(id)
-            .attrs
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+        for (k, v) in &self.nodes[id as usize].attrs {
+            if k.as_ref() == name {
+                return Some(v.as_str());
+            }
+        }
+        None
     }
 
     pub fn element_children(&self, id: NodeId) -> Vec<NodeId> {
-        self.children(id)
-            .iter()
-            .copied()
-            .filter(|&c| self.node(c).is_element())
-            .collect()
+        let children = self.children(id);
+        let mut out = Vec::with_capacity(children.len());
+        for &c in children {
+            if self.node(c).is_element() {
+                out.push(c);
+            }
+        }
+        out
     }
 
     /// Element siblings including `id` itself (elements only), in order.
@@ -263,6 +280,7 @@ impl Dom {
     }
 
     /// lxml `.text`: content of the first child when it is a text node.
+    #[inline]
     pub fn text(&self, id: NodeId) -> Option<&str> {
         let first = self.children(id).first().copied()?;
         let node = self.node(first);
@@ -274,6 +292,7 @@ impl Dom {
     }
 
     /// lxml `.tail`: content of the next sibling when it is a text node.
+    #[inline]
     pub fn tail(&self, id: NodeId) -> Option<&str> {
         let parent = self.parent(id)?;
         let sibs = self.children(parent);
@@ -291,14 +310,29 @@ impl Dom {
     /// Comment content is excluded, matching lxml `text_content()` closely
     /// enough for extraction use; script and style text is included.
     pub fn text_content(&self, id: NodeId) -> String {
-        let mut out = String::new();
+        let children = self.children(id);
+        if children.is_empty() {
+            return String::new();
+        }
+        if children.len() == 1 {
+            let only = self.node(children[0]);
+            if only.kind == NodeKind::Text {
+                return only.data.as_str().to_owned();
+            }
+        }
+        let cap = if id == self.root {
+            self.nodes.len().saturating_mul(8)
+        } else {
+            children.len().saturating_mul(16)
+        };
+        let mut out = String::with_capacity(cap);
         self.collect_text(id, &mut out);
         out
     }
 
     fn collect_text(&self, id: NodeId, out: &mut String) {
-        for &child in self.children(id) {
-            let node = self.node(child);
+        for &child in &self.nodes[id as usize].children {
+            let node = &self.nodes[child as usize];
             match node.kind {
                 NodeKind::Text => out.push_str(&node.data),
                 NodeKind::Element => self.collect_text(child, out),
@@ -310,11 +344,17 @@ impl Dom {
     /// Every node in document order (pre-order), starting at `id`.
     /// Iterative so arbitrarily deep HTML trees cannot overflow the stack (#217).
     pub fn descendants_or_self(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut stack = vec![id];
+        let cap = if id == self.root {
+            self.nodes.len()
+        } else {
+            16
+        };
+        let mut out = Vec::with_capacity(cap);
+        let mut stack = Vec::with_capacity(64);
+        stack.push(id);
         while let Some(cur) = stack.pop() {
             out.push(cur);
-            for &child in self.children(cur).iter().rev() {
+            for &child in self.nodes[cur as usize].children.iter().rev() {
                 stack.push(child);
             }
         }
@@ -322,7 +362,7 @@ impl Dom {
     }
 
     pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(8);
         let mut cur = self.parent(id);
         while let Some(p) = cur {
             out.push(p);
@@ -331,6 +371,7 @@ impl Dom {
         out
     }
 
+    #[inline]
     pub fn element_count(&self) -> usize {
         self.nodes.iter().filter(|n| n.is_element()).count()
     }
@@ -345,10 +386,11 @@ impl Dom {
         let Some(parent) = self.parent(id) else {
             return 1;
         };
+        let tag = node.tag.as_ref();
         let mut idx = 0;
         for &sib in self.children(parent) {
             let snode = self.node(sib);
-            if snode.is_element() && snode.tag == node.tag {
+            if snode.is_element() && snode.tag.as_ref() == tag {
                 idx += 1;
             }
             if sib == id {
@@ -363,20 +405,25 @@ impl Dom {
     /// is unique among siblings. This matches the shape of generated full
     /// XPath selectors closely enough to identify elements in fixtures.
     pub fn element_path(&self, id: NodeId) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: SmallVec<[(&str, usize); 16]> = SmallVec::new();
         let mut cur = Some(id);
+        let mut byte_len = 0usize;
         while let Some(n) = cur {
             let node = self.node(n);
             if node.is_element() {
+                let tag = node.tag.as_ref();
                 let mut total = 0usize;
                 let mut idx = 0usize;
-                if let Some(parent) = self.parent(n) {
-                    for &s in self.children(parent) {
-                        let snode = self.node(s);
-                        if snode.is_element() && snode.tag == node.tag {
+                if let Some(parent) = node.parent {
+                    for &s in &self.nodes[parent as usize].children {
+                        let snode = &self.nodes[s as usize];
+                        if snode.kind == NodeKind::Element && snode.tag.as_ref() == tag {
                             total += 1;
                             if s == n {
                                 idx = total;
+                            }
+                            if idx > 0 && total > 1 {
+                                break;
                             }
                         }
                     }
@@ -384,16 +431,26 @@ impl Dom {
                     total = 1;
                     idx = 1;
                 }
-                if total > 1 {
-                    parts.push(format!("{}[{}]", node.tag, idx));
-                } else {
-                    parts.push(node.tag.to_string());
-                }
+                let shown_idx = if total > 1 { idx } else { 0 };
+                byte_len += 1 + tag.len() + if shown_idx > 0 { 4 } else { 0 };
+                parts.push((tag, shown_idx));
             }
-            cur = self.parent(n);
+            cur = node.parent;
         }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        if parts.is_empty() {
+            return "/".to_owned();
+        }
+        let mut out = String::with_capacity(byte_len);
+        for &(tag, idx) in parts.iter().rev() {
+            out.push('/');
+            out.push_str(tag);
+            if idx > 0 {
+                out.push('[');
+                push_usize(&mut out, idx);
+                out.push(']');
+            }
+        }
+        out
     }
 
     /// Create a DOM with preallocated node storage to reduce reallocations during parsing.
@@ -406,6 +463,7 @@ impl Dom {
         dom
     }
 
+    #[inline]
     pub(crate) fn add_element_owned(
         &mut self,
         parent: NodeId,
@@ -420,6 +478,7 @@ impl Dom {
         self.append_child(parent, node)
     }
 
+    #[inline]
     pub(crate) fn create_detached_element_owned(
         &mut self,
         tag: Cow<'static, str>,
@@ -440,6 +499,7 @@ impl Dom {
             .collect()
     }
 
+    #[inline]
     pub(crate) fn add_text_cow(
         &mut self,
         parent: NodeId,
@@ -455,6 +515,22 @@ impl Dom {
         node.data = DomStr::from(data);
         self.append_child(parent, node)
     }
+}
+
+#[inline]
+fn push_usize(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits `'0'..='9'`.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
 }
 
 #[cfg(test)]
@@ -493,9 +569,23 @@ mod tests {
         let mut dom = Dom::new();
         let html = dom.add_element(dom.root, "html", vec![]);
         let body = dom.add_element(html, "body", vec![]);
-        let _d1 = dom.add_element(body, "div", vec![]);
+        let d1 = dom.add_element(body, "div", vec![]);
         let d2 = dom.add_element(body, "div", vec![]);
+        let d3 = dom.add_element(body, "div", vec![]);
+        assert_eq!(dom.element_path(dom.root), "/");
+        assert_eq!(dom.element_path(d1), "/html/body/div[1]");
         assert_eq!(dom.element_path(d2), "/html/body/div[2]");
+        assert_eq!(dom.element_path(d3), "/html/body/div[3]");
+    }
+
+    #[test]
+    fn intern_tag_borrows_uppercase_standard_tags() {
+        assert!(matches!(intern_tag("DIV"), Cow::Borrowed("div")));
+        assert!(matches!(
+            intern_tag("BLOCKQUOTE"),
+            Cow::Borrowed("blockquote")
+        ));
+        assert_eq!(intern_tag("Custom-Tag").as_ref(), "custom-tag");
     }
 }
 
@@ -506,12 +596,19 @@ pub(crate) fn intern_tag(tag: &str) -> Cow<'static, str> {
         return Cow::Borrowed(s);
     }
     if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-        let lower = tag.to_ascii_lowercase();
-        if let Some(s) = static_tag(&lower) {
-            Cow::Borrowed(s)
-        } else {
-            Cow::Owned(lower)
+        if tag.len() <= 16 {
+            let mut buf = [0u8; 16];
+            for (dst, &src) in buf.iter_mut().zip(tag.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII-lowercasing valid UTF-8 preserves UTF-8 validity.
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..tag.len()]) };
+            if let Some(s) = static_tag(lower) {
+                return Cow::Borrowed(s);
+            }
+            return Cow::Owned(lower.to_owned());
         }
+        Cow::Owned(tag.to_ascii_lowercase())
     } else {
         Cow::Owned(tag.to_owned())
     }
@@ -728,6 +825,58 @@ fn static_attr(name: &str) -> Option<&'static str> {
         "colspan" => "colspan",
         "rowspan" => "rowspan",
         "scope" => "scope",
+        "datetime" => "datetime",
+        "cellpadding" => "cellpadding",
+        "cellspacing" => "cellspacing",
+        "border" => "border",
+        "align" => "align",
+        "valign" => "valign",
+        "autocomplete" => "autocomplete",
+        "autofocus" => "autofocus",
+        "maxlength" => "maxlength",
+        "min" => "min",
+        "max" => "max",
+        "step" => "step",
+        "pattern" => "pattern",
+        "rows" => "rows",
+        "cols" => "cols",
+        "multiple" => "multiple",
+        "download" => "download",
+        "referrerpolicy" => "referrerpolicy",
+        "sandbox" => "sandbox",
+        "allow" => "allow",
+        "fetchpriority" => "fetchpriority",
+        "nonce" => "nonce",
+        "open" => "open",
+        "start" => "start",
+        "data-index" => "data-index",
+        "data-type" => "data-type",
+        "data-name" => "data-name",
+        "data-action" => "data-action",
+        "data-target" => "data-target",
+        "data-url" => "data-url",
+        "data-src" => "data-src",
+        "data-href" => "data-href",
+        "aria-live" => "aria-live",
+        "aria-selected" => "aria-selected",
+        "aria-disabled" => "aria-disabled",
+        "aria-haspopup" => "aria-haspopup",
+        "aria-modal" => "aria-modal",
+        "xml:lang" => "xml:lang",
+        "xlink:href" => "xlink:href",
+        "stroke-width" => "stroke-width",
+        "fill-rule" => "fill-rule",
+        "clip-rule" => "clip-rule",
+        "cx" => "cx",
+        "cy" => "cy",
+        "r" => "r",
+        "x" => "x",
+        "y" => "y",
+        "rx" => "rx",
+        "ry" => "ry",
+        "points" => "points",
+        "transform" => "transform",
+        "opacity" => "opacity",
         _ => return None,
     })
 }

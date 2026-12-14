@@ -28,14 +28,30 @@ pub fn parse_html(input: &str, opts: &Html5Options) -> Result<Dom, String> {
     // input is already valid UTF-8, so feed it in one tendril instead
     // of the incremental from_utf8 path, which revalidates in chunks.
     let cleaned: Cow<'_, str> = if input.as_bytes().contains(&0) {
-        Cow::Owned(input.chars().filter(|c| *c != '\0').collect())
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut last = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == 0 {
+                if last < i {
+                    out.push_str(&input[last..i]);
+                }
+                last = i + 1;
+            }
+        }
+        if last < bytes.len() {
+            out.push_str(&input[last..]);
+        }
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(input)
     };
-    let sink = ArenaSink::new(opts.keep_comments, (cleaned.len() / 24).max(16));
+    let sink = ArenaSink::new(opts.keep_comments, (cleaned.len() / 16).max(16));
     let dom = parse_document(sink, ParseOpts::default()).one(StrTendril::from_slice(&cleaned));
     Ok(dom)
 }
+
+const DROPPED_COMMENT_ID: NodeId = NodeId::MAX;
 
 const QUALNAME_CHUNK_CAP: usize = 1024;
 
@@ -57,42 +73,112 @@ impl QualNameArena {
         }
     }
 
-    fn register(&mut self, id: NodeId, name: Option<QualName>) {
+    #[inline]
+    fn register(&mut self, id: NodeId, qname: QualName) {
         let idx = id as usize;
         if self.index.len() <= idx {
             self.index.resize(idx + 1, (u32::MAX, u32::MAX));
         }
-        if let Some(qname) = name {
-            if self
-                .chunks
-                .last()
-                .is_none_or(|chunk| chunk.len() == chunk.capacity())
-            {
-                self.chunks.push(Vec::with_capacity(QUALNAME_CHUNK_CAP));
-            }
-            let chunk_idx = (self.chunks.len() - 1) as u32;
-            let chunk = self.chunks.last_mut().unwrap();
-            let slot_idx = chunk.len() as u32;
-            chunk.push(qname);
-            self.index[idx] = (chunk_idx, slot_idx);
-        } else {
-            self.index[idx] = (u32::MAX, u32::MAX);
+        if self
+            .chunks
+            .last()
+            .is_none_or(|chunk| chunk.len() == chunk.capacity())
+        {
+            self.chunks.push(Vec::with_capacity(QUALNAME_CHUNK_CAP));
         }
+        let chunk_idx = (self.chunks.len() - 1) as u32;
+        let chunk = self.chunks.last_mut().unwrap();
+        let slot_idx = chunk.len() as u32;
+        chunk.push(qname);
+        self.index[idx] = (chunk_idx, slot_idx);
     }
 
+    #[inline]
     fn get_ptr(&self, id: NodeId) -> *const QualName {
         let (chunk_idx, slot_idx) = self
             .index
             .get(id as usize)
             .copied()
             .expect("elem_name called on an out-of-range node");
-        assert!(chunk_idx != u32::MAX, "elem_name called on a non-element");
-        &self.chunks[chunk_idx as usize][slot_idx as usize] as *const QualName
+        debug_assert!(chunk_idx != u32::MAX, "elem_name called on a non-element");
+        // SAFETY: `register` is the only writer of `(chunk_idx, slot_idx)` and
+        // always stores valid indices into `self.chunks`.
+        unsafe {
+            self.chunks
+                .get_unchecked(chunk_idx as usize)
+                .get_unchecked(slot_idx as usize) as *const QualName
+        }
+    }
+}
+
+/// Coalesces consecutive `AppendText` chunks for the same parent into a
+/// reusable buffer so entity-heavy text nodes do not hit O(N^2) `Box<str>`
+/// reallocations in `DomStr::push_str`.
+struct PendingText {
+    parent: NodeId,
+    first: Option<StrTendril>,
+    buf: String,
+}
+
+impl PendingText {
+    fn new() -> Self {
+        Self {
+            parent: 0,
+            first: None,
+            buf: String::new(),
+        }
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.first.is_some() || !self.buf.is_empty()
+    }
+
+    #[inline]
+    fn flush(&mut self, dom: &mut Dom) {
+        if !self.buf.is_empty() {
+            dom.add_text(self.parent, &self.buf);
+            self.buf.clear();
+        } else if let Some(first) = self.first.take() {
+            dom.add_text(self.parent, &first);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, dom: &mut Dom, parent: NodeId, text: StrTendril) {
+        if text.is_empty() {
+            return;
+        }
+        if self.has_pending() {
+            if self.parent == parent {
+                if let Some(first) = self.first.take() {
+                    self.buf.reserve(first.len() + text.len());
+                    self.buf.push_str(&first);
+                }
+                self.buf.push_str(&text);
+                return;
+            }
+            self.flush(dom);
+        }
+        self.parent = parent;
+        self.first = Some(text);
+    }
+}
+
+struct SinkDom {
+    dom: Dom,
+    pending: PendingText,
+}
+
+impl SinkDom {
+    #[inline]
+    fn flush(&mut self) {
+        self.pending.flush(&mut self.dom);
     }
 }
 
 struct ArenaSink {
-    dom: RefCell<Dom>,
+    state: RefCell<SinkDom>,
     /// QualName per node id, kept only so `elem_name` can answer during
     /// the parse. Indexed by NodeId.
     names: RefCell<QualNameArena>,
@@ -104,17 +190,17 @@ impl ArenaSink {
     fn new(keep_comments: bool, node_cap: usize) -> Self {
         let dom = Dom::with_capacity(node_cap);
         ArenaSink {
-            dom: RefCell::new(dom),
+            state: RefCell::new(SinkDom {
+                dom,
+                pending: PendingText::new(),
+            }),
             names: RefCell::new(QualNameArena::with_capacity(node_cap)),
             template_contents: RefCell::new(HashMap::new()),
             keep_comments,
         }
     }
 
-    fn register_name(&self, id: NodeId, name: Option<QualName>) {
-        self.names.borrow_mut().register(id, name);
-    }
-
+    #[inline]
     fn attr_pairs(attrs: Vec<Attribute>) -> AttrList {
         if attrs.is_empty() {
             return AttrList::new();
@@ -138,18 +224,25 @@ impl ArenaSink {
         out
     }
 
+    #[inline]
     fn append_node_or_text(&self, parent: NodeId, child: NodeOrText<NodeId>) {
         match child {
             NodeOrText::AppendNode(id) => {
-                let mut dom = self.dom.borrow_mut();
-                if !self.keep_comments && dom.node(id).kind == NodeKind::Comment {
+                if id == DROPPED_COMMENT_ID {
                     return;
                 }
-                dom.attach(parent, id);
+                let mut state = self.state.borrow_mut();
+                state.flush();
+                if !self.keep_comments && state.dom.node(id).kind == NodeKind::Comment {
+                    return;
+                }
+                state.dom.attach(parent, id);
             }
             NodeOrText::AppendText(text) => {
                 if !text.is_empty() {
-                    self.dom.borrow_mut().add_text(parent, &text);
+                    let mut state = self.state.borrow_mut();
+                    let SinkDom { dom, pending } = &mut *state;
+                    pending.push(dom, parent, text);
                 }
             }
         }
@@ -162,13 +255,15 @@ impl TreeSink for ArenaSink {
     type ElemName<'a> = ExpandedName<'a>;
 
     fn finish(self) -> Dom {
-        self.dom.into_inner()
+        let mut state = self.state.into_inner();
+        state.flush();
+        state.dom
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> NodeId {
-        self.dom.borrow().root
+        0
     }
 
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> ExpandedName<'a> {
@@ -189,34 +284,31 @@ impl TreeSink for ArenaSink {
         let local_str: &str = &name.local;
         let is_template = local_str == "template";
         let tag = intern_tag(local_str);
-        let mut dom = self.dom.borrow_mut();
-        let id = dom.create_detached_element_owned(tag, pairs);
-        if is_template {
-            let contents = dom.create_detached(NodeKind::Document);
-            dom.attach(id, contents);
-            drop(dom);
-            let mut names = self.names.borrow_mut();
-            names.register(id, Some(name));
-            names.register(contents, None);
-            self.template_contents.borrow_mut().insert(id, contents);
-        } else {
-            drop(dom);
-            self.names.borrow_mut().register(id, Some(name));
-        }
+        let id = {
+            let mut state = self.state.borrow_mut();
+            let id = state.dom.create_detached_element_owned(tag, pairs);
+            if is_template {
+                let contents = state.dom.create_detached(NodeKind::Document);
+                state.dom.attach(id, contents);
+                drop(state);
+                self.names.borrow_mut().register(id, name);
+                self.template_contents.borrow_mut().insert(id, contents);
+                return id;
+            }
+            id
+        };
+        self.names.borrow_mut().register(id, name);
         id
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
-        let id = {
-            let mut dom = self.dom.borrow_mut();
-            let id = dom.create_detached(NodeKind::Comment);
-            if self.keep_comments {
-                let text_str: &str = &text;
-                dom.nodes[id as usize].data = DomStr::from_str_slice(text_str);
-            }
-            id
-        };
-        self.register_name(id, None);
+        if !self.keep_comments {
+            return DROPPED_COMMENT_ID;
+        }
+        let mut state = self.state.borrow_mut();
+        let id = state.dom.create_detached(NodeKind::Comment);
+        let text_str: &str = &text;
+        state.dom.nodes[id as usize].data = DomStr::from_str_slice(text_str);
         id
     }
 
@@ -224,16 +316,13 @@ impl TreeSink for ArenaSink {
         // The arena has no processing-instruction kind; compat mode
         // drops PIs too. A detached comment node stands in so the
         // handle stays valid.
-        let id = {
-            let mut dom = self.dom.borrow_mut();
-            let id = dom.create_detached(NodeKind::Comment);
-            if self.keep_comments {
-                let data_str: &str = &data;
-                dom.nodes[id as usize].data = DomStr::from_str_slice(data_str);
-            }
-            id
-        };
-        self.register_name(id, None);
+        if !self.keep_comments {
+            return DROPPED_COMMENT_ID;
+        }
+        let mut state = self.state.borrow_mut();
+        let id = state.dom.create_detached(NodeKind::Comment);
+        let data_str: &str = &data;
+        state.dom.nodes[id as usize].data = DomStr::from_str_slice(data_str);
         id
     }
 
@@ -247,7 +336,7 @@ impl TreeSink for ArenaSink {
         prev_element: &NodeId,
         child: NodeOrText<NodeId>,
     ) {
-        let has_parent = self.dom.borrow().node(*element).parent.is_some();
+        let has_parent = self.state.borrow().dom.node(*element).parent.is_some();
         if has_parent {
             self.append_before_sibling(element, child);
         } else {
@@ -261,8 +350,10 @@ impl TreeSink for ArenaSink {
         _public_id: StrTendril,
         _system_id: StrTendril,
     ) {
-        let root = self.dom.borrow().root;
-        self.dom.borrow_mut().add_doctype(root, &name);
+        let mut state = self.state.borrow_mut();
+        state.flush();
+        let root = state.dom.root;
+        state.dom.add_doctype(root, &name);
     }
 
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
@@ -282,14 +373,21 @@ impl TreeSink for ArenaSink {
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
         match new_node {
             NodeOrText::AppendNode(id) => {
-                if !self.keep_comments && self.dom.borrow().node(id).kind == NodeKind::Comment {
+                if id == DROPPED_COMMENT_ID {
                     return;
                 }
-                self.dom.borrow_mut().insert_before(*sibling, id);
+                let mut state = self.state.borrow_mut();
+                state.flush();
+                if !self.keep_comments && state.dom.node(id).kind == NodeKind::Comment {
+                    return;
+                }
+                state.dom.insert_before(*sibling, id);
             }
             NodeOrText::AppendText(text) => {
                 if !text.is_empty() {
-                    self.dom.borrow_mut().insert_text_before(*sibling, &text);
+                    let mut state = self.state.borrow_mut();
+                    state.flush();
+                    state.dom.insert_text_before(*sibling, &text);
                 }
             }
         }
@@ -297,8 +395,8 @@ impl TreeSink for ArenaSink {
 
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
         let pairs = Self::attr_pairs(attrs);
-        let mut dom = self.dom.borrow_mut();
-        let node = &mut dom.nodes[*target as usize];
+        let mut state = self.state.borrow_mut();
+        let node = &mut state.dom.nodes[*target as usize];
         for (k, v) in pairs {
             if !node.attrs.iter().any(|(ek, _)| *ek == k) {
                 node.attrs.push((k, v));
@@ -307,14 +405,21 @@ impl TreeSink for ArenaSink {
     }
 
     fn remove_from_parent(&self, target: &NodeId) {
-        self.dom.borrow_mut().detach(*target);
+        if *target == DROPPED_COMMENT_ID {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        state.flush();
+        state.dom.detach(*target);
     }
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
-        let mut dom = self.dom.borrow_mut();
-        let children = dom.nodes[*node as usize].children.clone();
+        let mut state = self.state.borrow_mut();
+        state.flush();
+        let children = std::mem::take(&mut state.dom.nodes[*node as usize].children);
         for child in children {
-            dom.attach(*new_parent, child);
+            state.dom.nodes[child as usize].parent = Some(*new_parent);
+            state.dom.nodes[*new_parent as usize].children.push(child);
         }
     }
 }
@@ -363,5 +468,25 @@ mod tests {
         let first_text = dom.children(body).first().copied().unwrap();
         assert_eq!(dom.node(first_text).kind, NodeKind::Text);
         assert_eq!(dom.node(first_text).data, "hello");
+    }
+
+    #[test]
+    fn coalesces_entity_heavy_text_and_drops_comments_by_default() {
+        let html = "<html><body><!-- drop me --><p>A &amp; B &lt; C &gt; D &quot;E&quot; 日本語</p></body></html>";
+        let dom = parse_html(html, &Html5Options::default()).unwrap();
+        assert!(!dom.nodes.iter().any(|n| n.kind == NodeKind::Comment));
+        assert_eq!(dom.text_content(dom.root), "A & B < C > D \"E\" 日本語");
+
+        let dom_keep = parse_html(
+            html,
+            &Html5Options {
+                keep_comments: true,
+            },
+        )
+        .unwrap();
+        assert!(dom_keep
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Comment && n.data == " drop me "));
     }
 }

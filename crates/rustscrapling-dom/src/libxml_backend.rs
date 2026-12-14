@@ -32,14 +32,31 @@ pub fn html_entity_codepoint(name: &str) -> Option<u32> {
     if name == "apos" {
         return None;
     }
-    let name = std::ffi::CString::new(name).ok()?;
-    // libxml2 owns the immutable entity table; the returned pointer is never freed here.
-    unsafe {
-        let entity = libxml::bindings::htmlEntityLookup(name.as_ptr().cast());
-        if entity.is_null() {
-            None
-        } else {
-            Some((*entity).value as u32)
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.len() < 64 {
+        let mut buf = [0u8; 64];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // libxml2 owns the immutable entity table; the returned pointer is never freed here.
+        unsafe {
+            let entity = libxml::bindings::htmlEntityLookup(buf.as_ptr());
+            if entity.is_null() {
+                None
+            } else {
+                Some((*entity).value as u32)
+            }
+        }
+    } else {
+        let cname = std::ffi::CString::new(name).ok()?;
+        unsafe {
+            let entity = libxml::bindings::htmlEntityLookup(cname.as_ptr().cast());
+            if entity.is_null() {
+                None
+            } else {
+                Some((*entity).value as u32)
+            }
         }
     }
 }
@@ -161,10 +178,19 @@ pub fn parse_selector_content(
         SelectorContent::Text(text) => {
             // `content.strip().replace("\x00", "") or "<html/>"`, then lxml
             // always parses a `str` as UTF-8 whatever the `encoding` label is.
-            let body = py_strip(text).replace('\u{0}', "");
-            let body: &str = if body.is_empty() { "<html/>" } else { &body };
-            let options = opts.clone().with_encoding(Some("utf-8".to_owned()));
-            parse_html(body, &options).map_err(SelectorInitError::Parse)
+            let stripped = py_strip(text);
+            let cleaned = remove_nul_bytes(stripped.as_bytes());
+            let body: &[u8] = if cleaned.is_empty() {
+                b"<html/>"
+            } else {
+                &cleaned
+            };
+            if opts.encoding.as_deref() == Some("utf-8") {
+                parse_bytes(body, opts).map_err(SelectorInitError::Parse)
+            } else {
+                let options = opts.clone().with_encoding(Some("utf-8".to_owned()));
+                parse_bytes(body, &options).map_err(SelectorInitError::Parse)
+            }
         }
         SelectorContent::Bytes(bytes) => {
             // An empty label is falsy upstream: `HTMLParser(encoding="")`
@@ -176,8 +202,12 @@ pub fn parse_selector_content(
             if let Some(label) = label {
                 validate_encoding_label(label)?;
             }
-            parse_html_bytes(bytes, &opts.clone().with_encoding(label.map(str::to_owned)))
-                .map_err(SelectorInitError::Parse)
+            if label == opts.encoding.as_deref() {
+                parse_html_bytes(bytes, opts).map_err(SelectorInitError::Parse)
+            } else {
+                parse_html_bytes(bytes, &opts.clone().with_encoding(label.map(str::to_owned)))
+                    .map_err(SelectorInitError::Parse)
+            }
         }
     }
 }
@@ -220,7 +250,7 @@ fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
     let doc = parser
         .parse_string_with_options(body, options)
         .map_err(|e| format!("libxml2 parse failed: {e:?}"))?;
-    let mut dom = Dom::with_capacity((body.len() / 24).max(16));
+    let mut dom = Dom::with_capacity((body.len() / 20).max(16));
     unsafe {
         let doc_ptr = doc.doc_ptr() as *mut xmlNode;
         if !doc_ptr.is_null() {
@@ -251,6 +281,21 @@ fn py_strip(value: &str) -> &str {
 /// A label Python accepts but WHATWG does not (e.g. `cp932`) is a known
 /// divergence and surfaces as [`SelectorInitError::UnknownEncoding`].
 fn validate_encoding_label(label: &str) -> Result<(), SelectorInitError> {
+    let trimmed = label.trim().as_bytes();
+    if trimmed.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf.iter_mut().zip(trimmed) {
+            *dst = if src == b'_' {
+                b'-'
+            } else {
+                src.to_ascii_lowercase()
+            };
+        }
+        if encoding_rs::Encoding::for_label(&buf[..trimmed.len()]).is_none() {
+            return Err(SelectorInitError::UnknownEncoding(label.to_owned()));
+        }
+        return Ok(());
+    }
     let normalized = label.trim().to_ascii_lowercase().replace('_', "-");
     if encoding_rs::Encoding::for_label(normalized.as_bytes()).is_none() {
         return Err(SelectorInitError::UnknownEncoding(label.to_owned()));
@@ -300,13 +345,18 @@ unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_co
 /// Attributes in document order, read from the libxml2 `xmlAttr` chain.
 /// The safe wrapper only exposes attributes as a hash map, which would
 /// lose the order that adaptive fingerprints depend on (Plan section 9.2).
+#[inline]
 unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (AttrList, u64) {
     let first_attr: *mut xmlAttr = (*node_ptr).properties;
     if first_attr.is_null() {
         return (AttrList::new(), 0);
     }
-    let mut count = 0usize;
-    let mut scan = first_attr;
+    if (*first_attr).next.is_null() {
+        let (name, value, is_valueless) = read_xml_attr(first_attr);
+        return (vec![(name, value)], u64::from(is_valueless));
+    }
+    let mut count = 2usize;
+    let mut scan = (*(*first_attr).next).next;
     while !scan.is_null() {
         count += 1;
         scan = (*scan).next;
@@ -315,30 +365,39 @@ unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (AttrList, u64) {
     let mut valueless = 0u64;
     let mut attr = first_attr;
     while !attr.is_null() {
-        let name = intern_attr(&cstr_to_cow((*attr).name as *const i8));
-        let child = (*attr).children;
-        let value = if child.is_null() {
-            if out.len() < 64 {
-                valueless |= 1 << out.len();
-            }
-            DomStr::new()
-        } else if (*child).next.is_null() {
-            DomStr::from(cstr_to_cow((*child).content as *const i8))
-        } else {
-            let mut v = DomStr::new();
-            let mut c = child;
-            while !c.is_null() {
-                if !(*c).content.is_null() {
-                    v.push_str(&cstr_to_cow((*c).content as *const i8));
-                }
-                c = (*c).next;
-            }
-            v
-        };
+        let (name, value, is_valueless) = read_xml_attr(attr);
+        if is_valueless && out.len() < 64 {
+            valueless |= 1 << out.len();
+        }
         out.push((name, value));
         attr = (*attr).next;
     }
     (out, valueless)
+}
+
+#[inline]
+unsafe fn read_xml_attr(attr: *mut xmlAttr) -> (std::borrow::Cow<'static, str>, DomStr, bool) {
+    let name = intern_attr(&cstr_to_cow((*attr).name as *const i8));
+    let child = (*attr).children;
+    if child.is_null() {
+        (name, DomStr::new(), true)
+    } else if (*child).next.is_null() {
+        (
+            name,
+            DomStr::from(cstr_to_cow((*child).content as *const i8)),
+            false,
+        )
+    } else {
+        let mut v = String::new();
+        let mut c = child;
+        while !c.is_null() {
+            if !(*c).content.is_null() {
+                v.push_str(&cstr_to_cow((*c).content as *const i8));
+            }
+            c = (*c).next;
+        }
+        (name, DomStr::from_owned(v), false)
+    }
 }
 
 #[inline]

@@ -9,20 +9,39 @@
 
 use crate::{Dom, NodeId, NodeKind};
 
-/// HTML4 void elements, the list libxml2's HTML dumper prints without an end
-/// tag.
-const VOID_ELEMENTS: [&str; 13] = [
-    "area", "base", "basefont", "br", "col", "frame", "hr", "img", "input", "isindex", "link",
-    "meta", "param",
-];
-
+#[inline]
 fn is_void(tag: &str) -> bool {
-    VOID_ELEMENTS.contains(&tag)
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "basefont"
+            | "br"
+            | "col"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "isindex"
+            | "link"
+            | "meta"
+            | "param"
+    )
 }
 
 /// Serialise node `id` as lxml's HTML method does, without its tail.
 pub fn outer_html(dom: &Dom, id: NodeId) -> String {
-    let mut out = String::new();
+    let cap = if id == dom.root {
+        dom.nodes.len().saturating_mul(24)
+    } else {
+        let node = dom.node(id);
+        match node.kind {
+            NodeKind::Text | NodeKind::Comment | NodeKind::Doctype => node.data.len() + 16,
+            NodeKind::Element => 64 + node.children.len().saturating_mul(32),
+            NodeKind::Document => dom.nodes.len().saturating_mul(24),
+        }
+    };
+    let mut out = String::with_capacity(cap);
     write_node(dom, id, &mut out);
     out
 }
@@ -50,10 +69,12 @@ fn write_node(dom: &Dom, id: NodeId, out: &mut String) {
             }
             out.push('>');
             let raw = node.tag == "script" || node.tag == "style";
-            for &child in &node.children {
-                if raw {
+            if raw {
+                for &child in &node.children {
                     write_raw(dom, child, out);
-                } else {
+                }
+            } else {
+                for &child in &node.children {
                     write_node(dom, child, out);
                 }
             }
@@ -85,25 +106,72 @@ fn write_raw(dom: &Dom, id: NodeId, out: &mut String) {
     }
 }
 
+#[inline]
 fn escape_text(text: &str, out: &mut String) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(character),
+    let mut rest = text;
+    while let Some(pos) = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| b == b'&' || b == b'<' || b == b'>')
+    {
+        if pos > 0 {
+            out.push_str(&rest[..pos]);
         }
+        let replacement = match rest.as_bytes()[pos] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        };
+        out.push_str(replacement);
+        rest = &rest[pos + 1..];
+    }
+    if !rest.is_empty() {
+        out.push_str(rest);
     }
 }
 
+#[inline]
 fn escape_attr(value: &str, out: &mut String) {
-    for character in value.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(character),
+    let mut rest = value;
+    while let Some(pos) = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| b == b'&' || b == b'<' || b == b'>' || b == b'"')
+    {
+        if pos > 0 {
+            out.push_str(&rest[..pos]);
         }
+        let replacement = match rest.as_bytes()[pos] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => "&quot;",
+        };
+        out.push_str(replacement);
+        rest = &rest[pos + 1..];
+    }
+    if !rest.is_empty() {
+        out.push_str(rest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::libxml_backend::{parse_html, CompatOptions};
+
+    #[test]
+    fn outer_html_escapes_text_attrs_utf8_and_void_elements() {
+        let html = "<html><body><div data-q=\"a&quot;b&lt;c&gt;&amp;\" hidden>日本語 &amp; &lt;tag&gt;<br><script>if (a < b && c > d) {}</script></div></body></html>";
+        let dom = parse_html(html, &CompatOptions::default()).unwrap();
+        let div = dom
+            .descendants_or_self(dom.root)
+            .into_iter()
+            .find(|&n| dom.node(n).tag == "div")
+            .unwrap();
+        assert_eq!(
+            outer_html(&dom, div),
+            "<div data-q=\"a&quot;b&lt;c&gt;&amp;\" hidden>日本語 &amp; &lt;tag&gt;<br><script>if (a < b && c > d) {}</script></div>"
+        );
     }
 }
