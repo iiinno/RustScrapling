@@ -8,13 +8,13 @@
 //!   typed JSON summary (`error.kind` is `"partial_failure"` when at least one
 //!   URL succeeded, or `"batch_failed"` when all URLs failed).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use rustscrapling_fetch::auth::{daemon_auth_enabled, AuthProvider, AuthStore};
@@ -179,11 +179,12 @@ fn compact_batch_result(
                 .cloned()
                 .map(|val| {
                     if let (Some(limit), Some(s)) = (max_chars, val.as_str()) {
-                        let mut chars = s.chars();
-                        let prefix: String = chars.by_ref().take(limit).collect();
-                        if chars.next().is_some() {
-                            truncated = true;
-                            return json!(prefix);
+                        if limit > 0 {
+                            let res = crate::output_controls::smart_truncate_markdown(s, limit);
+                            if res.truncated {
+                                truncated = true;
+                                return json!(res.text);
+                            }
                         }
                     }
                     val
@@ -224,6 +225,135 @@ fn typed_error(kind: &str, message: &str, hint: &str) -> String {
     .to_string()
 }
 
+/// Percentile latency summary computed from per-URL request durations (ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencyStats {
+    pub count: usize,
+    pub min_ms: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub max_ms: u64,
+}
+
+fn nearest_rank_percentile(sorted: &[u64], pct: usize) -> u64 {
+    debug_assert!(!sorted.is_empty());
+    let n = sorted.len();
+    let rank = (pct * n).div_ceil(100).clamp(1, n);
+    sorted[rank - 1]
+}
+
+/// Compute `min`, `p50`, `p95`, and `max` latency statistics in milliseconds.
+pub fn compute_latency_stats(samples_ms: &[u64]) -> Option<LatencyStats> {
+    if samples_ms.is_empty() {
+        return None;
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_unstable();
+    Some(LatencyStats {
+        count: sorted.len(),
+        min_ms: sorted[0],
+        p50_ms: nearest_rank_percentile(&sorted, 50),
+        p95_ms: nearest_rank_percentile(&sorted, 95),
+        max_ms: sorted[sorted.len() - 1],
+    })
+}
+
+/// Grouped failure category with occurrence count and actionable hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureGroup {
+    pub kind: String,
+    pub count: usize,
+    pub hint: String,
+}
+
+/// Structured telemetry for a completed batch run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchTelemetry {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub deduplicated: usize,
+    pub wall_ms: u64,
+    pub latency: Option<LatencyStats>,
+    pub failure_groups: Vec<FailureGroup>,
+}
+
+fn format_duration_compact(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", ms as f64 / 1_000.0)
+    }
+}
+
+/// Format a crisp, scannable batch summary with success/failure breakdown,
+/// p50/p95 latency line, and grouped failure hints.
+///
+/// When `use_color` is `false`, output is 100% ANSI-free for piped/machine use.
+pub fn format_batch_summary(telemetry: &BatchTelemetry, use_color: bool) -> String {
+    use crate::ai_ergonomics::{
+        style_bold, style_cyan, style_dim, style_green, style_red, style_yellow,
+    };
+
+    let header = style_bold("Batch summary:", use_color);
+    let ok_part = style_green(
+        &format!("{}/{} succeeded", telemetry.succeeded, telemetry.total),
+        use_color,
+    );
+    let fail_part = if telemetry.failed == 0 {
+        style_dim("0 failed", use_color)
+    } else {
+        style_red(&format!("{} failed", telemetry.failed), use_color)
+    };
+
+    let mut extras = Vec::new();
+    if telemetry.skipped > 0 {
+        extras.push(format!("{} skipped", telemetry.skipped));
+    }
+    if telemetry.deduplicated > 0 {
+        extras.push(format!("{} deduplicated", telemetry.deduplicated));
+    }
+    let extra_str = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", extras.join(", "))
+    };
+    let wall_str = style_dim(
+        &format!("in {}", format_duration_compact(telemetry.wall_ms)),
+        use_color,
+    );
+
+    let mut lines = vec![format!(
+        "{header} {ok_part}, {fail_part}{extra_str} {wall_str}"
+    )];
+
+    if let Some(lat) = telemetry.latency {
+        let label = style_cyan("Latency:", use_color);
+        lines.push(format!(
+            "{label} p50 {} | p95 {} | min {} | max {}",
+            format_duration_compact(lat.p50_ms),
+            format_duration_compact(lat.p95_ms),
+            format_duration_compact(lat.min_ms),
+            format_duration_compact(lat.max_ms),
+        ));
+    }
+
+    if !telemetry.failure_groups.is_empty() {
+        lines.push(style_yellow("Failures by kind:", use_color));
+        for group in &telemetry.failure_groups {
+            let kind_label = style_red(&group.kind, use_color);
+            lines.push(format!(
+                "  - {kind_label} ({}): {}",
+                group.count, group.hint
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn batch_summary_error(
     kind: &str,
     message: &str,
@@ -232,18 +362,51 @@ fn batch_summary_error(
     succeeded: usize,
     failed: usize,
     deduplicated: usize,
+    telemetry: Option<&BatchTelemetry>,
 ) -> String {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("kind".to_owned(), json!(kind));
+    err_obj.insert("message".to_owned(), json!(message));
+    err_obj.insert("hint".to_owned(), json!(hint));
+    err_obj.insert("total".to_owned(), json!(total));
+    err_obj.insert("succeeded".to_owned(), json!(succeeded));
+    err_obj.insert("failed".to_owned(), json!(failed));
+    err_obj.insert("deduplicated".to_owned(), json!(deduplicated));
+
+    if let Some(t) = telemetry {
+        err_obj.insert("wall_ms".to_owned(), json!(t.wall_ms));
+        if let Some(lat) = t.latency {
+            err_obj.insert(
+                "latency_ms".to_owned(),
+                json!({
+                    "count": lat.count,
+                    "min": lat.min_ms,
+                    "p50": lat.p50_ms,
+                    "p95": lat.p95_ms,
+                    "max": lat.max_ms,
+                }),
+            );
+        }
+        if !t.failure_groups.is_empty() {
+            let breakdown: Vec<Value> = t
+                .failure_groups
+                .iter()
+                .map(|g| {
+                    json!({
+                        "kind": g.kind,
+                        "count": g.count,
+                        "hint": g.hint,
+                    })
+                })
+                .collect();
+            err_obj.insert("failure_breakdown".to_owned(), Value::Array(breakdown));
+        }
+        err_obj.insert("summary".to_owned(), json!(format_batch_summary(t, false)));
+    }
+
     json!({
         "schema_version": 1,
-        "error": {
-            "kind": kind,
-            "message": message,
-            "hint": hint,
-            "total": total,
-            "succeeded": succeeded,
-            "failed": failed,
-            "deduplicated": deduplicated,
-        }
+        "error": Value::Object(err_obj),
     })
     .to_string()
 }
@@ -681,10 +844,13 @@ fn run_batch(
         Mutex::new(Box::new(io::stdout()))
     };
 
+    let batch_started = Instant::now();
     let pending_count = pending.len();
     let queue: Mutex<VecDeque<(usize, String)>> = Mutex::new(pending);
     let succeeded = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
+    let latencies_ms: Mutex<Vec<u64>> = Mutex::new(Vec::with_capacity(pending_count));
+    let failure_map: Mutex<BTreeMap<String, (usize, String)>> = Mutex::new(BTreeMap::new());
     let write_error: Mutex<Option<String>> = Mutex::new(None);
     let worker_count = concurrency.min(pending_count);
 
@@ -697,6 +863,7 @@ fn run_batch(
                 };
                 let Some((index, url)) = item else { break };
 
+                let req_started = Instant::now();
                 let outcome = match validate_http_url(&url) {
                     Ok(_) => match mode {
                         BatchMode::Get => network::fetch_request_document_with_rate_limiter(
@@ -714,6 +881,11 @@ fn run_batch(
                     },
                     Err(err) => Err(err),
                 };
+                let elapsed_ms = req_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                {
+                    let mut guard = latencies_ms.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.push(elapsed_ms);
+                }
 
                 let is_ok = outcome.is_ok();
                 let record = match outcome {
@@ -731,12 +903,39 @@ fn run_batch(
                     }
                     Err(err) => {
                         failed.fetch_add(1, Ordering::Relaxed);
+                        let err_obj =
+                            compact_batch_error(extract_error_object(err), &url, options.format);
+                        let err_kind = err_obj
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error")
+                            .to_owned();
+                        let err_hint = err_obj
+                            .get("recovery_command")
+                            .and_then(Value::as_str)
+                            .map(|cmd| format!("Try: {cmd}"))
+                            .or_else(|| {
+                                err_obj
+                                    .get("hint")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                "Inspect lines with \"ok\":false in the NDJSON output".to_owned()
+                            });
+                        {
+                            let mut guard = failure_map.lock().unwrap_or_else(|p| p.into_inner());
+                            guard
+                                .entry(err_kind)
+                                .and_modify(|(count, _)| *count += 1)
+                                .or_insert((1, err_hint));
+                        }
                         json!({
                             "schema_version": 1,
                             "index": index,
                             "url": url,
                             "ok": false,
-                            "error": compact_batch_error(extract_error_object(err), &url, options.format),
+                            "error": err_obj,
                         })
                     }
                 };
@@ -793,6 +992,30 @@ fn run_batch(
 
     let ok_count = succeeded.load(Ordering::Relaxed);
     let err_count = failed.load(Ordering::Relaxed);
+    let wall_ms = batch_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let latency =
+        compute_latency_stats(&latencies_ms.into_inner().unwrap_or_else(|p| p.into_inner()));
+    let mut failure_groups: Vec<FailureGroup> = failure_map
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .into_iter()
+        .map(|(kind, (count, hint))| FailureGroup { kind, count, hint })
+        .collect();
+    failure_groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.kind.cmp(&b.kind)));
+
+    let telemetry = BatchTelemetry {
+        total,
+        succeeded: ok_count,
+        failed: err_count,
+        skipped,
+        deduplicated: deduped.deduplicated,
+        wall_ms,
+        latency,
+        failure_groups,
+    };
 
     if let Some(path) = &options.out {
         let mut summary = json!({
@@ -803,7 +1026,17 @@ fn run_batch(
             "succeeded": ok_count,
             "failed": err_count,
             "deduplicated": deduped.deduplicated,
+            "wall_ms": wall_ms,
         });
+        if let Some(lat) = latency {
+            summary["latency_ms"] = json!({
+                "count": lat.count,
+                "min": lat.min_ms,
+                "p50": lat.p50_ms,
+                "p95": lat.p95_ms,
+                "max": lat.max_ms,
+            });
+        }
         if checkpoint.is_some() {
             summary["skipped"] = json!(skipped);
         }
@@ -811,6 +1044,12 @@ fn run_batch(
     }
 
     if err_count == 0 {
+        if io::stderr().is_terminal() {
+            eprintln!(
+                "{}",
+                format_batch_summary(&telemetry, crate::ai_ergonomics::should_color_stderr())
+            );
+        }
         return Ok(());
     }
     if ok_count > 0 || skipped > 0 {
@@ -824,6 +1063,7 @@ fn run_batch(
             ok_count,
             err_count,
             deduped.deduplicated,
+            Some(&telemetry),
         ));
     }
     Err(batch_summary_error(
@@ -834,6 +1074,7 @@ fn run_batch(
         0,
         err_count,
         deduped.deduplicated,
+        Some(&telemetry),
     ))
 }
 
@@ -1371,6 +1612,7 @@ fn run_explain_batch(
             succeeded,
             failed,
             deduped.deduplicated,
+            None,
         ));
     }
     Err(batch_summary_error(
@@ -1381,6 +1623,7 @@ fn run_explain_batch(
         0,
         failed,
         deduped.deduplicated,
+        None,
     ))
 }
 
@@ -1591,5 +1834,122 @@ mod tests {
         assert!(validate_batch_concurrency(1).is_ok());
         assert!(validate_batch_concurrency(MAX_BATCH_CONCURRENCY).is_ok());
         assert!(validate_batch_concurrency(MAX_BATCH_CONCURRENCY + 1).is_err());
+    }
+
+    #[test]
+    fn compute_latency_stats_computes_exact_p50_and_p95() {
+        assert_eq!(compute_latency_stats(&[]), None);
+        assert_eq!(
+            compute_latency_stats(&[120]),
+            Some(LatencyStats {
+                count: 1,
+                min_ms: 120,
+                p50_ms: 120,
+                p95_ms: 120,
+                max_ms: 120,
+            })
+        );
+
+        let samples: Vec<u64> = (1..=20).map(|i| i * 50).collect();
+        let stats = compute_latency_stats(&samples).expect("stats");
+        assert_eq!(stats.count, 20);
+        assert_eq!(stats.min_ms, 50);
+        assert_eq!(stats.p50_ms, 500);
+        assert_eq!(stats.p95_ms, 950);
+        assert_eq!(stats.max_ms, 1000);
+    }
+
+    #[test]
+    fn format_batch_summary_renders_breakdown_latency_and_grouped_hints() {
+        let telemetry = BatchTelemetry {
+            total: 10,
+            succeeded: 7,
+            failed: 3,
+            skipped: 1,
+            deduplicated: 2,
+            wall_ms: 1420,
+            latency: Some(LatencyStats {
+                count: 9,
+                min_ms: 42,
+                p50_ms: 185,
+                p95_ms: 640,
+                max_ms: 810,
+            }),
+            failure_groups: vec![
+                FailureGroup {
+                    kind: "timeout".to_owned(),
+                    count: 2,
+                    hint: "Try: rscr auto https://example.com --timeout 30".to_owned(),
+                },
+                FailureGroup {
+                    kind: "bot_wall".to_owned(),
+                    count: 1,
+                    hint: "Try: rscr fetch https://example.com/wall".to_owned(),
+                },
+            ],
+        };
+
+        let plain = format_batch_summary(&telemetry, false);
+        assert!(
+            !plain.contains('\x1b'),
+            "plain summary must not contain ANSI"
+        );
+        assert!(plain.contains(
+            "Batch summary: 7/10 succeeded, 3 failed (1 skipped, 2 deduplicated) in 1.42s"
+        ));
+        assert!(plain.contains("Latency: p50 185ms | p95 640ms | min 42ms | max 810ms"));
+        assert!(plain.contains("Failures by kind:"));
+        assert!(plain.contains("- timeout (2): Try: rscr auto https://example.com --timeout 30"));
+        assert!(plain.contains("- bot_wall (1): Try: rscr fetch https://example.com/wall"));
+
+        let colored = format_batch_summary(&telemetry, true);
+        assert!(colored.contains("\x1b[32m7/10 succeeded\x1b[0m"));
+        assert!(colored.contains("\x1b[31m3 failed\x1b[0m"));
+
+        // Verify batch_summary_error includes additive telemetry without dropping legacy fields.
+        let err_str = batch_summary_error(
+            "partial_failure",
+            "partial failure",
+            "Inspect NDJSON",
+            10,
+            7,
+            3,
+            2,
+            Some(&telemetry),
+        );
+        let parsed: Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(parsed["error"]["total"], 10);
+        assert_eq!(parsed["error"]["succeeded"], 7);
+        assert_eq!(parsed["error"]["failed"], 3);
+        assert_eq!(parsed["error"]["latency_ms"]["p50"], 185);
+        assert_eq!(parsed["error"]["latency_ms"]["p95"], 640);
+        assert_eq!(
+            parsed["error"]["failure_breakdown"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(parsed["error"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Latency: p50 185ms | p95 640ms"));
+    }
+
+    #[test]
+    fn compact_batch_result_uses_smart_markdown_truncation() {
+        let doc = json!({
+            "url": "https://example.com/code",
+            "status": 200,
+            "content": {
+                "markdown": "# Code\n\n```rust\nfn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\n```\n"
+            }
+        });
+        let compact =
+            compact_batch_result(doc, "https://example.com/code", OutputFormat::Md, Some(45));
+        assert_eq!(compact["truncated"], true);
+        let md = compact["markdown"].as_str().unwrap();
+        assert_eq!(md.matches("```").count(), 2, "must close open fence: {md}");
+        assert!(md.contains("pass --max-chars 0 for full output]"));
     }
 }
