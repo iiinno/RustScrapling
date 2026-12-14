@@ -21,9 +21,9 @@ use libxml::bindings::{
     htmlCreateMemoryParserCtxt, htmlCtxtUseOptions, htmlFreeParserCtxt, htmlParseDocument,
     htmlParserOption_HTML_PARSE_COMPACT, htmlParserOption_HTML_PARSE_HUGE,
     htmlParserOption_HTML_PARSE_NOBLANKS, htmlParserOption_HTML_PARSE_NOERROR,
-    htmlParserOption_HTML_PARSE_NOWARNING, htmlParserOption_HTML_PARSE_RECOVER, htmlTagLookup,
-    xmlChar, xmlCharEncoding_XML_CHAR_ENCODING_UTF8, xmlInitParser, xmlSAXHandler,
-    xmlSwitchEncoding, xmlSwitchEncodingName,
+    htmlParserOption_HTML_PARSE_NOWARNING, htmlParserOption_HTML_PARSE_RECOVER, xmlChar,
+    xmlCharEncoding_XML_CHAR_ENCODING_UTF8, xmlInitParser, xmlSAXHandler, xmlSwitchEncoding,
+    xmlSwitchEncodingName,
 };
 use std::borrow::Cow;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -250,24 +250,66 @@ struct SaxState {
 }
 
 #[inline]
-unsafe fn tag_drops_blanks(name_ptr: *const xmlChar, tag: &str) -> bool {
-    match tag {
-        // Common HTML4 elements that keep whitespace text nodes under HTML_PARSE_NOBLANKS.
-        "div" | "span" | "a" | "p" | "td" | "th" | "li" | "body" | "h1" | "h2" | "h3" | "h4"
-        | "h5" | "h6" | "strong" | "em" | "b" | "i" | "u" | "small" | "sub" | "sup" | "code"
-        | "pre" | "blockquote" | "form" | "label" | "button" | "input" | "textarea" | "option"
-        | "img" | "br" | "hr" | "meta" | "link" | "title" | "dd" | "dt" | "caption"
-        | "fieldset" | "legend" | "iframe" | "noscript" | "object" | "q" | "cite" | "abbr"
-        | "address" => false,
-        // HTML4 container/raw elements that drop blank text nodes under HTML_PARSE_NOBLANKS.
-        "html" | "head" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "colgroup" | "ul"
-        | "ol" | "dl" | "select" | "optgroup" | "frameset" | "script" | "style" => true,
-        // HTML5 elements absent from libxml2's HTML4 table (`htmlTagLookup == NULL`).
-        "article" | "section" | "header" | "footer" | "main" | "nav" | "aside" | "time"
-        | "figure" | "figcaption" | "picture" | "source" | "video" | "audio" | "canvas" | "svg"
-        | "path" | "template" | "slot" | "details" | "summary" | "dialog" | "mark" => true,
-        _ => htmlTagLookup(name_ptr).is_null(),
-    }
+fn tag_drops_blanks(tag: &str) -> bool {
+    // Exact set of HTML4 elements for which libxml2's `areBlanks()` keeps
+    // whitespace-only text nodes under `HTML_PARSE_NOBLANKS`. All other tags
+    // (void elements, containers, `sub`/`sup`/`fieldset`/`textarea`/`title`/
+    // `option`, and HTML5 elements absent from libxml2's HTML4 table) drop them.
+    !matches!(
+        tag,
+        "a" | "abbr"
+            | "acronym"
+            | "address"
+            | "applet"
+            | "b"
+            | "bdo"
+            | "big"
+            | "blockquote"
+            | "body"
+            | "button"
+            | "caption"
+            | "center"
+            | "cite"
+            | "code"
+            | "dd"
+            | "del"
+            | "dfn"
+            | "div"
+            | "dt"
+            | "em"
+            | "font"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "i"
+            | "iframe"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "legend"
+            | "li"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "p"
+            | "pre"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "td"
+            | "th"
+            | "tt"
+            | "u"
+            | "var"
+    )
 }
 
 #[inline]
@@ -304,7 +346,7 @@ unsafe extern "C" fn sax_start_element(
     let parent = state.stack.last().map_or(state.dom.root, |&(id, _, _)| id);
     let tag_cow = cstr_to_cow(name.cast::<c_char>());
     let tag = intern_tag(&tag_cow);
-    let self_drops = tag_drops_blanks(name, tag.as_ref());
+    let self_drops = tag_drops_blanks(tag.as_ref());
     let (attrs, valueless) = parse_sax_attrs(atts);
     let id = state.dom.add_element_owned(parent, tag, attrs, valueless);
     state.stack.push((id, self_drops, self_drops));
