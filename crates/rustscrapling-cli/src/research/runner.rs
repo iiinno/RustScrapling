@@ -193,8 +193,9 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             (idx, lang, started.elapsed().as_millis() as u64, res)
                         });
                     }
-                    let mut results: Vec<(usize, String, u64, Result<Vec<SearchHit>, String>)> =
-                        Vec::new();
+                    type CommandSearchOutcome =
+                        (usize, String, u64, Result<Vec<SearchHit>, String>);
+                    let mut results: Vec<CommandSearchOutcome> = Vec::new();
                     while let Some(joined) = cmd_set.join_next().await {
                         match joined {
                             Ok(item) => results.push(item),
