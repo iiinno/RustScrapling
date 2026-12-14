@@ -9,7 +9,7 @@
 //! `setTimeout.toString()` stays `[native code]` and never introduces a bot-
 //! detection fingerprint.
 
-use crate::BrowserPage;
+use crate::{BrowserBackend, BrowserPage, CONTENT_WAIT_MS, THIN_PAGE_TEXT};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -25,6 +25,105 @@ pub(crate) const EMBEDDED_TURNSTILE_MIN_TEXT: u64 = 20;
 /// no main-frame navigation) required to finish early on a settled, non-empty
 /// embedded-Turnstile page such as `nowsecure.nl` (#110).
 pub(crate) const EMBEDDED_TURNSTILE_QUIET: Duration = Duration::from_millis(2_500);
+
+/// Minimum non-whitespace text length for Chrome to treat a page as rich and
+/// exit content wait immediately once stabilized (zero D-048 8 s tax).
+pub const CHROME_RICH_FAST_EXIT_TEXT: u64 = 400;
+/// Minimum elapsed hydration grace on Chrome before exiting an empty/very-thin
+/// SPA shell (`text < THIN_PAGE_TEXT`), so late-hydrated SPAs that kick off a
+/// microtask/fetch right after `load` are still caught.
+pub const CHROME_SPA_HYDRATION_GRACE: Duration = Duration::from_millis(600);
+
+/// Pure verdict from [`evaluate_content_readiness`] describing whether
+/// post-load content wait should exit immediately or continue polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastExitVerdict {
+    /// Rich content (`>= THIN_PAGE_TEXT` or `>= CHROME_RICH_FAST_EXIT_TEXT`) is
+    /// already rendered and stable: exit immediately without paying D-048.
+    ExitRich,
+    /// Chrome thin/short page is idle (no in-flight requests, no DOM mutations)
+    /// and has exceeded its quiet exit window.
+    ExitSettled,
+    /// Hard upper bound or base deadline reached with no active work.
+    ExitBudget,
+    /// Empty or mutating SPA shell still hydrating: keep waiting.
+    WaitHydration,
+    /// Data/script/stylesheet requests are still in flight: keep waiting.
+    WaitInFlight,
+    /// Backend requires the full D-048 base floor (Obscura / Conservative).
+    WaitBaseFloor,
+}
+
+impl FastExitVerdict {
+    /// Returns `true` when content wait may stop now.
+    #[inline]
+    pub const fn should_exit(self) -> bool {
+        matches!(self, Self::ExitRich | Self::ExitSettled | Self::ExitBudget)
+    }
+}
+
+/// Evaluate whether post-load content wait can exit cleanly for `backend`.
+///
+/// Direct Chrome sessions exit immediately once rich content stabilizes (never
+/// paying Obscura's 8 s D-048 floor), while still waiting for late-hydrated
+/// SPAs whose DOM is empty/mutating or whose data/script fetches are in flight.
+pub fn evaluate_content_readiness(
+    backend: BrowserBackend,
+    elapsed: Duration,
+    snap: PageActivity,
+    last_nodes: Option<u64>,
+    in_flight: bool,
+    quiet: Duration,
+) -> FastExitVerdict {
+    let caps = backend.capabilities();
+    if elapsed.as_millis() >= MAX_ACTIVE_CONTENT_WAIT_MS as u128 {
+        return FastExitVerdict::ExitBudget;
+    }
+
+    let nodes_mutating = snap.nodes.is_some() && last_nodes.is_some() && snap.nodes != last_nodes;
+    let text = snap.text.unwrap_or(0);
+
+    // Rich content already rendered: exit immediately on any backend once
+    // text crosses THIN_PAGE_TEXT (or CHROME_RICH_FAST_EXIT_TEXT when Chrome).
+    if snap
+        .text
+        .is_some_and(|len| len >= CHROME_RICH_FAST_EXIT_TEXT)
+        || (snap.text.is_some_and(|len| len >= THIN_PAGE_TEXT) && !nodes_mutating)
+    {
+        return FastExitVerdict::ExitRich;
+    }
+
+    if let Some(quiet_exit) = caps.thin_page_quiet_exit {
+        // Direct Chrome fast-exit path: never pay Obscura's 8 s D-048 floor,
+        // but protect late-hydrated SPAs (empty shell, mutating DOM, or
+        // in-flight requests).
+        if in_flight {
+            return FastExitVerdict::WaitInFlight;
+        }
+        if nodes_mutating || (text < THIN_PAGE_TEXT && elapsed < CHROME_SPA_HYDRATION_GRACE) {
+            return FastExitVerdict::WaitHydration;
+        }
+        if quiet >= quiet_exit {
+            return FastExitVerdict::ExitSettled;
+        }
+        if elapsed.as_millis() >= CONTENT_WAIT_MS as u128 && quiet >= ACTIVE_EXTENSION_GRACE {
+            return FastExitVerdict::ExitBudget;
+        }
+        return FastExitVerdict::WaitHydration;
+    }
+
+    // Obscura / Conservative: preserve the full D-048 base floor.
+    if elapsed.as_millis() < caps.content_wait_base_ms as u128 {
+        return FastExitVerdict::WaitBaseFloor;
+    }
+    if in_flight {
+        return FastExitVerdict::WaitInFlight;
+    }
+    if nodes_mutating || quiet < ACTIVE_EXTENSION_GRACE {
+        return FastExitVerdict::WaitHydration;
+    }
+    FastExitVerdict::ExitBudget
+}
 
 /// Pure gate for early exit on a settled, non-empty embedded-Turnstile page (#110).
 /// Generic pages without an embedded Turnstile script keep the full D-048 window.
@@ -44,10 +143,10 @@ pub(crate) fn should_stop_embedded_turnstile_wait(
 /// or of the body when it has none, paired with total element node count so
 /// ongoing DOM mutations keep the wait active. Navigation and footers sit
 /// outside `<main>`, so an app still loading its content reads as thin.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PageActivity {
-    pub(crate) text: Option<u64>,
-    pub(crate) nodes: Option<u64>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageActivity {
+    pub text: Option<u64>,
+    pub nodes: Option<u64>,
 }
 
 const ACTIVITY_SNAPSHOT_EXPRESSION: &str = "(() => {   const m = document.querySelector('main, [role=main]');   const t = (m || document.body || {}).innerText || '';   const text = t.replace(/\\s+/g, '').length;   const nodes = document.getElementsByTagName('*').length;   return [text, nodes]; })()";

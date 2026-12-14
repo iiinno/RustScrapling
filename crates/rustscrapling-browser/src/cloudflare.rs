@@ -13,7 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 
-use crate::{BrowserAction, BrowserError, BrowserPage, LoadState, MouseButton, PointerTarget};
+pub use crate::actions::{
+    minimum_jerk_s, minimum_jerk_velocity, plan_human_trajectory, HumanTrajectoryConfig,
+    TrajectoryPoint,
+};
+use crate::{BrowserAction, BrowserError, BrowserPage, LoadState, MouseButton};
 
 /// Upstream `_detect_cloudflare`: the flavour decides which solve path runs, so
 /// it is read from the document rather than from the status code.
@@ -516,23 +520,27 @@ async fn locate_widget(
 
 /// Upstream presses 26-28 px right and 25-27 px below the box corner with a
 /// 100-200 ms press delay; a failed click is not fatal there either.
+/// Approaches the checkbox along a minimum-jerk human trajectory via raw CDP
+/// `Input.dispatchMouseEvent` (zero `Runtime.enable`).
 async fn press_widget(page: &BrowserPage, x: f64, y: f64, timeout_ms: f64) {
-    let point = PointerTarget::Point {
-        x: x + jitter(26.0),
-        y: y + jitter(25.0),
-    };
-    let _ = page
-        .run_actions(
-            &[BrowserAction::Click {
-                target: point,
-                timeout_ms,
-                button: MouseButton::Left,
-                click_count: 1,
-                delay_ms: press_delay(),
-            }],
-            false,
-        )
-        .await;
+    let target_x = x + jitter(26.0);
+    let target_y = y + jitter(25.0);
+    let cfg = HumanTrajectoryConfig::turnstile();
+    let click = page.human_click_point(
+        target_x,
+        target_y,
+        MouseButton::Left,
+        1,
+        press_delay(),
+        &cfg,
+    );
+    if timeout_ms > 0.0 && timeout_ms.is_finite() {
+        if let Ok(budget) = Duration::try_from_secs_f64(timeout_ms / 1000.0) {
+            let _ = tokio::time::timeout(budget, click).await;
+            return;
+        }
+    }
+    let _ = click.await;
 }
 
 /// The wait-page path: wake on main-frame navigation/lifecycle events until

@@ -21,6 +21,10 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 
+pub use crate::content_wait::{
+    evaluate_content_readiness, FastExitVerdict, PageActivity, CHROME_RICH_FAST_EXIT_TEXT,
+    CHROME_SPA_HYDRATION_GRACE,
+};
 use crate::transport::{BrowserError, CdpEvent};
 #[cfg(test)]
 use crate::READY_LOAD_GRACE;
@@ -92,6 +96,21 @@ pub(crate) const GROWING_LOADING_PROBES: u32 = 3;
 /// text (`>= GROWING_LOADING_TEXT_MIN`) while stuck in `loading` before exiting
 /// early regardless of DOM churn (~6 s at 500 ms probe interval) (#85).
 pub(crate) const SUBSTANTIAL_LOADING_CEILING_PROBES: u32 = 12;
+
+/// Minimum non-whitespace rendered text length on a direct Chrome session to
+/// allow fast-exit readiness once content stabilizes (avoids waiting extra
+/// probe cycles on rich server-rendered or hydrated pages while keeping thin
+/// SPA shells on the full stability streak).
+pub const RICH_STABLE_FAST_EXIT_TEXT_MIN: u64 = 2_400;
+
+/// Consecutive stable probes required on a direct Chrome session when
+/// `text_len >= RICH_STABLE_FAST_EXIT_TEXT_MIN` and no requests are in flight.
+pub const RICH_STABLE_FAST_EXIT_PROBES: u32 = 2;
+
+/// Returns the layout-free readiness probe JavaScript expression.
+pub const fn probe_expression() -> &'static str {
+    PROBE_EXPRESSION
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingNavTiming {
@@ -438,6 +457,63 @@ impl NavReadinessTracker {
         }
     }
 
+    /// Chrome fast-exit readiness observation: exits immediately on `complete`
+    /// (for usable non-challenge targets) or on rich idle `interactive` pages
+    /// (`text_len >= RICH_STABLE_FAST_EXIT_TEXT_MIN` and `!in_flight`), and
+    /// shortens the `loading` stability streak to [`RICH_STABLE_FAST_EXIT_PROBES`]
+    /// when rich non-challenge content has stabilized with no in-flight fetches.
+    /// Thin or hydrating SPAs (`text_len < RICH_STABLE_FAST_EXIT_TEXT_MIN` or
+    /// `in_flight == true`) keep the full stability requirements.
+    pub fn observe_chrome_fast_exit(
+        &mut self,
+        probe: &NavProbe,
+        target_url: &str,
+        prior_url: Option<&str>,
+        in_flight: bool,
+    ) -> PostCommitReadiness {
+        let href = probe.href.trim();
+        if !is_usable_target_href(href, target_url, prior_url, &probe.title) {
+            self.reset();
+            return PostCommitReadiness::NotReady;
+        }
+        let is_rich_idle = !in_flight && probe.text_len >= RICH_STABLE_FAST_EXIT_TEXT_MIN;
+        match probe.ready_state.as_str() {
+            "complete" => {
+                if probe.text_len >= EARLY_READY_TEXT_MIN || !in_flight {
+                    PostCommitReadiness::ReadyState
+                } else {
+                    PostCommitReadiness::NotReady
+                }
+            }
+            "interactive" => {
+                self.reset_stable_loading();
+                if is_rich_idle || self.consecutive_interactive {
+                    PostCommitReadiness::ReadyState
+                } else {
+                    self.consecutive_interactive = true;
+                    PostCommitReadiness::NotReady
+                }
+            }
+            "loading" => {
+                self.consecutive_interactive = false;
+                let required = if is_rich_idle {
+                    RICH_STABLE_FAST_EXIT_PROBES
+                } else {
+                    STABLE_LOADING_PROBES
+                };
+                if self.check_loading_stability(href, probe.text_len, required) {
+                    PostCommitReadiness::StableLoading
+                } else {
+                    PostCommitReadiness::NotReady
+                }
+            }
+            _ => {
+                self.reset();
+                PostCommitReadiness::NotReady
+            }
+        }
+    }
+
     /// Observe a bare `document.readyState` string (for minimal CDP servers or
     /// mocks that reply with a string rather than a `NavProbe` object).
     pub(crate) fn observe_ready_state_only(&mut self, state: Option<&str>) -> PostCommitReadiness {
@@ -638,12 +714,24 @@ impl BrowserPage {
                                 }
                                 if timing.allow_early_ready {
                                     if let Some(probe) = maybe_probe {
-                                        if tracker.observe_pending(
-                                            &probe,
-                                            url,
-                                            prior_url,
-                                            timing.stable_loading_probes,
-                                        ) {
+                                        let ready = if self.capabilities().supports_isolated_world {
+                                            let in_flight = if self.network_enabled {
+                                                !self.snapshot_in_flight().await.is_empty()
+                                            } else {
+                                                false
+                                            };
+                                            tracker.observe_chrome_fast_exit(
+                                                &probe, url, prior_url, in_flight,
+                                            ) != PostCommitReadiness::NotReady
+                                        } else {
+                                            tracker.observe_pending(
+                                                &probe,
+                                                url,
+                                                prior_url,
+                                                timing.stable_loading_probes,
+                                            )
+                                        };
+                                        if ready {
                                             return Ok(PendingNavOutcome::EarlyReady);
                                         }
                                     } else {

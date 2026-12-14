@@ -768,24 +768,360 @@ fn millis(ms: f64) -> Duration {
     Duration::try_from_secs_f64(ms.max(0.0) / 1000.0).unwrap_or(Duration::MAX)
 }
 
-/// Small non-cryptographic generator for human-like `slowly` delays.
+/// Small non-cryptographic generator for human-like `slowly` delays and
+/// minimum-jerk trajectory variation (SplitMix64 + xorshift64).
 struct Jitter(u64);
 
 impl Jitter {
     fn new() -> Self {
-        let seed = SystemTime::now()
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        let t = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9e37_79b9_7f4a_7c15);
-        Self(seed | 1)
+        let c = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        Self::from_seed(t ^ c)
     }
 
-    fn between(&mut self, low: f64, high: f64) -> f64 {
+    fn from_seed(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        Self(if z == 0 { 0x9e37_79b9_7f4a_7c15 } else { z })
+    }
+
+    #[inline]
+    fn next_unit(&mut self) -> f64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        low + (high - low) * ((self.0 >> 11) as f64 / (1u64 << 53) as f64)
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
     }
+
+    #[inline]
+    fn between(&mut self, low: f64, high: f64) -> f64 {
+        if high <= low {
+            return low;
+        }
+        low + (high - low) * self.next_unit()
+    }
+}
+
+/// Configuration for the pure-Rust minimum-jerk human mouse trajectory engine.
+///
+/// Models point-to-point human hand movement using the Flash & Hogan (1985)
+/// quintic minimum-jerk polynomial `s(t) = 10t³ - 15t⁴ + 6t⁵`, combined with
+/// a smooth lateral arc, endpoint-attenuated micro-jitter, optional overshoot
+/// and settle phase, and Fitts's-law inter-step timing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HumanTrajectoryConfig {
+    /// Minimum number of primary trajectory samples (clamped to `>= 2`).
+    pub min_steps: u32,
+    /// Maximum number of primary trajectory samples.
+    pub max_steps: u32,
+    /// Maximum perpendicular arc bow as a fraction of Euclidean distance.
+    pub max_arc_ratio: f64,
+    /// Hard cap on perpendicular arc bow in CSS pixels.
+    pub max_arc_px: f64,
+    /// Maximum per-axis micro-jitter amplitude in CSS pixels (attenuated by
+    /// `sin(pi * t)` so start and end points have zero jitter).
+    pub max_jitter_px: f64,
+    /// Minimum distance (CSS px) before an overshoot+settle phase is added.
+    pub overshoot_min_distance: f64,
+    /// Overshoot magnitude as `(min_ratio, max_ratio)` of travel distance.
+    pub overshoot_ratio_range: (f64, f64),
+    /// Hard cap on overshoot distance in CSS pixels (`0.0` disables overshoot).
+    pub max_overshoot_px: f64,
+    /// Number of corrective settle steps after overshoot.
+    pub settle_steps: u32,
+    /// Bounds `(min_ms, max_ms)` for total trajectory movement duration.
+    pub duration_ms_bounds: (f64, f64),
+    /// Pre-click hover settle pause `(min_ms, max_ms)` before `mousePressed`.
+    pub pre_click_pause_ms: (f64, f64),
+    /// Optional deterministic PRNG seed (for reproducible tests/benchmarks).
+    pub seed: Option<u64>,
+}
+
+impl Default for HumanTrajectoryConfig {
+    fn default() -> Self {
+        Self {
+            min_steps: 8,
+            max_steps: 24,
+            max_arc_ratio: 0.06,
+            max_arc_px: 24.0,
+            max_jitter_px: 1.25,
+            overshoot_min_distance: 45.0,
+            overshoot_ratio_range: (0.015, 0.045),
+            max_overshoot_px: 12.0,
+            settle_steps: 4,
+            duration_ms_bounds: (95.0, 340.0),
+            pre_click_pause_ms: (20.0, 65.0),
+            seed: None,
+        }
+    }
+}
+
+impl HumanTrajectoryConfig {
+    /// Tuned profile for Cloudflare Turnstile and interactive widget clicks:
+    /// realistic minimum-jerk sweep with subtle overshoot/settle while keeping
+    /// total latency compact (~110–210 ms).
+    pub fn turnstile() -> Self {
+        Self {
+            min_steps: 10,
+            max_steps: 20,
+            max_arc_ratio: 0.055,
+            max_arc_px: 18.0,
+            max_jitter_px: 1.1,
+            overshoot_min_distance: 40.0,
+            overshoot_ratio_range: (0.015, 0.04),
+            max_overshoot_px: 9.0,
+            settle_steps: 4,
+            duration_ms_bounds: (110.0, 210.0),
+            pre_click_pause_ms: (25.0, 55.0),
+            seed: None,
+        }
+    }
+
+    /// Zero-sleep profile for deterministic mock-CDP tests and benchmarks.
+    pub fn zero_delay(seed: u64) -> Self {
+        Self {
+            duration_ms_bounds: (0.0, 0.0),
+            pre_click_pause_ms: (0.0, 0.0),
+            seed: Some(seed),
+            ..Self::default()
+        }
+    }
+}
+
+/// One sample in a planned minimum-jerk pointer trajectory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrajectoryPoint {
+    pub x: f64,
+    pub y: f64,
+    /// Inter-step delay in milliseconds before dispatching this point.
+    pub delay_ms: f64,
+}
+
+/// Quintic minimum-jerk progress curve `s(t) = 10t³ - 15t⁴ + 6t⁵` clamped to
+/// `t ∈ [0, 1]`. Satisfies `s(0) = 0`, `s(1) = 1`, `s'(0) = s'(1) = 0`, and
+/// `s''(0) = s''(1) = 0` with a symmetric bell-shaped velocity profile.
+#[inline]
+pub fn minimum_jerk_s(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    t3 * (10.0 + t * (-15.0 + 6.0 * t))
+}
+
+/// Analytical first derivative `s'(t) = 30t² - 60t³ + 30t⁴ = 30 t² (1 - t)²`
+/// of [`minimum_jerk_s`], peaking at `t = 0.5` (`s'(0.5) = 1.875`).
+#[inline]
+pub fn minimum_jerk_velocity(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let one_minus_t = 1.0 - t;
+    30.0 * t * t * one_minus_t * one_minus_t
+}
+
+/// Plan a pure-Rust minimum-jerk human pointer trajectory from `from` to `to`.
+///
+/// Guarantees:
+/// - Non-empty output whose final point equals `to` exactly (zero residual
+///   error at the click target).
+/// - All coordinates and delays are finite (`delay_ms >= 0.0`).
+/// - Smooth quintic velocity profile with bounded lateral arc, endpoint-zeroed
+///   micro-jitter, and optional overshoot + corrective settle phase.
+pub fn plan_human_trajectory(
+    from: (f64, f64),
+    to: (f64, f64),
+    config: &HumanTrajectoryConfig,
+) -> Vec<TrajectoryPoint> {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist < 0.5 {
+        return vec![TrajectoryPoint {
+            x: to.0,
+            y: to.1,
+            delay_ms: 0.0,
+        }];
+    }
+
+    let mut rng = match config.seed {
+        Some(seed) => Jitter::from_seed(seed),
+        None => Jitter::new(),
+    };
+
+    let min_steps = config.min_steps.max(2);
+    let max_steps = config.max_steps.max(min_steps);
+    let fitts_steps = (6.0 + 3.0 * (1.0 + dist / 12.0).log2()).round() as u32;
+    let primary_steps = fitts_steps.clamp(min_steps, max_steps);
+
+    let do_overshoot = config.max_overshoot_px > 0.0
+        && config.settle_steps >= 2
+        && dist >= config.overshoot_min_distance;
+
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let nx = -uy;
+    let ny = ux;
+
+    let (primary_target, settle_steps) = if do_overshoot {
+        let ratio = rng.between(
+            config.overshoot_ratio_range.0.max(0.0),
+            config.overshoot_ratio_range.1.max(0.0),
+        );
+        let over_mag = (dist * ratio).min(config.max_overshoot_px).max(1.5);
+        let lateral_slip = rng
+            .between(-2.5, 2.5)
+            .clamp(-over_mag * 0.5, over_mag * 0.5);
+        (
+            (
+                to.0 + ux * over_mag + nx * lateral_slip,
+                to.1 + uy * over_mag + ny * lateral_slip,
+            ),
+            config.settle_steps,
+        )
+    } else {
+        (to, 0)
+    };
+
+    let total_steps = primary_steps + settle_steps;
+    let mut points = Vec::with_capacity(total_steps as usize);
+
+    // Fitts's-law total duration, bounded by config.
+    let (dur_lo, dur_hi) = (
+        config.duration_ms_bounds.0.max(0.0),
+        config
+            .duration_ms_bounds
+            .1
+            .max(config.duration_ms_bounds.0.max(0.0)),
+    );
+    let base_duration_ms = if dur_hi <= 0.0 {
+        0.0
+    } else {
+        let fitts_ms = 85.0 + 34.0 * (1.0 + dist / 16.0).log2();
+        let jittered = fitts_ms * rng.between(0.9, 1.12);
+        jittered.clamp(dur_lo, dur_hi)
+    };
+
+    // Split total duration: ~82% primary stroke, ~18% overshoot settle.
+    let (primary_dur_ms, settle_dur_ms) = if settle_steps > 0 {
+        (base_duration_ms * 0.82, base_duration_ms * 0.18)
+    } else {
+        (base_duration_ms, 0.0)
+    };
+
+    // Lateral arc amplitude for the primary stroke.
+    let max_arc = (dist * config.max_arc_ratio.max(0.0)).min(config.max_arc_px.max(0.0));
+    let arc_amp = if max_arc > 0.0 {
+        rng.between(-max_arc, max_arc)
+    } else {
+        0.0
+    };
+    let jitter_cap = config.max_jitter_px.max(0.0);
+
+    // Precompute natural inter-step timing weights (slower near start/end,
+    // faster near mid-stroke peak velocity).
+    let primary_delays = distribute_step_delays(primary_steps, primary_dur_ms, &mut rng);
+
+    let pdx = primary_target.0 - from.0;
+    let pdy = primary_target.1 - from.1;
+    let pdist = pdx.hypot(pdy).max(1e-6);
+    let pnx = -pdy / pdist;
+    let pny = pdx / pdist;
+
+    for step in 1..=primary_steps {
+        let t = f64::from(step) / f64::from(primary_steps);
+        let s = minimum_jerk_s(t);
+        let envelope = (std::f64::consts::PI * t).sin();
+        let arc = arc_amp * (std::f64::consts::PI * s).sin();
+        let (jx, jy) = if step == primary_steps || jitter_cap <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            (
+                rng.between(-jitter_cap, jitter_cap) * envelope,
+                rng.between(-jitter_cap, jitter_cap) * envelope,
+            )
+        };
+        let x = if step == primary_steps {
+            primary_target.0
+        } else {
+            from.0 + pdx * s + pnx * arc + jx
+        };
+        let y = if step == primary_steps {
+            primary_target.1
+        } else {
+            from.1 + pdy * s + pny * arc + jy
+        };
+        points.push(TrajectoryPoint {
+            x,
+            y,
+            delay_ms: primary_delays[(step - 1) as usize],
+        });
+    }
+
+    if settle_steps > 0 {
+        let settle_delays = distribute_step_delays(settle_steps, settle_dur_ms, &mut rng);
+        let sdx = to.0 - primary_target.0;
+        let sdy = to.1 - primary_target.1;
+        let settle_jitter = (jitter_cap * 0.35).min(0.5);
+        for step in 1..=settle_steps {
+            let t = f64::from(step) / f64::from(settle_steps);
+            let s = minimum_jerk_s(t);
+            let envelope = (std::f64::consts::PI * t).sin();
+            let (jx, jy) = if step == settle_steps || settle_jitter <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                (
+                    rng.between(-settle_jitter, settle_jitter) * envelope,
+                    rng.between(-settle_jitter, settle_jitter) * envelope,
+                )
+            };
+            let x = if step == settle_steps {
+                to.0
+            } else {
+                primary_target.0 + sdx * s + jx
+            };
+            let y = if step == settle_steps {
+                to.1
+            } else {
+                primary_target.1 + sdy * s + jy
+            };
+            points.push(TrajectoryPoint {
+                x,
+                y,
+                delay_ms: settle_delays[(step - 1) as usize],
+            });
+        }
+    }
+
+    points
+}
+
+fn distribute_step_delays(steps: u32, total_ms: f64, rng: &mut Jitter) -> Vec<f64> {
+    let n = steps as usize;
+    if total_ms <= 0.0 || n == 0 {
+        return vec![0.0; n];
+    }
+    let mut weights = Vec::with_capacity(n);
+    let mut sum = 0.0;
+    for step in 1..=steps {
+        let t = (f64::from(step) - 0.5) / f64::from(steps);
+        // Inverse-velocity weighting: endpoints get slightly longer intervals
+        // than the fast mid-stroke, plus ±15% natural timing micro-jitter.
+        let vel = minimum_jerk_velocity(t);
+        let base_w = 1.0 / (0.65 + 0.55 * vel);
+        let w = base_w * rng.between(0.85, 1.15);
+        weights.push(w);
+        sum += w;
+    }
+    let scale = if sum > 0.0 { total_ms / sum } else { 0.0 };
+    for w in &mut weights {
+        *w *= scale;
+    }
+    weights
 }
 
 fn js_error(details: &Value) -> String {
@@ -1155,6 +1491,89 @@ impl BrowserPage {
                 0,
             )
             .await?;
+        }
+        Ok(())
+    }
+
+    /// Move the pointer to `(x, y)` along a minimum-jerk human trajectory
+    /// (`s(t) = 10t³ - 15t⁴ + 6t⁵`) with bounded micro-jitter, optional
+    /// overshoot/settle, and natural inter-step timing via raw CDP
+    /// `Input.dispatchMouseEvent` (zero `Runtime.enable`).
+    ///
+    /// If the pointer is still at the cold origin `(0, 0)`, an initial entry
+    /// position offset inside the viewport is seeded so the first move does
+    /// not originate from the top-left corner `(0, 0)`.
+    pub async fn human_mouse_move(
+        &self,
+        x: f64,
+        y: f64,
+        config: &HumanTrajectoryConfig,
+    ) -> Result<(), BrowserError> {
+        let mut from = self.monitor.lock().mouse;
+        if from.0 == 0.0 && from.1 == 0.0 && x.hypot(y) >= 1.0 {
+            let mut rng = match config.seed {
+                Some(seed) => Jitter::from_seed(seed ^ 0xa5a5_5a5a_f0f0_0f0f),
+                None => Jitter::new(),
+            };
+            let angle = rng.between(0.0, std::f64::consts::TAU);
+            let radius = rng.between(140.0, 290.0);
+            let start_x = (x + angle.cos() * radius).clamp(24.0, 1896.0);
+            let start_y = (y + angle.sin() * radius).clamp(24.0, 1056.0);
+            self.mouse_event("mouseMoved", start_x, start_y, None, 0)
+                .await?;
+            from = (start_x, start_y);
+        }
+        let trajectory = plan_human_trajectory(from, (x, y), config);
+        for pt in trajectory {
+            if pt.delay_ms > 0.0 {
+                tokio::time::sleep(millis(pt.delay_ms)).await;
+            }
+            self.mouse_event("mouseMoved", pt.x, pt.y, None, 0).await?;
+        }
+        Ok(())
+    }
+
+    /// Move along a minimum-jerk human trajectory to `(x, y)`, pause briefly
+    /// to hover/settle, then dispatch `mousePressed` / `mouseReleased` via raw
+    /// CDP `Input.dispatchMouseEvent` (zero `Runtime.enable`).
+    pub async fn human_click_point(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+        delay_ms: f64,
+        config: &HumanTrajectoryConfig,
+    ) -> Result<(), BrowserError> {
+        self.human_mouse_move(x, y, config).await?;
+        let (pause_lo, pause_hi) = (
+            config.pre_click_pause_ms.0.max(0.0),
+            config
+                .pre_click_pause_ms
+                .1
+                .max(config.pre_click_pause_ms.0.max(0.0)),
+        );
+        if pause_hi > 0.0 {
+            let mut rng = match config.seed {
+                Some(seed) => Jitter::from_seed(seed ^ 0x517c_c1b7_2722_0a95),
+                None => Jitter::new(),
+            };
+            let pause = rng.between(pause_lo, pause_hi);
+            if pause > 0.0 {
+                tokio::time::sleep(millis(pause)).await;
+            }
+        }
+        for count in 1..=click_count.max(1) {
+            self.mouse_event("mousePressed", x, y, Some(button), count)
+                .await?;
+            if delay_ms > 0.0 {
+                tokio::time::sleep(millis(delay_ms)).await;
+            }
+            self.mouse_event("mouseReleased", x, y, Some(button), count)
+                .await?;
+            if delay_ms > 0.0 && count < click_count {
+                tokio::time::sleep(millis(delay_ms)).await;
+            }
         }
         Ok(())
     }
@@ -1631,12 +2050,24 @@ impl BrowserPage {
                 timeout_ms,
                 steps,
             } => match target {
-                PointerTarget::Point { x, y } => self.mouse_move(*x, *y, *steps).await,
+                PointerTarget::Point { x, y } => {
+                    if jitter.is_some() {
+                        let cfg = HumanTrajectoryConfig::default();
+                        self.human_mouse_move(*x, *y, &cfg).await
+                    } else {
+                        self.mouse_move(*x, *y, *steps).await
+                    }
+                }
                 PointerTarget::Selector(selector) => {
                     let (x, y) = self
                         .element_pointer(selector, *timeout_ms, false, false)
                         .await?;
-                    self.mouse_move(x, y, 1).await
+                    if jitter.is_some() {
+                        let cfg = HumanTrajectoryConfig::default();
+                        self.human_mouse_move(x, y, &cfg).await
+                    } else {
+                        self.mouse_move(x, y, 1).await
+                    }
                 }
             },
             BrowserAction::Click {
@@ -1647,9 +2078,14 @@ impl BrowserPage {
                 delay_ms,
             } => match target {
                 PointerTarget::Point { x, y } => {
-                    let result = self
-                        .mouse_click(*x, *y, *button, *click_count, *delay_ms)
-                        .await;
+                    let result = if jitter.is_some() {
+                        let cfg = HumanTrajectoryConfig::default();
+                        self.human_click_point(*x, *y, *button, *click_count, *delay_ms, &cfg)
+                            .await
+                    } else {
+                        self.mouse_click(*x, *y, *button, *click_count, *delay_ms)
+                            .await
+                    };
                     if result.is_err() {
                         self.release_button(*button).await;
                     }
