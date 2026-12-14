@@ -5,6 +5,7 @@
 //! Zero runtime overhead when disabled: no directory or index files are created
 //! or read unless `--use-brain` is enabled or `rscr brain ...` is invoked.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -261,7 +262,10 @@ impl BrainMeta {
         if let Some(obj) = val.get("domain_ttls").and_then(Value::as_object) {
             for (k, v) in obj {
                 if let Some(secs) = v.as_u64() {
-                    meta.domain_ttls.insert(k.to_ascii_lowercase(), secs);
+                    let norm = k.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        meta.domain_ttls.insert(norm, secs);
+                    }
                 }
             }
         }
@@ -329,99 +333,122 @@ impl BrainDocument {
         ttl > 0 && now_secs.saturating_sub(self.indexed_at) < ttl
     }
 
-    fn to_json(&self) -> Value {
-        json!({
-            "url": self.url,
-            "canonical_url": self.canonical_url,
-            "domain": self.domain,
-            "title": self.title,
-            "headings": self.headings,
-            "body": self.body,
-            "tables": self.tables,
-            "source_kind": self.source_kind,
-            "content_hash": self.content_hash,
-            "status": self.status,
-            "provenance": self.provenance,
-            "indexed_at": self.indexed_at,
-            "last_accessed_at": self.last_accessed_at,
-            "ttl_secs": self.ttl_secs,
-            "topics": self.topics,
-        })
+    fn write_json_line(&self, buf: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+        #[inline]
+        fn push_str_json(buf: &mut Vec<u8>, s: &str) -> Result<(), serde_json::Error> {
+            if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+                buf.push(b'"');
+                buf.extend_from_slice(s.as_bytes());
+                buf.push(b'"');
+                Ok(())
+            } else {
+                serde_json::to_writer(&mut *buf, s)
+            }
+        }
+        #[inline]
+        fn push_str_slice_json(
+            buf: &mut Vec<u8>,
+            items: &[String],
+        ) -> Result<(), serde_json::Error> {
+            buf.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                push_str_json(buf, item)?;
+            }
+            buf.push(b']');
+            Ok(())
+        }
+        buf.extend_from_slice(b"{\"url\":");
+        push_str_json(buf, &self.url)?;
+        buf.extend_from_slice(b",\"canonical_url\":");
+        push_str_json(buf, &self.canonical_url)?;
+        buf.extend_from_slice(b",\"domain\":");
+        push_str_json(buf, &self.domain)?;
+        buf.extend_from_slice(b",\"title\":");
+        match &self.title {
+            Some(t) => push_str_json(buf, t)?,
+            None => buf.extend_from_slice(b"null"),
+        }
+        buf.extend_from_slice(b",\"headings\":");
+        push_str_slice_json(buf, &self.headings)?;
+        buf.extend_from_slice(b",\"body\":");
+        push_str_json(buf, &self.body)?;
+        buf.extend_from_slice(b",\"tables\":");
+        push_str_slice_json(buf, &self.tables)?;
+        buf.extend_from_slice(b",\"source_kind\":");
+        push_str_json(buf, &self.source_kind)?;
+        buf.extend_from_slice(b",\"content_hash\":");
+        push_str_json(buf, &self.content_hash)?;
+        buf.extend_from_slice(b",\"status\":");
+        let _ = write!(buf, "{}", self.status);
+        buf.extend_from_slice(b",\"provenance\":");
+        serde_json::to_writer(&mut *buf, &self.provenance)?;
+        buf.extend_from_slice(b",\"indexed_at\":");
+        let _ = write!(buf, "{}", self.indexed_at);
+        buf.extend_from_slice(b",\"last_accessed_at\":");
+        let _ = write!(buf, "{}", self.last_accessed_at);
+        buf.extend_from_slice(b",\"ttl_secs\":");
+        let _ = write!(buf, "{}", self.ttl_secs);
+        buf.extend_from_slice(b",\"topics\":");
+        push_str_slice_json(buf, &self.topics)?;
+        buf.extend_from_slice(b"}\n");
+        Ok(())
     }
 
-    fn from_json(val: &Value) -> Option<Self> {
-        let url = val.get("url")?.as_str()?.to_owned();
-        let canonical_url = val
-            .get("canonical_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+    fn from_json_owned(val: Value) -> Option<Self> {
+        let mut obj = match val {
+            Value::Object(m) => m,
+            _ => return None,
+        };
+        let take_str = |m: &mut Map<String, Value>, k: &str| -> Option<String> {
+            match m.remove(k) {
+                Some(Value::String(s)) => Some(s),
+                _ => None,
+            }
+        };
+        let take_str_vec = |m: &mut Map<String, Value>, k: &str| -> Vec<String> {
+            match m.remove(k) {
+                Some(Value::Array(arr)) => arr
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let url = take_str(&mut obj, "url")?;
+        let canonical_url = take_str(&mut obj, "canonical_url")
             .unwrap_or_else(|| crate::research::canonicalize_url(&url));
-        let domain = val
-            .get("domain")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_else(|| extract_domain(&url));
-        let title = val
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty());
-        let headings = val
-            .get("headings")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let body = val
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let tables = val
-            .get("tables")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let source_kind = val
-            .get("source_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("html")
-            .to_owned();
-        let content_hash = val
-            .get("content_hash")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| sha256_digest(body.as_bytes()));
-        let status = val.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
-        let provenance = val.get("provenance").cloned().unwrap_or(Value::Null);
-        let indexed_at = val.get("indexed_at").and_then(Value::as_u64).unwrap_or(0);
-        let last_accessed_at = val
+        let domain = match take_str(&mut obj, "domain") {
+            Some(mut d) => {
+                d.make_ascii_lowercase();
+                d
+            }
+            None => extract_domain(&url),
+        };
+        let title = take_str(&mut obj, "title").filter(|s| !s.trim().is_empty());
+        let headings = take_str_vec(&mut obj, "headings");
+        let body = take_str(&mut obj, "body").unwrap_or_default();
+        let tables = take_str_vec(&mut obj, "tables");
+        let source_kind = take_str(&mut obj, "source_kind").unwrap_or_else(|| "html".to_owned());
+        let content_hash =
+            take_str(&mut obj, "content_hash").unwrap_or_else(|| sha256_digest(body.as_bytes()));
+        let status = obj.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+        let provenance = obj.remove("provenance").unwrap_or(Value::Null);
+        let indexed_at = obj.get("indexed_at").and_then(Value::as_u64).unwrap_or(0);
+        let last_accessed_at = obj
             .get("last_accessed_at")
             .and_then(Value::as_u64)
             .unwrap_or(indexed_at);
-        let ttl_secs = val
+        let ttl_secs = obj
             .get("ttl_secs")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_BRAIN_TTL_SECS);
-        let topics = val
-            .get("topics")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let topics = take_str_vec(&mut obj, "topics");
         Some(Self {
             url,
             canonical_url,
@@ -565,21 +592,61 @@ fn parse_source_tier(raw: &str) -> Option<SourceTier> {
 }
 
 fn lookup_domain_ttl(domain: &str, domain_ttls: &BTreeMap<String, u64>) -> Option<u64> {
-    let lower = domain.to_ascii_lowercase();
-    if let Some(&ttl) = domain_ttls.get(&lower) {
-        return Some(ttl);
+    if domain_ttls.is_empty() {
+        return None;
     }
-    let mut best: Option<(usize, u64)> = None;
-    for (pat, &ttl) in domain_ttls {
-        if domain_matches(&lower, pat) && best.is_none_or(|(len, _)| pat.len() > len) {
-            best = Some((pat.len(), ttl));
+    let trimmed = domain.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower_owned;
+    let key: &str = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower_owned = trimmed.to_ascii_lowercase();
+        &lower_owned
+    } else {
+        trimmed
+    };
+    // Walk from most specific host to parent domains: first match is guaranteed longest.
+    let mut cur = key;
+    loop {
+        if let Some(&ttl) = domain_ttls.get(cur) {
+            return Some(ttl);
+        }
+        match cur.find('.') {
+            Some(dot) if dot + 1 < cur.len() => cur = &cur[dot + 1..],
+            _ => return None,
         }
     }
-    best.map(|(_, ttl)| ttl)
 }
 
 fn extract_domain(url_or_path: &str) -> String {
-    if let Ok(parsed) = Url::parse(url_or_path.trim()) {
+    let trimmed = url_or_path.trim();
+    let after_scheme = if let Some(r) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        Some(r)
+    } else if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        Some(&trimmed[8..])
+    } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        Some(&trimmed[7..])
+    } else {
+        None
+    };
+    if let Some(rest) = after_scheme {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if !authority.is_empty() && !authority.contains(['@', '[', '%']) {
+            let host = match authority.rfind(':') {
+                Some(colon) => &authority[..colon],
+                None => authority,
+            };
+            if !host.is_empty() && host.is_ascii() {
+                return host.to_ascii_lowercase();
+            }
+        }
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
         if let Some(host) = parsed.host_str() {
             return host.to_ascii_lowercase();
         }
@@ -587,16 +654,21 @@ fn extract_domain(url_or_path: &str) -> String {
     "local".to_owned()
 }
 
+#[inline]
 fn domain_matches(doc_domain: &str, filter_domain: &str) -> bool {
-    let doc = doc_domain.trim().to_ascii_lowercase();
-    let filter = filter_domain
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let doc = doc_domain.trim();
+    let filter = filter_domain.trim().trim_start_matches('.');
     if filter.is_empty() {
         return true;
     }
-    doc == filter || doc.ends_with(&format!(".{filter}"))
+    if doc.len() < filter.len() {
+        return false;
+    }
+    if doc.len() == filter.len() {
+        return doc.eq_ignore_ascii_case(filter);
+    }
+    let split = doc.len() - filter.len();
+    doc.as_bytes()[split - 1] == b'.' && doc[split..].eq_ignore_ascii_case(filter)
 }
 
 #[derive(Clone, Debug)]
@@ -670,6 +742,10 @@ pub struct BrainStore {
     pub meta: BrainMeta,
     pub docs: Vec<BrainDocument>,
     by_canonical: HashMap<String, usize>,
+    by_url: HashMap<String, usize>,
+    total_bytes: u64,
+    dirty: Cell<bool>,
+    saved_doc_count: Cell<usize>,
     postings: HashMap<String, Vec<(usize, f64)>>,
     doc_lengths: Vec<f64>,
     avg_doc_len: f64,
@@ -696,8 +772,10 @@ impl BrainStore {
         meta.max_docs = resolve_env_max_docs(meta.max_docs);
         meta.max_bytes = resolve_env_max_bytes(meta.max_bytes);
 
-        let mut docs = Vec::new();
-        let mut by_canonical = HashMap::new();
+        let mut docs: Vec<BrainDocument> = Vec::new();
+        let mut by_canonical: HashMap<String, usize> = HashMap::new();
+        let mut by_url: HashMap<String, usize> = HashMap::new();
+        let mut total_bytes = 0u64;
         let docs_path = dir.join(DOCS_FILE_NAME);
         if docs_path.is_file() {
             let file = File::open(&docs_path).map_err(|e| {
@@ -707,38 +785,66 @@ impl BrainStore {
                     "Check brain directory permissions",
                 )
             })?;
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let line = line.map_err(|e| {
+            if let Ok(md) = file.metadata() {
+                let est = (md.len() as usize / 640).clamp(16, 65_536);
+                docs.reserve(est);
+                by_canonical.reserve(est);
+                by_url.reserve(est);
+            }
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let mut line = String::with_capacity(1024);
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| {
                     typed_error(
                         "io",
                         &format!("reading brain store {}: {e}", docs_path.display()),
                         "Check brain directory permissions",
                     )
                 })?;
+                if n == 0 {
+                    break;
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(doc) = BrainDocument::from_json(&val) {
+                    if let Some(doc) = BrainDocument::from_json_owned(val) {
+                        let doc_bytes = doc.approx_bytes();
                         if let Some(&idx) = by_canonical.get(&doc.canonical_url) {
+                            total_bytes = total_bytes
+                                .saturating_sub(docs[idx].approx_bytes())
+                                .saturating_add(doc_bytes);
+                            if docs[idx].url != doc.url {
+                                by_url.remove(&docs[idx].url);
+                                by_url.insert(doc.url.clone(), idx);
+                            }
                             docs[idx] = doc;
                         } else {
                             let idx = docs.len();
+                            total_bytes = total_bytes.saturating_add(doc_bytes);
                             by_canonical.insert(doc.canonical_url.clone(), idx);
+                            if doc.url != doc.canonical_url {
+                                by_url.insert(doc.url.clone(), idx);
+                            }
                             docs.push(doc);
                         }
                     }
                 }
             }
         }
+        let saved_doc_count = docs.len();
 
         Ok(Self {
             dir,
             meta,
             docs,
             by_canonical,
+            by_url,
+            total_bytes,
+            dirty: Cell::new(false),
+            saved_doc_count: Cell::new(saved_doc_count),
             postings: HashMap::new(),
             doc_lengths: Vec::new(),
             avg_doc_len: 0.0,
@@ -748,6 +854,16 @@ impl BrainStore {
 
     /// Persist `docs.jsonl` and `meta.json` atomically to `self.dir`.
     pub(crate) fn save_store(&self) -> Result<(), String> {
+        let docs_path = self.dir.join(DOCS_FILE_NAME);
+        let meta_path = self.dir.join(META_FILE_NAME);
+        if !self.dirty.get()
+            && self.docs.len() == self.saved_doc_count.get()
+            && docs_path.is_file()
+            && meta_path.is_file()
+        {
+            return Ok(());
+        }
+
         fs::create_dir_all(&self.dir).map_err(|e| {
             typed_error(
                 "io",
@@ -757,7 +873,6 @@ impl BrainStore {
         })?;
 
         let pid = std::process::id();
-        let docs_path = self.dir.join(DOCS_FILE_NAME);
         let docs_tmp = self.dir.join(format!(".{DOCS_FILE_NAME}.tmp.{pid}"));
         {
             let file = File::create(&docs_tmp).map_err(|e| {
@@ -767,16 +882,18 @@ impl BrainStore {
                     "Check disk space and permissions",
                 )
             })?;
-            let mut writer = BufWriter::new(file);
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut line_buf = Vec::with_capacity(2048);
             for doc in &self.docs {
-                let line = serde_json::to_string(&doc.to_json()).map_err(|e| {
+                line_buf.clear();
+                doc.write_json_line(&mut line_buf).map_err(|e| {
                     typed_error(
                         "io",
                         &format!("serializing brain document: {e}"),
                         "Retry the command",
                     )
                 })?;
-                writeln!(writer, "{line}").map_err(|e| {
+                writer.write_all(&line_buf).map_err(|e| {
                     typed_error(
                         "io",
                         &format!("writing {}: {e}", docs_tmp.display()),
@@ -801,7 +918,6 @@ impl BrainStore {
             )
         })?;
 
-        let meta_path = self.dir.join(META_FILE_NAME);
         let meta_tmp = self.dir.join(format!(".{META_FILE_NAME}.tmp.{pid}"));
         let meta_bytes = serde_json::to_string_pretty(&self.meta.to_json()).map_err(|e| {
             typed_error(
@@ -825,6 +941,8 @@ impl BrainStore {
                 "Check disk space and permissions",
             )
         })?;
+        self.dirty.set(false);
+        self.saved_doc_count.set(self.docs.len());
         Ok(())
     }
 
@@ -842,12 +960,29 @@ impl BrainStore {
                     doc.topics.push(existing_topic.clone());
                 }
             }
+            let old_bytes = self.docs[idx].approx_bytes();
+            let new_bytes = doc.approx_bytes();
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            if self.docs[idx].url != doc.url {
+                self.by_url.remove(&self.docs[idx].url);
+                if doc.url != doc.canonical_url {
+                    self.by_url.insert(doc.url.clone(), idx);
+                }
+            }
             self.docs[idx] = doc;
         } else {
             let idx = self.docs.len();
+            self.total_bytes = self.total_bytes.saturating_add(doc.approx_bytes());
             self.by_canonical.insert(doc.canonical_url.clone(), idx);
+            if doc.url != doc.canonical_url {
+                self.by_url.insert(doc.url.clone(), idx);
+            }
             self.docs.push(doc);
         }
+        self.dirty.set(true);
         self.index_built = false;
         self.evict_lru()
     }
@@ -855,10 +990,10 @@ impl BrainStore {
     fn evict_lru(&mut self) -> usize {
         let max_docs = self.meta.max_docs.max(1);
         let max_bytes = self.meta.max_bytes.max(1);
-        let mut total_bytes: u64 = self.docs.iter().map(BrainDocument::approx_bytes).sum();
-        if self.docs.len() <= max_docs && total_bytes <= max_bytes {
+        if self.docs.len() <= max_docs && self.total_bytes <= max_bytes {
             return 0;
         }
+        let mut total_bytes = self.total_bytes;
 
         // Order indices by least recently accessed first (tie-break by oldest indexed_at).
         let mut order: Vec<usize> = (0..self.docs.len()).collect();
@@ -890,16 +1025,25 @@ impl BrainStore {
             }
         }
         self.docs = next_docs;
+        self.total_bytes = total_bytes;
         self.rebuild_canonical_map();
+        self.dirty.set(true);
         self.index_built = false;
         evicted
     }
 
     fn rebuild_canonical_map(&mut self) {
         self.by_canonical.clear();
+        self.by_url.clear();
+        let mut total_bytes = 0u64;
         for (idx, doc) in self.docs.iter().enumerate() {
+            total_bytes = total_bytes.saturating_add(doc.approx_bytes());
             self.by_canonical.insert(doc.canonical_url.clone(), idx);
+            if doc.url != doc.canonical_url {
+                self.by_url.insert(doc.url.clone(), idx);
+            }
         }
+        self.total_bytes = total_bytes;
     }
 
     /// Look up a URL in the local brain; returns `Some(doc)` only if present and fresh.
@@ -909,12 +1053,19 @@ impl BrainStore {
         now_secs: u64,
         override_ttl: Option<u64>,
     ) -> Option<BrainDocument> {
-        let canon = crate::research::canonicalize_url(url);
-        let &idx = self.by_canonical.get(&canon)?;
+        let idx = if let Some(&i) = self.by_url.get(url).or_else(|| self.by_canonical.get(url)) {
+            i
+        } else {
+            let canon = crate::research::canonicalize_url(url);
+            *self.by_canonical.get(&canon)?
+        };
         if !self.docs[idx].is_fresh(now_secs, override_ttl, &self.meta.domain_ttls) {
             return None;
         }
-        self.docs[idx].last_accessed_at = now_secs;
+        if self.docs[idx].last_accessed_at != now_secs {
+            self.docs[idx].last_accessed_at = now_secs;
+            self.dirty.set(true);
+        }
         Some(self.docs[idx].clone())
     }
 
@@ -928,42 +1079,42 @@ impl BrainStore {
         self.doc_lengths.reserve(self.docs.len());
 
         let mut sum_len = 0.0f64;
+        let mut tf_map: HashMap<String, f64> = HashMap::with_capacity(64);
+        let mut ascii_buf = String::with_capacity(32);
+        let mut cjk_buf: Vec<char> = Vec::with_capacity(16);
         for (doc_idx, doc) in self.docs.iter().enumerate() {
-            let mut tf_map: HashMap<String, f64> = HashMap::new();
+            tf_map.clear();
             let mut weighted_len = 0.0f64;
 
+            let mut add_weighted = |text: &str, weight: f64| {
+                for_each_token_with_bufs(text, &mut ascii_buf, &mut cjk_buf, |tok| {
+                    if let Some(v) = tf_map.get_mut(tok) {
+                        *v += weight;
+                    } else {
+                        tf_map.insert(tok.to_owned(), weight);
+                    }
+                    weighted_len += weight;
+                });
+            };
+
             if let Some(title) = &doc.title {
-                for tok in tokenize(title) {
-                    *tf_map.entry(tok).or_insert(0.0) += 3.0;
-                    weighted_len += 3.0;
-                }
+                add_weighted(title, 3.0);
             }
             for h in &doc.headings {
-                for tok in tokenize(h) {
-                    *tf_map.entry(tok).or_insert(0.0) += 2.0;
-                    weighted_len += 2.0;
-                }
+                add_weighted(h, 2.0);
             }
             for topic in &doc.topics {
-                for tok in tokenize(topic) {
-                    *tf_map.entry(tok).or_insert(0.0) += 2.0;
-                    weighted_len += 2.0;
-                }
+                add_weighted(topic, 2.0);
             }
-            for tok in tokenize(&doc.body) {
-                *tf_map.entry(tok).or_insert(0.0) += 1.0;
-                weighted_len += 1.0;
-            }
+            add_weighted(&doc.body, 1.0);
             for table in &doc.tables {
-                for tok in tokenize(table) {
-                    *tf_map.entry(tok).or_insert(0.0) += 1.0;
-                    weighted_len += 1.0;
-                }
+                add_weighted(table, 1.0);
             }
 
-            self.doc_lengths.push(weighted_len.max(1.0));
-            sum_len += weighted_len.max(1.0);
-            for (term, tf) in tf_map {
+            let dl = weighted_len.max(1.0);
+            self.doc_lengths.push(dl);
+            sum_len += dl;
+            for (term, tf) in tf_map.drain() {
                 self.postings.entry(term).or_default().push((doc_idx, tf));
             }
         }
@@ -1008,7 +1159,12 @@ impl BrainStore {
         const K1: f64 = 1.5;
         const B: f64 = 0.75;
         let n_f = n_docs as f64;
-        let mut scores: HashMap<usize, f64> = HashMap::new();
+        let inv_avg_dl = 1.0 / self.avg_doc_len;
+        let k1_plus_1 = K1 + 1.0;
+
+        // Direct flat accumulator avoids HashMap hashing overhead for typical local brain sizes.
+        let mut dense_scores = vec![0.0f64; n_docs];
+        let mut touched: Vec<usize> = Vec::with_capacity(n_docs.min(256));
 
         for term in &query_terms {
             let Some(postings) = self.postings.get(term) else {
@@ -1016,19 +1172,31 @@ impl BrainStore {
             };
             let df = postings.len() as f64;
             let idf = ((n_f - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
+            let idf_k1p1 = idf * k1_plus_1;
             for &(doc_idx, tf) in postings {
                 let dl = self.doc_lengths[doc_idx];
-                let denom = tf + K1 * (1.0 - B + B * (dl / self.avg_doc_len));
-                let contrib = idf * ((tf * (K1 + 1.0)) / denom);
-                *scores.entry(doc_idx).or_insert(0.0) += contrib;
+                let denom = tf + K1 * (1.0 - B + B * (dl * inv_avg_dl));
+                let contrib = (idf_k1p1 * tf) / denom;
+                let slot = &mut dense_scores[doc_idx];
+                if *slot == 0.0 {
+                    touched.push(doc_idx);
+                }
+                *slot += contrib;
             }
         }
 
-        let mut ranked: Vec<(usize, f64, bool)> = Vec::new();
-        for (doc_idx, score) in scores {
+        let domain_filter = opts
+            .domain
+            .as_deref()
+            .map(|d| d.trim().trim_start_matches('.'))
+            .filter(|d| !d.is_empty());
+
+        let mut ranked: Vec<(usize, f64, bool)> = Vec::with_capacity(touched.len());
+        for doc_idx in touched {
+            let score = dense_scores[doc_idx];
             let doc = &self.docs[doc_idx];
-            if let Some(domain_filter) = opts.domain.as_deref() {
-                if !domain_matches(&doc.domain, domain_filter) {
+            if let Some(df) = domain_filter {
+                if !domain_matches(&doc.domain, df) {
                     continue;
                 }
             }
@@ -1091,8 +1259,13 @@ impl BrainStore {
             let removed = self.docs.len();
             self.docs.clear();
             self.by_canonical.clear();
+            self.by_url.clear();
+            self.total_bytes = 0;
             self.postings.clear();
             self.doc_lengths.clear();
+            if removed > 0 {
+                self.dirty.set(true);
+            }
             self.index_built = false;
             return removed;
         }
@@ -1121,6 +1294,7 @@ impl BrainStore {
         let removed = before - self.docs.len();
         if removed > 0 {
             self.rebuild_canonical_map();
+            self.dirty.set(true);
             self.index_built = false;
         }
         removed
@@ -1176,28 +1350,28 @@ impl BrainStore {
     }
 }
 
-/// Tokenize text into lowercase ASCII alphanumeric words plus CJK character
-/// bigrams (and single CJK characters for 1-char CJK runs) so both English and
-/// Japanese/Chinese/Korean queries rank accurately in pure Rust.
-fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut ascii_buf = String::new();
-    let mut cjk_buf: Vec<char> = Vec::new();
+/// Streaming tokenizer reusing scratch buffers to avoid per-token heap allocations.
+fn for_each_token_with_bufs(
+    text: &str,
+    ascii_buf: &mut String,
+    cjk_buf: &mut Vec<char>,
+    mut on_token: impl FnMut(&str),
+) {
+    ascii_buf.clear();
+    cjk_buf.clear();
+    let mut bigram_buf = [0u8; 8];
 
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if !buf.is_empty() {
-            out.push(std::mem::take(buf));
-        }
-    };
-    let flush_cjk = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+    let mut flush_cjk = |buf: &mut Vec<char>, on_token: &mut dyn FnMut(&str)| {
         if buf.len() == 1 {
-            out.push(buf[0].to_string());
+            let mut single = [0u8; 4];
+            on_token(buf[0].encode_utf8(&mut single));
         } else if buf.len() >= 2 {
             for win in buf.windows(2) {
-                let mut s = String::with_capacity(8);
-                s.push(win[0]);
-                s.push(win[1]);
-                out.push(s);
+                let len0 = win[0].encode_utf8(&mut bigram_buf[..4]).len();
+                let len1 = win[1].encode_utf8(&mut bigram_buf[len0..len0 + 4]).len();
+                if let Ok(s) = std::str::from_utf8(&bigram_buf[..len0 + len1]) {
+                    on_token(s);
+                }
             }
         }
         buf.clear();
@@ -1205,18 +1379,45 @@ fn tokenize(text: &str) -> Vec<String> {
 
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut cjk_buf, &mut tokens);
+            if !cjk_buf.is_empty() {
+                flush_cjk(cjk_buf, &mut on_token);
+            }
             ascii_buf.push(ch.to_ascii_lowercase());
         } else if is_cjk(ch) {
-            flush_ascii(&mut ascii_buf, &mut tokens);
+            if !ascii_buf.is_empty() {
+                on_token(ascii_buf.as_str());
+                ascii_buf.clear();
+            }
             cjk_buf.push(ch);
         } else {
-            flush_ascii(&mut ascii_buf, &mut tokens);
-            flush_cjk(&mut cjk_buf, &mut tokens);
+            if !ascii_buf.is_empty() {
+                on_token(ascii_buf.as_str());
+                ascii_buf.clear();
+            }
+            if !cjk_buf.is_empty() {
+                flush_cjk(cjk_buf, &mut on_token);
+            }
         }
     }
-    flush_ascii(&mut ascii_buf, &mut tokens);
-    flush_cjk(&mut cjk_buf, &mut tokens);
+    if !ascii_buf.is_empty() {
+        on_token(ascii_buf.as_str());
+        ascii_buf.clear();
+    }
+    if !cjk_buf.is_empty() {
+        flush_cjk(cjk_buf, &mut on_token);
+    }
+}
+
+/// Tokenize text into lowercase ASCII alphanumeric words plus CJK character
+/// bigrams (and single CJK characters for 1-char CJK runs) so both English and
+/// Japanese/Chinese/Korean queries rank accurately in pure Rust.
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut ascii_buf = String::with_capacity(32);
+    let mut cjk_buf = Vec::new();
+    for_each_token_with_bufs(text, &mut ascii_buf, &mut cjk_buf, |tok| {
+        tokens.push(tok.to_owned());
+    });
     tokens
 }
 
@@ -2015,6 +2216,134 @@ fn run_index(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn bench_brain_workload() -> (f64, f64, f64, f64) {
+    let dir = std::env::temp_dir().join(format!("rscr-lb2-brain-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = BrainStore::open_readonly(dir.clone()).unwrap();
+    let now = 1_700_000_000u64;
+    for d in 0..20 {
+        store
+            .meta
+            .domain_ttls
+            .insert(format!("domain-{d}.example.com"), 7_200);
+    }
+    store.meta.max_docs = 1_200;
+
+    let body_template =
+        "RustScrapling local research brain benchmark paragraph discussing HTTP caching, \
+        BM25 inverted index ranking, domain TTL routing, and incremental snapshot persistence. ";
+    let body = body_template.repeat(4);
+
+    for i in 0..1_000 {
+        let dom = format!("sub{}.domain-{}.example.com", i % 5, i % 50);
+        let url = format!("https://{dom}/articles/page-{i}?utm_source=bench");
+        store.upsert_doc(BrainDocument {
+            canonical_url: crate::research::canonicalize_url(&url),
+            domain: extract_domain(&url),
+            url,
+            title: Some(format!("Benchmark Article {i} on {dom}")),
+            headings: vec![
+                format!("Overview {i}"),
+                format!("Performance Analysis {}", i % 25),
+            ],
+            body: body.clone(),
+            tables: Vec::new(),
+            source_kind: "html".to_owned(),
+            content_hash: sha256_digest(body.as_bytes()),
+            status: 200,
+            provenance: json!({"tier": "http", "fetched_at_unix_ms": now * 1000}),
+            indexed_at: now - 120,
+            last_accessed_at: now - 120,
+            ttl_secs: 86_400,
+            topics: vec![format!("topic-{}", i % 20)],
+        });
+    }
+    store.ensure_index();
+
+    // (a1) 10,000 URL freshness + domain TTL lookups
+    let lookup_urls: Vec<String> = (0..1_000)
+        .map(|i| {
+            let dom = format!("sub{}.domain-{}.example.com", i % 5, i % 50);
+            format!("https://{dom}/articles/page-{i}?utm_source=bench")
+        })
+        .collect();
+    let t_lookups = Instant::now();
+    let mut hits = 0usize;
+    for i in 0..10_000 {
+        if store
+            .get_fresh_by_url(&lookup_urls[i % 1_000], now, None)
+            .is_some()
+        {
+            hits += 1;
+        }
+    }
+    let lookups_ms = t_lookups.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hits, 10_000);
+
+    // (a2) 100 domain-filtered BM25 searches
+    let search_opts = BrainSearchOptions {
+        limit: 10,
+        domain: Some("domain-3.example.com".to_owned()),
+        include_stale: false,
+        now_secs: now,
+        override_ttl: None,
+    };
+    let t_search = Instant::now();
+    let mut total_hits = 0usize;
+    for _ in 0..100 {
+        let res = store.search_store("BM25 inverted index caching", &search_opts);
+        total_hits += res.hits.len();
+    }
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+    assert!(total_hits > 0);
+
+    // (a3) 1,000 updates (upsert_doc with LRU check)
+    let update_docs: Vec<BrainDocument> = (0..1_000)
+        .map(|i| {
+            let dom = format!("sub{}.domain-{}.example.com", i % 5, i % 50);
+            let url = format!("https://{dom}/articles/page-{}", i % 1_050);
+            BrainDocument {
+                canonical_url: crate::research::canonicalize_url(&url),
+                domain: extract_domain(&url),
+                url,
+                title: Some(format!("Updated Article {i}")),
+                headings: vec![format!("Updated Heading {i}")],
+                body: body.clone(),
+                tables: Vec::new(),
+                source_kind: "html".to_owned(),
+                content_hash: sha256_digest(body.as_bytes()),
+                status: 200,
+                provenance: json!({"tier": "http"}),
+                indexed_at: now,
+                last_accessed_at: now,
+                ttl_secs: 86_400,
+                topics: vec![format!("topic-{}", i % 20), "updated".to_owned()],
+            }
+        })
+        .collect();
+    let t_updates = Instant::now();
+    for doc in update_docs {
+        let _ = store.upsert_doc(doc);
+    }
+    let updates_ms = t_updates.elapsed().as_secs_f64() * 1000.0;
+
+    // (a4) Persistence: 5x save_store + open_readonly + 5x unchanged save_store
+    let t_persist = Instant::now();
+    for _ in 0..5 {
+        store.save_store().unwrap();
+        let reloaded = BrainStore::open_readonly(dir.clone()).unwrap();
+        assert_eq!(reloaded.docs.len(), store.docs.len());
+    }
+    for _ in 0..5 {
+        store.save_store().unwrap();
+    }
+    let persist_ms = t_persist.elapsed().as_secs_f64() * 1000.0;
+
+    let _ = fs::remove_dir_all(&dir);
+    (lookups_ms, search_ms, updates_ms, persist_ms)
 }
 
 #[cfg(test)]

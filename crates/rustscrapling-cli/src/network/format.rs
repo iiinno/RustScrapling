@@ -356,10 +356,14 @@ pub(super) fn inject_extracted_tables(
     document: &mut Value,
     raw_body: &[u8],
     content_type: Option<&str>,
+    decoded_html: Option<&str>,
 ) -> Result<(), String> {
     let extracted = if is_pdf(content_type, raw_body) {
         rustscrapling_extract::extract_tables_from_pdf(raw_body, PdfExtractOptions::default())
             .map_err(pdf_cli_error)?
+    } else if let Some(html) = decoded_html {
+        rustscrapling_extract::extract_tables_from_html(html)
+            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
     } else {
         let url_hint = document
             .get("url")
@@ -375,14 +379,23 @@ pub(super) fn inject_extracted_tables(
     Ok(())
 }
 
-pub(super) fn inject_extracted_charts(document: &mut Value, raw_body: &[u8]) -> Result<(), String> {
-    let url_hint = document
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (html, _) = rustscrapling_http::decode_body_owned(&[], raw_body.to_vec(), url_hint);
-    let extracted = rustscrapling_extract::extract_charts_from_html(&html)
-        .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?;
+pub(super) fn inject_extracted_charts(
+    document: &mut Value,
+    raw_body: &[u8],
+    decoded_html: Option<&str>,
+) -> Result<(), String> {
+    let extracted = if let Some(html) = decoded_html {
+        rustscrapling_extract::extract_charts_from_html(html)
+            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+    } else {
+        let url_hint = document
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (html, _) = rustscrapling_http::decode_body_owned(&[], raw_body.to_vec(), url_hint);
+        rustscrapling_extract::extract_charts_from_html(&html)
+            .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
+    };
     document["chart_count"] = json!(extracted.total_charts);
     document["total_series"] = json!(extracted.total_series);
     document["total_points"] = json!(extracted.total_points);

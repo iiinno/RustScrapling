@@ -14,8 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -307,6 +307,46 @@ fn hex_of_sha256(hash: &str) -> Option<&str> {
 // Data model (pure serde_json, zero extra Cargo dependencies)
 // ---------------------------------------------------------------------------
 
+// Fast zero-DOM canonical JSON writer helpers (exact byte parity with serde_json::Value).
+#[inline]
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        buf.push(b'"');
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(b'"');
+    } else {
+        let _ = serde_json::to_writer(&mut *buf, s);
+    }
+}
+
+#[inline]
+fn write_json_opt_str(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(v) => write_json_str(buf, v),
+        None => buf.extend_from_slice(b"null"),
+    }
+}
+
+#[inline]
+fn write_json_str_slice(buf: &mut Vec<u8>, items: &[String]) {
+    buf.push(b'[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            buf.push(b',');
+        }
+        write_json_str(buf, item);
+    }
+    buf.push(b']');
+}
+
+#[inline]
+fn take_opt_str(obj: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match obj.remove(key) {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct WatchTarget {
     name: String,
@@ -337,31 +377,18 @@ impl WatchTarget {
         })
     }
 
-    fn from_json(v: &Value) -> Result<Self, String> {
-        let obj = v
-            .as_object()
-            .ok_or_else(|| "target entry must be a JSON object".to_string())?;
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or("target missing 'name'")?
-            .to_string();
-        let url = obj
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or("target missing 'url'")?
-            .to_string();
+    fn from_json_owned(v: Value) -> Result<Self, String> {
+        let mut obj = match v {
+            Value::Object(m) => m,
+            _ => return Err("target entry must be a JSON object".to_string()),
+        };
+        let name = take_opt_str(&mut obj, "name").ok_or("target missing 'name'")?;
+        let url = take_opt_str(&mut obj, "url").ok_or("target missing 'url'")?;
         Ok(Self {
             name,
             url,
-            selector: obj
-                .get("selector")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            section: obj
-                .get("section")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            selector: take_opt_str(&mut obj, "selector"),
+            section: take_opt_str(&mut obj, "section"),
             created_at_unix_ms: obj
                 .get("created_at_unix_ms")
                 .and_then(Value::as_u64)
@@ -371,18 +398,9 @@ impl WatchTarget {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
             head_rev: obj.get("head_rev").and_then(Value::as_u64).unwrap_or(0),
-            head_commit_hash: obj
-                .get("head_commit_hash")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            head_content_hash: obj
-                .get("head_content_hash")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            adaptive_fingerprint: obj
-                .get("adaptive_fingerprint")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            head_commit_hash: take_opt_str(&mut obj, "head_commit_hash"),
+            head_content_hash: take_opt_str(&mut obj, "head_content_hash"),
+            adaptive_fingerprint: take_opt_str(&mut obj, "adaptive_fingerprint"),
         })
     }
 }
@@ -403,20 +421,26 @@ impl SemanticHeading {
         })
     }
 
-    fn from_json(v: &Value) -> Result<Self, String> {
-        let obj = v.as_object().ok_or("heading must be a JSON object")?;
+    fn write_canonical_json(&self, buf: &mut Vec<u8>) {
+        // Keys in exact alphabetical order: id, level, title.
+        buf.extend_from_slice(b"{\"id\":");
+        write_json_str(buf, &self.id);
+        buf.extend_from_slice(b",\"level\":");
+        let _ = write!(buf, "{}", self.level);
+        buf.extend_from_slice(b",\"title\":");
+        write_json_str(buf, &self.title);
+        buf.push(b'}');
+    }
+
+    fn from_json_owned(v: Value) -> Result<Self, String> {
+        let mut obj = match v {
+            Value::Object(m) => m,
+            _ => return Err("heading must be a JSON object".into()),
+        };
         Ok(Self {
             level: obj.get("level").and_then(Value::as_u64).unwrap_or(1) as u8,
-            id: obj
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            title: obj
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            id: take_opt_str(&mut obj, "id").unwrap_or_default(),
+            title: take_opt_str(&mut obj, "title").unwrap_or_default(),
         })
     }
 }
@@ -439,27 +463,29 @@ impl SemanticBlock {
         })
     }
 
-    fn from_json(v: &Value) -> Result<Self, String> {
-        let obj = v.as_object().ok_or("block must be a JSON object")?;
+    fn write_canonical_json(&self, buf: &mut Vec<u8>) {
+        // Keys in exact alphabetical order: block_hash, section_id, section_title, text.
+        buf.extend_from_slice(b"{\"block_hash\":");
+        write_json_str(buf, &self.block_hash);
+        buf.extend_from_slice(b",\"section_id\":");
+        write_json_opt_str(buf, self.section_id.as_deref());
+        buf.extend_from_slice(b",\"section_title\":");
+        write_json_opt_str(buf, self.section_title.as_deref());
+        buf.extend_from_slice(b",\"text\":");
+        write_json_str(buf, &self.text);
+        buf.push(b'}');
+    }
+
+    fn from_json_owned(v: Value) -> Result<Self, String> {
+        let mut obj = match v {
+            Value::Object(m) => m,
+            _ => return Err("block must be a JSON object".into()),
+        };
         Ok(Self {
-            section_id: obj
-                .get("section_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            section_title: obj
-                .get("section_title")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            text: obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            block_hash: obj
-                .get("block_hash")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            section_id: take_opt_str(&mut obj, "section_id"),
+            section_title: take_opt_str(&mut obj, "section_title"),
+            text: take_opt_str(&mut obj, "text").unwrap_or_default(),
+            block_hash: take_opt_str(&mut obj, "block_hash").unwrap_or_default(),
         })
     }
 }
@@ -484,49 +510,65 @@ impl SemanticTable {
         })
     }
 
-    fn from_json(v: &Value) -> Result<Self, String> {
-        let obj = v.as_object().ok_or("table must be a JSON object")?;
-        let headers = obj
-            .get("headers")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let rows = obj
-            .get("rows")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_array)
-                    .map(|r| {
-                        r.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    fn write_canonical_json(&self, buf: &mut Vec<u8>) {
+        // Keys in exact alphabetical order: caption, headers, heading, rows, table_hash.
+        buf.extend_from_slice(b"{\"caption\":");
+        write_json_opt_str(buf, self.caption.as_deref());
+        buf.extend_from_slice(b",\"headers\":");
+        write_json_str_slice(buf, &self.headers);
+        buf.extend_from_slice(b",\"heading\":");
+        write_json_opt_str(buf, self.heading.as_deref());
+        buf.extend_from_slice(b",\"rows\":[");
+        for (i, row) in self.rows.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            write_json_str_slice(buf, row);
+        }
+        buf.extend_from_slice(b"],\"table_hash\":");
+        write_json_str(buf, &self.table_hash);
+        buf.push(b'}');
+    }
+
+    fn from_json_owned(v: Value) -> Result<Self, String> {
+        let mut obj = match v {
+            Value::Object(m) => m,
+            _ => return Err("table must be a JSON object".into()),
+        };
+        let headers = match obj.remove("headers") {
+            Some(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|x| match x {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let rows = match obj.remove("rows") {
+            Some(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|r| match r {
+                    Value::Array(cells) => Some(
+                        cells
+                            .into_iter()
+                            .filter_map(|c| match c {
+                                Value::String(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(Self {
-            heading: obj
-                .get("heading")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            caption: obj
-                .get("caption")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            heading: take_opt_str(&mut obj, "heading"),
+            caption: take_opt_str(&mut obj, "caption"),
             headers,
             rows,
-            table_hash: obj
-                .get("table_hash")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            table_hash: take_opt_str(&mut obj, "table_hash").unwrap_or_default(),
         })
     }
 
@@ -557,54 +599,75 @@ struct SemanticSnapshotContent {
 }
 
 impl SemanticSnapshotContent {
-    fn to_json(&self) -> Value {
-        json!({
-            "schema_version": 1,
-            "title": self.title,
-            "headings": self.headings.iter().map(SemanticHeading::to_json).collect::<Vec<_>>(),
-            "blocks": self.blocks.iter().map(SemanticBlock::to_json).collect::<Vec<_>>(),
-            "tables": self.tables.iter().map(SemanticTable::to_json).collect::<Vec<_>>(),
-        })
+    fn write_canonical_json(&self, buf: &mut Vec<u8>) {
+        // Keys in exact alphabetical order: blocks, headings, schema_version, tables, title.
+        buf.extend_from_slice(b"{\"blocks\":[");
+        for (i, b) in self.blocks.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            b.write_canonical_json(buf);
+        }
+        buf.extend_from_slice(b"],\"headings\":[");
+        for (i, h) in self.headings.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            h.write_canonical_json(buf);
+        }
+        buf.extend_from_slice(b"],\"schema_version\":1,\"tables\":[");
+        for (i, t) in self.tables.iter().enumerate() {
+            if i > 0 {
+                buf.push(b',');
+            }
+            t.write_canonical_json(buf);
+        }
+        buf.extend_from_slice(b"],\"title\":");
+        write_json_opt_str(buf, self.title.as_deref());
+        buf.push(b'}');
     }
 
-    fn canonical_json_string(&self) -> Result<String, String> {
-        serde_json::to_string(&self.to_json())
-            .map_err(|e| format!("serializing canonical snapshot content: {e}"))
+    fn canonical_json_bytes(&self) -> Vec<u8> {
+        let est =
+            128 + self.headings.len() * 64 + self.blocks.len() * 256 + self.tables.len() * 512;
+        let mut buf = Vec::with_capacity(est);
+        self.write_canonical_json(&mut buf);
+        buf
     }
 
     fn content_hash(&self) -> Result<String, String> {
-        let canonical = self.canonical_json_string()?;
-        Ok(sha256_digest(canonical.as_bytes()))
+        let canonical = self.canonical_json_bytes();
+        Ok(sha256_digest(&canonical))
     }
 
-    fn from_json(v: &Value) -> Result<Self, String> {
-        let obj = v.as_object().ok_or("snapshot object must be JSON object")?;
-        let headings = obj
-            .get("headings")
-            .and_then(Value::as_array)
-            .ok_or("snapshot object missing 'headings'")?
-            .iter()
-            .map(SemanticHeading::from_json)
-            .collect::<Result<Vec<_>, _>>()?;
-        let blocks = obj
-            .get("blocks")
-            .and_then(Value::as_array)
-            .ok_or("snapshot object missing 'blocks'")?
-            .iter()
-            .map(SemanticBlock::from_json)
-            .collect::<Result<Vec<_>, _>>()?;
-        let tables = obj
-            .get("tables")
-            .and_then(Value::as_array)
-            .ok_or("snapshot object missing 'tables'")?
-            .iter()
-            .map(SemanticTable::from_json)
-            .collect::<Result<Vec<_>, _>>()?;
+    fn from_json_owned(v: Value) -> Result<Self, String> {
+        let mut obj = match v {
+            Value::Object(m) => m,
+            _ => return Err("snapshot object must be JSON object".into()),
+        };
+        let headings = match obj.remove("headings") {
+            Some(Value::Array(arr)) => arr
+                .into_iter()
+                .map(SemanticHeading::from_json_owned)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("snapshot object missing 'headings'".into()),
+        };
+        let blocks = match obj.remove("blocks") {
+            Some(Value::Array(arr)) => arr
+                .into_iter()
+                .map(SemanticBlock::from_json_owned)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("snapshot object missing 'blocks'".into()),
+        };
+        let tables = match obj.remove("tables") {
+            Some(Value::Array(arr)) => arr
+                .into_iter()
+                .map(SemanticTable::from_json_owned)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("snapshot object missing 'tables'".into()),
+        };
         Ok(Self {
-            title: obj
-                .get("title")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            title: take_opt_str(&mut obj, "title"),
             headings,
             blocks,
             tables,
@@ -640,24 +703,98 @@ struct SnapshotCommit {
 
 impl SnapshotCommit {
     fn compute_commit_hash(&self) -> String {
-        let payload = json!({
-            "rev": self.rev,
-            "target": self.target,
-            "url": self.url,
-            "final_url": self.final_url,
-            "parent_hash": self.parent_hash,
-            "content_hash": self.content_hash,
-            "raw_html_hash": self.raw_html_hash,
-            "fetched_at_unix_ms": self.fetched_at_unix_ms,
-            "http_status": self.http_status,
-            "fetch_tier": self.fetch_tier,
-            "selector": self.selector,
-            "section": self.section,
-            "selector_status": self.selector_status,
-            "healed": self.healed,
-        });
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        sha256_digest(&bytes)
+        // Keys in exact alphabetical order matching serde_json::Value Map:
+        // content_hash, fetch_tier, fetched_at_unix_ms, final_url, healed, http_status,
+        // parent_hash, raw_html_hash, rev, section, selector, selector_status, target, url.
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(b"{\"content_hash\":");
+        write_json_str(&mut buf, &self.content_hash);
+        buf.extend_from_slice(b",\"fetch_tier\":");
+        write_json_str(&mut buf, &self.fetch_tier);
+        buf.extend_from_slice(b",\"fetched_at_unix_ms\":");
+        let _ = write!(buf, "{}", self.fetched_at_unix_ms);
+        buf.extend_from_slice(b",\"final_url\":");
+        write_json_str(&mut buf, &self.final_url);
+        buf.extend_from_slice(b",\"healed\":");
+        buf.extend_from_slice(if self.healed { b"true" } else { b"false" });
+        buf.extend_from_slice(b",\"http_status\":");
+        let _ = write!(buf, "{}", self.http_status);
+        buf.extend_from_slice(b",\"parent_hash\":");
+        write_json_opt_str(&mut buf, self.parent_hash.as_deref());
+        buf.extend_from_slice(b",\"raw_html_hash\":");
+        write_json_str(&mut buf, &self.raw_html_hash);
+        buf.extend_from_slice(b",\"rev\":");
+        let _ = write!(buf, "{}", self.rev);
+        buf.extend_from_slice(b",\"section\":");
+        write_json_opt_str(&mut buf, self.section.as_deref());
+        buf.extend_from_slice(b",\"selector\":");
+        write_json_opt_str(&mut buf, self.selector.as_deref());
+        buf.extend_from_slice(b",\"selector_status\":");
+        write_json_str(&mut buf, &self.selector_status);
+        buf.extend_from_slice(b",\"target\":");
+        write_json_str(&mut buf, &self.target);
+        buf.extend_from_slice(b",\"url\":");
+        write_json_str(&mut buf, &self.url);
+        buf.push(b'}');
+        sha256_digest(&buf)
+    }
+
+    fn write_json_line(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(b"{\"commit_hash\":");
+        write_json_str(buf, &self.commit_hash);
+        buf.extend_from_slice(b",\"content_hash\":");
+        write_json_str(buf, &self.content_hash);
+        buf.extend_from_slice(b",\"fetch_tier\":");
+        write_json_str(buf, &self.fetch_tier);
+        buf.extend_from_slice(b",\"fetched_at_iso\":");
+        write_json_str(buf, &self.fetched_at_iso);
+        buf.extend_from_slice(b",\"fetched_at_unix_ms\":");
+        let _ = write!(buf, "{}", self.fetched_at_unix_ms);
+        buf.extend_from_slice(b",\"final_url\":");
+        write_json_str(buf, &self.final_url);
+        buf.extend_from_slice(b",\"heal_confidence\":");
+        match self.heal_confidence {
+            Some(v) => {
+                let _ = serde_json::to_writer(&mut *buf, &v);
+            }
+            None => buf.extend_from_slice(b"null"),
+        }
+        buf.extend_from_slice(b",\"heal_score\":");
+        match self.heal_score {
+            Some(v) => {
+                let _ = serde_json::to_writer(&mut *buf, &v);
+            }
+            None => buf.extend_from_slice(b"null"),
+        }
+        buf.extend_from_slice(b",\"healed\":");
+        buf.extend_from_slice(if self.healed { b"true" } else { b"false" });
+        buf.extend_from_slice(b",\"http_status\":");
+        let _ = write!(buf, "{}", self.http_status);
+        buf.extend_from_slice(b",\"parent_hash\":");
+        write_json_opt_str(buf, self.parent_hash.as_deref());
+        buf.extend_from_slice(b",\"raw_html_hash\":");
+        write_json_str(buf, &self.raw_html_hash);
+        buf.extend_from_slice(b",\"relocated_dom_path\":");
+        write_json_opt_str(buf, self.relocated_dom_path.as_deref());
+        buf.extend_from_slice(b",\"rev\":");
+        let _ = write!(buf, "{}", self.rev);
+        buf.extend_from_slice(b",\"schema_version\":1,\"section\":");
+        write_json_opt_str(buf, self.section.as_deref());
+        buf.extend_from_slice(b",\"selector\":");
+        write_json_opt_str(buf, self.selector.as_deref());
+        buf.extend_from_slice(b",\"selector_status\":");
+        write_json_str(buf, &self.selector_status);
+        buf.extend_from_slice(b",\"summary\":{\"blocks\":");
+        let _ = write!(buf, "{}", self.blocks_count);
+        buf.extend_from_slice(b",\"headings\":");
+        let _ = write!(buf, "{}", self.headings_count);
+        buf.extend_from_slice(b",\"tables\":");
+        let _ = write!(buf, "{}", self.tables_count);
+        buf.extend_from_slice(b"},\"target\":");
+        write_json_str(buf, &self.target);
+        buf.extend_from_slice(b",\"url\":");
+        write_json_str(buf, &self.url);
+        buf.extend_from_slice(b"}\n");
     }
 
     fn to_json(&self) -> Value {
@@ -690,95 +827,277 @@ impl SnapshotCommit {
         })
     }
 
-    fn from_json(v: &Value) -> Result<Self, String> {
-        let obj = v.as_object().ok_or("commit line must be a JSON object")?;
-        let summary = obj.get("summary").and_then(Value::as_object);
+    fn from_json_owned(v: Value) -> Result<Self, String> {
+        let mut obj = match v {
+            Value::Object(m) => m,
+            _ => return Err("commit line must be a JSON object".into()),
+        };
+        let summary = match obj.remove("summary") {
+            Some(Value::Object(m)) => Some(m),
+            _ => None,
+        };
         Ok(Self {
             rev: obj
                 .get("rev")
                 .and_then(Value::as_u64)
                 .ok_or("commit missing 'rev'")?,
-            target: obj
-                .get("target")
-                .and_then(Value::as_str)
-                .ok_or("commit missing 'target'")?
-                .to_string(),
-            url: obj
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or("commit missing 'url'")?
-                .to_string(),
-            final_url: obj
-                .get("final_url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            parent_hash: obj
-                .get("parent_hash")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            content_hash: obj
-                .get("content_hash")
-                .and_then(Value::as_str)
-                .ok_or("commit missing 'content_hash'")?
-                .to_string(),
-            raw_html_hash: obj
-                .get("raw_html_hash")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            commit_hash: obj
-                .get("commit_hash")
-                .and_then(Value::as_str)
-                .ok_or("commit missing 'commit_hash'")?
-                .to_string(),
+            target: take_opt_str(&mut obj, "target").ok_or("commit missing 'target'")?,
+            url: take_opt_str(&mut obj, "url").ok_or("commit missing 'url'")?,
+            final_url: take_opt_str(&mut obj, "final_url").unwrap_or_default(),
+            parent_hash: take_opt_str(&mut obj, "parent_hash"),
+            content_hash: take_opt_str(&mut obj, "content_hash")
+                .ok_or("commit missing 'content_hash'")?,
+            raw_html_hash: take_opt_str(&mut obj, "raw_html_hash").unwrap_or_default(),
+            commit_hash: take_opt_str(&mut obj, "commit_hash")
+                .ok_or("commit missing 'commit_hash'")?,
             fetched_at_unix_ms: obj
                 .get("fetched_at_unix_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
-            fetched_at_iso: obj
-                .get("fetched_at_iso")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            fetched_at_iso: take_opt_str(&mut obj, "fetched_at_iso").unwrap_or_default(),
             http_status: obj.get("http_status").and_then(Value::as_u64).unwrap_or(0) as u16,
-            fetch_tier: obj
-                .get("fetch_tier")
-                .and_then(Value::as_str)
-                .unwrap_or("http")
-                .to_string(),
-            selector: obj
-                .get("selector")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            section: obj
-                .get("section")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            selector_status: obj
-                .get("selector_status")
-                .and_then(Value::as_str)
-                .unwrap_or("none")
-                .to_string(),
+            fetch_tier: take_opt_str(&mut obj, "fetch_tier").unwrap_or_else(|| "http".to_string()),
+            selector: take_opt_str(&mut obj, "selector"),
+            section: take_opt_str(&mut obj, "section"),
+            selector_status: take_opt_str(&mut obj, "selector_status")
+                .unwrap_or_else(|| "none".to_string()),
             healed: obj.get("healed").and_then(Value::as_bool).unwrap_or(false),
             heal_score: obj.get("heal_score").and_then(Value::as_f64),
             heal_confidence: obj.get("heal_confidence").and_then(Value::as_f64),
-            relocated_dom_path: obj
-                .get("relocated_dom_path")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            relocated_dom_path: take_opt_str(&mut obj, "relocated_dom_path"),
             headings_count: summary
+                .as_ref()
                 .and_then(|s| s.get("headings"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
             blocks_count: summary
+                .as_ref()
                 .and_then(|s| s.get("blocks"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
             tables_count: summary
+                .as_ref()
                 .and_then(|s| s.get("tables"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
+        })
+    }
+
+    /// Zero-`BTreeMap` fast-path parser for canonical JSONL commit lines without
+    /// backslash escapes. Returns `None` on any escape sequence or unexpected
+    /// syntax so callers seamlessly fall back to `serde_json::from_str::<Value>`.
+    fn from_json_line_fast(line: &str) -> Option<Self> {
+        let b = line.as_bytes();
+        if b.len() < 2 || b[0] != b'{' || b[b.len() - 1] != b'}' || b.contains(&b'\\') {
+            return None;
+        }
+        let mut pos = 1usize;
+        let len = b.len();
+        let skip_ws = |p: &mut usize| {
+            while *p < len && matches!(b[*p], b' ' | b'\t' | b'\r' | b'\n') {
+                *p += 1;
+            }
+        };
+        let parse_str = |p: &mut usize| -> Option<&str> {
+            skip_ws(p);
+            if *p >= len || b[*p] != b'"' {
+                return None;
+            }
+            *p += 1;
+            let start = *p;
+            let rel = b[start..].iter().position(|&c| c == b'"')?;
+            *p = start + rel + 1;
+            std::str::from_utf8(&b[start..start + rel]).ok()
+        };
+        let parse_opt_str = |p: &mut usize| -> Option<Option<String>> {
+            skip_ws(p);
+            if b[*p..].starts_with(b"null") {
+                *p += 4;
+                Some(None)
+            } else {
+                Some(Some(parse_str(p)?.to_owned()))
+            }
+        };
+        let parse_u64 = |p: &mut usize| -> Option<u64> {
+            skip_ws(p);
+            let start = *p;
+            while *p < len && b[*p].is_ascii_digit() {
+                *p += 1;
+            }
+            if *p == start {
+                return None;
+            }
+            std::str::from_utf8(&b[start..*p]).ok()?.parse().ok()
+        };
+        let parse_opt_f64 = |p: &mut usize| -> Option<Option<f64>> {
+            skip_ws(p);
+            if b[*p..].starts_with(b"null") {
+                *p += 4;
+                return Some(None);
+            }
+            let start = *p;
+            while *p < len
+                && (b[*p].is_ascii_digit() || matches!(b[*p], b'-' | b'+' | b'.' | b'e' | b'E'))
+            {
+                *p += 1;
+            }
+            if *p == start {
+                return None;
+            }
+            let v: f64 = std::str::from_utf8(&b[start..*p]).ok()?.parse().ok()?;
+            Some(Some(v))
+        };
+
+        let mut rev: Option<u64> = None;
+        let mut target: Option<String> = None;
+        let mut url: Option<String> = None;
+        let mut final_url = String::new();
+        let mut parent_hash: Option<String> = None;
+        let mut content_hash: Option<String> = None;
+        let mut raw_html_hash = String::new();
+        let mut commit_hash: Option<String> = None;
+        let mut fetched_at_unix_ms = 0u64;
+        let mut fetched_at_iso = String::new();
+        let mut http_status = 0u16;
+        let mut fetch_tier: Option<String> = None;
+        let mut selector: Option<String> = None;
+        let mut section: Option<String> = None;
+        let mut selector_status: Option<String> = None;
+        let mut healed = false;
+        let mut heal_score: Option<f64> = None;
+        let mut heal_confidence: Option<f64> = None;
+        let mut relocated_dom_path: Option<String> = None;
+        let mut headings_count = 0usize;
+        let mut blocks_count = 0usize;
+        let mut tables_count = 0usize;
+
+        loop {
+            skip_ws(&mut pos);
+            if pos >= len {
+                return None;
+            }
+            if b[pos] == b'}' {
+                pos += 1;
+                break;
+            }
+            let key = parse_str(&mut pos)?;
+            skip_ws(&mut pos);
+            if pos >= len || b[pos] != b':' {
+                return None;
+            }
+            pos += 1;
+            match key {
+                "schema_version" => {
+                    let _ = parse_u64(&mut pos)?;
+                }
+                "rev" => rev = Some(parse_u64(&mut pos)?),
+                "target" => target = Some(parse_str(&mut pos)?.to_owned()),
+                "url" => url = Some(parse_str(&mut pos)?.to_owned()),
+                "final_url" => final_url = parse_str(&mut pos)?.to_owned(),
+                "parent_hash" => parent_hash = parse_opt_str(&mut pos)?,
+                "content_hash" => content_hash = Some(parse_str(&mut pos)?.to_owned()),
+                "raw_html_hash" => raw_html_hash = parse_str(&mut pos)?.to_owned(),
+                "commit_hash" => commit_hash = Some(parse_str(&mut pos)?.to_owned()),
+                "fetched_at_unix_ms" => fetched_at_unix_ms = parse_u64(&mut pos)?,
+                "fetched_at_iso" => fetched_at_iso = parse_str(&mut pos)?.to_owned(),
+                "http_status" => http_status = parse_u64(&mut pos)? as u16,
+                "fetch_tier" => fetch_tier = Some(parse_str(&mut pos)?.to_owned()),
+                "selector" => selector = parse_opt_str(&mut pos)?,
+                "section" => section = parse_opt_str(&mut pos)?,
+                "selector_status" => selector_status = Some(parse_str(&mut pos)?.to_owned()),
+                "healed" => {
+                    skip_ws(&mut pos);
+                    if b[pos..].starts_with(b"true") {
+                        healed = true;
+                        pos += 4;
+                    } else if b[pos..].starts_with(b"false") {
+                        healed = false;
+                        pos += 5;
+                    } else {
+                        return None;
+                    }
+                }
+                "heal_score" => heal_score = parse_opt_f64(&mut pos)?,
+                "heal_confidence" => heal_confidence = parse_opt_f64(&mut pos)?,
+                "relocated_dom_path" => relocated_dom_path = parse_opt_str(&mut pos)?,
+                "summary" => {
+                    skip_ws(&mut pos);
+                    if pos >= len || b[pos] != b'{' {
+                        return None;
+                    }
+                    pos += 1;
+                    loop {
+                        skip_ws(&mut pos);
+                        if pos >= len {
+                            return None;
+                        }
+                        if b[pos] == b'}' {
+                            pos += 1;
+                            break;
+                        }
+                        let sk = parse_str(&mut pos)?;
+                        skip_ws(&mut pos);
+                        if pos >= len || b[pos] != b':' {
+                            return None;
+                        }
+                        pos += 1;
+                        let sv = parse_u64(&mut pos)? as usize;
+                        match sk {
+                            "headings" => headings_count = sv,
+                            "blocks" => blocks_count = sv,
+                            "tables" => tables_count = sv,
+                            _ => return None,
+                        }
+                        skip_ws(&mut pos);
+                        if pos < len && b[pos] == b',' {
+                            pos += 1;
+                        } else if pos < len && b[pos] == b'}' {
+                            pos += 1;
+                            break;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            skip_ws(&mut pos);
+            if pos < len && b[pos] == b',' {
+                pos += 1;
+            } else if pos < len && b[pos] == b'}' {
+                pos += 1;
+                break;
+            } else {
+                return None;
+            }
+        }
+        skip_ws(&mut pos);
+        if pos != len {
+            return None;
+        }
+        Some(Self {
+            rev: rev?,
+            target: target?,
+            url: url?,
+            final_url,
+            parent_hash,
+            content_hash: content_hash?,
+            raw_html_hash,
+            commit_hash: commit_hash?,
+            fetched_at_unix_ms,
+            fetched_at_iso,
+            http_status,
+            fetch_tier: fetch_tier.unwrap_or_else(|| "http".to_string()),
+            selector,
+            section,
+            selector_status: selector_status.unwrap_or_else(|| "none".to_string()),
+            healed,
+            heal_score,
+            heal_confidence,
+            relocated_dom_path,
+            headings_count,
+            blocks_count,
+            tables_count,
         })
     }
 }
@@ -833,13 +1152,13 @@ impl LedgerStore {
         }
         let raw =
             fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let val: Value =
+        let mut val: Value =
             serde_json::from_str(&raw).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-        let arr = val
-            .get("targets")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("{}: missing 'targets' array", path.display()))?;
-        arr.iter().map(WatchTarget::from_json).collect()
+        let arr = match val.as_object_mut().and_then(|o| o.remove("targets")) {
+            Some(Value::Array(arr)) => arr,
+            _ => return Err(format!("{}: missing 'targets' array", path.display())),
+        };
+        arr.into_iter().map(WatchTarget::from_json_owned).collect()
     }
 
     fn save_targets(&self, targets: &[WatchTarget]) -> Result<(), String> {
@@ -869,18 +1188,18 @@ impl LedgerStore {
         content: &SemanticSnapshotContent,
         content_hash: &str,
     ) -> Result<(), String> {
-        self.ensure_dirs()?;
         let path = self.object_path(content_hash)?;
         if path.exists() {
             return Ok(());
         }
-        let canonical = content.canonical_json_string()?;
+        self.ensure_dirs()?;
+        let canonical = content.canonical_json_bytes();
         let tmp = self.objects_dir().join(format!(
             ".obj.tmp.{}.{}",
             std::process::id(),
             short_hash(content_hash)
         ));
-        fs::write(&tmp, canonical.as_bytes())
+        fs::write(&tmp, &canonical)
             .map_err(|e| format!("writing snapshot object {}: {e}", tmp.display()))?;
         fs::rename(&tmp, &path)
             .map_err(|e| format!("committing snapshot object {}: {e}", path.display()))?;
@@ -897,43 +1216,69 @@ impl LedgerStore {
         let raw = self.read_object_raw(content_hash)?;
         let val: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("parsing snapshot object {content_hash}: {e}"))?;
-        SemanticSnapshotContent::from_json(&val)
+        SemanticSnapshotContent::from_json_owned(val)
     }
 
     fn append_commit(&self, commit: &SnapshotCommit) -> Result<(), String> {
-        self.ensure_dirs()?;
         let path = self.log_path(&commit.target);
-        let line = serde_json::to_string(&commit.to_json())
-            .map_err(|e| format!("serializing commit line: {e}"))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("opening {}: {e}", path.display()))?;
-        writeln!(file, "{line}")
+        let mut line = Vec::with_capacity(512);
+        commit.write_json_line(&mut line);
+        let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.ensure_dirs()?;
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| format!("opening {}: {e}", path.display()))?
+            }
+            Err(e) => return Err(format!("opening {}: {e}", path.display())),
+        };
+        file.write_all(&line)
             .map_err(|e| format!("appending commit to {}: {e}", path.display()))?;
         Ok(())
     }
 
     fn load_commits(&self, target_name: &str) -> Result<Vec<SnapshotCommit>, String> {
         let path = self.log_path(target_name);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw =
-            fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let mut commits = Vec::new();
-        for (idx, line) in raw.lines().enumerate() {
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        let est = file
+            .metadata()
+            .map(|m| (m.len() as usize / 480).clamp(8, 65_536))
+            .unwrap_or(16);
+        let mut commits = Vec::with_capacity(est);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = String::with_capacity(768);
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let val: Value = serde_json::from_str(trimmed)
-                .map_err(|e| format!("{}:{}: invalid JSON commit: {e}", path.display(), idx + 1))?;
-            commits.push(
-                SnapshotCommit::from_json(&val)
-                    .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?,
-            );
+            if let Some(commit) = SnapshotCommit::from_json_line_fast(trimmed) {
+                commits.push(commit);
+            } else {
+                let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+                    format!("{}:{line_no}: invalid JSON commit: {e}", path.display())
+                })?;
+                commits.push(
+                    SnapshotCommit::from_json_owned(val)
+                        .map_err(|e| format!("{}:{line_no}: {e}", path.display()))?,
+                );
+            }
         }
         Ok(commits)
     }
@@ -971,9 +1316,12 @@ const VOID_TAGS: &[&str] = &[
 ];
 
 fn has_noise_token(val: &str) -> bool {
-    let lower = val.to_ascii_lowercase();
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if NOISE_CLASS_OR_ID_TOKENS.contains(&token) {
+    for token in val.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if !token.is_empty()
+            && NOISE_CLASS_OR_ID_TOKENS
+                .iter()
+                .any(|&pat| token.eq_ignore_ascii_case(pat))
+        {
             return true;
         }
     }
@@ -1001,13 +1349,13 @@ fn is_noisy_element(dom: &Dom, id: NodeId) -> bool {
         if key == "aria-hidden" && v.trim().eq_ignore_ascii_case("true") {
             return true;
         }
-        if key == "role"
-            && matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "banner" | "complementary"
-            )
-        {
-            return true;
+        if key == "role" {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("banner")
+                || trimmed.eq_ignore_ascii_case("complementary")
+            {
+                return true;
+            }
         }
         if (key == "class" || key == "id") && has_noise_token(v) {
             return true;
@@ -1094,29 +1442,31 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn is_dynamic_boilerplate_line(line: &str) -> bool {
-    let lower = line.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    if matches!(
-        lower.as_str(),
-        "advertisement" | "sponsored" | "sponsored content" | "ad"
-    ) {
+    if trimmed.eq_ignore_ascii_case("advertisement")
+        || trimmed.eq_ignore_ascii_case("sponsored")
+        || trimmed.eq_ignore_ascii_case("sponsored content")
+        || trimmed.eq_ignore_ascii_case("ad")
+    {
         return true;
     }
+    let bytes = trimmed.as_bytes();
     for prefix in [
-        "last updated:",
-        "updated at:",
-        "updated:",
-        "generated at:",
-        "rendered in ",
-        "page generated ",
-        "fetched at:",
-        "server time:",
-        "request id:",
-        "build id:",
+        b"last updated:".as_slice(),
+        b"updated at:",
+        b"updated:",
+        b"generated at:",
+        b"rendered in ",
+        b"page generated ",
+        b"fetched at:",
+        b"server time:",
+        b"request id:",
+        b"build id:",
     ] {
-        if lower.starts_with(prefix) {
+        if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
             return true;
         }
     }
@@ -1485,22 +1835,51 @@ impl SemanticDiff {
     }
 }
 
-fn word_jaccard(a: &str, b: &str) -> f64 {
-    let set_a: HashSet<String> = a
+fn tokenize_sorted_unique_words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
+        .map(|w| {
+            if w.is_ascii() {
+                w.to_ascii_lowercase()
+            } else {
+                w.to_lowercase()
+            }
+        })
         .collect();
-    let set_b: HashSet<String> = b
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
-        .collect();
-    if set_a.is_empty() && set_b.is_empty() {
+    words.sort_unstable();
+    words.dedup();
+    words
+}
+
+fn sorted_word_jaccard(a: &[String], b: &[String], min_required: f64) -> f64 {
+    if a.is_empty() && b.is_empty() {
         return 1.0;
     }
-    let inter = set_a.intersection(&set_b).count();
-    let union = set_a.union(&set_b).count();
+    let max_len = a.len().max(b.len());
+    if max_len == 0 {
+        return 0.0;
+    }
+    // Upper bound on Jaccard is min(|A|, |B|) / max(|A|, |B|); prune before scanning.
+    let min_len = a.len().min(b.len());
+    if (min_len as f64) / (max_len as f64) < min_required {
+        return 0.0;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut inter = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let union = a.len() + b.len() - inter;
     if union == 0 {
         0.0
     } else {
@@ -1671,20 +2050,30 @@ fn compute_semantic_diff(
         unmatched_after.push(b.clone());
     }
 
+    let before_tokens: Vec<Vec<String>> = unmatched_before
+        .iter()
+        .map(|b| tokenize_sorted_unique_words(&b.text))
+        .collect();
+    let after_tokens: Vec<Vec<String>> = unmatched_after
+        .iter()
+        .map(|a| tokenize_sorted_unique_words(&a.text))
+        .collect();
+
     let mut used_after = vec![false; unmatched_after.len()];
     let mut changed_blocks = Vec::new();
     let mut removed_blocks = Vec::new();
 
-    for b in unmatched_before {
+    for (bi, b) in unmatched_before.into_iter().enumerate() {
         let mut best_idx: Option<usize> = None;
         let mut best_sim = 0.0_f64;
+        let b_toks = &before_tokens[bi];
         for (j, a) in unmatched_after.iter().enumerate() {
             if used_after[j] {
                 continue;
             }
             let same_section = b.section_id == a.section_id;
-            let sim = word_jaccard(&b.text, &a.text);
-            let threshold = if same_section { 0.25 } else { 0.55 };
+            let threshold: f64 = if same_section { 0.25 } else { 0.55 };
+            let sim = sorted_word_jaccard(b_toks, &after_tokens[j], threshold.max(best_sim));
             if sim >= threshold && sim > best_sim {
                 best_sim = sim;
                 best_idx = Some(j);
@@ -2101,6 +2490,14 @@ fn resolve_since_commit<'a>(
         && rev_digits.bytes().all(|b| b.is_ascii_digit())
     {
         if let Ok(rev) = rev_digits.parse::<u64>() {
+            // Fast O(1) direct index lookup for standard 1..=N revision sequences.
+            if rev > 0 {
+                if let Some(c) = commits.get((rev - 1) as usize) {
+                    if c.rev == rev {
+                        return Ok(c);
+                    }
+                }
+            }
             if let Some(found) = commits.iter().find(|c| c.rev == rev) {
                 return Ok(found);
             }
@@ -2109,18 +2506,19 @@ fn resolve_since_commit<'a>(
     }
 
     // 3. Hash prefix (`sha256:...` or hex prefix matching commit_hash or content_hash)
-    let hash_probe = s.strip_prefix("sha256:").unwrap_or(s).to_ascii_lowercase();
+    let hash_probe = s.strip_prefix("sha256:").unwrap_or(s);
     if hash_probe.len() >= 6 && hash_probe.bytes().all(|b| b.is_ascii_hexdigit()) {
-        if let Some(found) = commits.iter().rev().find(|c| {
-            c.commit_hash
-                .strip_prefix("sha256:")
-                .unwrap_or(&c.commit_hash)
-                .starts_with(&hash_probe)
-                || c.content_hash
-                    .strip_prefix("sha256:")
-                    .unwrap_or(&c.content_hash)
-                    .starts_with(&hash_probe)
-        }) {
+        let probe_bytes = hash_probe.as_bytes();
+        let starts_ci = |full: &str| {
+            let hex = full.strip_prefix("sha256:").unwrap_or(full).as_bytes();
+            hex.len() >= probe_bytes.len()
+                && hex[..probe_bytes.len()].eq_ignore_ascii_case(probe_bytes)
+        };
+        if let Some(found) = commits
+            .iter()
+            .rev()
+            .find(|c| starts_ci(&c.commit_hash) || starts_ci(&c.content_hash))
+        {
             return Ok(found);
         }
     }
@@ -2525,7 +2923,7 @@ fn run_verify(target_query: String, store_dir: Option<PathBuf>) -> Result<(), St
                 } else {
                     match serde_json::from_str::<Value>(&raw_bytes)
                         .map_err(|e| e.to_string())
-                        .and_then(|v| SemanticSnapshotContent::from_json(&v))
+                        .and_then(SemanticSnapshotContent::from_json_owned)
                         .and_then(|c| c.content_hash())
                     {
                         Ok(canonical_hash) if canonical_hash == commit.content_hash => {}
@@ -2620,4 +3018,191 @@ pub fn run(action: LedgerAction) -> Result<(), String> {
         LedgerAction::Log { target, store } => run_log(target, store),
         LedgerAction::Verify { target, store } => run_verify(target, store),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_ledger_workload() -> (f64, f64, f64) {
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!("rscr-lb2-ledger-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let store = LedgerStore::new(dir.clone());
+    store.ensure_dirs().unwrap();
+
+    // Seed 500 targets
+    let now = 1_700_000_000_000u64;
+    let targets: Vec<WatchTarget> = (0..500)
+        .map(|i| WatchTarget {
+            name: format!("target-{i:04}"),
+            url: format!("https://site-{}.example.com/docs/v1/page-{i}", i % 25),
+            selector: Some("main article".to_owned()),
+            section: None,
+            created_at_unix_ms: now - 10_000,
+            updated_at_unix_ms: now,
+            head_rev: 0,
+            head_commit_hash: None,
+            head_content_hash: None,
+            adaptive_fingerprint: None,
+        })
+        .collect();
+    store.save_targets(&targets).unwrap();
+
+    let make_snapshot = |variant: usize| -> SemanticSnapshotContent {
+        let headings = (0..10)
+            .map(|h| SemanticHeading {
+                level: if h == 0 { 1 } else { 2 },
+                id: format!("sec-{h}"),
+                title: format!("Section {h} Title"),
+            })
+            .collect();
+        let blocks = (0..40)
+            .map(|b| {
+                let text = if b % 5 == 0 {
+                    format!(
+                        "Section {} paragraph {} revision {} with updated throughput metrics and latency figures.",
+                        b / 4,
+                        b,
+                        variant
+                    )
+                } else {
+                    format!(
+                        "Section {} stable paragraph {} documenting architecture, hashing, and verification.",
+                        b / 4,
+                        b
+                    )
+                };
+                SemanticBlock {
+                    section_id: Some(format!("sec-{}", b / 4)),
+                    section_title: Some(format!("Section {} Title", b / 4)),
+                    block_hash: sha256_digest(text.as_bytes()),
+                    text,
+                }
+            })
+            .collect();
+        let tables = (0..3)
+            .map(|t| {
+                let headers = vec!["Metric".into(), "Value".into(), "Unit".into()];
+                let rows: Vec<Vec<String>> = (0..15)
+                    .map(|r| {
+                        vec![
+                            format!("row-{r}"),
+                            format!("{}", r * 10 + if r == 7 { variant } else { 0 }),
+                            "ms".into(),
+                        ]
+                    })
+                    .collect();
+                let hash_payload = json!({
+                    "heading": format!("Table {t}"),
+                    "caption": Value::Null,
+                    "headers": headers,
+                    "rows": rows,
+                });
+                let table_hash =
+                    sha256_digest(&serde_json::to_vec(&hash_payload).unwrap_or_default());
+                SemanticTable {
+                    heading: Some(format!("Table {t}")),
+                    caption: None,
+                    headers,
+                    rows,
+                    table_hash,
+                }
+            })
+            .collect();
+        SemanticSnapshotContent {
+            title: Some(format!("Benchmark Snapshot {variant}")),
+            headings,
+            blocks,
+            tables,
+        }
+    };
+
+    let snap_a = make_snapshot(1);
+    let snap_b = make_snapshot(2);
+    let hash_a = snap_a.content_hash().unwrap();
+    let hash_b = snap_b.content_hash().unwrap();
+
+    // (b1) Append 500 commits + write 50 objects (with dedup hits)
+    let t_append = Instant::now();
+    let mut prev_hash: Option<String> = None;
+    for rev in 1..=500u64 {
+        let (snap, chash) = if rev % 2 == 0 {
+            (&snap_a, &hash_a)
+        } else {
+            (&snap_b, &hash_b)
+        };
+        if rev <= 50 {
+            store.write_object(snap, chash).unwrap();
+        }
+        let ts = now + rev * 60_000;
+        let mut commit = SnapshotCommit {
+            rev,
+            target: "target-0000".to_owned(),
+            url: "https://site-0.example.com/docs/v1/page-0".to_owned(),
+            final_url: "https://site-0.example.com/docs/v1/page-0".to_owned(),
+            parent_hash: prev_hash.clone(),
+            content_hash: chash.clone(),
+            raw_html_hash: chash.clone(),
+            commit_hash: String::new(),
+            fetched_at_unix_ms: ts,
+            fetched_at_iso: format_unix_ms_iso(ts),
+            http_status: 200,
+            fetch_tier: "http".to_owned(),
+            selector: Some("main article".to_owned()),
+            section: None,
+            selector_status: "matched".to_owned(),
+            healed: false,
+            heal_score: None,
+            heal_confidence: None,
+            relocated_dom_path: None,
+            headings_count: snap.headings.len(),
+            blocks_count: snap.blocks.len(),
+            tables_count: snap.tables.len(),
+        };
+        commit.commit_hash = commit.compute_commit_hash();
+        store.append_commit(&commit).unwrap();
+        prev_hash = Some(commit.commit_hash);
+    }
+    let append_ms = t_append.elapsed().as_secs_f64() * 1000.0;
+
+    // (b2) Record lookup & query: 20x load_commits + 20x load_targets/find_target + 2,000x resolve_since_commit
+    let t_query = Instant::now();
+    let mut commits = Vec::new();
+    for _ in 0..20 {
+        let loaded_targets = store.load_targets().unwrap();
+        let found = store.find_target(&loaded_targets, "target-0499").unwrap();
+        assert_eq!(found.name, "target-0499");
+        commits = store.load_commits("target-0000").unwrap();
+    }
+    assert_eq!(commits.len(), 500);
+    let sample_prefix = commits[250].commit_hash[7..15].to_owned();
+    let mut resolved_revs = 0u64;
+    for i in 0..2_000 {
+        let q = match i % 4 {
+            0 => format!("r{}", (i % 500) + 1),
+            1 => format!("HEAD~{}", i % 100),
+            2 => sample_prefix.clone(),
+            _ => format!("{}", (now + ((i as u64 % 500) + 1) * 60_000) / 1000),
+        };
+        let c = resolve_since_commit(&commits, &q).unwrap();
+        resolved_revs += c.rev;
+    }
+    assert!(resolved_revs > 0);
+    let query_ms = t_query.elapsed().as_secs_f64() * 1000.0;
+
+    // (b3) Semantic diff (200x) + object load/hash verification (20x)
+    let t_diff = Instant::now();
+    let mut change_sum = 0usize;
+    for _ in 0..200 {
+        let diff = compute_semantic_diff(&snap_a, &snap_b);
+        change_sum += diff.changed_blocks.len() + diff.changed_tables.len();
+    }
+    for _ in 0..20 {
+        let obj = store.load_object(&hash_a).unwrap();
+        assert_eq!(obj.content_hash().unwrap(), hash_a);
+    }
+    assert!(change_sum > 0);
+    let diff_ms = t_diff.elapsed().as_secs_f64() * 1000.0;
+
+    let _ = fs::remove_dir_all(&dir);
+    (append_ms, query_ms, diff_ms)
 }
