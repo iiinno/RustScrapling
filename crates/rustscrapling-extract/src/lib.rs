@@ -8,6 +8,7 @@
 pub mod binary;
 pub mod charts;
 pub mod compat;
+pub mod corpus;
 pub mod dossier;
 pub mod dual_path;
 mod markdownify;
@@ -30,6 +31,14 @@ pub use charts::{
     render_charts_jsonl, render_charts_markdown, ChartAxis, ChartBounds, ChartExtractionResult,
     ChartPoint, ChartSeries, ChartSource, ChartType, ExtractedChart, RasterChartFallback,
     CDP_CHARTS_SCRIPT_ATTR,
+};
+pub use corpus::{
+    build_corpus_map, classify_primary_source_tier, compress_corpus, compute_simhash64,
+    extract_bare_domain, read_section, simhash_hamming_distance, CompressedCorpus,
+    CorpusCompressOptions, CorpusCompressionStats, CorpusDocument, CorpusIndex, CorpusMap,
+    CorpusSection, DocumentIndexEntry, DomainCount, EvidenceCard, EvidenceKind, PrimarySourceTier,
+    TermFrequency, DEFAULT_L0_MAX_BYTES, DEFAULT_L1_MAX_TOKENS, DEFAULT_MAX_CARDS_PER_DOC,
+    DEFAULT_SIMHASH_HAMMING_THRESHOLD,
 };
 pub use dossier::{
     build_dossier, classify_source_tier, Dossier, DossierDuplicate, DossierFact, DossierInput,

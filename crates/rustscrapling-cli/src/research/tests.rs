@@ -1313,3 +1313,339 @@ fn research_perf_bench() {
         unwrap_qnorm_us / 2000.0
     );
 }
+
+#[test]
+fn parses_arxiv_atom_xml_and_normalizes_https() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>http://arxiv.org/abs/2501.12345v1</id>
+        <title>Progressive Context Compression &amp; Swarm Retrieval</title>
+        <summary>  We propose a 3-layer progressive context compression architecture for AI agents.  </summary>
+      </entry>
+      <entry>
+        <id>https://arxiv.org/abs/2501.67890v2</id>
+        <title>BM25 + SimHash Evidence Cards</title>
+        <summary>Zero-hallucination verbatim evidence extraction.</summary>
+      </entry>
+    </feed>"#;
+    let hits = parse_arxiv_atom_xml(xml, 10).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].url, "https://arxiv.org/abs/2501.12345v1");
+    assert_eq!(
+        hits[0].title,
+        "Progressive Context Compression & Swarm Retrieval"
+    );
+    assert!(hits[0].snippet.contains("3-layer progressive"));
+}
+
+#[test]
+fn parses_openalex_and_crossref_works_json() {
+    let openalex = r#"{
+      "results": [
+        {
+          "id": "https://openalex.org/W123",
+          "doi": "https://doi.org/10.1000/test1",
+          "title": "Large-Scale Research OS",
+          "publication_year": 2026,
+          "open_access": { "oa_url": "https://arxiv.org/pdf/2601.00001.pdf" },
+          "abstract_inverted_index": { "Multi-engine": [0], "swarm": [1], "retrieval": [2] }
+        }
+      ]
+    }"#;
+    let oa_hits = parse_openalex_works_json(openalex, 5).unwrap();
+    assert_eq!(oa_hits.len(), 1);
+    assert_eq!(oa_hits[0].url, "https://arxiv.org/pdf/2601.00001.pdf");
+    assert_eq!(oa_hits[0].snippet, "Multi-engine swarm retrieval");
+
+    let crossref = r#"{
+      "message": {
+        "items": [
+          {
+            "DOI": "10.1145/1234567",
+            "title": ["Zero-Copy Web Extraction"],
+            "abstract": "<jats:p>Fast deterministic extraction in Rust.</jats:p>",
+            "container-title": ["SIGIR"]
+          }
+        ]
+      }
+    }"#;
+    let cr_hits = parse_crossref_works_json(crossref, 5).unwrap();
+    assert_eq!(cr_hits.len(), 1);
+    assert_eq!(cr_hits[0].url, "https://doi.org/10.1145/1234567");
+    assert_eq!(cr_hits[0].title, "Zero-Copy Web Extraction");
+    assert_eq!(cr_hits[0].snippet, "Fast deterministic extraction in Rust.");
+}
+
+#[test]
+fn parses_wikipedia_opensearch_rest_and_hn_algolia_json() {
+    let wiki_os = r#"["Rust", ["Rust (programming language)"], ["Systems language"], ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]]"#;
+    let w_hits = parse_wikipedia_search_json(wiki_os, 5).unwrap();
+    assert_eq!(w_hits.len(), 1);
+    assert_eq!(
+        w_hits[0].url,
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    );
+
+    let wiki_rest =
+        r#"{"pages":[{"key":"Okapi_BM25","title":"Okapi BM25","description":"Ranking function"}]}"#;
+    let r_hits = parse_wikipedia_search_json(wiki_rest, 5).unwrap();
+    assert_eq!(r_hits.len(), 1);
+    assert_eq!(r_hits[0].url, "https://en.wikipedia.org/wiki/Okapi_BM25");
+
+    let hn = r#"{
+      "hits": [
+        {
+          "title": "Show HN: RustScrapling 3-Layer Compression",
+          "url": "https://github.com/iiinno/RustScrapling",
+          "objectID": "99999",
+          "points": 342,
+          "num_comments": 88
+        },
+        {
+          "title": "Ask HN: Best local search engines?",
+          "url": null,
+          "objectID": "88888",
+          "points": 120,
+          "num_comments": 55
+        }
+      ]
+    }"#;
+    let hn_hits = parse_hn_algolia_json(hn, 5).unwrap();
+    assert_eq!(hn_hits.len(), 2);
+    assert_eq!(hn_hits[0].url, "https://github.com/iiinno/RustScrapling");
+    assert!(hn_hits[0].snippet.contains("342 points"));
+    assert_eq!(hn_hits[1].url, "https://news.ycombinator.com/item?id=88888");
+}
+
+#[test]
+fn build_swarm_leg_url_routes_wikipedia_by_language() {
+    let ja_url = build_swarm_leg_url(
+        BuiltinSearchEngine::Wikipedia,
+        BuiltinSearchEngine::Wikipedia.default_endpoint(),
+        "量子計算",
+        Some("ja-JP,ja;q=0.9"),
+        5,
+    )
+    .unwrap();
+    assert!(ja_url.starts_with("https://ja.wikipedia.org/w/api.php?"));
+    assert!(ja_url.contains("action=opensearch"));
+}
+
+#[test]
+fn authority_diverse_ranking_boosts_primary_sources_and_penalizes_seo_duplicates() {
+    let inputs = vec![
+        AuthorityUrlInput {
+            url: "https://www.geeksforgeeks.org/top-10-rust-async-tips/".into(),
+            title: "Top 10 Rust Async Tips You Need to Know".into(),
+            snippet: "SEO listicle".into(),
+            original_rank: 0,
+        },
+        AuthorityUrlInput {
+            url: "https://blog-a.example/rust-async-runtime-benchmark-comparison".into(),
+            title: "Rust Async Runtime Benchmark Comparison Complete Guide".into(),
+            snippet: "Blog A".into(),
+            original_rank: 1,
+        },
+        AuthorityUrlInput {
+            url: "https://blog-b.example/rust-async-runtime-benchmark-comparison".into(),
+            title: "Rust Async Runtime Benchmark Comparison Complete Guide".into(),
+            snippet: "Syndicated clone of Blog A".into(),
+            original_rank: 2,
+        },
+        AuthorityUrlInput {
+            url: "https://arxiv.org/abs/2501.00042".into(),
+            title: "Work-Stealing Async Schedulers in Systems Languages".into(),
+            snippet: "Primary academic paper".into(),
+            original_rank: 3,
+        },
+        AuthorityUrlInput {
+            url: "https://docs.rs/tokio/latest/tokio/".into(),
+            title: "Tokio Official Documentation".into(),
+            snippet: "Official docs".into(),
+            original_rank: 4,
+        },
+        AuthorityUrlInput {
+            url: "https://github.com/tokio-rs/tokio".into(),
+            title: "tokio-rs/tokio".into(),
+            snippet: "Source repository".into(),
+            original_rank: 5,
+        },
+    ];
+
+    let cfg = AuthorityRankConfig {
+        limit: 4,
+        max_per_host: 1,
+        ..AuthorityRankConfig::default()
+    };
+    let ranked = select_authority_diverse_urls(inputs, &cfg);
+    assert_eq!(ranked.len(), 4);
+
+    // Top 3 must be the 3 primary tiers (Academic, OfficialDocs, CodeRepo) in diverse domains!
+    let top3_urls: Vec<&str> = ranked[..3].iter().map(|r| r.url.as_str()).collect();
+    assert!(top3_urls.contains(&"https://arxiv.org/abs/2501.00042"));
+    assert!(top3_urls.contains(&"https://docs.rs/tokio/latest/tokio/"));
+    assert!(top3_urls.contains(&"https://github.com/tokio-rs/tokio"));
+
+    // SEO listicle farm & duplicate clone must be excluded from top 4.
+    assert!(!ranked.iter().any(|r| r.url.contains("geeksforgeeks.org")));
+    assert!(!ranked.iter().any(|r| r.url.contains("blog-b.example")));
+}
+
+#[test]
+fn swarm_streaming_early_return_cancels_slow_straggler_leg() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let fast_arxiv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_arxiv_addr = fast_arxiv.local_addr().unwrap();
+        let fast_hn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_hn_addr = fast_hn.local_addr().unwrap();
+        let slow_wiki = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_wiki_addr = slow_wiki.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = fast_arxiv.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"<feed><entry><id>https://arxiv.org/abs/2501.11111</id><title>Paper 1</title><summary>Abstract 1</summary></entry><entry><id>https://arxiv.org/abs/2501.22222</id><title>Paper 2</title><summary>Abstract 2</summary></entry></feed>"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = fast_hn.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"hits":[{"title":"Repo 1","url":"https://github.com/org/repo1","objectID":"1","points":100,"num_comments":20},{"title":"Docs 1","url":"https://docs.rs/crate1","objectID":"2","points":80,"num_comments":10}]}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = slow_wiki.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]").await;
+            }
+        });
+
+        let http = HttpClient::new(HttpOptions {
+            direct: true,
+            block_internal_destinations: false,
+            timeout: std::time::Duration::from_secs(5),
+            ..HttpOptions::default()
+        })
+        .unwrap();
+
+        let specs = vec![
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Arxiv,
+                endpoint: format!("http://{fast_arxiv_addr}/query"),
+            },
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::HackerNews,
+                endpoint: format!("http://{fast_hn_addr}/search"),
+            },
+            BuiltinEngineSpec {
+                engine: BuiltinSearchEngine::Wikipedia,
+                endpoint: format!("http://{slow_wiki_addr}/api.php"),
+            },
+        ];
+
+        let policy = SwarmPolicy {
+            per_leg_timeout: std::time::Duration::from_secs(3),
+            min_unique_hits: 3,
+            min_primary_hits: 2,
+            quorum_grace: std::time::Duration::from_millis(50),
+            overall_timeout: std::time::Duration::from_secs(4),
+        };
+
+        let mut streamed_legs = Vec::new();
+        let started = std::time::Instant::now();
+        let res = search_swarm_engines_streaming(
+            &http,
+            &specs,
+            "rust compression",
+            None,
+            6,
+            policy,
+            |update| streamed_legs.push((update.engine, update.hits.len())),
+        )
+        .await
+        .unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+
+        assert!(
+            elapsed_ms < 1500,
+            "swarm should early-return well before 5s straggler, took {elapsed_ms}ms"
+        );
+        assert!(streamed_legs.len() >= 2);
+        assert!(res.hits.len() >= 3);
+        assert!(res
+            .attempts
+            .iter()
+            .any(|a| a.engine == "wikipedia" && a.outcome == SearchAttemptOutcome::CancelledQuorum));
+    });
+}
+
+#[test]
+fn benchmark_swarm_authority_ranking_500_candidates() {
+    let mut candidates = Vec::with_capacity(500);
+    let domains = [
+        ("arxiv.org", "abs/2501."),
+        ("docs.rs", "crate-"),
+        ("github.com", "org/repo-"),
+        ("www.reuters.com", "tech/article-"),
+        ("news.ycombinator.com", "item?id="),
+        ("www.geeksforgeeks.org", "top-10-guide-"),
+        ("blog.example.org", "post-"),
+    ];
+    for i in 0..500usize {
+        let (dom, prefix) = domains[i % domains.len()];
+        let title = if dom == "www.geeksforgeeks.org" {
+            format!("Top 10 Rust Async Guide #{i}")
+        } else if i % 15 == 0 {
+            "Syndicated Rust Async Runtime Benchmark Comparison Guide".to_string()
+        } else {
+            format!("Primary Research Paper & Specification #{i} on Progressive Compression")
+        };
+        candidates.push(AuthorityUrlInput {
+            url: format!("https://{dom}/{prefix}{i}"),
+            title,
+            snippet: format!("Snippet for candidate {i}"),
+            original_rank: i,
+        });
+    }
+
+    let cfg = AuthorityRankConfig {
+        limit: 20,
+        max_per_host: 2,
+        ..AuthorityRankConfig::default()
+    };
+
+    let t0 = std::time::Instant::now();
+    let iters = 50usize;
+    let mut last_selected = Vec::new();
+    for _ in 0..iters {
+        last_selected = select_authority_diverse_urls(candidates.clone(), &cfg);
+    }
+    let avg_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    assert_eq!(last_selected.len(), 20);
+    let unique_hosts: HashSet<&str> = last_selected.iter().map(|s| s.host.as_str()).collect();
+    assert!(unique_hosts.len() >= 5);
+    eprintln!(
+        "BENCH_SWARM_AUTHORITY_500: selected={} unique_hosts={} avg_us={:.1}",
+        last_selected.len(),
+        unique_hosts.len(),
+        avg_us
+    );
+}
