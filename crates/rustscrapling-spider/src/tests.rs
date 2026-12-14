@@ -1754,3 +1754,596 @@ fn logging_settings_are_validated_and_stay_out_of_the_spec_hash() {
     assert_eq!(parsed.checkpoint_interval_secs, 0.0);
     assert_eq!(parsed.logging_level, SpiderLogLevel::Warning);
 }
+
+#[test]
+fn information_gain_bm25_and_unicode_cjk_relevance() {
+    let config = InformationGainConfig::from_query("transformer attention 強化学習");
+    let scorer = InformationGainScorer::new(config);
+
+    let relevant_anchor = scorer.score_candidate(
+        "https://example.org/blog/post-1",
+        "Transformer Attention Mechanisms in Practice",
+    );
+    let relevant_path = scorer.score_candidate(
+        "https://example.org/notes/transformer-attention-guide",
+        "Read more",
+    );
+    let cjk_relevant = scorer.score_candidate(
+        "https://example.org/ja/article",
+        "最新の強化学習アルゴリズムと実装ガイド",
+    );
+    let unrelated = scorer.score_candidate(
+        "https://example.org/cooking/pasta-recipes",
+        "Best Homemade Tomato Sauce",
+    );
+
+    assert!(relevant_anchor.bm25_relevance > 0.0);
+    assert!(relevant_path.bm25_relevance > 0.0);
+    assert!(
+        relevant_anchor.bm25_relevance > relevant_path.bm25_relevance,
+        "anchor text weight (2.0) should outscore URL path weight (1.0)"
+    );
+    assert!(
+        cjk_relevant.bm25_relevance > 0.0,
+        "Unicode CJK bigram tokenization should match compound Japanese anchor text"
+    );
+    assert_eq!(unrelated.bm25_relevance, 0.0);
+    assert!(relevant_anchor.priority > unrelated.priority);
+}
+
+#[test]
+fn information_gain_primary_source_boost_and_seo_penalty() {
+    let config = InformationGainConfig::from_query("rust async runtime");
+    let scorer = InformationGainScorer::new(config);
+
+    let arxiv_pdf = scorer.score_candidate(
+        "https://arxiv.org/pdf/2401.12345.pdf",
+        "Rust Async Runtime Formal Verification",
+    );
+    let github_repo = scorer.score_candidate(
+        "https://github.com/tokio-rs/tokio",
+        "Tokio Rust Async Runtime",
+    );
+    let rfc_doc = scorer.score_candidate(
+        "https://www.rfc-editor.org/rfc/rfc9110.html",
+        "HTTP Semantics Specification",
+    );
+    let ac_jp = scorer.score_candidate(
+        "https://www.u-tokyo.ac.jp/research/rust-runtime.pdf",
+        "Systems Paper",
+    );
+    let docs_sub = scorer.score_candidate(
+        "https://docs.rs/tokio/latest/tokio/",
+        "Tokio Rust Async Runtime Documentation",
+    );
+    let dev_sub = scorer.score_candidate(
+        "https://developer.mozilla.org/en-US/docs/Web/HTTP",
+        "HTTP Reference",
+    );
+    let seo_farm = scorer.score_candidate(
+        "https://www.quora.com/What-is-rust-async-runtime",
+        "Rust Async Runtime Answers",
+    );
+    let tag_page = scorer.score_candidate(
+        "https://randomblog.example/tag/rust-async-runtime",
+        "Rust Async Runtime Tag Archive",
+    );
+
+    assert!(arxiv_pdf.primary_source_boost > github_repo.primary_source_boost);
+    assert!(github_repo.primary_source_boost > 0.0);
+    assert!(rfc_doc.primary_source_boost > 0.0);
+    assert!(ac_jp.primary_source_boost > 0.0);
+    assert!(docs_sub.primary_source_boost > 0.0);
+    assert!(dev_sub.primary_source_boost > 0.0);
+    assert!(seo_farm.penalty > 0.0);
+    assert!(tag_page.penalty > 0.0);
+    assert!(arxiv_pdf.priority > github_repo.priority);
+    assert!(github_repo.priority > seo_farm.priority);
+    assert!(docs_sub.priority > tag_page.priority);
+}
+
+#[test]
+fn information_gain_domain_diversity_decay_prevents_hogging() {
+    let config = InformationGainConfig::from_query("vector search hnsw");
+    let mut scorer = InformationGainScorer::new(config);
+
+    let first_noisy = scorer.score_and_record(
+        "https://noisy-site.example/vector-search-hnsw-1",
+        "Vector Search HNSW Guide",
+    );
+    let mut last_noisy = first_noisy;
+    for i in 2..=20 {
+        let s = scorer.score_and_record(
+            &format!("https://noisy-site.example/vector-search-hnsw-{i}"),
+            "Vector Search HNSW Guide",
+        );
+        assert!(
+            s.total < last_noisy.total,
+            "domain diversity decay must strictly lower repeated-domain score at #{i}"
+        );
+        last_noisy = s;
+    }
+
+    let fresh_domain = scorer.score_candidate(
+        "https://fresh-lab.example/vector-search-hnsw",
+        "Vector Search HNSW Guide",
+    );
+    assert!(
+        fresh_domain.priority > last_noisy.priority,
+        "fresh domain ({}) must outrank 20th candidate from noisy domain ({})",
+        fresh_domain.priority,
+        last_noisy.priority
+    );
+    assert_eq!(
+        scorer.domain_count("https://noisy-site.example/anything"),
+        20
+    );
+}
+
+#[test]
+fn scheduler_with_information_gain_orders_research_frontier() {
+    let ig = InformationGainConfig::from_query("simhash deduplication crawler");
+    let mut scheduler = Scheduler::with_information_gain(SchedulerConfig::default(), ig);
+
+    assert!(scheduler.enqueue_with_anchor(
+        QueuedEntry {
+            request: SpiderRequest::new("https://www.quora.com/simhash-deduplication"),
+            depth: 1,
+        },
+        "SimHash Deduplication Q&A",
+    ));
+    assert!(scheduler.enqueue_with_anchor(
+        QueuedEntry {
+            request: SpiderRequest::new("https://blog.example/simhash-notes"),
+            depth: 1,
+        },
+        "SimHash Crawler Notes",
+    ));
+    assert!(scheduler.enqueue_with_anchor(
+        QueuedEntry {
+            request: SpiderRequest::new("https://arxiv.org/pdf/2401.99999.pdf"),
+            depth: 1,
+        },
+        "SimHash Near-Duplicate Deduplication for Web Crawlers",
+    ));
+    // Duplicate URL must be rejected without incrementing domain count.
+    assert!(!scheduler.enqueue_with_anchor(
+        QueuedEntry {
+            request: SpiderRequest::new("https://arxiv.org/pdf/2401.99999.pdf"),
+            depth: 1,
+        },
+        "Duplicate arXiv PDF",
+    ));
+    assert_eq!(
+        scheduler
+            .information_gain()
+            .unwrap()
+            .domain_count("https://arxiv.org/"),
+        1
+    );
+
+    // Enqueue via standard `enqueue` using `meta["anchor_text"]`.
+    assert!(scheduler.enqueue(QueuedEntry {
+        request: SpiderRequest::new("https://github.com/org/simhash-rs").meta(
+            "anchor_text",
+            serde_json::Value::String("SimHash Deduplication Library".into()),
+        ),
+        depth: 1,
+    }));
+
+    // Verify snapshot/restore preserves information-gain priority order.
+    let snap = scheduler.snapshot();
+    let mut restored = Scheduler::new(SchedulerConfig::default());
+    restored.restore(&snap);
+
+    let first = restored.dequeue().unwrap();
+    let second = restored.dequeue().unwrap();
+    let third = restored.dequeue().unwrap();
+    let fourth = restored.dequeue().unwrap();
+
+    assert_eq!(first.request.url, "https://arxiv.org/pdf/2401.99999.pdf");
+    assert_eq!(second.request.url, "https://github.com/org/simhash-rs");
+    assert_eq!(third.request.url, "https://blog.example/simhash-notes");
+    assert_eq!(
+        fourth.request.url,
+        "https://www.quora.com/simhash-deduplication"
+    );
+}
+
+#[test]
+fn crawl_spec_information_gain_preserves_legacy_spec_hash() {
+    let baseline = CrawlSpec {
+        start_urls: vec!["https://example.org/".into()],
+        ..CrawlSpec::default()
+    };
+    let parsed = CrawlSpec::from_toml(
+        "start_urls = [\"https://example.org/\"]\n\
+         [information_gain]\n\
+         query_terms = [\"rust\", \"spider\"]\n\
+         primary_source_boost = 3.0\n",
+    )
+    .unwrap();
+    assert!(baseline.information_gain.is_none());
+    let ig = parsed.information_gain.as_ref().unwrap();
+    assert_eq!(ig.query_terms, vec!["rust", "spider"]);
+    assert_eq!(ig.primary_source_boost, 3.0);
+    assert_ne!(spec_hash(&baseline).unwrap(), spec_hash(&parsed).unwrap());
+}
+
+#[test]
+fn simhash_rejects_exact_and_syndicated_near_duplicates() {
+    let original = r#"
+        <html><head><title>Original News</title><style>.ad{display:none}</style></head>
+        <body>
+          <nav>Home | Tech | Science</nav>
+          <article>
+            <h1>Distributed Crawler Frontier Optimization in Modern Systems</h1>
+            <p>Large scale research crawlers require efficient frontier prioritization,
+            politeness scheduling, and rapid near duplicate detection to avoid wasting
+            bandwidth on syndicated mirrors and boilerplate aggregator pages across the web.
+            Using sixty four bit SimHash fingerprints with multi index pigeonhole hashing,
+            engines can prune near identical documents in sub microsecond latency while
+            maintaining exact recall for Hamming distances up to three bits.</p>
+            <p>Furthermore, primary source boosting prioritizes peer reviewed PDF papers,
+            arXiv preprints, RFC standards, and open source repositories over content farms.</p>
+          </article>
+          <footer>Copyright 2026 Original Publisher</footer>
+        </body></html>
+    "#;
+
+    // Syndicated clone: different header/nav/footer/aside/script + minor text tweak.
+    let syndicated_mirror = r#"
+        <html><head><title>Mirror Daily</title><script>track("ad-mirror");</script></head>
+        <body>
+          <aside class="sidebar">Subscribe Now</aside>
+          <main>
+            <h1>Distributed Crawler Frontier Optimization in Modern Systems</h1>
+            <p>Large scale research crawlers require efficient frontier prioritization,
+            politeness scheduling, and rapid near duplicate detection to avoid wasting
+            bandwidth on syndicated mirrors and boilerplate aggregator pages across the web.
+            Using sixty four bit SimHash fingerprints with multi index pigeonhole hashing,
+            engines can prune near identical documents in sub microsecond latency while
+            maintaining exact recall for Hamming distances up to three bits.</p>
+            <p>Furthermore, primary source boosting prioritizes peer reviewed PDF papers,
+            arXiv preprints, RFC standards, and open source repositories over content farms.</p>
+          </main>
+          <footer>Syndicated via Mirror Network</footer>
+        </body></html>
+    "#;
+
+    let unrelated = r#"
+        <html><body>
+          <h1>Sourdough Bread Fermentation and Hydration Ratios</h1>
+          <p>Baking artisan loaves at seventy eight percent hydration demands careful bulk
+          fermentation, stretch and fold intervals, Dutch oven steam trapping, and thorough
+          cooling on a wire rack before slicing the caramelized crust.</p>
+        </body></html>
+    "#;
+
+    let mut index = SimHashIndex::new();
+    let first = index.check_and_insert_text(original);
+    assert!(!first.is_near_duplicate);
+    assert_eq!(index.len(), 1);
+
+    let mirror = index.check_and_insert_text(syndicated_mirror);
+    assert!(
+        mirror.is_near_duplicate,
+        "syndicated mirror should be pruned (hamming={})",
+        hamming_distance(first.fingerprint, mirror.fingerprint)
+    );
+    assert!(mirror.hamming_distance.unwrap() <= DEFAULT_SIMHASH_MAX_DISTANCE);
+    assert_eq!(index.len(), 1);
+
+    let distinct = index.check_and_insert_text(unrelated);
+    assert!(!distinct.is_near_duplicate);
+    assert!(hamming_distance(first.fingerprint, distinct.fingerprint) > 10);
+    assert_eq!(index.len(), 2);
+}
+
+#[test]
+fn simhash_index_exact_recall_for_all_hamming_distances_up_to_3() {
+    let mut index = SimHashIndex::new();
+    let base: u64 = 0x1234_5678_9abc_def0;
+    assert!(index.insert(base));
+
+    // Distance 0 (exact)
+    assert!(!index.insert(base));
+    // Distance 1 in band 0
+    assert!(!index.insert(base ^ (1u64 << 3)));
+    // Distance 2 across bands 0 and 2
+    assert!(!index.insert(base ^ (1u64 << 5) ^ (1u64 << 37)));
+    // Distance 3 across bands 0, 1, 3 (band 2 remains identical -> pigeonhole match!)
+    let dist3 = base ^ (1u64 << 1) ^ (1u64 << 20) ^ (1u64 << 60);
+    assert_eq!(hamming_distance(base, dist3), 3);
+    assert!(!index.insert(dist3));
+
+    // Distance 4 across all 4 bands -> MUST NOT be rejected when max_distance == 3
+    let dist4 = base ^ (1u64 << 2) ^ (1u64 << 18) ^ (1u64 << 34) ^ (1u64 << 50);
+    assert_eq!(hamming_distance(base, dist4), 4);
+    assert!(index.insert(dist4));
+    assert_eq!(index.len(), 2);
+}
+
+#[test]
+fn simhash_handles_unicode_cjk_and_empty_text() {
+    assert_eq!(compute_simhash(""), 0);
+    assert_eq!(compute_simhash("<div><span></span></div>"), 0);
+
+    let ja_a = "大規模研究クローラでは情報利得スコアとシムハッシュ近傍重複排除が極めて重要である。一次情報源を優先して収集することでノイズを削減し、学術論文や公式仕様書やオープンソース実装への参照を効率的に辿ることができる。さらにドメイン多様性減衰を導入することで単一の低品質サイトがフロンティアを占有する問題を防ぎ、再現可能なチェックポイントと共に安定したクロールを実現する。";
+    let ja_b = "【転載】大規模研究クローラでは情報利得スコアとシムハッシュ近傍重複排除が極めて重要である。一次情報源を優先して収集することでノイズを削減し、学術論文や公式仕様書やオープンソース実装への参照を効率的に辿ることができる。さらにドメイン多様性減衰を導入することで単一の低品質サイトがフロンティアを占有する問題を防ぎ、再現可能なチェックポイントと共に安定したクロールを実現する。";
+    let fp_a = compute_simhash(ja_a);
+    let fp_b = compute_simhash(ja_b);
+    assert_ne!(fp_a, 0);
+    assert!(
+        hamming_distance(fp_a, fp_b) <= 3,
+        "CJK syndicated text should be near-duplicate (dist={})",
+        hamming_distance(fp_a, fp_b)
+    );
+}
+
+#[test]
+fn extract_research_leads_from_academic_html() {
+    let html = r#"
+        <!doctype html>
+        <html>
+        <head>
+          <link rel="canonical" href="/papers/2026/frontier-crawler?b=2&amp;a=1#top" />
+          <link rel="alternate" type="application/rss+xml; charset=utf-8" href="/feeds/papers.rss" />
+          <link rel="alternate" type="application/atom+xml" href="https://lab.example/atom.xml" />
+          <link rel="alternate" type="text/html" href="/ja/page" />
+          <meta name="citation_doi" content="doi:10.1145/3292500.3330701" />
+          <meta name="citation_arxiv_id" content="arXiv:2401.12345v2" />
+          <meta name="citation_pdf_url" content="/pdfs/frontier-crawler.pdf" />
+          <style>/* 10.9999/ignored-in-style */</style>
+          <script>const ignored = "10.8888/ignored-in-js";</script>
+          <script type="application/ld+json">{"sameAs": "https://doi.org/10.1038/s41586-023-06091-8"}</script>
+        </head>
+        <body>
+          <p>See also 10.1109/TPAMI.2024.1234567, arXiv:2305.10403, and
+          <a href="https://arxiv.org/abs/1706.03762">Attention Is All You Need</a>.</p>
+          <p>Download <a href="downloads/appendix.PDF">Appendix PDF</a> or
+          <a href="https://arxiv.org/pdf/2401.12345v2.pdf">arXiv PDF</a>.</p>
+          <p>Code: <a href="https://github.com/iiinno/RustScrapling">RustScrapling</a>,
+          ignore <a href="https://github.com/login">Login</a> and
+          <a href="https://github.com/features">Features</a>.</p>
+        </body>
+        </html>
+    "#;
+
+    let leads = extract_research_leads(html, "https://lab.example/papers/2026/");
+    assert_eq!(
+        leads.canonical_url.as_deref(),
+        Some("https://lab.example/papers/2026/frontier-crawler?a=1&b=2")
+    );
+    assert_eq!(
+        leads.feed_urls,
+        vec![
+            "https://lab.example/feeds/papers.rss",
+            "https://lab.example/atom.xml",
+        ]
+    );
+    assert_eq!(
+        leads.dois,
+        vec![
+            "10.1145/3292500.3330701",
+            "10.1038/s41586-023-06091-8",
+            "10.1109/TPAMI.2024.1234567",
+        ]
+    );
+    assert_eq!(
+        leads.arxiv_ids,
+        vec!["2401.12345v2", "2305.10403", "1706.03762"]
+    );
+    assert_eq!(
+        leads.pdf_urls,
+        vec![
+            "https://lab.example/pdfs/frontier-crawler.pdf",
+            "https://lab.example/papers/2026/downloads/appendix.PDF",
+            "https://arxiv.org/pdf/2401.12345v2.pdf",
+        ]
+    );
+    assert_eq!(
+        leads.github_urls,
+        vec!["https://github.com/iiinno/RustScrapling"]
+    );
+    assert!(!leads.is_empty());
+    let follow = leads.to_follow_urls();
+    assert!(follow.contains(&"https://doi.org/10.1145/3292500.3330701".to_string()));
+    assert!(follow.contains(&"https://arxiv.org/abs/1706.03762".to_string()));
+}
+
+#[test]
+fn extract_research_leads_from_plain_text_and_markdown() {
+    let text = "\
+        References:\n\
+        - Paper A: https://doi.org/10.48550/arXiv.2303.08774.\n\
+        - Paper B (arXiv:2402.01234) and https://arxiv.org/pdf/2402.01234.pdf\n\
+        - Repo: https://github.com/rust-lang/rust/releases/tag/1.80.0\n\
+        - Standalone DOI: (10.1002/(SICI)1097-4571).\n\
+    ";
+    let leads = extract_research_leads(text, "");
+    assert_eq!(
+        leads.dois,
+        vec!["10.48550/arXiv.2303.08774", "10.1002/(SICI)1097-4571"]
+    );
+    assert_eq!(leads.arxiv_ids, vec!["2402.01234"]);
+    assert_eq!(leads.pdf_urls, vec!["https://arxiv.org/pdf/2402.01234.pdf"]);
+    assert_eq!(
+        leads.github_urls,
+        vec!["https://github.com/rust-lang/rust/releases/tag/1.80.0"]
+    );
+}
+
+#[test]
+fn bench_loop4_08_infogain_50k_candidates() {
+    let config = InformationGainConfig::from_query(
+        "transformer attention sparse retrieval citation graph rust crawler",
+    );
+    let mut scorer = InformationGainScorer::new(config);
+
+    let templates: [(&str, &str); 8] = [
+        (
+            "https://arxiv.org/pdf/2401.{i}.pdf",
+            "Sparse Retrieval and Transformer Attention for Citation Graphs",
+        ),
+        (
+            "https://github.com/research-org/rust-crawler-{i}",
+            "High-throughput Rust Crawler with BM25 Frontier",
+        ),
+        (
+            "https://doi.org/10.1145/3534678.{i}",
+            "ACM SIGKDD Information Gain Crawling",
+        ),
+        (
+            "https://docs.rs/rustscrapling/{i}/index.html",
+            "RustScrapling Spider API Reference",
+        ),
+        (
+            "https://www.u-tokyo.ac.jp/papers/nlp-{i}.pdf",
+            "University Technical Report on Citation Chaining",
+        ),
+        (
+            "https://www.quora.com/What-is-transformer-attention-{i}",
+            "Quora Aggregator Q&A Thread",
+        ),
+        (
+            "https://www.pinterest.com/pin/crawler-infographic-{i}",
+            "Pinterest Pin Board",
+        ),
+        (
+            "https://blog-{d}.example.org/posts/retrieval-notes-{i}",
+            "Engineering Notes on Sparse Retrieval and Crawlers",
+        ),
+    ];
+
+    let candidates: Vec<(String, &'static str)> = (0..50_000usize)
+        .map(|i| {
+            let (url_tpl, anchor) = templates[i % templates.len()];
+            let url = url_tpl
+                .replace("{i}", &i.to_string())
+                .replace("{d}", &(i % 500).to_string());
+            (url, anchor)
+        })
+        .collect();
+
+    let start = Instant::now();
+    let mut priority_acc: i64 = 0;
+    for (url, anchor) in &candidates {
+        let score = scorer.score_and_record(url, anchor);
+        priority_acc += i64::from(score.priority);
+    }
+    let elapsed = start.elapsed();
+    let us_per_item = elapsed.as_secs_f64() * 1e6 / candidates.len() as f64;
+    let items_per_sec = candidates.len() as f64 / elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[bench_loop4_08_infogain_50k] n=50000 elapsed={:.3}ms ({:.3} us/candidate, {:.0} candidates/s) acc={priority_acc}",
+        elapsed.as_secs_f64() * 1000.0,
+        us_per_item,
+        items_per_sec
+    );
+    assert_ne!(priority_acc, 0);
+}
+
+#[test]
+fn bench_loop4_08_simhash_10k_near_duplicate_checks() {
+    let mut index = SimHashIndex::with_capacity(10_000, DEFAULT_SIMHASH_MAX_DISTANCE);
+    let mut fingerprints = Vec::with_capacity(10_000);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for i in 0..10_000usize {
+        if i >= 100 && i % 5 == 0 {
+            // 20% near-duplicates with 3 bit flips across distinct bands from a novel entry
+            let base = fingerprints[i - 99];
+            let flipped =
+                base ^ (1u64 << (i % 16)) ^ (1u64 << (16 + (i % 16))) ^ (1u64 << (48 + (i % 16)));
+            fingerprints.push(flipped);
+        } else {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let fp = state ^ (state >> 29);
+            fingerprints.push(fp);
+        }
+    }
+
+    let start = Instant::now();
+    let mut pruned = 0usize;
+    let mut inserted = 0usize;
+    for &fp in &fingerprints {
+        if index.insert(fp) {
+            inserted += 1;
+        } else {
+            pruned += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    let ns_per_check = elapsed.as_secs_f64() * 1e9 / fingerprints.len() as f64;
+    let checks_per_sec = fingerprints.len() as f64 / elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[bench_loop4_08_simhash_10k] n=10000 inserted={inserted} pruned={pruned} elapsed={:.3}ms ({:.1} ns/check, {:.0} checks/s)",
+        elapsed.as_secs_f64() * 1000.0,
+        ns_per_check,
+        checks_per_sec
+    );
+    assert!(
+        pruned >= 1980,
+        "expected >=1980 near-dups pruned, got {pruned}"
+    );
+    assert_eq!(inserted + pruned, 10_000);
+}
+
+#[test]
+fn bench_loop4_08_citation_extraction_300kb_html() {
+    let mut html = String::with_capacity(320_000);
+    html.push_str(
+        "<!doctype html><html><head>\
+         <link rel=\"canonical\" href=\"https://research.example.org/survey/2026/frontier\" />\
+         <link rel=\"alternate\" type=\"application/atom+xml\" href=\"/feeds/atom.xml\" />\
+         <meta name=\"citation_doi\" content=\"10.1145/3600000.3600001\" />\
+         <meta name=\"citation_pdf_url\" content=\"/papers/frontier-2026.pdf\" />\
+         <style>body{font-family:sans-serif;color:#222;margin:0;padding:0;}</style>\
+         <script>window.__DATA__ = { ignored: '10.9999/skipme' };</script>\
+         </head><body><main>\n",
+    );
+    let mut idx = 0usize;
+    while html.len() < 305_000 {
+        html.push_str(&format!(
+            "<section id=\"ref-{idx}\"><h2>Section {idx}: Large-Scale Information Retrieval</h2>\
+             <p>Prior work in distributed web crawling and citation chaining demonstrates substantial \
+             gains in recall when combining BM25 frontier scoring with primary source identification \
+             (see DOI 10.1145/3534678.{idx:04} and arXiv:2401.{arxiv:05}v1). Implementation details \
+             and evaluation benchmarks are published at \
+             <a href=\"https://github.com/research-lab/crawler-bench-{repo}\">GitHub Repository</a> \
+             alongside the <a href=\"/papers/ref-{idx}.pdf\">full PDF preprint</a> and \
+             <a href=\"https://arxiv.org/abs/2308.{arxiv:05}\">arXiv abstract</a>.</p>\
+             <p>Additional experimental notes cover politeness delays, robots.txt compliance, \
+             bloom/simhash deduplication, and reproducible checkpoint serialization across clusters.</p>\
+             </section>\n",
+            idx = idx,
+            arxiv = 10000 + (idx % 89999),
+            repo = idx % 120,
+        ));
+        idx += 1;
+    }
+    html.push_str("</main></body></html>");
+    let size_bytes = html.len();
+    assert!(size_bytes >= 300_000, "html size={size_bytes}");
+
+    let iters = 10usize;
+    let start = Instant::now();
+    let mut last_total = 0usize;
+    for _ in 0..iters {
+        let leads = extract_research_leads(&html, "https://research.example.org/survey/2026/");
+        last_total = leads.total_leads();
+    }
+    let elapsed = start.elapsed();
+    let ms_per_doc = elapsed.as_secs_f64() * 1000.0 / iters as f64;
+    let mb_per_sec =
+        (size_bytes * iters) as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[bench_loop4_08_citation_300kb] size={}B iters={iters} leads={last_total} elapsed={:.3}ms/doc ({:.1} MiB/s)",
+        size_bytes,
+        ms_per_doc,
+        mb_per_sec
+    );
+    assert!(last_total > 500);
+}

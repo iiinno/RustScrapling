@@ -19,13 +19,20 @@ mod logging;
 mod scheduler;
 mod sessions;
 mod templates;
-pub use links::{canonical_url, LinkExtractor, LinkExtractorConfig, ProcessFn, IGNORED_EXTENSIONS};
+pub use cache::{
+    compute_simhash, hamming_distance, SimHashCheck, SimHashIndex, DEFAULT_SIMHASH_MAX_DISTANCE,
+};
+pub use links::{
+    canonical_url, extract_research_leads, LinkExtractor, LinkExtractorConfig, ProcessFn,
+    ResearchLeads, IGNORED_EXTENSIONS,
+};
 pub use logging::{
     civil_from_days, format_timestamp, local_fields, CivilTime, LogFormat, SpiderLogLevel,
     SpiderLogger, DEFAULT_DATE_FORMAT, DEFAULT_LOGGING_FORMAT,
 };
 pub use scheduler::{
-    CrawlStrategy, FingerprintOptions, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
+    CrawlStrategy, FingerprintOptions, InformationGainConfig, InformationGainScore,
+    InformationGainScorer, QueuedEntry, ScheduledRequest, Scheduler, SchedulerConfig,
     SchedulerSnapshot,
 };
 pub use sessions::{
@@ -261,6 +268,10 @@ pub struct CrawlSpec {
     pub fp_keep_fragments: bool,
     /// Queue order for equal priorities (upstream `crawl_strategy`).
     pub crawl_strategy: CrawlStrategy,
+    /// Optional pre-fetch information-gain frontier scoring configuration.
+    /// Omitted/None is not serialized, preserving legacy checkpoint hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub information_gain: Option<InformationGainConfig>,
     /// How often a blocked response may be retried (upstream
     /// `max_blocked_retries`, whose default is 3). 0 keeps the previous
     /// behaviour of never retrying, so existing specifications are unchanged.
@@ -312,6 +323,7 @@ impl Default for CrawlSpec {
             fp_include_headers: true,
             fp_keep_fragments: false,
             crawl_strategy: CrawlStrategy::Bfs,
+            information_gain: None,
             max_blocked_retries: 0,
             checkpoint_interval_secs: default_checkpoint_interval_secs(),
             logging_level: SpiderLogLevel::default(),
@@ -2683,6 +2695,9 @@ where
         fingerprint: spec.fingerprint_options(),
         crawl_strategy: spec.crawl_strategy,
     });
+    if let Some(ig) = &spec.information_gain {
+        scheduler.set_information_gain(Some(ig.clone()));
+    }
     // Completed requests only. A request joins this set when it finishes, so a
     // checkpoint that still holds an in-flight request makes the next run
     // fetch it again instead of losing it (D-019).

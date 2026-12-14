@@ -1055,3 +1055,771 @@ impl LinkExtractor {
         Ok(links)
     }
 }
+
+/// Citation and primary-source leads extracted in a single fast pass for
+/// `imozuru` (Berrypicking) citation-chaining crawls.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResearchLeads {
+    /// Normalized DOIs (e.g. `"10.1145/3292500.3330701"`), deduplicated in discovery order.
+    pub dois: Vec<String>,
+    /// Normalized arXiv identifiers (e.g. `"2401.12345"`, `"2401.12345v2"`), deduplicated.
+    pub arxiv_ids: Vec<String>,
+    /// Canonical URL from `<link rel="canonical" href="...">`, resolved against `base_url`.
+    pub canonical_url: Option<String>,
+    /// RSS/Atom/JSON feed URLs from `<link rel="alternate" type="..." href="...">`.
+    pub feed_urls: Vec<String>,
+    /// Primary PDF links (`.pdf` or `arxiv.org/pdf/...`), resolved & deduplicated.
+    pub pdf_urls: Vec<String>,
+    /// Primary GitHub repository / release / code links (`github.com/{owner}/{repo}...`).
+    pub github_urls: Vec<String>,
+}
+
+impl ResearchLeads {
+    pub fn is_empty(&self) -> bool {
+        self.dois.is_empty()
+            && self.arxiv_ids.is_empty()
+            && self.canonical_url.is_none()
+            && self.feed_urls.is_empty()
+            && self.pdf_urls.is_empty()
+            && self.github_urls.is_empty()
+    }
+
+    pub fn total_leads(&self) -> usize {
+        self.dois.len()
+            + self.arxiv_ids.len()
+            + usize::from(self.canonical_url.is_some())
+            + self.feed_urls.len()
+            + self.pdf_urls.len()
+            + self.github_urls.len()
+    }
+
+    /// Convert all extracted leads into deduplicated followable HTTPS URLs
+    /// (`https://doi.org/{doi}`, `https://arxiv.org/abs/{id}`, PDFs, GitHub
+    /// links, canonical URL, and feeds) for citation-chaining frontier enqueue.
+    pub fn to_follow_urls(&self) -> Vec<String> {
+        let mut seen: HashSet<(u64, u64), BuildHasherDefault<PairU64Hasher>> =
+            HashSet::with_capacity_and_hasher(self.total_leads(), BuildHasherDefault::default());
+        let mut out = Vec::with_capacity(self.total_leads());
+        let mut push_url = |u: String| {
+            let key = url_dedup_key(&u);
+            if seen.insert(key) {
+                out.push(u);
+            }
+        };
+        if let Some(canon) = &self.canonical_url {
+            push_url(canon.clone());
+        }
+        for doi in &self.dois {
+            push_url(format!("https://doi.org/{doi}"));
+        }
+        for id in &self.arxiv_ids {
+            push_url(format!("https://arxiv.org/abs/{id}"));
+        }
+        for pdf in &self.pdf_urls {
+            push_url(pdf.clone());
+        }
+        for gh in &self.github_urls {
+            push_url(gh.clone());
+        }
+        for feed in &self.feed_urls {
+            push_url(feed.clone());
+        }
+        out
+    }
+}
+
+/// Non-repository top-level routes on github.com excluded from citation leads.
+const GITHUB_NON_REPO_PREFIXES: &[&str] = &[
+    "login",
+    "signup",
+    "join",
+    "features",
+    "pricing",
+    "about",
+    "settings",
+    "sponsors",
+    "topics",
+    "explore",
+    "marketplace",
+    "enterprise",
+    "apps",
+    "site",
+    "security",
+    "contact",
+    "collections",
+    "notifications",
+    "pulls",
+    "issues",
+    "search",
+    "trending",
+];
+
+#[inline]
+fn is_valid_doi_suffix_byte(b: u8) -> bool {
+    b > 0x20
+        && b < 0x7f
+        && !matches!(
+            b,
+            b'<' | b'>' | b'"' | b'\'' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^'
+        )
+}
+
+/// Parse a DOI starting at `bytes[0]` (`"10."` followed by 4..=9 digits, `'/'`,
+/// and a non-empty suffix). Returns `(trimmed_doi_slice, consumed_len)`.
+#[inline]
+fn parse_doi_at(s: &str) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 9 || !bytes.starts_with(b"10.") {
+        return None;
+    }
+    let mut i = 3;
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() && digits < 9 {
+        i += 1;
+        digits += 1;
+    }
+    if digits < 4 || i >= bytes.len() || bytes[i] != b'/' {
+        return None;
+    }
+    i += 1;
+    let suffix_start = i;
+    while i < bytes.len() && is_valid_doi_suffix_byte(bytes[i]) {
+        // Stop before HTML entities like `&quot;` or `&lt;` or `&gt;`.
+        if bytes[i] == b'&'
+            && (bytes[i..].starts_with(b"&lt;")
+                || bytes[i..].starts_with(b"&gt;")
+                || bytes[i..].starts_with(b"&quot;")
+                || bytes[i..].starts_with(b"&apos;"))
+        {
+            break;
+        }
+        i += 1;
+    }
+    if i == suffix_start {
+        return None;
+    }
+    let mut end = i;
+    // Trim trailing sentence/enclosure punctuation while preserving balanced parens.
+    while end > suffix_start {
+        let last = bytes[end - 1];
+        if matches!(last, b'.' | b',' | b';' | b':' | b']' | b'!' | b'?') {
+            end -= 1;
+        } else if last == b')' {
+            let open = bytes[suffix_start..end]
+                .iter()
+                .filter(|&&c| c == b'(')
+                .count();
+            let close = bytes[suffix_start..end]
+                .iter()
+                .filter(|&&c| c == b')')
+                .count();
+            if close > open {
+                end -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if end <= suffix_start {
+        return None;
+    }
+    Some((&s[..end], end))
+}
+
+/// Parse a new-style arXiv ID (`\d{4}\.\d{4,5}(v\d+)?`) starting at `s[0]`.
+#[inline]
+fn parse_arxiv_id_at(s: &str) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 9 {
+        return None;
+    }
+    if !(bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes[4] == b'.'
+        && bytes[5].is_ascii_digit()
+        && bytes[6].is_ascii_digit()
+        && bytes[7].is_ascii_digit()
+        && bytes[8].is_ascii_digit())
+    {
+        return None;
+    }
+    let mut end = 9;
+    if end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    // Reject if a 6th consecutive digit follows (e.g. IP or timestamp).
+    if end < bytes.len() && bytes[end].is_ascii_digit() {
+        return None;
+    }
+    // Optional version suffix `v1`, `v2`, ...
+    if end + 1 < bytes.len()
+        && (bytes[end] == b'v' || bytes[end] == b'V')
+        && bytes[end + 1].is_ascii_digit()
+    {
+        let mut v_end = end + 2;
+        while v_end < bytes.len() && bytes[v_end].is_ascii_digit() {
+            v_end += 1;
+        }
+        end = v_end;
+    }
+    // Must end on a non-alphanumeric boundary (allowing `.pdf`, `/`, `?`, `#`, whitespace, punctuation).
+    if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some((&s[..end], end))
+}
+
+#[inline]
+fn has_rel_token(rel: &str, token: &str) -> bool {
+    rel.split(|c: char| c.is_ascii_whitespace())
+        .any(|part| part.eq_ignore_ascii_case(token))
+}
+
+#[inline]
+fn is_feed_mime_type(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or("").trim();
+    base.eq_ignore_ascii_case("application/rss+xml")
+        || base.eq_ignore_ascii_case("application/atom+xml")
+        || base.eq_ignore_ascii_case("application/feed+json")
+        || base.eq_ignore_ascii_case("application/rdf+xml")
+}
+
+#[inline]
+fn resolve_lead_url(base: Option<&Url>, raw: &str) -> Option<String> {
+    let trimmed = strip_html5_whitespace(raw);
+    if trimmed.is_empty() || has_disallowed_scheme(trimmed) {
+        return None;
+    }
+    let mut parsed = if let Some(b) = base {
+        b.join(trimmed).ok()?
+    } else {
+        Url::parse(trimmed).ok()?
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    canonicalize_url_in_place(&mut parsed, false);
+    Some(String::from(parsed))
+}
+
+#[inline]
+fn is_github_repo_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !(host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")) {
+        return false;
+    }
+    let path = url.path().trim_start_matches('/');
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let Some(owner) = segments.next() else {
+        return false;
+    };
+    let Some(repo) = segments.next() else {
+        return false;
+    };
+    if repo.is_empty() {
+        return false;
+    }
+    !GITHUB_NON_REPO_PREFIXES
+        .iter()
+        .any(|prefix| owner.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn is_pdf_url(url: &Url) -> bool {
+    let path = url.path();
+    let lower_ends_pdf = path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".pdf");
+    if lower_ends_pdf {
+        return true;
+    }
+    if let Some(host) = url.host_str() {
+        if (host.eq_ignore_ascii_case("arxiv.org") || host.eq_ignore_ascii_case("www.arxiv.org"))
+            && path.len() > 5
+            && path[..5].eq_ignore_ascii_case("/pdf/")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct LeadsCollector {
+    leads: ResearchLeads,
+    seen_dois: HashSet<(u64, u64), BuildHasherDefault<PairU64Hasher>>,
+    seen_arxiv: HashSet<(u64, u64), BuildHasherDefault<PairU64Hasher>>,
+    seen_feeds: HashSet<(u64, u64), BuildHasherDefault<PairU64Hasher>>,
+    seen_pdfs: HashSet<(u64, u64), BuildHasherDefault<PairU64Hasher>>,
+    seen_github: HashSet<(u64, u64), BuildHasherDefault<PairU64Hasher>>,
+}
+
+impl LeadsCollector {
+    fn new() -> Self {
+        Self {
+            leads: ResearchLeads::default(),
+            seen_dois: HashSet::with_hasher(BuildHasherDefault::default()),
+            seen_arxiv: HashSet::with_hasher(BuildHasherDefault::default()),
+            seen_feeds: HashSet::with_hasher(BuildHasherDefault::default()),
+            seen_pdfs: HashSet::with_hasher(BuildHasherDefault::default()),
+            seen_github: HashSet::with_hasher(BuildHasherDefault::default()),
+        }
+    }
+
+    #[inline]
+    fn push_doi(&mut self, doi: &str) {
+        let key = url_dedup_key(doi);
+        if self.seen_dois.insert(key) {
+            self.leads.dois.push(doi.to_owned());
+        }
+    }
+
+    #[inline]
+    fn push_arxiv(&mut self, id: &str) {
+        let normalized: Cow<'_, str> = if id.bytes().any(|b| b == b'V') {
+            Cow::Owned(id.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(id)
+        };
+        let key = url_dedup_key(&normalized);
+        if self.seen_arxiv.insert(key) {
+            self.leads.arxiv_ids.push(normalized.into_owned());
+        }
+    }
+
+    #[inline]
+    fn push_feed(&mut self, url: String) {
+        let key = url_dedup_key(&url);
+        if self.seen_feeds.insert(key) {
+            self.leads.feed_urls.push(url);
+        }
+    }
+
+    #[inline]
+    fn push_pdf(&mut self, url: String) {
+        let key = url_dedup_key(&url);
+        if self.seen_pdfs.insert(key) {
+            self.leads.pdf_urls.push(url);
+        }
+    }
+
+    #[inline]
+    fn push_github(&mut self, url: String) {
+        let key = url_dedup_key(&url);
+        if self.seen_github.insert(key) {
+            self.leads.github_urls.push(url);
+        }
+    }
+
+    /// Classify a candidate URL (from `<a href>` or bare text URL) into DOI,
+    /// arXiv, PDF, and/or GitHub leads without unnecessary allocations.
+    fn classify_url(&mut self, base: Option<&Url>, raw: &str) {
+        let trimmed = strip_html5_whitespace(raw);
+        if trimmed.is_empty() || has_disallowed_scheme(trimmed) {
+            return;
+        }
+        let bytes = trimmed.as_bytes();
+        // Fast pre-filter: only invoke `Url::join`/`Url::parse` if the raw URL
+        // could possibly be a PDF, GitHub, DOI, or arXiv link.
+        let maybe_pdf = find_subslice_ascii_icase(bytes, b".pdf").is_some()
+            || find_subslice_ascii_icase(bytes, b"/pdf/").is_some();
+        let maybe_github = find_subslice_ascii_icase(bytes, b"github.com/").is_some();
+        let maybe_doi = find_subslice_ascii_icase(bytes, b"doi.org/").is_some();
+        let maybe_arxiv = find_subslice_ascii_icase(bytes, b"arxiv.org/").is_some();
+        if !(maybe_pdf || maybe_github || maybe_doi || maybe_arxiv) {
+            return;
+        }
+
+        let Ok(mut parsed) = (if let Some(b) = base {
+            b.join(trimmed)
+        } else {
+            Url::parse(trimmed)
+        }) else {
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return;
+        }
+        canonicalize_url_in_place(&mut parsed, false);
+
+        if maybe_doi {
+            if let Some(host) = parsed.host_str() {
+                if host.eq_ignore_ascii_case("doi.org") || host.eq_ignore_ascii_case("dx.doi.org") {
+                    let path_trimmed = parsed.path().trim_start_matches('/');
+                    if let Some((doi, _)) = parse_doi_at(path_trimmed) {
+                        self.push_doi(doi);
+                    }
+                }
+            }
+        }
+        if maybe_arxiv {
+            if let Some(host) = parsed.host_str() {
+                if host.eq_ignore_ascii_case("arxiv.org")
+                    || host.eq_ignore_ascii_case("www.arxiv.org")
+                {
+                    let path = parsed.path();
+                    for prefix in ["/abs/", "/pdf/", "/html/", "/e-print/"] {
+                        if path.len() > prefix.len()
+                            && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        {
+                            let rest = &path[prefix.len()..];
+                            if let Some((id, _)) = parse_arxiv_id_at(rest) {
+                                self.push_arxiv(id);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if maybe_pdf && is_pdf_url(&parsed) {
+            self.push_pdf(String::from(parsed.clone()));
+        }
+        if maybe_github && is_github_repo_url(&parsed) {
+            self.push_github(String::from(parsed));
+        }
+    }
+}
+
+/// Parse the attributes of an HTML start tag starting at `bytes[pos]` (just
+/// after the tag name), invoking `on_attr(name, raw_value)` for each attribute,
+/// and return the byte offset immediately after the closing `'>'`.
+#[inline]
+fn scan_single_tag_attrs<'a>(
+    html: &'a str,
+    mut i: usize,
+    mut on_attr: impl FnMut(&'a str, &'a str),
+) -> usize {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    while i < len {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'>' {
+            return i + 1;
+        }
+        if bytes[i] == b'/' {
+            i += 1;
+            if i < len && bytes[i] == b'>' {
+                return i + 1;
+            }
+            continue;
+        }
+        let attr_start = i;
+        while i < len
+            && !matches!(
+                bytes[i],
+                b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>'
+            )
+        {
+            i += 1;
+        }
+        let attr_name = &html[attr_start..i];
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+            i += 1;
+        }
+        let mut attr_val: Option<&'a str> = None;
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                i += 1;
+            }
+            if i < len {
+                match bytes[i] {
+                    b'"' | b'\'' => {
+                        let q = bytes[i];
+                        i += 1;
+                        let vstart = i;
+                        if let Some(end) = bytes[i..].iter().position(|&c| c == q) {
+                            attr_val = Some(&html[vstart..vstart + end]);
+                            i = vstart + end + 1;
+                        } else {
+                            attr_val = Some(&html[vstart..]);
+                            i = len;
+                        }
+                    }
+                    b'>' => {
+                        attr_val = Some("");
+                    }
+                    _ => {
+                        let vstart = i;
+                        while i < len
+                            && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>')
+                        {
+                            i += 1;
+                        }
+                        attr_val = Some(&html[vstart..i]);
+                    }
+                }
+            }
+        }
+        if let Some(val) = attr_val {
+            on_attr(attr_name, val);
+        }
+    }
+    i
+}
+
+/// Extract DOIs, arXiv IDs, canonical `<link rel="canonical">`, RSS/Atom
+/// `<link rel="alternate">` feeds, and primary PDF/GitHub citation links from
+/// HTML or plain text in a single fast streaming pass (`imozuru` Berrypicking).
+pub fn extract_research_leads(html_or_text: &str, base_url: &str) -> ResearchLeads {
+    let base = Url::parse(base_url).ok();
+    let mut collector = LeadsCollector::new();
+    let bytes = html_or_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            b'<' => {
+                let next = i + 1;
+                if next >= len {
+                    break;
+                }
+                let nb = bytes[next];
+                if nb == b'!' {
+                    if bytes[next..].starts_with(b"!--") {
+                        let cstart = next + 3;
+                        if let Some(end) = bytes[cstart..].windows(3).position(|w| w == b"-->") {
+                            i = cstart + end + 3;
+                        } else {
+                            break;
+                        }
+                    } else if let Some(gt) = bytes[next..].iter().position(|&c| c == b'>') {
+                        i = next + gt + 1;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                if nb == b'/' || nb == b'?' {
+                    if let Some(gt) = bytes[next..].iter().position(|&c| c == b'>') {
+                        i = next + gt + 1;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                if !nb.is_ascii_alphabetic() {
+                    i += 1;
+                    continue;
+                }
+                let tag_start = next;
+                let mut t = tag_start;
+                while t < len
+                    && !matches!(
+                        bytes[t],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>'
+                    )
+                {
+                    t += 1;
+                }
+                let tag = &html_or_text[tag_start..t];
+
+                if tag.eq_ignore_ascii_case("link") {
+                    let mut rel: Option<&str> = None;
+                    let mut href: Option<&str> = None;
+                    let mut mime: Option<&str> = None;
+                    i = scan_single_tag_attrs(html_or_text, t, |name, val| {
+                        if name.eq_ignore_ascii_case("rel") {
+                            rel = Some(val);
+                        } else if name.eq_ignore_ascii_case("href") {
+                            href = Some(val);
+                        } else if name.eq_ignore_ascii_case("type") {
+                            mime = Some(val);
+                        }
+                    });
+                    if let (Some(rel_val), Some(href_raw)) = (rel, href) {
+                        let decoded = decode_html_attr_entities(href_raw);
+                        if collector.leads.canonical_url.is_none()
+                            && has_rel_token(rel_val, "canonical")
+                        {
+                            if let Some(resolved) = resolve_lead_url(base.as_ref(), &decoded) {
+                                collector.leads.canonical_url = Some(resolved);
+                            }
+                        } else if has_rel_token(rel_val, "alternate")
+                            && mime.is_some_and(is_feed_mime_type)
+                        {
+                            if let Some(resolved) = resolve_lead_url(base.as_ref(), &decoded) {
+                                collector.push_feed(resolved);
+                            }
+                        }
+                    }
+                } else if tag.eq_ignore_ascii_case("a") || tag.eq_ignore_ascii_case("area") {
+                    let mut href: Option<&str> = None;
+                    i = scan_single_tag_attrs(html_or_text, t, |name, val| {
+                        if name.eq_ignore_ascii_case("href") {
+                            href = Some(val);
+                        }
+                    });
+                    if let Some(href_raw) = href {
+                        let decoded = decode_html_attr_entities(href_raw);
+                        collector.classify_url(base.as_ref(), &decoded);
+                    }
+                } else if tag.eq_ignore_ascii_case("meta") {
+                    let mut meta_name: Option<&str> = None;
+                    let mut content: Option<&str> = None;
+                    i = scan_single_tag_attrs(html_or_text, t, |name, val| {
+                        if name.eq_ignore_ascii_case("name")
+                            || name.eq_ignore_ascii_case("property")
+                        {
+                            meta_name = Some(val);
+                        } else if name.eq_ignore_ascii_case("content") {
+                            content = Some(val);
+                        }
+                    });
+                    if let (Some(name), Some(val)) = (meta_name, content) {
+                        let decoded = decode_html_attr_entities(val);
+                        let trimmed = strip_html5_whitespace(&decoded);
+                        if name.eq_ignore_ascii_case("citation_doi")
+                            || name.eq_ignore_ascii_case("dc.identifier")
+                            || name.eq_ignore_ascii_case("prism.doi")
+                        {
+                            let candidate = trimmed
+                                .strip_prefix("doi:")
+                                .or_else(|| trimmed.strip_prefix("DOI:"))
+                                .unwrap_or(trimmed)
+                                .trim();
+                            if let Some((doi, _)) = parse_doi_at(candidate) {
+                                collector.push_doi(doi);
+                            }
+                        } else if name.eq_ignore_ascii_case("citation_arxiv_id") {
+                            let candidate = trimmed
+                                .strip_prefix("arXiv:")
+                                .or_else(|| trimmed.strip_prefix("arxiv:"))
+                                .unwrap_or(trimmed)
+                                .trim();
+                            if let Some((id, _)) = parse_arxiv_id_at(candidate) {
+                                collector.push_arxiv(id);
+                            }
+                        } else if name.eq_ignore_ascii_case("citation_pdf_url") {
+                            if let Some(resolved) = resolve_lead_url(base.as_ref(), trimmed) {
+                                collector.push_pdf(resolved);
+                            }
+                        }
+                    }
+                } else if tag.eq_ignore_ascii_case("style") {
+                    i = scan_single_tag_attrs(html_or_text, t, |_, _| {});
+                    if let Some(pos) = find_subslice_ascii_icase(&bytes[i..], b"</style") {
+                        i += pos + 7;
+                        if let Some(gt) = bytes[i..].iter().position(|&c| c == b'>') {
+                            i += gt + 1;
+                        }
+                    } else {
+                        break;
+                    }
+                } else if tag.eq_ignore_ascii_case("script") {
+                    let mut is_json_ld = false;
+                    i = scan_single_tag_attrs(html_or_text, t, |name, val| {
+                        if name.eq_ignore_ascii_case("type")
+                            && val.trim().eq_ignore_ascii_case("application/ld+json")
+                        {
+                            is_json_ld = true;
+                        }
+                    });
+                    if !is_json_ld {
+                        if let Some(pos) = find_subslice_ascii_icase(&bytes[i..], b"</script") {
+                            i += pos + 8;
+                            if let Some(gt) = bytes[i..].iter().position(|&c| c == b'>') {
+                                i += gt + 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    i = scan_single_tag_attrs(html_or_text, t, |_, _| {});
+                }
+            }
+            b'1' => {
+                let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if boundary && bytes[i..].starts_with(b"10.") {
+                    if let Some((doi, consumed)) = parse_doi_at(&html_or_text[i..]) {
+                        collector.push_doi(doi);
+                        i += consumed;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            b'a' | b'A' => {
+                let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if boundary && len - i >= 15 && bytes[i..i + 6].eq_ignore_ascii_case(b"arxiv:") {
+                    let mut j = i + 6;
+                    while j < len && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if let Some((id, consumed)) = parse_arxiv_id_at(&html_or_text[j..]) {
+                        collector.push_arxiv(id);
+                        i = j + consumed;
+                        continue;
+                    }
+                } else if boundary
+                    && len - i >= 20
+                    && bytes[i..i + 10].eq_ignore_ascii_case(b"arxiv.org/")
+                {
+                    let rest = &html_or_text[i + 10..];
+                    let mut matched = false;
+                    for prefix in ["abs/", "pdf/", "html/", "e-print/"] {
+                        if rest.len() > prefix.len()
+                            && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        {
+                            if let Some((id, consumed)) = parse_arxiv_id_at(&rest[prefix.len()..]) {
+                                collector.push_arxiv(id);
+                                i += 10 + prefix.len() + consumed;
+                                matched = true;
+                            }
+                            break;
+                        }
+                    }
+                    if matched {
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            b'h' | b'H' => {
+                let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if boundary
+                    && ((len - i >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://"))
+                        || (len - i >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://")))
+                {
+                    let mut end = i;
+                    while end < len
+                        && !bytes[end].is_ascii_whitespace()
+                        && !matches!(
+                            bytes[end],
+                            b'<' | b'>' | b'"' | b'\'' | b')' | b']' | b'}' | b'\\'
+                        )
+                    {
+                        end += 1;
+                    }
+                    let mut clean_end = end;
+                    while clean_end > i && matches!(bytes[clean_end - 1], b'.' | b',' | b';' | b':')
+                    {
+                        clean_end -= 1;
+                    }
+                    let raw_url = &html_or_text[i..clean_end];
+                    let decoded = decode_html_attr_entities(raw_url);
+                    collector.classify_url(base.as_ref(), &decoded);
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    collector.leads
+}
