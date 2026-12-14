@@ -5,7 +5,7 @@
   "alternates": [
     {
       "id": "reddit_json",
-      "rewrite": "{url}.json",
+      "rewrite": "https://old.reddit.com{path_trimmed}.json",
       "format": "json",
       "when": "blocked_or_timeout"
     },

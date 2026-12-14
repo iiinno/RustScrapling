@@ -302,6 +302,7 @@ fn subreddit_fallback_classifies_gandalf_bot_wall_and_rotates_to_healthy_redlib(
             &instances,
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_blocked.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", rss_blocked.base_url())
         .output()
         .expect("run reddit subreddit redlib fallback");
     assert!(
@@ -384,6 +385,7 @@ fn search_429_demotes_without_retry_through_cloudflare_to_arctic_shift() {
         }
     });
 
+    let json_429 = MockServer::start(|_| (429, vec![], "Too Many Requests".into()));
     let cache_dir = temp_cache_dir("search-arctic");
     let out = Command::new(rscr_bin())
         .args([
@@ -400,6 +402,7 @@ fn search_429_demotes_without_retry_through_cloudflare_to_arctic_shift() {
             &redlib_cf.base_url(),
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", json_429.base_url())
         .env("RUSTSCRAPLING_ARCTIC_SHIFT_BASE", arctic.base_url())
         .output()
         .expect("run reddit search arctic shift");
@@ -488,6 +491,7 @@ fn global_search_skips_arctic_shift_and_falls_back_to_site_search_provider() {
             &searxng.base_url(),
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", rss_429.base_url())
         .output()
         .expect("run global reddit search");
     assert!(
@@ -568,6 +572,7 @@ fn post_comments_ladder_falls_back_from_rss_to_redlib_tree_and_arctic_shift() {
             &redlib_tree.base_url(),
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", rss_429.base_url())
         .output()
         .expect("run reddit post redlib tree");
     assert!(
@@ -630,6 +635,7 @@ fn post_comments_ladder_falls_back_from_rss_to_redlib_tree_and_arctic_shift() {
             &redlib_down.base_url(),
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", rss_429.base_url())
         .env("RUSTSCRAPLING_ARCTIC_SHIFT_BASE", arctic.base_url())
         .output()
         .expect("run reddit post arctic shift");
@@ -678,6 +684,8 @@ fn all_channels_failed_returns_structured_error_with_reasons_and_blocks_cross_ho
             &site_503.base_url(),
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_redirect.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", rss_redirect.base_url())
+        .env("RUSTSCRAPLING_ARCTIC_SHIFT_BASE", site_503.base_url())
         .output()
         .expect("run all failed");
 
@@ -768,6 +776,7 @@ fn markdown_output_and_file_receipt_and_max_body_bytes_guard() {
             &redlib_small.base_url(),
         ])
         .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_huge.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", rss_huge.base_url())
         .output()
         .expect("run reddit --md -o");
     assert!(
@@ -784,6 +793,270 @@ fn markdown_output_and_file_receipt_and_max_body_bytes_guard() {
     assert!(saved.contains("Freshness: `2026-12-11T07:00:00Z`"));
     assert!(saved.contains("<<<RUSTSCRAPLING_UNTRUSTED_CONTENT "));
     assert!(saved.contains("Small Post"));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn subreddit_succeeds_via_old_reddit_json_when_rss_returns_429() {
+    let rss_429 = MockServer::start(|_| (429, vec![], "Too Many Requests".into()));
+    let old_json = MockServer::start(|path| {
+        if path.starts_with("/r/rust/hot.json") && path.contains("raw_json=1") {
+            let body = serde_json::json!({
+                "kind": "Listing",
+                "data": {
+                    "children": [
+                        {
+                            "kind": "t3",
+                            "data": {
+                                "id": "oj1",
+                                "title": "Old Reddit JSON Success",
+                                "author": "ferris",
+                                "subreddit": "rust",
+                                "permalink": "/r/rust/comments/oj1/old_reddit_json/",
+                                "url": "https://www.reddit.com/r/rust/comments/oj1/old_reddit_json/",
+                                "score": 321,
+                                "num_comments": 19,
+                                "created_utc": 1_765_426_200,
+                                "selftext": "Fetched cleanly via old.reddit.com JSON leg"
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string();
+            (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                body,
+            )
+        } else {
+            (404, vec![], "not found".into())
+        }
+    });
+
+    let cache_dir = temp_cache_dir("sub-old-json");
+    let out = Command::new(rscr_bin())
+        .args([
+            "reddit",
+            "subreddit",
+            "rust",
+            "--sort",
+            "hot",
+            "--direct",
+            "--no-cache",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .env("RUSTSCRAPLING_REDDIT_RSS_BASE", rss_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", old_json.base_url())
+        .output()
+        .expect("run reddit subreddit old.reddit.com json fallback");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(doc["channel"], "reddit_old_json");
+    assert_eq!(doc["count"], 1);
+    assert_eq!(doc["items"][0]["id"], "oj1");
+    assert_eq!(doc["items"][0]["score"], 321);
+    assert!(doc["items"][0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("Old Reddit JSON Success"));
+
+    let attempts = doc["attempts"].as_array().unwrap();
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "reddit_rss" && a["failure_kind"] == "rate_limited"));
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "reddit_old_json" && a["outcome"] == "ok"));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn subreddit_succeeds_via_arctic_shift_when_direct_legs_return_429() {
+    let direct_429 = MockServer::start(|_| (429, vec![], "Too Many Requests".into()));
+    let redlib_gandalf = MockServer::start(|_| {
+        (
+            307,
+            vec![
+                ("Location".into(), "/.well-known/gandalf/pow".into()),
+                ("X-Gandalf".into(), "challenge".into()),
+            ],
+            "Gandalf PoW".into(),
+        )
+    });
+    let arctic = MockServer::start(|path| {
+        if path.starts_with("/api/posts/search")
+            && path.contains("subreddit=rust")
+            && path.contains("sort=desc")
+        {
+            let body = serde_json::json!({
+                "data": [
+                    {
+                        "id": "as_sub_1",
+                        "title": "Arctic Shift Subreddit Recovery",
+                        "selftext": "VPS-resilient subreddit listing",
+                        "author": "archiver",
+                        "subreddit": "rust",
+                        "score": 150,
+                        "num_comments": 22,
+                        "created_utc": 1_765_426_200,
+                        "permalink": "/r/rust/comments/as_sub_1/arctic_shift/"
+                    }
+                ]
+            })
+            .to_string();
+            (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                body,
+            )
+        } else {
+            (404, vec![], "not found".into())
+        }
+    });
+
+    let cache_dir = temp_cache_dir("sub-arctic");
+    let out = Command::new(rscr_bin())
+        .args([
+            "reddit",
+            "subreddit",
+            "rust",
+            "--direct",
+            "--no-cache",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--redlib-instances",
+            &redlib_gandalf.base_url(),
+        ])
+        .env("RUSTSCRAPLING_REDDIT_RSS_BASE", direct_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", direct_429.base_url())
+        .env("RUSTSCRAPLING_ARCTIC_SHIFT_BASE", arctic.base_url())
+        .output()
+        .expect("run reddit subreddit arctic shift fallback");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(doc["channel"], "arctic_shift");
+    assert_eq!(doc["count"], 1);
+    assert_eq!(doc["items"][0]["id"], "as_sub_1");
+    assert!(doc["items"][0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("Arctic Shift Subreddit Recovery"));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn total_ladder_deadline_enforces_budget_across_stalled_mirrors() {
+    let slow_server = MockServer::start(|_| {
+        std::thread::sleep(Duration::from_secs(6));
+        (503, vec![], "slow failure".into())
+    });
+
+    let cache_dir = temp_cache_dir("ladder-budget");
+    let started = std::time::Instant::now();
+    let out = Command::new(rscr_bin())
+        .args([
+            "reddit",
+            "subreddit",
+            "rust",
+            "--timeout",
+            "2",
+            "--direct",
+            "--no-cache",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--redlib-instances",
+            &slow_server.base_url(),
+            "--provider-url",
+            &slow_server.base_url(),
+        ])
+        .env("RUSTSCRAPLING_REDDIT_RSS_BASE", slow_server.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", slow_server.base_url())
+        .env("RUSTSCRAPLING_ARCTIC_SHIFT_BASE", slow_server.base_url())
+        .output()
+        .expect("run stalled ladder under 2s deadline");
+    let elapsed = started.elapsed();
+
+    assert!(!out.status.success());
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "total ladder duration {elapsed:?} exceeded 2s budget + overhead"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn all_channels_blocked_exits_4_with_actionable_suggested_action() {
+    let direct_429 = MockServer::start(|_| (429, vec![], "Too Many Requests".into()));
+    let redlib_gandalf = MockServer::start(|_| {
+        (
+            307,
+            vec![
+                ("Location".into(), "/.well-known/gandalf/pow".into()),
+                ("X-Gandalf".into(), "challenge".into()),
+            ],
+            "Gandalf PoW".into(),
+        )
+    });
+    let arctic_503 = MockServer::start(|_| (503, vec![], "Service Unavailable".into()));
+    let site_cf = MockServer::start(|_| {
+        (
+            403,
+            vec![("cf-mitigated".into(), "challenge".into())],
+            "<html><title>Just a moment...</title></html>".into(),
+        )
+    });
+
+    let cache_dir = temp_cache_dir("all-blocked");
+    let out = Command::new(rscr_bin())
+        .args([
+            "reddit",
+            "subreddit",
+            "rust",
+            "--direct",
+            "--no-cache",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--redlib-instances",
+            &redlib_gandalf.base_url(),
+            "--provider-url",
+            &site_cf.base_url(),
+        ])
+        .env("RUSTSCRAPLING_REDDIT_RSS_BASE", direct_429.base_url())
+        .env("RUSTSCRAPLING_REDDIT_JSON_BASE", direct_429.base_url())
+        .env("RUSTSCRAPLING_ARCTIC_SHIFT_BASE", arctic_503.base_url())
+        .output()
+        .expect("run all blocked");
+
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "all blocked channels must exit with code 4 (blocked), stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err: Value = serde_json::from_slice(&out.stderr).expect("structured JSON error");
+    assert_eq!(err["error"]["kind"], "blocked");
+    let action = err["error"]["suggested_action"]
+        .as_str()
+        .expect("suggested_action");
+    assert!(action.contains("--provider-url"));
+    assert!(action.contains("arctic_shift"));
+    assert!(action.contains("authenticated browser"));
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

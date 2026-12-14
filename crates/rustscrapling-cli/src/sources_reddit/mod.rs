@@ -38,8 +38,21 @@ use render_and_cache::{
 };
 
 pub(super) const DEFAULT_REDDIT_RSS_BASE: &str = "https://www.reddit.com";
+pub(super) const DEFAULT_REDDIT_OLD_JSON_BASE: &str = "https://old.reddit.com";
 pub(super) const DEFAULT_ARCTIC_SHIFT_BASE: &str = "https://arctic-shift.photon-reddit.com";
 pub(super) const DEFAULT_DDG_HTML_URL: &str = "https://html.duckduckgo.com/html/";
+
+/// Compliant descriptive User-Agent for `old.reddit.com/*.json` requests.
+pub(super) const REDDIT_JSON_USER_AGENT: &str = concat!(
+    "rustscrapling/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/iiinno/RustScrapling)"
+);
+
+/// Per-leg sub-budgets enforced under the single overall ladder deadline (`cfg.timeout`).
+pub(super) const PRIMARY_LEG_BUDGET: Duration = Duration::from_millis(3_500);
+pub(super) const ARCTIC_SHIFT_LEG_BUDGET: Duration = Duration::from_millis(3_500);
+pub(super) const REDLIB_LEG_BUDGET: Duration = Duration::from_millis(3_000);
 
 /// Built-in default public Redlib instances.
 /// Source: https://github.com/redlib-org/redlib-instances (`instances.json`).
@@ -399,10 +412,12 @@ pub(super) struct ResolvedConfig {
     pub(super) cache_ttl: u64,
     pub(super) cache_dir: PathBuf,
     pub(super) rss_base: String,
+    pub(super) old_json_base: String,
     pub(super) arctic_shift_base: String,
     pub(super) redlib_instances: Vec<String>,
     pub(super) provider_url: Option<String>,
     pub(super) site_search_html_url: String,
+    pub(super) site_search_html_url_override: Option<String>,
     pub(super) max_body_bytes: usize,
     pub(super) max_redirects: usize,
     pub(super) probe_ttl_secs: u64,
@@ -465,6 +480,12 @@ impl ResolvedConfig {
             .trim_end_matches('/')
             .to_owned();
 
+        let old_json_base = env_non_empty("RUSTSCRAPLING_REDDIT_JSON_BASE")
+            .or_else(|| env_non_empty("RUSTSCRAPLING_REDDIT_OLD_JSON_BASE"))
+            .unwrap_or_else(|| DEFAULT_REDDIT_OLD_JSON_BASE.to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+
         let arctic_shift_base = env_non_empty("RUSTSCRAPLING_ARCTIC_SHIFT_BASE")
             .unwrap_or_else(|| DEFAULT_ARCTIC_SHIFT_BASE.to_owned())
             .trim_end_matches('/')
@@ -479,7 +500,9 @@ impl ResolvedConfig {
             .or_else(|| env_non_empty("RUSTSCRAPLING_SEARCH_PROVIDER_URL"))
             .or_else(|| env_non_empty("RUSTXNG_ENDPOINT"));
 
-        let site_search_html_url = env_non_empty("RUSTSCRAPLING_REDDIT_SITE_SEARCH_URL")
+        let site_search_html_url_override = env_non_empty("RUSTSCRAPLING_REDDIT_SITE_SEARCH_URL");
+        let site_search_html_url = site_search_html_url_override
+            .clone()
             .or_else(|| env_non_empty("RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL"))
             .unwrap_or_else(|| DEFAULT_DDG_HTML_URL.to_owned());
 
@@ -501,10 +524,12 @@ impl ResolvedConfig {
             cache_ttl: common.cache_ttl,
             cache_dir,
             rss_base,
+            old_json_base,
             arctic_shift_base,
             redlib_instances,
             provider_url,
             site_search_html_url,
+            site_search_html_url_override,
             max_body_bytes: common.max_body_bytes,
             max_redirects: common.max_redirects,
             probe_ttl_secs,
@@ -514,8 +539,9 @@ impl ResolvedConfig {
 
     pub(super) fn backend_fingerprint(&self) -> String {
         format!(
-            "rss={}|redlib={}|arctic={}|prov={}|html={}",
+            "rss={}|json={}|redlib={}|arctic={}|prov={}|html={}",
             self.rss_base,
+            self.old_json_base,
             self.redlib_instances.join(","),
             self.arctic_shift_base,
             self.provider_url.as_deref().unwrap_or(""),
