@@ -19,15 +19,17 @@ use super::fetch::{
 
 use super::search_builtin::{
     build_search_endpoint_url, parse_provider_json, search_builtin_engines_with_policy,
-    BuiltinEngineSpec, BuiltinSearchError, CommandSearchProvider, SearchAttempt,
-    SearchAttemptOutcome, SearchHit, SearchMetadata, SearchProvider, SearchQuorumPolicy,
+    search_swarm_engines, BuiltinEngineSpec, BuiltinSearchError, CommandSearchProvider,
+    SearchAttempt, SearchAttemptOutcome, SearchHit, SearchMetadata, SearchProvider,
+    SearchQuorumPolicy, SwarmPolicy,
 };
 use super::url_select::{
-    canonicalize_url, deduplicate_urls, host_of_url, select_diverse_urls, select_primary_hop_urls,
+    canonicalize_url, deduplicate_urls, host_of_url, select_authority_diverse_urls,
+    select_primary_hop_urls, AuthorityRankConfig, AuthorityUrlInput,
 };
 use super::{
     apply_research_preset, daemon_compatible, research_http_tier_budget, ResearchArgs,
-    ResearchFormat, ResearchTier,
+    ResearchFormat, ResearchTier, SearchEngineChoice,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -423,11 +425,19 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
 
         // Priority: external providers (--provider-url / RUSTXNG_ENDPOINT / --provider-cmd)
         // keep their exact existing behavior. Otherwise, when no explicit --url seeds are
-        // supplied (or --search-engine is explicitly requested), use built-in keyless search.
+        // supplied (or --search-engine / --swarm is explicitly requested), use built-in keyless
+        // search or Multi-Engine Swarm fan-out.
         if provider_cmd.is_none() && provider_url.is_none() {
-            if candidate_urls.is_empty() || args.search_engine.is_some() {
-                let choice = args.search_engine.unwrap_or_default();
+            if candidate_urls.is_empty() || args.search_engine.is_some() || args.swarm {
+                let choice = if args.swarm {
+                    args.search_engine.unwrap_or(SearchEngineChoice::Swarm)
+                } else {
+                    args.search_engine.unwrap_or_default()
+                };
                 let specs = Arc::new(BuiltinEngineSpec::default_for(choice));
+                let use_swarm = args.swarm || choice.is_swarm_mode();
+                let swarm_policy =
+                    SwarmPolicy::for_limit(search_limit, Duration::from_secs(args.timeout));
                 let quorum_policy = SearchQuorumPolicy::for_limit(
                     search_limit,
                     Duration::from_secs(args.timeout),
@@ -440,15 +450,27 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         let specs = Arc::clone(&specs);
                         let q = effective_query.clone();
                         builtin_set.spawn(async move {
-                            let res = search_builtin_engines_with_policy(
-                                &client,
-                                &specs,
-                                &q,
-                                Some(&lang),
-                                search_limit,
-                                quorum_policy,
-                            )
-                            .await;
+                            let res = if use_swarm {
+                                search_swarm_engines(
+                                    &client,
+                                    &specs,
+                                    &q,
+                                    Some(&lang),
+                                    search_limit,
+                                    swarm_policy,
+                                )
+                                .await
+                            } else {
+                                search_builtin_engines_with_policy(
+                                    &client,
+                                    &specs,
+                                    &q,
+                                    Some(&lang),
+                                    search_limit,
+                                    quorum_policy,
+                                )
+                                .await
+                            };
                             (idx, lang, res)
                         });
                     }
@@ -480,25 +502,45 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     }
                     for (_, lang, res) in gathered {
                         if search_meta.engine.is_none() {
-                            search_meta.engine = Some(res.engine.as_str().to_string());
+                            search_meta.engine = Some(if use_swarm {
+                                "swarm".to_string()
+                            } else {
+                                res.engine.as_str().to_string()
+                            });
                         }
                         search_meta.attempts.extend(res.attempts);
                         lang_buckets.push((lang, res.hits.iter().map(|h| h.url.clone()).collect()));
                         search_hits.extend(res.hits);
                     }
                 } else {
-                    match search_builtin_engines_with_policy(
-                        &http,
-                        &specs,
-                        &effective_query,
-                        args.language.as_deref(),
-                        search_limit,
-                        quorum_policy,
-                    )
-                    .await
-                    {
+                    let res = if use_swarm {
+                        search_swarm_engines(
+                            &http,
+                            &specs,
+                            &effective_query,
+                            args.language.as_deref(),
+                            search_limit,
+                            swarm_policy,
+                        )
+                        .await
+                    } else {
+                        search_builtin_engines_with_policy(
+                            &http,
+                            &specs,
+                            &effective_query,
+                            args.language.as_deref(),
+                            search_limit,
+                            quorum_policy,
+                        )
+                        .await
+                    };
+                    match res {
                         Ok(res) => {
-                            search_meta.engine = Some(res.engine.as_str().to_string());
+                            search_meta.engine = Some(if use_swarm {
+                                "swarm".to_string()
+                            } else {
+                                res.engine.as_str().to_string()
+                            });
                             search_meta.attempts = res.attempts;
                             candidate_urls.extend(res.hits.iter().map(|h| h.url.clone()));
                             search_hits.extend(res.hits);
@@ -518,6 +560,25 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 }
             } else if search_meta.engine.is_none() {
                 search_meta.engine = Some("urls".to_string());
+            }
+        } else if args.swarm {
+            // Augment external search providers with Academic & Primary Knowledge Swarm legs.
+            let academic_specs = BuiltinEngineSpec::default_for(SearchEngineChoice::Academic);
+            let swarm_policy =
+                SwarmPolicy::for_limit(search_limit, Duration::from_secs(args.timeout));
+            if let Ok(res) = search_swarm_engines(
+                &http,
+                &academic_specs,
+                &effective_query,
+                args.language.as_deref(),
+                search_limit,
+                swarm_policy,
+            )
+            .await
+            {
+                search_meta.attempts.extend(res.attempts);
+                candidate_urls.extend(res.hits.iter().map(|h| h.url.clone()));
+                search_hits.extend(res.hits);
             }
         }
         }
@@ -572,9 +633,35 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 .map(|u| (u, None))
                 .collect()
         } else {
-            select_diverse_urls(candidate_urls, args.max_urls, MAX_PER_HOST)
+            let mut hit_meta: HashMap<String, (&str, &str)> =
+                HashMap::with_capacity(search_hits.len());
+            for hit in &search_hits {
+                hit_meta
+                    .entry(canonicalize_url(&hit.url))
+                    .or_insert((hit.title.as_str(), hit.snippet.as_str()));
+            }
+            let inputs: Vec<AuthorityUrlInput> = candidate_urls
                 .into_iter()
-                .map(|u| (u, None))
+                .enumerate()
+                .map(|(original_rank, url)| {
+                    let canon = canonicalize_url(&url);
+                    let (title, snippet) = hit_meta.get(&canon).copied().unwrap_or(("", ""));
+                    AuthorityUrlInput {
+                        url,
+                        title: title.to_owned(),
+                        snippet: snippet.to_owned(),
+                        original_rank,
+                    }
+                })
+                .collect();
+            let cfg = AuthorityRankConfig {
+                limit: args.max_urls,
+                max_per_host: MAX_PER_HOST,
+                ..AuthorityRankConfig::default()
+            };
+            select_authority_diverse_urls(inputs, &cfg)
+                .into_iter()
+                .map(|sel| (sel.url, None))
                 .collect()
         };
         let (urls, reserve_search_urls) = if args.follow_primary && args.max_urls >= 2 {

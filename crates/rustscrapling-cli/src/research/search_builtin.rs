@@ -789,6 +789,11 @@ fn cached_engine_base_url(engine: BuiltinSearchEngine) -> &'static Url {
     static DDG_BASE: OnceLock<Url> = OnceLock::new();
     static MOJEEK_BASE: OnceLock<Url> = OnceLock::new();
     static BING_BASE: OnceLock<Url> = OnceLock::new();
+    static ARXIV_BASE: OnceLock<Url> = OnceLock::new();
+    static OPENALEX_BASE: OnceLock<Url> = OnceLock::new();
+    static CROSSREF_BASE: OnceLock<Url> = OnceLock::new();
+    static WIKI_BASE: OnceLock<Url> = OnceLock::new();
+    static HN_BASE: OnceLock<Url> = OnceLock::new();
     match engine {
         BuiltinSearchEngine::Ddg => DDG_BASE
             .get_or_init(|| Url::parse(BuiltinSearchEngine::Ddg.default_endpoint()).unwrap()),
@@ -796,6 +801,17 @@ fn cached_engine_base_url(engine: BuiltinSearchEngine) -> &'static Url {
             .get_or_init(|| Url::parse(BuiltinSearchEngine::Mojeek.default_endpoint()).unwrap()),
         BuiltinSearchEngine::Bing => BING_BASE
             .get_or_init(|| Url::parse(BuiltinSearchEngine::Bing.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::Arxiv => ARXIV_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::Arxiv.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::OpenAlex => OPENALEX_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::OpenAlex.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::CrossRef => CROSSREF_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::CrossRef.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::Wikipedia => WIKI_BASE
+            .get_or_init(|| Url::parse(BuiltinSearchEngine::Wikipedia.default_endpoint()).unwrap()),
+        BuiltinSearchEngine::HackerNews => HN_BASE.get_or_init(|| {
+            Url::parse(BuiltinSearchEngine::HackerNews.default_endpoint()).unwrap()
+        }),
     }
 }
 
@@ -1315,6 +1331,11 @@ fn find_container_link_and_snippet(
                     }
                 }
             }
+            BuiltinSearchEngine::Arxiv
+            | BuiltinSearchEngine::OpenAlex
+            | BuiltinSearchEngine::CrossRef
+            | BuiltinSearchEngine::Wikipedia
+            | BuiltinSearchEngine::HackerNews => {}
         }
 
         // Stop early when both highest-priority targets are already found.
@@ -1352,6 +1373,11 @@ pub fn parse_builtin_search_html(
         BuiltinSearchEngine::Ddg => collect_ddg_containers(&dom, root, &mut walk_stack),
         BuiltinSearchEngine::Mojeek => collect_mojeek_containers(&dom, root, &mut walk_stack),
         BuiltinSearchEngine::Bing => collect_bing_containers(&dom, root, &mut walk_stack),
+        BuiltinSearchEngine::Arxiv
+        | BuiltinSearchEngine::OpenAlex
+        | BuiltinSearchEngine::CrossRef
+        | BuiltinSearchEngine::Wikipedia
+        | BuiltinSearchEngine::HackerNews => Vec::new(),
     };
 
     let cap = limit.min(containers.len());
@@ -1539,7 +1565,13 @@ async fn query_single_builtin_engine(
 ) -> SingleEngineOutcome {
     let attempt_started = Instant::now();
     let engine_name = spec.engine.as_str().to_string();
-    let search_url = match build_builtin_search_url(&spec.endpoint, &query) {
+    let search_url = match build_swarm_leg_url(
+        spec.engine,
+        &spec.endpoint,
+        &query,
+        Some(accept_lang.as_str()),
+        limit.max(1),
+    ) {
         Ok(u) => u,
         Err(e) => {
             return SingleEngineOutcome {
@@ -1557,11 +1589,19 @@ async fn query_single_builtin_engine(
         }
     };
 
+    let accept_header = match spec.engine {
+        BuiltinSearchEngine::Arxiv => "application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+        BuiltinSearchEngine::OpenAlex
+        | BuiltinSearchEngine::CrossRef
+        | BuiltinSearchEngine::Wikipedia
+        | BuiltinSearchEngine::HackerNews => "application/json, */*;q=0.8",
+        BuiltinSearchEngine::Ddg | BuiltinSearchEngine::Mojeek | BuiltinSearchEngine::Bing => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
+    };
+
     let req = HttpRequest::get(search_url)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
+        .header("Accept", accept_header)
         .header("Accept-Language", &accept_lang);
 
     let resp = match tokio::time::timeout(provider_timeout, http.request(req)).await {
@@ -1647,7 +1687,7 @@ async fn query_single_builtin_engine(
         }
     };
 
-    let hits = match parse_builtin_search_html(spec.engine, &html, limit.max(1)) {
+    let hits = match parse_builtin_search_response(spec.engine, &html, limit.max(1)) {
         Ok(h) => h,
         Err(e) => {
             return SingleEngineOutcome {
@@ -1963,4 +2003,906 @@ pub fn build_search_endpoint_url(
         }
     }
     Ok(parsed.into())
+}
+
+// ---------------------------------------------------------------------------
+// Academic & Primary Knowledge Swarm Legs (pure HTTP, zero API keys)
+// ---------------------------------------------------------------------------
+
+/// Default strict per-leg timeout budget for Multi-Engine Swarm legs.
+pub const DEFAULT_SWARM_LEG_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Build the request URL for any built-in Web or Knowledge Swarm leg.
+pub fn build_swarm_leg_url(
+    engine: BuiltinSearchEngine,
+    endpoint: &str,
+    query: &str,
+    language: Option<&str>,
+    limit: usize,
+) -> Result<String, String> {
+    let lim = limit.clamp(1, 25);
+    match engine {
+        BuiltinSearchEngine::Ddg | BuiltinSearchEngine::Mojeek | BuiltinSearchEngine::Bing => {
+            build_builtin_search_url(endpoint, query)
+        }
+        BuiltinSearchEngine::Arxiv => {
+            let mut parsed = Url::parse(endpoint)
+                .map_err(|e| format!("invalid arXiv endpoint '{endpoint}': {e}"))?;
+            parsed
+                .query_pairs_mut()
+                .append_pair("search_query", &format!("all:{query}"))
+                .append_pair("start", "0")
+                .append_pair("max_results", &lim.to_string())
+                .append_pair("sortBy", "relevance");
+            Ok(parsed.into())
+        }
+        BuiltinSearchEngine::OpenAlex => {
+            let mut parsed = Url::parse(endpoint)
+                .map_err(|e| format!("invalid OpenAlex endpoint '{endpoint}': {e}"))?;
+            parsed
+                .query_pairs_mut()
+                .append_pair("search", query)
+                .append_pair("per-page", &lim.to_string())
+                .append_pair(
+                    "select",
+                    "id,doi,title,publication_year,primary_location,open_access,abstract_inverted_index",
+                );
+            Ok(parsed.into())
+        }
+        BuiltinSearchEngine::CrossRef => {
+            let mut parsed = Url::parse(endpoint)
+                .map_err(|e| format!("invalid CrossRef endpoint '{endpoint}': {e}"))?;
+            parsed
+                .query_pairs_mut()
+                .append_pair("query", query)
+                .append_pair("rows", &lim.to_string())
+                .append_pair("select", "DOI,URL,title,abstract,container-title,published");
+            Ok(parsed.into())
+        }
+        BuiltinSearchEngine::Wikipedia => {
+            // Route default en.wikipedia.org endpoint to language-specific Wikipedia when requested.
+            let effective_endpoint =
+                if endpoint == BuiltinSearchEngine::Wikipedia.default_endpoint() {
+                    if let Some(lang) = language.and_then(extract_wiki_lang_code) {
+                        format!("https://{lang}.wikipedia.org/w/api.php")
+                    } else {
+                        endpoint.to_string()
+                    }
+                } else {
+                    endpoint.to_string()
+                };
+            let mut parsed = Url::parse(&effective_endpoint)
+                .map_err(|e| format!("invalid Wikipedia endpoint '{effective_endpoint}': {e}"))?;
+            if parsed.path().contains("/rest.php/") {
+                parsed
+                    .query_pairs_mut()
+                    .append_pair("q", query)
+                    .append_pair("limit", &lim.to_string());
+            } else {
+                parsed
+                    .query_pairs_mut()
+                    .append_pair("action", "opensearch")
+                    .append_pair("search", query)
+                    .append_pair("limit", &lim.to_string())
+                    .append_pair("namespace", "0")
+                    .append_pair("format", "json");
+            }
+            Ok(parsed.into())
+        }
+        BuiltinSearchEngine::HackerNews => {
+            let mut parsed = Url::parse(endpoint)
+                .map_err(|e| format!("invalid HN Algolia endpoint '{endpoint}': {e}"))?;
+            parsed
+                .query_pairs_mut()
+                .append_pair("query", query)
+                .append_pair("tags", "story")
+                .append_pair("hitsPerPage", &lim.to_string());
+            Ok(parsed.into())
+        }
+    }
+}
+
+fn extract_wiki_lang_code(lang: &str) -> Option<&str> {
+    let primary = lang
+        .split([',', ';'])
+        .next()?
+        .trim()
+        .split(['-', '_'])
+        .next()?;
+    if (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(primary)
+    } else {
+        None
+    }
+}
+
+/// Dispatch response parsing by engine type (HTML web engines vs Atom/JSON knowledge legs).
+pub fn parse_builtin_search_response(
+    engine: BuiltinSearchEngine,
+    body: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    match engine {
+        BuiltinSearchEngine::Ddg | BuiltinSearchEngine::Mojeek | BuiltinSearchEngine::Bing => {
+            parse_builtin_search_html(engine, body, limit)
+        }
+        BuiltinSearchEngine::Arxiv => parse_arxiv_atom_xml(body, limit),
+        BuiltinSearchEngine::OpenAlex => parse_openalex_works_json(body, limit),
+        BuiltinSearchEngine::CrossRef => parse_crossref_works_json(body, limit),
+        BuiltinSearchEngine::Wikipedia => parse_wikipedia_search_json(body, limit),
+        BuiltinSearchEngine::HackerNews => parse_hn_algolia_json(body, limit),
+    }
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(256));
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            prev_ws = true;
+        } else {
+            if prev_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_ws = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    if let Ok(cp) = u32::from_str_radix(&entity[2..], 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                _ if entity.starts_with('#') => {
+                    if let Ok(cp) = entity[1..].parse::<u32>() {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push_str(&rest[amp..]);
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_simple_xml_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    collapse_whitespace(&decode_xml_entities(&out))
+}
+
+fn extract_xml_tag_value<'a>(chunk: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let start = chunk.find(&open_prefix)?;
+    let after_open = &chunk[start + open_prefix.len()..];
+    // Ensure tag boundary (`>` or whitespace).
+    let first = after_open.as_bytes().first().copied()?;
+    if first != b'>' && !first.is_ascii_whitespace() {
+        return None;
+    }
+    let gt = after_open.find('>')?;
+    let body_start = start + open_prefix.len() + gt + 1;
+    let end_rel = chunk[body_start..].find(&close_tag)?;
+    Some(&chunk[body_start..body_start + end_rel])
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars * 2));
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Parse arXiv Atom XML (`export.arxiv.org/api/query`) into [`SearchHit`]s.
+pub fn parse_arxiv_atom_xml(xml: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::with_capacity(limit.min(25));
+    let mut seen = HashSet::with_capacity(limit.min(25));
+    let mut rest = xml;
+
+    while let Some(entry_start) = rest.find("<entry") {
+        let after_start = &rest[entry_start..];
+        let Some(entry_end) = after_start.find("</entry>") else {
+            break;
+        };
+        let entry = &after_start[..entry_end + "</entry>".len()];
+        rest = &after_start[entry_end + "</entry>".len()..];
+
+        let Some(raw_id) = extract_xml_tag_value(entry, "id") else {
+            continue;
+        };
+        let mut url = decode_xml_entities(raw_id).trim().to_owned();
+        if let Some(suffix) = url.strip_prefix("http://arxiv.org/") {
+            url = format!("https://arxiv.org/{suffix}");
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            continue;
+        }
+        let canon = canonicalize_url(&url);
+        if !seen.insert(canon) {
+            continue;
+        }
+
+        let title = extract_xml_tag_value(entry, "title")
+            .map(|t| collapse_whitespace(&decode_xml_entities(t)))
+            .unwrap_or_default();
+        let summary = extract_xml_tag_value(entry, "summary")
+            .map(|s| truncate_snippet(&collapse_whitespace(&decode_xml_entities(s)), 280))
+            .unwrap_or_default();
+
+        hits.push(SearchHit {
+            url,
+            title,
+            snippet: summary,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Reconstruct a readable snippet from OpenAlex's `abstract_inverted_index`.
+fn reconstruct_openalex_abstract(inv: &serde_json::Value, max_words: usize) -> String {
+    let Some(map) = inv.as_object() else {
+        return String::new();
+    };
+    let mut pairs: Vec<(usize, &str)> = Vec::new();
+    for (word, positions) in map {
+        if let Some(arr) = positions.as_array() {
+            for pos in arr {
+                if let Some(p) = pos.as_u64() {
+                    let idx = p as usize;
+                    if idx < max_words {
+                        pairs.push((idx, word.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return String::new();
+    }
+    pairs.sort_unstable_by_key(|(idx, _)| *idx);
+    let mut out = String::with_capacity(256);
+    for (_, word) in pairs {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.len() >= 280 {
+            break;
+        }
+    }
+    truncate_snippet(&out, 280)
+}
+
+/// Parse OpenAlex Works API JSON (`api.openalex.org/works`) into [`SearchHit`]s.
+pub fn parse_openalex_works_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid OpenAlex JSON: {e}"))?;
+    let Some(results) = val.get("results").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut hits = Vec::with_capacity(limit.min(results.len()));
+    let mut seen = HashSet::with_capacity(limit.min(results.len()));
+    for item in results {
+        let url_opt = item
+            .pointer("/open_access/oa_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http"))
+            .or_else(|| {
+                item.pointer("/primary_location/landing_page_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.starts_with("http"))
+            })
+            .or_else(|| {
+                item.get("doi")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.starts_with("http"))
+            })
+            .or_else(|| {
+                item.get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.starts_with("http"))
+            });
+        let Some(url) = url_opt else {
+            continue;
+        };
+        let canon = canonicalize_url(url);
+        if !seen.insert(canon) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(collapse_whitespace)
+            .unwrap_or_default();
+        let mut snippet = item
+            .get("abstract_inverted_index")
+            .map(|inv| reconstruct_openalex_abstract(inv, 60))
+            .unwrap_or_default();
+        if snippet.is_empty() {
+            if let Some(year) = item.get("publication_year").and_then(|v| v.as_u64()) {
+                snippet = format!("OpenAlex work ({year})");
+            }
+        }
+        hits.push(SearchHit {
+            url: url.to_owned(),
+            title,
+            snippet,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Parse CrossRef Works API JSON (`api.crossref.org/works`) into [`SearchHit`]s.
+pub fn parse_crossref_works_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid CrossRef JSON: {e}"))?;
+    let Some(items) = val.pointer("/message/items").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut hits = Vec::with_capacity(limit.min(items.len()));
+    let mut seen = HashSet::with_capacity(limit.min(items.len()));
+    for item in items {
+        let url = item
+            .get("URL")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http"))
+            .map(str::to_owned)
+            .or_else(|| {
+                item.get("DOI")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|doi| format!("https://doi.org/{}", doi.trim()))
+            });
+        let Some(url) = url else {
+            continue;
+        };
+        let canon = canonicalize_url(&url);
+        if !seen.insert(canon) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .map(collapse_whitespace)
+            .unwrap_or_default();
+        let snippet = item
+            .get("abstract")
+            .and_then(|v| v.as_str())
+            .map(|a| truncate_snippet(&strip_simple_xml_tags(a), 280))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("container-title")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .map(|j| format!("Published in {j}"))
+            })
+            .unwrap_or_default();
+        hits.push(SearchHit {
+            url,
+            title,
+            snippet,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Parse Wikipedia OpenSearch (`[query, titles, descriptions, urls]`) or
+/// Wikipedia REST search (`{"pages": [...]}`) JSON into [`SearchHit`]s.
+pub fn parse_wikipedia_search_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Wikipedia JSON: {e}"))?;
+    let mut hits = Vec::with_capacity(limit.min(20));
+    let mut seen = HashSet::with_capacity(limit.min(20));
+
+    // OpenSearch 4-element tuple format: [query, [titles], [descriptions], [urls]]
+    if let Some(arr) = val.as_array() {
+        if arr.len() >= 4 {
+            let titles = arr[1].as_array();
+            let descs = arr[2].as_array();
+            let urls = arr[3].as_array();
+            if let Some(urls) = urls {
+                for (i, u_val) in urls.iter().enumerate() {
+                    let Some(url) = u_val.as_str().filter(|s| s.starts_with("http")) else {
+                        continue;
+                    };
+                    if !seen.insert(canonicalize_url(url)) {
+                        continue;
+                    }
+                    let title = titles
+                        .and_then(|t| t.get(i))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let snippet = descs
+                        .and_then(|d| d.get(i))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    hits.push(SearchHit {
+                        url: url.to_owned(),
+                        title,
+                        snippet,
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(hits);
+    }
+
+    // REST v1 search format: { "pages": [ { "key": "...", "title": "...", "description": "...", "excerpt": "..." } ] }
+    if let Some(pages) = val.get("pages").and_then(|v| v.as_array()) {
+        for page in pages {
+            let Some(key) = page.get("key").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let url = format!("https://en.wikipedia.org/wiki/{key}");
+            if !seen.insert(canonicalize_url(&url)) {
+                continue;
+            }
+            let title = page
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(key)
+                .to_owned();
+            let snippet = page
+                .get("description")
+                .and_then(|v| v.as_str())
+                .or_else(|| page.get("excerpt").and_then(|v| v.as_str()))
+                .map(|s| truncate_snippet(&strip_simple_xml_tags(s), 280))
+                .unwrap_or_default();
+            hits.push(SearchHit {
+                url,
+                title,
+                snippet,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Parse Hacker News Algolia API JSON (`hn.algolia.com/api/v1/search`) into [`SearchHit`]s.
+pub fn parse_hn_algolia_json(raw: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid HN Algolia JSON: {e}"))?;
+    let Some(items) = val.get("hits").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut hits = Vec::with_capacity(limit.min(items.len()));
+    let mut seen = HashSet::with_capacity(limit.min(items.len()));
+    for item in items {
+        let url = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http"))
+            .map(str::to_owned)
+            .or_else(|| {
+                item.get("objectID")
+                    .and_then(|v| v.as_str())
+                    .map(|id| format!("https://news.ycombinator.com/item?id={id}"))
+            });
+        let Some(url) = url else {
+            continue;
+        };
+        if !seen.insert(canonicalize_url(&url)) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(collapse_whitespace)
+            .unwrap_or_default();
+        let points = item.get("points").and_then(|v| v.as_u64()).unwrap_or(0);
+        let comments = item
+            .get("num_comments")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let story_text = item
+            .get("story_text")
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_snippet(&strip_simple_xml_tags(s), 200))
+            .filter(|s| !s.is_empty());
+        let snippet = match story_text {
+            Some(body) => format!("HN ({points} pts, {comments} comments): {body}"),
+            None => format!("Hacker News discussion ({points} points, {comments} comments)"),
+        };
+        hits.push(SearchHit {
+            url,
+            title,
+            snippet,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Configuration for concurrent Multi-Engine Swarm fan-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmPolicy {
+    /// Strict per-leg HTTP timeout budget.
+    pub per_leg_timeout: Duration,
+    /// Minimum unique canonical URLs required before triggering early-return quorum.
+    pub min_unique_hits: usize,
+    /// Minimum unique primary/academic URLs desired before early-return quorum.
+    pub min_primary_hits: usize,
+    /// Grace window after quorum is reached to let fast sibling legs finish.
+    pub quorum_grace: Duration,
+    /// Hard overall wall-clock budget for the entire swarm stage.
+    pub overall_timeout: Duration,
+}
+
+impl SwarmPolicy {
+    pub fn for_limit(limit: usize, overall_timeout: Duration) -> Self {
+        let per_leg_timeout = if overall_timeout.is_zero() {
+            DEFAULT_SWARM_LEG_TIMEOUT
+        } else {
+            overall_timeout
+                .min(DEFAULT_SWARM_LEG_TIMEOUT)
+                .max(Duration::from_secs(1))
+        };
+        Self {
+            per_leg_timeout,
+            min_unique_hits: limit.clamp(2, 16),
+            min_primary_hits: (limit / 3).clamp(1, 4),
+            quorum_grace: DEFAULT_SEARCH_QUORUM_GRACE,
+            overall_timeout: overall_timeout.max(per_leg_timeout),
+        }
+    }
+}
+
+/// Incremental update streamed as each swarm leg completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmLegUpdate {
+    pub engine: BuiltinSearchEngine,
+    pub hits: Vec<SearchHit>,
+    pub attempt: SearchAttempt,
+}
+
+/// Concurrent Multi-Engine Swarm fan-out across Web + Academic & Primary Knowledge
+/// legs using `tokio::task::JoinSet`, strict per-leg timeout budgets, streaming
+/// callbacks, and early-return quorum cancellation.
+pub async fn search_swarm_engines_streaming<F>(
+    http: &HttpClient,
+    specs: &[BuiltinEngineSpec],
+    query: &str,
+    language: Option<&str>,
+    limit: usize,
+    policy: SwarmPolicy,
+    mut on_leg_complete: F,
+) -> Result<BuiltinSearchResult, BuiltinSearchError>
+where
+    F: FnMut(&SwarmLegUpdate),
+{
+    if specs.is_empty() {
+        return Err(BuiltinSearchError {
+            attempts: Vec::new(),
+        });
+    }
+
+    let effective_limit = limit.max(1);
+    let per_leg_limit = (effective_limit / 2).clamp(4, 12);
+    let accept_lang = language
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("en-US,en;q=0.9")
+        .to_string();
+
+    let mut join_set: JoinSet<(usize, SingleEngineOutcome)> = JoinSet::new();
+    let mut in_flight: HashMap<usize, (BuiltinSearchEngine, Instant)> =
+        HashMap::with_capacity(specs.len());
+
+    // Launch ALL swarm legs concurrently right away (no sequential hedge delay).
+    for (idx, spec) in specs.iter().enumerate() {
+        let spec_clone = spec.clone();
+        let client = http.clone();
+        let q = query.to_string();
+        let lang = accept_lang.clone();
+        let leg_timeout = policy.per_leg_timeout;
+        in_flight.insert(idx, (spec.engine, Instant::now()));
+        join_set.spawn(async move {
+            (
+                idx,
+                query_single_builtin_engine(
+                    client,
+                    spec_clone,
+                    q,
+                    lang,
+                    per_leg_limit,
+                    leg_timeout,
+                )
+                .await,
+            )
+        });
+    }
+
+    let mut completed: Vec<(usize, SingleEngineOutcome, Vec<String>)> =
+        Vec::with_capacity(specs.len());
+    let mut unique_urls: HashSet<String> = HashSet::with_capacity(effective_limit * 2);
+    let mut primary_urls: HashSet<String> = HashSet::with_capacity(effective_limit);
+
+    let overall_deadline = tokio::time::Instant::now() + policy.overall_timeout;
+    let mut quorum_deadline: Option<tokio::time::Instant> = None;
+
+    let has_knowledge_legs = specs.iter().any(|s| s.engine.is_knowledge_leg());
+    let primary_target = if has_knowledge_legs {
+        policy.min_primary_hits
+    } else {
+        0
+    };
+
+    enum SwarmEvent {
+        Joined(Option<Result<(usize, SingleEngineOutcome), tokio::task::JoinError>>),
+        GraceExpired,
+        OverallExpired,
+    }
+
+    while !join_set.is_empty() {
+        let event = match quorum_deadline {
+            Some(q_dl) => {
+                let effective_dl = q_dl.min(overall_deadline);
+                tokio::select! {
+                    joined = join_set.join_next() => SwarmEvent::Joined(joined),
+                    _ = tokio::time::sleep_until(effective_dl) => {
+                        if effective_dl == q_dl {
+                            SwarmEvent::GraceExpired
+                        } else {
+                            SwarmEvent::OverallExpired
+                        }
+                    }
+                }
+            }
+            None => tokio::select! {
+                joined = join_set.join_next() => SwarmEvent::Joined(joined),
+                _ = tokio::time::sleep_until(overall_deadline) => SwarmEvent::OverallExpired,
+            },
+        };
+
+        match event {
+            SwarmEvent::GraceExpired | SwarmEvent::OverallExpired => {
+                let is_quorum = matches!(event, SwarmEvent::GraceExpired);
+                join_set.abort_all();
+                for (rem_idx, (engine, started)) in in_flight.drain() {
+                    let (outcome, reason) = if is_quorum {
+                        (
+                            SearchAttemptOutcome::CancelledQuorum,
+                            "cancelled after swarm quorum reached".to_string(),
+                        )
+                    } else {
+                        (
+                            SearchAttemptOutcome::Timeout,
+                            format!(
+                                "swarm overall budget exceeded ({}ms)",
+                                policy.overall_timeout.as_millis()
+                            ),
+                        )
+                    };
+                    completed.push((
+                        rem_idx,
+                        SingleEngineOutcome {
+                            engine,
+                            hits: Vec::new(),
+                            attempt: SearchAttempt {
+                                engine: engine.as_str().to_string(),
+                                outcome,
+                                status: None,
+                                hits: 0,
+                                reason: Some(reason),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            },
+                        },
+                        Vec::new(),
+                    ));
+                }
+                break;
+            }
+            SwarmEvent::Joined(Some(Ok((idx, outcome)))) => {
+                in_flight.remove(&idx);
+                let update = SwarmLegUpdate {
+                    engine: outcome.engine,
+                    hits: outcome.hits.clone(),
+                    attempt: outcome.attempt.clone(),
+                };
+                on_leg_complete(&update);
+
+                let mut canons = Vec::with_capacity(outcome.hits.len());
+                for hit in &outcome.hits {
+                    let c = canonicalize_url(&hit.url);
+                    if rustscrapling_extract::classify_primary_source_tier(
+                        &hit.url,
+                        Some(&hit.title),
+                        None,
+                    )
+                    .is_primary()
+                    {
+                        primary_urls.insert(c.clone());
+                    }
+                    unique_urls.insert(c.clone());
+                    canons.push(c);
+                }
+                completed.push((idx, outcome, canons));
+
+                if unique_urls.len() >= policy.min_unique_hits
+                    && primary_urls.len() >= primary_target
+                {
+                    if join_set.is_empty() {
+                        break;
+                    }
+                    if quorum_deadline.is_none() {
+                        if policy.quorum_grace.is_zero() {
+                            join_set.abort_all();
+                            for (rem_idx, (engine, started)) in in_flight.drain() {
+                                completed.push((
+                                    rem_idx,
+                                    SingleEngineOutcome {
+                                        engine,
+                                        hits: Vec::new(),
+                                        attempt: SearchAttempt {
+                                            engine: engine.as_str().to_string(),
+                                            outcome: SearchAttemptOutcome::CancelledQuorum,
+                                            status: None,
+                                            hits: 0,
+                                            reason: Some(
+                                                "cancelled after swarm quorum reached".to_string(),
+                                            ),
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                        },
+                                    },
+                                    Vec::new(),
+                                ));
+                            }
+                            break;
+                        }
+                        quorum_deadline = Some(tokio::time::Instant::now() + policy.quorum_grace);
+                    }
+                }
+            }
+            SwarmEvent::Joined(Some(Err(_))) => {}
+            SwarmEvent::Joined(None) => break,
+        }
+    }
+
+    completed.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut attempts = Vec::with_capacity(completed.len());
+    let mut winning_engine: Option<BuiltinSearchEngine> = None;
+    let mut leg_queues: Vec<std::collections::VecDeque<(SearchHit, String)>> = Vec::new();
+
+    for (_, outcome, canons) in completed {
+        attempts.push(outcome.attempt);
+        if !outcome.hits.is_empty() {
+            if winning_engine.is_none() {
+                winning_engine = Some(outcome.engine);
+            }
+            leg_queues.push(outcome.hits.into_iter().zip(canons).collect());
+        }
+    }
+
+    // Round-robin interleave across legs so primary/academic + web legs are evenly represented.
+    let mut merged_hits: Vec<SearchHit> = Vec::with_capacity(effective_limit);
+    let mut seen_merged: HashSet<String> = HashSet::with_capacity(effective_limit);
+    loop {
+        let mut progressed = false;
+        for q in &mut leg_queues {
+            while let Some((hit, canon)) = q.pop_front() {
+                if seen_merged.insert(canon) {
+                    merged_hits.push(hit);
+                    progressed = true;
+                    break;
+                }
+            }
+            if merged_hits.len() >= effective_limit {
+                break;
+            }
+        }
+        if !progressed || merged_hits.len() >= effective_limit {
+            break;
+        }
+    }
+
+    if let Some(engine) = winning_engine {
+        if !merged_hits.is_empty() {
+            return Ok(BuiltinSearchResult {
+                engine,
+                hits: merged_hits,
+                attempts,
+            });
+        }
+    }
+
+    Err(BuiltinSearchError { attempts })
+}
+
+/// Convenience wrapper for [`search_swarm_engines_streaming`] without a streaming callback.
+pub async fn search_swarm_engines(
+    http: &HttpClient,
+    specs: &[BuiltinEngineSpec],
+    query: &str,
+    language: Option<&str>,
+    limit: usize,
+    policy: SwarmPolicy,
+) -> Result<BuiltinSearchResult, BuiltinSearchError> {
+    search_swarm_engines_streaming(http, specs, query, language, limit, policy, |_| {}).await
 }

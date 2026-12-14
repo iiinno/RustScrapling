@@ -83,22 +83,42 @@ pub enum ResearchTier {
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum SearchEngineChoice {
-    /// Try built-in keyless engines in order (ddg -> mojeek -> bing).
+    /// Try built-in keyless web engines in order (ddg -> mojeek -> bing).
     #[default]
     Auto,
+    /// Multi-engine swarm: concurrent Web + Academic & Primary Knowledge legs
+    /// (ddg, mojeek, bing, arxiv, openalex, crossref, wikipedia, hn).
+    Swarm,
+    /// Academic & Primary Knowledge legs only (arxiv, openalex, crossref, wikipedia, hn).
+    Academic,
     /// DuckDuckGo HTML endpoint.
     Ddg,
     /// Mojeek HTML endpoint.
     Mojeek,
     /// Bing HTML endpoint.
     Bing,
+    /// arXiv Atom API (keyless).
+    Arxiv,
+    /// OpenAlex Works API (keyless).
+    Openalex,
+    /// CrossRef Works API (keyless).
+    Crossref,
+    /// Wikipedia OpenSearch/REST API (keyless).
+    Wikipedia,
+    /// Hacker News Algolia API (keyless).
+    Hn,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinSearchEngine {
     Ddg,
     Mojeek,
     Bing,
+    Arxiv,
+    OpenAlex,
+    CrossRef,
+    Wikipedia,
+    HackerNews,
 }
 
 impl BuiltinSearchEngine {
@@ -107,6 +127,11 @@ impl BuiltinSearchEngine {
             Self::Ddg => "ddg",
             Self::Mojeek => "mojeek",
             Self::Bing => "bing",
+            Self::Arxiv => "arxiv",
+            Self::OpenAlex => "openalex",
+            Self::CrossRef => "crossref",
+            Self::Wikipedia => "wikipedia",
+            Self::HackerNews => "hn",
         }
     }
 
@@ -115,7 +140,20 @@ impl BuiltinSearchEngine {
             Self::Ddg => "https://html.duckduckgo.com/html/",
             Self::Mojeek => "https://www.mojeek.com/search",
             Self::Bing => "https://www.bing.com/search",
+            Self::Arxiv => "https://export.arxiv.org/api/query",
+            Self::OpenAlex => "https://api.openalex.org/works",
+            Self::CrossRef => "https://api.crossref.org/works",
+            Self::Wikipedia => "https://en.wikipedia.org/w/api.php",
+            Self::HackerNews => "https://hn.algolia.com/api/v1/search",
         }
+    }
+
+    /// Returns `true` for structured Academic / Primary Knowledge API legs.
+    pub fn is_knowledge_leg(&self) -> bool {
+        matches!(
+            self,
+            Self::Arxiv | Self::OpenAlex | Self::CrossRef | Self::Wikipedia | Self::HackerNews
+        )
     }
 
     fn override_env_var(&self) -> &'static str {
@@ -123,6 +161,11 @@ impl BuiltinSearchEngine {
             Self::Ddg => "RUSTSCRAPLING_BUILTIN_SEARCH_DDG_URL",
             Self::Mojeek => "RUSTSCRAPLING_BUILTIN_SEARCH_MOJEEK_URL",
             Self::Bing => "RUSTSCRAPLING_BUILTIN_SEARCH_BING_URL",
+            Self::Arxiv => "RUSTSCRAPLING_BUILTIN_SEARCH_ARXIV_URL",
+            Self::OpenAlex => "RUSTSCRAPLING_BUILTIN_SEARCH_OPENALEX_URL",
+            Self::CrossRef => "RUSTSCRAPLING_BUILTIN_SEARCH_CROSSREF_URL",
+            Self::Wikipedia => "RUSTSCRAPLING_BUILTIN_SEARCH_WIKIPEDIA_URL",
+            Self::HackerNews => "RUSTSCRAPLING_BUILTIN_SEARCH_HN_URL",
         }
     }
 }
@@ -135,10 +178,36 @@ impl SearchEngineChoice {
                 BuiltinSearchEngine::Mojeek,
                 BuiltinSearchEngine::Bing,
             ],
+            Self::Swarm => vec![
+                BuiltinSearchEngine::Arxiv,
+                BuiltinSearchEngine::OpenAlex,
+                BuiltinSearchEngine::CrossRef,
+                BuiltinSearchEngine::Wikipedia,
+                BuiltinSearchEngine::HackerNews,
+                BuiltinSearchEngine::Ddg,
+                BuiltinSearchEngine::Mojeek,
+                BuiltinSearchEngine::Bing,
+            ],
+            Self::Academic => vec![
+                BuiltinSearchEngine::Arxiv,
+                BuiltinSearchEngine::OpenAlex,
+                BuiltinSearchEngine::CrossRef,
+                BuiltinSearchEngine::Wikipedia,
+                BuiltinSearchEngine::HackerNews,
+            ],
             Self::Ddg => vec![BuiltinSearchEngine::Ddg],
             Self::Mojeek => vec![BuiltinSearchEngine::Mojeek],
             Self::Bing => vec![BuiltinSearchEngine::Bing],
+            Self::Arxiv => vec![BuiltinSearchEngine::Arxiv],
+            Self::Openalex => vec![BuiltinSearchEngine::OpenAlex],
+            Self::Crossref => vec![BuiltinSearchEngine::CrossRef],
+            Self::Wikipedia => vec![BuiltinSearchEngine::Wikipedia],
+            Self::Hn => vec![BuiltinSearchEngine::HackerNews],
         }
+    }
+
+    pub fn is_swarm_mode(&self) -> bool {
+        matches!(self, Self::Swarm | Self::Academic)
     }
 }
 
@@ -204,6 +273,11 @@ pub struct ResearchArgs {
     /// round-robin URL deduplication.
     #[arg(long)]
     pub expand: bool,
+    /// Enable Multi-Engine Knowledge Swarm fan-out (arXiv, OpenAlex, CrossRef,
+    /// Wikipedia, Hacker News Algolia) alongside Web search with per-leg timeouts
+    /// and early-return quorum.
+    #[arg(long)]
+    pub swarm: bool,
     /// Direct HTTP without environment proxies.
     #[arg(long)]
     pub direct: bool,

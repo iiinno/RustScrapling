@@ -356,6 +356,7 @@ pub fn deduplicate_urls(urls: impl IntoIterator<Item = String>, limit: usize) ->
 /// Deduplicate URLs while preferring domain diversity (at most `max_per_host`
 /// URLs per host in the primary pass, backfilling from overflow if fewer than
 /// `limit` unique URLs were selected).
+#[allow(dead_code)]
 pub fn select_diverse_urls(
     urls: impl IntoIterator<Item = String>,
     limit: usize,
@@ -522,5 +523,357 @@ pub(super) fn select_primary_hop_urls(
             score,
         });
     }
+    selected
+}
+
+// ---------------------------------------------------------------------------
+// Primary-Source Authority & `grove-insight` Diversity Ranking (L4-09)
+// ---------------------------------------------------------------------------
+
+use rustscrapling_extract::{classify_primary_source_tier, classify_url_tier, PrimarySourceTier};
+
+/// Input candidate for Primary-Source Authority & `grove-insight` diversity ranking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityUrlInput {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub original_rank: usize,
+}
+
+/// Configuration for [`select_authority_diverse_urls`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuthorityRankConfig {
+    pub limit: usize,
+    pub max_per_host: usize,
+    /// Progressive score penalty per already-selected URL from the same host.
+    pub host_repeat_penalty: f64,
+    /// Bonus for introducing an under-represented primary tier (`Academic`, `OfficialDocs`, `CodeRepo`).
+    pub tier_diversity_bonus: f64,
+    /// Penalize SEO listicles, content farms, and cross-domain title/slug clones.
+    pub enable_seo_penalty: bool,
+}
+
+impl Default for AuthorityRankConfig {
+    fn default() -> Self {
+        Self {
+            limit: 8,
+            max_per_host: 2,
+            host_repeat_penalty: 14.0,
+            tier_diversity_bonus: 10.0,
+            enable_seo_penalty: true,
+        }
+    }
+}
+
+/// Selected URL with computed authority score, tier, and diagnostic signals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedUrlSelection {
+    pub url: String,
+    pub canonical_url: String,
+    pub host: String,
+    pub tier: PrimarySourceTier,
+    pub score: f64,
+    pub signals: Vec<&'static str>,
+}
+
+fn is_seo_farm_host(bare: &str) -> bool {
+    const FARMS: &[&str] = &[
+        "pinterest.com",
+        "quora.com",
+        "w3schools.com",
+        "geeksforgeeks.org",
+        "javatpoint.com",
+        "tutorialspoint.com",
+        "scribd.com",
+        "coursehero.com",
+        "chegg.com",
+        "slideshare.net",
+        "brainly.com",
+        "studocu.com",
+        "bairesdev.com",
+        "simplilearn.com",
+        "upgrad.com",
+    ];
+    FARMS
+        .iter()
+        .any(|d| bare == *d || bare.ends_with(&format!(".{d}")))
+}
+
+fn looks_like_seo_listicle_title(title: &str) -> bool {
+    let low = title.to_ascii_lowercase();
+    const EN: &[&str] = &[
+        "top 5 ",
+        "top 10 ",
+        "top 15 ",
+        "top 20 ",
+        "best ",
+        "ultimate guide",
+        "roundup",
+        "curated list",
+        "you need to know",
+    ];
+    const JA: &[&str] = &[
+        "まとめ",
+        "おすすめ",
+        "徹底比較",
+        "ランキング",
+        "選！",
+        "選まとめ",
+        "選を",
+        "選【",
+    ];
+    if EN.iter().any(|p| low.contains(p)) || JA.iter().any(|p| title.contains(p)) {
+        return true;
+    }
+    let chars: Vec<char> = title.chars().collect();
+    chars
+        .windows(2)
+        .any(|w| w[0].is_ascii_digit() && w[1] == '選')
+}
+
+fn title_or_slug_tokens(url: &str, title: &str) -> HashSet<String> {
+    let source = if title.trim().len() >= 12 {
+        title
+    } else {
+        // Fallback to URL path slug when title is absent.
+        url.split(['?', '#']).next().unwrap_or(url)
+    };
+    let mut set = HashSet::new();
+    let mut word = String::new();
+    for ch in source.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                word.push(lower);
+            }
+        } else if !word.is_empty() {
+            if word.len() >= 3 {
+                set.insert(std::mem::take(&mut word));
+            } else {
+                word.clear();
+            }
+        }
+    }
+    if word.len() >= 3 {
+        set.insert(word);
+    }
+    set
+}
+
+fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|t| large.contains(*t)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+/// Rank and select URLs using Primary-Source Authority weighting, SEO duplicate /
+/// content-farm penalties, and `grove-insight` greedy multi-domain & multi-tier
+/// diversity selection.
+pub fn select_authority_diverse_urls(
+    candidates: Vec<AuthorityUrlInput>,
+    config: &AuthorityRankConfig,
+) -> Vec<RankedUrlSelection> {
+    if config.limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    struct ScoredCand {
+        url: String,
+        canonical_url: String,
+        host: String,
+        tier: PrimarySourceTier,
+        base_score: f64,
+        original_rank: usize,
+        signals: Vec<&'static str>,
+        tokens: HashSet<String>,
+        picked: bool,
+    }
+
+    let mut seen_canon = HashSet::with_capacity(candidates.len());
+    let mut scored: Vec<ScoredCand> = Vec::with_capacity(candidates.len());
+
+    for cand in candidates {
+        let trimmed = cand.url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canon = canonicalize_url(trimmed);
+        if !seen_canon.insert(canon.clone()) {
+            continue;
+        }
+        let host = host_from_canonical(&canon)
+            .map(str::to_owned)
+            .unwrap_or_else(|| host_of_url(trimmed));
+        let bare = host.strip_prefix("www.").unwrap_or(&host);
+
+        let tier = classify_primary_source_tier(trimmed, Some(&cand.title), Some(&cand.snippet));
+        let (_, url_signals) = classify_url_tier(trimmed);
+
+        let mut score = match tier {
+            PrimarySourceTier::Academic => 40.0,
+            PrimarySourceTier::OfficialDocs => 36.0,
+            PrimarySourceTier::CodeRepo => 28.0,
+            PrimarySourceTier::News => 12.0,
+            PrimarySourceTier::Community => 4.0,
+            PrimarySourceTier::Other => 0.0,
+        };
+
+        let mut signals: Vec<&'static str> = Vec::with_capacity(6);
+        signals.push(match tier {
+            PrimarySourceTier::Academic => "tier:academic",
+            PrimarySourceTier::OfficialDocs => "tier:official_docs",
+            PrimarySourceTier::CodeRepo => "tier:code_repo",
+            PrimarySourceTier::News => "tier:news",
+            PrimarySourceTier::Community => "tier:community",
+            PrimarySourceTier::Other => "tier:other",
+        });
+
+        for sig in &url_signals {
+            match sig.as_str() {
+                "pdf" => {
+                    score += 10.0;
+                    signals.push("pdf");
+                }
+                "doi" => {
+                    score += 10.0;
+                    signals.push("doi");
+                }
+                "gov" => {
+                    score += 12.0;
+                    signals.push("gov");
+                }
+                "spec" => {
+                    score += 10.0;
+                    signals.push("spec");
+                }
+                "release" => {
+                    score += 8.0;
+                    signals.push("release");
+                }
+                _ => {}
+            }
+        }
+
+        // Preserve original search relevance via reciprocal-rank decay.
+        score += 18.0 / (1.0 + 0.15 * cand.original_rank as f64);
+
+        if config.enable_seo_penalty {
+            if is_seo_farm_host(bare) {
+                score -= 18.0;
+                signals.push("seo_farm_penalty");
+            }
+            if looks_like_seo_listicle_title(&cand.title) {
+                score -= 25.0;
+                signals.push("seo_listicle_penalty");
+            }
+        }
+
+        let tokens = title_or_slug_tokens(trimmed, &cand.title);
+        scored.push(ScoredCand {
+            url: trimmed.to_owned(),
+            canonical_url: canon,
+            host,
+            tier,
+            base_score: score,
+            original_rank: cand.original_rank,
+            signals,
+            tokens,
+            picked: false,
+        });
+    }
+
+    // Greedy `grove-insight` diversity selection:
+    // At each step, pick the highest dynamically-adjusted unpicked candidate
+    // respecting `max_per_host`, per-host repeat penalty, multi-tier primary
+    // diversity bonus, and cross-domain SEO title/slug duplicate suppression.
+    let mut selected: Vec<RankedUrlSelection> = Vec::with_capacity(config.limit.min(scored.len()));
+    let mut host_counts: HashMap<String, usize> = HashMap::with_capacity(config.limit);
+    let mut tier_counts: HashMap<PrimarySourceTier, usize> = HashMap::with_capacity(6);
+    let mut selected_tokens: Vec<HashSet<String>> = Vec::with_capacity(config.limit);
+
+    for pass in 0..2 {
+        // Pass 0 enforces `max_per_host`; Pass 1 backfills if fewer than `limit` selected.
+        while selected.len() < config.limit {
+            let mut best_idx: Option<usize> = None;
+            let mut best_eff_score = f64::NEG_INFINITY;
+            let mut best_is_seo_dup = false;
+
+            for (i, cand) in scored.iter().enumerate() {
+                if cand.picked {
+                    continue;
+                }
+                let h_count = host_counts.get(&cand.host).copied().unwrap_or(0);
+                if pass == 0 && config.max_per_host > 0 && h_count >= config.max_per_host {
+                    continue;
+                }
+
+                let mut eff = cand.base_score - config.host_repeat_penalty * (h_count as f64);
+
+                // Boost first representative of each primary tier (Academic, OfficialDocs, CodeRepo).
+                if cand.tier.is_primary() && tier_counts.get(&cand.tier).copied().unwrap_or(0) == 0
+                {
+                    eff += config.tier_diversity_bonus;
+                }
+
+                // Penalize cross-domain syndicated/SEO near-duplicate titles/slugs.
+                let mut is_seo_dup = false;
+                if config.enable_seo_penalty
+                    && cand.tokens.len() >= 4
+                    && selected_tokens
+                        .iter()
+                        .any(|prev| token_jaccard(prev, &cand.tokens) >= 0.72)
+                {
+                    eff -= 30.0;
+                    is_seo_dup = true;
+                }
+
+                let better = match best_idx {
+                    None => true,
+                    Some(prev_idx) => {
+                        eff > best_eff_score
+                            || (eff == best_eff_score
+                                && cand.original_rank < scored[prev_idx].original_rank)
+                    }
+                };
+                if better {
+                    best_idx = Some(i);
+                    best_eff_score = eff;
+                    best_is_seo_dup = is_seo_dup;
+                }
+            }
+
+            let Some(pick_idx) = best_idx else {
+                break;
+            };
+            scored[pick_idx].picked = true;
+            let cand = &scored[pick_idx];
+            *host_counts.entry(cand.host.clone()).or_insert(0) += 1;
+            *tier_counts.entry(cand.tier).or_insert(0) += 1;
+            selected_tokens.push(cand.tokens.clone());
+
+            let mut sigs = cand.signals.clone();
+            if best_is_seo_dup {
+                sigs.push("seo_dup_penalty");
+            }
+
+            selected.push(RankedUrlSelection {
+                url: cand.url.clone(),
+                canonical_url: cand.canonical_url.clone(),
+                host: cand.host.clone(),
+                tier: cand.tier,
+                score: (best_eff_score * 100.0).round() / 100.0,
+                signals: sigs,
+            });
+        }
+    }
+
     selected
 }
