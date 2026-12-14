@@ -1,7 +1,7 @@
 //! Per-URL fetch execution, plugin fetch-handler dispatch, and provider error formatting.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustscrapling_daemon::{
     DaemonClient, FetchRequest as DaemonFetchRequest, FetchTier as DaemonTier,
@@ -18,6 +18,12 @@ use rustscrapling_http::HttpRequest;
 use serde_json::json;
 
 /// One fetched page that yielded citable blocks.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FetchOneTimings {
+    pub(super) fetch_ms: u64,
+    pub(super) extract_ms: u64,
+}
+
 pub(super) struct Fetched {
     pub(super) order: usize,
     pub(super) lang: Option<String>,
@@ -26,6 +32,7 @@ pub(super) struct Fetched {
     pub(super) signal: SourceSignal,
     pub(super) primary_links: Vec<PrimaryLinkCandidate>,
     pub(super) from_brain: bool,
+    pub(super) timings: FetchOneTimings,
 }
 
 /// Why a candidate URL produced no document.
@@ -245,6 +252,30 @@ pub(crate) async fn fetch_one(
     ),
     Skipped,
 > {
+    let (digest, doc, signal, primary_links, _timings) =
+        fetch_one_timed(backend, url, tier, timeout, query, warc, filters).await?;
+    Ok((digest, doc, signal, primary_links))
+}
+
+pub(super) async fn fetch_one_timed(
+    backend: &ResearchBackend,
+    url: String,
+    tier: FetchTier,
+    timeout: std::time::Duration,
+    query: &str,
+    warc: Option<&WarcWriter>,
+    filters: &crate::research_filters::ResolvedResearchFilters,
+) -> Result<
+    (
+        String,
+        ProvenanceDocument,
+        SourceSignal,
+        Vec<PrimaryLinkCandidate>,
+        FetchOneTimings,
+    ),
+    Skipped,
+> {
+    let fetch_started = Instant::now();
     let resp = match backend {
         ResearchBackend::Daemon(client) => {
             let mut req = DaemonFetchRequest::get(url.clone());
@@ -283,6 +314,8 @@ pub(crate) async fn fetch_one(
             .await?
         }
     };
+    let fetch_ms = fetch_started.elapsed().as_millis() as u64;
+    let extract_started = Instant::now();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -363,7 +396,17 @@ pub(crate) async fn fetch_one(
             is_pdf: true,
         });
         doc.apply_source_signal(&signal);
-        return Ok((digest, doc, signal, Vec::new()));
+        let extract_ms = extract_started.elapsed().as_millis() as u64;
+        return Ok((
+            digest,
+            doc,
+            signal,
+            Vec::new(),
+            FetchOneTimings {
+                fetch_ms,
+                extract_ms,
+            },
+        ));
     }
 
     // The same charset resolution as `get`/`auto`: header, <meta>, BOM, UTF-8.
@@ -437,7 +480,17 @@ pub(crate) async fn fetch_one(
         is_pdf: false,
     });
     doc.apply_source_signal(&signal);
-    Ok((digest, doc, signal, primary_links))
+    let extract_ms = extract_started.elapsed().as_millis() as u64;
+    Ok((
+        digest,
+        doc,
+        signal,
+        primary_links,
+        FetchOneTimings {
+            fetch_ms,
+            extract_ms,
+        },
+    ))
 }
 
 pub(crate) fn format_provider_http_error(err: &rustscrapling_http::HttpError) -> String {

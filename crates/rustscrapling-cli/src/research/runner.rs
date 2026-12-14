@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use rustscrapling_extract::classify_source;
 use rustscrapling_extract::{SourceClassificationInput, WarcWriter};
@@ -12,9 +13,10 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::fetch::{
-    fetch_one, format_provider_http_error, format_provider_status_error, skipped, Fetched,
-    ResearchBackend, Skipped,
+    fetch_one_timed, format_provider_http_error, format_provider_status_error, skipped,
+    FetchOneTimings, Fetched, ResearchBackend, Skipped,
 };
+
 use super::search_builtin::{
     build_search_endpoint_url, parse_provider_json, search_builtin_engines, BuiltinEngineSpec,
     BuiltinSearchError, CommandSearchProvider, SearchAttempt, SearchAttemptOutcome, SearchHit,
@@ -28,6 +30,51 @@ use super::{
     ResearchFormat, ResearchTier,
 };
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResearchStagesMs {
+    pub(crate) query_expand_ms: u64,
+    pub(crate) provider_fanout_ms: u64,
+    pub(crate) dedup_rank_ms: u64,
+    pub(crate) search_stage_total_ms: u64,
+    pub(crate) fetch_ms: u64,
+    pub(crate) extract_ms: u64,
+    pub(crate) total_ms: u64,
+}
+
+impl ResearchStagesMs {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        json!({
+            "query_expand_ms": self.query_expand_ms,
+            "provider_fanout_ms": self.provider_fanout_ms,
+            "dedup_rank_ms": self.dedup_rank_ms,
+            "search_stage_total_ms": self.search_stage_total_ms,
+            "fetch_ms": self.fetch_ms,
+            "extract_ms": self.extract_ms,
+            "total_ms": self.total_ms,
+        })
+    }
+}
+
+pub(crate) fn build_research_summary(
+    search_meta: &SearchMetadata,
+    urls_total: usize,
+    urls_emitted: usize,
+    urls_skipped: usize,
+    primary_hops_followed: usize,
+    stages_ms: &ResearchStagesMs,
+) -> serde_json::Value {
+    json!({
+        "schema_version": 1,
+        "event": "research_summary",
+        "search": search_meta.to_json(),
+        "urls_total": urls_total,
+        "urls_emitted": urls_emitted,
+        "urls_skipped": urls_skipped,
+        "primary_hops_followed": primary_hops_followed,
+        "stages_ms": stages_ms.to_json(),
+    })
+}
+
 pub fn run(mut args: ResearchArgs) -> Result<(), String> {
     apply_research_preset(&mut args);
     let lb = args.limitbreak.resolve()?;
@@ -40,6 +87,8 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         .map_err(|e| format!("creating tokio runtime: {e}"))?;
 
     rt.block_on(async move {
+        let total_started = Instant::now();
+        let mut stages_ms = ResearchStagesMs::default();
         let mut brain_store = if args.use_brain {
             let dir = crate::brain::resolve_brain_dir(args.brain_dir.as_deref());
             Some(crate::brain::BrainStore::open_readonly(dir)?)
@@ -84,13 +133,21 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         let http = HttpClient::new(options)
             .map_err(|e| format!("initializing HTTP client: {e}"))?;
 
+        let search_stage_started = Instant::now();
+        let expand_started = Instant::now();
         let expanded_queries = if args.expand {
             crate::verify::expand_research_queries(&effective_query, args.language.as_deref())
         } else {
             Vec::new()
         };
+        stages_ms.query_expand_ms = if args.expand {
+            expand_started.elapsed().as_millis() as u64
+        } else {
+            0
+        };
 
         let mut expanded_angle_counts: Option<serde_json::Value> = None;
+        let fanout_started = Instant::now();
         if args.expand
             && !expanded_queries.is_empty()
             && (provider_cmd.is_some()
@@ -128,23 +185,26 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         let cmd_tpl = cmd.replace("{lang}", &lang);
                         let q = effective_query.clone();
                         cmd_set.spawn_blocking(move || {
+                            let started = Instant::now();
                             let provider = CommandSearchProvider {
                                 cmd_template: cmd_tpl,
                             };
-                            (idx, lang, provider.search(&q, search_limit))
+                            let res = provider.search(&q, search_limit);
+                            (idx, lang, started.elapsed().as_millis() as u64, res)
                         });
                     }
-                    let mut results: Vec<(usize, String, Result<Vec<SearchHit>, String>)> =
-                        Vec::new();
+                    type CommandSearchOutcome =
+                        (usize, String, u64, Result<Vec<SearchHit>, String>);
+                    let mut results: Vec<CommandSearchOutcome> = Vec::new();
                     while let Some(joined) = cmd_set.join_next().await {
                         match joined {
                             Ok(item) => results.push(item),
                             Err(e) => return Err(format!("search provider task failed: {e}")),
                         }
                     }
-                    results.sort_by_key(|(idx, _, _)| *idx);
+                    results.sort_by_key(|(idx, _, _, _)| *idx);
                     let mut last_err = None;
-                    for (_, lang, res) in results {
+                    for (_, lang, elapsed_ms, res) in results {
                         match res {
                             Ok(hits) => {
                                 search_meta.engine = Some("provider_cmd".to_string());
@@ -154,6 +214,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                                     status: None,
                                     hits: hits.len(),
                                     reason: None,
+                                    elapsed_ms,
                                 });
                                 lang_buckets
                                     .push((lang, hits.iter().map(|h| h.url.clone()).collect()));
@@ -166,6 +227,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                                     status: None,
                                     hits: 0,
                                     reason: Some(e.clone()),
+                                    elapsed_ms,
                                 });
                                 last_err = Some(e);
                             }
@@ -177,6 +239,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         }
                     }
                 } else {
+                    let started = Instant::now();
                     let provider = CommandSearchProvider {
                         cmd_template: cmd.clone(),
                     };
@@ -188,6 +251,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         status: None,
                         hits: hits.len(),
                         reason: None,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
                     });
                     candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
                     search_hits.extend(hits);
@@ -223,6 +287,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     )?;
                     let client = Arc::clone(&provider_http);
                     search_set.spawn(async move {
+                        let started = Instant::now();
                         let resp = client
                             .get(search_url)
                             .await
@@ -232,10 +297,16 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         }
                         let raw = String::from_utf8_lossy(&resp.body);
                         let hits = parse_provider_json(&raw, search_limit)?;
-                        Ok::<_, String>((idx, lang, resp.status, hits))
+                        Ok::<_, String>((
+                            idx,
+                            lang,
+                            resp.status,
+                            started.elapsed().as_millis() as u64,
+                            hits,
+                        ))
                     });
                 }
-                let mut gathered: Vec<(usize, String, u16, Vec<SearchHit>)> = Vec::new();
+                let mut gathered: Vec<(usize, String, u16, u64, Vec<SearchHit>)> = Vec::new();
                 let mut last_err: Option<String> = None;
                 while let Some(joined) = search_set.join_next().await {
                     match joined {
@@ -244,13 +315,13 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         Err(e) => last_err = Some(format!("search task failed: {e}")),
                     }
                 }
-                gathered.sort_by_key(|(idx, _, _, _)| *idx);
+                gathered.sort_by_key(|(idx, _, _, _, _)| *idx);
                 if gathered.is_empty() {
                     if let Some(e) = last_err {
                         return Err(e);
                     }
                 }
-                for (_, lang, status, hits) in gathered {
+                for (_, lang, status, elapsed_ms, hits) in gathered {
                     search_meta.engine = Some("provider_url".to_string());
                     search_meta.attempts.push(SearchAttempt {
                         engine: format!("provider_url[{lang}]"),
@@ -258,6 +329,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         status: Some(status),
                         hits: hits.len(),
                         reason: None,
+                        elapsed_ms,
                     });
                     lang_buckets.push((lang, hits.iter().map(|h| h.url.clone()).collect()));
                     search_hits.extend(hits);
@@ -273,6 +345,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     &base_url,
                     filters.time_range,
                 )?;
+                let started = Instant::now();
                 let resp = provider_http
                     .get(search_url)
                     .await
@@ -289,6 +362,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     status: Some(resp.status),
                     hits: hits.len(),
                     reason: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
                 });
                 candidate_urls.extend(hits.iter().map(|h| h.url.clone()));
                 search_hits.extend(hits);
@@ -362,16 +436,12 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     gathered.sort_by_key(|(idx, _, _)| *idx);
                     if gathered.is_empty() {
                         if let Some(err) = last_err {
+                            stages_ms.provider_fanout_ms = fanout_started.elapsed().as_millis() as u64;
+                            stages_ms.search_stage_total_ms = search_stage_started.elapsed().as_millis() as u64;
+                            stages_ms.total_ms = total_started.elapsed().as_millis() as u64;
                             eprintln!(
                                 "{}",
-                                json!({
-                                    "schema_version": 1,
-                                    "event": "research_summary",
-                                    "search": search_meta.to_json(),
-                                    "urls_total": 0,
-                                    "urls_emitted": 0,
-                                    "urls_skipped": 0,
-                                })
+                                build_research_summary(&search_meta, 0, 0, 0, 0, &stages_ms)
                             );
                             return Err(err.to_string());
                         }
@@ -402,16 +472,12 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         }
                         Err(err) => {
                             search_meta.attempts = err.attempts.clone();
+                            stages_ms.provider_fanout_ms = fanout_started.elapsed().as_millis() as u64;
+                            stages_ms.search_stage_total_ms = search_stage_started.elapsed().as_millis() as u64;
+                            stages_ms.total_ms = total_started.elapsed().as_millis() as u64;
                             eprintln!(
                                 "{}",
-                                json!({
-                                    "schema_version": 1,
-                                    "event": "research_summary",
-                                    "search": search_meta.to_json(),
-                                    "urls_total": 0,
-                                    "urls_emitted": 0,
-                                    "urls_skipped": 0,
-                                })
+                                build_research_summary(&search_meta, 0, 0, 0, 0, &stages_ms)
                             );
                             return Err(err.to_string());
                         }
@@ -423,6 +489,8 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         }
         }
 
+        stages_ms.provider_fanout_ms = fanout_started.elapsed().as_millis() as u64;
+        let dedup_rank_started = Instant::now();
         let mut failures: Vec<Skipped> = Vec::new();
         if filters.has_site_filter() {
             let mut kept_candidates = Vec::with_capacity(candidate_urls.len());
@@ -495,6 +563,8 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         for (u, _) in &urls {
             *host_counts.entry(host_of_url(u)).or_insert(0) += 1;
         }
+        stages_ms.dedup_rank_ms = dedup_rank_started.elapsed().as_millis() as u64;
+        stages_ms.search_stage_total_ms = search_stage_started.elapsed().as_millis() as u64;
         let mut total_urls = urls.len();
         if urls.is_empty() {
             for skip in &failures {
@@ -510,17 +580,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 );
             }
             if !failures.is_empty() {
+                stages_ms.total_ms = total_started.elapsed().as_millis() as u64;
                 eprintln!(
                     "{}",
-                    json!({
-                        "schema_version": 1,
-                        "event": "research_summary",
-                        "search": search_meta.to_json(),
-                        "urls_total": 0,
-                        "urls_emitted": 0,
-                        "urls_skipped": failures.len(),
-                        "primary_hops_followed": 0,
-                    })
+                    build_research_summary(&search_meta, 0, 0, failures.len(), 0, &stages_ms)
                 );
                 return Err(format!(
                     "no URL matched active filters ({} skipped; see the research_skipped lines)",
@@ -603,6 +666,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             signal,
                             primary_links: Vec::new(),
                             from_brain: true,
+                            timings: FetchOneTimings::default(),
                         });
                         brain_cache_hits += 1;
                         continue;
@@ -613,6 +677,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         }
         brain_live_fetches += live_urls.len();
 
+        let fetch_stage_started = Instant::now();
         let mut join_set = JoinSet::new();
         for (order, url, lang) in live_urls {
             let backend = Arc::clone(&backend);
@@ -625,7 +690,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     .acquire()
                     .await
                     .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
-                let (digest, doc, signal, primary_links) = fetch_one(
+                let (digest, doc, signal, primary_links, timings) = fetch_one_timed(
                     &backend,
                     url,
                     tier,
@@ -643,6 +708,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                     signal,
                     primary_links,
                     from_brain: false,
+                    timings,
                 })
             });
         }
@@ -691,7 +757,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             .acquire()
                             .await
                             .map_err(|_| skipped(&target.url, "cancelled", "fetch queue closed"))?;
-                        let (digest, mut doc, signal, _) = fetch_one(
+                        let (digest, mut doc, signal, _, timings) = fetch_one_timed(
                             &backend,
                             target.url,
                             tier,
@@ -710,6 +776,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             signal,
                             primary_links: Vec::new(),
                             from_brain: false,
+                            timings,
                         })
                     });
                 }
@@ -759,7 +826,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             .acquire()
                             .await
                             .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
-                        let (digest, doc, signal, primary_links) = fetch_one(
+                        let (digest, doc, signal, primary_links, timings) = fetch_one_timed(
                             &backend,
                             url,
                             tier,
@@ -777,6 +844,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             signal,
                             primary_links,
                             from_brain: false,
+                            timings,
                         })
                     });
                 }
@@ -792,6 +860,22 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
 
         if let Some(lane) = lane {
             lane.shutdown().await;
+        }
+        let fetch_stage_wall_ms = fetch_stage_started.elapsed().as_millis() as u64;
+        let fetch_sum_ms: u64 = fetched.iter().map(|f| f.timings.fetch_ms).sum();
+        let extract_sum_ms: u64 = fetched.iter().map(|f| f.timings.extract_ms).sum();
+        if fetch_sum_ms + extract_sum_ms == 0 {
+            stages_ms.fetch_ms = fetch_stage_wall_ms;
+            stages_ms.extract_ms = 0;
+        } else if extract_sum_ms <= fetch_stage_wall_ms {
+            stages_ms.extract_ms = extract_sum_ms;
+            stages_ms.fetch_ms = fetch_stage_wall_ms.saturating_sub(extract_sum_ms);
+        } else {
+            let denom = (fetch_sum_ms + extract_sum_ms) as f64;
+            let est_extract = ((fetch_stage_wall_ms as f64) * (extract_sum_ms as f64) / denom)
+                .round() as u64;
+            stages_ms.extract_ms = est_extract.min(fetch_stage_wall_ms);
+            stages_ms.fetch_ms = fetch_stage_wall_ms.saturating_sub(stages_ms.extract_ms);
         }
         if let Some(store) = brain_store.as_mut() {
             let ttl_secs = crate::brain::resolve_default_ttl(args.brain_ttl);
@@ -952,15 +1036,15 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                 }
             }
         }
-        let mut summary = json!({
-            "schema_version": 1,
-            "event": "research_summary",
-            "search": search_meta.to_json(),
-            "urls_total": total_urls,
-            "urls_emitted": emitted,
-            "urls_skipped": failures.len(),
-            "primary_hops_followed": primary_hops_followed,
-        });
+        stages_ms.total_ms = total_started.elapsed().as_millis() as u64;
+        let mut summary = build_research_summary(
+            &search_meta,
+            total_urls,
+            emitted,
+            failures.len(),
+            primary_hops_followed,
+            &stages_ms,
+        );
         if args.expand {
             summary["expanded_queries"] = json!(expanded_queries
                 .iter()

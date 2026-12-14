@@ -421,6 +421,7 @@ fn select_primary_hop_urls_respects_budget_dedup_and_max_per_host() {
             },
             primary_links: links,
             from_brain: false,
+            timings: FetchOneTimings::default(),
         };
 
     let blog = make_fetched(

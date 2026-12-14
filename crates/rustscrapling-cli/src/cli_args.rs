@@ -136,8 +136,8 @@ pub(crate) enum Command {
     Extract(crate::extract::ExtractArgs),
     /// Install Obscura (default browser), Chrome for Testing (WAF tier), or both with SHA-256 verification.
     Install(crate::install::InstallArgs),
-    /// Check installed browsers, shared libraries, and Chrome sandbox health.
-    Doctor,
+    /// Check installed browsers, shared libraries, and Chrome sandbox health (or run --bench).
+    Doctor(crate::doctor_bench::DoctorArgs),
     /// Inspect built-in personas and run cross-layer consistency self-checks.
     Persona(crate::persona_cmd::PersonaArgs),
     /// Open the interactive scraping console.

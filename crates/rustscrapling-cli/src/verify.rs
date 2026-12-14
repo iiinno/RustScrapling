@@ -278,6 +278,7 @@ async fn execute_single_search(
     let mut hits_out = Vec::new();
 
     if let Some(cmd) = &cfg.provider_cmd {
+        let attempt_started = std::time::Instant::now();
         let cmd_clone = cmd.clone();
         let query_owned = query.to_string();
         let hits = tokio::task::spawn_blocking(move || {
@@ -295,11 +296,13 @@ async fn execute_single_search(
             status: None,
             hits: hits.len(),
             reason: None,
+            elapsed_ms: attempt_started.elapsed().as_millis() as u64,
         });
         hits_out.extend(hits);
     }
 
     if let Some(endpoint) = &cfg.provider_url {
+        let attempt_started = std::time::Instant::now();
         let search_url = build_search_endpoint_url(
             endpoint,
             query,
@@ -330,6 +333,7 @@ async fn execute_single_search(
             status: Some(resp.status),
             hits: hits.len(),
             reason: None,
+            elapsed_ms: attempt_started.elapsed().as_millis() as u64,
         });
         hits_out.extend(hits);
     }

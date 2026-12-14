@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::process::Command as StdCommand;
+use std::time::Instant;
 
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::{Dom, NodeId};
@@ -57,6 +58,7 @@ pub struct SearchAttempt {
     pub status: Option<u16>,
     pub hits: usize,
     pub reason: Option<String>,
+    pub elapsed_ms: u64,
 }
 
 impl SearchAttempt {
@@ -67,6 +69,7 @@ impl SearchAttempt {
             "status": self.status,
             "hits": self.hits,
             "reason": self.reason,
+            "elapsed_ms": self.elapsed_ms,
         })
     }
 }
@@ -498,6 +501,7 @@ pub async fn search_builtin_engines(
         .unwrap_or("en-US,en;q=0.9");
 
     for spec in specs {
+        let attempt_started = Instant::now();
         let engine_name = spec.engine.as_str().to_string();
         let search_url = match build_builtin_search_url(&spec.endpoint, query) {
             Ok(u) => u,
@@ -508,6 +512,7 @@ pub async fn search_builtin_engines(
                     status: None,
                     hits: 0,
                     reason: Some(e),
+                    elapsed_ms: attempt_started.elapsed().as_millis() as u64,
                 });
                 continue;
             }
@@ -529,6 +534,7 @@ pub async fn search_builtin_engines(
                     status: None,
                     hits: 0,
                     reason: Some(e.to_string()),
+                    elapsed_ms: attempt_started.elapsed().as_millis() as u64,
                 });
                 continue;
             }
@@ -541,6 +547,7 @@ pub async fn search_builtin_engines(
                 status: Some(resp.status),
                 hits: 0,
                 reason: Some(format!("HTTP {} (blocked or rate-limited)", resp.status)),
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
             });
             continue;
         }
@@ -552,6 +559,7 @@ pub async fn search_builtin_engines(
                 status: Some(resp.status),
                 hits: 0,
                 reason: Some(format!("HTTP {}", resp.status)),
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
             });
             continue;
         }
@@ -565,6 +573,7 @@ pub async fn search_builtin_engines(
                     status: Some(resp.status),
                     hits: 0,
                     reason: Some(e.message),
+                    elapsed_ms: attempt_started.elapsed().as_millis() as u64,
                 });
                 continue;
             }
@@ -579,6 +588,7 @@ pub async fn search_builtin_engines(
                     status: Some(resp.status),
                     hits: 0,
                     reason: Some(e),
+                    elapsed_ms: attempt_started.elapsed().as_millis() as u64,
                 });
                 continue;
             }
@@ -591,6 +601,7 @@ pub async fn search_builtin_engines(
                 status: Some(resp.status),
                 hits: hits.len(),
                 reason: None,
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
             });
             return Ok(BuiltinSearchResult {
                 engine: spec.engine,
@@ -606,6 +617,7 @@ pub async fn search_builtin_engines(
                 status: Some(resp.status),
                 hits: 0,
                 reason: Some(block_reason),
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
             });
         } else {
             attempts.push(SearchAttempt {
@@ -614,6 +626,7 @@ pub async fn search_builtin_engines(
                 status: Some(resp.status),
                 hits: 0,
                 reason: Some("no search results extracted".to_string()),
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
             });
         }
     }
