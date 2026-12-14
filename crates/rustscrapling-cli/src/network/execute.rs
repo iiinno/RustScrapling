@@ -1,6 +1,6 @@
 //! Request, tiered-fetch, and local/remote markdown execution pipelines.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustscrapling_daemon::FetchTier as DaemonTier;
 use rustscrapling_extract::{extract, extract_pdf_page, is_pdf, ExtractOptions, PdfExtractOptions};
@@ -123,6 +123,7 @@ fn execute_request_inner(
     rate_limiter: Option<&rustscrapling_fetch::HostRateController>,
     lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+    let total_started = Instant::now();
     let vault_auth = match options.vault_profile.as_deref() {
         Some(profile) => Some(crate::vault::resolve_profile_for_request(
             profile,
@@ -159,6 +160,7 @@ fn execute_request_inner(
         Option<rustscrapling_fetch::TrustWarmupMetadata>,
         Option<rustscrapling_fetch::MirrorMetadata>,
     );
+    let fetch_started = Instant::now();
     let (
         response,
         frames,
@@ -383,6 +385,8 @@ fn execute_request_inner(
     if method == "GET" && crate::sources_media::is_media_http_response(&response) {
         return upgrade_media_http_response(&response, options);
     }
+    let fetch_ms = fetch_started.elapsed().as_millis() as u64;
+    let extract_started = Instant::now();
     let decoded = validate_and_extract(
         ContentInput::from(&response).with_method(method),
         options.query.as_deref(),
@@ -391,6 +395,7 @@ fn execute_request_inner(
         Some(va) => va.redact_text(&err),
         None => err,
     })?;
+    let extract_ms = extract_started.elapsed().as_millis() as u64;
     let mut document = response_document(
         &response,
         &decoded.source,
@@ -433,6 +438,11 @@ fn execute_request_inner(
     }
     document["limitbreak"] =
         crate::limitbreak::receipt_json(lb.as_deref(), &response.final_url, &decoded.source)?;
+    document["stages_ms"] = json!({
+        "fetch_ms": fetch_ms,
+        "extract_ms": extract_ms,
+        "total_ms": total_started.elapsed().as_millis() as u64,
+    });
     if let Some(ref va) = vault_auth {
         va.redact_json(&mut document);
         document["vault_auth"] = va.metadata_json();
@@ -547,6 +557,7 @@ fn execute_tier_inner(
     lb: Option<std::sync::Arc<rustscrapling_fetch::LimitBreakRuntime>>,
     init_script: Option<rustscrapling_browser::InitScript>,
 ) -> Result<(Value, DecodedContent, Vec<u8>), String> {
+    let total_started = Instant::now();
     let vault_auth = match options.vault_profile.as_deref() {
         Some(profile) => Some(crate::vault::resolve_profile_for_request(
             profile,
@@ -572,6 +583,7 @@ fn execute_tier_inner(
         .enable_all()
         .build()
         .map_err(|e| error("transport", &e.to_string(), "Check Tokio runtime"))?;
+    let fetch_started = Instant::now();
     let (response, llms_source) = runtime
         .block_on(async {
             // `--timeout` is the budget of the whole command. The HTTP client only
@@ -782,11 +794,14 @@ fn execute_tier_inner(
         va.redact_response_headers(&mut response.headers);
         va.redact_bytes(&mut response.body);
     }
+    let fetch_ms = fetch_started.elapsed().as_millis() as u64;
+    let extract_started = Instant::now();
     let decoded = validate_and_extract(ContentInput::from(&response), options.query.as_deref())
         .map_err(|err| match &vault_auth {
             Some(va) => va.redact_text(&err),
             None => err,
         })?;
+    let extract_ms = extract_started.elapsed().as_millis() as u64;
     let attempt_meta = response.attempt_metadata;
     let fp_meta = response
         .fingerprint
@@ -874,6 +889,11 @@ fn execute_tier_inner(
     if let Some(auth) = &response.auth {
         document["auth"] = json!(auth);
     }
+    document["stages_ms"] = json!({
+        "fetch_ms": fetch_ms,
+        "extract_ms": extract_ms,
+        "total_ms": total_started.elapsed().as_millis() as u64,
+    });
     if let Some(ref va) = vault_auth {
         va.redact_json(&mut document);
         document["vault_auth"] = va.metadata_json();
@@ -929,6 +949,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
     if target.starts_with("http://") || target.starts_with("https://") {
         return run_request_with_markdown_preference("GET", target, options, true);
     }
+    let total_started = Instant::now();
     let lb = options.limitbreak.resolve()?;
     let raw = if target == "-" {
         use std::io::Read;
@@ -941,6 +962,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
     } else {
         std::fs::read(target).map_err(|e| error("io", &e.to_string(), "Check the source file"))?
     };
+    let extract_started = Instant::now();
     let parsed = if is_pdf(None, &raw) {
         extract_pdf_page(
             &raw,
@@ -965,6 +987,7 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         )
         .map_err(|msg| error("parse", &msg, "Inspect the input HTML"))?
     };
+    let extract_ms = extract_started.elapsed().as_millis() as u64;
     let mut document = json!({
         "schema_version": 1,
         "url": target,
@@ -978,6 +1001,11 @@ pub fn run_markdown(target: &str, options: &RequestOptions) -> Result<(), String
         "paragraphs": parsed.paragraphs,
         "content": {"html":parsed.html,"text":parsed.text,"markdown":parsed.markdown},
         "truncated": false,
+        "stages_ms": {
+            "fetch_ms": 0,
+            "extract_ms": extract_ms,
+            "total_ms": total_started.elapsed().as_millis() as u64,
+        },
     });
     if options.output_controls.tables {
         inject_extracted_tables(&mut document, &raw, None)?;

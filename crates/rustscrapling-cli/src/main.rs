@@ -16,6 +16,7 @@ mod crawler;
 mod curl;
 mod daemon;
 mod distill;
+mod doctor_bench;
 mod dossier;
 mod error_meta;
 mod extract;
@@ -82,7 +83,7 @@ fn run() -> Result<(), String> {
             shell::run(args)
         }
         Command::Install(args) => install::run(args),
-        Command::Doctor => install::run_doctor(),
+        Command::Doctor(args) => doctor_bench::run_doctor_command(args),
         Command::Persona(args) => persona_cmd::run(args),
         Command::Extract(args) => extract::run(args),
         Command::Get {

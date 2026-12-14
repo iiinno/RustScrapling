@@ -5,7 +5,7 @@
 //! from §4.1 provenance.
 
 mod fetch;
-mod runner;
+pub(crate) mod runner;
 mod search_builtin;
 mod url_select;
 
