@@ -67,18 +67,33 @@ const MISSING_WIDGET_PAUSE: Duration = Duration::from_secs(1);
 /// Upstream waits up to 5 s for the embedded widget's iframe (50 x 100 ms).
 const EMBEDDED_POLLS: u32 = 50;
 
-pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
-    for (needle, challenge) in [
-        (
-            "cType: 'non-interactive'",
-            CloudflareChallenge::NonInteractive,
-        ),
-        ("cType: 'managed'", CloudflareChallenge::Managed),
-        ("cType: 'interactive'", CloudflareChallenge::Interactive),
-    ] {
-        if html.contains(needle) {
-            return Some(challenge);
+/// Detect Cloudflare interstitial challenges (`NonInteractive`, `Managed`,
+/// `Interactive`) in a single pass over `html`, skipping embedded Turnstile
+/// `<script src=...>` scanning.
+pub(crate) fn detect_cloudflare_interstitial(html: &str) -> Option<CloudflareChallenge> {
+    const NEEDLE: &str = "cType: '";
+    let mut from = 0;
+    let mut saw_any_ctype = false;
+    let mut found_managed = false;
+    let mut found_interactive = false;
+    while let Some(rel) = html[from..].find(NEEDLE) {
+        saw_any_ctype = true;
+        let after = &html[from + rel + NEEDLE.len()..];
+        if after.starts_with("non-interactive'") {
+            return Some(CloudflareChallenge::NonInteractive);
         }
+        if after.starts_with("managed'") {
+            found_managed = true;
+        } else if after.starts_with("interactive'") {
+            found_interactive = true;
+        }
+        from += rel + NEEDLE.len();
+    }
+    if found_managed {
+        return Some(CloudflareChallenge::Managed);
+    }
+    if found_interactive {
+        return Some(CloudflareChallenge::Interactive);
     }
     // An interstitial whose `cType` upstream does not list (Stack Overflow
     // serves `precursor_interstitial`, 2026-12) is waited out like the
@@ -86,8 +101,15 @@ pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
     // types above, which the solver then handles. Upstream passes these only
     // because Playwright reads the page later; reading at load returned the
     // interstitial's 403 (D-041).
-    if html.contains("_cf_chl_opt") && html.contains("cType: '") {
+    if saw_any_ctype && html.contains("_cf_chl_opt") {
         return Some(CloudflareChallenge::NonInteractive);
+    }
+    None
+}
+
+pub fn detect_cloudflare(html: &str) -> Option<CloudflareChallenge> {
+    if let Some(interstitial) = detect_cloudflare_interstitial(html) {
+        return Some(interstitial);
     }
     // Upstream: `script[src*="challenges.cloudflare.com/turnstile/v"]`.
     // A Turnstile widget embedded in a form is not an interstitial; the

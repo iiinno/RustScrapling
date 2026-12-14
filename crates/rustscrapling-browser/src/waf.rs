@@ -135,14 +135,7 @@ impl fmt::Display for WafChallengeVendor {
 /// Returns `None` for normal rendered content (including ordinary pages that
 /// merely load an embedded Turnstile widget or CDN scripts).
 pub fn detect_waf_body(html: &str) -> Option<WafChallengeVendor> {
-    if matches!(
-        detect_cloudflare(html),
-        Some(
-            CloudflareChallenge::NonInteractive
-                | CloudflareChallenge::Managed
-                | CloudflareChallenge::Interactive
-        )
-    ) {
+    if crate::cloudflare::detect_cloudflare_interstitial(html).is_some() {
         return Some(WafChallengeVendor::Cloudflare);
     }
 
@@ -152,74 +145,96 @@ pub fn detect_waf_body(html: &str) -> Option<WafChallengeVendor> {
     while end > 0 && !html.is_char_boundary(end) {
         end -= 1;
     }
-    let lower = html[..end].to_ascii_lowercase();
+    let prefix = &html[..end];
 
-    // 1. Cloudflare interstitial/block text
-    if (lower.contains("<title>just a moment") && lower.contains("cloudflare"))
-        || (lower.contains("<title>attention required") && lower.contains("cloudflare"))
-        || lower.contains("checking your browser before accessing")
-    {
-        return Some(WafChallengeVendor::Cloudflare);
+    thread_local! {
+        static LOWER_PREFIX_BUF: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    // 2. DataDome
-    if lower.contains("geo.captcha-delivery.com")
-        || lower.contains("captcha-delivery.com")
-        || (lower.contains("datadome")
-            && (lower.contains("dd.js")
-                || lower.contains("interstitial")
-                || lower.contains("captcha")))
-    {
-        return Some(WafChallengeVendor::DataDome);
+    let prefix_vendor = LOWER_PREFIX_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.reserve(prefix.len());
+        buf.extend(prefix.as_bytes().iter().map(u8::to_ascii_lowercase));
+        let lower = std::str::from_utf8(&buf).unwrap_or("");
+
+        // 1. Cloudflare interstitial/block text
+        if (lower.contains("<title>just a moment") && lower.contains("cloudflare"))
+            || (lower.contains("<title>attention required") && lower.contains("cloudflare"))
+            || lower.contains("checking your browser before accessing")
+        {
+            return Some(WafChallengeVendor::Cloudflare);
+        }
+
+        // 2. DataDome
+        if lower.contains("geo.captcha-delivery.com")
+            || lower.contains("captcha-delivery.com")
+            || (lower.contains("datadome")
+                && (lower.contains("dd.js")
+                    || lower.contains("interstitial")
+                    || lower.contains("captcha")))
+        {
+            return Some(WafChallengeVendor::DataDome);
+        }
+
+        // 3. AWS WAF
+        if lower.contains("aws-waf-captcha")
+            || lower.contains("token.awswaf.com")
+            || (lower.contains("awswaf")
+                && (lower.contains("challenge")
+                    || lower.contains("captcha")
+                    || lower.contains("verify")))
+        {
+            return Some(WafChallengeVendor::AwsWaf);
+        }
+
+        // 4. PerimeterX / HUMAN
+        if lower.contains("px-captcha")
+            || lower.contains("captcha.px-cdn.net")
+            || lower.contains("client.perimeterx.net")
+            || (lower.contains("perimeterx")
+                && (lower.contains("blocked")
+                    || lower.contains("captcha")
+                    || lower.contains("press & hold")))
+            || (lower.contains("press & hold to confirm you are")
+                && (lower.contains("_px") || lower.contains("px-")))
+        {
+            return Some(WafChallengeVendor::PerimeterX);
+        }
+
+        // 5. Incapsula / Imperva
+        if lower.contains("incapsula incident id") || lower.contains("/_incapsula_resource") {
+            return Some(WafChallengeVendor::Incapsula);
+        }
+
+        // 6. Akamai Bot Manager / Kona Site Defender (prefix check)
+        if lower.contains("access denied")
+            && lower.contains("reference #")
+            && (lower.contains("edgesuite.net")
+                || lower.contains("akamaitechnologies")
+                || lower.contains("akamai"))
+        {
+            return Some(WafChallengeVendor::Akamai);
+        }
+
+        // 7. Vercel Security Checkpoint
+        if lower.contains("vercel security checkpoint")
+            || lower.contains("/.well-known/vercel/security/")
+            || (lower.contains("_vc_rcs") && lower.contains("vercel"))
+        {
+            return Some(WafChallengeVendor::Vercel);
+        }
+
+        None
+    });
+
+    if prefix_vendor.is_some() {
+        return prefix_vendor;
     }
 
-    // 3. AWS WAF
-    if lower.contains("aws-waf-captcha")
-        || lower.contains("token.awswaf.com")
-        || (lower.contains("awswaf")
-            && (lower.contains("challenge")
-                || lower.contains("captcha")
-                || lower.contains("verify")))
-    {
-        return Some(WafChallengeVendor::AwsWaf);
-    }
-
-    // 4. PerimeterX / HUMAN
-    if lower.contains("px-captcha")
-        || lower.contains("captcha.px-cdn.net")
-        || lower.contains("client.perimeterx.net")
-        || (lower.contains("perimeterx")
-            && (lower.contains("blocked")
-                || lower.contains("captcha")
-                || lower.contains("press & hold")))
-        || (lower.contains("press & hold to confirm you are")
-            && (lower.contains("_px") || lower.contains("px-")))
-    {
-        return Some(WafChallengeVendor::PerimeterX);
-    }
-
-    // 5. Incapsula / Imperva
-    if lower.contains("incapsula incident id") || lower.contains("/_incapsula_resource") {
-        return Some(WafChallengeVendor::Incapsula);
-    }
-
-    // 6. Akamai Bot Manager / Kona Site Defender
-    if (lower.contains("access denied")
-        && lower.contains("reference #")
-        && (lower.contains("edgesuite.net")
-            || lower.contains("akamaitechnologies")
-            || lower.contains("akamai")))
-        || is_akamai_error_reference_html(html)
-    {
+    if is_akamai_error_reference_html(html) {
         return Some(WafChallengeVendor::Akamai);
-    }
-
-    // 7. Vercel Security Checkpoint
-    if lower.contains("vercel security checkpoint")
-        || lower.contains("/.well-known/vercel/security/")
-        || (lower.contains("_vc_rcs") && lower.contains("vercel"))
-    {
-        return Some(WafChallengeVendor::Vercel);
     }
 
     None
@@ -395,46 +410,51 @@ fn extract_visible_text_bounded(source: &str, max_chars: usize) -> Option<String
     };
 
     while i < bytes.len() {
+        // Jump directly to the next `<` instead of running tag checks on every text byte.
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt;
         let rest = &bytes[i..];
-        let skip = if rest.starts_with(b"<!--") {
+        let (adv, sep) = if rest.starts_with(b"<!--") {
             let mut j = 4usize;
             while j + 3 <= rest.len() && &rest[j..j + 3] != b"-->" {
                 j += 1;
             }
-            Some(((j + 3).min(rest.len()), false))
+            ((j + 3).min(rest.len()), false)
         } else if starts_tag(rest, b"<script") {
-            Some((skip_until_close(rest, b"</script"), false))
+            (skip_until_close(rest, b"</script"), false)
         } else if starts_tag(rest, b"<style") {
-            Some((skip_until_close(rest, b"</style"), false))
+            (skip_until_close(rest, b"</style"), false)
         } else if starts_tag(rest, b"<title") {
-            Some((skip_until_close(rest, b"</title"), false))
+            (skip_until_close(rest, b"</title"), false)
         } else if starts_tag(rest, b"<head") {
             let mut j = 0usize;
             while j < rest.len() {
-                if starts_tag(&rest[j..], b"</head") || starts_tag(&rest[j..], b"<body") {
-                    j += skip_tag(&rest[j..]);
+                if let Some(rel) = rest[j..].iter().position(|&b| b == b'<') {
+                    j += rel;
+                    if starts_tag(&rest[j..], b"</head") || starts_tag(&rest[j..], b"<body") {
+                        j += skip_tag(&rest[j..]);
+                        break;
+                    }
+                    j += 1;
+                } else {
+                    j = rest.len();
                     break;
                 }
-                j += 1;
             }
-            Some((j, false))
-        } else if rest[0] == b'<' {
-            Some((skip_tag(rest), true))
+            (j, false)
         } else {
-            None
+            (skip_tag(rest), true)
         };
-        if let Some((adv, sep)) = skip {
-            if text_start < i && !push_slice(&source[text_start..i], &mut out, &mut count) {
-                return None;
-            }
-            if sep && !push_slice(" ", &mut out, &mut count) {
-                return None;
-            }
-            i += adv;
-            text_start = i;
-            continue;
+        if text_start < i && !push_slice(&source[text_start..i], &mut out, &mut count) {
+            return None;
         }
-        i += 1;
+        if sep && !push_slice(" ", &mut out, &mut count) {
+            return None;
+        }
+        i += adv;
+        text_start = i;
     }
     if text_start < bytes.len() && !push_slice(&source[text_start..], &mut out, &mut count) {
         return None;

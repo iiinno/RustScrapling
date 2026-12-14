@@ -735,3 +735,89 @@ fn redirect_loop_detection_and_canonical_retry_helpers_handle_cdp_errors() {
     );
     assert_eq!(err.final_url.as_deref(), Some("https://gigazine.net/news/"));
 }
+
+#[test]
+fn bench_browser_adapter_400kb_response_conversion() {
+    use std::collections::BTreeMap;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let section = "<section class=\"article\"><h2>Benchmark Heading</h2>\
+        <p>RustScrapling browser adapter converts 400KB CDP HTML responses into FetchResponse \
+        without redundant allocations or cloning.</p></section>\n";
+    let mut template_html = String::with_capacity(410 * 1024);
+    template_html.push_str("<!DOCTYPE html><html><head><title>Bench</title></head><body><main>");
+    while template_html.len() < 400 * 1024 {
+        template_html.push_str(section);
+    }
+    template_html.push_str("</main></body></html>");
+
+    let mut template_headers = BTreeMap::new();
+    template_headers.insert(
+        "content-type".to_owned(),
+        "text/html; charset=utf-8".to_owned(),
+    );
+    template_headers.insert("server".to_owned(), "cloudflare".to_owned());
+    template_headers.insert("cf-ray".to_owned(), "8a1b2c3d4e5f-NRT".to_owned());
+    template_headers.insert("content-length".to_owned(), template_html.len().to_string());
+
+    let source = BrowserSource::Chrome(PathBuf::from("/usr/bin/google-chrome"));
+    let iters = 200usize;
+    let t0 = Instant::now();
+    let mut total_bytes = 0usize;
+    for _ in 0..iters {
+        let headers = template_headers.clone();
+        let body = template_html.clone();
+        let (status, headers_vec, body_bytes) =
+            verify_browser_response(&source, Some(200), headers, body).expect("valid response");
+        let resp = finalize_browser_response(
+            status,
+            "https://www.example.com/articles/perf".to_owned(),
+            headers_vec,
+            body_bytes,
+            FetchTier::Browser,
+            Vec::new(),
+            vec![rustscrapling_browser::PerformedAction {
+                kind: rustscrapling_browser::PerformedActionKind::Consent,
+                target: "#accept-cookies".to_owned(),
+            }],
+            None,
+            None,
+        )
+        .expect("fetch response");
+        total_bytes += black_box(resp.body.len());
+    }
+    let elapsed = t0.elapsed();
+
+    // Also time error-classification string helpers (10,000 calls).
+    let err_iters = 10_000usize;
+    let t1 = Instant::now();
+    let mut err_hits = 0usize;
+    for i in 0..err_iters {
+        let msg = if i.is_multiple_of(2) {
+            "CDP error -32000: Network error: Too many redirects (Cloudflare)"
+        } else {
+            "navigation timed out waiting for Page.loadEventFired"
+        };
+        if is_redirect_loop_error(black_box(msg)) {
+            err_hits += 1;
+        }
+        if infer_waf_vendor_from_message(black_box(msg)).is_some() {
+            err_hits += 1;
+        }
+    }
+    let err_elapsed = t1.elapsed();
+
+    eprintln!(
+        "=== browser_adapter 400KB response conversion ({iters}x): {:.3} ms ({:.3} us/iter, bytes={}) ===",
+        elapsed.as_secs_f64() * 1e3,
+        elapsed.as_secs_f64() * 1e6 / iters as f64,
+        total_bytes / iters
+    );
+    eprintln!(
+        "=== browser_adapter error classifiers ({err_iters}x): {:.3} ms (hits={err_hits}) ===",
+        err_elapsed.as_secs_f64() * 1e3
+    );
+    assert_eq!(total_bytes, iters * template_html.len());
+    assert_eq!(err_hits, err_iters);
+}

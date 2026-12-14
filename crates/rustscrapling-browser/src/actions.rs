@@ -796,6 +796,45 @@ fn js_error(details: &Value) -> String {
     first.strip_prefix("Error: ").unwrap_or(first).to_owned()
 }
 
+pub(crate) fn build_playwright_bootstrap(frame_seq: u64) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    use std::fmt::Write as _;
+    use std::sync::OnceLock;
+
+    const PREFIX_HEAD: &str =
+        "(() => { if (globalThis.__pw) return true; const module = { exports: {} };\n";
+    const PREFIX_MID: &str = "\n;const PlaywrightInjected = module.exports.InjectedScript(); globalThis.__pw = new PlaywrightInjected(globalThis, { isUnderTest: false, sdkLanguage: 'python', testIdAttributeName: 'data-testid', stableRafCount: 1, browserName: 'chromium', isUtilityWorld: true, customEngines: [], frameSeq: ";
+    const SUFFIX: &str = " }); return true; })()";
+
+    static BOOTSTRAP_PREFIX: OnceLock<String> = OnceLock::new();
+    let prefix = BOOTSTRAP_PREFIX.get_or_init(|| {
+        let mut s =
+            String::with_capacity(PREFIX_HEAD.len() + PLAYWRIGHT_INJECTED.len() + PREFIX_MID.len());
+        s.push_str(PREFIX_HEAD);
+        s.push_str(PLAYWRIGHT_INJECTED);
+        s.push_str(PREFIX_MID);
+        s
+    });
+
+    if frame_seq == 0 {
+        static BOOTSTRAP_ZERO: OnceLock<String> = OnceLock::new();
+        let cached = BOOTSTRAP_ZERO.get_or_init(|| {
+            let mut s = String::with_capacity(prefix.len() + 1 + SUFFIX.len());
+            s.push_str(prefix);
+            s.push('0');
+            s.push_str(SUFFIX);
+            s
+        });
+        return Cow::Borrowed(cached.as_str());
+    }
+
+    let mut out = String::with_capacity(prefix.len() + 20 + SUFFIX.len());
+    out.push_str(prefix);
+    let _ = write!(&mut out, "{frame_seq}");
+    out.push_str(SUFFIX);
+    Cow::Owned(out)
+}
+
 impl BrowserPage {
     async fn utility_world(&self) -> Result<i64, BrowserError> {
         let (loader, frame_seq) = {
@@ -832,13 +871,7 @@ impl BrowserPage {
         }
         // Instantiate Playwright's InjectedScript the same way its utility
         // world does, so selectors and ARIA snapshots match upstream exactly.
-        let playwright = format!(
-            "(() => {{ if (globalThis.__pw) return true; const module = {{ exports: {{}} }};\n{PLAYWRIGHT_INJECTED}\n;\
-             const PlaywrightInjected = module.exports.InjectedScript(); globalThis.__pw = new PlaywrightInjected(globalThis, {{ isUnderTest: false, \
-             sdkLanguage: 'python', testIdAttributeName: 'data-testid', stableRafCount: 1, \
-             browserName: 'chromium', isUtilityWorld: true, customEngines: [], frameSeq: {frame_seq} }}); \
-             return true; }})()"
-        );
+        let playwright = build_playwright_bootstrap(frame_seq);
         let installed = self
             .raw(
                 "Runtime.evaluate",

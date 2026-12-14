@@ -85,11 +85,21 @@ pub(crate) fn trace(message: std::fmt::Arguments<'_>) {
 /// Fast zero-allocation check for high-volume ignored CDP events before
 /// paying for a full JSON DOM parse. Handles compact and pretty-printed JSON.
 #[inline]
-fn is_unused_event_text(text: &str) -> bool {
-    let Some(pos) = text.find(r#""method""#) else {
+pub(crate) fn is_unused_event_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    // CDP command responses (including large 400KB+ DOM snapshots) always
+    // carry a top-level `"id"` first and never `"method"`. Reject them in O(1)
+    // before scanning the payload.
+    if let Some(after_brace) = trimmed.strip_prefix('{') {
+        let after_ws = after_brace.trim_start();
+        if after_ws.starts_with(r#""id""#) {
+            return false;
+        }
+    }
+    let Some(pos) = trimmed.find(r#""method""#) else {
         return false;
     };
-    let rest = &text[pos + r#""method""#.len()..];
+    let rest = &trimmed[pos + r#""method""#.len()..];
     let rest = rest.trim_start();
     let Some(rest) = rest.strip_prefix(':') else {
         return false;
