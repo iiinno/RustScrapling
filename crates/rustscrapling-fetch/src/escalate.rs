@@ -323,6 +323,9 @@ pub fn challenge_detected(headers: &[(String, String)], body: &[u8]) -> bool {
 }
 
 pub(crate) fn is_challenge(body: &[u8]) -> bool {
+    if crate::waf::is_rich_content_html(body) {
+        return false;
+    }
     let prefix = &body[..body.len().min(16384)];
     let page = String::from_utf8_lossy(prefix).to_ascii_lowercase();
     // `/cdn-cgi/challenge-platform/` and `cf-chl-` appear in ordinary pages of
@@ -333,6 +336,10 @@ pub(crate) fn is_challenge(body: &[u8]) -> bool {
         || (page.contains("<title>attention required") && page.contains("cloudflare"))
         || page.contains("checking your browser before accessing")
         || page.contains("_cf_chl_opt")
+        || (page.contains("cf-turnstile")
+            && (page.contains("just a moment")
+                || page.contains("verify you are human")
+                || page.contains("checking if the site connection is secure")))
         || [
             "ctype: 'non-interactive'",
             "ctype: 'managed'",

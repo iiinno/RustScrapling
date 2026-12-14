@@ -45,13 +45,14 @@ const MAX_CLEARANCES: usize = 1024;
 const REFUSED_REPLAY_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Canonical vendor priority order when extracting bundles from a cookie jar.
-const VENDOR_ORDER: [WafVendor; 6] = [
+const VENDOR_ORDER: [WafVendor; 7] = [
     WafVendor::Cloudflare,
     WafVendor::Akamai,
     WafVendor::DataDome,
     WafVendor::PerimeterX,
     WafVendor::AwsWaf,
     WafVendor::Incapsula,
+    WafVendor::Vercel,
 ];
 
 /// Map a cookie name to its WAF vendor if it is a recognized clearance cookie (#130).
@@ -64,6 +65,7 @@ pub fn clearance_cookie_vendor(name: &str) -> Option<WafVendor> {
         "_px3" | "_pxvid" | "_pxhd" => Some(WafVendor::PerimeterX),
         "aws-waf-token" => Some(WafVendor::AwsWaf),
         "reese84" => Some(WafVendor::Incapsula),
+        "_vc_rcs" => Some(WafVendor::Vercel),
         _ if lower.starts_with("incap_ses_") && lower.len() > "incap_ses_".len() => {
             Some(WafVendor::Incapsula)
         }

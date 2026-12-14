@@ -429,6 +429,16 @@ impl FingerprintProfile {
     pub fn navigator_languages(&self) -> Vec<String> {
         navigator_languages_from_accept_language(&self.accept_language)
     }
+
+    /// Validate that outgoing or observed HTTP headers are coherent with this
+    /// fingerprint profile's locale and optional mobile device class (#393).
+    pub fn validate_coherence(
+        &self,
+        headers: &[(String, String)],
+        expected_mobile: Option<bool>,
+    ) -> rustscrapling_http::HeaderCoherenceReport {
+        rustscrapling_http::validate_header_coherence(headers, Some(&self.locale), expected_mobile)
+    }
 }
 
 /// Derive a consistent `(timezone, locale, Accept-Language, egress_country)` from OS settings.

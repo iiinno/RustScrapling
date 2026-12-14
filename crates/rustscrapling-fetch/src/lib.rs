@@ -164,7 +164,8 @@ pub use transport_profile::{
 };
 pub use vault::{LocalVault, VaultAuditRecord, VaultConfig};
 pub use waf::{
-    classify_waf, classify_waf_mid_response, classify_waf_with_url, WafStrategy, WafVendor,
+    classify_waf, classify_waf_detailed, classify_waf_mid_response, classify_waf_with_url,
+    WafClassification, WafConfidence, WafStrategy, WafVendor,
 };
 pub use warmup::{
     TrustWarmupHop, TrustWarmupMetadata, TRUST_WARMUP_MAX_DELAY_MS, TRUST_WARMUP_MAX_HOPS,

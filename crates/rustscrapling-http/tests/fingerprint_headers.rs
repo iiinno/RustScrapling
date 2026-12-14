@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustscrapling_http::fetcher::{Fetcher, RequestArgs};
-use rustscrapling_http::{HttpClient, HttpOptions};
+use rustscrapling_http::{validate_header_coherence, HttpClient, HttpOptions, HttpRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -120,4 +120,69 @@ async fn disabling_stealthy_headers_removes_the_browser_set() {
     assert!(!sent.contains_key("accept-language"));
     assert!(!sent.contains_key("sec-ch-ua"));
     assert!(!sent.contains_key("referer"));
+}
+
+#[tokio::test]
+async fn builtin_impersonation_profiles_emit_coherent_headers_on_the_wire() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let base = recording_server(requests.clone()).await;
+
+    for profile in ["chrome", "edge", "firefox", "safari"] {
+        let client = HttpClient::new(HttpOptions {
+            direct: true,
+            retries: 0,
+            timeout: Duration::from_secs(5),
+            impersonate: Some(profile.to_owned()),
+            ..HttpOptions::default()
+        })
+        .unwrap();
+        let before = requests.lock().unwrap().len();
+        client.get(&base).await.unwrap();
+        let sent = headers(&requests.lock().unwrap()[before]);
+        let pairs: Vec<(String, String)> = sent.into_iter().collect();
+        let report = validate_header_coherence(&pairs, Some("en-US"), Some(false));
+        assert!(
+            report.ok,
+            "impersonation profile '{profile}' emitted incoherent headers: {:?} (headers: {pairs:?})",
+            report.issues
+        );
+    }
+}
+
+#[tokio::test]
+async fn mobile_and_locale_overrides_remain_coherent_on_the_wire() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let base = recording_server(requests.clone()).await;
+
+    let client = HttpClient::new(HttpOptions {
+        direct: true,
+        retries: 0,
+        timeout: Duration::from_secs(5),
+        impersonate: Some("chrome_149".to_owned()),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+
+    let req = HttpRequest::get(&base)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
+        )
+        .header(
+            "Sec-CH-UA",
+            "\"Chromium\";v=\"149\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"149\"",
+        )
+        .header("Sec-CH-UA-Platform", "\"Android\"")
+        .header("Sec-CH-UA-Mobile", "?1")
+        .header("Accept-Language", "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7");
+
+    client.request(req).await.unwrap();
+    let sent = headers(&requests.lock().unwrap()[0]);
+    let pairs: Vec<(String, String)> = sent.into_iter().collect();
+    let report = validate_header_coherence(&pairs, Some("ja-JP"), Some(true));
+    assert!(
+        report.ok,
+        "mobile/ja-JP override had incoherent headers: {:?} (headers: {pairs:?})",
+        report.issues
+    );
 }

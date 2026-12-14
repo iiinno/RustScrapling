@@ -19,6 +19,7 @@ use wreq::tls::AlpnProtocol;
 use wreq::{Client, IntoEmulation, Method, Proxy};
 use wreq_util::{Emulation, Profile};
 
+mod coherence;
 mod decode;
 mod doh;
 mod error;
@@ -31,6 +32,10 @@ mod trust;
 pub mod fetcher;
 pub mod proxy_rotation;
 
+pub use coherence::{
+    infer_ua_mobile, infer_ua_platform, parse_ua_token_major, validate_header_coherence,
+    validate_request_coherence, HeaderCoherenceIssue, HeaderCoherenceReport,
+};
 pub(crate) use decode::header_value_to_string;
 pub use decode::{
     charset_from_headers, decode_body, decode_body_cow, decode_body_owned, decode_with_label,

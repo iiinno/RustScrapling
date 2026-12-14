@@ -25,6 +25,7 @@ pub const BUILTIN_PRESET_NAMES: &[&str] = &[
     "chrome_win_en",
     "chrome_mac_ja",
     "chrome_linux_en",
+    "chrome_android_en",
     "firefox_linux_en",
     "safari_mac_en",
     "edge_win_en",
@@ -123,6 +124,7 @@ pub enum OsFamily {
     Windows,
     MacOs,
     Linux,
+    Android,
 }
 
 impl OsFamily {
@@ -131,7 +133,13 @@ impl OsFamily {
             Self::Windows => "windows",
             Self::MacOs => "macos",
             Self::Linux => "linux",
+            Self::Android => "android",
         }
+    }
+
+    /// Whether this OS family represents a mobile platform.
+    pub const fn is_mobile(self) -> bool {
+        matches!(self, Self::Android)
     }
 
     /// Canonical `Sec-CH-UA-Platform` value (quoted as sent on the wire).
@@ -140,15 +148,17 @@ impl OsFamily {
             Self::Windows => "\"Windows\"",
             Self::MacOs => "\"macOS\"",
             Self::Linux => "\"Linux\"",
+            Self::Android => "\"Android\"",
         }
     }
 
-    /// Expected `navigator.platform` values for desktop browsers on this OS.
+    /// Expected `navigator.platform` values for browsers on this OS.
     pub fn valid_navigator_platforms(self) -> &'static [&'static str] {
         match self {
             Self::Windows => &["Win32", "Win64"],
             Self::MacOs => &["MacIntel"],
             Self::Linux => &["Linux x86_64", "Linux aarch64", "Linux i686"],
+            Self::Android => &["Linux armv8l", "Linux armv81", "Linux aarch64"],
         }
     }
 }
@@ -314,6 +324,7 @@ impl Persona {
             "chrome_win_en" | "chrome_us" | "chrome" => Ok(Self::chrome_win_en()),
             "chrome_mac_ja" | "chrome_jp" => Ok(Self::chrome_mac_ja()),
             "chrome_linux_en" => Ok(Self::chrome_linux_en()),
+            "chrome_android_en" | "chrome_android" | "android" => Ok(Self::chrome_android_en()),
             "firefox_linux_en" | "firefox" => Ok(Self::firefox_linux_en()),
             "safari_mac_en" | "safari" => Ok(Self::safari_mac_en()),
             "edge_win_en" | "edge" => Ok(Self::edge_win_en()),
@@ -405,6 +416,54 @@ impl Persona {
             accept_language: self.accept_language.clone(),
             egress_country,
         }
+    }
+
+    /// Whether this persona represents a mobile device (by OS family or UA token).
+    pub fn is_mobile(&self) -> bool {
+        self.os_family.is_mobile() || rustscrapling_http::infer_ua_mobile(&self.user_agent)
+    }
+
+    /// Validate end-to-end transport, persona, and HTTP header coherence (#393).
+    ///
+    /// Runs [`Self::audit`] and verifies that the persona's constructed HTTP
+    /// headers (`User-Agent`, `Sec-CH-UA*`, `Accept-Language`) pass
+    /// `rustscrapling_http::validate_header_coherence`.
+    pub fn validate_coherence(&self) -> PersonaAuditReport {
+        self.audit()
+    }
+
+    /// Return the validated, canonically ordered HTTP identity headers for this
+    /// persona (`User-Agent`, `Accept-Language`, and Chromium `Sec-CH-UA*` hints).
+    ///
+    /// Returns `Err(report)` when [`Self::validate_coherence`] detects any
+    /// error-level contradiction across transport, persona, or header layers (#393).
+    pub fn coherent_headers(&self) -> Result<Vec<(String, String)>, PersonaAuditReport> {
+        let report = self.validate_coherence();
+        if !report.ok {
+            return Err(report);
+        }
+        let mut pairs = Vec::with_capacity(5);
+        pairs.push(("User-Agent".to_owned(), self.user_agent.clone()));
+        pairs.push(("Accept-Language".to_owned(), self.accept_language.clone()));
+        if let Some(hints) = &self.client_hints {
+            pairs.push(("Sec-CH-UA".to_owned(), hints.sec_ch_ua.clone()));
+            pairs.push((
+                "Sec-CH-UA-Mobile".to_owned(),
+                hints.sec_ch_ua_mobile.clone(),
+            ));
+            pairs.push((
+                "Sec-CH-UA-Platform".to_owned(),
+                hints.sec_ch_ua_platform.clone(),
+            ));
+        }
+        pairs.sort_by_key(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            self.header_order
+                .iter()
+                .position(|h| h.eq_ignore_ascii_case(&lower))
+                .unwrap_or(usize::MAX)
+        });
+        Ok(pairs)
     }
 
     /// Apply this persona's HTTP-layer headers (`User-Agent`, `Accept-Language`,
@@ -540,6 +599,9 @@ impl Persona {
             });
         }
 
+        // 9. Cross-layer HTTP header coherence (UA <-> Sec-CH-UA* <-> Accept-Language)
+        self.check_http_header_coherence(&mut issues);
+
         self.build_report(issues)
     }
 
@@ -654,6 +716,26 @@ impl Persona {
             }
         }
 
+        // Cross-check observed headers for internal coherence (UA <-> Sec-CH-UA* <-> Accept-Language).
+        let coherence = rustscrapling_http::validate_header_coherence(
+            observed,
+            Some(&self.locale),
+            Some(self.is_mobile()),
+        );
+        for finding in coherence.issues {
+            let code = format!("observed_{}", finding.code);
+            if !issues.iter().any(|existing| existing.code == code) {
+                issues.push(PersonaIssue {
+                    code,
+                    severity: PersonaSeverity::Error,
+                    layer_a: "observed.headers".into(),
+                    layer_b: "persona".into(),
+                    message: finding.message,
+                    hint: "Keep observed User-Agent, Sec-CH-UA*, and Accept-Language coherent with the active persona".into(),
+                });
+            }
+        }
+
         self.build_report(issues)
     }
 
@@ -697,6 +779,7 @@ impl Persona {
             OsFamily::Windows => ua.contains("Windows NT"),
             OsFamily::MacOs => ua.contains("Macintosh") || ua.contains("Mac OS X"),
             OsFamily::Linux => ua.contains("Linux") && !ua.contains("Android"),
+            OsFamily::Android => ua.contains("Android"),
         };
         if !ok {
             issues.push(PersonaIssue {
@@ -817,7 +900,70 @@ impl Persona {
             });
         }
 
-        let is_mobile = hints.sec_ch_ua_mobile.trim() == "?1";
+        let mobile_trimmed = hints.sec_ch_ua_mobile.trim();
+        let is_mobile = match mobile_trimmed {
+            "?1" => true,
+            "?0" => false,
+            _ => {
+                issues.push(PersonaIssue {
+                    code: "client_hints_mobile_invalid".into(),
+                    severity: PersonaSeverity::Error,
+                    layer_a: "client_hints.sec_ch_ua_mobile".into(),
+                    layer_b: "user_agent".into(),
+                    message: format!(
+                        "Sec-CH-UA-Mobile must be '?0' or '?1', got '{}'",
+                        hints.sec_ch_ua_mobile
+                    ),
+                    hint: "Set sec_ch_ua_mobile to '?0' (desktop) or '?1' (mobile)".into(),
+                });
+                false
+            }
+        };
+
+        let ua_mobile = rustscrapling_http::infer_ua_mobile(&self.user_agent);
+        if (mobile_trimmed == "?0" || mobile_trimmed == "?1") && is_mobile != ua_mobile {
+            issues.push(PersonaIssue {
+                code: "client_hints_mobile_ua_mismatch".into(),
+                severity: PersonaSeverity::Error,
+                layer_a: "client_hints.sec_ch_ua_mobile".into(),
+                layer_b: "user_agent".into(),
+                message: format!(
+                    "Sec-CH-UA-Mobile ('{}') contradicts {} User-Agent",
+                    hints.sec_ch_ua_mobile,
+                    if ua_mobile { "mobile" } else { "desktop" }
+                ),
+                hint: "Align sec_ch_ua_mobile with mobile/desktop User-Agent tokens".into(),
+            });
+        }
+
+        if mobile_trimmed == "?1" && self.viewport.width >= 1200 {
+            issues.push(PersonaIssue {
+                code: "client_hints_mobile_viewport_mismatch".into(),
+                severity: PersonaSeverity::Error,
+                layer_a: "client_hints.sec_ch_ua_mobile".into(),
+                layer_b: "viewport".into(),
+                message: format!(
+                    "mobile Sec-CH-UA-Mobile ('?1') paired with desktop viewport {}x{}",
+                    self.viewport.width, self.viewport.height
+                ),
+                hint: "Use a mobile viewport width (< 1200px, e.g. 412x915) for mobile personas"
+                    .into(),
+            });
+        } else if mobile_trimmed == "?0" && self.viewport.width < 600 {
+            issues.push(PersonaIssue {
+                code: "client_hints_mobile_viewport_mismatch".into(),
+                severity: PersonaSeverity::Error,
+                layer_a: "client_hints.sec_ch_ua_mobile".into(),
+                layer_b: "viewport".into(),
+                message: format!(
+                    "desktop Sec-CH-UA-Mobile ('?0') paired with mobile viewport {}x{}",
+                    self.viewport.width, self.viewport.height
+                ),
+                hint: "Use a desktop viewport width (>= 600px) or set sec_ch_ua_mobile to '?1'"
+                    .into(),
+            });
+        }
+
         if !is_mobile && self.hardware.max_touch_points > 5 {
             issues.push(PersonaIssue {
                 code: "mobile_touch_mismatch".into(),
@@ -830,6 +976,79 @@ impl Persona {
                 ),
                 hint: "Use max_touch_points 0 for desktop personas".into(),
             });
+        } else if is_mobile && self.hardware.max_touch_points == 0 {
+            issues.push(PersonaIssue {
+                code: "mobile_touch_mismatch".into(),
+                severity: PersonaSeverity::Warning,
+                layer_a: "client_hints.sec_ch_ua_mobile".into(),
+                layer_b: "hardware.max_touch_points".into(),
+                message: "mobile Sec-CH-UA-Mobile ('?1') paired with max_touch_points 0".into(),
+                hint: "Use max_touch_points >= 1 (e.g. 5) for mobile personas".into(),
+            });
+        }
+    }
+
+    fn check_http_header_coherence(&self, issues: &mut Vec<PersonaIssue>) {
+        let mut pairs = vec![
+            ("User-Agent".to_owned(), self.user_agent.clone()),
+            ("Accept-Language".to_owned(), self.accept_language.clone()),
+        ];
+        if let Some(hints) = &self.client_hints {
+            pairs.push(("Sec-CH-UA".to_owned(), hints.sec_ch_ua.clone()));
+            pairs.push((
+                "Sec-CH-UA-Mobile".to_owned(),
+                hints.sec_ch_ua_mobile.clone(),
+            ));
+            pairs.push((
+                "Sec-CH-UA-Platform".to_owned(),
+                hints.sec_ch_ua_platform.clone(),
+            ));
+        }
+        let expected_mobile = self.os_family.is_mobile();
+        let report = rustscrapling_http::validate_header_coherence(
+            &pairs,
+            Some(&self.locale),
+            Some(expected_mobile),
+        );
+        for finding in report.issues {
+            // Avoid duplicating issues already emitted by dedicated persona checks.
+            let already_covered = match finding.code.as_str() {
+                "sec_ch_ua_on_non_chromium" => {
+                    issues.iter().any(|i| i.code == "client_hints_forbidden")
+                }
+                "sec_ch_ua_version_mismatch" | "sec_ch_ua_edge_version_mismatch" => issues
+                    .iter()
+                    .any(|i| i.code == "client_hints_version_mismatch"),
+                "sec_ch_ua_platform_mismatch" => issues
+                    .iter()
+                    .any(|i| i.code == "client_hints_platform_mismatch"),
+                "sec_ch_ua_mobile_invalid" => issues
+                    .iter()
+                    .any(|i| i.code == "client_hints_mobile_invalid"),
+                "sec_ch_ua_mobile_ua_mismatch" => issues
+                    .iter()
+                    .any(|i| i.code == "client_hints_mobile_ua_mismatch"),
+                "sec_ch_ua_mobile_viewport_mismatch" => issues
+                    .iter()
+                    .any(|i| i.code == "client_hints_mobile_viewport_mismatch"),
+                "accept_language_locale_mismatch" => issues
+                    .iter()
+                    .any(|i| i.code == "accept_language_locale_mismatch"),
+                "accept_language_region_mismatch" => issues
+                    .iter()
+                    .any(|i| i.code == "accept_language_region_mismatch"),
+                _ => false,
+            };
+            if !already_covered {
+                issues.push(PersonaIssue {
+                    code: finding.code,
+                    severity: PersonaSeverity::Error,
+                    layer_a: "http_headers".into(),
+                    layer_b: "persona".into(),
+                    message: finding.message,
+                    hint: "Align User-Agent, Sec-CH-UA*, and Accept-Language with persona OS, browser version, mobile class, and locale".into(),
+                });
+            }
         }
     }
 
@@ -854,6 +1073,26 @@ impl Persona {
                     accept_language_for_locale(&normalized_locale)
                 ),
             });
+        } else if let (Some(loc_cc), Some(al_cc)) = (
+            locale_region(&normalized_locale),
+            nav_langs.first().and_then(|s| locale_region(s)),
+        ) {
+            if !loc_cc.eq_ignore_ascii_case(al_cc) {
+                issues.push(PersonaIssue {
+                    code: "accept_language_region_mismatch".into(),
+                    severity: PersonaSeverity::Error,
+                    layer_a: "locale".into(),
+                    layer_b: "accept_language".into(),
+                    message: format!(
+                        "Accept-Language '{}' primary region '{}' contradicts locale '{}' (region '{}')",
+                        self.accept_language, al_cc, self.locale, loc_cc
+                    ),
+                    hint: format!(
+                        "Set accept_language to '{}'",
+                        accept_language_for_locale(&normalized_locale)
+                    ),
+                });
+            }
         }
 
         if let (Some(tz_cc), Some(loc_cc)) = (
@@ -1101,6 +1340,45 @@ impl Persona {
                 hardware_concurrency: 8,
                 device_memory_gb: Some(8),
                 max_touch_points: 0,
+            },
+        }
+    }
+
+    fn chrome_android_en() -> Self {
+        Self {
+            id: "chrome_android_en".into(),
+            browser_family: BrowserFamily::Chrome,
+            browser_version: "149.0.0.0".into(),
+            os_family: OsFamily::Android,
+            os_version: "14.0".into(),
+            user_agent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36".into(),
+            client_hints: Some(ClientHints {
+                sec_ch_ua: "\"Chromium\";v=\"149\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"149\"".into(),
+                sec_ch_ua_mobile: "?1".into(),
+                sec_ch_ua_platform: "\"Android\"".into(),
+                sec_ch_ua_platform_version: Some("\"14.0.0\"".into()),
+            }),
+            locale: "en-US".into(),
+            accept_language: "en-US,en;q=0.9".into(),
+            timezone: "America/New_York".into(),
+            tls_profile: "chrome_149".into(),
+            http2_profile: "chromium_h2".into(),
+            header_order: BrowserFamily::Chrome.canonical_header_order(),
+            viewport: Viewport {
+                width: 412,
+                height: 915,
+                device_scale_factor: 2.625,
+            },
+            fonts: vec![
+                "Roboto".into(),
+                "Noto Sans".into(),
+                "Droid Sans".into(),
+            ],
+            hardware: HardwareSignals {
+                platform: "Linux armv8l".into(),
+                hardware_concurrency: 8,
+                device_memory_gb: Some(8),
+                max_touch_points: 5,
             },
         }
     }
@@ -1507,5 +1785,100 @@ mod tests {
         assert!(diffs.iter().any(|d| d.signal == "os_family"));
         assert!(diffs.iter().any(|d| d.signal == "timezone"));
         assert!(diffs.iter().any(|d| d.signal == "locale"));
+    }
+
+    #[test]
+    fn coherent_headers_and_validate_coherence_pass_across_all_desktop_and_mobile_presets() {
+        for &name in Persona::preset_names() {
+            let persona = Persona::preset(name).expect("builtin preset");
+            let report = persona.validate_coherence();
+            assert!(
+                report.ok && report.consistent,
+                "preset '{name}' failed coherence: {:?}",
+                report.issues
+            );
+            let headers = persona
+                .coherent_headers()
+                .unwrap_or_else(|r| panic!("preset '{name}' coherent_headers failed: {r:?}"));
+            let fp = persona.to_fingerprint_profile();
+            let fp_report = fp.validate_coherence(&headers, Some(persona.is_mobile()));
+            assert!(
+                fp_report.ok,
+                "preset '{name}' headers failed FingerprintProfile coherence: {:?}",
+                fp_report.issues
+            );
+            let observed_report = persona.audit_observed_headers(&headers);
+            assert!(
+                observed_report.ok && observed_report.consistent,
+                "preset '{name}' observed audit failed: {:?}",
+                observed_report.issues
+            );
+        }
+
+        // Verify mobile Android preset specifically.
+        let android = Persona::preset("chrome_android_en").unwrap();
+        assert!(android.is_mobile());
+        let headers = android.coherent_headers().unwrap();
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "Sec-CH-UA-Platform" && v == "\"Android\""));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "Sec-CH-UA-Mobile" && v == "?1"));
+    }
+
+    #[test]
+    fn validate_coherence_catches_version_platform_mobile_viewport_and_region_drift() {
+        // 1. Mobile Sec-CH-UA-Mobile with desktop UA & desktop viewport
+        let mut p = Persona::preset("chrome_win_en").unwrap();
+        p.client_hints.as_mut().unwrap().sec_ch_ua_mobile = "?1".into();
+        let r = p.validate_coherence();
+        assert!(!r.ok);
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "client_hints_mobile_ua_mismatch"));
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "client_hints_mobile_viewport_mismatch"));
+        assert!(p.coherent_headers().is_err());
+
+        // 2. Desktop Sec-CH-UA-Mobile on mobile Android preset + wrong platform + stale Sec-CH-UA version
+        let mut mobile = Persona::preset("chrome_android_en").unwrap();
+        mobile.client_hints.as_mut().unwrap().sec_ch_ua =
+            "\"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\"".into();
+        mobile.client_hints.as_mut().unwrap().sec_ch_ua_platform = "\"Linux\"".into();
+        mobile.client_hints.as_mut().unwrap().sec_ch_ua_mobile = "?0".into();
+        let r = mobile.validate_coherence();
+        assert!(!r.ok);
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "client_hints_version_mismatch"));
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "client_hints_platform_mismatch"));
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "client_hints_mobile_ua_mismatch"));
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "client_hints_mobile_viewport_mismatch"));
+
+        // 3. Conflicting default Accept-Language region (en-US when locale is en-GB)
+        let mut uk = Persona::preset("chrome_win_en").unwrap();
+        uk.locale = "en-GB".into();
+        uk.timezone = "Europe/London".into();
+        // accept_language is still "en-US,en;q=0.9"
+        let r = uk.validate_coherence();
+        assert!(!r.ok);
+        assert!(r
+            .issues
+            .iter()
+            .any(|i| i.code == "accept_language_region_mismatch"));
     }
 }
