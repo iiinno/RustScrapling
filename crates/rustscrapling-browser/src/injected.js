@@ -728,14 +728,275 @@
     return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
   }
 
-  globalThis.__rsx = {
-    armProbe, readProbe: () => disarmProbe(), nextFrame,
-    snapshot, strictError, pageRect,
-    stableRect, outerHTML: (element) => element.outerHTML,
-    query, preview, isVisible, check, hitTarget, retarget, fillPrepare, focus, checkedState, selectOptions,
-    ariaRole, accessibleName, isHiddenForAria, ariaChecked, isDisabled, normalize, composedElements,
-    rememberRef, refs, resetRefs: () => { refs.clear(); refGeneration = 0; },
-    elementText: (element) => elementText(new Map(), element),
-  };
+  // --------------------------------------------------------- zero-leak stealth
+  // Hardens main/isolated realm descriptors without leaking enumerable keys or
+  // global symbols onto `window`, `navigator`, or `Function.prototype`.
+  function applyStealthHardening(win) {
+    const g = win || globalThis;
+    const FnProto = g.Function && g.Function.prototype;
+    if (!FnProto || typeof FnProto.toString !== 'function') return false;
+
+    const nativeToString = FnProto.toString;
+    const maskedFns = new WeakMap();
+    const maskAsNative = (fn, name) => {
+      if (typeof fn !== 'function') return fn;
+      try {
+        Object.defineProperty(fn, 'name', { value: name, configurable: true });
+      } catch (_) { /* keep existing name */ }
+      maskedFns.set(fn, `function ${name}() { [native code] }`);
+      return fn;
+    };
+
+    const toStringProxy = new Proxy(nativeToString, {
+      apply(target, thisArg, argList) {
+        if (maskedFns.has(thisArg)) return maskedFns.get(thisArg);
+        return Reflect.apply(target, thisArg, argList);
+      },
+    });
+    maskedFns.set(toStringProxy, 'function toString() { [native code] }');
+    try {
+      Object.defineProperty(FnProto, 'toString', {
+        value: toStringProxy,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_) { /* non-configurable in frozen realms */ }
+
+    // 1. Prototype-clean navigator.webdriver (never an own property on navigator)
+    const nav = g.navigator;
+    if (nav) {
+      const navProto = Object.getPrototypeOf(nav);
+      if (Object.prototype.hasOwnProperty.call(nav, 'webdriver')) {
+        try { delete nav.webdriver; } catch (_) { /* ignore */ }
+      }
+      if (nav.webdriver === true && navProto) {
+        const webdriverGetter = maskAsNative(function webdriver() { return false; }, 'get webdriver');
+        try {
+          Object.defineProperty(navProto, 'webdriver', {
+            get: webdriverGetter,
+            set: undefined,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch (_) { /* non-configurable */ }
+      }
+    }
+
+    // 2. Permissions.prototype.query consistency with Notification.permission
+    const PermProto = g.Permissions && g.Permissions.prototype;
+    if (PermProto && typeof PermProto.query === 'function') {
+      const origQuery = PermProto.query;
+      const queryProxy = new Proxy(origQuery, {
+        apply(target, thisArg, argList) {
+          const desc = argList && argList[0];
+          const res = Reflect.apply(target, thisArg, argList);
+          if (desc && desc.name === 'notifications' && res && typeof res.then === 'function') {
+            return res.then((status) => {
+              const notifPerm = g.Notification ? g.Notification.permission : 'default';
+              if (status && status.state === 'denied' && notifPerm === 'default') {
+                return Object.create(Object.getPrototypeOf(status) || Object.prototype, {
+                  state: { value: 'prompt', enumerable: true, configurable: true },
+                  name: { value: 'notifications', enumerable: true, configurable: true },
+                  onchange: { value: null, writable: true, enumerable: true, configurable: true },
+                });
+              }
+              return status;
+            });
+          }
+          return res;
+        },
+      });
+      maskedFns.set(queryProxy, 'function query() { [native code] }');
+      try {
+        Object.defineProperty(PermProto, 'query', {
+          value: queryProxy,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch (_) { /* ignore */ }
+    }
+
+    // 3. window.chrome shape (app, runtime, csi, loadTimes)
+    if (!g.chrome || typeof g.chrome !== 'object') {
+      try {
+        Object.defineProperty(g, 'chrome', {
+          value: {},
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch (_) { /* ignore */ }
+    }
+    const chromeObj = g.chrome;
+    if (chromeObj && typeof chromeObj === 'object') {
+      if (!chromeObj.app) {
+        chromeObj.app = {
+          isInstalled: false,
+          InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+          RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+          getDetails: maskAsNative(function getDetails() { return null; }, 'getDetails'),
+          getIsInstalled: maskAsNative(function getIsInstalled() { return false; }, 'getIsInstalled'),
+          runningState: maskAsNative(function runningState() { return 'cannot_run'; }, 'runningState'),
+        };
+      }
+      if (!chromeObj.runtime) {
+        chromeObj.runtime = {
+          OnInstalledReason: {
+            CHROME_UPDATE: 'chrome_update',
+            INSTALL: 'install',
+            SHARED_MODULE_UPDATE: 'shared_module_update',
+            UPDATE: 'update',
+          },
+          OnRestartRequiredReason: {
+            APP_UPDATE: 'app_update',
+            OS_UPDATE: 'os_update',
+            PERIODIC: 'periodic',
+          },
+          PlatformArch: {
+            ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64',
+          },
+          PlatformNaclArch: {
+            ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64',
+          },
+          PlatformOs: {
+            ANDROID: 'android', CROS: 'cros', FUCHSIA: 'fuchsia', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win',
+          },
+          RequestUpdateCheckStatus: {
+            NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available',
+          },
+          id: undefined,
+          connect: maskAsNative(function connect() {
+            throw new TypeError('Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): chrome.runtime.connect() called from a webpage must specify an Extension ID (string) for its first argument.');
+          }, 'connect'),
+          sendMessage: maskAsNative(function sendMessage() {
+            throw new TypeError('Error in invocation of runtime.sendMessage(optional string extensionId, any message, optional object options, optional function callback): chrome.runtime.sendMessage() called from a webpage must specify an Extension ID (string) for its first argument.');
+          }, 'sendMessage'),
+        };
+      }
+      const perf = g.performance;
+      const originMs = perf && typeof perf.timeOrigin === 'number' ? perf.timeOrigin : Date.now();
+      const nowMs = () => (perf && typeof perf.now === 'function' ? perf.now() : 0);
+      if (typeof chromeObj.csi !== 'function') {
+        chromeObj.csi = maskAsNative(function csi() {
+          const elapsed = nowMs();
+          return {
+            onloadT: Math.round(originMs + elapsed),
+            pageT: Number(elapsed.toFixed(3)),
+            startE: Math.round(originMs),
+            tran: 15,
+          };
+        }, 'csi');
+      }
+      if (typeof chromeObj.loadTimes !== 'function') {
+        chromeObj.loadTimes = maskAsNative(function loadTimes() {
+          const baseSec = originMs / 1000;
+          const elapsedSec = nowMs() / 1000;
+          return {
+            commitLoadTime: baseSec + elapsedSec * 0.4,
+            connectionInfo: 'h2',
+            finishDocumentLoadTime: baseSec + elapsedSec * 0.8,
+            finishLoadTime: baseSec + elapsedSec,
+            firstPaintAfterLoadTime: 0,
+            firstPaintTime: baseSec + elapsedSec * 0.5,
+            navigationType: 'Other',
+            npnNegotiatedProtocol: 'h2',
+            requestTime: baseSec,
+            startLoadTime: baseSec,
+            wasAlternateProtocolAvailable: false,
+            wasFetchedViaSpdy: true,
+            wasNpnNegotiated: true,
+          };
+        }, 'loadTimes');
+      }
+    }
+
+    // 4. WebGL software-renderer masking aligned with navigator.platform
+    const platformStr = String((nav && nav.platform) || '');
+    const webglProfile = platformStr.includes('Mac')
+      ? { vendor: 'Google Inc. (Apple)', renderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)' }
+      : platformStr.includes('Linux')
+        ? { vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)' }
+        : { vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)' };
+
+    for (const ctorName of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
+      const proto = g[ctorName] && g[ctorName].prototype;
+      if (!proto || typeof proto.getParameter !== 'function') continue;
+      const origGetParam = proto.getParameter;
+      const paramProxy = new Proxy(origGetParam, {
+        apply(target, thisArg, argList) {
+          const val = Reflect.apply(target, thisArg, argList);
+          const param = argList && argList[0];
+          if (param === 0x9245 && typeof val === 'string' && /Google|SwiftShader|Mesa\/X\.org|llvmpipe/i.test(val)) {
+            return webglProfile.vendor;
+          }
+          if (param === 0x9246 && typeof val === 'string' && /SwiftShader|llvmpipe|Subzero/i.test(val)) {
+            return webglProfile.renderer;
+          }
+          return val;
+        },
+      });
+      maskedFns.set(paramProxy, 'function getParameter() { [native code] }');
+      try {
+        Object.defineProperty(proto, 'getParameter', {
+          value: paramProxy,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch (_) { /* ignore */ }
+    }
+    return true;
+  }
+
+  function auditStealth(win) {
+    const g = win || globalThis;
+    const nav = g.navigator;
+    const webdriverOwn = !!(nav && Object.prototype.hasOwnProperty.call(nav, 'webdriver'));
+    const toStrDesc = g.Function && g.Function.prototype
+      ? Object.getOwnPropertyDescriptor(g.Function.prototype, 'toString')
+      : null;
+    const rectConsistent = (() => {
+      try {
+        const el = g.document && (g.document.body || g.document.documentElement);
+        if (!el || typeof el.getBoundingClientRect !== 'function') return true;
+        const r = el.getBoundingClientRect();
+        const rects = typeof el.getClientRects === 'function' ? el.getClientRects() : null;
+        const geomOk = Math.abs(r.right - (r.left + r.width)) < 1e-3
+          && Math.abs(r.bottom - (r.top + r.height)) < 1e-3;
+        if (!rects || rects.length !== 1) return geomOk;
+        const c = rects[0];
+        return geomOk && Math.abs(c.left - r.left) < 1e-3 && Math.abs(c.top - r.top) < 1e-3
+          && Math.abs(c.width - r.width) < 1e-3 && Math.abs(c.height - r.height) < 1e-3;
+      } catch (_) {
+        return true;
+      }
+    })();
+    return {
+      webdriver: nav ? nav.webdriver : undefined,
+      webdriverOwn,
+      toStringNative: g.Function ? g.Function.prototype.toString.toString() === 'function toString() { [native code] }' : false,
+      toStringEnumerable: !!(toStrDesc && toStrDesc.enumerable),
+      hasChrome: !!(g.chrome && g.chrome.runtime && g.chrome.app && typeof g.chrome.csi === 'function' && typeof g.chrome.loadTimes === 'function'),
+      rectConsistent,
+    };
+  }
+
+  Object.defineProperty(globalThis, '__rsx', {
+    value: {
+      armProbe, readProbe: () => disarmProbe(), nextFrame,
+      snapshot, strictError, pageRect,
+      stableRect, outerHTML: (element) => element.outerHTML,
+      query, preview, isVisible, check, hitTarget, retarget, fillPrepare, focus, checkedState, selectOptions,
+      ariaRole, accessibleName, isHiddenForAria, ariaChecked, isDisabled, normalize, composedElements,
+      rememberRef, refs, resetRefs: () => { refs.clear(); refGeneration = 0; },
+      elementText: (element) => elementText(new Map(), element),
+      applyStealthHardening, auditStealth,
+    },
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
   return true;
 })()
