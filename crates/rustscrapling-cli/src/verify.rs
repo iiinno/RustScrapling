@@ -11,6 +11,7 @@
 //!   concurrently, and emits a structured Markdown or JSON comparison report.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -121,16 +122,47 @@ fn is_japanese_char(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn starts_with_ascii_ignore_case(haystack: &str, prefix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix_lower.as_bytes();
+    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Detect whether to use Japanese or English expansion templates.
 /// An explicit `--language` hint (`ja*` / `en*`) takes precedence; otherwise
 /// Japanese script characters in `text` trigger Japanese templates.
 pub fn detect_query_language(text: &str, language_hint: Option<&str>) -> QueryLanguage {
     if let Some(lang) = language_hint {
-        let low = lang.trim().to_ascii_lowercase();
-        if low.starts_with("ja") {
+        let trimmed = lang.trim();
+        if starts_with_ascii_ignore_case(trimmed, "ja") {
             return QueryLanguage::Japanese;
         }
-        if low.starts_with("en") {
+        if starts_with_ascii_ignore_case(trimmed, "en") {
             return QueryLanguage::English;
         }
     }
@@ -142,20 +174,33 @@ pub fn detect_query_language(text: &str, language_hint: Option<&str>) -> QueryLa
 }
 
 fn normalize_query_ws(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Append expansion keywords that are not already present in `base` (case-insensitive).
 fn append_unique_terms(base: &str, terms: &[&str]) -> String {
-    let base_low = base.to_lowercase();
-    let mut parts = vec![base.to_string()];
+    let extra: usize = terms.iter().map(|t| t.len() + 1).sum();
+    let mut out = String::with_capacity(base.len() + extra);
+    out.push_str(base);
     for &term in terms {
-        let term_low = term.to_lowercase();
-        if !base_low.contains(&term_low) {
-            parts.push(term.to_string());
+        let already_present = if term.is_ascii() {
+            contains_ascii_ignore_case(base, term)
+        } else {
+            base.contains(term)
+        };
+        if !already_present {
+            out.push(' ');
+            out.push_str(term);
         }
     }
-    parts.join(" ")
+    out
 }
 
 /// Deterministically expand a base research query into 5 complementary angles
@@ -265,9 +310,25 @@ pub(crate) struct SearchConfig {
     pub timeout: u64,
 }
 
+fn make_provider_http_client(cfg: &SearchConfig) -> Result<Option<HttpClient>, String> {
+    if cfg.provider_url.is_none() {
+        return Ok(None);
+    }
+    let provider_options = HttpOptions {
+        direct: cfg.direct || crate::policy::public_only(),
+        timeout: Duration::from_secs(cfg.timeout),
+        block_internal_destinations: false,
+        ..HttpOptions::default()
+    };
+    HttpClient::new(provider_options)
+        .map(Some)
+        .map_err(|e| format!("initializing search provider HTTP client: {e}"))
+}
+
 async fn execute_single_search(
     cfg: &SearchConfig,
     http: &HttpClient,
+    provider_http: Option<&HttpClient>,
     query: &str,
     search_limit: usize,
 ) -> Result<(Vec<SearchHit>, SearchMetadata), String> {
@@ -309,15 +370,21 @@ async fn execute_single_search(
             cfg.categories.as_deref(),
             cfg.language.as_deref(),
         )?;
-        let provider_options = HttpOptions {
-            direct: cfg.direct || crate::policy::public_only(),
-            timeout: Duration::from_secs(cfg.timeout),
-            block_internal_destinations: false,
-            ..HttpOptions::default()
+        let owned_provider_http;
+        let client_ref = if let Some(shared) = provider_http {
+            shared
+        } else {
+            let provider_options = HttpOptions {
+                direct: cfg.direct || crate::policy::public_only(),
+                timeout: Duration::from_secs(cfg.timeout),
+                block_internal_destinations: false,
+                ..HttpOptions::default()
+            };
+            owned_provider_http = HttpClient::new(provider_options)
+                .map_err(|e| format!("initializing search provider HTTP client: {e}"))?;
+            &owned_provider_http
         };
-        let provider_http = HttpClient::new(provider_options)
-            .map_err(|e| format!("initializing search provider HTTP client: {e}"))?;
-        let resp = provider_http
+        let resp = client_ref
             .get(search_url)
             .await
             .map_err(|e| format_provider_http_error(&e))?;
@@ -373,18 +440,26 @@ pub(crate) async fn run_expanded_search(
     let quorum_grace = crate::research::DEFAULT_SEARCH_QUORUM_GRACE;
     let min_angles_for_quorum = expanded.len().min(2);
     let quorum_url_target = total_limit.max(1);
+    let shared_provider_http = make_provider_http_client(cfg)?;
 
     let mut join_set = JoinSet::new();
     let mut in_flight: HashMap<usize, (QueryAngle, std::time::Instant)> = HashMap::new();
     for (idx, item) in expanded.iter().cloned().enumerate() {
         let cfg = cfg.clone();
         let http = http.clone();
+        let provider_http = shared_provider_http.clone();
         let started = std::time::Instant::now();
         in_flight.insert(idx, (item.angle, started));
         join_set.spawn(async move {
             let res = match tokio::time::timeout(
                 per_angle_timeout,
-                execute_single_search(&cfg, &http, &item.query, per_angle_limit),
+                execute_single_search(
+                    &cfg,
+                    &http,
+                    provider_http.as_ref(),
+                    &item.query,
+                    per_angle_limit,
+                ),
             )
             .await
             {
@@ -831,37 +906,70 @@ const NEWER_CUES_EN: &[&str] = &[
 
 const NEWER_CUES_JA: &[&str] = &["2026年", "2025年", "改訂", "訂正", "最新", "公式発表"];
 
-fn find_matching_cues(haystack_low: &str, cues: &[&str]) -> Vec<String> {
-    cues.iter()
-        .filter(|&&cue| haystack_low.contains(cue))
-        .map(|&cue| cue.to_string())
-        .collect()
+fn collect_matching_cues_pair(
+    title: &str,
+    excerpt: &str,
+    cues_en: &[&str],
+    cues_ja: &[&str],
+) -> Vec<String> {
+    let mut matched = Vec::new();
+    for &cue in cues_en {
+        if contains_ascii_ignore_case(title, cue) || contains_ascii_ignore_case(excerpt, cue) {
+            matched.push(cue.to_string());
+        }
+    }
+    for &cue in cues_ja {
+        if title.contains(cue) || excerpt.contains(cue) {
+            matched.push(cue.to_string());
+        }
+    }
+    matched
+}
+
+fn extract_year_hints_into(text: &str, years: &mut Vec<u16>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let b0 = bytes[i];
+        if b0 == b'1' || b0 == b'2' {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            let b3 = bytes[i + 3];
+            if b1.is_ascii_digit() && b2.is_ascii_digit() && b3.is_ascii_digit() {
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+                let right_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+                if left_ok && right_ok {
+                    let y = u16::from(b0 - b'0') * 1000
+                        + u16::from(b1 - b'0') * 100
+                        + u16::from(b2 - b'0') * 10
+                        + u16::from(b3 - b'0');
+                    if (1990..=2030).contains(&y) && !years.contains(&y) {
+                        years.push(y);
+                    }
+                }
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Extract distinct 4-digit years in `1990..=2030` from text, sorted descending
 /// (newest year first) for temporal recency comparison.
+#[allow(dead_code)]
 pub fn extract_year_hints(text: &str) -> Vec<u16> {
-    let mut years = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
-            let left_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
-            let right_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
-            if left_ok && right_ok {
-                if let Ok(s) = std::str::from_utf8(&bytes[i..i + 4]) {
-                    if let Ok(y) = s.parse::<u16>() {
-                        if (1990..=2030).contains(&y) && !years.contains(&y) {
-                            years.push(y);
-                        }
-                    }
-                }
-            }
-            i += 4;
-        } else {
-            i += 1;
-        }
-    }
+    let mut years = Vec::with_capacity(4);
+    extract_year_hints_into(text, &mut years);
+    years.sort_unstable_by(|a, b| b.cmp(a));
+    years.truncate(4);
+    years
+}
+
+fn extract_year_hints_pair(title: &str, excerpt: &str) -> Vec<u16> {
+    let mut years = Vec::with_capacity(4);
+    extract_year_hints_into(title, &mut years);
+    extract_year_hints_into(excerpt, &mut years);
     years.sort_unstable_by(|a, b| b.cmp(a));
     years.truncate(4);
     years
@@ -876,16 +984,10 @@ pub fn classify_evidence(
     signal: &SourceSignal,
     discovered_via: &[VerifyBucket],
 ) -> (VerifyBucket, Vec<String>) {
-    let combined = format!("{title} {excerpt}").to_lowercase();
-
-    let mut refute_cues = find_matching_cues(&combined, REFUTING_CUES_EN);
-    refute_cues.extend(find_matching_cues(&combined, REFUTING_CUES_JA));
-
-    let mut support_cues = find_matching_cues(&combined, SUPPORTING_CUES_EN);
-    support_cues.extend(find_matching_cues(&combined, SUPPORTING_CUES_JA));
-
-    let mut newer_cues = find_matching_cues(&combined, NEWER_CUES_EN);
-    newer_cues.extend(find_matching_cues(&combined, NEWER_CUES_JA));
+    let refute_cues =
+        collect_matching_cues_pair(title, excerpt, REFUTING_CUES_EN, REFUTING_CUES_JA);
+    let support_cues =
+        collect_matching_cues_pair(title, excerpt, SUPPORTING_CUES_EN, SUPPORTING_CUES_JA);
 
     let via_refuting = discovered_via.contains(&VerifyBucket::Refuting);
     let via_primary = discovered_via.contains(&VerifyBucket::PrimaryAndNewer);
@@ -898,6 +1000,8 @@ pub fn classify_evidence(
     {
         return (VerifyBucket::Refuting, refute_cues);
     }
+
+    let newer_cues = collect_matching_cues_pair(title, excerpt, NEWER_CUES_EN, NEWER_CUES_JA);
 
     // 2. Primary sources (official docs, academic papers, specs, PDFs) or
     //    newer-update sources go to PrimaryAndNewer.
@@ -928,36 +1032,65 @@ pub fn compute_balance(
 }
 
 fn build_excerpt(doc: &ProvenanceDocument, max_chars: usize) -> String {
-    let joined = doc
-        .blocks
-        .iter()
-        .map(|b| b.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let compact = normalize_query_ws(&joined);
-    if max_chars == 0 || compact.chars().count() <= max_chars {
-        return compact;
+    let init_cap = if max_chars > 0 {
+        max_chars.min(4096) + 4
+    } else {
+        256
+    };
+    let mut out = String::with_capacity(init_cap);
+    let mut emitted_chars = 0usize;
+
+    for block in &doc.blocks {
+        for word in block.text.split_whitespace() {
+            if max_chars == 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(word);
+                continue;
+            }
+            if !out.is_empty() {
+                if emitted_chars >= max_chars {
+                    out.push_str("...");
+                    return out;
+                }
+                out.push(' ');
+                emitted_chars += 1;
+            }
+            for ch in word.chars() {
+                if emitted_chars >= max_chars {
+                    out.push_str("...");
+                    return out;
+                }
+                out.push(ch);
+                emitted_chars += 1;
+            }
+        }
     }
-    let truncated: String = compact.chars().take(max_chars).collect();
-    format!("{truncated}...")
+    out
 }
 
 /// Render a `VerifyReport` as a clean, mechanically cited Markdown report.
 pub fn render_verify_markdown(report: &VerifyReport) -> String {
-    let mut out = String::new();
+    let estimated_sources: usize = report
+        .claims
+        .iter()
+        .map(|c| c.supporting.len() + c.refuting.len() + c.primary_and_newer.len())
+        .sum();
+    let mut out = String::with_capacity(64 + report.claims.len() * 256 + estimated_sources * 220);
     out.push_str("# Claim Verification Report\n");
 
     for (idx, item) in report.claims.iter().enumerate() {
-        out.push_str(&format!("\n## Claim {}: {}\n", idx + 1, item.claim));
-        out.push_str(&format!(
-            "- Balance (Zero-LLM heuristic): `{}` (supporting: {}, refuting: {}, primary/newer: {}, skipped: {})\n",
+        let _ = writeln!(out, "\n## Claim {}: {}", idx + 1, item.claim);
+        let _ = writeln!(
+            out,
+            "- Balance (Zero-LLM heuristic): `{}` (supporting: {}, refuting: {}, primary/newer: {}, skipped: {})",
             item.balance.as_str(),
             item.counts.supporting,
             item.counts.refuting,
             item.counts.primary_and_newer,
             item.counts.skipped,
-        ));
+        );
 
         render_bucket_section(&mut out, "Supporting Sources", &item.supporting);
         render_bucket_section(&mut out, "Refuting Sources & Caveats", &item.refuting);
@@ -968,11 +1101,13 @@ pub fn render_verify_markdown(report: &VerifyReport) -> String {
         );
     }
 
-    out.trim_end().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
 }
 
 fn render_bucket_section(out: &mut String, heading: &str, sources: &[VerifySource]) {
-    out.push_str(&format!("\n### {heading}\n"));
+    let _ = writeln!(out, "\n### {heading}");
     if sources.is_empty() {
         out.push_str("_None found._\n");
         return;
@@ -983,44 +1118,44 @@ fn render_bucket_section(out: &mut String, heading: &str, sources: &[VerifySourc
         } else {
             src.title.trim()
         };
-        let mut meta = vec![format!("tier: {}", src.source_tier)];
-        if !src.discovered_via.is_empty() {
-            let via = src
-                .discovered_via
-                .iter()
-                .map(|b| b.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            meta.push(format!("via: {via}"));
-        }
-        if !src.matched_cues.is_empty() {
-            let cues = src
-                .matched_cues
-                .iter()
-                .take(4)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            meta.push(format!("cues: {cues}"));
-        }
-        if !src.year_hints.is_empty() {
-            let years = src
-                .year_hints
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            meta.push(format!("years: {years}"));
-        }
-        out.push_str(&format!(
-            "{}. **[{}]({})** (`{}`)\n",
+        let _ = write!(
+            out,
+            "{}. **[{}]({})** (`tier: {}",
             i + 1,
             title,
             src.url,
-            meta.join(" | ")
-        ));
+            src.source_tier
+        );
+        if !src.discovered_via.is_empty() {
+            out.push_str(" | via: ");
+            for (j, b) in src.discovered_via.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str(b.as_str());
+            }
+        }
+        if !src.matched_cues.is_empty() {
+            out.push_str(" | cues: ");
+            for (j, cue) in src.matched_cues.iter().take(4).enumerate() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(cue);
+            }
+        }
+        if !src.year_hints.is_empty() {
+            out.push_str(" | years: ");
+            for (j, year) in src.year_hints.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{year}");
+            }
+        }
+        out.push_str("`)\n");
         if !src.excerpt.is_empty() {
-            out.push_str(&format!("   > {}\n", src.excerpt));
+            let _ = writeln!(out, "   > {}", src.excerpt);
         }
     }
 }
@@ -1203,161 +1338,235 @@ pub fn run(args: VerifyArgs, no_input: bool) -> Result<(), String> {
         let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
         let timeout = Duration::from_secs(args.timeout);
         let per_bucket_limit = (args.max_urls / 2).max(4);
+        let shared_provider_http = make_provider_http_client(&search_cfg)?;
 
-        let mut claim_reports = Vec::with_capacity(claims.len());
+        struct ClaimOutcome {
+            claim_idx: usize,
+            report: ClaimReport,
+            sources_emitted: usize,
+            failures: Vec<Skipped>,
+            search_attempts: Vec<SearchAttempt>,
+            search_engine_used: Option<String>,
+        }
+
+        // Process independent claims concurrently while preserving deterministic claim ordering.
+        let mut claim_set = JoinSet::new();
+        for (claim_idx, claim) in claims.into_iter().enumerate() {
+            let search_cfg = search_cfg.clone();
+            let http = http.clone();
+            let provider_http = shared_provider_http.clone();
+            let backend = Arc::clone(&backend);
+            let sem = Arc::clone(&sem);
+            let language = args.language.clone();
+            let max_urls = args.max_urls;
+            let max_chars_per_url = args.max_chars_per_url;
+
+            claim_set.spawn(async move {
+                let lang = detect_query_language(&claim, language.as_deref());
+                let queries = build_verify_queries(&claim, language.as_deref());
+
+                // Run supporting, refuting, and primary/newer searches in parallel.
+                let mut search_set = JoinSet::new();
+                for (idx, q) in queries.iter().cloned().enumerate() {
+                    let cfg = search_cfg.clone();
+                    let http_c = http.clone();
+                    let prov_c = provider_http.clone();
+                    search_set.spawn(async move {
+                        let res = execute_single_search(
+                            &cfg,
+                            &http_c,
+                            prov_c.as_ref(),
+                            &q.query,
+                            per_bucket_limit,
+                        )
+                        .await;
+                        (idx, q.bucket, res)
+                    });
+                }
+
+                let mut bucket_hits: Vec<(usize, VerifyBucket, Vec<SearchHit>)> =
+                    Vec::with_capacity(queries.len());
+                let mut search_errors: Vec<String> = Vec::new();
+                let mut local_attempts: Vec<SearchAttempt> = Vec::new();
+                let mut local_engine: Option<String> = None;
+
+                while let Some(res) = search_set.join_next().await {
+                    match res {
+                        Ok((idx, bucket, Ok((hits, meta)))) => {
+                            if local_engine.is_none() {
+                                local_engine = meta.engine;
+                            }
+                            local_attempts.extend(meta.attempts);
+                            bucket_hits.push((idx, bucket, hits));
+                        }
+                        Ok((_idx, bucket, Err(err))) => {
+                            search_errors.push(format!("{}: {err}", bucket.as_str()));
+                        }
+                        Err(err) => {
+                            search_errors.push(format!("task_failed: {err}"));
+                        }
+                    }
+                }
+
+                if bucket_hits.is_empty() && !search_errors.is_empty() {
+                    return Err(format!(
+                        "all verification searches failed: {}",
+                        search_errors.join("; ")
+                    ));
+                }
+
+                bucket_hits.sort_by_key(|(idx, _, _)| *idx);
+                let per_bucket: Vec<(VerifyBucket, Vec<SearchHit>)> = bucket_hits
+                    .into_iter()
+                    .map(|(_, b, h)| (b, h))
+                    .collect();
+                let (urls, bucket_map) = select_verify_urls(per_bucket, max_urls, MAX_PER_HOST);
+
+                let mut fetch_set = JoinSet::new();
+                let claim_arc = Arc::new(claim.clone());
+                for (order, url) in urls.into_iter().enumerate() {
+                    let backend = Arc::clone(&backend);
+                    let sem = Arc::clone(&sem);
+                    let claim_q = Arc::clone(&claim_arc);
+                    fetch_set.spawn(async move {
+                        let _permit = sem
+                            .acquire()
+                            .await
+                            .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
+                        let filters = crate::research_filters::ResolvedResearchFilters::default();
+                        let (digest, doc, signal, _) =
+                            fetch_one(&backend, url, tier, timeout, &claim_q, None, &filters)
+                                .await?;
+                        Ok::<_, Skipped>((order, digest, doc, signal))
+                    });
+                }
+
+                let mut fetched = Vec::new();
+                let mut claim_failures = Vec::new();
+                while let Some(res) = fetch_set.join_next().await {
+                    match res {
+                        Ok(Ok(item)) => fetched.push(item),
+                        Ok(Err(skip)) => claim_failures.push(skip),
+                        Err(err) => {
+                            claim_failures.push(skipped("", "task_failed", err.to_string()))
+                        }
+                    }
+                }
+                fetched.sort_by_key(|(order, _, _, _)| *order);
+
+                let mut seen_digests = HashSet::with_capacity(fetched.len());
+                let mut supporting = Vec::new();
+                let mut refuting = Vec::new();
+                let mut primary_and_newer = Vec::new();
+                let mut local_sources = 0usize;
+
+                for (_order, digest, doc, signal) in fetched {
+                    if !seen_digests.insert(digest) {
+                        continue;
+                    }
+                    let canon = canonicalize_url(&doc.source_url);
+                    let discovered_via = bucket_map
+                        .get(&canon)
+                        .cloned()
+                        .unwrap_or_else(|| vec![VerifyBucket::Supporting]);
+                    let title = doc.title.clone().unwrap_or_default();
+                    let excerpt = build_excerpt(&doc, max_chars_per_url);
+                    let (bucket, matched_cues) =
+                        classify_evidence(&title, &excerpt, &signal, &discovered_via);
+                    let year_hints = extract_year_hints_pair(&title, &excerpt);
+
+                    let source = VerifySource {
+                        url: doc.source_url,
+                        title,
+                        excerpt,
+                        source_tier: signal.tier.as_str().to_string(),
+                        source_signals: signal.signals,
+                        discovered_via,
+                        matched_cues,
+                        year_hints,
+                    };
+                    local_sources += 1;
+                    match bucket {
+                        VerifyBucket::Supporting => supporting.push(source),
+                        VerifyBucket::Refuting => refuting.push(source),
+                        VerifyBucket::PrimaryAndNewer => primary_and_newer.push(source),
+                    }
+                }
+
+                let skipped_records: Vec<VerifySkipped> = claim_failures
+                    .iter()
+                    .map(|s| VerifySkipped {
+                        url: s.url.clone(),
+                        error_kind: s.kind.clone(),
+                        message: s.message.clone(),
+                    })
+                    .collect();
+
+                let balance =
+                    compute_balance(supporting.len(), refuting.len(), primary_and_newer.len());
+                let counts = ClaimCounts {
+                    supporting: supporting.len(),
+                    refuting: refuting.len(),
+                    primary_and_newer: primary_and_newer.len(),
+                    skipped: skipped_records.len(),
+                };
+                Ok::<ClaimOutcome, String>(ClaimOutcome {
+                    claim_idx,
+                    report: ClaimReport {
+                        claim,
+                        language: lang,
+                        balance,
+                        queries,
+                        counts,
+                        supporting,
+                        refuting,
+                        primary_and_newer,
+                        skipped: skipped_records,
+                    },
+                    sources_emitted: local_sources,
+                    failures: claim_failures,
+                    search_attempts: local_attempts,
+                    search_engine_used: local_engine,
+                })
+            });
+        }
+
+        let mut outcomes = Vec::new();
+        while let Some(res) = claim_set.join_next().await {
+            match res {
+                Ok(Ok(outcome)) => outcomes.push(outcome),
+                Ok(Err(err)) => {
+                    claim_set.abort_all();
+                    if let Some(lane) = lane {
+                        lane.shutdown().await;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    claim_set.abort_all();
+                    if let Some(lane) = lane {
+                        lane.shutdown().await;
+                    }
+                    return Err(format!("verification task failed: {err}"));
+                }
+            }
+        }
+        outcomes.sort_by_key(|o| o.claim_idx);
+
+        let mut claim_reports = Vec::with_capacity(outcomes.len());
         let mut total_sources = 0usize;
         let mut all_failures: Vec<Skipped> = Vec::new();
         let mut search_attempts: Vec<SearchAttempt> = Vec::new();
         let mut search_engine_used: Option<String> = None;
 
-        for claim in claims {
-            let lang = detect_query_language(&claim, args.language.as_deref());
-            let queries = build_verify_queries(&claim, args.language.as_deref());
-
-            // Run supporting, refuting, and primary/newer searches in parallel.
-            let mut search_set = JoinSet::new();
-            for (idx, q) in queries.iter().cloned().enumerate() {
-                let cfg = search_cfg.clone();
-                let http_c = http.clone();
-                search_set.spawn(async move {
-                    let res = execute_single_search(&cfg, &http_c, &q.query, per_bucket_limit).await;
-                    (idx, q.bucket, res)
-                });
+        for outcome in outcomes {
+            if search_engine_used.is_none() {
+                search_engine_used = outcome.search_engine_used;
             }
-
-            let mut bucket_hits: Vec<(usize, VerifyBucket, Vec<SearchHit>)> = Vec::new();
-            let mut search_errors: Vec<String> = Vec::new();
-            while let Some(res) = search_set.join_next().await {
-                match res {
-                    Ok((idx, bucket, Ok((hits, meta)))) => {
-                        if search_engine_used.is_none() {
-                            search_engine_used = meta.engine;
-                        }
-                        search_attempts.extend(meta.attempts);
-                        bucket_hits.push((idx, bucket, hits));
-                    }
-                    Ok((_idx, bucket, Err(err))) => {
-                        search_errors.push(format!("{}: {err}", bucket.as_str()));
-                    }
-                    Err(err) => {
-                        search_errors.push(format!("task_failed: {err}"));
-                    }
-                }
-            }
-
-            if bucket_hits.is_empty() && !search_errors.is_empty() {
-                if let Some(lane) = lane {
-                    lane.shutdown().await;
-                }
-                return Err(format!(
-                    "all verification searches failed: {}",
-                    search_errors.join("; ")
-                ));
-            }
-
-            bucket_hits.sort_by_key(|(idx, _, _)| *idx);
-            let per_bucket: Vec<(VerifyBucket, Vec<SearchHit>)> = bucket_hits
-                .into_iter()
-                .map(|(_, b, h)| (b, h))
-                .collect();
-            let (urls, bucket_map) = select_verify_urls(per_bucket, args.max_urls, MAX_PER_HOST);
-
-            let mut fetch_set = JoinSet::new();
-            let claim_arc = Arc::new(claim.clone());
-            for (order, url) in urls.into_iter().enumerate() {
-                let backend = Arc::clone(&backend);
-                let sem = Arc::clone(&sem);
-                let claim_q = Arc::clone(&claim_arc);
-                fetch_set.spawn(async move {
-                    let _permit = sem
-                        .acquire()
-                        .await
-                        .map_err(|_| skipped(&url, "cancelled", "fetch queue closed"))?;
-                    let filters = crate::research_filters::ResolvedResearchFilters::default();
-                    let (digest, doc, signal, _) =
-                        fetch_one(&backend, url, tier, timeout, &claim_q, None, &filters).await?;
-                    Ok::<_, Skipped>((order, digest, doc, signal))
-                });
-            }
-
-            let mut fetched = Vec::new();
-            let mut claim_failures = Vec::new();
-            while let Some(res) = fetch_set.join_next().await {
-                match res {
-                    Ok(Ok(item)) => fetched.push(item),
-                    Ok(Err(skip)) => claim_failures.push(skip),
-                    Err(err) => claim_failures.push(skipped("", "task_failed", err.to_string())),
-                }
-            }
-            fetched.sort_by_key(|(order, _, _, _)| *order);
-
-            let mut seen_digests = HashSet::new();
-            let mut supporting = Vec::new();
-            let mut refuting = Vec::new();
-            let mut primary_and_newer = Vec::new();
-
-            for (_order, digest, doc, signal) in fetched {
-                if !seen_digests.insert(digest) {
-                    continue;
-                }
-                let canon = canonicalize_url(&doc.source_url);
-                let discovered_via = bucket_map
-                    .get(&canon)
-                    .cloned()
-                    .unwrap_or_else(|| vec![VerifyBucket::Supporting]);
-                let title = doc.title.clone().unwrap_or_default();
-                let excerpt = build_excerpt(&doc, args.max_chars_per_url);
-                let (bucket, matched_cues) =
-                    classify_evidence(&title, &excerpt, &signal, &discovered_via);
-                let year_hints = extract_year_hints(&format!("{title} {excerpt}"));
-
-                let source = VerifySource {
-                    url: doc.source_url,
-                    title,
-                    excerpt,
-                    source_tier: signal.tier.as_str().to_string(),
-                    source_signals: signal.signals,
-                    discovered_via,
-                    matched_cues,
-                    year_hints,
-                };
-                total_sources += 1;
-                match bucket {
-                    VerifyBucket::Supporting => supporting.push(source),
-                    VerifyBucket::Refuting => refuting.push(source),
-                    VerifyBucket::PrimaryAndNewer => primary_and_newer.push(source),
-                }
-            }
-
-            let skipped_records: Vec<VerifySkipped> = claim_failures
-                .iter()
-                .map(|s| VerifySkipped {
-                    url: s.url.clone(),
-                    error_kind: s.kind.clone(),
-                    message: s.message.clone(),
-                })
-                .collect();
-            all_failures.extend(claim_failures);
-
-            let balance =
-                compute_balance(supporting.len(), refuting.len(), primary_and_newer.len());
-            let counts = ClaimCounts {
-                supporting: supporting.len(),
-                refuting: refuting.len(),
-                primary_and_newer: primary_and_newer.len(),
-                skipped: skipped_records.len(),
-            };
-            claim_reports.push(ClaimReport {
-                claim,
-                language: lang,
-                balance,
-                queries,
-                counts,
-                supporting,
-                refuting,
-                primary_and_newer,
-                skipped: skipped_records,
-            });
+            search_attempts.extend(outcome.search_attempts);
+            total_sources += outcome.sources_emitted;
+            all_failures.extend(outcome.failures);
+            claim_reports.push(outcome.report);
         }
 
         if let Some(lane) = lane {
@@ -1862,5 +2071,112 @@ mod tests {
         assert!(text.contains("bot_wall:"));
         assert!(text
             .contains("Summary: 2/3 primary backends reachable, 1/2 Nitter instances reachable"));
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_l3_09_verify() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let doc = ProvenanceDocument {
+            source_url: "https://docs.example.org/spec/2026".to_string(),
+            fetched_at_unix_ms: 1_700_000_000_000,
+            status: 200,
+            title: Some("Official 2026 Specification Update".to_string()),
+            document_hash: "sha256:0000".to_string(),
+            source_tier: Some(SourceTier::Official),
+            source_signals: vec!["official_docs".to_string()],
+            cited_by: None,
+            blocks: (0..30)
+                .map(|i| rustscrapling_extract::ProvenanceBlock {
+                    index: i,
+                    text: format!(
+                        "Section {i}: Updated 2026 official announcement confirms verified results from 2025 study with minor limitation notes."
+                    ),
+                    source_url: "https://docs.example.org/spec/2026".to_string(),
+                    fetched_at_unix_ms: 1_700_000_000_000,
+                    status: 200,
+                    content_hash: "sha256:0000".to_string(),
+                    dom_path: format!("main > p:nth-of-type({i})"),
+                    html_byte_offset: None,
+                    html_byte_len: None,
+                    source_tier: None,
+                    source_signals: vec![],
+                    cited_by: None,
+                })
+                .collect(),
+        };
+        let signal = SourceSignal {
+            tier: SourceTier::Official,
+            signals: vec!["official_docs".to_string()],
+        };
+        let via = vec![VerifyBucket::Supporting, VerifyBucket::PrimaryAndNewer];
+
+        let mut sample_claims = Vec::new();
+        for c in 0..10 {
+            let make_sources = |prefix: &str| {
+                (0..3)
+                    .map(|i| VerifySource {
+                        url: format!("https://example.org/{prefix}/{c}/{i}"),
+                        title: format!("Source Title {prefix} {c}-{i}"),
+                        excerpt:
+                            "Confirmed in 2026 official study with detailed provenance excerpt."
+                                .to_string(),
+                        source_tier: "primary".to_string(),
+                        source_signals: vec!["official".to_string()],
+                        discovered_via: via.clone(),
+                        matched_cues: vec!["confirms".to_string(), "updated 2026".to_string()],
+                        year_hints: vec![2026, 2025],
+                    })
+                    .collect::<Vec<_>>()
+            };
+            sample_claims.push(ClaimReport {
+                claim: format!(
+                    "Claim #{c}: RustScrapling achieves sub-millisecond parsing in 2026"
+                ),
+                language: QueryLanguage::English,
+                balance: VerifyBalance::Contested,
+                queries: build_verify_queries("RustScrapling parsing 2026", Some("en")),
+                counts: ClaimCounts {
+                    supporting: 3,
+                    refuting: 3,
+                    primary_and_newer: 3,
+                    skipped: 1,
+                },
+                supporting: make_sources("sup"),
+                refuting: make_sources("ref"),
+                primary_and_newer: make_sources("pri"),
+                skipped: vec![],
+            });
+        }
+        let report = VerifyReport {
+            schema_version: 1,
+            claims: sample_claims,
+        };
+
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..2_000 {
+            let q1 =
+                expand_research_queries(black_box("Rust async runtime performance"), Some("en"));
+            let q2 = expand_research_queries(black_box("Rust 非同期 ランタイム 性能"), None);
+            let vq = build_verify_queries(black_box("Claim about 2026 benchmark"), Some("en"));
+            let ex = build_excerpt(black_box(&doc), 280);
+            let (b, cues) = classify_evidence(
+                black_box("Official 2026 Study Confirms Claims Despite Criticism"),
+                black_box(&ex),
+                &signal,
+                &via,
+            );
+            let yrs = extract_year_hints(black_box(&ex));
+            acc += q1.len() + q2.len() + vq.len() + cues.len() + yrs.len() + b.as_str().len();
+        }
+        for _ in 0..500 {
+            let md = render_verify_markdown(black_box(&report));
+            acc += md.len();
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH verify: {:.2} ms (acc={})", elapsed_ms, acc);
     }
 }

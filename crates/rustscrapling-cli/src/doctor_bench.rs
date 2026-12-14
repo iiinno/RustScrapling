@@ -4,13 +4,17 @@
 //! Markdown/JSON reporting.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use rustscrapling_extract::{extract, ExtractOptions};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// Monotonically incremented whenever the embedded static battery changes so
 /// reports from different batteries are never conflated.
@@ -300,28 +304,60 @@ const ROUTE_HINTS: &[&str] = &[
 
 const TIMEOUT_HINTS: &[&str] = &["timeout", "timed out", "time out", "deadline"];
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn contains_any(haystack_lower: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack_lower.contains(needle))
 }
 
+fn contains_any_ascii_ci(haystack: &str, needles: &[&str]) -> bool {
+    needles
+        .iter()
+        .any(|needle| contains_ascii_ci(haystack, needle))
+}
+
 fn classify_transport_error(error_kind: Option<&str>, error_msg: Option<&str>) -> BenchStatus {
     if let Some(kind) = error_kind {
-        let k = kind.to_ascii_lowercase();
-        if k == "timeout" {
+        if kind.eq_ignore_ascii_case("timeout") {
             return BenchStatus::Timeout;
         }
-        if matches!(
-            k.as_str(),
-            "dns" | "route" | "connection_refused" | "connection_reset" | "tls_handshake" | "proxy"
-        ) {
+        if kind.eq_ignore_ascii_case("dns")
+            || kind.eq_ignore_ascii_case("route")
+            || kind.eq_ignore_ascii_case("connection_refused")
+            || kind.eq_ignore_ascii_case("connection_reset")
+            || kind.eq_ignore_ascii_case("tls_handshake")
+            || kind.eq_ignore_ascii_case("proxy")
+        {
             return BenchStatus::RouteError;
         }
     }
-    let msg_lower = error_msg.unwrap_or_default().to_ascii_lowercase();
-    if contains_any(&msg_lower, TIMEOUT_HINTS) {
+    let msg = error_msg.unwrap_or_default();
+    if contains_any_ascii_ci(msg, TIMEOUT_HINTS) {
         return BenchStatus::Timeout;
     }
-    if contains_any(&msg_lower, DNS_HINTS) || contains_any(&msg_lower, ROUTE_HINTS) {
+    if contains_any_ascii_ci(msg, DNS_HINTS) || contains_any_ascii_ci(msg, ROUTE_HINTS) {
         return BenchStatus::RouteError;
     }
     BenchStatus::Other
@@ -342,24 +378,60 @@ pub fn classify_case_outcome(
     allowed_status: &[u16],
 ) -> BenchStatus {
     let trimmed = text.trim();
-    let text_chars = trimmed.chars().count();
+    let text_chars = if trimmed.is_ascii() {
+        trimmed.len()
+    } else {
+        trimmed.chars().count()
+    };
 
     if (error_kind.is_some() || error_msg.is_some()) && status.is_none() && text_chars == 0 {
         return classify_transport_error(error_kind, error_msg);
     }
 
-    let low = trimmed.to_lowercase();
-    let expected_found = !expected_text.is_empty() && low.contains(&expected_text.to_lowercase());
-
     if status == Some(429) {
         return BenchStatus::RateLimited;
     }
 
-    if contains_any(&low, CAPTCHA_MARKERS) {
+    let trimmed_is_ascii = trimmed.is_ascii();
+    // For short ASCII bodies, scan directly without allocating; for larger ASCII bodies,
+    // a single byte-level `to_ascii_lowercase()` + std's two-way/SIMD `str::contains`
+    // avoids Unicode `to_lowercase()` overhead while beating repeated scalar CI scans.
+    let use_zero_alloc_ci = trimmed_is_ascii && trimmed.len() <= 256;
+    let low_owned = if use_zero_alloc_ci {
+        String::new()
+    } else if trimmed_is_ascii {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    };
+
+    let has_markers = |markers: &[&str]| -> bool {
+        if use_zero_alloc_ci {
+            contains_any_ascii_ci(trimmed, markers)
+        } else {
+            contains_any(&low_owned, markers)
+        }
+    };
+
+    let expected_found = if expected_text.is_empty() {
+        false
+    } else if use_zero_alloc_ci && expected_text.is_ascii() {
+        contains_ascii_ci(trimmed, expected_text)
+    } else if expected_text.is_ascii() {
+        if expected_text.bytes().any(|b| b.is_ascii_uppercase()) {
+            low_owned.contains(&expected_text.to_ascii_lowercase())
+        } else {
+            low_owned.contains(expected_text)
+        }
+    } else {
+        low_owned.contains(&expected_text.to_lowercase())
+    };
+
+    if has_markers(CAPTCHA_MARKERS) {
         return BenchStatus::BotWall;
     }
 
-    if !expected_found && contains_any(&low, CONSENT_MARKERS) {
+    if !expected_found && has_markers(CONSENT_MARKERS) {
         return BenchStatus::BotWall;
     }
 
@@ -394,11 +466,11 @@ pub fn classify_case_outcome(
         return BenchStatus::Other;
     }
 
-    if !expected_found && contains_any(&low, BLOCK_MARKERS) && text_chars < 2000 {
+    if !expected_found && text_chars < 2000 && has_markers(BLOCK_MARKERS) {
         return BenchStatus::BotWall;
     }
 
-    if !expected_found && contains_any(&low, SOFT_404_MARKERS) && text_chars < 2000 {
+    if !expected_found && text_chars < 2000 && has_markers(SOFT_404_MARKERS) {
         return BenchStatus::Soft404;
     }
 
@@ -406,7 +478,7 @@ pub fn classify_case_outcome(
         return BenchStatus::UpstreamEmpty;
     }
 
-    if (!expected_found || text_chars < min_text_chars) && contains_any(&low, JS_SHELL_MARKERS) {
+    if (!expected_found || text_chars < min_text_chars) && has_markers(JS_SHELL_MARKERS) {
         return BenchStatus::ThinSuccess;
     }
 
@@ -626,30 +698,33 @@ impl ComparisonScorecard {
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut md = String::new();
-        md.push_str(&format!(
-            "### 7-Axis Exa / Firecrawl Comparison Scorecard (Roadmap {})\n\n",
+        let mut md = String::with_capacity(256 + self.axes.len() * 140);
+        let _ = writeln!(
+            md,
+            "### 7-Axis Exa / Firecrawl Comparison Scorecard (Roadmap {})\n",
             self.roadmap_ref
-        ));
-        md.push_str(&format!(
-            "Summary: `winning`: {} / `parity`: {} / `not_yet_winning`: {} ({} axes)\n\n",
+        );
+        let _ = writeln!(
+            md,
+            "Summary: `winning`: {} / `parity`: {} / `not_yet_winning`: {} ({} axes)\n",
             self.count_by_status(CompareVerdict::Winning),
             self.count_by_status(CompareVerdict::Parity),
             self.count_by_status(CompareVerdict::NotYetWinning),
             self.axes.len(),
-        ));
+        );
         md.push_str("| Axis | Baseline | Status | Measured | Notes |\n");
         md.push_str("|---|---|---|---|---|\n");
         for axis in &self.axes {
-            md.push_str(&format!(
-                "| {} (`{}`) | {} | `{}` | {} | {} |\n",
+            let _ = writeln!(
+                md,
+                "| {} (`{}`) | {} | `{}` | {} | {} |",
                 axis.label_ja,
                 axis.id,
                 axis.baseline,
                 axis.status.as_str(),
                 axis.measured,
                 axis.notes,
-            ));
+            );
         }
         md.push('\n');
         md
@@ -671,15 +746,17 @@ pub struct BenchReport {
     pub comparison_scorecard: Option<ComparisonScorecard>,
 }
 
-fn compute_pass_stats(results: &[&BenchCaseResult]) -> PassLatencyStats {
-    let mut totals: Vec<u64> = results.iter().map(|r| r.total_ms).collect();
-    let mut fetches: Vec<u64> = results.iter().map(|r| r.fetch_ms).collect();
-    let mut extracts: Vec<u64> = results.iter().map(|r| r.extract_ms).collect();
+fn finalize_pass_stats(
+    mut totals: Vec<u64>,
+    mut fetches: Vec<u64>,
+    mut extracts: Vec<u64>,
+) -> PassLatencyStats {
+    let count = totals.len();
     totals.sort_unstable();
     fetches.sort_unstable();
     extracts.sort_unstable();
     PassLatencyStats {
-        count: results.len(),
+        count,
         p50_ms: nearest_rank_percentile(&totals, 50.0),
         p95_ms: nearest_rank_percentile(&totals, 95.0),
         fetch_p50_ms: nearest_rank_percentile(&fetches, 50.0),
@@ -693,65 +770,106 @@ pub fn aggregate_report(
     peak_rss_kib: Option<u64>,
     total_ms: u64,
 ) -> BenchReport {
-    let cold_refs: Vec<&BenchCaseResult> = cases.iter().filter(|c| c.pass == "cold").collect();
-    let warm_refs: Vec<&BenchCaseResult> = cases.iter().filter(|c| c.pass == "warm").collect();
-    let cold = compute_pass_stats(&cold_refs);
-    let warm = if warm_refs.is_empty() {
-        None
-    } else {
-        Some(compute_pass_stats(&warm_refs))
-    };
+    struct CatAccum {
+        total: usize,
+        ok: usize,
+        cold_ms: Vec<u64>,
+        warm_ms: Vec<u64>,
+        failures: BTreeMap<&'static str, usize>,
+    }
 
-    let total_fetch_ms: u64 = cases.iter().map(|c| c.fetch_ms).sum();
-    let total_extract_ms: u64 = cases.iter().map(|c| c.extract_ms).sum();
+    let half = (cases.len() / 2).max(4);
+    let mut cold_totals = Vec::with_capacity(half);
+    let mut cold_fetches = Vec::with_capacity(half);
+    let mut cold_extracts = Vec::with_capacity(half);
+    let mut warm_totals = Vec::with_capacity(if env.cold_warm { half } else { 0 });
+    let mut warm_fetches = Vec::with_capacity(if env.cold_warm { half } else { 0 });
+    let mut warm_extracts = Vec::with_capacity(if env.cold_warm { half } else { 0 });
 
-    let mut by_cat: BTreeMap<String, Vec<&BenchCaseResult>> = BTreeMap::new();
-    let mut failure_breakdown: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_fetch_ms = 0u64;
+    let mut total_extract_ms = 0u64;
+    let mut failure_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut by_cat: BTreeMap<&str, CatAccum> = BTreeMap::new();
+
     for item in &cases {
-        by_cat.entry(item.category.clone()).or_default().push(item);
-        if item.status != BenchStatus::Ok {
-            *failure_breakdown
-                .entry(item.status.as_str().to_string())
-                .or_insert(0) += 1;
+        total_fetch_ms += item.fetch_ms;
+        total_extract_ms += item.extract_ms;
+
+        let is_cold = item.pass == "cold";
+        let is_warm = item.pass == "warm";
+        if is_cold {
+            cold_totals.push(item.total_ms);
+            cold_fetches.push(item.fetch_ms);
+            cold_extracts.push(item.extract_ms);
+        } else if is_warm {
+            warm_totals.push(item.total_ms);
+            warm_fetches.push(item.fetch_ms);
+            warm_extracts.push(item.extract_ms);
+        }
+
+        let cat = by_cat
+            .entry(item.category.as_str())
+            .or_insert_with(|| CatAccum {
+                total: 0,
+                ok: 0,
+                cold_ms: Vec::new(),
+                warm_ms: Vec::new(),
+                failures: BTreeMap::new(),
+            });
+        cat.total += 1;
+        if is_cold {
+            cat.cold_ms.push(item.total_ms);
+        } else if is_warm {
+            cat.warm_ms.push(item.total_ms);
+        }
+        if item.status == BenchStatus::Ok {
+            cat.ok += 1;
+        } else {
+            let status_key = item.status.as_str();
+            *failure_counts.entry(status_key).or_insert(0) += 1;
+            *cat.failures.entry(status_key).or_insert(0) += 1;
         }
     }
 
+    let cold = finalize_pass_stats(cold_totals, cold_fetches, cold_extracts);
+    let warm = if warm_totals.is_empty() {
+        None
+    } else {
+        Some(finalize_pass_stats(
+            warm_totals,
+            warm_fetches,
+            warm_extracts,
+        ))
+    };
+
+    let failure_breakdown: BTreeMap<String, usize> = failure_counts
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+
     let mut categories = Vec::with_capacity(by_cat.len());
-    for (category, rows) in by_cat {
-        let total = rows.len();
-        let ok = rows.iter().filter(|r| r.status == BenchStatus::Ok).count();
-        let success_rate_pct = if total == 0 {
+    for (category, mut acc) in by_cat {
+        let success_rate_pct = if acc.total == 0 {
             0.0
         } else {
-            ((ok as f64) * 1000.0 / (total as f64)).round() / 10.0
+            ((acc.ok as f64) * 1000.0 / (acc.total as f64)).round() / 10.0
         };
-        let mut cold_ms: Vec<u64> = rows
-            .iter()
-            .filter(|r| r.pass == "cold")
-            .map(|r| r.total_ms)
+        acc.cold_ms.sort_unstable();
+        acc.warm_ms.sort_unstable();
+        let failures = acc
+            .failures
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
             .collect();
-        let mut warm_ms: Vec<u64> = rows
-            .iter()
-            .filter(|r| r.pass == "warm")
-            .map(|r| r.total_ms)
-            .collect();
-        cold_ms.sort_unstable();
-        warm_ms.sort_unstable();
-        let mut failures = BTreeMap::new();
-        for r in &rows {
-            if r.status != BenchStatus::Ok {
-                *failures.entry(r.status.as_str().to_string()).or_insert(0) += 1;
-            }
-        }
         categories.push(CategorySummary {
-            category,
-            total,
-            ok,
+            category: category.to_string(),
+            total: acc.total,
+            ok: acc.ok,
             success_rate_pct,
-            cold_p50_ms: nearest_rank_percentile(&cold_ms, 50.0),
-            cold_p95_ms: nearest_rank_percentile(&cold_ms, 95.0),
-            warm_p50_ms: nearest_rank_percentile(&warm_ms, 50.0),
-            warm_p95_ms: nearest_rank_percentile(&warm_ms, 95.0),
+            cold_p50_ms: nearest_rank_percentile(&acc.cold_ms, 50.0),
+            cold_p95_ms: nearest_rank_percentile(&acc.cold_ms, 95.0),
+            warm_p50_ms: nearest_rank_percentile(&acc.warm_ms, 50.0),
+            warm_p95_ms: nearest_rank_percentile(&acc.warm_ms, 95.0),
             failures,
         });
     }
@@ -1127,55 +1245,66 @@ impl BenchReport {
     /// Render a GitHub-Issue-ready Markdown report with environment table,
     /// per-category table, failure breakdown, and collapsible JSON summary.
     pub fn to_markdown(&self) -> String {
-        fn opt_ms(v: Option<u64>) -> String {
-            v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
+        fn write_opt_ms(out: &mut String, v: Option<u64>) {
+            match v {
+                Some(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                None => out.push('-'),
+            }
         }
-        fn pair_ms(p50: Option<u64>, p95: Option<u64>) -> String {
+        fn write_pair_ms(out: &mut String, p50: Option<u64>, p95: Option<u64>) {
             match (p50, p95) {
-                (Some(a), Some(b)) => format!("{a} / {b}"),
-                _ => "-".to_string(),
+                (Some(a), Some(b)) => {
+                    let _ = write!(out, "{a} / {b}");
+                }
+                _ => out.push('-'),
             }
         }
 
-        let peak_rss = match self.peak_rss_kib {
-            Some(kib) => format!("{:.1} MiB ({kib} KiB)", (kib as f64) / 1024.0),
-            None => "unavailable".to_string(),
-        };
-
-        let mut md = String::new();
+        let json_pretty =
+            serde_json::to_string_pretty(&self.to_json()).unwrap_or_else(|_| "{}".to_string());
+        let mut md = String::with_capacity(
+            1280 + self.categories.len() * 96
+                + self.failure_breakdown.len() * 32
+                + json_pretty.len(),
+        );
         md.push_str("## rscr doctor --bench Report\n\n");
         md.push_str("### Environment\n\n");
         md.push_str("| Field | Value |\n|---|---|\n");
-        md.push_str(&format!(
-            "| OS / Arch | `{}/{}` |\n",
-            self.env.os, self.env.arch
-        ));
-        md.push_str(&format!("| rscr Version | `{}` |\n", self.env.rscr_version));
-        md.push_str(&format!(
-            "| Battery Version | `v{}` |\n",
-            self.env.battery_version
-        ));
-        md.push_str(&format!(
-            "| Browser Tiers | chrome={}, obscura={}, sandbox={} |\n",
+        let _ = writeln!(md, "| OS / Arch | `{}/{}` |", self.env.os, self.env.arch);
+        let _ = writeln!(md, "| rscr Version | `{}` |", self.env.rscr_version);
+        let _ = writeln!(md, "| Battery Version | `v{}` |", self.env.battery_version);
+        let _ = writeln!(
+            md,
+            "| Browser Tiers | chrome={}, obscura={}, sandbox={} |",
             self.env.chrome_installed, self.env.obscura_installed, self.env.chrome_sandbox_usable
-        ));
-        md.push_str(&format!("| Cold / Warm | `{}` |\n", self.env.cold_warm));
-        md.push_str(&format!("| Timeout | `{}s` |\n", self.env.timeout_secs));
-        md.push_str(&format!("| Peak RSS | {peak_rss} |\n"));
-        md.push_str(&format!(
-            "| Cold Latency (p50 / p95) | {} ms |\n",
-            pair_ms(self.cold.p50_ms, self.cold.p95_ms)
-        ));
-        if let Some(warm) = &self.warm {
-            md.push_str(&format!(
-                "| Warm Latency (p50 / p95) | {} ms |\n",
-                pair_ms(warm.p50_ms, warm.p95_ms)
-            ));
+        );
+        let _ = writeln!(md, "| Cold / Warm | `{}` |", self.env.cold_warm);
+        let _ = writeln!(md, "| Timeout | `{}s` |", self.env.timeout_secs);
+        match self.peak_rss_kib {
+            Some(kib) => {
+                let _ = writeln!(
+                    md,
+                    "| Peak RSS | {:.1} MiB ({kib} KiB) |",
+                    (kib as f64) / 1024.0
+                );
+            }
+            None => md.push_str("| Peak RSS | unavailable |\n"),
         }
-        md.push_str(&format!(
-            "| Stages Total (`fetch_ms` / `extract_ms` / `total_ms`) | {} / {} / {} ms |\n\n",
+        md.push_str("| Cold Latency (p50 / p95) | ");
+        write_pair_ms(&mut md, self.cold.p50_ms, self.cold.p95_ms);
+        md.push_str(" ms |\n");
+        if let Some(warm) = &self.warm {
+            md.push_str("| Warm Latency (p50 / p95) | ");
+            write_pair_ms(&mut md, warm.p50_ms, warm.p95_ms);
+            md.push_str(" ms |\n");
+        }
+        let _ = writeln!(
+            md,
+            "| Stages Total (`fetch_ms` / `extract_ms` / `total_ms`) | {} / {} / {} ms |\n",
             self.total_fetch_ms, self.total_extract_ms, self.total_ms
-        ));
+        );
 
         md.push_str("### Per-Category Results\n\n");
         md.push_str(
@@ -1183,15 +1312,15 @@ impl BenchReport {
         );
         md.push_str("|---|---:|---:|---:|---:|---:|\n");
         for cat in &self.categories {
-            md.push_str(&format!(
-                "| `{}` | {} | {} | {:.1}% | {} | {} |\n",
-                cat.category,
-                cat.total,
-                cat.ok,
-                cat.success_rate_pct,
-                pair_ms(cat.cold_p50_ms, cat.cold_p95_ms),
-                pair_ms(cat.warm_p50_ms, cat.warm_p95_ms),
-            ));
+            let _ = write!(
+                md,
+                "| `{}` | {} | {} | {:.1}% | ",
+                cat.category, cat.total, cat.ok, cat.success_rate_pct
+            );
+            write_pair_ms(&mut md, cat.cold_p50_ms, cat.cold_p95_ms);
+            md.push_str(" | ");
+            write_pair_ms(&mut md, cat.warm_p50_ms, cat.warm_p95_ms);
+            md.push_str(" |\n");
         }
         md.push('\n');
 
@@ -1201,7 +1330,7 @@ impl BenchReport {
         } else {
             md.push_str("| Status | Count |\n|---|---:|\n");
             for (status, count) in &self.failure_breakdown {
-                md.push_str(&format!("| `{status}` | {count} |\n"));
+                let _ = writeln!(md, "| `{status}` | {count} |");
             }
             md.push('\n');
         }
@@ -1209,23 +1338,25 @@ impl BenchReport {
         md.push_str("### Stage Latency Breakdown (ms)\n\n");
         md.push_str("| Pass | Count | Total p50 | Total p95 | Fetch p50 | Extract p50 |\n");
         md.push_str("|---|---:|---:|---:|---:|---:|\n");
-        md.push_str(&format!(
-            "| `cold` | {} | {} | {} | {} | {} |\n",
-            self.cold.count,
-            opt_ms(self.cold.p50_ms),
-            opt_ms(self.cold.p95_ms),
-            opt_ms(self.cold.fetch_p50_ms),
-            opt_ms(self.cold.extract_p50_ms),
-        ));
+        let _ = write!(md, "| `cold` | {} | ", self.cold.count);
+        write_opt_ms(&mut md, self.cold.p50_ms);
+        md.push_str(" | ");
+        write_opt_ms(&mut md, self.cold.p95_ms);
+        md.push_str(" | ");
+        write_opt_ms(&mut md, self.cold.fetch_p50_ms);
+        md.push_str(" | ");
+        write_opt_ms(&mut md, self.cold.extract_p50_ms);
+        md.push_str(" |\n");
         if let Some(warm) = &self.warm {
-            md.push_str(&format!(
-                "| `warm` | {} | {} | {} | {} | {} |\n",
-                warm.count,
-                opt_ms(warm.p50_ms),
-                opt_ms(warm.p95_ms),
-                opt_ms(warm.fetch_p50_ms),
-                opt_ms(warm.extract_p50_ms),
-            ));
+            let _ = write!(md, "| `warm` | {} | ", warm.count);
+            write_opt_ms(&mut md, warm.p50_ms);
+            md.push_str(" | ");
+            write_opt_ms(&mut md, warm.p95_ms);
+            md.push_str(" | ");
+            write_opt_ms(&mut md, warm.fetch_p50_ms);
+            md.push_str(" | ");
+            write_opt_ms(&mut md, warm.extract_p50_ms);
+            md.push_str(" |\n");
         }
         md.push('\n');
 
@@ -1233,8 +1364,6 @@ impl BenchReport {
             md.push_str(&scorecard.to_markdown());
         }
 
-        let json_pretty =
-            serde_json::to_string_pretty(&self.to_json()).unwrap_or_else(|_| "{}".to_string());
         md.push_str("<details>\n<summary>Anonymized JSON Summary</summary>\n\n```json\n");
         md.push_str(&json_pretty);
         md.push_str("\n```\n\n</details>\n");
@@ -1311,11 +1440,8 @@ async fn run_single_case(
         }
         Ok(Ok(resp)) => {
             let extract_started = Instant::now();
-            let (decoded, _) = rustscrapling_http::decode_body_owned(
-                &resp.headers,
-                resp.body.clone(),
-                &resp.final_url,
-            );
+            let (decoded, _) =
+                rustscrapling_http::decode_body_owned(&resp.headers, resp.body, &resp.final_url);
             let extracted_text = match extract(
                 &decoded,
                 ExtractOptions {
@@ -1324,14 +1450,8 @@ async fn run_single_case(
                     content_language: None,
                 },
             ) {
-                Ok(page) => {
-                    if page.text.trim().is_empty() {
-                        decoded.clone()
-                    } else {
-                        page.text
-                    }
-                }
-                Err(_) => decoded.clone(),
+                Ok(page) if !page.text.trim().is_empty() => page.text,
+                _ => decoded,
             };
             let extract_ms = extract_started.elapsed().as_millis() as u64;
             let text_chars = extracted_text.trim().chars().count();
@@ -1359,10 +1479,18 @@ async fn run_single_case(
 }
 
 fn collect_env_info(args: &DoctorArgs) -> BenchEnvInfo {
-    let chrome = crate::browser_adapter::chrome_executable();
-    let obscura = rustscrapling_browser::installed::obscura_executable();
-    let sandbox = rustscrapling_browser::check_sandbox_availability();
-    let no_sandbox_env = rustscrapling_browser::chrome_no_sandbox_from_env();
+    let (chrome, obscura, sandbox, no_sandbox_env) = std::thread::scope(|s| {
+        let chrome_h = s.spawn(crate::browser_adapter::chrome_executable);
+        let obscura_h = s.spawn(rustscrapling_browser::installed::obscura_executable);
+        let sandbox_h = s.spawn(rustscrapling_browser::check_sandbox_availability);
+        let no_sandbox_env = rustscrapling_browser::chrome_no_sandbox_from_env();
+        let chrome = chrome_h.join().ok().flatten();
+        let obscura = obscura_h.join().ok().flatten();
+        let sandbox = sandbox_h
+            .join()
+            .unwrap_or_else(|_| rustscrapling_browser::check_sandbox_availability());
+        (chrome, obscura, sandbox, no_sandbox_env)
+    });
     BenchEnvInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -1391,6 +1519,8 @@ fn make_bench_http_client(timeout: Duration, allow_local: bool) -> Result<HttpCl
     HttpClient::new(opts).map_err(|e| format!("initializing benchmark HTTP client: {e}"))
 }
 
+const BENCH_PROBE_CONCURRENCY: usize = 6;
+
 pub fn run_bench(args: &DoctorArgs) -> Result<BenchReport, String> {
     if args.timeout == 0 {
         return Err("--timeout must be positive".to_string());
@@ -1405,7 +1535,7 @@ pub fn run_bench(args: &DoctorArgs) -> Result<BenchReport, String> {
         .map(|s| s.trim_end_matches('/').to_string());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()
         .map_err(|e| format!("creating benchmark runtime: {e}"))?;
@@ -1417,29 +1547,63 @@ pub fn run_bench(args: &DoctorArgs) -> Result<BenchReport, String> {
         } else {
             cases.len()
         });
+        let sem = Arc::new(Semaphore::new(BENCH_PROBE_CONCURRENCY));
 
-        // Cold pass: fresh HttpClient per case so no pooled connections are reused.
-        for case in &cases {
-            let client = make_bench_http_client(timeout, allow_local)?;
+        // Cold pass: fresh HttpClient per case so no pooled connections are reused,
+        // scheduled concurrently with deterministic battery-order collection.
+        let mut cold_set = JoinSet::new();
+        for (idx, case) in cases.iter().copied().enumerate() {
+            let sem = Arc::clone(&sem);
             let target = match &mock_base {
                 Some(base) => format!("{base}/{}", case.id),
                 None => case.url.to_string(),
             };
-            let res = run_single_case(&client, case, &target, "cold", timeout).await;
-            all_results.push(res);
+            cold_set.spawn(async move {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|_| "benchmark semaphore closed".to_string())?;
+                let client = make_bench_http_client(timeout, allow_local)?;
+                let res = run_single_case(&client, &case, &target, "cold", timeout).await;
+                Ok::<(usize, BenchCaseResult), String>((idx, res))
+            });
         }
+        let mut cold_ordered: Vec<(usize, BenchCaseResult)> = Vec::with_capacity(cases.len());
+        while let Some(joined) = cold_set.join_next().await {
+            let item = joined.map_err(|e| format!("cold benchmark task failed: {e}"))??;
+            cold_ordered.push(item);
+        }
+        cold_ordered.sort_by_key(|(idx, _)| *idx);
+        all_results.extend(cold_ordered.into_iter().map(|(_, res)| res));
 
-        // Warm pass: single shared HttpClient across all cases.
+        // Warm pass: single shared HttpClient across all cases, scheduled concurrently
+        // with deterministic battery-order collection.
         if args.cold_warm {
-            let warm_client = make_bench_http_client(timeout, allow_local)?;
-            for case in &cases {
+            let warm_client = Arc::new(make_bench_http_client(timeout, allow_local)?);
+            let mut warm_set = JoinSet::new();
+            for (idx, case) in cases.iter().copied().enumerate() {
+                let sem = Arc::clone(&sem);
+                let client = Arc::clone(&warm_client);
                 let target = match &mock_base {
                     Some(base) => format!("{base}/{}", case.id),
                     None => case.url.to_string(),
                 };
-                let res = run_single_case(&warm_client, case, &target, "warm", timeout).await;
-                all_results.push(res);
+                warm_set.spawn(async move {
+                    let _permit = sem
+                        .acquire()
+                        .await
+                        .map_err(|_| "benchmark semaphore closed".to_string())?;
+                    let res = run_single_case(&client, &case, &target, "warm", timeout).await;
+                    Ok::<(usize, BenchCaseResult), String>((idx, res))
+                });
             }
+            let mut warm_ordered: Vec<(usize, BenchCaseResult)> = Vec::with_capacity(cases.len());
+            while let Some(joined) = warm_set.join_next().await {
+                let item = joined.map_err(|e| format!("warm benchmark task failed: {e}"))??;
+                warm_ordered.push(item);
+            }
+            warm_ordered.sort_by_key(|(idx, _)| *idx);
+            all_results.extend(warm_ordered.into_iter().map(|(_, res)| res));
         }
 
         Ok::<Vec<BenchCaseResult>, String>(all_results)
@@ -2117,5 +2281,149 @@ mod tests {
         assert!(json.get("comparison_scorecard").is_none());
         let md = report.to_markdown();
         assert!(!md.contains("Comparison Scorecard"));
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_l3_09_doctor_bench() {
+        use std::hint::black_box;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        // Part A: Probe scheduling benchmark against a local mock HTTP server with 20ms latency.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking mock server");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            let body = format!(
+                "<html><head><title>Bench</title></head><body><main><p>Example Domain news reddit official rust {} </p></main></body></html>",
+                "benchmark content payload ".repeat(30)
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let resp = Arc::new(resp);
+            let mut handlers = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let resp_c = Arc::clone(&resp);
+                        handlers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            std::thread::sleep(Duration::from_millis(20));
+                            let _ = stream.write_all(resp_c.as_bytes());
+                            let _ = stream.flush();
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let args = DoctorArgs {
+            bench: true,
+            format: DoctorBenchFormat::Md,
+            out: None,
+            cold_warm: true,
+            compare: false,
+            category: Some("general_web,jp_news,reddit".to_string()),
+            timeout: 10,
+            battery_url: Some(format!("http://{addr}")),
+        };
+
+        let t_probe = Instant::now();
+        let report = run_bench(&args).expect("run_bench mock");
+        let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        // Verify deterministic ordering: cold cases in exact battery order, then warm cases.
+        let expected_cases = select_battery_cases(args.category.as_deref()).unwrap();
+        assert_eq!(report.cases.len(), expected_cases.len() * 2);
+        for (i, c) in expected_cases.iter().enumerate() {
+            assert_eq!(report.cases[i].case_id, c.id);
+            assert_eq!(report.cases[i].pass, "cold");
+            assert_eq!(report.cases[expected_cases.len() + i].case_id, c.id);
+            assert_eq!(report.cases[expected_cases.len() + i].pass, "warm");
+        }
+
+        // Part B: Classification + Aggregation + Markdown formatting benchmark.
+        let page_text = format!(
+            "Welcome to RustScrapling Benchmark Page. {}",
+            "Detailed article content with clean HTML extraction and zero bot walls. ".repeat(120)
+        );
+        let mut agg_cases = Vec::with_capacity(200);
+        let cats = ["general_web", "jp_news", "reddit", "hostile", "official"];
+        for i in 0..200usize {
+            agg_cases.push(sample_case(
+                &format!("c_{i}"),
+                cats[i % cats.len()],
+                if i % 2 == 0 { "cold" } else { "warm" },
+                if i % 7 == 0 {
+                    BenchStatus::BotWall
+                } else if i % 11 == 0 {
+                    BenchStatus::Timeout
+                } else {
+                    BenchStatus::Ok
+                },
+                (i as u64 * 37) % 1200 + 25,
+            ));
+        }
+
+        let t_cpu = Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..2_000 {
+            let st1 = classify_case_outcome(
+                Some(200),
+                black_box(&page_text),
+                None,
+                None,
+                "Benchmark Page",
+                100,
+                &[200],
+            );
+            let st2 = classify_case_outcome(
+                None,
+                "",
+                Some("CONNECTION_RESET"),
+                Some("TCP Connection Reset by Peer"),
+                "Benchmark Page",
+                100,
+                &[200],
+            );
+            acc += st1.as_str().len() + st2.as_str().len();
+        }
+        for _ in 0..500 {
+            let rep = aggregate_report(sample_bench_env(), agg_cases.clone(), Some(65536), 4200);
+            let md = rep.to_markdown();
+            acc += md.len();
+        }
+        let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH doctor_bench: probe_wall={:.2} ms ({} cases) | cpu_classify_agg_md={:.2} ms (acc={})",
+            probe_ms,
+            report.cases.len(),
+            cpu_ms,
+            acc
+        );
     }
 }
