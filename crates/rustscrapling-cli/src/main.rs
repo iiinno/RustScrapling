@@ -38,6 +38,7 @@ mod research_filters;
 mod select_cmd;
 mod sessions;
 mod shell;
+mod skills_bundle;
 mod sources_common;
 mod sources_media;
 mod sources_official;
