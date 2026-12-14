@@ -89,7 +89,7 @@ Extract & Select:
   md  extract  scrape  select  similar  relocate  selector-gen
 
 Crawl & Research:
-  research  brain  verify  map  dossier  ledger  crawl  replay  x  reddit  social  official
+  research  brain  verify  map  dossier  ledger  mission  crawl  replay  x  reddit  social  official
 
 Auth, Daemon & Sessions:
   auth  daemon  session  network  learning
@@ -247,6 +247,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: crate::ledger::LedgerAction,
     },
+    /// Persistent evidence graph & hypothesis-splitting research mission (imozuru + grove-insight).
+    Mission(crate::mission::MissionArgs),
     /// Fetch X (Twitter) posts, comments, profiles, and searches without login via mirror ladders.
     X(crate::sources_x::XArgs),
     /// Fetch Reddit subreddits, search results, and post comments via a login-free mirror ladder.
