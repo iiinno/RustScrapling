@@ -255,6 +255,8 @@ pub(crate) enum Command {
     Social(crate::sources_social::SocialArgs),
     /// Extract transcripts, chapters, and links from YouTube, Podcast RSS, or subtitle URLs over pure HTTP.
     Media(crate::sources_media::MediaArgs),
+    /// Discover, magic-byte verify, and content-hash download images from a webpage or direct image URL.
+    Images(crate::media_download::ImagesArgs),
     /// Fetch official primary sources (SEC EDGAR, Japan e-Gov laws, World Bank, EDINET, e-Stat) as structured JSON/Markdown/CSV.
     Official(crate::sources_official::OfficialArgs),
     /// Deterministically re-extract content from a saved WARC/1.1 (.warc / .warc.gz) archive.

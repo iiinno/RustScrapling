@@ -27,6 +27,7 @@ mod limitbreak;
 mod logging;
 mod map;
 mod mcp_cmd;
+mod media_download;
 mod network;
 mod open_browser;
 mod output_controls;
@@ -159,6 +160,7 @@ fn run() -> Result<(), String> {
         Command::Reddit(args) => sources_reddit::run(args),
         Command::Social(args) => sources_social::run(args),
         Command::Media(args) => sources_media::run(args),
+        Command::Images(args) => media_download::run(args),
         Command::Official(args) => sources_official::run(args),
         Command::Replay {
             warc,
