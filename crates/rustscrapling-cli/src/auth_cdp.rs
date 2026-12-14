@@ -27,8 +27,8 @@ use rustscrapling_browser::{
     CdpCookie, LaunchOptions, NetGuard, CHROME_SANDBOX_HINT,
 };
 use rustscrapling_fetch::auth::{
-    auth_busy_error, auth_store_error, check_navigation_scope, host_matches_domain, AuthCookie,
-    AuthGrant, AuthProvider, AuthStore, PlaybookAuthSpec,
+    auth_busy_error, auth_store_error, check_navigation_scope, AuthCookie, AuthGrant, AuthProvider,
+    AuthStore, PlaybookAuthSpec,
 };
 use rustscrapling_fetch::auth_runtime::{
     AuthBrowserProvider, AuthCookiesFuture, AuthFetchFuture, AuthRuntime, AuthSsoFuture,
@@ -66,10 +66,10 @@ pub fn allow_plain_store_from_env() -> bool {
     std::env::var(AUTH_ALLOW_PLAIN_STORE_ENV)
         .ok()
         .is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
+            let trimmed = raw.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
         })
 }
 
@@ -176,10 +176,12 @@ impl CdpAuthBrowserProvider {
             .session_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            map.entry(session.to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        if let Some(existing) = map.get(session) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(AsyncMutex::new(()));
+        map.insert(session.to_owned(), Arc::clone(&created));
+        created
     }
 
     /// Resolve Chrome for Testing executable path (**never** Obscura; D-063).
@@ -212,13 +214,15 @@ impl CdpAuthBrowserProvider {
         else {
             return Ok(None);
         };
-        let lower = raw.to_ascii_lowercase();
-        if lower == "basic" && !self.allow_plain_store {
+        if raw.eq_ignore_ascii_case("basic") && !self.allow_plain_store {
             return Err(auth_store_error(format!(
                 "refusing --password-store=basic without explicit {AUTH_ALLOW_PLAIN_STORE_ENV}=1 (OS keyring is required for auth profiles)"
             )));
         }
-        if !ALLOWED_PASSWORD_STORES.contains(&lower.as_str()) {
+        let Some(&canonical) = ALLOWED_PASSWORD_STORES
+            .iter()
+            .find(|&&allowed| raw.eq_ignore_ascii_case(allowed))
+        else {
             return Err(FetchError::new(
                 FetchErrorKind::InvalidRequest,
                 format!("unsupported auth password store '{raw}'"),
@@ -226,8 +230,8 @@ impl CdpAuthBrowserProvider {
                     "Expected detect, gnome-libsecret, kwallet, kwallet5, kwallet6, or basic (with {AUTH_ALLOW_PLAIN_STORE_ENV}=1)"
                 ),
             ));
-        }
-        Ok(Some(lower))
+        };
+        Ok(Some(canonical.to_owned()))
     }
 
     /// Build [`LaunchOptions`] bound to the session's persistent `0700` profile.
@@ -472,42 +476,55 @@ impl AuthBrowserProvider for CdpAuthBrowserProvider {
     }
 }
 
+#[inline]
+fn clean_domain_slice(raw: &str) -> &str {
+    raw.trim().trim_start_matches('.').trim_end_matches('.')
+}
+
+/// Zero-allocation ASCII case-insensitive equivalent of `host_matches_domain`:
+/// returns `true` when `host` equals `domain` or is a strict subdomain of `domain`.
+#[inline]
+fn host_matches_domain_ascii(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    let d = domain.trim_end_matches('.');
+    if h.eq_ignore_ascii_case(d) {
+        return true;
+    }
+    if h.len() <= d.len() {
+        return false;
+    }
+    let split = h.len() - d.len();
+    h.as_bytes()[split - 1] == b'.' && h[split..].eq_ignore_ascii_case(d)
+}
+
 /// Convert raw CDP cookies into [`AuthCookie`] values, dropping identity
 /// provider session cookies and cookies outside `domain` before they can leave
 /// the auth browser layer (defense-in-depth alongside `filter_cookies_for_grant`).
 pub(crate) fn convert_and_scope_cookies(raw: Vec<CdpCookie>, domain: &str) -> Vec<AuthCookie> {
-    let target_domain = domain
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    raw.into_iter()
-        .filter_map(|cookie| {
-            let clean_dom = cookie
-                .domain
-                .trim()
-                .trim_start_matches('.')
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if clean_dom.is_empty() {
-                return None;
-            }
-            // Never export provider cookies outside the auth browser (#122 §3.3–§3.4).
-            if AuthProvider::all_provider_domains()
-                .iter()
-                .any(|p| host_matches_domain(&clean_dom, p))
-            {
-                return None;
-            }
-            if !target_domain.is_empty()
-                && !host_matches_domain(&target_domain, &clean_dom)
-                && !host_matches_domain(&clean_dom, &target_domain)
-            {
-                return None;
-            }
-            Some(cdp_cookie_to_auth_cookie(cookie))
-        })
-        .collect()
+    let target_domain = clean_domain_slice(domain);
+    let provider_domains = AuthProvider::all_provider_domains();
+    let mut out = Vec::new();
+    for cookie in raw {
+        let clean_dom = clean_domain_slice(&cookie.domain);
+        if clean_dom.is_empty() {
+            continue;
+        }
+        if !target_domain.is_empty()
+            && !host_matches_domain_ascii(target_domain, clean_dom)
+            && !host_matches_domain_ascii(clean_dom, target_domain)
+        {
+            continue;
+        }
+        // Never export provider cookies outside the auth browser (#122 §3.3–§3.4).
+        if provider_domains
+            .iter()
+            .any(|p| host_matches_domain_ascii(clean_dom, p))
+        {
+            continue;
+        }
+        out.push(cdp_cookie_to_auth_cookie(cookie));
+    }
+    out
 }
 
 pub(crate) fn cdp_cookie_to_auth_cookie(cookie: CdpCookie) -> AuthCookie {
@@ -532,11 +549,10 @@ pub(crate) fn cdp_cookie_to_auth_cookie(cookie: CdpCookie) -> AuthCookie {
 
 fn map_browser_error(err: BrowserError, session: &str, is_store_op: bool) -> FetchError {
     let detail = err.to_string();
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("singletonlock")
-        || lower.contains("processsingleton")
-        || lower.contains("profile appears to be in use")
-        || lower.contains("already in use")
+    if crate::vault::contains_ascii_case_insensitive(&detail, "singletonlock")
+        || crate::vault::contains_ascii_case_insensitive(&detail, "processsingleton")
+        || crate::vault::contains_ascii_case_insensitive(&detail, "profile appears to be in use")
+        || crate::vault::contains_ascii_case_insensitive(&detail, "already in use")
     {
         return auth_busy_error(session);
     }
@@ -572,8 +588,11 @@ fn map_browser_error(err: BrowserError, session: &str, is_store_op: bool) -> Fet
 fn url_matches_domain(url: &str, domain: &str) -> bool {
     url::Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .is_some_and(|host| host_matches_domain(&host, domain))
+        .and_then(|u| {
+            u.host_str()
+                .map(|host| host_matches_domain_ascii(host, domain))
+        })
+        .unwrap_or(false)
 }
 
 async fn wait_for_navigation_settle(page: &BrowserPage, previous_url: &str, timeout: Duration) {
@@ -765,5 +784,73 @@ mod tests {
             true,
         );
         assert_eq!(err.kind, FetchErrorKind::AuthBusy);
+    }
+
+    #[test]
+    #[ignore = "manual release micro-benchmark for Loop 3 Track L3-07"]
+    fn bench_auth_cdp_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. convert_and_scope_cookies over 2,000 CDP cookies x 50 iters
+        let raw_template: Vec<CdpCookie> = (0..2000)
+            .map(|i| {
+                let domain = match i % 10 {
+                    0 => ".app.example.com".to_owned(),
+                    1 => "example.com".to_owned(),
+                    2 => ".accounts.google.com".to_owned(),
+                    3 => ".login.microsoftonline.com".to_owned(),
+                    4 => ".github.com".to_owned(),
+                    _ => format!(".unrelated{}.test.invalid", i % 100),
+                };
+                CdpCookie {
+                    domain,
+                    name: format!("cookie_{i}"),
+                    value: format!("val_{i:06}"),
+                    path: if i % 4 == 0 {
+                        String::new()
+                    } else {
+                        "/app".to_owned()
+                    },
+                    secure: i % 2 == 0,
+                    expires: if i % 3 == 0 {
+                        Some(1_900_000_000.5)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        let mut scoped_total = 0usize;
+        for _ in 0..50 {
+            let scoped = convert_and_scope_cookies(raw_template.clone(), black_box("example.com"));
+            scoped_total += scoped.len();
+        }
+        let scope_us = t0.elapsed().as_micros();
+
+        // 2. url_matches_domain over 2,000 URLs x 20 iters
+        let urls: Vec<String> = (0..2000)
+            .map(|i| match i % 3 {
+                0 => format!("https://sub{}.example.com/page/{i}", i % 20),
+                1 => format!("https://accounts.google.com/o/oauth2/{i}"),
+                _ => format!("https://other{}.invalid/path/{i}", i % 50),
+            })
+            .collect();
+        let t1 = Instant::now();
+        let mut url_hits = 0usize;
+        for _ in 0..20 {
+            for u in &urls {
+                if url_matches_domain(black_box(u), black_box("example.com")) {
+                    url_hits += 1;
+                }
+            }
+        }
+        let url_us = t1.elapsed().as_micros();
+
+        println!(
+            "BENCH_AUTH_CDP scope_cookies_us={scope_us} total={scoped_total} | url_matches_us={url_us} hits={url_hits}"
+        );
     }
 }
