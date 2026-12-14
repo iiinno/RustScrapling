@@ -16,18 +16,18 @@ use url::Url;
 
 use super::commands::SearchLegOutcome;
 use super::http_and_nitter::{build_http_client, fetch_checked};
-use super::parsers::{epoch_to_iso8601, parse_timestamp, value_str, value_u64};
+use super::parsers::{epoch_to_iso8601, parse_timestamp, value_str, value_str_ref, value_u64};
 use super::*;
 
 pub(super) const DEFAULT_YAHOO_REALTIME_BASE: &str = "https://search.yahoo.co.jp/realtime/search";
 
-const YAHOO_BOT_WALL_MARKERS: &[&str] = &[
+const YAHOO_BOT_WALL_MARKERS_EXACT: &[&str] = &[
     "ロボットによるアクセス",
     "画像認証",
     "アクセスを制限しています",
-    "unusual traffic",
-    "access denied",
 ];
+
+const YAHOO_BOT_WALL_MARKERS_ASCII_CI: &[&str] = &["unusual traffic", "access denied"];
 
 /// Returns `true` if `s` contains any Japanese script character (Hiragana,
 /// Katakana, halfwidth Katakana, or CJK Unified/Compatibility Ideographs).
@@ -50,8 +50,12 @@ pub fn contains_japanese(s: &str) -> bool {
 /// its primary discovery leg (`--lang ja` or Japanese characters in query).
 pub fn is_japanese_search(query: &str, lang: Option<&str>) -> bool {
     if let Some(l) = lang {
-        let low = l.trim().to_ascii_lowercase();
-        if low == "ja" || low.starts_with("ja-") || low == "jp" {
+        let t = l.trim();
+        let b = t.as_bytes();
+        if t.eq_ignore_ascii_case("ja")
+            || t.eq_ignore_ascii_case("jp")
+            || (b.len() >= 3 && b[..2].eq_ignore_ascii_case(b"ja") && b[2] == b'-')
+        {
             return true;
         }
     }
@@ -62,14 +66,22 @@ pub fn is_japanese_search(query: &str, lang: Option<&str>) -> bool {
 /// `buzzTrend` (`--lang ja` or Japanese `--region`).
 pub fn is_japanese_trends(lang: Option<&str>, region: Option<&str>) -> bool {
     if let Some(l) = lang {
-        let low = l.trim().to_ascii_lowercase();
-        if low == "ja" || low.starts_with("ja-") {
+        let t = l.trim();
+        let b = t.as_bytes();
+        if t.eq_ignore_ascii_case("ja")
+            || (b.len() >= 3 && b[..2].eq_ignore_ascii_case(b"ja") && b[2] == b'-')
+        {
             return true;
         }
     }
     if let Some(r) = region {
-        let low = r.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "jp" | "jpn" | "japan" | "ja" | "日本") {
+        let t = r.trim();
+        if t.eq_ignore_ascii_case("jp")
+            || t.eq_ignore_ascii_case("jpn")
+            || t.eq_ignore_ascii_case("japan")
+            || t.eq_ignore_ascii_case("ja")
+            || t == "日本"
+        {
             return true;
         }
     }
@@ -79,63 +91,100 @@ pub fn is_japanese_trends(lang: Option<&str>, region: Option<&str>) -> bool {
 /// Lightweight byte/string scan to extract the JSON body inside
 /// `<script id="__NEXT_DATA__" ...>...</script>` without building a full DOM.
 pub fn extract_next_data_json(html: &str) -> Result<&str, ChannelFailure> {
+    const MARKER: &str = "__NEXT_DATA__";
     let bytes = html.as_bytes();
-    let mut pos = 0usize;
+    let mut search_pos = 0usize;
 
-    while pos < bytes.len() {
-        let Some(rel) = find_ascii_case_insensitive(&bytes[pos..], b"<script") else {
-            break;
+    // Fast path: jump directly to `__NEXT_DATA__` using std's optimized Two-Way search
+    // instead of scanning every `<script` tag in large HTML documents.
+    while let Some(rel) = html[search_pos..].find(MARKER) {
+        let marker_pos = search_pos + rel;
+        let after_marker = marker_pos + MARKER.len();
+        search_pos = after_marker;
+
+        // Verify `id="__NEXT_DATA__"`, `id='__NEXT_DATA__'`, or `id=__NEXT_DATA__`.
+        let before = &bytes[..marker_pos];
+        let is_id_attr = if before.ends_with(b"id=\"") {
+            after_marker < bytes.len() && bytes[after_marker] == b'"'
+        } else if before.ends_with(b"id='") {
+            after_marker < bytes.len() && bytes[after_marker] == b'\''
+        } else if before.ends_with(b"id=") {
+            after_marker < bytes.len()
+                && (bytes[after_marker].is_ascii_whitespace() || bytes[after_marker] == b'>')
+        } else {
+            false
         };
-        let tag_start = pos + rel;
-        let after_name = tag_start + b"<script".len();
-        if after_name >= bytes.len() {
-            break;
-        }
-        // Ensure `<script` is followed by whitespace or `>`
-        let next_b = bytes[after_name];
-        if !next_b.is_ascii_whitespace() && next_b != b'>' {
-            pos = after_name;
+        if !is_id_attr {
             continue;
         }
 
-        let Some(gt_rel) = bytes[after_name..].iter().position(|&b| b == b'>') else {
-            break;
-        };
-        let attrs_end = after_name + gt_rel;
-        let attrs = &html[after_name..attrs_end];
-
-        let is_next_data = attrs.contains("id=\"__NEXT_DATA__\"")
-            || attrs.contains("id='__NEXT_DATA__'")
-            || attrs.contains("id=__NEXT_DATA__");
-
-        let content_start = attrs_end + 1;
-        if is_next_data {
-            let Some(close_rel) = find_ascii_case_insensitive(&bytes[content_start..], b"</script")
-            else {
-                return Err(ChannelFailure::new(
-                    ChannelFailureKind::SchemaDrift,
-                    Some(200),
-                    "unterminated <script id=\"__NEXT_DATA__\"> tag in Yahoo! Realtime HTML",
-                ));
-            };
-            let json_slice = html[content_start..content_start + close_rel].trim();
-            if json_slice.is_empty() {
-                return Err(ChannelFailure::new(
-                    ChannelFailureKind::SchemaDrift,
-                    Some(200),
-                    "empty <script id=\"__NEXT_DATA__\"> payload in Yahoo! Realtime HTML",
-                ));
+        // Scan backward to the opening `<` of this tag (abort if we hit `>` first).
+        let mut lt_pos = None;
+        let mut i = marker_pos;
+        while i > 0 {
+            i -= 1;
+            let b = bytes[i];
+            if b == b'<' {
+                lt_pos = Some(i);
+                break;
             }
-            return Ok(json_slice);
+            if b == b'>' {
+                break;
+            }
+        }
+        let Some(tag_start) = lt_pos else {
+            continue;
+        };
+        let after_name = tag_start + b"<script".len();
+        if after_name >= marker_pos
+            || !bytes[tag_start..after_name].eq_ignore_ascii_case(b"<script")
+            || !bytes[after_name].is_ascii_whitespace()
+        {
+            continue;
         }
 
-        pos = content_start;
+        let Some(gt_rel) = bytes[after_marker..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let content_start = after_marker + gt_rel + 1;
+
+        // Fast path: lowercase `</script` via std Two-Way search, fallback to ASCII CI.
+        let close_rel = html[content_start..]
+            .find("</script")
+            .or_else(|| find_ascii_case_insensitive_str(&html[content_start..], "</script"));
+        let Some(close_rel) = close_rel else {
+            return Err(ChannelFailure::new(
+                ChannelFailureKind::SchemaDrift,
+                Some(200),
+                "unterminated <script id=\"__NEXT_DATA__\"> tag in Yahoo! Realtime HTML",
+            ));
+        };
+        let json_slice = html[content_start..content_start + close_rel].trim();
+        if json_slice.is_empty() {
+            return Err(ChannelFailure::new(
+                ChannelFailureKind::SchemaDrift,
+                Some(200),
+                "empty <script id=\"__NEXT_DATA__\"> payload in Yahoo! Realtime HTML",
+            ));
+        }
+        return Ok(json_slice);
     }
 
-    // Check for Yahoo-specific bot-wall / block page markers before blaming schema drift.
-    let lower = html.to_ascii_lowercase();
-    for marker in YAHOO_BOT_WALL_MARKERS {
-        if html.contains(marker) || lower.contains(marker) {
+    // Zero-allocation bot-wall detection (no full-document `to_ascii_lowercase()`).
+    // Skip multi-byte Japanese UTF-8 markers when the document is pure ASCII.
+    if !html.is_ascii() {
+        for marker in YAHOO_BOT_WALL_MARKERS_EXACT {
+            if html.contains(marker) {
+                return Err(ChannelFailure::new(
+                    ChannelFailureKind::BotWall,
+                    Some(200),
+                    format!("Yahoo! Realtime bot-wall detected (marker: {marker})"),
+                ));
+            }
+        }
+    }
+    for marker in YAHOO_BOT_WALL_MARKERS_ASCII_CI {
+        if find_ascii_case_insensitive_str(html, marker).is_some() {
             return Err(ChannelFailure::new(
                 ChannelFailureKind::BotWall,
                 Some(200),
@@ -151,18 +200,35 @@ pub fn extract_next_data_json(html: &str) -> Result<&str, ChannelFailure> {
     ))
 }
 
-fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+fn find_ascii_case_insensitive_str(haystack: &str, needle: &str) -> Option<usize> {
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    if n_bytes.is_empty() || h_bytes.len() < n_bytes.len() {
         return None;
     }
-    let first_low = needle[0].to_ascii_lowercase();
-    let first_up = needle[0].to_ascii_uppercase();
-    let last_start = haystack.len() - needle.len();
+    let last_start = h_bytes.len() - n_bytes.len();
+    // Anchor on a non-alphabetic ASCII byte (e.g. `<` or ` `) and delegate to
+    // `str::find(char)` which uses std's SWAR/SIMD `memchr`.
+    if let Some(anchor_off) = n_bytes.iter().position(|b| !b.is_ascii_alphabetic()) {
+        let anchor_char = n_bytes[anchor_off] as char;
+        let mut pos = 0usize;
+        while pos <= last_start {
+            let search_slice = &haystack[pos + anchor_off..=last_start + anchor_off];
+            let rel = search_slice.find(anchor_char)?;
+            let start = pos + rel;
+            if h_bytes[start..start + n_bytes.len()].eq_ignore_ascii_case(n_bytes) {
+                return Some(start);
+            }
+            pos = start + 1;
+        }
+        return None;
+    }
+
+    let first_low = n_bytes[0].to_ascii_lowercase();
     let mut i = 0usize;
     while i <= last_start {
-        let b = haystack[i];
-        if (b == first_low || b == first_up)
-            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        if (h_bytes[i] | 0x20) == first_low
+            && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
         {
             return Some(i);
         }
@@ -213,30 +279,56 @@ fn value_i64(val: &Value, keys: &[&str]) -> Option<i64> {
     None
 }
 
-fn extract_yahoo_media_urls(entry: &Value) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_url = |u: &str| {
+fn extract_yahoo_media(entry: &Value) -> (Vec<String>, Vec<XMediaItem>) {
+    let mut urls: Vec<String> = Vec::new();
+    let mut items: Vec<XMediaItem> = Vec::new();
+
+    let push_media = |urls: &mut Vec<String>,
+                      items: &mut Vec<XMediaItem>,
+                      u: &str,
+                      kind: Option<&str>,
+                      alt_text: Option<&str>,
+                      width: Option<u64>,
+                      height: Option<u64>| {
         let trimmed = u.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-            urls.push(trimmed.to_owned());
+        if !trimmed.is_empty() && !urls.iter().any(|existing| existing == trimmed) {
+            let owned = trimmed.to_owned();
+            urls.push(owned.clone());
+            items.push(XMediaItem {
+                url: owned,
+                kind: kind.map(str::to_owned),
+                alt_text: alt_text
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                width,
+                height,
+            });
         }
     };
 
     if let Some(arr) = entry.get("media").and_then(Value::as_array) {
+        urls.reserve(arr.len());
+        items.reserve(arr.len());
         for item in arr {
             if let Some(s) = item.as_str() {
-                push_url(s);
+                push_media(&mut urls, &mut items, s, None, None, None, None);
                 continue;
             }
-            if let Some(u) = value_str(
+            let outer_kind = value_str_ref(item, &["type", "kind", "mediaType"]);
+            let outer_alt = value_str_ref(item, &["altText", "alt_text", "alt"]);
+            let outer_w = value_u64(item, &["width"]);
+            let outer_h = value_u64(item, &["height"]);
+            if let Some(u) = value_str_ref(
                 item,
                 &["url", "mediaUrl", "imageUrl", "thumbnailUrl", "src"],
             ) {
-                push_url(&u);
+                push_media(
+                    &mut urls, &mut items, u, outer_kind, outer_alt, outer_w, outer_h,
+                );
             }
             if let Some(inner) = item.get("item") {
-                if let Some(u) = value_str(
+                if let Some(u) = value_str_ref(
                     inner,
                     &[
                         "mediaUrl",
@@ -246,28 +338,52 @@ fn extract_yahoo_media_urls(entry: &Value) -> Vec<String> {
                         "mediaUrlHttps",
                     ],
                 ) {
-                    push_url(&u);
+                    let kind = value_str_ref(inner, &["type", "kind"]).or(outer_kind);
+                    let alt = value_str_ref(inner, &["altText", "alt_text", "alt"]).or(outer_alt);
+                    let w = value_u64(inner, &["width"]).or(outer_w);
+                    let h = value_u64(inner, &["height"]).or(outer_h);
+                    push_media(&mut urls, &mut items, u, kind, alt, w, h);
                 }
             }
         }
     }
-    urls
+    (urls, items)
+}
+
+fn extract_yahoo_card(entry: &Value) -> Option<XCardPreview> {
+    let card = entry
+        .get("card")
+        .or_else(|| entry.get("linkCard"))
+        .or_else(|| entry.get("urlCard"))?;
+    let title = value_str(card, &["title", "headline"]);
+    let description = value_str(card, &["description", "summary"]);
+    let url = value_str(card, &["url", "expandedUrl", "linkUrl"]);
+    let domain = value_str(card, &["domain", "siteName"]);
+    let image_url = value_str(card, &["imageUrl", "thumbnailUrl", "image"]);
+    if title.is_some() || description.is_some() || url.is_some() {
+        Some(XCardPreview {
+            title,
+            description,
+            url,
+            domain,
+            image_url,
+        })
+    } else {
+        None
+    }
 }
 
 fn extract_string_list(entry: &Value, key: &str, obj_keys: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = entry.get(key).and_then(Value::as_array) {
-        for item in arr {
-            let candidate = item
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| value_str(item, obj_keys));
-            if let Some(s) = candidate {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                    out.push(trimmed.to_owned());
-                }
+    let Some(arr) = entry.get(key).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let candidate = item.as_str().or_else(|| value_str_ref(item, obj_keys));
+        if let Some(s) = candidate {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
             }
         }
     }
@@ -275,25 +391,33 @@ fn extract_string_list(entry: &Value, key: &str, obj_keys: &[&str]) -> Vec<Strin
 }
 
 fn extract_display_text(entry: &Value) -> String {
-    if let Some(s) = value_str(entry, &["displayText", "display_text", "text"]) {
-        return s;
+    if let Some(s) = value_str_ref(entry, &["displayText", "display_text", "text"]) {
+        return s.to_owned();
     }
     if let Some(arr) = entry.get("displayText").and_then(Value::as_array) {
-        let parts: Vec<String> = arr
-            .iter()
-            .filter_map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| value_str(v, &["text", "body"]))
-            })
-            .collect();
-        return parts.join("");
+        let mut total_len = 0usize;
+        for v in arr {
+            if let Some(s) = v.as_str().or_else(|| value_str_ref(v, &["text", "body"])) {
+                total_len += s.len();
+            }
+        }
+        let mut out = String::with_capacity(total_len);
+        for v in arr {
+            if let Some(s) = v.as_str().or_else(|| value_str_ref(v, &["text", "body"])) {
+                out.push_str(s);
+            }
+        }
+        return out;
     }
     String::new()
 }
 
 /// Parse a single entry from `props.pageProps.pageData.timeline.entry[]`.
 pub fn parse_yahoo_entry(entry: &Value, channel: &str) -> Option<XPost> {
+    parse_yahoo_entry_inner(entry, channel, 0)
+}
+
+fn parse_yahoo_entry_inner(entry: &Value, channel: &str, depth: u8) -> Option<XPost> {
     let id = value_str(entry, &["id", "tweetId", "id_str"]).or_else(|| {
         entry
             .get("id")
@@ -301,9 +425,10 @@ pub fn parse_yahoo_entry(entry: &Value, channel: &str) -> Option<XPost> {
             .map(|n| n.to_string())
     })?;
 
-    let author_handle = value_str(entry, &["screenName", "screen_name"])
-        .map(|h| h.trim_start_matches('@').to_owned())
-        .filter(|h| !h.is_empty());
+    let author_handle = value_str_ref(entry, &["screenName", "screen_name"])
+        .map(|h| h.trim_start_matches('@'))
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned);
     let author_name = value_str(entry, &["name", "userName"]);
     let text = extract_display_text(entry);
 
@@ -315,11 +440,11 @@ pub fn parse_yahoo_entry(entry: &Value, channel: &str) -> Option<XPost> {
     let (created_epoch, created_at) =
         if let Some(ep) = value_i64(entry, &["createdAt", "created_at"]) {
             (Some(ep), Some(epoch_to_iso8601(ep)))
-        } else if let Some(raw_ts) = value_str(entry, &["createdAt", "created_at"]) {
-            if let Some((ep, iso)) = parse_timestamp(&raw_ts) {
+        } else if let Some(raw_ts) = value_str_ref(entry, &["createdAt", "created_at"]) {
+            if let Some((ep, iso)) = parse_timestamp(raw_ts) {
                 (Some(ep), Some(iso))
             } else {
-                (None, Some(raw_ts))
+                (None, Some(raw_ts.to_owned()))
             }
         } else {
             (None, None)
@@ -328,9 +453,21 @@ pub fn parse_yahoo_entry(entry: &Value, channel: &str) -> Option<XPost> {
     let likes = value_u64(entry, &["likesCount", "likes_count", "likes"]);
     let retweets = value_u64(entry, &["rtCount", "rt_count", "retweets"]);
     let replies = value_u64(entry, &["replyCount", "reply_count", "replies"]);
-    let media_urls = extract_yahoo_media_urls(entry);
+    let (media_urls, media_items) = extract_yahoo_media(entry);
+    let card = extract_yahoo_card(entry);
     let mentions = extract_string_list(entry, "mentions", &["screenName", "name", "text"]);
     let hashtags = extract_string_list(entry, "hashtags", &["text", "tag", "name"]);
+
+    let quote = if depth == 0 {
+        entry
+            .get("quote")
+            .or_else(|| entry.get("quotedTweet"))
+            .or_else(|| entry.get("quoted_tweet"))
+            .and_then(|q| parse_yahoo_entry_inner(q, channel, 1))
+            .map(Box::new)
+    } else {
+        None
+    };
 
     let in_reply_to_id = value_str(entry, &["inReplyTo", "in_reply_to", "inReplyToStatusId"])
         .or_else(|| {
@@ -362,8 +499,11 @@ pub fn parse_yahoo_entry(entry: &Value, channel: &str) -> Option<XPost> {
         lang: value_str(entry, &["lang"]).or_else(|| Some("ja".to_owned())),
         in_reply_to_id,
         media_urls,
+        media_items,
+        card,
         mentions,
         hashtags,
+        quote,
         hydrated: if has_full_payload { Some(true) } else { None },
         source_channel: Some(channel.to_owned()),
         kind: Some("post".to_owned()),
@@ -417,7 +557,7 @@ pub fn parse_yahoo_timeline_html(
         })?;
 
     let mut posts = Vec::with_capacity(entries.len());
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(entries.len());
     for item in entries {
         if let Some(post) = parse_yahoo_entry(item, channel) {
             if seen.insert(post.id.clone()) {
