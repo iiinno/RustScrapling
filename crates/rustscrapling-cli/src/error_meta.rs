@@ -16,7 +16,9 @@
 //! - `5`: authentication or login required
 //! - `6`: empty body, thin content, needs rendering, or render failed
 
+use std::borrow::Cow;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use serde_json::{json, Map, Value};
@@ -33,53 +35,55 @@ pub const EXIT_CONTENT_INSUFFICIENT: u8 = 6;
 const CANONICAL_BIN: &str = "rustscrapling";
 const SHORT_BIN: &str = "rscr";
 
+/// Sorted alphabetically for O(log N) binary search.
 const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "auto",
-    "get",
-    "fetch",
-    "stealth",
-    "post",
-    "put",
-    "delete",
-    "md",
-    "extract",
-    "scrape",
-    "select",
-    "similar",
-    "relocate",
-    "selector-gen",
-    "research",
-    "brain",
-    "verify",
-    "map",
-    "dossier",
-    "ledger",
-    "crawl",
-    "replay",
-    "media",
-    "social",
-    "official",
-    "auth",
-    "daemon",
-    "session",
-    "network",
-    "learning",
-    "mcp",
-    "skills",
-    "shell",
-    "plugin",
-    "vault",
     "adapter",
     "app",
-    "install",
+    "auth",
+    "auto",
+    "brain",
+    "crawl",
+    "daemon",
+    "delete",
     "doctor",
+    "dossier",
+    "extract",
+    "fetch",
+    "get",
+    "install",
+    "learning",
+    "ledger",
+    "map",
+    "mcp",
+    "md",
+    "media",
+    "network",
+    "official",
     "persona",
+    "plugin",
+    "post",
+    "put",
+    "relocate",
+    "replay",
+    "research",
+    "scrape",
+    "select",
+    "selector-gen",
+    "session",
+    "shell",
+    "similar",
+    "skills",
+    "social",
+    "stealth",
+    "vault",
+    "verify",
     "x",
 ];
 
 /// CLI flags that consume the following argv token as their value.
 /// Used solely to skip flag values (such as `--proxy` URLs or `-H` headers)
 /// when locating the positional target URL for `suggested_command`.
+/// Sorted in ASCII lexicographical order for O(log N) binary search.
 const VALUE_TAKING_FLAGS: &[&str] = &[
     "--accept-language",
     "--account",
@@ -112,6 +116,7 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--loglevel",
     "--max-chars",
     "--min-confidence",
+    "--name",
     "--obscura-path",
     "--only-main-content",
     "--out",
@@ -127,7 +132,6 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--query",
     "--regex",
     "--retries",
-    "--name",
     "--section",
     "--selector",
     "--session",
@@ -244,30 +248,30 @@ const SENSITIVE_VALUE_PREFIXES_EXACT: &[&str] = &[
 ];
 
 #[derive(Debug, Default)]
-struct InvocationContext {
-    subcommand: Option<String>,
-    unknown_subcommand: Option<String>,
-    nested_subcommand: Option<String>,
-    target_url: Option<String>,
+struct InvocationContext<'a> {
+    subcommand: Option<&'a str>,
+    unknown_subcommand: Option<&'a str>,
+    nested_subcommand: Option<&'a str>,
+    target_url: Option<&'a str>,
     timeout_secs: Option<u64>,
 }
 
-impl InvocationContext {
-    fn from_raw_args(raw_args: &[OsString]) -> Self {
+impl<'a> InvocationContext<'a> {
+    fn from_raw_args(raw_args: &'a [OsString]) -> Self {
         let mut ctx = Self::default();
         let Some(first) = raw_args.get(1).and_then(|s| s.to_str()) else {
             return ctx;
         };
 
         let start_idx = if looks_like_http_url(first) {
-            ctx.subcommand = Some("auto".to_owned());
-            ctx.target_url = Some(first.to_owned());
+            ctx.subcommand = Some("auto");
+            ctx.target_url = Some(first);
             2
         } else {
-            if KNOWN_SUBCOMMANDS.contains(&first) {
-                ctx.subcommand = Some(first.to_owned());
+            if KNOWN_SUBCOMMANDS.binary_search(&first).is_ok() {
+                ctx.subcommand = Some(first);
             } else if !first.starts_with('-') {
-                ctx.unknown_subcommand = Some(first.to_owned());
+                ctx.unknown_subcommand = Some(first);
             }
             if first == "extract" {
                 if let Some(nested) = raw_args
@@ -276,9 +280,9 @@ impl InvocationContext {
                     .filter(|s| !s.starts_with('-'))
                 {
                     if looks_like_http_url(nested) {
-                        ctx.target_url = Some(nested.to_owned());
+                        ctx.target_url = Some(nested);
                     } else {
-                        ctx.nested_subcommand = Some(nested.to_owned());
+                        ctx.nested_subcommand = Some(nested);
                     }
                     3
                 } else {
@@ -289,10 +293,10 @@ impl InvocationContext {
             }
         };
 
-        let is_extract = ctx.subcommand.as_deref() == Some("extract");
+        let is_extract = ctx.subcommand == Some("extract");
         let accept_url_positional = ctx.unknown_subcommand.is_some()
             || matches!(
-                ctx.subcommand.as_deref(),
+                ctx.subcommand,
                 Some(
                     "auto"
                         | "get"
@@ -319,7 +323,7 @@ impl InvocationContext {
                 i += 1;
                 continue;
             }
-            if !after_double_dash {
+            if !after_double_dash && arg.starts_with('-') {
                 if arg == "--timeout" {
                     if !is_extract {
                         if let Some(val) = raw_args.get(i + 1).and_then(|s| s.to_str()) {
@@ -336,18 +340,16 @@ impl InvocationContext {
                     i += 1;
                     continue;
                 }
-                if VALUE_TAKING_FLAGS.contains(&arg) {
+                if VALUE_TAKING_FLAGS.binary_search(&arg).is_ok() {
                     i += 2;
                     continue;
                 }
-                if arg.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
+                i += 1;
+                continue;
             }
 
             if accept_url_positional && ctx.target_url.is_none() && looks_like_http_url(arg) {
-                ctx.target_url = Some(arg.to_owned());
+                ctx.target_url = Some(arg);
             }
             i += 1;
         }
@@ -355,10 +357,10 @@ impl InvocationContext {
     }
 
     fn is_http_only_command(&self) -> bool {
-        match self.subcommand.as_deref() {
+        match self.subcommand {
             Some("get" | "post" | "put" | "delete" | "md" | "scrape") => true,
             Some("extract") => matches!(
-                self.nested_subcommand.as_deref(),
+                self.nested_subcommand,
                 Some("get" | "post" | "put" | "delete")
             ),
             _ => false,
@@ -366,23 +368,17 @@ impl InvocationContext {
     }
 
     fn is_browser_command(&self) -> bool {
-        match self.subcommand.as_deref() {
+        match self.subcommand {
             Some("fetch" | "stealth") => true,
-            Some("extract") => matches!(
-                self.nested_subcommand.as_deref(),
-                Some("fetch" | "stealthy-fetch")
-            ),
+            Some("extract") => matches!(self.nested_subcommand, Some("fetch" | "stealthy-fetch")),
             _ => false,
         }
     }
 
     fn is_mutating_command(&self) -> bool {
-        match self.subcommand.as_deref() {
+        match self.subcommand {
             Some("post" | "put" | "delete") => true,
-            Some("extract") => matches!(
-                self.nested_subcommand.as_deref(),
-                Some("post" | "put" | "delete")
-            ),
+            Some("extract") => matches!(self.nested_subcommand, Some("post" | "put" | "delete")),
             _ => false,
         }
     }
@@ -394,7 +390,7 @@ impl InvocationContext {
         if self.is_mutating_command() {
             return None;
         }
-        match self.subcommand.as_deref() {
+        match self.subcommand {
             Some("get") => Some("get"),
             Some("fetch") => Some("fetch"),
             Some("stealth") => Some("stealth"),
@@ -419,71 +415,103 @@ fn looks_like_http_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
-/// Static exit code mapping for an `error.kind` label.
-pub fn exit_code_for_kind(kind: &str) -> u8 {
-    match kind {
-        "invalid_request" | "invalid_arguments" | "invalid_url" => EXIT_INVALID_ARGS,
-        "timeout"
-        | "stage_timeout"
-        | "rate_limited"
-        | "dns"
-        | "connection_reset"
-        | "unexpected_eof"
-        | "proxy"
-        | "auth_busy"
-        | "transport"
-        | "x_backend_unavailable" => EXIT_TRANSIENT,
-        "source_refused" | "blocked" | "blocked_by_policy" | "bot_wall" | "cert_pinned" => {
-            EXIT_BLOCKED
-        }
-        "login_required"
-        | "login_wall"
-        | "auth_required"
-        | "auth_consent_required"
-        | "auth_scope" => EXIT_AUTH_REQUIRED,
-        "empty"
-        | "needs_rendering"
-        | "render_failed"
-        | "thin"
-        | "soft_404"
-        | "adapter_broken"
-        | "app_adapter_broken"
-        | "app_endpoint_gone"
-        | "app_upgrade_required"
-        | "app_schema_drift" => EXIT_CONTENT_INSUFFICIENT,
-        _ => EXIT_OTHER,
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
     }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn starts_with_ascii_ignore_case(haystack: &str, prefix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix_lower.as_bytes();
+    h.len() >= p.len() && h[..p.len()].eq_ignore_ascii_case(p)
+}
+
+#[inline]
+fn is_sensitive_query_token(tok: &str) -> bool {
+    // Longest entry in SENSITIVE_QUERY_TOKENS is "authorization" (13 bytes).
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || bytes.len() > 13 {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        if !src.is_ascii() {
+            return false;
+        }
+        *dst = src.to_ascii_lowercase();
+    }
+    // SAFETY: every byte copied into `buf[..bytes.len()]` was verified ASCII.
+    let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+    SENSITIVE_QUERY_TOKENS.binary_search(&lower).is_ok()
+}
+
+/// Static exit code mapping for an `error.kind` label.
+#[allow(dead_code)]
+pub fn exit_code_for_kind(kind: &str) -> u8 {
+    base_meta_for_kind(kind).0
 }
 
 /// Default `(exit_code, retryable, suggested_action)` for a static `error.kind`
 /// label (also shared with `--help-json` so runtime and schema never drift).
 fn base_meta_for_kind(kind: &str) -> (u8, bool, &'static str) {
-    let code = exit_code_for_kind(kind);
     match kind {
-        "invalid_request" | "invalid_arguments" | "invalid_url" => (code, false, "fix_arguments"),
-        "timeout" | "stage_timeout" => (code, true, "increase_timeout"),
-        "rate_limited" => (code, true, "wait_retry_after"),
-        "dns" | "connection_reset" | "unexpected_eof" | "auth_busy" => (code, true, "retry"),
-        "proxy" => (code, true, "check_proxy"),
-        "x_backend_unavailable" => (code, true, "check_x_backends"),
-        "bot_wall" => (code, false, "escalate_browser"),
-        "source_refused" | "blocked" | "blocked_by_policy" => (code, false, "respect_block"),
+        "invalid_request" | "invalid_arguments" | "invalid_url" => {
+            (EXIT_INVALID_ARGS, false, "fix_arguments")
+        }
+        "timeout" | "stage_timeout" => (EXIT_TRANSIENT, true, "increase_timeout"),
+        "rate_limited" => (EXIT_TRANSIENT, true, "wait_retry_after"),
+        "dns" | "connection_reset" | "unexpected_eof" | "auth_busy" | "transport" => {
+            (EXIT_TRANSIENT, true, "retry")
+        }
+        "proxy" => (EXIT_TRANSIENT, true, "check_proxy"),
+        "x_backend_unavailable" => (EXIT_TRANSIENT, true, "check_x_backends"),
+        "bot_wall" => (EXIT_BLOCKED, false, "escalate_browser"),
+        "source_refused" | "blocked" | "blocked_by_policy" => {
+            (EXIT_BLOCKED, false, "respect_block")
+        }
+        "cert_pinned" => (EXIT_BLOCKED, false, "inspect_input"),
         "login_required"
         | "login_wall"
         | "auth_required"
         | "auth_consent_required"
-        | "auth_scope" => (code, false, "auth_add"),
-        "empty" | "needs_rendering" | "thin" => (code, false, "escalate_browser"),
-        "soft_404" | "render_failed" => (code, true, "escalate_browser"),
+        | "auth_scope" => (EXIT_AUTH_REQUIRED, false, "auth_add"),
+        "empty" | "needs_rendering" | "thin" => {
+            (EXIT_CONTENT_INSUFFICIENT, false, "escalate_browser")
+        }
+        "soft_404" | "render_failed" => (EXIT_CONTENT_INSUFFICIENT, true, "escalate_browser"),
+        "adapter_broken"
+        | "app_adapter_broken"
+        | "app_endpoint_gone"
+        | "app_upgrade_required"
+        | "app_schema_drift" => (EXIT_CONTENT_INSUFFICIENT, false, "inspect_input"),
         "unavailable"
         | "browser_missing"
         | "browser_unavailable"
         | "browser_sandbox_unavailable"
-        | "browser" => (code, false, "install_browser"),
-        "transport" => (code, true, "retry"),
-        "not_running" => (code, false, "start_daemon"),
-        "unsupported" => (code, false, "fix_arguments"),
-        _ => (code, false, "inspect_input"),
+        | "browser" => (EXIT_OTHER, false, "install_browser"),
+        "not_running" => (EXIT_OTHER, false, "start_daemon"),
+        "unsupported" => (EXIT_OTHER, false, "fix_arguments"),
+        _ => (EXIT_OTHER, false, "inspect_input"),
     }
 }
 
@@ -561,23 +589,22 @@ pub fn classify_plain_error(message: &str) -> (&'static str, &'static str) {
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    if lower == "code" {
+    if trimmed.eq_ignore_ascii_case("code") {
         return true;
     }
     if SENSITIVE_QUERY_SUBSTRINGS
         .iter()
-        .any(|needle| lower.contains(needle))
+        .any(|needle| contains_ascii_ignore_case(trimmed, needle))
     {
         return true;
     }
-    lower
+    trimmed
         .split(['_', '-', '.', '[', ']'])
-        .filter(|tok| !tok.is_empty())
-        .any(|tok| SENSITIVE_QUERY_TOKENS.contains(&tok))
+        .any(is_sensitive_query_token)
 }
 
 fn looks_like_jwt(value: &str) -> bool {
@@ -603,16 +630,17 @@ fn is_sensitive_value(value: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
     if SENSITIVE_VALUE_PREFIXES_CI
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| starts_with_ascii_ignore_case(trimmed, prefix))
     {
         return true;
     }
-    if SENSITIVE_VALUE_PREFIXES_EXACT
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+    let first = trimmed.as_bytes()[0];
+    if matches!(first, b'A' | b'g' | b'h' | b'n' | b'p' | b'r' | b's' | b'x')
+        && SENSITIVE_VALUE_PREFIXES_EXACT
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
     {
         return true;
     }
@@ -635,9 +663,15 @@ pub fn sanitize_url(raw: &str) -> Option<String> {
         return None;
     }
     parsed.host_str()?;
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.set_fragment(None);
+    if !parsed.username().is_empty() {
+        let _ = parsed.set_username("");
+    }
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(None);
+    }
+    if parsed.fragment().is_some() {
+        parsed.set_fragment(None);
+    }
 
     if let Some(segments) = parsed.path_segments() {
         for seg in segments {
@@ -647,15 +681,22 @@ pub fn sanitize_url(raw: &str) -> Option<String> {
         }
     }
 
-    let safe_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, v)| !is_sensitive_query_key(k) && !is_sensitive_value(v))
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    if safe_pairs.is_empty() {
-        parsed.set_query(None);
-    } else {
-        parsed.query_pairs_mut().clear().extend_pairs(safe_pairs);
+    if parsed.query().is_some() {
+        let has_sensitive = parsed
+            .query_pairs()
+            .any(|(k, v)| is_sensitive_query_key(&k) || is_sensitive_value(&v));
+        if has_sensitive {
+            let safe_pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, v)| !is_sensitive_query_key(k) && !is_sensitive_value(v))
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if safe_pairs.is_empty() {
+                parsed.set_query(None);
+            } else {
+                parsed.query_pairs_mut().clear().extend_pairs(safe_pairs);
+            }
+        }
     }
     Some(parsed.into())
 }
@@ -676,19 +717,23 @@ fn extract_safe_host(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(host.to_ascii_lowercase())
+    } else {
+        Some(host.to_owned())
+    }
 }
 
 /// Format an argument for a shell-safe command suggestion.
-fn shell_token(arg: &str) -> String {
+fn shell_token(arg: &str) -> Cow<'_, str> {
     let bare_safe = !arg.is_empty()
         && arg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'));
     if bare_safe {
-        arg.to_owned()
+        Cow::Borrowed(arg)
     } else {
-        format!("'{}'", arg.replace('\'', r"'\''"))
+        Cow::Owned(format!("'{}'", arg.replace('\'', r"'\''")))
     }
 }
 
@@ -713,28 +758,25 @@ fn attempts_include_browser(error_obj: &Map<String, Value>) -> bool {
                 item.get("tier")
                     .and_then(Value::as_str)
                     .is_some_and(|tier| {
-                        matches!(
-                            tier.to_ascii_lowercase().as_str(),
-                            "browser" | "obscura" | "chrome" | "stealth" | "cdp"
-                        )
+                        tier.eq_ignore_ascii_case("browser")
+                            || tier.eq_ignore_ascii_case("obscura")
+                            || tier.eq_ignore_ascii_case("chrome")
+                            || tier.eq_ignore_ascii_case("stealth")
+                            || tier.eq_ignore_ascii_case("cdp")
                     })
             })
         })
 }
 
 fn is_proxy_transport(message: &str, hint: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    let h = hint.to_ascii_lowercase();
-    m.contains("proxy") || h.contains("proxy")
+    contains_ascii_ignore_case(message, "proxy") || contains_ascii_ignore_case(hint, "proxy")
 }
 
 fn is_redirect_loop(message: &str, hint: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    let h = hint.to_ascii_lowercase();
-    m.contains("too many redirects")
-        || m.contains("err_too_many_redirects")
-        || m.contains("redirect loop")
-        || h.contains("redirect loop")
+    contains_ascii_ignore_case(message, "too many redirects")
+        || contains_ascii_ignore_case(message, "err_too_many_redirects")
+        || contains_ascii_ignore_case(message, "redirect loop")
+        || contains_ascii_ignore_case(hint, "redirect loop")
 }
 
 fn canonical_root_for_redirect(url: &str) -> Option<String> {
@@ -748,14 +790,13 @@ fn canonical_root_for_redirect(url: &str) -> Option<String> {
     parsed.set_path("/");
     parsed.set_query(None);
     parsed.set_fragment(None);
-    Some(parsed.to_string())
+    Some(parsed.into())
 }
 
-fn extract_suggested_command(ctx: &InvocationContext, safe_url: Option<&str>) -> String {
+fn extract_suggested_command(ctx: &InvocationContext<'_>, safe_url: Option<&str>) -> String {
     const EXTRACT_SUBCOMMANDS: &[&str] = &["get", "post", "put", "delete", "fetch"];
     let sub = ctx
         .nested_subcommand
-        .as_deref()
         .filter(|s| EXTRACT_SUBCOMMANDS.contains(s))
         .unwrap_or("get");
     match safe_url {
@@ -815,7 +856,7 @@ fn build_human_hint(
     }
 }
 
-fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> RecoveryMeta {
+fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext<'_>) -> RecoveryMeta {
     let kind = error_obj
         .get("kind")
         .and_then(Value::as_str)
@@ -834,17 +875,30 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
 
     // Prefer the CLI's target URL over redirected `final_url` (e.g. an SSO
     // login redirect should still grant the target domain in `auth add`).
-    let raw_target = ctx.target_url.as_deref().or(final_url);
-    let safe_url = raw_target.and_then(sanitize_url);
-    let safe_host = raw_target
-        .and_then(extract_safe_host)
-        .or_else(|| final_url.and_then(extract_safe_host));
+    let raw_target = ctx.target_url.or(final_url);
+    let safe_url_cell: std::cell::OnceCell<Option<String>> = std::cell::OnceCell::new();
+    let get_safe_url = || -> Option<&str> {
+        safe_url_cell
+            .get_or_init(|| raw_target.and_then(sanitize_url))
+            .as_deref()
+    };
+    let safe_host_cell: std::cell::OnceCell<Option<String>> = std::cell::OnceCell::new();
+    let get_safe_host = || -> Option<&str> {
+        safe_host_cell
+            .get_or_init(|| {
+                raw_target
+                    .and_then(extract_safe_host)
+                    .or_else(|| final_url.and_then(extract_safe_host))
+            })
+            .as_deref()
+    };
+
     let browser_already_tried = ctx.is_browser_command() || attempts_include_browser(error_obj);
     let retry_cmd = ctx.safe_retry_command();
-    let bumped = bumped_timeout_secs_for(ctx.subcommand.as_deref(), ctx.timeout_secs);
+    let bumped = bumped_timeout_secs_for(ctx.subcommand, ctx.timeout_secs);
     let recovery_timeout = ctx
         .timeout_secs
-        .map(|s| bumped_timeout_secs_for(ctx.subcommand.as_deref(), Some(s)))
+        .map(|s| bumped_timeout_secs_for(ctx.subcommand, Some(s)))
         .unwrap_or(30);
 
     let (mut exit_code, mut retryable, mut suggested_action) = base_meta_for_kind(kind);
@@ -854,7 +908,6 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         "invalid_request" | "invalid_arguments" | "invalid_url"
     ) {
         ctx.unknown_subcommand
-            .as_deref()
             .and_then(|typo| crate::ai_ergonomics::did_you_mean_subcommand(typo).map(|m| (typo, m)))
     } else {
         None
@@ -862,26 +915,25 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
 
     let suggested_command = match kind {
         "invalid_request" | "invalid_arguments" | "invalid_url" => {
-            if ctx.subcommand.as_deref() == Some("extract") {
-                Some(extract_suggested_command(ctx, safe_url.as_deref()))
+            if ctx.subcommand == Some("extract") {
+                Some(extract_suggested_command(ctx, get_safe_url()))
             } else if let Some((_, matched)) = typo_suggestion {
-                Some(match safe_url.as_deref() {
+                Some(match get_safe_url() {
                     Some(url) => format!("{CANONICAL_BIN} {matched} {}", shell_token(url)),
                     None => format!("{CANONICAL_BIN} {matched} --help"),
                 })
             } else {
                 ctx.subcommand
-                    .as_deref()
-                    .filter(|sub| KNOWN_SUBCOMMANDS.contains(sub))
+                    .filter(|sub| KNOWN_SUBCOMMANDS.binary_search(sub).is_ok())
                     .map(|sub| format!("{CANONICAL_BIN} {sub} --help"))
             }
         }
 
         "timeout" | "stage_timeout" => {
-            if ctx.subcommand.as_deref() == Some("daemon") {
-                Some(format!("{CANONICAL_BIN} daemon status"))
+            if ctx.subcommand == Some("daemon") {
+                Some(String::from("rustscrapling daemon status"))
             } else {
-                retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+                retry_cmd.zip(get_safe_url()).map(|(cmd, url)| {
                     format!(
                         "{CANONICAL_BIN} {cmd} {} --timeout {bumped}",
                         shell_token(url)
@@ -890,7 +942,7 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             }
         }
 
-        "rate_limited" => retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+        "rate_limited" => retry_cmd.zip(get_safe_url()).map(|(cmd, url)| {
             let quoted = shell_token(url);
             match retry_after_s {
                 Some(secs) if secs > 0 => {
@@ -901,20 +953,20 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         }),
 
         "dns" | "connection_reset" | "unexpected_eof" => retry_cmd
-            .zip(safe_url.as_deref())
+            .zip(get_safe_url())
             .map(|(cmd, url)| format!("{CANONICAL_BIN} {cmd} {} --retries 2", shell_token(url))),
 
         "proxy" => retry_cmd
-            .zip(safe_url.as_deref())
+            .zip(get_safe_url())
             .map(|(cmd, url)| format!("{CANONICAL_BIN} {cmd} {} --direct", shell_token(url))),
 
-        "x_backend_unavailable" => Some(format!("{CANONICAL_BIN} x doctor --probe")),
+        "x_backend_unavailable" => Some(String::from("rustscrapling x doctor --probe")),
 
         "transport" => {
             if is_redirect_loop(message, hint) {
                 retryable = false;
                 suggested_action = "check_redirects";
-                safe_url.as_deref().map(|url| {
+                get_safe_url().map(|url| {
                     if let Some(root) = canonical_root_for_redirect(url) {
                         let cmd = retry_cmd.unwrap_or("auto");
                         format!("{CANONICAL_BIN} {cmd} {}", shell_token(&root))
@@ -925,31 +977,27 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             } else if is_proxy_transport(message, hint) {
                 exit_code = EXIT_TRANSIENT;
                 suggested_action = "check_proxy";
-                retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+                retry_cmd.zip(get_safe_url()).map(|(cmd, url)| {
                     format!("{CANONICAL_BIN} {cmd} {} --direct", shell_token(url))
                 })
             } else {
-                retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+                retry_cmd.zip(get_safe_url()).map(|(cmd, url)| {
                     format!("{CANONICAL_BIN} {cmd} {} --retries 2", shell_token(url))
                 })
             }
         }
 
-        "auth_busy" => Some(format!("{CANONICAL_BIN} auth status")),
+        "auth_busy" => Some(String::from("rustscrapling auth status")),
 
         "bot_wall" => {
             if ctx.is_mutating_command() {
                 None
             } else if browser_already_tried {
                 suggested_action = "use_stealth";
-                safe_url
-                    .as_deref()
-                    .map(|url| format!("{CANONICAL_BIN} stealth {}", shell_token(url)))
+                get_safe_url().map(|url| format!("{CANONICAL_BIN} stealth {}", shell_token(url)))
             } else {
                 suggested_action = "escalate_browser";
-                safe_url
-                    .as_deref()
-                    .map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
+                get_safe_url().map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
             }
         }
 
@@ -958,7 +1006,7 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
                 None
             } else if browser_already_tried {
                 suggested_action = "increase_timeout";
-                safe_url.as_deref().map(|url| {
+                get_safe_url().map(|url| {
                     format!(
                         "{CANONICAL_BIN} auto {} --timeout {recovery_timeout}",
                         shell_token(url)
@@ -966,18 +1014,14 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
                 })
             } else {
                 suggested_action = "escalate_browser";
-                safe_url
-                    .as_deref()
-                    .map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
+                get_safe_url().map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
             }
         }
 
         "source_refused" | "blocked" => {
             if ctx.is_http_only_command() && !browser_already_tried && !ctx.is_mutating_command() {
                 suggested_action = "escalate_browser";
-                safe_url
-                    .as_deref()
-                    .map(|url| format!("{CANONICAL_BIN} auto {}", shell_token(url)))
+                get_safe_url().map(|url| format!("{CANONICAL_BIN} auto {}", shell_token(url)))
             } else {
                 suggested_action = "respect_block";
                 None
@@ -990,9 +1034,9 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         | "login_wall"
         | "auth_required"
         | "auth_consent_required"
-        | "auth_scope" => safe_host
-            .as_deref()
-            .map(|host| format!("{CANONICAL_BIN} auth add {}", shell_token(host))),
+        | "auth_scope" => {
+            get_safe_host().map(|host| format!("{CANONICAL_BIN} auth add {}", shell_token(host)))
+        }
 
         "empty" | "thin" => {
             if browser_already_tried {
@@ -1001,9 +1045,7 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             } else if ctx.is_mutating_command() {
                 None
             } else {
-                safe_url
-                    .as_deref()
-                    .map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
+                get_safe_url().map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
             }
         }
 
@@ -1011,14 +1053,12 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             if ctx.is_mutating_command() {
                 None
             } else {
-                safe_url
-                    .as_deref()
-                    .map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
+                get_safe_url().map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
             }
         }
 
         "render_failed" => {
-            let next_cmd = match ctx.subcommand.as_deref() {
+            let next_cmd = match ctx.subcommand {
                 Some("stealth") => {
                     suggested_action = "retry";
                     "stealth"
@@ -1032,7 +1072,7 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             if ctx.is_mutating_command() {
                 None
             } else {
-                safe_url.as_deref().map(|url| {
+                get_safe_url().map(|url| {
                     format!(
                         "{CANONICAL_BIN} {next_cmd} {} --timeout {bumped}",
                         shell_token(url)
@@ -1042,29 +1082,29 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         }
 
         "browser_missing" => {
-            if message.to_ascii_lowercase().contains("chrome") {
-                Some(format!("{CANONICAL_BIN} install chrome"))
+            if contains_ascii_ignore_case(message, "chrome") {
+                Some(String::from("rustscrapling install chrome"))
             } else {
-                Some(format!("{CANONICAL_BIN} install obscura"))
+                Some(String::from("rustscrapling install obscura"))
             }
         }
 
         "unavailable" | "browser_unavailable" => {
-            if message.to_ascii_lowercase().contains("chrome") {
-                Some(format!("{CANONICAL_BIN} install chrome"))
+            if contains_ascii_ignore_case(message, "chrome") {
+                Some(String::from("rustscrapling install chrome"))
             } else {
-                Some(format!("{CANONICAL_BIN} install all"))
+                Some(String::from("rustscrapling install all"))
             }
         }
 
-        "browser_sandbox_unavailable" | "browser" => Some(format!("{CANONICAL_BIN} doctor")),
+        "browser_sandbox_unavailable" | "browser" => Some(String::from("rustscrapling doctor")),
 
         "source_http" | "http_status" => {
             let transient_status = status.is_some_and(|s| matches!(s, 408 | 429 | 500..=599));
             if transient_status {
                 retryable = true;
                 suggested_action = "retry";
-                retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+                retry_cmd.zip(get_safe_url()).map(|(cmd, url)| {
                     format!("{CANONICAL_BIN} {cmd} {} --retries 2", shell_token(url))
                 })
             } else {
@@ -1072,17 +1112,17 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             }
         }
 
-        "not_running" => Some(format!("{CANONICAL_BIN} daemon start")),
-        "already_running" | "stale_state" => Some(format!("{CANONICAL_BIN} daemon status")),
+        "not_running" => Some(String::from("rustscrapling daemon start")),
+        "already_running" | "stale_state" => Some(String::from("rustscrapling daemon status")),
         _ => None,
     };
 
     let recovery_command = match kind {
         "timeout" | "stage_timeout" => {
-            if ctx.subcommand.as_deref() == Some("daemon") {
-                Some(format!("{SHORT_BIN} daemon status"))
+            if ctx.subcommand == Some("daemon") {
+                Some(String::from("rscr daemon status"))
             } else {
-                retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+                retry_cmd.zip(get_safe_url()).map(|(cmd, url)| {
                     format!(
                         "{SHORT_BIN} {cmd} {} --timeout {recovery_timeout}",
                         shell_token(url)
@@ -1091,27 +1131,27 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             }
         }
         "browser_missing" => {
-            if message.to_ascii_lowercase().contains("chrome") {
-                Some(format!("{SHORT_BIN} install chrome"))
+            if contains_ascii_ignore_case(message, "chrome") {
+                Some(String::from("rscr install chrome"))
             } else {
-                Some(format!("{SHORT_BIN} install obscura"))
+                Some(String::from("rscr install obscura"))
             }
         }
-        "x_backend_unavailable" => Some(format!("{SHORT_BIN} x doctor --probe")),
+        "x_backend_unavailable" => Some(String::from("rscr x doctor --probe")),
         "invalid_url" => {
             if let Some(cmd) = suggested_command.as_deref() {
                 Some(to_short_recovery_command(cmd))
             } else {
-                Some(format!("{SHORT_BIN} auto --help"))
+                Some(String::from("rscr auto --help"))
             }
         }
         "auth_required"
         | "login_required"
         | "login_wall"
         | "auth_consent_required"
-        | "auth_scope" => match safe_host.as_deref() {
+        | "auth_scope" => match get_safe_host() {
             Some(host) => Some(format!("{SHORT_BIN} auth add {}", shell_token(host))),
-            None => Some(format!("{SHORT_BIN} auth status")),
+            None => Some(String::from("rscr auth status")),
         },
         _ => suggested_command.as_deref().map(to_short_recovery_command),
     };
@@ -1145,13 +1185,20 @@ pub fn format_human_stderr_hint(error_envelope: &Value, use_color: bool) -> Opti
         .or_else(|| err.get("hint").and_then(Value::as_str))?;
     let recovery = err.get("recovery_command").and_then(Value::as_str);
 
-    let badge = crate::ai_ergonomics::style_red(&format!("error[{kind}]"), use_color);
-    let mut out = format!("{badge}: {human_hint}");
+    let extra_cap = recovery.map_or(0, |c| c.len() + 24);
+    let mut out = String::with_capacity(kind.len() + human_hint.len() + extra_cap + 24);
+    if use_color {
+        let _ = write!(out, "\x1b[31merror[{kind}]\x1b[0m: {human_hint}");
+    } else {
+        let _ = write!(out, "error[{kind}]: {human_hint}");
+    }
     if let Some(cmd) = recovery {
         if !human_hint.contains(cmd) {
-            let label = crate::ai_ergonomics::style_dim("try:", use_color);
-            let styled_cmd = crate::ai_ergonomics::style_cyan(cmd, use_color);
-            out.push_str(&format!("\n  {label} {styled_cmd}"));
+            if use_color {
+                let _ = write!(out, "\n  \x1b[2mtry:\x1b[0m \x1b[36m{cmd}\x1b[0m");
+            } else {
+                let _ = write!(out, "\n  try: {cmd}");
+            }
         }
     }
     Some(out)
@@ -1926,5 +1973,155 @@ mod tests {
         let colored = format_human_stderr_hint(&out, true).expect("colored hint");
         assert!(colored.contains("\x1b[31m"));
         assert!(colored.contains("rscr x doctor --probe"));
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_l3_09_error_meta() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let args_fetch = os_args(&[
+            "rscr",
+            "auto",
+            "--proxy",
+            "http://user:pass@proxy.local:8080",
+            "-H",
+            "Accept: text/html",
+            "--timeout",
+            "15",
+            "https://example.com/articles/rust-2026?page=2&api_key=SECRET123&Authorization=Bearer%20tok&utm_source=x&session_id=abc",
+        ]);
+        let args_typo = os_args(&["rscr", "fetcc", "https://example.com/page?token=abc&q=rust"]);
+        let args_post = os_args(&["rscr", "post", "https://api.example.com/v1/submit"]);
+
+        let cases: Vec<(String, &[OsString])> = vec![
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "transport",
+                        "message": "HTTP Proxy CONNECT Tunnel Failed with 407",
+                        "hint": "Check PROXY settings",
+                        "final_url": "https://example.com/articles/rust-2026?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123&page=2"
+                    }
+                })
+                .to_string(),
+                &args_fetch,
+            ),
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "transport",
+                        "message": "ERR_TOO_MANY_REDIRECTS while navigating",
+                        "hint": "Possible Redirect Loop detected"
+                    }
+                })
+                .to_string(),
+                &args_fetch,
+            ),
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "bot_wall",
+                        "message": "Cloudflare Turnstile challenge",
+                        "hint": "Escalate",
+                        "attempts": [
+                            {"tier": "HTTP", "status": 403},
+                            {"tier": "Browser", "status": 403}
+                        ]
+                    }
+                })
+                .to_string(),
+                &args_fetch,
+            ),
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "browser_missing",
+                        "message": "Managed CHROME binary not found in cache",
+                        "hint": "Install browser"
+                    }
+                })
+                .to_string(),
+                &args_fetch,
+            ),
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "auth_required",
+                        "message": "Login required",
+                        "hint": "Auth needed",
+                        "final_url": "https://sso.accounts.example.com/login?next=https://example.com"
+                    }
+                })
+                .to_string(),
+                &args_fetch,
+            ),
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "invalid_arguments",
+                        "message": "unrecognized subcommand 'fetcc'",
+                        "hint": "See --help"
+                    }
+                })
+                .to_string(),
+                &args_typo,
+            ),
+            (
+                "auth_required: domain example.com has no active grant".to_string(),
+                &args_post,
+            ),
+            (
+                json!({
+                    "schema_version": 1,
+                    "error": {
+                        "kind": "rate_limited",
+                        "message": "HTTP 429 Too Many Requests",
+                        "hint": "Back off",
+                        "retry_after_s": 12
+                    }
+                })
+                .to_string(),
+                &args_fetch,
+            ),
+        ];
+
+        let hint_envelope = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "timeout",
+                "human_hint": "Request timed out — retry with a longer timeout budget",
+                "recovery_command": "rscr auto https://example.com/articles/rust-2026 --timeout 30"
+            }
+        });
+
+        let iters = 2_500;
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..iters {
+            for (raw, args) in &cases {
+                let (rendered, code) = format_cli_error(black_box(raw), black_box(args));
+                total_bytes += rendered.len();
+                let _ = black_box(code);
+            }
+            let h1 = format_human_stderr_hint(black_box(&hint_envelope), false).unwrap();
+            let h2 = format_human_stderr_hint(black_box(&hint_envelope), true).unwrap();
+            total_bytes += h1.len() + h2.len();
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH error_meta: {} ops in {:.2} ms ({:.2} us/op, bytes={})",
+            iters * cases.len(),
+            elapsed_ms,
+            (elapsed_ms * 1000.0) / (iters * cases.len()) as f64,
+            total_bytes
+        );
     }
 }

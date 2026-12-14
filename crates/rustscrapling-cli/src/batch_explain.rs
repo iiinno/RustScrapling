@@ -9,6 +9,7 @@
 //!   URL succeeded, or `"batch_failed"` when all URLs failed).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
@@ -131,59 +132,70 @@ pub struct DeduplicatedUrls {
 /// Any `--max-chars` budget is applied directly to the extracted `markdown` or
 /// `text` body so large HTTP headers/HTML never zero out the body.
 fn compact_batch_result(
-    doc: Value,
+    mut doc: Value,
     request_url: &str,
     format: OutputFormat,
     max_chars: Option<usize>,
 ) -> Value {
     match format {
         OutputFormat::Md | OutputFormat::Text => {
-            let mut out = serde_json::Map::new();
-            if let Some(final_url) = doc.get("url").and_then(Value::as_str) {
+            let Some(obj) = doc.as_object_mut() else {
+                return doc;
+            };
+            let mut out = serde_json::Map::with_capacity(8);
+            if let Some(final_url) = obj.get("url").and_then(Value::as_str) {
                 if final_url != request_url {
-                    out.insert("final_url".to_owned(), json!(final_url));
+                    if let Some(url_val) = obj.remove("url") {
+                        out.insert("final_url".to_owned(), url_val);
+                    }
                 }
             }
-            if let Some(status) = doc.get("status") {
-                out.insert("status".to_owned(), status.clone());
+            if let Some(status) = obj.remove("status") {
+                out.insert("status".to_owned(), status);
             }
-            let title_val = doc
-                .pointer("/metadata/title")
-                .or_else(|| doc.get("title"))
+            let title_val = obj
+                .get_mut("metadata")
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.remove("title"))
                 .filter(|v| !v.is_null())
-                .cloned();
-            if let Some(outline) = doc.get("outline") {
+                .or_else(|| obj.remove("title").filter(|v| !v.is_null()));
+            if let Some(outline) = obj.remove("outline") {
                 if let Some(title) = title_val {
                     out.insert("title".to_owned(), title);
                 }
-                out.insert("outline".to_owned(), outline.clone());
+                out.insert("outline".to_owned(), outline);
                 return Value::Object(out);
             }
-            if let Some(section) = doc.get("section") {
-                out.insert("section".to_owned(), section.clone());
+            if let Some(section) = obj.remove("section") {
+                out.insert("section".to_owned(), section);
             }
-            if let Some(sections) = doc.get("sections") {
-                out.insert("sections".to_owned(), sections.clone());
+            if let Some(sections) = obj.remove("sections") {
+                out.insert("sections".to_owned(), sections);
             }
-            if let Some(matches) = doc.pointer("/query/matches") {
-                out.insert("query_matches".to_owned(), matches.clone());
+            if let Some(matches) = obj
+                .get_mut("query")
+                .and_then(Value::as_object_mut)
+                .and_then(|q| q.remove("matches"))
+            {
+                out.insert("query_matches".to_owned(), matches);
             }
             let field = if matches!(format, OutputFormat::Md) {
                 "markdown"
             } else {
                 "text"
             };
-            let mut truncated = doc.get("truncated").and_then(Value::as_bool) == Some(true);
-            let body_val = doc
-                .pointer(&format!("/content/{field}"))
-                .cloned()
+            let mut truncated = obj.get("truncated").and_then(Value::as_bool) == Some(true);
+            let body_val = obj
+                .get_mut("content")
+                .and_then(Value::as_object_mut)
+                .and_then(|c| c.remove(field))
                 .map(|val| {
                     if let (Some(limit), Some(s)) = (max_chars, val.as_str()) {
                         if limit > 0 {
                             let res = crate::output_controls::smart_truncate_markdown(s, limit);
                             if res.truncated {
                                 truncated = true;
-                                return json!(res.text);
+                                return Value::String(res.text);
                             }
                         }
                     }
@@ -195,7 +207,7 @@ fn compact_batch_result(
                     .zip(body_val.as_ref().and_then(Value::as_str))
                     .is_some_and(|(t, body)| {
                         let first = body.lines().next().unwrap_or("").trim();
-                        first == format!("# {t}") || first == t
+                        first == t || first.strip_prefix("# ") == Some(t)
                     });
                 if !redundant {
                     out.insert("title".to_owned(), title);
@@ -205,7 +217,7 @@ fn compact_batch_result(
                 out.insert(field.to_owned(), body);
             }
             if truncated {
-                out.insert("truncated".to_owned(), json!(true));
+                out.insert("truncated".to_owned(), Value::Bool(true));
             }
             Value::Object(out)
         }
@@ -235,26 +247,44 @@ pub struct LatencyStats {
     pub max_ms: u64,
 }
 
-fn nearest_rank_percentile(sorted: &[u64], pct: usize) -> u64 {
-    debug_assert!(!sorted.is_empty());
-    let n = sorted.len();
-    let rank = (pct * n).div_ceil(100).clamp(1, n);
-    sorted[rank - 1]
+#[inline]
+fn nearest_rank_index(n: usize, pct: usize) -> usize {
+    debug_assert!(n > 0);
+    (pct * n).div_ceil(100).clamp(1, n) - 1
 }
 
 /// Compute `min`, `p50`, `p95`, and `max` latency statistics in milliseconds.
+///
+/// Uses linear-time `select_nth_unstable` partitioning rather than a full sort.
 pub fn compute_latency_stats(samples_ms: &[u64]) -> Option<LatencyStats> {
-    if samples_ms.is_empty() {
+    let n = samples_ms.len();
+    if n == 0 {
         return None;
     }
-    let mut sorted = samples_ms.to_vec();
-    sorted.sort_unstable();
+    let mut buf = samples_ms.to_vec();
+    let idx95 = nearest_rank_index(n, 95);
+    let idx50 = nearest_rank_index(n, 50);
+
+    let (left, p95_ref, right) = buf.select_nth_unstable(idx95);
+    let p95_ms = *p95_ref;
+    let max_ms = right.iter().copied().max().unwrap_or(p95_ms);
+
+    let (p50_ms, min_ms) = if idx50 == idx95 {
+        let min_v = left.iter().copied().min().unwrap_or(p95_ms);
+        (p95_ms, min_v)
+    } else {
+        let (left2, p50_ref, _) = left.select_nth_unstable(idx50);
+        let p50 = *p50_ref;
+        let min_v = left2.iter().copied().min().unwrap_or(p50);
+        (p50, min_v)
+    };
+
     Some(LatencyStats {
-        count: sorted.len(),
-        min_ms: sorted[0],
-        p50_ms: nearest_rank_percentile(&sorted, 50),
-        p95_ms: nearest_rank_percentile(&sorted, 95),
-        max_ms: sorted[sorted.len() - 1],
+        count: n,
+        min_ms,
+        p50_ms,
+        p95_ms,
+        max_ms,
     })
 }
 
@@ -279,12 +309,56 @@ pub struct BatchTelemetry {
     pub failure_groups: Vec<FailureGroup>,
 }
 
-fn format_duration_compact(ms: u64) -> String {
+#[inline]
+fn write_duration_compact(out: &mut String, ms: u64) {
     if ms < 1_000 {
-        format!("{ms}ms")
+        let _ = write!(out, "{ms}ms");
     } else {
-        format!("{:.2}s", ms as f64 / 1_000.0)
+        let _ = write!(out, "{:.2}s", ms as f64 / 1_000.0);
     }
+}
+
+struct SummaryAnsiCache {
+    bold_summary: String,
+    dim_zero_failed: String,
+    cyan_latency: String,
+    yellow_failures: String,
+    green_pre: String,
+    green_suf: String,
+    red_pre: String,
+    red_suf: String,
+    dim_pre: String,
+    dim_suf: String,
+}
+
+fn summary_ansi_cache() -> &'static SummaryAnsiCache {
+    static CACHE: std::sync::OnceLock<SummaryAnsiCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        use crate::ai_ergonomics::{
+            style_bold, style_cyan, style_dim, style_green, style_red, style_yellow,
+        };
+        fn split_wrap(wrapped: String) -> (String, String) {
+            match wrapped.split_once('\0') {
+                Some((pre, suf)) => (pre.to_owned(), suf.to_owned()),
+                None => (String::new(), String::new()),
+            }
+        }
+        let (green_pre, green_suf) = split_wrap(style_green("\0", true));
+        let (red_pre, red_suf) = split_wrap(style_red("\0", true));
+        let (dim_pre, dim_suf) = split_wrap(style_dim("\0", true));
+        SummaryAnsiCache {
+            bold_summary: style_bold("Batch summary:", true),
+            dim_zero_failed: style_dim("0 failed", true),
+            cyan_latency: style_cyan("Latency:", true),
+            yellow_failures: style_yellow("Failures by kind:", true),
+            green_pre,
+            green_suf,
+            red_pre,
+            red_suf,
+            dim_pre,
+            dim_suf,
+        }
+    })
 }
 
 /// Format a crisp, scannable batch summary with success/failure breakdown,
@@ -292,65 +366,109 @@ fn format_duration_compact(ms: u64) -> String {
 ///
 /// When `use_color` is `false`, output is 100% ANSI-free for piped/machine use.
 pub fn format_batch_summary(telemetry: &BatchTelemetry, use_color: bool) -> String {
-    use crate::ai_ergonomics::{
-        style_bold, style_cyan, style_dim, style_green, style_red, style_yellow,
-    };
+    let cap = 160
+        + if telemetry.latency.is_some() { 64 } else { 0 }
+        + telemetry.failure_groups.len() * 64
+        + if use_color {
+            96 + telemetry.failure_groups.len() * 12
+        } else {
+            0
+        };
+    let mut out = String::with_capacity(cap);
 
-    let header = style_bold("Batch summary:", use_color);
-    let ok_part = style_green(
-        &format!("{}/{} succeeded", telemetry.succeeded, telemetry.total),
-        use_color,
-    );
-    let fail_part = if telemetry.failed == 0 {
-        style_dim("0 failed", use_color)
+    if use_color {
+        let ansi = summary_ansi_cache();
+        let _ = write!(
+            out,
+            "{} {}{}/{} succeeded{}, ",
+            ansi.bold_summary, ansi.green_pre, telemetry.succeeded, telemetry.total, ansi.green_suf
+        );
+        if telemetry.failed == 0 {
+            out.push_str(&ansi.dim_zero_failed);
+        } else {
+            let _ = write!(
+                out,
+                "{}{} failed{}",
+                ansi.red_pre, telemetry.failed, ansi.red_suf
+            );
+        }
     } else {
-        style_red(&format!("{} failed", telemetry.failed), use_color)
-    };
+        let _ = write!(
+            out,
+            "Batch summary: {}/{} succeeded, {} failed",
+            telemetry.succeeded, telemetry.total, telemetry.failed
+        );
+    }
 
-    let mut extras = Vec::new();
-    if telemetry.skipped > 0 {
-        extras.push(format!("{} skipped", telemetry.skipped));
+    if telemetry.skipped > 0 || telemetry.deduplicated > 0 {
+        out.push_str(" (");
+        if telemetry.skipped > 0 {
+            let _ = write!(out, "{} skipped", telemetry.skipped);
+            if telemetry.deduplicated > 0 {
+                out.push_str(", ");
+            }
+        }
+        if telemetry.deduplicated > 0 {
+            let _ = write!(out, "{} deduplicated", telemetry.deduplicated);
+        }
+        out.push(')');
     }
-    if telemetry.deduplicated > 0 {
-        extras.push(format!("{} deduplicated", telemetry.deduplicated));
-    }
-    let extra_str = if extras.is_empty() {
-        String::new()
+
+    if use_color {
+        let ansi = summary_ansi_cache();
+        out.push(' ');
+        out.push_str(&ansi.dim_pre);
+        out.push_str("in ");
+        write_duration_compact(&mut out, telemetry.wall_ms);
+        out.push_str(&ansi.dim_suf);
     } else {
-        format!(" ({})", extras.join(", "))
-    };
-    let wall_str = style_dim(
-        &format!("in {}", format_duration_compact(telemetry.wall_ms)),
-        use_color,
-    );
-
-    let mut lines = vec![format!(
-        "{header} {ok_part}, {fail_part}{extra_str} {wall_str}"
-    )];
+        out.push_str(" in ");
+        write_duration_compact(&mut out, telemetry.wall_ms);
+    }
 
     if let Some(lat) = telemetry.latency {
-        let label = style_cyan("Latency:", use_color);
-        lines.push(format!(
-            "{label} p50 {} | p95 {} | min {} | max {}",
-            format_duration_compact(lat.p50_ms),
-            format_duration_compact(lat.p95_ms),
-            format_duration_compact(lat.min_ms),
-            format_duration_compact(lat.max_ms),
-        ));
+        if use_color {
+            let ansi = summary_ansi_cache();
+            out.push('\n');
+            out.push_str(&ansi.cyan_latency);
+            out.push_str(" p50 ");
+        } else {
+            out.push_str("\nLatency: p50 ");
+        }
+        write_duration_compact(&mut out, lat.p50_ms);
+        out.push_str(" | p95 ");
+        write_duration_compact(&mut out, lat.p95_ms);
+        out.push_str(" | min ");
+        write_duration_compact(&mut out, lat.min_ms);
+        out.push_str(" | max ");
+        write_duration_compact(&mut out, lat.max_ms);
     }
 
     if !telemetry.failure_groups.is_empty() {
-        lines.push(style_yellow("Failures by kind:", use_color));
-        for group in &telemetry.failure_groups {
-            let kind_label = style_red(&group.kind, use_color);
-            lines.push(format!(
-                "  - {kind_label} ({}): {}",
-                group.count, group.hint
-            ));
+        if use_color {
+            let ansi = summary_ansi_cache();
+            out.push('\n');
+            out.push_str(&ansi.yellow_failures);
+            for group in &telemetry.failure_groups {
+                let _ = write!(
+                    out,
+                    "\n  - {}{}{} ({}): {}",
+                    ansi.red_pre, group.kind, ansi.red_suf, group.count, group.hint
+                );
+            }
+        } else {
+            out.push_str("\nFailures by kind:");
+            for group in &telemetry.failure_groups {
+                let _ = write!(
+                    out,
+                    "\n  - {} ({}): {}",
+                    group.kind, group.count, group.hint
+                );
+            }
         }
     }
 
-    lines.join("\n")
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,7 +482,7 @@ fn batch_summary_error(
     deduplicated: usize,
     telemetry: Option<&BatchTelemetry>,
 ) -> String {
-    let mut err_obj = serde_json::Map::new();
+    let mut err_obj = serde_json::Map::with_capacity(12);
     err_obj.insert("kind".to_owned(), json!(kind));
     err_obj.insert("message".to_owned(), json!(message));
     err_obj.insert("hint".to_owned(), json!(hint));
@@ -425,7 +543,9 @@ pub fn normalize_url(raw: &str) -> String {
     let Ok(mut parsed) = Url::parse(trimmed) else {
         return trimmed.to_owned();
     };
-    parsed.set_fragment(None);
+    if parsed.fragment().is_some() {
+        parsed.set_fragment(None);
+    }
     if let Some(Host::Domain(domain)) = parsed.host() {
         let stripped = domain.trim_end_matches('.');
         if !stripped.is_empty() && stripped.len() != domain.len() {
@@ -433,7 +553,7 @@ pub fn normalize_url(raw: &str) -> String {
             let _ = parsed.set_host(Some(&owned));
         }
     }
-    parsed.to_string()
+    parsed.into()
 }
 
 /// Parse newline-delimited URLs from a reader, skipping blank lines and `#` comments.
@@ -458,10 +578,12 @@ pub fn read_urls_from_reader(reader: impl BufRead) -> Result<Vec<String>, String
 
 /// Deduplicate raw URL strings by normalized canonical form, preserving first-seen order.
 pub fn deduplicate_urls(raw: impl IntoIterator<Item = String>) -> DeduplicatedUrls {
-    let mut seen = HashSet::new();
-    let mut urls = Vec::new();
+    let iter = raw.into_iter();
+    let hint = iter.size_hint().0;
+    let mut seen = HashSet::with_capacity(hint);
+    let mut urls = Vec::with_capacity(hint);
     let mut deduplicated = 0usize;
-    for entry in raw {
+    for entry in iter {
         let trimmed = entry.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1252,11 +1374,90 @@ fn is_syntactically_non_public_host(parsed: &Url) -> bool {
     }
 }
 
-fn build_explain_plan(
+struct ExplainSharedContext {
+    state_file: PathBuf,
+    state_file_present: bool,
+    auth_store: Result<AuthStore, String>,
+    daemon_auth_on: bool,
+    public_only: bool,
+    effective_direct: bool,
+    env_proxy: bool,
+    lb_proxy_pool: usize,
+    explicit_proxy_redacted: Option<String>,
+    proxy_mode: &'static str,
+    obey_robots: bool,
+    robots_policy: &'static str,
+    robots_source: &'static str,
+    daemon_compat: bool,
+    incompatible_reasons: Vec<&'static str>,
+    limitbreak_status: Value,
+}
+
+impl ExplainSharedContext {
+    fn new(options: &RequestOptions, lb: Option<&LimitBreakRuntime>) -> Self {
+        let state_file = daemon::state_file();
+        let state_file_present = state_file.is_file();
+        let auth_store = AuthStore::open_default().map_err(|e| e.kind.as_str().to_owned());
+        let daemon_auth_on = daemon_auth_enabled();
+        let public_only = policy::public_only();
+        let effective_direct = options.direct || public_only;
+        let env_proxy = !effective_direct && env_proxy_present();
+        let lb_proxy_pool = if effective_direct {
+            0
+        } else {
+            lb.map_or(0, |r| r.proxies().len())
+        };
+        let explicit_proxy_redacted = options.proxy.as_deref().map(redact_proxy_url);
+        let proxy_mode = if public_only && !options.direct {
+            "direct_forced_by_public_only"
+        } else if options.direct {
+            "direct"
+        } else if options.proxy.is_some() {
+            "explicit"
+        } else if lb_proxy_pool > 0 {
+            "limitbreak_pool"
+        } else if env_proxy {
+            "env"
+        } else {
+            "none"
+        };
+        let profile_obey = lb.and_then(|r| r.effective_obey_robots());
+        let (obey_robots, robots_policy, robots_source) = match profile_obey {
+            Some(false) => (false, "ignore", "profile"),
+            Some(true) => (true, "obey", "profile"),
+            None => (true, "obey", "default"),
+        };
+        let daemon_compat = network::daemon_compatible(options);
+        let incompatible_reasons = daemon_incompatible_reasons(options);
+        let limitbreak_status = crate::limitbreak::status_json(lb);
+
+        Self {
+            state_file,
+            state_file_present,
+            auth_store,
+            daemon_auth_on,
+            public_only,
+            effective_direct,
+            env_proxy,
+            lb_proxy_pool,
+            explicit_proxy_redacted,
+            proxy_mode,
+            obey_robots,
+            robots_policy,
+            robots_source,
+            daemon_compat,
+            incompatible_reasons,
+            limitbreak_status,
+        }
+    }
+}
+
+fn build_explain_plan_with_ctx(
     command: ExplainCommand,
     url: &str,
     options: &RequestOptions,
     lb: Option<&LimitBreakRuntime>,
+    ctx: &ExplainSharedContext,
 ) -> Result<Value, String> {
     let parsed = validate_http_url(url)?;
     let canonical = normalize_url(url);
@@ -1286,11 +1487,9 @@ fn build_explain_plan(
     };
 
     // 2. Local daemon state & read-only learned route lookup (ZERO IPC/socket!)
-    let state_file = daemon::state_file();
-    let state_file_present = state_file.is_file();
     let learned = host
         .as_deref()
-        .and_then(|h| lookup_learned_route(&state_file, h));
+        .and_then(|h| lookup_learned_route(&ctx.state_file, h));
     let learned_json = learned.map(|(tier, expires_in_s)| {
         json!({
             "tier": daemon_tier_name(tier),
@@ -1300,9 +1499,9 @@ fn build_explain_plan(
     });
 
     // 3. Effective starting tier & escalation order
-    let (effective_tier, escalation_order): (&'static str, Vec<&'static str>) = match command {
-        ExplainCommand::Get => ("http", vec!["http"]),
-        ExplainCommand::Fetch | ExplainCommand::Stealth => ("browser", vec!["browser"]),
+    let (effective_tier, escalation_order): (&'static str, &[&'static str]) = match command {
+        ExplainCommand::Get => ("http", &["http"]),
+        ExplainCommand::Fetch | ExplainCommand::Stealth => ("browser", &["browser"]),
         ExplainCommand::Auto => {
             if let Some((learned_tier, _)) = learned {
                 let name = daemon_tier_name(learned_tier);
@@ -1311,32 +1510,46 @@ fn build_explain_plan(
                     rustscrapling_daemon::FetchTier::Browser
                         | rustscrapling_daemon::FetchTier::Headed
                 ) {
-                    (name, vec![name])
+                    (
+                        name,
+                        if name == "headed" {
+                            &["headed"]
+                        } else {
+                            &["browser"]
+                        },
+                    )
                 } else {
-                    ("http", vec!["http", "browser"])
+                    ("http", &["http", "browser"])
                 }
             } else if let Some(pb_tier) = playbook_preferred {
                 let name = fetch_tier_name(pb_tier);
                 if matches!(pb_tier, FetchTier::Browser | FetchTier::Headed) {
-                    (name, vec![name])
+                    (
+                        name,
+                        if name == "headed" {
+                            &["headed"]
+                        } else {
+                            &["browser"]
+                        },
+                    )
                 } else {
-                    ("http", vec!["http", "browser"])
+                    ("http", &["http", "browser"])
                 }
             } else {
-                ("http", vec!["http", "browser"])
+                ("http", &["http", "browser"])
             }
         }
     };
 
     // 4. Auth grant metadata (read-only; NEVER reads or prints cookie values or emails)
-    let auth_json = match AuthStore::open_default() {
+    let auth_json = match &ctx.auth_store {
         Ok(store) => match store.grant_for_url(&canonical) {
             Ok(Some(grant)) => json!({
                 "granted": true,
                 "domain": grant.domain,
                 "session": grant.session,
                 "provider": grant.provider,
-                "daemon_auth_enabled": daemon_auth_enabled(),
+                "daemon_auth_enabled": ctx.daemon_auth_on,
                 "earliest_cookie_expiry_unix_s": grant.earliest_cookie_expiry_unix_s,
             }),
             Ok(None) => json!({
@@ -1344,7 +1557,7 @@ fn build_explain_plan(
                 "domain": null,
                 "session": null,
                 "provider": null,
-                "daemon_auth_enabled": daemon_auth_enabled(),
+                "daemon_auth_enabled": ctx.daemon_auth_on,
                 "earliest_cookie_expiry_unix_s": null,
             }),
             Err(e) => {
@@ -1354,72 +1567,36 @@ fn build_explain_plan(
                     "domain": null,
                     "session": null,
                     "provider": null,
-                    "daemon_auth_enabled": daemon_auth_enabled(),
+                    "daemon_auth_enabled": ctx.daemon_auth_on,
                     "earliest_cookie_expiry_unix_s": null,
                 })
             }
         },
-        Err(e) => {
-            warnings.push(format!("auth store unavailable ({})", e.kind.as_str()));
+        Err(kind) => {
+            warnings.push(format!("auth store unavailable ({kind})"));
             json!({
                 "granted": false,
                 "domain": null,
                 "session": null,
                 "provider": null,
-                "daemon_auth_enabled": daemon_auth_enabled(),
+                "daemon_auth_enabled": ctx.daemon_auth_on,
                 "earliest_cookie_expiry_unix_s": null,
             })
         }
     };
 
-    // 5. Public-only & proxy configuration (credentials always redacted)
-    let public_only = policy::public_only();
-    let effective_direct = options.direct || public_only;
-    let env_proxy = !effective_direct && env_proxy_present();
-    let lb_proxy_pool = if effective_direct {
-        0
-    } else {
-        lb.map_or(0, |r| r.proxies().len())
-    };
-    let explicit_proxy_redacted = options.proxy.as_deref().map(redact_proxy_url);
-    let proxy_mode = if public_only && !options.direct {
-        "direct_forced_by_public_only"
-    } else if options.direct {
-        "direct"
-    } else if options.proxy.is_some() {
-        "explicit"
-    } else if lb_proxy_pool > 0 {
-        "limitbreak_pool"
-    } else if env_proxy {
-        "env"
-    } else {
-        "none"
-    };
-
-    if public_only && is_syntactically_non_public_host(&parsed) {
+    if ctx.public_only && is_syntactically_non_public_host(&parsed) {
         warnings.push(
             "RUSTSCRAPLING_PUBLIC_ONLY is enabled; loopback/private destinations will be refused at connect time"
                 .to_owned(),
         );
     }
-    if public_only && options.proxy.is_some() {
+    if ctx.public_only && options.proxy.is_some() {
         warnings.push(
             "RUSTSCRAPLING_PUBLIC_ONLY is enabled; explicit --proxy will be refused at connect time"
                 .to_owned(),
         );
     }
-
-    // 6. robots.txt policy
-    let profile_obey = lb.and_then(|r| r.effective_obey_robots());
-    let (obey_robots, robots_policy, robots_source) = match profile_obey {
-        Some(false) => (false, "ignore", "profile"),
-        Some(true) => (true, "obey", "profile"),
-        None => (true, "obey", "default"),
-    };
-
-    // 7. Daemon compatibility
-    let daemon_compat = network::daemon_compatible(options);
-    let incompatible_reasons = daemon_incompatible_reasons(options);
 
     Ok(json!({
         "schema_version": 1,
@@ -1441,30 +1618,30 @@ fn build_explain_plan(
         "playbook": playbook_json,
         "auth": auth_json,
         "daemon": {
-            "compatible": daemon_compat,
-            "state_file_present": state_file_present,
-            "incompatible_reasons": incompatible_reasons,
+            "compatible": ctx.daemon_compat,
+            "state_file_present": ctx.state_file_present,
+            "incompatible_reasons": ctx.incompatible_reasons,
         },
         "proxy": {
-            "mode": proxy_mode,
-            "direct": effective_direct,
+            "mode": ctx.proxy_mode,
+            "direct": ctx.effective_direct,
             "explicit_proxy": options.proxy.is_some(),
-            "explicit_proxy_redacted": explicit_proxy_redacted,
-            "env_proxy_present": env_proxy,
-            "limitbreak_proxy_pool_size": lb_proxy_pool,
+            "explicit_proxy_redacted": ctx.explicit_proxy_redacted,
+            "env_proxy_present": ctx.env_proxy,
+            "limitbreak_proxy_pool_size": ctx.lb_proxy_pool,
         },
         "robots": {
-            "obey_robots": obey_robots,
-            "policy": robots_policy,
-            "source": robots_source,
+            "obey_robots": ctx.obey_robots,
+            "policy": ctx.robots_policy,
+            "source": ctx.robots_source,
         },
         "timeout_s": options.timeout,
         "retries": options.retries,
         "follow_redirects": !options.no_redirects,
         "http3": options.http3,
         "max_chars": options.max_chars,
-        "public_only": public_only,
-        "limitbreak": crate::limitbreak::status_json(lb),
+        "public_only": ctx.public_only,
+        "limitbreak": ctx.limitbreak_status,
         "warnings": warnings,
     }))
 }
@@ -1485,11 +1662,15 @@ fn run_explain_single(
         ));
     }
     let lb = options.limitbreak.resolve()?;
-    let plan = build_explain_plan(command, url, options, lb.as_deref())?;
+    let shared = ExplainSharedContext::new(options, lb.as_deref());
+    let plan = build_explain_plan_with_ctx(command, url, options, lb.as_deref(), &shared)?;
     let rendered = serde_json::to_string_pretty(&plan)
         .map_err(|e| typed_error("io", &format!("serializing explain plan: {e}"), "Retry"))?;
     if let Some(path) = &options.out {
-        std::fs::write(path, format!("{rendered}\n")).map_err(|e| {
+        let mut with_nl = String::with_capacity(rendered.len() + 1);
+        with_nl.push_str(&rendered);
+        with_nl.push('\n');
+        std::fs::write(path, &with_nl).map_err(|e| {
             typed_error(
                 "io",
                 &format!("writing {}: {e}", path.display()),
@@ -1531,6 +1712,7 @@ fn run_explain_batch(
     let _ = validate_batch_concurrency(batch.concurrency)?;
     let lb = options.limitbreak.resolve()?;
     let deduped = collect_batch_urls(positional, batch.stdin, no_input)?;
+    let shared = ExplainSharedContext::new(options, lb.as_deref());
 
     let mut out: Box<dyn Write> = if let Some(path) = &options.out {
         let file = File::create(path).map_err(|e| {
@@ -1548,32 +1730,36 @@ fn run_explain_batch(
     let total = deduped.urls.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
     for (index, url) in deduped.urls.into_iter().enumerate() {
-        let line_val = match build_explain_plan(command, &url, options, lb.as_deref()) {
-            Ok(plan) => {
-                succeeded += 1;
-                json!({
-                    "schema_version": 1,
-                    "index": index,
-                    "url": url,
-                    "ok": true,
-                    "result": plan,
-                })
-            }
-            Err(err) => {
-                failed += 1;
-                json!({
-                    "schema_version": 1,
-                    "index": index,
-                    "url": url,
-                    "ok": false,
-                    "error": extract_error_object(err),
-                })
-            }
-        };
-        let encoded = serde_json::to_string(&line_val)
+        let line_val =
+            match build_explain_plan_with_ctx(command, &url, options, lb.as_deref(), &shared) {
+                Ok(plan) => {
+                    succeeded += 1;
+                    json!({
+                        "schema_version": 1,
+                        "index": index,
+                        "url": url,
+                        "ok": true,
+                        "result": plan,
+                    })
+                }
+                Err(err) => {
+                    failed += 1;
+                    json!({
+                        "schema_version": 1,
+                        "index": index,
+                        "url": url,
+                        "ok": false,
+                        "error": extract_error_object(err),
+                    })
+                }
+            };
+        line_buf.clear();
+        serde_json::to_writer(&mut line_buf, &line_val)
             .map_err(|e| typed_error("io", &format!("serializing explain record: {e}"), "Retry"))?;
-        writeln!(out, "{encoded}")
+        line_buf.push(b'\n');
+        out.write_all(&line_buf)
             .and_then(|()| out.flush())
             .map_err(|e| {
                 typed_error(
@@ -1951,5 +2137,108 @@ mod tests {
         let md = compact["markdown"].as_str().unwrap();
         assert_eq!(md.matches("```").count(), 2, "must close open fence: {md}");
         assert!(md.contains("pass --max-chars 0 for full output]"));
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_l3_09_batch_explain() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let telemetry = BatchTelemetry {
+            total: 500,
+            succeeded: 442,
+            failed: 58,
+            skipped: 12,
+            deduplicated: 37,
+            wall_ms: 14_320,
+            latency: Some(LatencyStats {
+                count: 500,
+                min_ms: 42,
+                p50_ms: 185,
+                p95_ms: 1_240,
+                max_ms: 4_890,
+            }),
+            failure_groups: vec![
+                FailureGroup {
+                    kind: "timeout".to_owned(),
+                    count: 24,
+                    hint: "Try: rscr auto <URL> --timeout 60".to_owned(),
+                },
+                FailureGroup {
+                    kind: "bot_wall".to_owned(),
+                    count: 16,
+                    hint: "Try: rscr stealth <URL>".to_owned(),
+                },
+                FailureGroup {
+                    kind: "rate_limited".to_owned(),
+                    count: 10,
+                    hint: "Try: rscr auto <URL> --profile low-load".to_owned(),
+                },
+                FailureGroup {
+                    kind: "dns".to_owned(),
+                    count: 5,
+                    hint: "Try: rscr auto <URL> --retries 2".to_owned(),
+                },
+                FailureGroup {
+                    kind: "soft_404".to_owned(),
+                    count: 3,
+                    hint: "Try: rscr fetch <URL>".to_owned(),
+                },
+            ],
+        };
+
+        let t0 = Instant::now();
+        let mut sum_bytes = 0usize;
+        for _ in 0..20_000 {
+            let s1 = format_batch_summary(black_box(&telemetry), false);
+            let s2 = format_batch_summary(black_box(&telemetry), true);
+            sum_bytes += s1.len() + s2.len();
+        }
+        let summary_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let big_md = format!(
+            "# Benchmark Article\n\n{}",
+            "RustScrapling extracts structured markdown with low overhead. ".repeat(150)
+        );
+        let template_doc = json!({
+            "url": "https://example.com/final/article",
+            "status": 200,
+            "metadata": { "title": "Benchmark Article" },
+            "content": { "markdown": big_md },
+            "section": "intro",
+            "query": { "matches": ["RustScrapling", "markdown"] }
+        });
+
+        let samples: Vec<u64> = (0..2_000u64).map(|i| (i * 7919) % 5000 + 10).collect();
+        let raw_urls: Vec<String> = (0..500)
+            .map(|i| format!("https://EXAMPLE.com./articles/{}#frag{}", i % 300, i))
+            .collect();
+
+        let t1 = Instant::now();
+        let mut assembly_bytes = 0usize;
+        for _ in 0..2_000 {
+            let compacted = compact_batch_result(
+                black_box(template_doc.clone()),
+                "https://example.com/article",
+                OutputFormat::Md,
+                Some(2048),
+            );
+            assembly_bytes += compacted["markdown"].as_str().map_or(0, str::len);
+        }
+        for _ in 0..1_000 {
+            let stats = compute_latency_stats(black_box(&samples)).unwrap();
+            assembly_bytes += stats.p95_ms as usize;
+        }
+        for _ in 0..200 {
+            let dedup = deduplicate_urls(black_box(raw_urls.clone()));
+            assembly_bytes += dedup.urls.len();
+        }
+        let assembly_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH batch_explain: summary_40k={:.2} ms (bytes={}) | assembly={:.2} ms (acc={})",
+            summary_ms, sum_bytes, assembly_ms, assembly_bytes
+        );
     }
 }
