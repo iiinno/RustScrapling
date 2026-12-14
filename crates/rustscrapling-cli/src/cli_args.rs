@@ -120,6 +120,9 @@ pub(crate) struct Cli {
     /// Fail fast instead of waiting for interactive input or browser sign-in.
     #[arg(long, global = true)]
     pub(crate) no_input: bool,
+    /// Disable automatic update checks for this invocation.
+    #[arg(long, global = true)]
+    pub(crate) no_auto_update: bool,
     #[command(subcommand)]
     pub(crate) command: Command,
 }

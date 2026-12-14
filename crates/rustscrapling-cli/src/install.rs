@@ -12,6 +12,7 @@
 //! shared libraries are reported with a hint instead. Every failure removes
 //! the partial download and staging directory.
 
+pub(crate) mod auto_update;
 mod obscura;
 
 use std::io::Read;
@@ -96,10 +97,11 @@ pub struct InstallArgs {
     check: bool,
 }
 
-struct Failure {
-    kind: &'static str,
-    message: String,
-    hint: &'static str,
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub(super) kind: &'static str,
+    pub(super) message: String,
+    pub(super) hint: &'static str,
 }
 
 fn fail(kind: &'static str, message: impl Into<String>, hint: &'static str) -> Failure {
@@ -518,6 +520,35 @@ fn write_record(root: &Path, file: &str, record: &InstallRecord) -> Result<(), F
     )
     .and_then(|()| std::fs::rename(&temporary, root.join(file)))
     .map_err(io_failure)
+}
+
+static CLI_NO_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record the process-wide `--no-input` flag for on-demand browser auto-install checks.
+pub(crate) fn set_no_input(no_input: bool) {
+    CLI_NO_INPUT.store(no_input, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `--no-input` was passed to the CLI.
+pub(crate) fn is_no_input() -> bool {
+    CLI_NO_INPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether on-demand Obscura auto-installation is permitted in the current environment.
+pub(crate) fn obscura_auto_install_allowed() -> bool {
+    obscura::AutoInstallPolicy::from_env(is_no_input()).is_allowed()
+}
+
+/// Install Obscura on demand using the SHA-256 verified release path.
+pub(crate) async fn auto_install_obscura() -> Result<PathBuf, (String, &'static str)> {
+    obscura::auto_install_obscura(is_no_input())
+        .await
+        .map_err(|f| (f.message, f.hint))
+}
+
+/// Run the throttled startup auto-update check (zero network calls when opted out or throttled).
+pub(crate) fn maybe_run_startup_auto_update(no_input: bool, no_auto_update: bool) {
+    auto_update::maybe_run_startup_auto_update(no_input, no_auto_update);
 }
 
 pub fn run(args: InstallArgs) -> Result<(), String> {
