@@ -1754,3 +1754,393 @@ fn profile_circuit_breaker_skips_dead_fxembed_and_recovers_via_yahoo_realtime() 
         .iter()
         .any(|a| a["channel"] == "fxembed_v2_profile" && a["error_kind"] == "circuit_open"));
 }
+
+#[test]
+fn mirror_breaker_key_fast_path_matches_url_origin_parity() {
+    let cases = [
+        "https://api.fxtwitter.com",
+        "https://API.FXTWITTER.COM:443/2/status/1",
+        "http://127.0.0.1:8080/search?q=1",
+        "http://example.com:80/path",
+        "https://nitter.net:8443/rustlang",
+    ];
+    for raw in cases {
+        let expected_origin = Url::parse(raw).unwrap().origin().ascii_serialization();
+        assert_eq!(
+            mirror_breaker_key(raw, "fxembed_v2"),
+            format!("{expected_origin}|fxembed_v2"),
+            "parity mismatch for {raw}"
+        );
+    }
+}
+
+#[test]
+fn nitter_staggered_racing_and_circuit_breaker_bypass_dead_mirrors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dead_hits = Arc::new(AtomicUsize::new(0));
+    let dead_hits_c = Arc::clone(&dead_hits);
+    let slow_dead = mock_http::LocalMock::spawn(move |_| {
+        dead_hits_c.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(350));
+        (503, "Service Unavailable".to_owned())
+    });
+    let fast_ok = mock_http::LocalMock::spawn(|_| {
+        (
+            200,
+            r#"<html><body><div class="timeline"><div class="timeline-item"><a class="username">@fast</a><span class="tweet-date"><a href="/fast/status/81001#m" title="Dec 12, 2026 · 3:15 PM UTC">Dec 12</a></span><div class="tweet-content">Staggered Nitter hit</div></div></div></body></html>"#.to_owned(),
+        )
+    });
+
+    let mut cfg = test_cfg(
+        &fast_ok.base_url,
+        &format!("{}/syn", fast_ok.base_url),
+        vec![slow_dead.base_url.clone(), fast_ok.base_url.clone()],
+    );
+    cfg.hedge_delay_ms = 50;
+    {
+        let now = crate::sources_common::now_unix_secs();
+        let mut cache = NitterHealthCache {
+            version: 1,
+            instances: BTreeMap::new(),
+        };
+        for (i, u) in cfg.nitter_instances.iter().enumerate() {
+            cache.instances.insert(
+                u.clone(),
+                NitterInstanceState {
+                    url: u.clone(),
+                    healthy: true,
+                    latency_ms: Some((i as u64 + 1) * 10),
+                    checked_at_epoch: now,
+                    last_error: None,
+                    demoted_until_epoch: None,
+                },
+            );
+        }
+        save_nitter_cache(&cfg.cache_path, &cache);
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let plan = build_query_plan("Staggered Nitter");
+    let t0 = Instant::now();
+    let out = rt.block_on(run_nitter_search_leg(&cfg, &plan, false));
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert_eq!(out.posts.len(), 1);
+    assert_eq!(out.posts[0].id, "81001");
+    assert!(
+        elapsed_ms < 280,
+        "staggered Nitter race must beat 350ms dead mirror stall (took {elapsed_ms}ms)"
+    );
+}
+
+#[test]
+fn doctor_probe_preserves_deterministic_ordering_with_shared_client() {
+    let ok_mock = mock_http::LocalMock::spawn(|_| (200, r#"{"ok":true}"#.to_owned()));
+    let fail_mock = mock_http::LocalMock::spawn(|_| (503, "Service Unavailable".to_owned()));
+    let base_report = doctor::build_x_backends_health_report(
+        format!("{}/yahoo", ok_mock.base_url),
+        "override",
+        format!("{}/fx", fail_mock.base_url),
+        "override",
+        format!("{}/syn", ok_mock.base_url),
+        "override",
+        vec![
+            format!("{}/n0", fail_mock.base_url),
+            format!("{}/n1", ok_mock.base_url),
+        ],
+        "override",
+        None,
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let probed = rt.block_on(doctor::probe_x_backends_health(
+        base_report,
+        Duration::from_secs(3),
+        true,
+    ));
+    assert!(probed.probed);
+    assert_eq!(probed.backends[0].id, "yahoo_realtime");
+    assert!(probed.backends[0].probe.as_ref().unwrap().reachable);
+    assert_eq!(probed.backends[1].id, "fxembed");
+    assert!(!probed.backends[1].probe.as_ref().unwrap().reachable);
+    assert_eq!(probed.backends[2].id, "syndication");
+    assert!(probed.backends[2].probe.as_ref().unwrap().reachable);
+    assert_eq!(probed.reachable_backends_count(), Some(2));
+    assert!(!probed.nitter_instances[0].probe.as_ref().unwrap().reachable);
+    assert!(probed.nitter_instances[1].probe.as_ref().unwrap().reachable);
+    assert_eq!(probed.reachable_nitter_count(), Some(1));
+}
+
+#[test]
+#[ignore]
+fn bench_l3_01_x_ladder() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Single-tweet read + --unroll (status 60ms + /2/thread 60ms)
+    let fx_unroll = mock_http::LocalMock::spawn(|path| {
+        std::thread::sleep(Duration::from_millis(60));
+        match path {
+            "/2/status/55002" => (
+                200,
+                r#"{"status":{"id":"55002","text":"Second post in thread","created_at":"2026-12-12T02:00:00Z","author":{"screen_name":"bench_op"}}}"#.to_owned(),
+            ),
+            "/2/thread/55002" => (
+                200,
+                r#"{"code":200,"thread":[
+                    {"id":"55001","text":"First post in thread","created_at":"2026-12-12T01:00:00Z","author":{"screen_name":"bench_op"}},
+                    {"id":"55002","text":"Second post in thread","created_at":"2026-12-12T02:00:00Z","author":{"screen_name":"bench_op"}}
+                ]}"#.to_owned(),
+            ),
+            _ => (404, "{}".to_owned()),
+        }
+    });
+    let cfg_unroll = test_cfg(
+        &fx_unroll.base_url,
+        &format!("{}/syn", fx_unroll.base_url),
+        vec![],
+    );
+    let t_unroll = Instant::now();
+    let unroll_iters = 3;
+    for _ in 0..unroll_iters {
+        let res = rt
+            .block_on(run_read(&cfg_unroll, "55002", true, 10))
+            .expect("unroll bench should succeed");
+        assert_eq!(res["thread_count"], 2);
+    }
+    let read_unroll_avg_ms = t_unroll.elapsed().as_secs_f64() * 1000.0 / (unroll_iters as f64);
+
+    // 2. Nitter multi-instance fallback (3 bad/slow mirrors + 1 fast healthy mirror)
+    let nitter_html = r#"<html><body><div class="timeline"><div class="timeline-item"><a class="fullname">Bench User</a><a class="username">@bench_user</a><span class="tweet-date"><a href="/bench_user/status/66001#m" title="Dec 12, 2026 · 3:15 PM UTC">Dec 12</a></span><div class="tweet-content">Rust async hedged racing benchmark</div></div></div></body></html>"#;
+    let m1_dead = mock_http::LocalMock::spawn(|_| {
+        std::thread::sleep(Duration::from_millis(320));
+        (503, "Service Unavailable".to_owned())
+    });
+    let m2_429 = mock_http::LocalMock::spawn(|_| {
+        std::thread::sleep(Duration::from_millis(240));
+        (429, "Too Many Requests".to_owned())
+    });
+    let m3_bot = mock_http::LocalMock::spawn(|_| {
+        std::thread::sleep(Duration::from_millis(180));
+        (
+            200,
+            "<html><title>Making sure you're not a bot!</title><body>Powered by Anubis</body></html>"
+                .to_owned(),
+        )
+    });
+    let m4_ok = mock_http::LocalMock::spawn(move |_| {
+        std::thread::sleep(Duration::from_millis(10));
+        (200, nitter_html.to_owned())
+    });
+
+    // Pre-seed all 4 as "fresh healthy" in disk cache so we measure actual query-time fallback/racing,
+    // not initial probe overhead.
+    let mut cfg_nitter = test_cfg(
+        &m4_ok.base_url,
+        &format!("{}/syn", m4_ok.base_url),
+        vec![
+            m1_dead.base_url.clone(),
+            m2_429.base_url.clone(),
+            m3_bot.base_url.clone(),
+            m4_ok.base_url.clone(),
+        ],
+    );
+    cfg_nitter.hedge_delay_ms = 60;
+    {
+        let now = crate::sources_common::now_unix_secs();
+        let mut cache = NitterHealthCache {
+            version: 1,
+            instances: BTreeMap::new(),
+        };
+        for (i, u) in cfg_nitter.nitter_instances.iter().enumerate() {
+            cache.instances.insert(
+                u.clone(),
+                NitterInstanceState {
+                    url: u.clone(),
+                    healthy: true,
+                    latency_ms: Some((i as u64 + 1) * 10),
+                    checked_at_epoch: now,
+                    last_error: None,
+                    demoted_until_epoch: None,
+                },
+            );
+        }
+        save_nitter_cache(&cfg_nitter.cache_path, &cache);
+    }
+
+    let plan = build_query_plan("Rust async");
+    let t_nitter_cold = Instant::now();
+    let cold_out = rt.block_on(run_nitter_search_leg(&cfg_nitter, &plan, false));
+    let nitter_cold_ms = t_nitter_cold.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cold_out.posts.len(), 1);
+    assert_eq!(cold_out.posts[0].id, "66001");
+
+    let t_nitter_warm = Instant::now();
+    let warm_out = rt.block_on(run_nitter_search_leg(&cfg_nitter, &plan, false));
+    let nitter_warm_ms = t_nitter_warm.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(warm_out.posts.len(), 1);
+    assert_eq!(warm_out.posts[0].id, "66001");
+
+    // 2b. Nitter decomposed sub-queries (full query returns 0, 3 sub-queries each 60ms)
+    let m_decomp = mock_http::LocalMock::spawn(|path| {
+        std::thread::sleep(Duration::from_millis(60));
+        if path.contains("q=alpha") && !path.contains("beta") {
+            (
+                200,
+                r#"<html><body><div class="timeline"><div class="timeline-item"><a class="username">@a</a><span class="tweet-date"><a href="/a/status/7001#m" title="Dec 12, 2026 · 3:15 PM UTC">Dec 12</a></span><div class="tweet-content">alpha hit</div></div></div></body></html>"#.to_owned(),
+            )
+        } else if path.contains("q=beta") {
+            (
+                200,
+                r#"<html><body><div class="timeline"><div class="timeline-item"><a class="username">@b</a><span class="tweet-date"><a href="/b/status/7002#m" title="Dec 12, 2026 · 3:15 PM UTC">Dec 12</a></span><div class="tweet-content">beta hit</div></div></div></body></html>"#.to_owned(),
+            )
+        } else if path.contains("q=gamma") {
+            (
+                200,
+                r#"<html><body><div class="timeline"><div class="timeline-item"><a class="username">@g</a><span class="tweet-date"><a href="/g/status/7003#m" title="Dec 12, 2026 · 3:15 PM UTC">Dec 12</a></span><div class="tweet-content">gamma hit</div></div></div></body></html>"#.to_owned(),
+            )
+        } else {
+            (
+                200,
+                "<html><body><div class=\"timeline\"></div></body></html>".to_owned(),
+            )
+        }
+    });
+    let cfg_decomp = test_cfg(
+        &m_decomp.base_url,
+        &format!("{}/syn", m_decomp.base_url),
+        vec![m_decomp.base_url.clone()],
+    );
+    {
+        let now = crate::sources_common::now_unix_secs();
+        let mut cache = NitterHealthCache {
+            version: 1,
+            instances: BTreeMap::new(),
+        };
+        cache.instances.insert(
+            m_decomp.base_url.clone(),
+            NitterInstanceState {
+                url: m_decomp.base_url.clone(),
+                healthy: true,
+                latency_ms: Some(10),
+                checked_at_epoch: now,
+                last_error: None,
+                demoted_until_epoch: None,
+            },
+        );
+        save_nitter_cache(&cfg_decomp.cache_path, &cache);
+    }
+    let decomp_plan = build_query_plan("alpha beta gamma");
+    let t_decomp = Instant::now();
+    let decomp_out = rt.block_on(run_nitter_search_leg(&cfg_decomp, &decomp_plan, true));
+    let nitter_decomp_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(decomp_out.posts.len(), 3);
+
+    // 3. `x doctor --probe` wall-clock latency (3 primary + 10 Nitter = 13 endpoints)
+    let doc_mock = mock_http::LocalMock::spawn(|_| {
+        std::thread::sleep(Duration::from_millis(15));
+        (200, r#"{"ok":true}"#.to_owned())
+    });
+    let nitter_10: Vec<String> = (0..10)
+        .map(|i| format!("{}/nitter{i}", doc_mock.base_url))
+        .collect();
+    let base_report = doctor::build_x_backends_health_report(
+        format!("{}/yahoo", doc_mock.base_url),
+        "override",
+        format!("{}/fx", doc_mock.base_url),
+        "override",
+        format!("{}/syn", doc_mock.base_url),
+        "override",
+        nitter_10,
+        "override",
+        None,
+    );
+    let doc_iters = 5;
+    let t_doc = Instant::now();
+    for _ in 0..doc_iters {
+        let probed = rt.block_on(doctor::probe_x_backends_health(
+            base_report.clone(),
+            Duration::from_secs(3),
+            true,
+        ));
+        assert_eq!(probed.reachable_backends_count(), Some(3));
+        assert_eq!(probed.reachable_nitter_count(), Some(10));
+    }
+    let doctor_probe_avg_ms = t_doc.elapsed().as_secs_f64() * 1000.0 / (doc_iters as f64);
+
+    // 4. `classify_http_response` on 200 KiB clean HTML (1,000 iters)
+    let big_html = format!(
+        "<html><head><title>Timeline</title></head><body>{}</body></html>",
+        "<div class=\"timeline-item\"><p>RustScrapling X acquisition ladder performance benchmark item.</p></div>".repeat(2_000)
+    );
+    let headers: Vec<(String, String)> = vec![
+        (
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        ),
+        ("server".to_owned(), "nginx".to_owned()),
+    ];
+    let t_cls = Instant::now();
+    let cls_iters = 1_000;
+    for _ in 0..cls_iters {
+        let res = classify_http_response(200, black_box(&headers), black_box(&big_html));
+        assert!(res.is_none());
+    }
+    let classify_us_per_call = t_cls.elapsed().as_secs_f64() * 1_000_000.0 / (cls_iters as f64);
+
+    // 5. Query planning + broad query building + rank_search_posts + mirror_breaker_key (5,000 iters)
+    let sample_posts: Vec<XPost> = (0..20)
+        .map(|i| XPost {
+            id: format!("{}", 90000 + i),
+            url: format!("https://x.com/user_{i}/status/{}", 90000 + i),
+            author_handle: Some(format!("user_{i}")),
+            author_name: Some(format!("Developer {i}")),
+            text: if i % 3 == 0 {
+                "Rust async Tokio performance optimization benchmark".to_owned()
+            } else {
+                "General systems programming discussion in Rust".to_owned()
+            },
+            created_epoch: Some(1_797_000_000 + i as i64),
+            kind: Some("post".to_owned()),
+            ..Default::default()
+        })
+        .collect();
+    let exclude_list = vec!["spam".to_owned(), "promo".to_owned()];
+    let hot_iters = 5_000;
+    let t_hot = Instant::now();
+    for _ in 0..hot_iters {
+        let qp = build_query_plan(black_box(
+            "\"Rust async\" Tokio performance lang:en since:2026-12-01 -spam",
+        ));
+        let broad = build_broad_local_queries(
+            black_box("Rust async Tokio"),
+            true,
+            Some("@rustlang"),
+            &exclude_list,
+        );
+        let mut posts_copy = sample_posts.clone();
+        let any_all = rank_search_posts(&mut posts_copy, &qp.required_terms);
+        let bk = mirror_breaker_key(black_box("https://api.fxtwitter.com:443/v2"), "fxembed_v2");
+        black_box((qp, broad, any_all, bk));
+    }
+    let hotpath_us_per_iter = t_hot.elapsed().as_secs_f64() * 1_000_000.0 / (hot_iters as f64);
+
+    eprintln!(
+        "\n[BENCH L3-01]\n  read_unroll_avg_ms     = {:.2} ms\n  nitter_cold_ms         = {:.2} ms\n  nitter_warm_ms         = {:.2} ms\n  nitter_decomp_ms       = {:.2} ms\n  doctor_probe_avg_ms    = {:.2} ms\n  classify_200kb_us      = {:.2} us/call\n  query_rank_hotpath_us  = {:.2} us/iter\n",
+        read_unroll_avg_ms,
+        nitter_cold_ms,
+        nitter_warm_ms,
+        nitter_decomp_ms,
+        doctor_probe_avg_ms,
+        classify_us_per_call,
+        hotpath_us_per_iter,
+    );
+}

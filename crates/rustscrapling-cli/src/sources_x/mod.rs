@@ -967,7 +967,7 @@ pub fn run(args: XArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let payload = rt.block_on(async move {
+    let payload = rt.block_on(async {
         match &args.action {
             XAction::Doctor { .. } => unreachable!("handled above"),
             XAction::Read {
@@ -1043,6 +1043,5 @@ pub fn run(args: XArgs) -> Result<(), String> {
         }
     })?;
 
-    let cfg_out = resolve_config(&args.common)?;
-    emit_output(&cfg_out, &payload)
+    emit_output(&cfg, &payload)
 }

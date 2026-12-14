@@ -36,40 +36,57 @@ pub struct QueryPlan {
 /// `lang:`, `since:`, `until:`, `from:`, `to:`, `filter:`, `-negated`) and
 /// produce distinctive sub-queries for fallback decomposition.
 pub fn build_query_plan(raw_query: &str) -> QueryPlan {
-    let mut terms = Vec::new();
+    let trimmed_raw = raw_query.trim();
+    let bytes = trimmed_raw.as_bytes();
+    let len = bytes.len();
+    let mut terms: Vec<String> = Vec::new();
     let mut has_operators = false;
-    let mut chars = raw_query.trim().chars().peekable();
+    let mut i = 0usize;
 
-    while let Some(&ch) = chars.peek() {
+    while i < len {
+        // Skip leading whitespace (ASCII fast-path + Unicode whitespace)
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let ch = trimmed_raw[i..].chars().next().unwrap();
         if ch.is_whitespace() {
-            chars.next();
+            i += ch.len_utf8();
             continue;
         }
         if ch == '"' {
-            chars.next();
-            let mut phrase = String::new();
-            for c in chars.by_ref() {
-                if c == '"' {
-                    break;
-                }
-                phrase.push(c);
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
             }
-            let trimmed = phrase.trim();
-            if !trimmed.is_empty() {
-                terms.push(trimmed.to_owned());
+            let phrase = trimmed_raw[start..i].trim();
+            if i < len && bytes[i] == b'"' {
+                i += 1;
+            }
+            if !phrase.is_empty() {
+                terms.push(phrase.to_owned());
             }
             continue;
         }
-        let mut tok = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() {
-                break;
+        let start = i;
+        while i < len {
+            let b = bytes[i];
+            if b < 0x80 {
+                if b.is_ascii_whitespace() {
+                    break;
+                }
+                i += 1;
+            } else {
+                let c = trimmed_raw[i..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
             }
-            tok.push(c);
-            chars.next();
         }
-        let lower = tok.to_ascii_lowercase();
-        if lower == "or" || lower == "and" {
+        let tok = &trimmed_raw[start..i];
+        if tok.eq_ignore_ascii_case("or") || tok.eq_ignore_ascii_case("and") {
             has_operators = true;
             continue;
         }
@@ -77,37 +94,45 @@ pub fn build_query_plan(raw_query: &str) -> QueryPlan {
             has_operators = true;
             continue;
         }
-        if let Some((prefix, _)) = lower.split_once(':') {
-            if matches!(
-                prefix,
-                "lang"
-                    | "since"
-                    | "until"
-                    | "from"
-                    | "to"
-                    | "filter"
-                    | "min_faves"
-                    | "min_retweets"
-                    | "site"
-            ) {
+        if let Some((prefix, _)) = tok.split_once(':') {
+            if prefix.eq_ignore_ascii_case("lang")
+                || prefix.eq_ignore_ascii_case("since")
+                || prefix.eq_ignore_ascii_case("until")
+                || prefix.eq_ignore_ascii_case("from")
+                || prefix.eq_ignore_ascii_case("to")
+                || prefix.eq_ignore_ascii_case("filter")
+                || prefix.eq_ignore_ascii_case("min_faves")
+                || prefix.eq_ignore_ascii_case("min_retweets")
+                || prefix.eq_ignore_ascii_case("site")
+            {
                 has_operators = true;
                 continue;
             }
         }
         if !tok.is_empty() {
-            terms.push(tok);
+            terms.push(tok.to_owned());
         }
     }
 
     // Build distinctive sub-queries (longest/most specific terms first, up to 3)
-    let mut distinctive = terms.clone();
-    distinctive.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
-    let mut sub_queries = Vec::new();
-    let mut seen = HashSet::new();
-    for term in distinctive {
-        let key = term.to_lowercase();
-        if seen.insert(key) {
-            sub_queries.push(term);
+    let mut indices: Vec<(usize, usize)> = terms
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| (t.chars().count(), idx))
+        .collect();
+    indices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut sub_queries: Vec<String> = Vec::with_capacity(terms.len().min(3));
+    for (_, idx) in indices {
+        let term = &terms[idx];
+        let dup = if term.is_ascii() {
+            sub_queries.iter().any(|s| s.eq_ignore_ascii_case(term))
+        } else {
+            let key = term.to_lowercase();
+            sub_queries.iter().any(|s| s.to_lowercase() == key)
+        };
+        if !dup {
+            sub_queries.push(term.clone());
             if sub_queries.len() >= 3 {
                 break;
             }
@@ -115,7 +140,7 @@ pub fn build_query_plan(raw_query: &str) -> QueryPlan {
     }
 
     QueryPlan {
-        raw: raw_query.trim().to_owned(),
+        raw: trimmed_raw.to_owned(),
         required_terms: terms,
         has_operators,
         sub_queries,
@@ -125,40 +150,88 @@ pub fn build_query_plan(raw_query: &str) -> QueryPlan {
 /// Score posts by term coverage and sort with all-terms-matched posts first,
 /// then higher coverage, then native post over profile link, then recency.
 pub fn rank_search_posts(posts: &mut [XPost], required_terms: &[String]) -> bool {
-    let lowered_terms: Vec<String> = required_terms
+    let non_empty_terms: Vec<&str> = required_terms
         .iter()
-        .map(|t| t.to_lowercase())
+        .map(String::as_str)
         .filter(|t| !t.is_empty())
         .collect();
 
-    for post in posts.iter_mut() {
-        let haystack = format!(
-            "{} {} {} {}",
-            post.text,
-            post.author_handle.as_deref().unwrap_or(""),
-            post.author_name.as_deref().unwrap_or(""),
-            post.url
-        )
-        .to_lowercase();
-
-        if lowered_terms.is_empty() {
+    if non_empty_terms.is_empty() {
+        for post in posts.iter_mut() {
             post.all_terms_matched = Some(true);
             post.term_coverage = Some(1.0);
             post.matched_terms.clear();
-            continue;
         }
-
-        let mut matched = Vec::new();
-        for (orig, low) in required_terms.iter().zip(lowered_terms.iter()) {
-            if haystack.contains(low.as_str()) {
-                matched.push(orig.clone());
+    } else if non_empty_terms.iter().all(|t| t.is_ascii()) {
+        // Zero-allocation ASCII fast path: scan post fields directly without building a haystack string.
+        let total_terms = non_empty_terms.len();
+        let inv_total = 1.0 / (total_terms as f64);
+        for post in posts.iter_mut() {
+            let handle = post.author_handle.as_deref().unwrap_or("");
+            let name = post.author_name.as_deref().unwrap_or("");
+            post.matched_terms.clear();
+            for &term in &non_empty_terms {
+                if contains_ascii_ci(&post.text, term)
+                    || contains_ascii_ci(handle, term)
+                    || contains_ascii_ci(name, term)
+                    || contains_ascii_ci(&post.url, term)
+                {
+                    post.matched_terms.push(term.to_owned());
+                }
             }
+            let matched_len = post.matched_terms.len();
+            let cov = (matched_len as f64) * inv_total;
+            post.all_terms_matched = Some(matched_len == total_terms);
+            post.term_coverage = Some((cov * 1000.0).round() / 1000.0);
         }
-        let cov = matched.len() as f64 / lowered_terms.len() as f64;
-        let all = matched.len() == lowered_terms.len();
-        post.all_terms_matched = Some(all);
-        post.term_coverage = Some((cov * 1000.0).round() / 1000.0);
-        post.matched_terms = matched;
+    } else {
+        // Unicode path: pre-lowercase terms once and reuse a single scratch haystack buffer.
+        let lowered_terms: Vec<String> = non_empty_terms.iter().map(|t| t.to_lowercase()).collect();
+        let total_terms = lowered_terms.len();
+        let inv_total = 1.0 / (total_terms as f64);
+        let mut scratch = String::with_capacity(256);
+
+        for post in posts.iter_mut() {
+            scratch.clear();
+            for c in post.text.chars() {
+                for lc in c.to_lowercase() {
+                    scratch.push(lc);
+                }
+            }
+            scratch.push(' ');
+            if let Some(h) = post.author_handle.as_deref() {
+                for c in h.chars() {
+                    for lc in c.to_lowercase() {
+                        scratch.push(lc);
+                    }
+                }
+            }
+            scratch.push(' ');
+            if let Some(n) = post.author_name.as_deref() {
+                for c in n.chars() {
+                    for lc in c.to_lowercase() {
+                        scratch.push(lc);
+                    }
+                }
+            }
+            scratch.push(' ');
+            for c in post.url.chars() {
+                for lc in c.to_lowercase() {
+                    scratch.push(lc);
+                }
+            }
+
+            post.matched_terms.clear();
+            for (&orig, low) in non_empty_terms.iter().zip(lowered_terms.iter()) {
+                if scratch.contains(low.as_str()) {
+                    post.matched_terms.push(orig.to_owned());
+                }
+            }
+            let matched_len = post.matched_terms.len();
+            let cov = (matched_len as f64) * inv_total;
+            post.all_terms_matched = Some(matched_len == total_terms);
+            post.term_coverage = Some((cov * 1000.0).round() / 1000.0);
+        }
     }
 
     posts.sort_by(|a, b| {
@@ -215,6 +288,54 @@ impl ReadLegKind {
 }
 
 pub(super) fn mirror_breaker_key(base_url: &str, channel: &str) -> String {
+    // Fast ASCII path for standard http(s)://host[:port][/...] URLs without full `Url::parse`.
+    if let Some((scheme, rest)) = base_url.split_once("://") {
+        let is_http = scheme.eq_ignore_ascii_case("http");
+        let is_https = scheme.eq_ignore_ascii_case("https");
+        if (is_http || is_https) && base_url.is_ascii() {
+            let auth_end = rest
+                .bytes()
+                .position(|b| matches!(b, b'/' | b'?' | b'#'))
+                .unwrap_or(rest.len());
+            let authority = &rest[..auth_end];
+            if !authority.is_empty()
+                && !authority.contains('@')
+                && !authority.contains('[')
+                && !authority.contains('%')
+            {
+                let (host, port) = match authority.rsplit_once(':') {
+                    Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                        let is_default = (is_http && p == "80") || (is_https && p == "443");
+                        (h, if is_default { None } else { Some(p) })
+                    }
+                    _ => (authority, None),
+                };
+                if !host.is_empty() {
+                    let scheme_lower = if is_https { "https" } else { "http" };
+                    let mut out = String::with_capacity(
+                        scheme_lower.len()
+                            + 3
+                            + host.len()
+                            + port.map_or(0, |p| 1 + p.len())
+                            + 1
+                            + channel.len(),
+                    );
+                    out.push_str(scheme_lower);
+                    out.push_str("://");
+                    for b in host.bytes() {
+                        out.push(b.to_ascii_lowercase() as char);
+                    }
+                    if let Some(p) = port {
+                        out.push(':');
+                        out.push_str(p);
+                    }
+                    out.push('|');
+                    out.push_str(channel);
+                    return out;
+                }
+            }
+        }
+    }
     let origin = Url::parse(base_url)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|_| base_url.to_owned());
@@ -830,10 +951,11 @@ fn apply_hydrated_fields(dst: &mut XPost, full: XPost) -> bool {
 /// Hydrate up to `max_hydrate` status posts in parallel (bounded concurrency +
 /// 30-min local disk cache to eliminate redundant external HTTP load) via
 /// `fetch_single_post`. Returns `(hydrated_total, cache_hits)`.
-pub(super) async fn hydrate_posts(
+pub(super) async fn hydrate_posts_with_client(
     cfg: &XConfig,
     posts: &mut [XPost],
     max_hydrate: usize,
+    shared_client: Option<&Arc<HttpClient>>,
 ) -> (usize, usize) {
     if max_hydrate == 0 || posts.is_empty() {
         return (0, 0);
@@ -846,10 +968,13 @@ pub(super) async fn hydrate_posts(
         .unwrap_or_default();
 
     let hydrate_timeout = cfg.timeout.min(Duration::from_secs(6));
-    let Ok(client) = build_http_client(hydrate_timeout, cfg.direct, cfg.max_body_bytes) else {
-        return (0, 0);
+    let client = match shared_client {
+        Some(c) if cfg.timeout <= hydrate_timeout => Arc::clone(c),
+        _ => match build_http_client(hydrate_timeout, cfg.direct, cfg.max_body_bytes) {
+            Ok(c) => Arc::new(c),
+            Err(_) => return (0, 0),
+        },
     };
-    let client = Arc::new(client);
     let sem = Arc::new(Semaphore::new(HYDRATION_CONCURRENCY));
     let mut join_set: JoinSet<(usize, Option<XPost>)> = JoinSet::new();
     let mut scheduled = 0usize;
@@ -864,7 +989,7 @@ pub(super) async fn hydrate_posts(
             || post.hydrated == Some(true)
             || post.source_channel.as_deref() != Some("local_search_site_x")
             || post.id.is_empty()
-            || !post.id.chars().all(|c| c.is_ascii_digit())
+            || !post.id.bytes().all(|b| b.is_ascii_digit())
         {
             continue;
         }
@@ -917,6 +1042,78 @@ pub(super) async fn hydrate_posts(
     (hydrated_count, cache_hits)
 }
 
+#[allow(dead_code)]
+pub(super) async fn hydrate_posts(
+    cfg: &XConfig,
+    posts: &mut [XPost],
+    max_hydrate: usize,
+) -> (usize, usize) {
+    hydrate_posts_with_client(cfg, posts, max_hydrate, None).await
+}
+
+async fn fetch_fast_v2_thread(
+    client: &HttpClient,
+    cfg: &XConfig,
+    status_id: &str,
+    cap: usize,
+) -> (Vec<XPost>, ChannelAttempt) {
+    let thread_url = format!("{}/2/thread/{status_id}", cfg.fx_base_url);
+    let t_step = Instant::now();
+    let mut fast_thread: Vec<XPost> = Vec::new();
+    match fetch_checked(client, &thread_url, "application/json", cfg.max_body_bytes).await {
+        Ok((resp, body)) => {
+            if let Ok(json_val) = serde_json::from_str::<Value>(&body) {
+                let arr = json_val
+                    .get("thread")
+                    .or_else(|| json_val.get("statuses"))
+                    .or_else(|| json_val.get("tweets"))
+                    .or_else(|| json_val.get("data").and_then(|d| d.get("thread")))
+                    .and_then(Value::as_array);
+                if let Some(items) = arr {
+                    let mut seen_t = HashSet::new();
+                    for item in items {
+                        if let Some(p) = parse_fx_tweet(item, "fxembed_v2_thread") {
+                            if seen_t.insert(p.id.clone()) {
+                                fast_thread.push(p);
+                                if fast_thread.len() >= cap {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let attempt = ChannelAttempt {
+                channel: "fxembed_v2_thread".to_owned(),
+                target: thread_url,
+                status: Some(resp.status),
+                outcome: if fast_thread.len() >= 2 {
+                    "ok"
+                } else {
+                    "empty"
+                }
+                .to_owned(),
+                error_kind: None,
+                elapsed_ms: t_step.elapsed().as_millis() as u64,
+                detail: None,
+            };
+            (fast_thread, attempt)
+        }
+        Err(fail) => {
+            let attempt = ChannelAttempt {
+                channel: "fxembed_v2_thread".to_owned(),
+                target: thread_url,
+                status: fail.status,
+                outcome: "failed".to_owned(),
+                error_kind: Some(fail.kind.as_str().to_owned()),
+                elapsed_ms: t_step.elapsed().as_millis() as u64,
+                detail: Some(fail.detail),
+            };
+            (fast_thread, attempt)
+        }
+    }
+}
+
 pub(super) async fn run_read(
     cfg: &XConfig,
     target_raw: &str,
@@ -931,7 +1128,18 @@ pub(super) async fn run_read(
         cfg.max_body_bytes,
     )?);
 
-    let (mut post, channel, mut attempts) = match fetch_single_post(&client, cfg, &target).await {
+    let cap = max_thread.max(1);
+    let (single_res, prefetched_thread) = if unroll {
+        let (s, t) = tokio::join!(
+            fetch_single_post(&client, cfg, &target),
+            fetch_fast_v2_thread(&client, cfg, &target.id, cap),
+        );
+        (s, Some(t))
+    } else {
+        (fetch_single_post(&client, cfg, &target).await, None)
+    };
+
+    let (mut post, channel, mut attempts) = match single_res {
         Ok(res) => res,
         Err(failed_attempts) => {
             let kind = pick_aggregate_error_kind(&failed_attempts);
@@ -946,63 +1154,8 @@ pub(super) async fn run_read(
     };
 
     let mut thread_posts: Option<Vec<XPost>> = None;
-    if unroll {
-        let cap = max_thread.max(1);
-        // Fast path: FxEmbed v2 `/2/thread/<id>` returns the full thread in 1 HTTP call
-        let thread_url = format!("{}/2/thread/{}", cfg.fx_base_url, target.id);
-        let t_step = Instant::now();
-        let mut fast_thread: Vec<XPost> = Vec::new();
-        match fetch_checked(&client, &thread_url, "application/json", cfg.max_body_bytes).await {
-            Ok((resp, body)) => {
-                if let Ok(json_val) = serde_json::from_str::<Value>(&body) {
-                    let arr = json_val
-                        .get("thread")
-                        .or_else(|| json_val.get("statuses"))
-                        .or_else(|| json_val.get("tweets"))
-                        .or_else(|| json_val.get("data").and_then(|d| d.get("thread")))
-                        .and_then(Value::as_array);
-                    if let Some(items) = arr {
-                        let mut seen_t = HashSet::new();
-                        for item in items {
-                            if let Some(p) = parse_fx_tweet(item, "fxembed_v2_thread") {
-                                if seen_t.insert(p.id.clone()) {
-                                    fast_thread.push(p);
-                                    if fast_thread.len() >= cap {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                attempts.push(ChannelAttempt {
-                    channel: "fxembed_v2_thread".to_owned(),
-                    target: thread_url,
-                    status: Some(resp.status),
-                    outcome: if fast_thread.len() >= 2 {
-                        "ok"
-                    } else {
-                        "empty"
-                    }
-                    .to_owned(),
-                    error_kind: None,
-                    elapsed_ms: t_step.elapsed().as_millis() as u64,
-                    detail: None,
-                });
-            }
-            Err(fail) => {
-                attempts.push(ChannelAttempt {
-                    channel: "fxembed_v2_thread".to_owned(),
-                    target: thread_url,
-                    status: fail.status,
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(fail.kind.as_str().to_owned()),
-                    elapsed_ms: t_step.elapsed().as_millis() as u64,
-                    detail: Some(fail.detail),
-                });
-            }
-        }
-
+    if let Some((fast_thread, thread_attempt)) = prefetched_thread {
+        attempts.push(thread_attempt);
         if fast_thread.len() >= 2 {
             thread_posts = Some(fast_thread);
         } else {
@@ -1017,7 +1170,7 @@ pub(super) async fn run_read(
                     break;
                 };
                 if parent_id.is_empty()
-                    || !parent_id.chars().all(|c| c.is_ascii_digit())
+                    || !parent_id.bytes().all(|b| b.is_ascii_digit())
                     || !visited.insert(parent_id.clone())
                 {
                     break;
@@ -1338,7 +1491,11 @@ pub(super) async fn run_profile(
     let total_start = Instant::now();
     let handle = parse_handle(handle_raw)?;
     let count = count.max(1);
-    let client = build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes)?;
+    let client = Arc::new(build_http_client(
+        cfg.timeout,
+        cfg.direct,
+        cfg.max_body_bytes,
+    )?);
     let mut attempts = Vec::new();
 
     let local_provider = if no_local_search {
@@ -1542,7 +1699,14 @@ pub(super) async fn run_profile(
     let local_fut = async {
         let provider = local_provider.as_deref()?;
         let query = format!("site:x.com \"status\" {handle}");
-        let mut leg = run_local_site_x_leg(cfg, provider, &query, count.max(10)).await;
+        let mut leg = run_local_site_x_query_with_client(
+            &client,
+            cfg.max_body_bytes,
+            provider,
+            &query,
+            count.max(10),
+        )
+        .await;
         // Keep only status posts authored by this handle (or unknown handle pending hydration)
         let mut candidates: Vec<XPost> = leg
             .posts
@@ -1554,8 +1718,13 @@ pub(super) async fn run_profile(
                         .is_none_or(|h| h.eq_ignore_ascii_case(&handle))
             })
             .collect();
-        let (hydrated, _cache_hits) =
-            hydrate_posts(cfg, &mut candidates, count.saturating_mul(2).min(24)).await;
+        let (hydrated, _cache_hits) = hydrate_posts_with_client(
+            cfg,
+            &mut candidates,
+            count.saturating_mul(2).min(24),
+            Some(&client),
+        )
+        .await;
         candidates.retain(|p| {
             p.author_handle
                 .as_deref()
@@ -1753,32 +1922,116 @@ pub(super) async fn run_profile(
         }
     }
 
-    // 3. Fallback: Nitter /<handle> when FxEmbed v2 and local search yielded no posts
-    let instances = select_ordered_nitter_instances(cfg).await;
-    for inst in instances {
-        let nitter_url = format!("{}/{handle}", inst.trim_end_matches('/'));
-        let step = Instant::now();
-        match fetch_checked(
-            &client,
-            &nitter_url,
-            "text/html,application/xhtml+xml,*/*;q=0.8",
-            cfg.max_body_bytes,
-        )
-        .await
-        {
-            Ok((resp, body)) => {
-                let mut posts = parse_nitter_timeline_html(&body, &inst);
-                posts.truncate(count);
-                if !posts.is_empty() {
-                    attempts.push(ChannelAttempt {
-                        channel: "nitter_profile".to_owned(),
-                        target: nitter_url,
-                        status: Some(resp.status),
-                        outcome: "ok".to_owned(),
-                        error_kind: None,
-                        elapsed_ms: step.elapsed().as_millis() as u64,
-                        detail: None,
-                    });
+    // 3. Fallback: staggered top-2 parallel Nitter /<handle> racing when FxEmbed v2
+    //    and local search yielded no posts.
+    let instances = select_ordered_nitter_instances_with_client(cfg, Some(&client)).await;
+    if !instances.is_empty() {
+        type NitterProfileRaceResult = (String, Result<(Vec<XPost>, u64), String>, ChannelAttempt);
+        const MAX_NITTER_RACE: usize = 2;
+        let mut pending = instances.into_iter();
+        let mut join_set: JoinSet<NitterProfileRaceResult> = JoinSet::new();
+        let mut failed_demotions: Vec<(String, String)> = Vec::new();
+
+        let spawn_nitter_profile = |js: &mut JoinSet<NitterProfileRaceResult>, inst: String| {
+            let c = Arc::clone(&client);
+            let h = handle.clone();
+            let max_bytes = cfg.max_body_bytes;
+            js.spawn(async move {
+                let nitter_url = format!("{}/{h}", inst.trim_end_matches('/'));
+                let step = Instant::now();
+                match fetch_checked(
+                    &c,
+                    &nitter_url,
+                    "text/html,application/xhtml+xml,*/*;q=0.8",
+                    max_bytes,
+                )
+                .await
+                {
+                    Ok((resp, body)) => {
+                        let elapsed = step.elapsed().as_millis() as u64;
+                        let mut posts = parse_nitter_timeline_html(&body, &inst);
+                        posts.truncate(count);
+                        let attempt = if !posts.is_empty() {
+                            ChannelAttempt {
+                                channel: "nitter_profile".to_owned(),
+                                target: nitter_url,
+                                status: Some(resp.status),
+                                outcome: "ok".to_owned(),
+                                error_kind: None,
+                                elapsed_ms: elapsed,
+                                detail: None,
+                            }
+                        } else {
+                            ChannelAttempt {
+                                channel: "nitter_profile".to_owned(),
+                                target: nitter_url,
+                                status: Some(resp.status),
+                                outcome: "empty".to_owned(),
+                                error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
+                                elapsed_ms: elapsed,
+                                detail: Some("0 timeline items parsed".to_owned()),
+                            }
+                        };
+                        (inst, Ok((posts, elapsed)), attempt)
+                    }
+                    Err(fail) => {
+                        let reason = format!("{}: {}", fail.kind.as_str(), fail.detail);
+                        let attempt = ChannelAttempt {
+                            channel: "nitter_profile".to_owned(),
+                            target: nitter_url,
+                            status: fail.status,
+                            outcome: "failed".to_owned(),
+                            error_kind: Some(fail.kind.as_str().to_owned()),
+                            elapsed_ms: step.elapsed().as_millis() as u64,
+                            detail: Some(fail.detail),
+                        };
+                        (inst, Err(reason), attempt)
+                    }
+                }
+            });
+        };
+
+        if let Some(first) = pending.next() {
+            spawn_nitter_profile(&mut join_set, first);
+        }
+        let hedge_ms = cfg.hedge_delay_ms;
+        if hedge_ms == 0 {
+            if let Some(second) = pending.next() {
+                spawn_nitter_profile(&mut join_set, second);
+            }
+        }
+        let hedge_sleep = tokio::time::sleep(Duration::from_millis(hedge_ms));
+        tokio::pin!(hedge_sleep);
+        let mut hedge_fired = hedge_ms == 0;
+
+        while !join_set.is_empty() {
+            let maybe_joined = if !hedge_fired && join_set.len() < MAX_NITTER_RACE {
+                tokio::select! {
+                    res = join_set.join_next() => res,
+                    () = &mut hedge_sleep => {
+                        hedge_fired = true;
+                        if let Some(next_inst) = pending.next() {
+                            spawn_nitter_profile(&mut join_set, next_inst);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                join_set.join_next().await
+            };
+
+            let Some(joined) = maybe_joined else {
+                break;
+            };
+            let Ok((inst, outcome, attempt)) = joined else {
+                continue;
+            };
+            attempts.push(attempt);
+            match outcome {
+                Ok((mut posts, elapsed)) if !posts.is_empty() => {
+                    record_nitter_success(&inst, elapsed);
+                    join_set.abort_all();
+                    demote_nitter_instances_batch(&cfg.cache_path, &failed_demotions);
                     let freshness = compute_freshness(&posts);
                     let mut escaped = 0usize;
                     if let Some(ref mut prof) = profile_meta {
@@ -1808,33 +2061,29 @@ pub(super) async fn run_profile(
                     payload.insert("attempts".to_owned(), attempts_to_json(&attempts));
                     return Ok(Value::Object(payload));
                 }
-                attempts.push(ChannelAttempt {
-                    channel: "nitter_profile".to_owned(),
-                    target: nitter_url,
-                    status: Some(resp.status),
-                    outcome: "empty".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Empty.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some("0 timeline items parsed".to_owned()),
-                });
+                Ok((_, elapsed)) => {
+                    record_nitter_success(&inst, elapsed);
+                }
+                Err(reason) => {
+                    global_mirror_breaker().record_failure(
+                        &nitter_breaker_key(&inst),
+                        reason.as_str(),
+                        true,
+                    );
+                    failed_demotions.push((inst, reason));
+                }
             }
-            Err(fail) => {
-                demote_nitter_instance(
-                    &cfg.cache_path,
-                    &inst,
-                    &format!("{}: {}", fail.kind.as_str(), fail.detail),
-                );
-                attempts.push(ChannelAttempt {
-                    channel: "nitter_profile".to_owned(),
-                    target: nitter_url,
-                    status: fail.status,
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(fail.kind.as_str().to_owned()),
-                    elapsed_ms: step.elapsed().as_millis() as u64,
-                    detail: Some(fail.detail),
-                });
+
+            // Refill concurrency slot up to MAX_NITTER_RACE immediately on failure/empty.
+            hedge_fired = true;
+            while join_set.len() < MAX_NITTER_RACE {
+                let Some(next_inst) = pending.next() else {
+                    break;
+                };
+                spawn_nitter_profile(&mut join_set, next_inst);
             }
         }
+        demote_nitter_instances_batch(&cfg.cache_path, &failed_demotions);
     }
 
     // 3. Profile-only return when metadata succeeded and --allow-empty is set
@@ -1962,68 +2211,115 @@ pub(super) async fn query_nitter_once(
     }
 }
 
-pub(super) async fn run_nitter_search_leg(
+pub(super) async fn run_nitter_search_leg_with_client(
+    client: &Arc<HttpClient>,
     cfg: &XConfig,
     plan: &QueryPlan,
     allow_decompose: bool,
 ) -> SearchLegOutcome {
+    const MAX_NITTER_RACE: usize = 2;
     let mut attempts = Vec::new();
-    let client = match build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            attempts.push(ChannelAttempt {
-                channel: "nitter_search".to_owned(),
-                target: "nitter".to_owned(),
-                status: None,
-                outcome: "failed".to_owned(),
-                error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                elapsed_ms: 0,
-                detail: Some(e),
-            });
-            return SearchLegOutcome {
-                posts: Vec::new(),
-                succeeded: false,
-                instance: None,
-                query_decomposed: false,
-                sub_queries_used: Vec::new(),
-                attempts,
-            };
-        }
-    };
-
-    let instances = select_ordered_nitter_instances(cfg).await;
+    let instances = select_ordered_nitter_instances_with_client(cfg, Some(client)).await;
     let mut working_instance: Option<String> = None;
     let mut posts = Vec::new();
     let mut any_valid_response = false;
 
-    for inst in &instances {
-        let (res, attempt) = query_nitter_once(&client, inst, &plan.raw, cfg.max_body_bytes).await;
-        attempts.push(attempt);
-        match res {
-            Ok(found) => {
-                any_valid_response = true;
-                working_instance = Some(inst.clone());
-                if !found.is_empty() {
-                    posts = found;
-                    break;
-                }
-                // Valid 0-result response from a healthy instance: stop rotating instances
-                // for the full query and proceed to optional query decomposition.
-                break;
-            }
-            Err(fail) => {
-                demote_nitter_instance(
-                    &cfg.cache_path,
-                    inst,
-                    &format!("{}: {}", fail.kind.as_str(), fail.detail),
-                );
+    if !instances.is_empty() {
+        type NitterSearchRaceResult = (String, Result<Vec<XPost>, ChannelFailure>, ChannelAttempt);
+        let mut pending = instances.into_iter();
+        let mut join_set: JoinSet<NitterSearchRaceResult> = JoinSet::new();
+        let mut failed_demotions: Vec<(String, String)> = Vec::new();
+
+        let spawn_nitter_search = |js: &mut JoinSet<NitterSearchRaceResult>, inst: String| {
+            let c = Arc::clone(client);
+            let q = plan.raw.clone();
+            let max_bytes = cfg.max_body_bytes;
+            js.spawn(async move {
+                let (res, attempt) = query_nitter_once(&c, &inst, &q, max_bytes).await;
+                (inst, res, attempt)
+            });
+        };
+
+        if let Some(first) = pending.next() {
+            spawn_nitter_search(&mut join_set, first);
+        }
+        let hedge_ms = cfg.hedge_delay_ms;
+        if hedge_ms == 0 {
+            if let Some(second) = pending.next() {
+                spawn_nitter_search(&mut join_set, second);
             }
         }
+        let hedge_sleep = tokio::time::sleep(Duration::from_millis(hedge_ms));
+        tokio::pin!(hedge_sleep);
+        let mut hedge_fired = hedge_ms == 0;
+        let mut stop_spawning = false;
+
+        while !join_set.is_empty() {
+            let maybe_joined = if !hedge_fired && !stop_spawning && join_set.len() < MAX_NITTER_RACE
+            {
+                tokio::select! {
+                    res = join_set.join_next() => res,
+                    () = &mut hedge_sleep => {
+                        hedge_fired = true;
+                        if let Some(next_inst) = pending.next() {
+                            spawn_nitter_search(&mut join_set, next_inst);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                join_set.join_next().await
+            };
+
+            let Some(joined) = maybe_joined else {
+                break;
+            };
+            let Ok((inst, res, attempt)) = joined else {
+                continue;
+            };
+            let elapsed_ms = attempt.elapsed_ms;
+            attempts.push(attempt);
+            match res {
+                Ok(found) => {
+                    record_nitter_success(&inst, elapsed_ms);
+                    any_valid_response = true;
+                    working_instance = Some(inst);
+                    if !found.is_empty() {
+                        posts = found;
+                        join_set.abort_all();
+                        break;
+                    }
+                    // Valid 0-result response from a healthy instance: stop rotating new
+                    // instances for the full query and proceed to optional query decomposition.
+                    stop_spawning = true;
+                }
+                Err(fail) => {
+                    let reason = format!("{}: {}", fail.kind.as_str(), fail.detail);
+                    global_mirror_breaker().record_failure(
+                        &nitter_breaker_key(&inst),
+                        reason.as_str(),
+                        true,
+                    );
+                    failed_demotions.push((inst, reason));
+                }
+            }
+
+            if !stop_spawning {
+                hedge_fired = true;
+                while join_set.len() < MAX_NITTER_RACE {
+                    let Some(next_inst) = pending.next() else {
+                        break;
+                    };
+                    spawn_nitter_search(&mut join_set, next_inst);
+                }
+            }
+        }
+        demote_nitter_instances_batch(&cfg.cache_path, &failed_demotions);
     }
 
     // Query decomposition: if the full query yielded 0 results on a working Nitter
     // instance AND the query has multiple terms or operators, decompose into
-    // distinctive sub-queries and merge results.
+    // distinctive sub-queries in parallel and merge results in deterministic order.
     let mut query_decomposed = false;
     let mut sub_queries_used = Vec::new();
     if posts.is_empty()
@@ -2032,14 +2328,37 @@ pub(super) async fn run_nitter_search_leg(
         && !plan.sub_queries.is_empty()
     {
         if let Some(inst) = working_instance.clone() {
+            type NitterSubqueryResult = (
+                usize,
+                String,
+                Result<Vec<XPost>, ChannelFailure>,
+                ChannelAttempt,
+            );
+            let mut sub_set: JoinSet<NitterSubqueryResult> = JoinSet::new();
+            for (idx, sub) in plan.sub_queries.iter().enumerate() {
+                let c = Arc::clone(client);
+                let inst_c = inst.clone();
+                let sub_c = sub.clone();
+                let max_bytes = cfg.max_body_bytes;
+                sub_set.spawn(async move {
+                    let (res, attempt) = query_nitter_once(&c, &inst_c, &sub_c, max_bytes).await;
+                    (idx, sub_c, res, attempt)
+                });
+            }
+            let mut indexed = Vec::with_capacity(plan.sub_queries.len());
+            while let Some(joined) = sub_set.join_next().await {
+                if let Ok(item) = joined {
+                    indexed.push(item);
+                }
+            }
+            indexed.sort_by_key(|(idx, _, _, _)| *idx);
+
             let mut seen = HashSet::new();
-            for sub in &plan.sub_queries {
-                let (res, attempt) =
-                    query_nitter_once(&client, &inst, sub, cfg.max_body_bytes).await;
+            for (_, sub, res, attempt) in indexed {
                 attempts.push(attempt);
                 if let Ok(found) = res {
                     query_decomposed = true;
-                    sub_queries_used.push(sub.clone());
+                    sub_queries_used.push(sub);
                     for p in found {
                         if seen.insert(p.id.clone()) {
                             posts.push(p);
@@ -2060,6 +2379,51 @@ pub(super) async fn run_nitter_search_leg(
     }
 }
 
+#[cfg(test)]
+pub(super) async fn run_nitter_search_leg(
+    cfg: &XConfig,
+    plan: &QueryPlan,
+    allow_decompose: bool,
+) -> SearchLegOutcome {
+    let client = match build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            return SearchLegOutcome {
+                posts: Vec::new(),
+                succeeded: false,
+                instance: None,
+                query_decomposed: false,
+                sub_queries_used: Vec::new(),
+                attempts: vec![ChannelAttempt {
+                    channel: "nitter_search".to_owned(),
+                    target: "nitter".to_owned(),
+                    status: None,
+                    outcome: "failed".to_owned(),
+                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
+                    elapsed_ms: 0,
+                    detail: Some(e),
+                }],
+            };
+        }
+    };
+    run_nitter_search_leg_with_client(&client, cfg, plan, allow_decompose).await
+}
+
+/// Normalize whitespace in a query string in a single allocation without
+/// collecting intermediate token vectors.
+fn normalize_ws_single_pass(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    for part in s.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(part);
+        first = false;
+    }
+    out
+}
+
 /// Build orthogonal `site:x.com` / `site:twitter.com` query legs for high-volume
 /// local search fan-out (`--broad` or `limit > 10`). Deduplicated and order-stable.
 pub fn build_broad_local_queries(
@@ -2068,20 +2432,24 @@ pub fn build_broad_local_queries(
     from_handle: Option<&str>,
     exclude: &[String],
 ) -> Vec<String> {
-    let mut base = trimmed_query.trim().to_owned();
+    let base_trimmed = trimmed_query.trim();
+    let extra_cap: usize = exclude.iter().map(|t| t.len() + 2).sum();
+    let mut base = String::with_capacity(base_trimmed.len() + extra_cap);
+    base.push_str(base_trimmed);
     for term in exclude {
         let t = term.trim();
         if !t.is_empty() && !t.starts_with('-') {
-            base.push_str(&format!(" -{t}"));
+            base.push_str(" -");
+            base.push_str(t);
         }
     }
-    let lower = base.to_ascii_lowercase();
-    let has_site = lower.contains("site:x.com") || lower.contains("site:twitter.com");
+    let has_site =
+        contains_ascii_ci(&base, "site:x.com") || contains_ascii_ci(&base, "site:twitter.com");
     let clean_from = from_handle
         .map(|h| h.trim().trim_start_matches('@').to_ascii_lowercase())
         .filter(|h| !h.is_empty());
 
-    let mut raw_legs: Vec<String> = Vec::new();
+    let mut raw_legs: Vec<String> = Vec::with_capacity(5);
     if let Some(ref handle) = clean_from {
         raw_legs.push(format!("site:x.com/{handle}/status {base}"));
         raw_legs.push(format!("site:x.com \"status\" \"{handle}\" {base}"));
@@ -2106,11 +2474,13 @@ pub fn build_broad_local_queries(
         raw_legs.push(format!("site:x.com \"status\" {base} 2026"));
     }
 
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut out: Vec<String> = Vec::with_capacity(raw_legs.len());
     for q in raw_legs {
-        let norm = q.split_whitespace().collect::<Vec<_>>().join(" ");
-        if seen.insert(norm.to_ascii_lowercase()) {
+        let norm = normalize_ws_single_pass(&q);
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&norm))
+        {
             out.push(norm);
         }
     }
@@ -2314,6 +2684,7 @@ async fn run_local_site_x_query_with_client(
     }
 }
 
+#[allow(dead_code)]
 pub(super) async fn run_local_site_x_leg(
     cfg: &XConfig,
     provider_url: &str,
@@ -2345,7 +2716,8 @@ pub(super) async fn run_local_site_x_leg(
         .await
 }
 
-pub(super) async fn run_local_site_x_fanout(
+pub(super) async fn run_local_site_x_fanout_with_client(
+    client: &Arc<HttpClient>,
     cfg: &XConfig,
     provider_url: &str,
     queries: Vec<String>,
@@ -2353,34 +2725,20 @@ pub(super) async fn run_local_site_x_fanout(
 ) -> SearchLegOutcome {
     if queries.len() <= 1 {
         let q = queries.first().map(String::as_str).unwrap_or("");
-        return run_local_site_x_leg(cfg, provider_url, q, limit).await;
+        return run_local_site_x_query_with_client(
+            client,
+            cfg.max_body_bytes,
+            provider_url,
+            q,
+            limit,
+        )
+        .await;
     }
-    let client = match build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            return SearchLegOutcome {
-                posts: Vec::new(),
-                succeeded: false,
-                instance: Some(provider_url.to_owned()),
-                query_decomposed: false,
-                sub_queries_used: Vec::new(),
-                attempts: vec![ChannelAttempt {
-                    channel: "local_search_site_x".to_owned(),
-                    target: provider_url.to_owned(),
-                    status: None,
-                    outcome: "failed".to_owned(),
-                    error_kind: Some(ChannelFailureKind::Transport.as_str().to_owned()),
-                    elapsed_ms: 0,
-                    detail: Some(e),
-                }],
-            };
-        }
-    };
 
     let mut join_set: JoinSet<(usize, SearchLegOutcome)> = JoinSet::new();
     let sub_queries_used = queries.clone();
     for (idx, q) in queries.into_iter().enumerate() {
-        let client_clone = Arc::clone(&client);
+        let client_clone = Arc::clone(client);
         let prov = provider_url.to_owned();
         let max_bytes = cfg.max_body_bytes;
         join_set.spawn(async move {
@@ -2431,28 +2789,12 @@ pub(super) async fn run_local_site_x_fanout(
     }
 }
 
-pub(super) async fn run_fxembed_search_fallback(
+pub(super) async fn run_fxembed_search_fallback_with_client(
+    client: &HttpClient,
     cfg: &XConfig,
     query: &str,
     limit: usize,
 ) -> (Result<Vec<XPost>, ChannelFailure>, ChannelAttempt) {
-    let client = match build_http_client(cfg.timeout, cfg.direct, cfg.max_body_bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            let fail = ChannelFailure::new(ChannelFailureKind::Transport, None, e);
-            let attempt = ChannelAttempt {
-                channel: "fxembed_v2_search".to_owned(),
-                target: format!("{}/2/search", cfg.fx_base_url),
-                status: None,
-                outcome: "failed".to_owned(),
-                error_kind: Some(fail.kind.as_str().to_owned()),
-                elapsed_ms: 0,
-                detail: Some(fail.detail.clone()),
-            };
-            return (Err(fail), attempt);
-        }
-    };
-
     let mut url = match Url::parse(&format!("{}/2/search", cfg.fx_base_url)) {
         Ok(u) => u,
         Err(e) => {
@@ -2477,7 +2819,7 @@ pub(super) async fn run_fxembed_search_fallback(
     let full_url = url.to_string();
     let step = Instant::now();
 
-    match fetch_checked(&client, &full_url, "application/json", cfg.max_body_bytes).await {
+    match fetch_checked(client, &full_url, "application/json", cfg.max_body_bytes).await {
         Ok((resp, body)) => match serde_json::from_str::<Value>(&body) {
             Ok(json_val) => {
                 let arr = json_val
@@ -2664,6 +3006,11 @@ pub(super) async fn run_search(
 
     // Auto-enable broad multi-query fan-out when --broad is set or limit > 10 with local RustXNG.
     let use_broad = !used_yahoo && local_provider.is_some() && (opts.broad || limit > 10);
+    let shared_client = Arc::new(build_http_client(
+        cfg.timeout,
+        cfg.direct,
+        cfg.max_body_bytes,
+    )?);
 
     // Execute Nitter rotation || local site:x.com search when Yahoo was not used or returned 0 posts.
     let (nitter_leg, local_leg) = if used_yahoo {
@@ -2681,7 +3028,7 @@ pub(super) async fn run_search(
     } else {
         let local_single_query = if let Some(ref handle) = from_filter {
             format!("site:x.com/{handle}/status {trimmed_query}")
-        } else if opts.posts_only && !trimmed_query.to_ascii_lowercase().contains("site:x.com") {
+        } else if opts.posts_only && !contains_ascii_ci(trimmed_query, "site:x.com") {
             format!("site:x.com \"status\" {trimmed_query}")
         } else {
             trimmed_query.to_owned()
@@ -2697,12 +3044,32 @@ pub(super) async fn run_search(
                 // Fast-skip dead/bot-walled public Nitter mirrors when local RustXNG is configured
                 // and the user did not explicitly specify `--nitter-instances`.
                 let l = if use_broad {
-                    run_local_site_x_fanout(cfg, provider, broad_queries, limit).await
+                    run_local_site_x_fanout_with_client(
+                        &shared_client,
+                        cfg,
+                        provider,
+                        broad_queries,
+                        limit,
+                    )
+                    .await
                 } else {
-                    run_local_site_x_leg(cfg, provider, &local_single_query, limit).await
+                    run_local_site_x_query_with_client(
+                        &shared_client,
+                        cfg.max_body_bytes,
+                        provider,
+                        &local_single_query,
+                        limit,
+                    )
+                    .await
                 };
                 let n = if l.posts.is_empty() {
-                    run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await
+                    run_nitter_search_leg_with_client(
+                        &shared_client,
+                        cfg,
+                        &plan,
+                        !opts.no_decompose,
+                    )
+                    .await
                 } else {
                     SearchLegOutcome {
                         posts: Vec::new(),
@@ -2716,12 +3083,31 @@ pub(super) async fn run_search(
                 (n, Some(l))
             }
             Some(provider) => {
-                let nitter_fut = run_nitter_search_leg(cfg, &plan, !opts.no_decompose);
+                let nitter_fut = run_nitter_search_leg_with_client(
+                    &shared_client,
+                    cfg,
+                    &plan,
+                    !opts.no_decompose,
+                );
                 let local_fut = async {
                     if use_broad {
-                        run_local_site_x_fanout(cfg, provider, broad_queries, limit).await
+                        run_local_site_x_fanout_with_client(
+                            &shared_client,
+                            cfg,
+                            provider,
+                            broad_queries,
+                            limit,
+                        )
+                        .await
                     } else {
-                        run_local_site_x_leg(cfg, provider, &local_single_query, limit).await
+                        run_local_site_x_query_with_client(
+                            &shared_client,
+                            cfg.max_body_bytes,
+                            provider,
+                            &local_single_query,
+                            limit,
+                        )
+                        .await
                     }
                 };
                 tokio::pin!(nitter_fut);
@@ -2754,7 +3140,8 @@ pub(super) async fn run_search(
                 }
             }
             None => (
-                run_nitter_search_leg(cfg, &plan, !opts.no_decompose).await,
+                run_nitter_search_leg_with_client(&shared_client, cfg, &plan, !opts.no_decompose)
+                    .await,
                 None,
             ),
         }
@@ -2810,7 +3197,9 @@ pub(super) async fn run_search(
 
     // Fallback to FxEmbed v2 search when neither parallel leg returned posts
     if merged.is_empty() {
-        let (fx_res, fx_attempt) = run_fxembed_search_fallback(cfg, trimmed_query, limit).await;
+        let (fx_res, fx_attempt) =
+            run_fxembed_search_fallback_with_client(&shared_client, cfg, trimmed_query, limit)
+                .await;
         attempts.push(fx_attempt);
         if let Ok(fx_posts) = fx_res {
             any_leg_succeeded = true;
@@ -2862,7 +3251,8 @@ pub(super) async fn run_search(
         } else {
             limit.min(50)
         };
-        let (_hydrated_total, hits) = hydrate_posts(cfg, &mut merged, hydrate_cap).await;
+        let (_hydrated_total, hits) =
+            hydrate_posts_with_client(cfg, &mut merged, hydrate_cap, Some(&shared_client)).await;
         cache_hits = hits;
     }
 
@@ -2891,14 +3281,23 @@ pub(super) async fn run_search(
         });
     }
     if !exclude_terms.is_empty() {
-        merged.retain(|p| {
-            let hay = format!(
-                "{} {}",
-                p.text.to_lowercase(),
-                p.author_handle.as_deref().unwrap_or("").to_lowercase()
-            );
-            !exclude_terms.iter().any(|ex| hay.contains(ex.as_str()))
-        });
+        if exclude_terms.iter().all(|ex| ex.is_ascii()) {
+            merged.retain(|p| {
+                let handle = p.author_handle.as_deref().unwrap_or("");
+                !exclude_terms
+                    .iter()
+                    .any(|ex| contains_ascii_ci(&p.text, ex) || contains_ascii_ci(handle, ex))
+            });
+        } else {
+            merged.retain(|p| {
+                let hay = format!(
+                    "{} {}",
+                    p.text.to_lowercase(),
+                    p.author_handle.as_deref().unwrap_or("").to_lowercase()
+                );
+                !exclude_terms.iter().any(|ex| hay.contains(ex.as_str()))
+            });
+        }
     }
 
     if merged.is_empty() && !cfg.allow_empty {
