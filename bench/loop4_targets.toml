@@ -1,0 +1,346 @@
+# Loop 4 (L4-01) Real Research Arena & De-Obscura Head-to-Head Target Battery
+#
+# Categories:
+#   - academic_primary: arXiv, CrossRef/DOI, PubMed/Europe PMC, RFC/W3C, GitHub
+#   - spa_hydration:    Next.js, Nuxt, React documentation (client/RSC hydration)
+#   - waf_protected:    Cloudflare, Antibot/WAF, Vercel, Akamai / CDP-stealth checks
+#   - jp_tech_news:     Zenn, Qiita, Hatena Bookmark, Japanese technical docs
+#   - social_live:      X/Yahoo Realtime, Reddit, Hacker News, Bluesky
+#
+# Also defines 3 end-to-end research queries (Japanese + English) modeled after
+# imozuru / grove-insight deep research workflows for bench/research_arena.py.
+
+schema_version = 1
+suite = "loop4-research-arena"
+min_meaningful_chars = 500
+
+# ============================================================================
+# 1. academic_primary (5 targets)
+# ============================================================================
+
+[[targets]]
+id = "acad-01"
+category = "academic_primary"
+label = "arXiv 1706.03762 (Attention Is All You Need)"
+url = "https://arxiv.org/abs/1706.03762"
+expected_text = "Transformer"
+min_text_chars = 500
+primary_source = true
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "acad-02"
+category = "academic_primary"
+label = "CrossRef DOI API (KDD 2019 Paper)"
+url = "https://api.crossref.org/works/10.1145/3292500.3330701"
+expected_text = "crossref"
+min_text_chars = 500
+primary_source = true
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "acad-03"
+category = "academic_primary"
+label = "PubMed Primary Record (PMID 32015508)"
+url = "https://pubmed.ncbi.nlm.nih.gov/32015508/"
+expected_text = "Abstract"
+min_text_chars = 500
+primary_source = true
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "acad-04"
+category = "academic_primary"
+label = "IETF RFC 9110 (HTTP Semantics)"
+url = "https://datatracker.ietf.org/doc/html/rfc9110"
+expected_text = "HTTP Semantics"
+min_text_chars = 500
+primary_source = true
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "acad-05"
+category = "academic_primary"
+label = "GitHub tokio-rs/tokio"
+url = "https://github.com/tokio-rs/tokio"
+expected_text = "Tokio"
+min_text_chars = 500
+primary_source = true
+needs_js = false
+timeout_s = 25
+
+# ============================================================================
+# 2. spa_hydration (3 targets)
+# ============================================================================
+
+[[targets]]
+id = "spa-01"
+category = "spa_hydration"
+label = "Next.js Server Components Docs"
+url = "https://nextjs.org/docs/app/building-your-application/rendering/server-components"
+expected_text = "Server Components"
+min_text_chars = 500
+primary_source = true
+needs_js = true
+timeout_s = 30
+
+[[targets]]
+id = "spa-02"
+category = "spa_hydration"
+label = "Nuxt Introduction Docs"
+url = "https://nuxt.com/docs/getting-started/introduction"
+expected_text = "Nuxt"
+min_text_chars = 500
+primary_source = true
+needs_js = true
+timeout_s = 30
+
+[[targets]]
+id = "spa-03"
+category = "spa_hydration"
+label = "React Docs (Describing the UI)"
+url = "https://react.dev/learn/describing-the-ui"
+expected_text = "React"
+min_text_chars = 500
+primary_source = true
+needs_js = true
+timeout_s = 30
+
+# ============================================================================
+# 3. waf_protected (4 targets)
+# ============================================================================
+
+[[targets]]
+id = "waf-01"
+category = "waf_protected"
+label = "ScrapingCourse Cloudflare Challenge"
+url = "https://www.scrapingcourse.com/cloudflare-challenge"
+expected_text = "You bypassed the Cloudflare challenge"
+min_text_chars = 500
+primary_source = false
+needs_js = true
+timeout_s = 35
+blocked_markers = [
+  "Just a moment",
+  "Verify you are human",
+  "Checking your browser",
+  "Enable JavaScript and cookies to continue",
+]
+pass_markers = ["You bypassed the Cloudflare challenge"]
+
+[[targets]]
+id = "waf-02"
+category = "waf_protected"
+label = "ScrapingCourse Antibot Challenge"
+url = "https://www.scrapingcourse.com/antibot-challenge"
+expected_text = "You bypassed the Antibot challenge"
+min_text_chars = 500
+primary_source = false
+needs_js = true
+timeout_s = 35
+blocked_markers = ["Just a moment", "Verify you are human", "Access denied"]
+pass_markers = ["You bypassed the Antibot challenge"]
+
+[[targets]]
+id = "waf-03"
+category = "waf_protected"
+label = "Vercel Functions Docs (Vercel Edge WAF)"
+url = "https://vercel.com/docs/functions"
+expected_text = "Functions"
+min_text_chars = 500
+primary_source = true
+needs_js = true
+timeout_s = 30
+blocked_markers = ["Vercel Security Checkpoint", "Just a moment", "Access denied"]
+
+[[targets]]
+id = "waf-04"
+category = "waf_protected"
+label = "Akamai WAF Glossary (Akamai Edge)"
+url = "https://www.akamai.com/glossary/what-is-a-waf"
+expected_text = "Web Application Firewall"
+min_text_chars = 500
+primary_source = true
+needs_js = true
+timeout_s = 30
+blocked_markers = ["Access Denied", "Reference #", "Request blocked"]
+
+# ============================================================================
+# 4. jp_tech_news (4 targets)
+# ============================================================================
+
+[[targets]]
+id = "jp-01"
+category = "jp_tech_news"
+label = "Zenn Rust Topics"
+url = "https://zenn.dev/topics/rust"
+expected_text = "Rust"
+min_text_chars = 500
+primary_source = false
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "jp-02"
+category = "jp_tech_news"
+label = "Qiita Rust Tag"
+url = "https://qiita.com/tags/rust"
+expected_text = "Rust"
+min_text_chars = 500
+primary_source = false
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "jp-03"
+category = "jp_tech_news"
+label = "Hatena Bookmark IT Hotentry"
+url = "https://b.hatena.ne.jp/hotentry/it"
+expected_text = "テクノロジー"
+min_text_chars = 500
+primary_source = false
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "jp-04"
+category = "jp_tech_news"
+label = "The Rust Programming Language (JP Docs)"
+url = "https://doc.rust-jp.rs/book-ja/ch04-01-what-is-ownership.html"
+expected_text = "所有権"
+min_text_chars = 500
+primary_source = true
+needs_js = false
+timeout_s = 25
+
+# ============================================================================
+# 5. social_live (4 targets)
+# ============================================================================
+
+[[targets]]
+id = "soc-01"
+category = "social_live"
+label = "Hacker News Frontpage"
+url = "https://news.ycombinator.com/"
+expected_text = "Hacker News"
+min_text_chars = 500
+primary_source = false
+needs_js = false
+timeout_s = 25
+
+[[targets]]
+id = "soc-02"
+category = "social_live"
+label = "Reddit r/rust"
+url = "https://www.reddit.com/r/rust/"
+expected_text = "rust"
+min_text_chars = 500
+primary_source = false
+needs_js = true
+timeout_s = 30
+blocked_markers = ["whoa there, pardner", "You've been blocked by network security"]
+
+[[targets]]
+id = "soc-03"
+category = "social_live"
+label = "Bluesky Official Profile"
+url = "https://bsky.app/profile/bsky.app"
+expected_text = "Bluesky"
+min_text_chars = 500
+primary_source = false
+needs_js = true
+timeout_s = 30
+
+[[targets]]
+id = "soc-04"
+category = "social_live"
+label = "Yahoo! Realtime Search (Rust)"
+url = "https://search.yahoo.co.jp/realtime/search?p=Rust"
+expected_text = "Rust"
+min_text_chars = 500
+primary_source = false
+needs_js = true
+timeout_s = 30
+
+# ============================================================================
+# End-to-End Research Queries (imozuru / grove-insight deep research)
+# ============================================================================
+
+[[research_queries]]
+id = "rq-01"
+language = "ja"
+style = "imozuru"
+label = "Rust 非同期ランタイム (Tokio vs io_uring/Monoio) 一次資料調査"
+query = "Rust 非同期ランタイム Tokio monoio io_uring ベンチマーク 一次資料"
+categories = "general,it"
+max_urls = 6
+timeout_s = 30
+min_primary_sources = 3
+expected_primary_domains = [
+  "tokio.rs",
+  "github.com",
+  "docs.rs",
+  "doc.rust-lang.org",
+  "zenn.dev",
+  "arxiv.org",
+]
+seed_urls = [
+  "https://tokio.rs/tokio/tutorial/hello-tokio",
+  "https://github.com/tokio-rs/tokio",
+  "https://github.com/bytedance/monoio",
+  "https://doc.rust-jp.rs/book-ja/ch04-01-what-is-ownership.html",
+]
+
+[[research_queries]]
+id = "rq-02"
+language = "en"
+style = "grove-insight"
+label = "HTTP/3 QUIC RFC 9000/9114 & TLS Fingerprinting Primary Specs"
+query = "RFC 9114 HTTP/3 QUIC TLS 1.3 fingerprinting primary specification"
+categories = "general,it,science"
+max_urls = 6
+timeout_s = 30
+min_primary_sources = 3
+expected_primary_domains = [
+  "datatracker.ietf.org",
+  "rfc-editor.org",
+  "github.com",
+  "arxiv.org",
+  "developer.mozilla.org",
+  "w3.org",
+]
+seed_urls = [
+  "https://datatracker.ietf.org/doc/html/rfc9110",
+  "https://datatracker.ietf.org/doc/html/rfc9114",
+  "https://github.com/cloudflare/quiche",
+  "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/403",
+]
+
+[[research_queries]]
+id = "rq-03"
+language = "ja-en"
+style = "imozuru+grove-insight"
+label = "AI Agent Web Extraction & Primary Source Grounding (Scrapling / Firecrawl / Exa)"
+query = "AI agent web scraping markdown extraction benchmark Firecrawl Exa Scrapling"
+categories = "general,it"
+max_urls = 6
+timeout_s = 30
+min_primary_sources = 3
+expected_primary_domains = [
+  "github.com",
+  "arxiv.org",
+  "docs.firecrawl.dev",
+  "docs.exa.ai",
+  "nextjs.org",
+  "zenn.dev",
+]
+seed_urls = [
+  "https://github.com/D4Vinci/Scrapling",
+  "https://github.com/iiinno/RustScrapling",
+  "https://arxiv.org/abs/1706.03762",
+  "https://nextjs.org/docs/app/building-your-application/rendering/server-components",
+]
