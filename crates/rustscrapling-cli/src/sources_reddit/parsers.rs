@@ -7,6 +7,7 @@ use rustscrapling_select::Selection;
 use serde_json::Value;
 use url::Url;
 
+use super::http_and_health::contains_ascii_ci;
 use super::render_and_cache::*;
 use super::*;
 use crate::sources_common::{
@@ -18,8 +19,7 @@ use crate::sources_common::{
 // ---------------------------------------------------------------------------
 
 pub(super) fn parse_reddit_feed_posts(xml: &str) -> Result<Vec<RawPost>, ChannelFailure> {
-    let lower = xml.to_ascii_lowercase();
-    if !lower.contains("<feed") && !lower.contains("<rss") {
+    if !contains_ascii_ci(xml, "<feed") && !contains_ascii_ci(xml, "<rss") {
         return Err(ChannelFailure::new(
             FailureKind::ParseError,
             None,
@@ -28,13 +28,13 @@ pub(super) fn parse_reddit_feed_posts(xml: &str) -> Result<Vec<RawPost>, Channel
     }
 
     let mut posts = Vec::new();
-    if lower.contains("<entry") {
+    if contains_ascii_ci(xml, "<entry") {
         for block in extract_xml_blocks(xml, "entry") {
             if let Some(post) = parse_atom_entry(block) {
                 posts.push(post);
             }
         }
-    } else if lower.contains("<item") {
+    } else if contains_ascii_ci(xml, "<item") {
         for block in extract_xml_blocks(xml, "item") {
             if let Some(post) = parse_rss_item(block) {
                 posts.push(post);
@@ -48,8 +48,7 @@ pub(super) fn parse_reddit_comments_feed(
     xml: &str,
     post_id: &str,
 ) -> Result<(Option<RawPost>, Vec<RawComment>), ChannelFailure> {
-    let lower = xml.to_ascii_lowercase();
-    if !lower.contains("<feed") && !lower.contains("<rss") {
+    if !contains_ascii_ci(xml, "<feed") && !contains_ascii_ci(xml, "<rss") {
         return Err(ChannelFailure::new(
             FailureKind::ParseError,
             None,
@@ -60,11 +59,12 @@ pub(super) fn parse_reddit_comments_feed(
     let entries = parse_reddit_feed_posts(xml)?;
     let mut post: Option<RawPost> = None;
     let mut comments = Vec::new();
+    let post_id_seg = format!("/{post_id}/");
 
     for (idx, entry) in entries.into_iter().enumerate() {
         let is_submission = idx == 0
             && (entry.id.as_deref() == Some(post_id)
-                || !entry.url.contains(&format!("/{post_id}/"))
+                || !entry.url.contains(&post_id_seg)
                 || !url_has_comment_id(&entry.url, post_id));
         if is_submission && post.is_none() {
             post = Some(entry);
@@ -83,6 +83,7 @@ pub(super) fn parse_reddit_comments_feed(
                 created_utc: entry.created_utc,
                 depth: 0,
                 body,
+                ..RawComment::default()
             });
         }
     }
@@ -143,6 +144,7 @@ pub(super) fn parse_atom_entry(block: &str) -> Option<RawPost> {
         num_comments: None,
         created_utc,
         body,
+        ..RawPost::default()
     })
 }
 
@@ -182,6 +184,7 @@ pub(super) fn parse_rss_item(block: &str) -> Option<RawPost> {
         num_comments: None,
         created_utc,
         body,
+        ..RawPost::default()
     })
 }
 
@@ -368,6 +371,7 @@ pub(super) fn parse_redlib_listing_html(html: &str, base_url: &str) -> Vec<RawPo
             num_comments,
             created_utc,
             body,
+            ..RawPost::default()
         });
     }
 
@@ -442,6 +446,7 @@ pub(super) fn parse_redlib_post_html(
                 num_comments: None,
                 created_utc,
                 body,
+                ..RawPost::default()
             })
         });
 
@@ -511,6 +516,7 @@ pub(super) fn parse_redlib_post_html(
             created_utc,
             depth,
             body,
+            ..RawComment::default()
         });
     }
 
@@ -596,6 +602,18 @@ pub(super) fn parse_arctic_shift_posts_json(raw: &str) -> Result<Vec<RawPost>, C
             num_comments,
             created_utc,
             body,
+            flair: non_empty_str(row.get("link_flair_text")),
+            upvote_ratio: row.get("upvote_ratio").and_then(Value::as_f64),
+            awards: row
+                .get("total_awards_received")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0),
+            is_nsfw: row.get("over_18").and_then(Value::as_bool),
+            is_spoiler: row.get("spoiler").and_then(Value::as_bool),
+            is_stickied: row.get("stickied").and_then(Value::as_bool),
+            domain: non_empty_str(row.get("domain")),
+            media_url: extract_reddit_media_url(row),
+            crosspost_parent: extract_crosspost_parent(row),
         });
     }
     Ok(posts)
@@ -652,6 +670,18 @@ pub(super) fn parse_arctic_shift_comments_json(
             created_utc: row.get("created_utc").and_then(value_to_iso_utc),
             depth: 0,
             body,
+            author_flair: non_empty_str(row.get("author_flair_text")),
+            awards: row
+                .get("total_awards_received")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0),
+            is_submitter: row.get("is_submitter").and_then(Value::as_bool),
+            distinguished: non_empty_str(row.get("distinguished")),
+            stickied: row.get("stickied").and_then(Value::as_bool),
+            controversiality: row
+                .get("controversiality")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0),
         });
     }
 
@@ -738,6 +768,7 @@ pub(super) fn parse_json_site_search(
             num_comments: None,
             created_utc,
             body,
+            ..RawPost::default()
         });
     }
     Ok(posts)
@@ -784,6 +815,7 @@ pub(super) fn parse_html_site_search(html: &str, subreddit: Option<&str>) -> Vec
             num_comments: None,
             created_utc: None,
             body,
+            ..RawPost::default()
         });
     }
 
@@ -832,6 +864,42 @@ pub(super) fn url_matches_reddit(url: &str, subreddit: Option<&str>) -> bool {
 // ---------------------------------------------------------------------------
 // Reddit Official / old.reddit.com JSON Parser (Listing + Post/Comment Tree)
 // ---------------------------------------------------------------------------
+
+fn non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_reddit_media_url(data: &Value) -> Option<String> {
+    data.pointer("/secure_media/reddit_video/fallback_url")
+        .or_else(|| data.pointer("/media/reddit_video/fallback_url"))
+        .or_else(|| data.pointer("/preview/images/0/source/url"))
+        .and_then(Value::as_str)
+        .map(|s| decode_xml_entities(s.trim()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let post_hint = data.get("post_hint").and_then(Value::as_str);
+            if matches!(post_hint, Some("image" | "hosted:video" | "rich:video")) {
+                non_empty_str(
+                    data.get("url_overridden_by_dest")
+                        .or_else(|| data.get("url")),
+                )
+            } else {
+                None
+            }
+        })
+}
+
+fn extract_crosspost_parent(data: &Value) -> Option<String> {
+    data.pointer("/crosspost_parent_list/0/permalink")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_str(data.get("crosspost_parent")))
+}
 
 fn parse_reddit_json_post_data(data: &Value) -> Option<RawPost> {
     let title = data
@@ -894,6 +962,18 @@ fn parse_reddit_json_post_data(data: &Value) -> Option<RawPost> {
         num_comments,
         created_utc,
         body,
+        flair: non_empty_str(data.get("link_flair_text")),
+        upvote_ratio: data.get("upvote_ratio").and_then(Value::as_f64),
+        awards: data
+            .get("total_awards_received")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0),
+        is_nsfw: data.get("over_18").and_then(Value::as_bool),
+        is_spoiler: data.get("spoiler").and_then(Value::as_bool),
+        is_stickied: data.get("stickied").and_then(Value::as_bool),
+        domain: non_empty_str(data.get("domain")),
+        media_url: extract_reddit_media_url(data),
+        crosspost_parent: extract_crosspost_parent(data),
     })
 }
 
@@ -976,6 +1056,18 @@ fn collect_reddit_json_comments(
             created_utc: data.get("created_utc").and_then(value_to_iso_utc),
             depth,
             body,
+            author_flair: non_empty_str(data.get("author_flair_text")),
+            awards: data
+                .get("total_awards_received")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0),
+            is_submitter: data.get("is_submitter").and_then(Value::as_bool),
+            distinguished: non_empty_str(data.get("distinguished")),
+            stickied: data.get("stickied").and_then(Value::as_bool),
+            controversiality: data
+                .get("controversiality")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0),
         });
         if let Some(replies) = data
             .pointer("/replies/data/children")

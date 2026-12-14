@@ -7,7 +7,68 @@ use url::Url;
 
 use super::render_and_cache::{read_redlib_health_cache, sha256_hex, write_redlib_health_cache};
 use super::*;
-use crate::sources_common::{decode_response_text, env_non_empty};
+use crate::sources_common::{decode_response_text, env_non_empty, MirrorCircuitBreaker};
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+#[inline]
+pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first_lo = n[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0usize;
+    if first_lo != first_hi {
+        while i <= last_start {
+            let Some(rel) = h[i..=last_start]
+                .iter()
+                .position(|&b| (b | 0x20) == first_lo)
+            else {
+                return false;
+            };
+            let pos = i + rel;
+            if h[pos..pos + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i = pos + 1;
+        }
+    } else {
+        while i <= last_start {
+            let Some(rel) = h[i..=last_start].iter().position(|&b| b == first_lo) else {
+                return false;
+            };
+            let pos = i + rel;
+            if h[pos..pos + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i = pos + 1;
+        }
+    }
+    false
+}
+
+/// Canonical circuit-breaker key scoped by `(channel, origin)` so distinct mirrors
+/// and mock servers never collide.
+pub(super) fn reddit_breaker_key(channel: &str, origin: &str) -> String {
+    format!("reddit:{channel}:{}", origin.trim_end_matches('/'))
+}
+
+/// Returns `true` when a Reddit leg failure should immediately trip the circuit breaker.
+pub(super) fn is_severe_reddit_failure(kind: &FailureKind) -> bool {
+    matches!(
+        kind,
+        FailureKind::RateLimited
+            | FailureKind::BotWall(_)
+            | FailureKind::Transport
+            | FailureKind::HttpStatus(403 | 500..=599)
+    )
+}
 
 // ---------------------------------------------------------------------------
 // HTTP Client, Redirect Guard, Body Cap, and Bot-Wall Classification
@@ -50,21 +111,24 @@ pub(super) fn detect_bot_wall_redirect(
     location: &str,
     headers: &[(String, String)],
 ) -> Option<&'static str> {
-    let loc = location.to_ascii_lowercase();
-    if loc.contains("gandalf") || header_value(headers, "x-gandalf").is_some() {
+    if contains_ascii_ci(location, "gandalf") || header_value(headers, "x-gandalf").is_some() {
         return Some("gandalf");
     }
-    if loc.contains("anubis") || loc.contains("/.within.website/x/cmd/anubis") {
+    if contains_ascii_ci(location, "anubis")
+        || contains_ascii_ci(location, "/.within.website/x/cmd/anubis")
+    {
         return Some("anubis");
     }
-    if loc.contains("/cdn-cgi/challenge") || loc.contains("__cf_chl") {
+    if contains_ascii_ci(location, "/cdn-cgi/challenge") || contains_ascii_ci(location, "__cf_chl")
+    {
         return Some("cloudflare");
     }
     None
 }
 
 /// Classify bot-wall responses cleanly without confusing them with 429, empty
-/// results, or transport errors.
+/// results, or transport errors. Scans zero-allocation over the response prefix
+/// instead of allocating a full-body lowercase copy.
 pub fn classify_bot_wall(
     status: u16,
     headers: &[(String, String)],
@@ -74,7 +138,7 @@ pub fn classify_bot_wall(
         return Some("gandalf");
     }
     if let Some(cf_mitigated) = header_value(headers, "cf-mitigated") {
-        if cf_mitigated.to_ascii_lowercase().contains("challenge") {
+        if contains_ascii_ci(cf_mitigated, "challenge") {
             return Some("cloudflare");
         }
     }
@@ -84,45 +148,60 @@ pub fn classify_bot_wall(
         return None;
     }
 
-    let lower = body.to_ascii_lowercase();
-    let looks_like_feed_or_listing = lower.contains("<feed")
-        || lower.contains("<rss")
-        || lower.contains("class=\"post\"")
-        || lower.contains("class=\"post ");
+    // Bot-wall challenge pages are compact HTML shells; cap scan window at 64 KiB
+    // on a UTF-8 char boundary so multi-megabyte listings stay O(1) without allocs.
+    let scan_end = if body.len() > 65_536 {
+        let mut idx = 65_536;
+        while idx > 0 && !body.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    } else {
+        body.len()
+    };
+    let head = &body[..scan_end];
+
+    let looks_like_feed_or_listing = contains_ascii_ci(head, "<feed")
+        || contains_ascii_ci(head, "<rss")
+        || contains_ascii_ci(head, "class=\"post\"")
+        || contains_ascii_ci(head, "class=\"post ");
 
     // Strong markers that are unambiguous even on HTTP 200 challenge pages.
-    if lower.contains("/.well-known/gandalf")
-        || lower.contains("gandalf proof of work")
-        || (lower.contains("gandalf") && (status == 403 || status == 307 || lower.contains("pow")))
+    if contains_ascii_ci(head, "/.well-known/gandalf")
+        || contains_ascii_ci(head, "gandalf proof of work")
+        || (contains_ascii_ci(head, "gandalf")
+            && (status == 403 || status == 307 || contains_ascii_ci(head, "pow")))
     {
         return Some("gandalf");
     }
 
-    if lower.contains("making sure you're not a bot")
-        || lower.contains("making sure you&#39;re not a bot")
-        || lower.contains("anubis_challenge")
-        || lower.contains("techaro.lol/anubis")
-        || lower.contains("/.within.website/x/cmd/anubis")
-        || (lower.contains("anubis") && !looks_like_feed_or_listing && lower.contains("oh noes"))
+    if contains_ascii_ci(head, "making sure you're not a bot")
+        || contains_ascii_ci(head, "making sure you&#39;re not a bot")
+        || contains_ascii_ci(head, "anubis_challenge")
+        || contains_ascii_ci(head, "techaro.lol/anubis")
+        || contains_ascii_ci(head, "/.within.website/x/cmd/anubis")
+        || (contains_ascii_ci(head, "anubis")
+            && !looks_like_feed_or_listing
+            && contains_ascii_ci(head, "oh noes"))
     {
         return Some("anubis");
     }
 
-    if lower.contains("/cdn-cgi/challenge-platform")
-        || lower.contains("cf_chl_opt")
-        || lower.contains("<title>just a moment")
-        || lower.contains("attention required! | cloudflare")
-        || (lower.contains("cloudflare")
+    if contains_ascii_ci(head, "/cdn-cgi/challenge-platform")
+        || contains_ascii_ci(head, "cf_chl_opt")
+        || contains_ascii_ci(head, "<title>just a moment")
+        || contains_ascii_ci(head, "attention required! | cloudflare")
+        || (contains_ascii_ci(head, "cloudflare")
             && (status == 403 || status == 503)
             && !looks_like_feed_or_listing)
     {
         return Some("cloudflare");
     }
 
-    if lower.contains("whoa there, pardner")
-        || lower.contains("you've been blocked by network security")
-        || lower.contains("blocked by network security")
-        || (status == 403 && lower.contains("reddit") && !looks_like_feed_or_listing)
+    if contains_ascii_ci(head, "whoa there, pardner")
+        || contains_ascii_ci(head, "you've been blocked by network security")
+        || contains_ascii_ci(head, "blocked by network security")
+        || (status == 403 && contains_ascii_ci(head, "reddit") && !looks_like_feed_or_listing)
     {
         return Some("reddit_block");
     }
@@ -370,16 +449,41 @@ pub(super) fn parse_instance_list(raw: &str) -> Vec<String> {
 pub(super) async fn probe_redlib_instances(
     cfg: &ResolvedConfig,
     max_budget: Duration,
+    breaker: &MirrorCircuitBreaker,
 ) -> Vec<RedlibInstanceHealth> {
     if cfg.redlib_instances.is_empty() || max_budget.is_zero() {
         return Vec::new();
     }
 
-    let list_fingerprint = sha256_hex(&cfg.redlib_instances.join(","));
+    // Filter out circuit-open instances in 0ms before any disk cache or network probe.
+    let mut skipped_open = Vec::new();
+    let mut active_instances = Vec::with_capacity(cfg.redlib_instances.len());
+    for base in &cfg.redlib_instances {
+        let key = reddit_breaker_key("redlib", base);
+        if breaker.is_open(&key) {
+            skipped_open.push(RedlibInstanceHealth {
+                base_url: base.clone(),
+                healthy: false,
+                latency_ms: 0,
+                status: None,
+                failure_kind: Some(FailureKind::Skipped),
+                detail: Some("circuit breaker open (recent failure/rate-limit)".to_owned()),
+            });
+        } else {
+            active_instances.push(base.clone());
+        }
+    }
+
+    if active_instances.is_empty() {
+        return skipped_open;
+    }
+
+    let list_fingerprint = sha256_hex(&active_instances.join(","));
     if !cfg.no_cache && cfg.probe_ttl_secs > 0 {
-        if let Some(cached) =
+        if let Some(mut cached) =
             read_redlib_health_cache(&cfg.cache_dir, &list_fingerprint, cfg.probe_ttl_secs)
         {
+            cached.extend(skipped_open);
             return cached;
         }
     }
@@ -390,8 +494,7 @@ pub(super) async fn probe_redlib_instances(
         256 * 1024.min(cfg.max_body_bytes),
         cfg.direct,
     ) else {
-        return cfg
-            .redlib_instances
+        let mut out: Vec<RedlibInstanceHealth> = active_instances
             .iter()
             .map(|u| RedlibInstanceHealth {
                 base_url: u.clone(),
@@ -402,10 +505,12 @@ pub(super) async fn probe_redlib_instances(
                 detail: Some("probe client init failed".to_owned()),
             })
             .collect();
+        out.extend(skipped_open);
+        return out;
     };
 
     let mut set = JoinSet::new();
-    for base in cfg.redlib_instances.clone() {
+    for base in active_instances.clone() {
         let client = probe_client.clone();
         let max_redirects = cfg.max_redirects;
         let max_body = 256 * 1024.min(cfg.max_body_bytes);
@@ -441,7 +546,7 @@ pub(super) async fn probe_redlib_instances(
         });
     }
 
-    let mut results = Vec::with_capacity(cfg.redlib_instances.len());
+    let mut results = Vec::with_capacity(active_instances.len() + skipped_open.len());
     let _ = tokio::time::timeout(max_budget, async {
         while let Some(joined) = set.join_next().await {
             if let Ok(item) = joined {
@@ -451,7 +556,7 @@ pub(super) async fn probe_redlib_instances(
     })
     .await;
     set.abort_all();
-    for base in &cfg.redlib_instances {
+    for base in &active_instances {
         if !results.iter().any(|r| &r.base_url == base) {
             results.push(RedlibInstanceHealth {
                 base_url: base.clone(),
@@ -467,12 +572,41 @@ pub(super) async fn probe_redlib_instances(
         }
     }
 
-    // Rank healthy instances first (sorted by lowest latency), then unhealthy instances.
-    results.sort_by_key(|r| (!r.healthy, r.latency_ms, r.base_url.clone()));
+    // Update circuit breaker state from probe results.
+    for r in &results {
+        let key = reddit_breaker_key("redlib", &r.base_url);
+        if r.healthy {
+            breaker.record_success(&key, r.latency_ms);
+        } else {
+            let severe = r
+                .failure_kind
+                .as_ref()
+                .is_some_and(is_severe_reddit_failure);
+            breaker.record_failure(
+                &key,
+                r.detail.as_deref().unwrap_or("redlib probe failed"),
+                severe,
+            );
+        }
+    }
+
+    // Rank healthy instances first (highest breaker health score, then lowest latency),
+    // then unhealthy instances.
+    results.sort_by(|a, b| {
+        (!a.healthy).cmp(&(!b.healthy)).then_with(|| {
+            let sa = breaker.health_score(&reddit_breaker_key("redlib", &a.base_url));
+            let sb = breaker.health_score(&reddit_breaker_key("redlib", &b.base_url));
+            sb.partial_cmp(&sa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+                .then_with(|| a.base_url.cmp(&b.base_url))
+        })
+    });
 
     if !cfg.no_cache && cfg.probe_ttl_secs > 0 {
         write_redlib_health_cache(&cfg.cache_dir, &list_fingerprint, &results);
     }
 
+    results.extend(skipped_open);
     results
 }
