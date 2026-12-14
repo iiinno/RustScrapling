@@ -974,3 +974,342 @@ fn per_provider_timeout_bounds_all_stalling_providers() {
     assert_eq!(err.attempts[0].outcome, SearchAttemptOutcome::Timeout);
     assert_eq!(err.attempts[1].outcome, SearchAttemptOutcome::Timeout);
 }
+
+#[test]
+#[ignore]
+fn research_perf_bench() {
+    use crate::research_filters::{
+        append_time_range_param, parse_metadata_timestamp, select_multilang_urls,
+        ResearchFilterArgs, ResolvedResearchFilters,
+    };
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // ------------------------------------------------------------------
+    // (a) URL canonicalization + dedup + domain-cap filtering (5,000 URLs)
+    // ------------------------------------------------------------------
+    let mut raw_urls_5k: Vec<String> = Vec::with_capacity(5_000);
+    for i in 0..5_000usize {
+        let domain_idx = i % 150;
+        let page_idx = if i % 4 == 0 { i / 4 } else { i };
+        let url = match i % 5 {
+            0 => format!(
+                "https://Docs.Example{domain_idx}.ORG/guide/item-{page_idx}/?utm_source=rustxng&utm_medium=web&page=2#section-{i}"
+            ),
+            1 => format!(
+                "https://news{domain_idx}.example.com/2026/06/article-{page_idx}?id={page_idx}&fbclid=abc123xyz&ref=main"
+            ),
+            2 => format!(
+                "https://api.service{domain_idx}.io:443/v2/records/{page_idx}/?gclid=gg999"
+            ),
+            3 => format!(
+                "https://blog{domain_idx}.example.net/posts/{page_idx}/"
+            ),
+            _ => format!(
+                "https://repo{domain_idx}.github.io/docs/spec-{page_idx}.pdf?lang=en&utm_campaign=search#top"
+            ),
+        };
+        raw_urls_5k.push(url);
+    }
+
+    let filter_args = ResearchFilterArgs {
+        site: vec![
+            "example0.org".into(),
+            "example.com".into(),
+            "example.net".into(),
+            "github.io".into(),
+            "service1.io".into(),
+        ],
+        exclude_site: vec!["news1.example.com".into(), "blog2.example.net".into()],
+        filetype: Some("pdf".into()),
+        since: Some("30d".into()),
+        before: Some("2026-06-30".into()),
+        ..ResearchFilterArgs::default()
+    };
+    let filters = ResolvedResearchFilters::resolve_at(&filter_args, 1_781_000_000).unwrap();
+
+    // Warmup
+    let _ = black_box(select_diverse_urls(raw_urls_5k.clone(), 500, 2));
+
+    let iters_a = 10;
+    let t0 = Instant::now();
+    for _ in 0..iters_a {
+        let mut count = 0usize;
+        for u in &raw_urls_5k {
+            count += canonicalize_url(black_box(u)).len();
+        }
+        black_box(count);
+    }
+    let canon_us = t0.elapsed().as_secs_f64() * 1e6 / iters_a as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters_a {
+        let out = select_diverse_urls(black_box(raw_urls_5k.clone()), 500, 2);
+        black_box(out);
+    }
+    let diverse_us = t0.elapsed().as_secs_f64() * 1e6 / iters_a as f64;
+
+    let buckets_5k = vec![
+        ("en".to_string(), raw_urls_5k[0..1700].to_vec()),
+        ("ja".to_string(), raw_urls_5k[1700..3400].to_vec()),
+        ("zh".to_string(), raw_urls_5k[3400..5000].to_vec()),
+    ];
+    let t0 = Instant::now();
+    for _ in 0..iters_a {
+        let out = select_multilang_urls(black_box(buckets_5k.clone()), 500, 2);
+        black_box(out);
+    }
+    let multilang_us = t0.elapsed().as_secs_f64() * 1e6 / iters_a as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters_a {
+        let mut ok_count = 0usize;
+        for u in &raw_urls_5k {
+            if filters.check_site(black_box(u)).is_ok() {
+                ok_count += 1;
+            }
+            if filters
+                .check_filetype(black_box(u), Some("text/html; charset=utf-8"), false)
+                .is_ok()
+            {
+                ok_count += 1;
+            }
+        }
+        black_box(ok_count);
+    }
+    let site_ft_us = t0.elapsed().as_secs_f64() * 1e6 / iters_a as f64;
+
+    // ------------------------------------------------------------------
+    // (b) Ranking, recency/date scoring & snippet/block scanning (2,000 items)
+    // ------------------------------------------------------------------
+    let mut fetched_2k: Vec<Fetched> = Vec::with_capacity(200);
+    for i in 0..200usize {
+        let mut primary_links = Vec::with_capacity(10);
+        for j in 0..10usize {
+            let idx = i * 10 + j;
+            primary_links.push(PrimaryLinkCandidate {
+                url: format!(
+                    "https://primary{}.example.org/paper-{idx}?utm_source=ref#sec",
+                    idx % 80
+                ),
+                anchor_text: format!("Paper {idx}"),
+                tier: rustscrapling_extract::SourceTier::Academic,
+                signals: vec!["citation".to_string()],
+                score: ((idx * 37) % 100) as u32 + 1,
+            });
+        }
+        fetched_2k.push(Fetched {
+            order: i,
+            lang: None,
+            digest: format!("d{i}"),
+            doc: ProvenanceDocument {
+                source_url: format!("https://secondary{i}.example.com/article"),
+                fetched_at_unix_ms: 1_780_000_000_000,
+                status: 200,
+                title: Some(format!("Article {i}")),
+                document_hash: format!("h{i}"),
+                source_tier: None,
+                source_signals: Vec::new(),
+                cited_by: None,
+                blocks: Vec::new(),
+            },
+            signal: SourceSignal {
+                tier: rustscrapling_extract::SourceTier::Secondary,
+                signals: Vec::new(),
+            },
+            primary_links,
+            from_brain: false,
+            timings: FetchOneTimings::default(),
+        });
+    }
+    let fetched_url_set: HashSet<String> = (0..50)
+        .map(|i| format!("https://primary{i}.example.org/paper-{i}"))
+        .collect();
+    let host_counts: HashMap<String, usize> = HashMap::new();
+
+    let iters_b = 20;
+    let t0 = Instant::now();
+    for _ in 0..iters_b {
+        let hops = select_primary_hop_urls(
+            black_box(&fetched_2k),
+            black_box(&fetched_url_set),
+            black_box(&host_counts),
+            50,
+            2,
+        );
+        black_box(hops);
+    }
+    let hop_rank_us = t0.elapsed().as_secs_f64() * 1e6 / iters_b as f64;
+
+    let dates_2k: Vec<String> = (0..2_000usize)
+        .map(|i| match i % 4 {
+            0 => format!("2026-06-{:02}T12:30:45+09:00", (i % 28) + 1),
+            1 => format!("Wed, {:02} Jun 2026 08:45:00 GMT", (i % 28) + 1),
+            2 => format!("2026-05-{:02}", (i % 28) + 1),
+            _ => format!("Sun Jun {:2} 08:49:37 2026", (i % 28) + 1),
+        })
+        .collect();
+    let t0 = Instant::now();
+    for _ in 0..iters_b {
+        let mut ok = 0usize;
+        for d in &dates_2k {
+            if parse_metadata_timestamp(black_box(d)).is_some() {
+                ok += 1;
+            }
+        }
+        black_box(ok);
+    }
+    let date_parse_us = t0.elapsed().as_secs_f64() * 1e6 / iters_b as f64;
+
+    let snippets_2k: Vec<String> = (0..2_000usize)
+        .map(|i| {
+            format!(
+                "  Rust   async\truntime   benchmark  result #{i}\n   with   multiple   spaces  and   clean HTML body text <div><span>payload {i}</span></div>  "
+            )
+        })
+        .collect();
+    let t0 = Instant::now();
+    for _ in 0..iters_b {
+        let mut total = 0usize;
+        for s in &snippets_2k {
+            total += normalize_ws(black_box(s)).len();
+            if detect_block_reason(200, black_box(s)).is_some() {
+                total += 1;
+            }
+        }
+        black_box(total);
+    }
+    let snippet_block_us = t0.elapsed().as_secs_f64() * 1e6 / iters_b as f64;
+
+    // ------------------------------------------------------------------
+    // (c) Provider JSON / HTML parsing + redirect unwrapping + query norm
+    // ------------------------------------------------------------------
+    let mut searx_json =
+        String::from(r#"{"query":"rust async","number_of_results":100,"results":["#);
+    for i in 0..100usize {
+        if i > 0 {
+            searx_json.push(',');
+        }
+        searx_json.push_str(&format!(
+            r#"{{"url":"https://docs.example{}.org/rust/page-{i}?utm_source=searx","title":"Rust Async Guide {i}","content":"Detailed guide to Tokio and async Rust runtime internals number {i}.","engines":["google","duckduckgo","brave"],"positions":[1,2,3],"score":12.5,"category":"general","template":"default.html","publishedDate":"2026-06-10T00:00:00Z","parsed_url":["https","docs.example{}.org","/rust/page-{i}","","",""]}}"#,
+            i % 20,
+            i % 20
+        ));
+    }
+    searx_json.push_str("]}");
+
+    let iters_c = 100;
+    let t0 = Instant::now();
+    for _ in 0..iters_c {
+        let hits = parse_provider_json(black_box(&searx_json), 20).unwrap();
+        black_box(hits);
+    }
+    let json_parse_us = t0.elapsed().as_secs_f64() * 1e6 / iters_c as f64;
+
+    let mut ddg_html = String::from("<html><body><div class=\"results\">");
+    for i in 0..30usize {
+        if i % 6 == 0 {
+            ddg_html.push_str("<div class=\"result result--ad\"><a class=\"result__a\" href=\"https://duckduckgo.com/y.js?ad=1\">Ad</a><a class=\"result__snippet\">Sponsored</a></div>");
+        }
+        ddg_html.push_str(&format!(
+            "<div class=\"result\"><h2 class=\"result__title\"><a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Ftokio%2Flatest%2Fitem-{i}%3Futm_source%3Dddg&amp;rut=abc\">Tokio   Doc   {i}</a></h2><a class=\"result__snippet\">Async   runtime   snippet   for   item   {i}.</a></div>"
+        ));
+    }
+    ddg_html.push_str("</div></body></html>");
+
+    let mut bing_html = String::from("<html><body><ol id=\"b_results\">");
+    for i in 0..30usize {
+        // Base64url of "https://example.org/bing-hit"
+        bing_html.push_str(&format!(
+            "<li class=\"b_algo\"><h2><a href=\"https://www.bing.com/ck/a?u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9iaW5nLWhpdA&amp;ntb=1&amp;id={i}\">Bing   Hit   {i}</a></h2><div class=\"b_caption\"><p>Structured   concurrency   result   {i}.</p></div></li>"
+        ));
+    }
+    bing_html.push_str("</ol></body></html>");
+
+    let iters_html = 50;
+    let t0 = Instant::now();
+    for _ in 0..iters_html {
+        let h1 =
+            parse_builtin_search_html(BuiltinSearchEngine::Ddg, black_box(&ddg_html), 20).unwrap();
+        let h2 = parse_builtin_search_html(BuiltinSearchEngine::Bing, black_box(&bing_html), 20)
+            .unwrap();
+        black_box((h1, h2));
+    }
+    let html_parse_us = t0.elapsed().as_secs_f64() * 1e6 / iters_html as f64;
+
+    let hrefs_2k: Vec<String> = (0..2_000usize)
+        .map(|i| match i % 3 {
+            0 => format!("//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Fcrate%2F{i}&rut=xyz"),
+            1 => "https://www.bing.com/ck/a?u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9iaW5nLWhpdA&ntb=1"
+                .to_string(),
+            _ => format!("https://rust-lang.org/learn/item-{i}"),
+        })
+        .collect();
+    let t0 = Instant::now();
+    for _ in 0..iters_b {
+        let mut n = 0usize;
+        for (i, href) in hrefs_2k.iter().enumerate() {
+            let eng = match i % 3 {
+                0 => BuiltinSearchEngine::Ddg,
+                1 => BuiltinSearchEngine::Bing,
+                _ => BuiltinSearchEngine::Mojeek,
+            };
+            if unwrap_search_redirect_url(eng, black_box(href)).is_some() {
+                n += 1;
+            }
+        }
+        let q = filters.build_provider_query(black_box("rust async runtime performance"));
+        let u = build_search_endpoint_url(
+            "http://127.0.0.1:19104/search",
+            &q,
+            Some("general,it"),
+            Some("en-US"),
+        )
+        .unwrap();
+        let u2 = append_time_range_param(&u, filters.time_range).unwrap();
+        black_box((n, u2));
+    }
+    let unwrap_qnorm_us = t0.elapsed().as_secs_f64() * 1e6 / iters_b as f64;
+
+    println!("=== RESEARCH PERF BENCH (release) ===");
+    println!(
+        "(a1) canonicalize_url x5000:           {canon_us:>10.1} us ({:.3} us/op)",
+        canon_us / 5000.0
+    );
+    println!(
+        "(a2) select_diverse_urls x5000:        {diverse_us:>10.1} us ({:.3} us/op)",
+        diverse_us / 5000.0
+    );
+    println!(
+        "(a3) select_multilang_urls x5000:      {multilang_us:>10.1} us ({:.3} us/op)",
+        multilang_us / 5000.0
+    );
+    println!(
+        "(a4) check_site+check_filetype x5000:  {site_ft_us:>10.1} us ({:.3} us/op)",
+        site_ft_us / 5000.0
+    );
+    println!(
+        "(b1) select_primary_hop_urls x2000:    {hop_rank_us:>10.1} us ({:.3} us/op)",
+        hop_rank_us / 2000.0
+    );
+    println!(
+        "(b2) parse_metadata_timestamp x2000:   {date_parse_us:>10.1} us ({:.3} us/op)",
+        date_parse_us / 2000.0
+    );
+    println!(
+        "(b3) normalize_ws+detect_block x2000:  {snippet_block_us:>10.1} us ({:.3} us/op)",
+        snippet_block_us / 2000.0
+    );
+    println!(
+        "(c1) parse_provider_json 100-hit:      {json_parse_us:>10.1} us ({:.3} us/op)",
+        json_parse_us
+    );
+    println!(
+        "(c2) parse_builtin_search_html DDG+B:  {html_parse_us:>10.1} us ({:.3} us/op)",
+        html_parse_us
+    );
+    println!(
+        "(c3) unwrap_redirect+query_norm x2000: {unwrap_qnorm_us:>10.1} us ({:.3} us/op)",
+        unwrap_qnorm_us / 2000.0
+    );
+}

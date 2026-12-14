@@ -28,7 +28,7 @@ pub(crate) use fetch::{
     fetch_one, format_provider_http_error, format_provider_status_error, skipped, ResearchBackend,
     Skipped,
 };
-pub(crate) use url_select::host_of_url;
+pub(crate) use url_select::{extract_host_slice_fast, host_from_canonical, host_of_url};
 
 #[cfg(test)]
 use fetch::*;
