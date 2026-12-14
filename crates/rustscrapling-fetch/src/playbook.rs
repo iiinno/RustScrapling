@@ -11,6 +11,7 @@ use rustscrapling_select::css::css;
 use rustscrapling_select::Selection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 use url::{form_urlencoded, Url};
 
@@ -721,6 +722,1128 @@ fn wrap_html(title: &str, body_inner: &str) -> String {
         escape_html(title),
         body_inner
     )
+}
+
+// ============================================================================
+// Zero-Browser Auto-API Learning: CDP Network-to-HTTP Playbook Synthesizer
+// ============================================================================
+
+const MIN_SYNTHESIS_CONFIDENCE: f64 = 0.25;
+const MAX_SYNTHESIS_JSON_NODES: usize = 2048;
+
+fn default_get_method() -> String {
+    "GET".to_owned()
+}
+
+fn default_ok_status() -> u16 {
+    200
+}
+
+/// A read-only structured API endpoint observed during a browser visit.
+///
+/// Field names intentionally mirror `rustscrapling_browser::network::CapturedApiEndpoint`
+/// so candidates captured by the browser tier deserialize directly with zero glue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiEndpointCandidate {
+    pub url: String,
+    #[serde(default = "default_get_method")]
+    pub method: String,
+    #[serde(default = "default_ok_status")]
+    pub status: u16,
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub safe_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    pub body_size: usize,
+    #[serde(default)]
+    pub json_richness_score: f64,
+    #[serde(default)]
+    pub field_count: usize,
+    #[serde(default)]
+    pub text_bytes: usize,
+    /// Optional raw/sanitized payload body; when `json_richness_score == 0.0`,
+    /// the synthesizer computes richness, field diversity, and text density directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_body: Option<String>,
+}
+
+impl ApiEndpointCandidate {
+    /// Construct a `GET` JSON candidate directly from a URL and response body.
+    pub fn from_json_sample(url: impl Into<String>, body: impl Into<String>) -> Self {
+        let body = body.into();
+        let body_size = body.len();
+        let (score, field_count, text_bytes) = score_candidate_payload(&body, "application/json");
+        Self {
+            url: url.into(),
+            method: "GET".to_owned(),
+            status: 200,
+            content_type: "application/json".to_owned(),
+            safe_headers: BTreeMap::new(),
+            request_body: None,
+            body_size,
+            json_richness_score: score,
+            field_count,
+            text_bytes,
+            sample_body: Some(body),
+        }
+    }
+}
+
+/// Detailed ranking entry produced by [`rank_api_candidates`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedApiCandidate {
+    pub index: usize,
+    pub score: f64,
+    pub richness_score: f64,
+    pub alignment_score: f64,
+    pub payload_quality: f64,
+    pub param_count: usize,
+    pub page_path_pattern: String,
+    pub api_url_template: String,
+    pub request_body_template: Option<String>,
+}
+
+/// Serializable HTTP playbook synthesized from passive browser API observation.
+///
+/// Future visits to matching pages on the same domain can call
+/// [`resolve_playbook_url`] (and [`resolve_playbook_request_body`] for read-only
+/// GraphQL `POST` playbooks) to fetch structured data directly on Tier 1 HTTP
+/// without launching a browser.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LearnedHttpPlaybook {
+    /// Stable identifier (e.g. `"learned_example_com_posts"`).
+    pub id: String,
+    /// Host or wildcard domain pattern (compatible with [`PlaybookSpec::domain_pattern`]).
+    pub domain_pattern: String,
+    /// Parameterized page path pattern (e.g. `"/posts/{1}"`, `"/users/{1}/posts/{2}"`).
+    pub page_path_pattern: String,
+    /// Parameterized API URL template (e.g. `"https://example.com/api/v1/posts/{1}"`).
+    pub api_url_template: String,
+    /// Read-only HTTP method (`"GET"` or safe GraphQL `"POST"`).
+    pub method: String,
+    /// Wire format compatible with [`AlternateFormat`] (`Json` or `Rss`).
+    pub format: AlternateFormat,
+    /// Allow-listed, credential-stripped replay headers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub safe_headers: BTreeMap<String, String>,
+    /// Optional parameterized request body template for read-only GraphQL `POST`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_template: Option<String>,
+    /// Composite synthesis confidence in `0.0..=1.0`.
+    pub confidence: f64,
+    /// Structured content richness score of the winning candidate (`0.0..=1.0`).
+    pub richness_score: f64,
+    /// Path/query alignment score with the observed `page_url` (`0.0..=1.0`).
+    pub alignment_score: f64,
+    /// Number of dynamic parameters extracted (`{1}`, `{2}`, `{query:...}`).
+    pub param_count: usize,
+    /// Normalized page URL from which this playbook was learned.
+    pub source_page_url: String,
+    /// Normalized API URL observed during learning.
+    pub source_api_url: String,
+}
+
+impl LearnedHttpPlaybook {
+    /// Convert this learned playbook into an [`AlternateRule`] compatible with
+    /// the existing declarative playbook engine.
+    pub fn to_alternate_rule(&self) -> AlternateRule {
+        AlternateRule {
+            id: self.id.clone(),
+            rewrite: self.api_url_template.clone(),
+            format: self.format,
+            when: AlternateTrigger::Always,
+        }
+    }
+
+    /// Convert this learned playbook into a [`PlaybookSpec`] ready for
+    /// [`PlaybookIndex`].
+    pub fn to_playbook_spec(&self) -> PlaybookSpec {
+        PlaybookSpec {
+            contract_version: crate::plugins::PLUGIN_CONTRACT_VERSION,
+            id: self.id.clone(),
+            domain_pattern: self.domain_pattern.clone(),
+            preferred_tier: Some("http".to_owned()),
+            wait_selector: None,
+            headers: self.safe_headers.clone(),
+            extract_selectors: BTreeMap::new(),
+            alternates: vec![self.to_alternate_rule()],
+            consent_selectors: Vec::new(),
+            expand_selectors: Vec::new(),
+            scroll: None,
+            auth: None,
+        }
+    }
+}
+
+/// Rank all eligible API candidates for `page_url` by structured content
+/// richness, URL path/query alignment, and payload-to-noise ratio (highest first).
+pub fn rank_api_candidates(
+    page_url: &str,
+    candidates: &[ApiEndpointCandidate],
+) -> Vec<RankedApiCandidate> {
+    let Ok(page) = Url::parse(page_url) else {
+        return Vec::new();
+    };
+    if !matches!(page.scheme(), "http" | "https") || page.host_str().is_none() {
+        return Vec::new();
+    }
+
+    let mut ranked = Vec::new();
+    for (index, cand) in candidates.iter().enumerate() {
+        if !is_candidate_eligible(&page, cand) {
+            continue;
+        }
+        let Ok(api) = Url::parse(&cand.url) else {
+            continue;
+        };
+
+        let (richness, field_count, text_bytes) = effective_candidate_richness(cand);
+        if richness <= 0.0 {
+            continue;
+        }
+
+        let param_result = parameterize_api_template(&page, &api, cand.request_body.as_deref());
+        let alignment =
+            compute_url_alignment(&page, &api, param_result.param_count, cand.method == "POST");
+        let payload_quality = compute_payload_quality(cand.body_size, text_bytes, field_count);
+
+        let score = (0.50 * richness + 0.35 * alignment + 0.15 * payload_quality).clamp(0.0, 1.0);
+        ranked.push(RankedApiCandidate {
+            index,
+            score,
+            richness_score: richness,
+            alignment_score: alignment,
+            payload_quality,
+            param_count: param_result.param_count,
+            page_path_pattern: param_result.page_path_pattern,
+            api_url_template: param_result.api_url_template,
+            request_body_template: param_result.request_body_template,
+        });
+    }
+
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.alignment_score
+                    .partial_cmp(&a.alignment_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.richness_score
+                    .partial_cmp(&a.richness_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.param_count.cmp(&a.param_count))
+            .then_with(|| {
+                candidates[b.index]
+                    .body_size
+                    .cmp(&candidates[a.index].body_size)
+            })
+            .then_with(|| candidates[a.index].url.cmp(&candidates[b.index].url))
+    });
+    ranked
+}
+
+/// Synthesize a reusable, credential-safe [`LearnedHttpPlaybook`] from a
+/// browser navigation URL and the passive API candidates observed during that visit.
+///
+/// Returns `None` when no candidate passes the minimum quality and safety bar.
+pub fn synthesize_http_playbook(
+    page_url: &str,
+    candidates: &[ApiEndpointCandidate],
+) -> Option<LearnedHttpPlaybook> {
+    let page = Url::parse(page_url).ok()?;
+    let page_host = page.host_str()?;
+    let ranked = rank_api_candidates(page_url, candidates);
+    let best = ranked.into_iter().next()?;
+    if best.score < MIN_SYNTHESIS_CONFIDENCE {
+        return None;
+    }
+
+    let winner = &candidates[best.index];
+    let domain_pattern = normalize_domain_pattern(page_host);
+    let id = build_learned_playbook_id(&domain_pattern, &best.page_path_pattern);
+    let format = detect_alternate_format(&winner.content_type);
+    let safe_headers = sanitize_playbook_headers(&winner.safe_headers);
+
+    let mut clean_page = page.clone();
+    clean_page.set_fragment(None);
+    let mut clean_api = Url::parse(&winner.url).ok()?;
+    clean_api.set_fragment(None);
+
+    Some(LearnedHttpPlaybook {
+        id,
+        domain_pattern,
+        page_path_pattern: best.page_path_pattern,
+        api_url_template: best.api_url_template,
+        method: winner.method.trim().to_ascii_uppercase(),
+        format,
+        safe_headers,
+        request_body_template: best.request_body_template,
+        confidence: best.score,
+        richness_score: best.richness_score,
+        alignment_score: best.alignment_score,
+        param_count: best.param_count,
+        source_page_url: clean_page.to_string(),
+        source_api_url: clean_api.to_string(),
+    })
+}
+
+/// Resolve a synthesized [`LearnedHttpPlaybook`] against a new `target_page_url`
+/// to produce the direct Tier 1 HTTP API URL.
+///
+/// Returns `None` if the host does not match, the path pattern does not match,
+/// a required dynamic parameter is missing or unsafe, or the resolved URL is
+/// invalid / self-looping.
+pub fn resolve_playbook_url(
+    playbook: &LearnedHttpPlaybook,
+    target_page_url: &str,
+) -> Option<String> {
+    let (target, captures) = extract_playbook_captures(playbook, target_page_url)?;
+    let resolved = substitute_template(&playbook.api_url_template, &target, &captures, false)?;
+    let validated = Url::parse(&resolved).ok()?;
+    if !matches!(validated.scheme(), "http" | "https") {
+        return None;
+    }
+    let normalized = validated.to_string();
+    let mut clean_target = target;
+    clean_target.set_fragment(None);
+    if normalized == target_page_url || normalized == clean_target.as_str() {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Resolve a synthesized playbook's optional `request_body_template` (for
+/// read-only GraphQL `POST` endpoints) against `target_page_url`, safely
+/// JSON-escaping substituted capture values.
+pub fn resolve_playbook_request_body(
+    playbook: &LearnedHttpPlaybook,
+    target_page_url: &str,
+) -> Option<String> {
+    let body_template = playbook.request_body_template.as_deref()?;
+    let (target, captures) = extract_playbook_captures(playbook, target_page_url)?;
+    substitute_template(body_template, &target, &captures, true)
+}
+
+/// Defensively strip sensitive/credential headers before persisting a playbook.
+pub fn sanitize_playbook_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    const ALLOWED: &[&str] = &[
+        "accept",
+        "accept-language",
+        "content-type",
+        "origin",
+        "referer",
+        "user-agent",
+        "x-requested-with",
+    ];
+    const SENSITIVE_FRAGMENTS: &[&str] = &[
+        "auth",
+        "cookie",
+        "token",
+        "secret",
+        "apikey",
+        "api-key",
+        "api_key",
+        "csrf",
+        "xsrf",
+        "session",
+        "passwd",
+        "password",
+        "credential",
+        "signature",
+    ];
+    const VALUE_MARKERS: &[&str] = &[
+        "bearer ",
+        "basic ",
+        "authorization:",
+        "set-cookie",
+        "password",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "session=",
+    ];
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let lower_k = k.to_ascii_lowercase();
+            if SENSITIVE_FRAGMENTS.iter().any(|f| lower_k.contains(f)) {
+                return None;
+            }
+            let ok = ALLOWED.iter().any(|a| lower_k == *a)
+                || lower_k.starts_with("sec-ch-ua")
+                || lower_k.starts_with("sec-fetch-")
+                || lower_k == "sec-gpc";
+            if !ok || v.len() > 256 {
+                return None;
+            }
+            let clean_val = if lower_k == "referer" {
+                Url::parse(v)
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|mut u| {
+                        let _ = u.set_username("");
+                        let _ = u.set_password(None);
+                        u.set_query(None);
+                        u.set_fragment(None);
+                        u.to_string()
+                    })?
+            } else {
+                let lower_v = v.to_ascii_lowercase();
+                if VALUE_MARKERS.iter().any(|m| lower_v.contains(m)) {
+                    return None;
+                }
+                v.clone()
+            };
+            Some((lower_k, clean_val))
+        })
+        .collect()
+}
+
+fn is_candidate_eligible(page: &Url, cand: &ApiEndpointCandidate) -> bool {
+    if !(200..=299).contains(&cand.status) || matches!(cand.status, 204 | 205) {
+        return false;
+    }
+    if cand.body_size < 16 && cand.json_richness_score <= 0.0 {
+        return false;
+    }
+    let method = cand.method.trim();
+    if !method.eq_ignore_ascii_case("GET") {
+        if !method.eq_ignore_ascii_case("POST") {
+            return false;
+        }
+        let lower_url = cand.url.to_ascii_lowercase();
+        let is_gql = lower_url.contains("/graphql") || lower_url.contains("/gql");
+        if !is_gql {
+            return false;
+        }
+        if let Some(body) = cand.request_body.as_deref() {
+            let lower_body = body.to_ascii_lowercase();
+            if lower_body.contains("mutation") || lower_body.contains("subscription") {
+                return false;
+            }
+        }
+    }
+
+    let mime = cand
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let supported_mime = mime.ends_with("+json")
+        || mime.ends_with("+xml")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "text/json"
+                | "application/x-ndjson"
+                | "application/ndjson"
+                | "application/jsonl"
+                | "application/jsonlines"
+                | "application/xml"
+                | "text/xml"
+        );
+    if !supported_mime {
+        return false;
+    }
+
+    let Ok(api) = Url::parse(&cand.url) else {
+        return false;
+    };
+    if !matches!(api.scheme(), "http" | "https") || api.host_str().is_none() {
+        return false;
+    }
+    if api.as_str() == page.as_str() {
+        return false;
+    }
+    !is_noise_api_url(&api)
+}
+
+fn is_noise_api_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    const NOISE_HOSTS: &[&str] = &[
+        "google-analytics",
+        "googletagmanager",
+        "googlesyndication",
+        "doubleclick",
+        "analytics",
+        "telemetry",
+        "metrics",
+        "beacon",
+        "sentry.io",
+        "datadoghq",
+        "segment.io",
+        "segment.com",
+        "mixpanel",
+        "amplitude.com",
+        "hotjar",
+        "clarity.ms",
+        "adservice",
+        "pagead",
+    ];
+    if NOISE_HOSTS.iter().any(|h| host.contains(h)) {
+        return true;
+    }
+    let path = url.path().to_ascii_lowercase();
+    const NOISE_PATHS: &[&str] = &[
+        "/collect",
+        "/beacon",
+        "/telemetry",
+        "/analytics",
+        "/metrics",
+        "/pixel",
+        "/track",
+        "/tracking",
+        "/events",
+        "/log",
+        "/logs",
+        "/sentry",
+        "/heartbeat",
+        "/ping",
+        "/health",
+        "/manifest.json",
+        "/auth/",
+        "/oauth",
+        "/token",
+        "/login",
+        "/signin",
+        "/logout",
+        "/password",
+        "/session",
+    ];
+    if NOISE_PATHS.iter().any(|p| path.contains(p)) {
+        return true;
+    }
+    const BINARY_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf",
+        ".css", ".js", ".mjs", ".map", ".mp4", ".webm", ".mp3", ".pdf", ".zip", ".wasm",
+    ];
+    BINARY_EXTS.iter().any(|ext| path.ends_with(ext))
+}
+
+fn effective_candidate_richness(cand: &ApiEndpointCandidate) -> (f64, usize, usize) {
+    if cand.json_richness_score > 0.0 {
+        let base = cand.json_richness_score.clamp(0.0, 1.0);
+        let diversity = (cand.field_count as f64 / 12.0).min(1.0);
+        let density = if cand.body_size > 0 && cand.text_bytes > 0 {
+            (cand.text_bytes as f64 / cand.body_size as f64).min(1.0)
+        } else {
+            base
+        };
+        let blended = (0.65 * base + 0.20 * diversity + 0.15 * density).clamp(0.0, 1.0);
+        return (blended, cand.field_count, cand.text_bytes);
+    }
+    if let Some(sample) = cand.sample_body.as_deref() {
+        return score_candidate_payload(sample, &cand.content_type);
+    }
+    (0.0, cand.field_count, cand.text_bytes)
+}
+
+fn score_candidate_payload(body: &str, content_type: &str) -> (f64, usize, usize) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (0.0, 0, 0);
+    }
+    let mime = content_type.to_ascii_lowercase();
+    if mime.contains("xml") || mime.contains("rss") || mime.contains("atom") {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut tag_hits = 0usize;
+        for tag in [
+            "<item",
+            "<entry",
+            "<title",
+            "<description",
+            "<content",
+            "<summary",
+            "<link",
+        ] {
+            if lower.contains(tag) {
+                tag_hits += 1;
+            }
+        }
+        let mut in_tag = false;
+        let mut text_bytes = 0usize;
+        for &b in trimmed.as_bytes() {
+            match b {
+                b'<' => in_tag = true,
+                b'>' => in_tag = false,
+                _ if !in_tag && !b.is_ascii_whitespace() => text_bytes += 1,
+                _ => {}
+            }
+        }
+        if tag_hits == 0 || text_bytes < 16 {
+            return (0.0, tag_hits, text_bytes);
+        }
+        let density = (text_bytes as f64 / trimmed.len().max(1) as f64).min(1.0);
+        let tag_score = (tag_hits as f64 / 5.0).min(1.0);
+        return (
+            (0.55 * tag_score + 0.45 * density).clamp(0.0, 1.0),
+            tag_hits,
+            text_bytes,
+        );
+    }
+
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (0.0, 0, 0);
+    };
+
+    #[derive(Default)]
+    struct PayloadWalkStats {
+        nodes: usize,
+        unique_keys: HashSet<String>,
+        text_bytes: usize,
+        prose_strings: usize,
+        content_hits: usize,
+        noise_hits: usize,
+        array_items: usize,
+    }
+
+    fn walk(v: &Value, stats: &mut PayloadWalkStats) {
+        if stats.nodes >= MAX_SYNTHESIS_JSON_NODES {
+            return;
+        }
+        stats.nodes += 1;
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if stats.nodes >= MAX_SYNTHESIS_JSON_NODES {
+                        break;
+                    }
+                    if stats.unique_keys.len() < 128 && stats.unique_keys.insert(k.clone()) {
+                        let lk = k.to_ascii_lowercase();
+                        if matches!(
+                            lk.as_str(),
+                            "title"
+                                | "headline"
+                                | "body"
+                                | "content"
+                                | "text"
+                                | "description"
+                                | "summary"
+                                | "article"
+                                | "articles"
+                                | "post"
+                                | "posts"
+                                | "item"
+                                | "items"
+                                | "entry"
+                                | "entries"
+                                | "results"
+                                | "records"
+                                | "products"
+                                | "comments"
+                                | "author"
+                                | "markdown"
+                        ) {
+                            stats.content_hits += 1;
+                        } else if matches!(
+                            lk.as_str(),
+                            "error"
+                                | "errors"
+                                | "ping"
+                                | "pong"
+                                | "telemetry"
+                                | "analytics"
+                                | "experiments"
+                                | "feature_flags"
+                                | "pixel"
+                                | "beacon"
+                        ) {
+                            stats.noise_hits += 1;
+                        }
+                    }
+                    walk(child, stats);
+                }
+            }
+            Value::Array(arr) => {
+                stats.array_items = stats.array_items.saturating_add(arr.len());
+                for item in arr.iter().take(64) {
+                    if stats.nodes >= MAX_SYNTHESIS_JSON_NODES {
+                        break;
+                    }
+                    walk(item, stats);
+                }
+            }
+            Value::String(s) => {
+                let t = s.trim();
+                if t.len() >= 4 && !t.starts_with("http://") && !t.starts_with("https://") {
+                    stats.text_bytes = stats.text_bytes.saturating_add(t.len());
+                    if t.len() >= 24 && t.contains(' ') {
+                        stats.prose_strings += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut stats = PayloadWalkStats::default();
+    walk(&val, &mut stats);
+
+    let field_count = stats.unique_keys.len();
+    if field_count == 0 && stats.text_bytes == 0 {
+        return (0.0, 0, 0);
+    }
+    let density = (stats.text_bytes as f64 / trimmed.len().max(1) as f64).min(1.0);
+    let diversity = (field_count as f64 / 12.0).min(1.0);
+    let prose = (stats.prose_strings as f64 / 4.0).min(1.0);
+    let content = (stats.content_hits as f64 / 3.0).min(1.0);
+    let list_bonus = if stats.array_items >= 2 { 0.1 } else { 0.0 };
+    let noise_penalty = if stats.noise_hits > 0 && stats.content_hits == 0 {
+        0.35
+    } else {
+        0.0
+    };
+    let score = (0.30 * density + 0.25 * diversity + 0.25 * prose + 0.20 * content + list_bonus
+        - noise_penalty)
+        .clamp(0.0, 1.0);
+    (score, field_count, stats.text_bytes)
+}
+
+fn compute_payload_quality(body_size: usize, text_bytes: usize, field_count: usize) -> f64 {
+    let size_score = match body_size {
+        0..=31 => 0.1,
+        32..=127 => 0.4,
+        128..=524_288 => 1.0,
+        _ => 0.75,
+    };
+    let text_ratio = if body_size > 0 && text_bytes > 0 {
+        (text_bytes as f64 / body_size as f64).min(1.0)
+    } else {
+        0.3
+    };
+    let structure_score = (field_count as f64 / 8.0).min(1.0);
+    (0.45 * size_score + 0.35 * text_ratio + 0.20 * structure_score).clamp(0.0, 1.0)
+}
+
+fn compute_url_alignment(page: &Url, api: &Url, param_count: usize, is_graphql_post: bool) -> f64 {
+    let mut score = 0.0f64;
+    if let (Some(ph), Some(ah)) = (page.host_str(), api.host_str()) {
+        if ph.eq_ignore_ascii_case(ah) {
+            score += 0.35;
+        } else if is_first_party_host(ph, ah) {
+            score += 0.30;
+        }
+    }
+
+    if param_count > 0 {
+        score += (0.25 + 0.10 * (param_count as f64).min(2.0)).min(0.45);
+    }
+
+    let page_segs: Vec<&str> = page
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+    let api_segs: Vec<&str> = api
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    let shared_nouns = page_segs
+        .iter()
+        .filter(|ps| ps.len() >= 3 && api_segs.iter().any(|as_| as_.eq_ignore_ascii_case(ps)))
+        .count();
+    if shared_nouns > 0 {
+        score += (0.10 * shared_nouns as f64).min(0.15);
+    }
+
+    let lower_path = api.path().to_ascii_lowercase();
+    if lower_path.contains("/api/")
+        || lower_path.contains("/v1/")
+        || lower_path.contains("/v2/")
+        || lower_path.contains("/graphql")
+        || lower_path.ends_with(".json")
+        || lower_path.ends_with(".rss")
+        || lower_path.ends_with(".xml")
+        || is_graphql_post
+    {
+        score += 0.10;
+    }
+
+    score.clamp(0.0, 1.0)
+}
+
+struct ParameterizedTemplate {
+    page_path_pattern: String,
+    api_url_template: String,
+    request_body_template: Option<String>,
+    param_count: usize,
+}
+
+fn is_static_route_keyword(seg: &str) -> bool {
+    const STATIC_KEYWORDS: &[&str] = &[
+        "api",
+        "v0",
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        "graphql",
+        "gql",
+        "posts",
+        "post",
+        "articles",
+        "article",
+        "products",
+        "product",
+        "items",
+        "item",
+        "users",
+        "user",
+        "comments",
+        "comment",
+        "categories",
+        "category",
+        "tags",
+        "tag",
+        "blog",
+        "news",
+        "docs",
+        "doc",
+        "pages",
+        "page",
+        "catalog",
+        "feed",
+        "rss",
+        "json",
+        "xml",
+        "public",
+        "static",
+        "data",
+        "content",
+        "en",
+        "ja",
+        "us",
+        "uk",
+        "de",
+        "fr",
+    ];
+    STATIC_KEYWORDS
+        .iter()
+        .any(|kw| seg.eq_ignore_ascii_case(kw))
+}
+
+fn looks_dynamic_segment(seg: &str, is_last_segment: bool) -> bool {
+    if seg.is_empty() || is_static_route_keyword(seg) {
+        return false;
+    }
+    let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+    let has_slug_sep = seg.contains('-') || seg.contains('_');
+    has_digit || has_slug_sep || (is_last_segment && seg.len() >= 3)
+}
+
+fn split_segment_ext(seg: &str) -> (&str, &str) {
+    for ext in [".json", ".xml", ".rss", ".atom", ".ndjson"] {
+        if seg.len() > ext.len() && seg[seg.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+            return (&seg[..seg.len() - ext.len()], &seg[seg.len() - ext.len()..]);
+        }
+    }
+    (seg, "")
+}
+
+fn parameterize_api_template(
+    page: &Url,
+    api: &Url,
+    request_body: Option<&str>,
+) -> ParameterizedTemplate {
+    let page_segs: Vec<&str> = page
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+    let mut api_segs: Vec<String> = api
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let mut api_query: Vec<(String, String)> = api
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut body_tmpl = request_body.map(str::to_owned);
+
+    let mut page_pattern_segs: Vec<String> = page_segs.iter().map(|s| (*s).to_owned()).collect();
+    let mut next_placeholder = 1usize;
+    let mut param_count = 0usize;
+
+    // 1. Parameterize dynamic page path segments that appear in API path, query, or body.
+    for (idx, &seg) in page_segs.iter().enumerate() {
+        let is_last = idx + 1 == page_segs.len();
+        if !looks_dynamic_segment(seg, is_last) {
+            continue;
+        }
+        let placeholder = format!("{{{next_placeholder}}}");
+        let mut matched = false;
+
+        for api_seg in &mut api_segs {
+            let (stem, ext) = split_segment_ext(api_seg);
+            if stem == seg {
+                *api_seg = format!("{placeholder}{ext}");
+                matched = true;
+            }
+        }
+        for (_, qval) in &mut api_query {
+            if qval == seg {
+                *qval = placeholder.clone();
+                matched = true;
+            }
+        }
+        if let Some(body) = body_tmpl.as_mut() {
+            let quoted_needle = format!("\"{seg}\"");
+            if body.contains(&quoted_needle) {
+                let quoted_repl = format!("\"{placeholder}\"");
+                *body = body.replace(&quoted_needle, &quoted_repl);
+                matched = true;
+            }
+        }
+
+        if matched {
+            page_pattern_segs[idx] = placeholder;
+            next_placeholder += 1;
+            param_count += 1;
+        }
+    }
+
+    // 2. Parameterize page query values that appear in API path, query, or body.
+    for (qkey, qval) in page.query_pairs() {
+        let qk = qkey.as_ref();
+        let qv = qval.as_ref();
+        if qk.is_empty() || qv.is_empty() {
+            continue;
+        }
+        let placeholder = format!("{{query:{qk}}}");
+        let mut matched = false;
+
+        for api_seg in &mut api_segs {
+            let (stem, ext) = split_segment_ext(api_seg);
+            if stem == qv {
+                *api_seg = format!("{placeholder}{ext}");
+                matched = true;
+            }
+        }
+        for (_, api_qv) in &mut api_query {
+            if api_qv == qv {
+                *api_qv = placeholder.clone();
+                matched = true;
+            }
+        }
+        if let Some(body) = body_tmpl.as_mut() {
+            let quoted_needle = format!("\"{qv}\"");
+            if body.contains(&quoted_needle) {
+                let quoted_repl = format!("\"{placeholder}\"");
+                *body = body.replace(&quoted_needle, &quoted_repl);
+                matched = true;
+            }
+        }
+
+        if matched {
+            param_count += 1;
+        }
+    }
+
+    let page_path_pattern = if page_pattern_segs.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", page_pattern_segs.join("/"))
+    };
+
+    let scheme = api.scheme();
+    let host = api.host_str().unwrap_or("");
+    let origin = match api.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let path_part = if api_segs.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", api_segs.join("/"))
+    };
+    let api_url_template = if api_query.is_empty() {
+        format!("{origin}{path_part}")
+    } else {
+        let qs: Vec<String> = api_query
+            .iter()
+            .map(|(k, v)| {
+                let enc_k: String = form_urlencoded::byte_serialize(k.as_bytes()).collect();
+                if v.starts_with('{') && v.ends_with('}') {
+                    format!("{enc_k}={v}")
+                } else {
+                    let enc_v: String = form_urlencoded::byte_serialize(v.as_bytes()).collect();
+                    format!("{enc_k}={enc_v}")
+                }
+            })
+            .collect();
+        format!("{origin}{path_part}?{}", qs.join("&"))
+    };
+
+    ParameterizedTemplate {
+        page_path_pattern,
+        api_url_template,
+        request_body_template: body_tmpl,
+        param_count,
+    }
+}
+
+fn extract_playbook_captures(
+    playbook: &LearnedHttpPlaybook,
+    target_page_url: &str,
+) -> Option<(Url, BTreeMap<usize, String>)> {
+    let target = Url::parse(target_page_url).ok()?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return None;
+    }
+    let target_host = target.host_str()?;
+    if !host_matches_domain_pattern(target_host, &playbook.domain_pattern) {
+        return None;
+    }
+
+    let pattern_segs: Vec<&str> = playbook
+        .page_path_pattern
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let target_segs: Vec<&str> = target
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    if pattern_segs.len() != target_segs.len() {
+        return None;
+    }
+
+    let mut captures = BTreeMap::new();
+    for (&pat, &actual) in pattern_segs.iter().zip(target_segs.iter()) {
+        if let Some(inner) = pat.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let idx = inner.parse::<usize>().ok()?;
+            if !is_safe_path_capture(actual) {
+                return None;
+            }
+            captures.insert(idx, actual.to_owned());
+        } else if !pat.eq_ignore_ascii_case(actual) {
+            return None;
+        }
+    }
+
+    Some((target, captures))
+}
+
+fn is_safe_path_capture(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+        return false;
+    }
+    let lower = seg.to_ascii_lowercase();
+    !lower.contains("%2f") && !lower.contains("%5c") && !lower.contains("..")
+}
+
+fn substitute_template(
+    template: &str,
+    target: &Url,
+    captures: &BTreeMap<usize, String>,
+    json_escape: bool,
+) -> Option<String> {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let end = after.find('}')?;
+        let token = &after[..end];
+        let val = if let Ok(idx) = token.parse::<usize>() {
+            captures.get(&idx)?.clone()
+        } else if let Some(qname) = token.strip_prefix("query:") {
+            let raw = target
+                .query_pairs()
+                .find(|(k, v)| k == qname && !v.is_empty())
+                .map(|(_, v)| v.into_owned())?;
+            if !is_safe_path_capture(&raw) {
+                return None;
+            }
+            if json_escape {
+                raw
+            } else {
+                form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+            }
+        } else if json_escape {
+            // Preserve literal JSON braces in GraphQL/JSON templates (e.g. `{"query":...}`).
+            out.push('{');
+            rest = after;
+            continue;
+        } else {
+            return None;
+        };
+
+        if json_escape {
+            // Escape any JSON special chars inside the substituted value.
+            let escaped = serde_json::to_string(&val).ok()?;
+            out.push_str(&escaped[1..escaped.len() - 1]);
+        } else {
+            out.push_str(&val);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn normalize_domain_pattern(host: &str) -> String {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_owned()
+}
+
+fn host_matches_domain_pattern(target_host: &str, domain_pattern: &str) -> bool {
+    let target = target_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let pat = domain_pattern
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if target == pat {
+        return true;
+    }
+    let stripped_target = target.strip_prefix("www.").unwrap_or(&target);
+    let stripped_pat = pat
+        .strip_prefix("*.")
+        .or_else(|| pat.strip_prefix("www."))
+        .unwrap_or(&pat);
+    stripped_target == stripped_pat || target.ends_with(&format!(".{stripped_pat}"))
+}
+
+fn detect_alternate_format(content_type: &str) -> AlternateFormat {
+    let lower = content_type.to_ascii_lowercase();
+    if lower.contains("rss") || lower.contains("atom") || lower.contains("xml") {
+        AlternateFormat::Rss
+    } else {
+        AlternateFormat::Json
+    }
+}
+
+fn build_learned_playbook_id(domain_pattern: &str, page_path_pattern: &str) -> String {
+    let dom: String = domain_pattern
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let first_seg = page_path_pattern
+        .split('/')
+        .find(|s| !s.is_empty() && !s.starts_with('{'))
+        .unwrap_or("root");
+    let seg: String = first_seg
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("learned_{dom}_{seg}")
 }
 
 #[cfg(test)]
