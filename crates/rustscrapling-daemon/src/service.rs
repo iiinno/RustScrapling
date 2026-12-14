@@ -12,13 +12,33 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, RwLock as SyncRwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex, OnceCell};
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use url::Url;
+
+const MAX_POOLED_CONNS: usize = 8;
+const IO_BUF_SIZE: usize = 8 * 1024;
+const MAX_RETAINED_BUF: usize = 256 * 1024;
+
+#[inline]
+fn lock_sync<T>(m: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[inline]
+fn read_sync<T>(rw: &SyncRwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[inline]
+fn write_sync<T>(rw: &SyncRwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    rw.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Cap on a request a client sends to the daemon.
 const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
@@ -123,14 +143,14 @@ type Inflight = OnceCell<Result<FetchResult, DaemonError>>;
 struct Shared {
     backend: Arc<dyn FetchBackend>,
     tools: Option<Arc<dyn ToolHost>>,
-    browser_idle_stats: std::sync::Mutex<Option<IdleStatsFn>>,
+    browser_idle_stats: SyncMutex<Option<IdleStatsFn>>,
     config: DaemonConfig,
     persistence: Persistence,
-    inflight: Mutex<HashMap<String, Arc<Inflight>>>,
-    hosts: Mutex<HashMap<String, Arc<Mutex<Instant>>>>,
-    cache: Mutex<HashMap<String, Cached>>,
-    learning: Mutex<HashMap<String, Learned>>,
-    network: Mutex<VecDeque<NetworkRecord>>,
+    inflight: SyncMutex<HashMap<String, Arc<Inflight>>>,
+    hosts: SyncRwLock<HashMap<String, Arc<Mutex<Instant>>>>,
+    cache: SyncRwLock<HashMap<String, Cached>>,
+    learning: SyncRwLock<HashMap<String, Learned>>,
+    network: SyncMutex<VecDeque<NetworkRecord>>,
     requests: AtomicU64,
     upstream: AtomicU64,
     coalesced: AtomicU64,
@@ -152,12 +172,12 @@ impl Shared {
         Self {
             backend,
             tools: None,
-            browser_idle_stats: std::sync::Mutex::new(None),
+            browser_idle_stats: SyncMutex::new(None),
             config,
             persistence,
-            inflight: Mutex::new(HashMap::new()),
-            hosts: Mutex::new(HashMap::new()),
-            cache: Mutex::new(
+            inflight: SyncMutex::new(HashMap::new()),
+            hosts: SyncRwLock::new(HashMap::new()),
+            cache: SyncRwLock::new(
                 restored
                     .cache
                     .into_iter()
@@ -167,7 +187,7 @@ impl Shared {
                     })
                     .collect(),
             ),
-            learning: Mutex::new(
+            learning: SyncRwLock::new(
                 restored
                     .learning
                     .into_iter()
@@ -186,7 +206,7 @@ impl Shared {
                     })
                     .collect(),
             ),
-            network: Mutex::new(VecDeque::new()),
+            network: SyncMutex::new(VecDeque::new()),
             requests: AtomicU64::new(0),
             upstream: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
@@ -233,7 +253,7 @@ impl Shared {
             return self.fetch_once(request, &key, &url).await;
         }
         let cell = {
-            let mut flights = self.inflight.lock().await;
+            let mut flights = lock_sync(&self.inflight);
             if let Some(cell) = flights.get(&key) {
                 self.coalesced.fetch_add(1, Ordering::Relaxed);
                 cell.clone()
@@ -247,7 +267,7 @@ impl Shared {
             .get_or_init(|| async { self.fetch_once(request, &key, &url).await })
             .await
             .clone();
-        let mut flights = self.inflight.lock().await;
+        let mut flights = lock_sync(&self.inflight);
         if flights
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &cell))
@@ -264,38 +284,66 @@ impl Shared {
         url: &Url,
     ) -> Result<FetchResult, DaemonError> {
         let persistable = safe_request(&request);
-        let host = url
-            .host_str()
-            .expect("validated in fetch")
-            .to_ascii_lowercase();
+        let raw_host = url.host_str().expect("validated in fetch");
+        let host = if raw_host.bytes().any(|b| b.is_ascii_uppercase()) {
+            raw_host.to_ascii_lowercase()
+        } else {
+            raw_host.to_owned()
+        };
         let original_tier = request.tier;
         // One deadline covers the learned-route attempt and its retry through
         // `auto`. Work that outlives the caller's budget only holds the
         // browser the next request is waiting for.
-        let deadline = Instant::now() + self.config.request_timeout;
+        let now = Instant::now();
+        let deadline = now + self.config.request_timeout;
         if original_tier == FetchTier::Auto {
-            let mut learned = self.learning.lock().await;
-            learned.retain(|_, record| record.expires > Instant::now());
-            if let Some(record) = learned.get_mut(&host) {
-                let due = record.tier != FetchTier::Http
-                    && record
-                        .probed
-                        .is_none_or(|at| at.elapsed() >= REPROBE_INTERVAL);
-                // Re-probe due routes from HTTP with speculative browser hedge (#42, #93).
-                request.tier = if due {
-                    record.probed = Some(Instant::now());
-                    FetchTier::Http
-                } else {
-                    record.tier
-                };
-                request.learned_route = true;
-                request.hedge_browser = due;
+            let mut needs_write = false;
+            {
+                let learned = read_sync(&self.learning);
+                if let Some(record) = learned.get(&host) {
+                    if record.expires <= now {
+                        needs_write = true;
+                    } else {
+                        let due = record.tier != FetchTier::Http
+                            && record
+                                .probed
+                                .is_none_or(|at| at.elapsed() >= REPROBE_INTERVAL);
+                        if due {
+                            needs_write = true;
+                        } else {
+                            request.tier = record.tier;
+                            request.learned_route = true;
+                            request.hedge_browser = false;
+                        }
+                    }
+                }
+            }
+            if needs_write {
+                let mut learned = write_sync(&self.learning);
+                let now_w = Instant::now();
+                if let Some(record) = learned.get_mut(&host) {
+                    if record.expires <= now_w {
+                        learned.remove(&host);
+                    } else {
+                        let due = record.tier != FetchTier::Http
+                            && record
+                                .probed
+                                .is_none_or(|at| at.elapsed() >= REPROBE_INTERVAL);
+                        // Re-probe due routes from HTTP with speculative browser hedge (#42, #93).
+                        request.tier = if due {
+                            record.probed = Some(now_w);
+                            FetchTier::Http
+                        } else {
+                            record.tier
+                        };
+                        request.learned_route = true;
+                        request.hedge_browser = due;
+                    }
+                }
             }
         }
         let cached = if request.method == "GET" {
-            self.cache
-                .lock()
-                .await
+            read_sync(&self.cache)
                 .get(key)
                 .filter(|e| e.created.elapsed() < self.config.learning_ttl)
                 .cloned()
@@ -326,16 +374,21 @@ impl Shared {
                 }
             }
         }
-        let limiter = {
-            let mut map = self.hosts.lock().await;
+        let existing_limiter = read_sync(&self.hosts).get(&host).cloned();
+        let limiter = if let Some(existing) = existing_limiter {
+            existing
+        } else {
+            let mut map = write_sync(&self.hosts);
             map.entry(host.clone())
                 .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
                 .clone()
         };
         {
             let mut next = limiter.lock().await;
-            sleep_until(*next).await;
-            *next = Instant::now() + self.config.site_interval;
+            if !self.config.site_interval.is_zero() {
+                sleep_until(*next).await;
+                *next = Instant::now() + self.config.site_interval;
+            }
         }
         self.upstream.fetch_add(1, Ordering::Relaxed);
         let mut result = timeout_at(deadline, self.backend.fetch(request.clone()))
@@ -356,7 +409,7 @@ impl Shared {
                 .map_err(|_| DaemonError::new("timeout", "fallback fetch exceeded deadline"))?;
         }
         let result = result?;
-        self.record_network(&request, &result).await;
+        self.record_network(&request, url, &result);
         if result.status == 304 {
             if let Some(cache) = cached {
                 // Keep fresh validators if the server provided replacements.
@@ -386,37 +439,46 @@ impl Shared {
             ));
         }
         if learnable(&result) {
-            let mut learning = self.learning.lock().await;
-            let prev = learning.get(&host);
-            // The route's own successes do not postpone its next probe.
-            let probed = prev
-                .and_then(|record| record.probed)
-                .or_else(|| Some(Instant::now()));
-            // Keep the Cloudflare-Chrome flag across HTTP clearance replays
-            // (D-049): clearances live only in memory, so after a restart this
-            // host still needs Chrome. A non-fallback browser success (Obscura)
-            // clears it.
-            let cloudflare_chrome = used_chrome_cloudflare(&result)
-                || (result.tier == FetchTier::Http
-                    && prev.is_some_and(|record| record.cloudflare_chrome));
-            learning.insert(
-                host.clone(),
-                Learned {
-                    tier: result.tier,
-                    cloudflare_chrome,
-                    expires: Instant::now() + self.config.learning_ttl,
-                    probed,
-                },
-            );
-            drop(learning);
-            self.persistence
-                .save_learning(
-                    host,
-                    result.tier,
-                    cloudflare_chrome,
-                    self.config.learning_ttl,
-                )
-                .await;
+            let now_learn = Instant::now();
+            let half_ttl = self.config.learning_ttl / 2;
+            let (cloudflare_chrome, should_persist) = {
+                let mut learning = write_sync(&self.learning);
+                let prev = learning.get(&host);
+                // The route's own successes do not postpone its next probe.
+                let probed = prev.and_then(|record| record.probed).or(Some(now_learn));
+                // Keep the Cloudflare-Chrome flag across HTTP clearance replays
+                // (D-049): clearances live only in memory, so after a restart this
+                // host still needs Chrome. A non-fallback browser success (Obscura)
+                // clears it.
+                let cloudflare_chrome = used_chrome_cloudflare(&result)
+                    || (result.tier == FetchTier::Http
+                        && prev.is_some_and(|record| record.cloudflare_chrome));
+                let already_fresh = prev.is_some_and(|record| {
+                    record.tier == result.tier
+                        && record.cloudflare_chrome == cloudflare_chrome
+                        && record.expires.saturating_duration_since(now_learn) > half_ttl
+                });
+                learning.insert(
+                    host.clone(),
+                    Learned {
+                        tier: result.tier,
+                        cloudflare_chrome,
+                        expires: now_learn + self.config.learning_ttl,
+                        probed,
+                    },
+                );
+                (cloudflare_chrome, !already_fresh)
+            };
+            if should_persist {
+                self.persistence
+                    .save_learning(
+                        host,
+                        result.tier,
+                        cloudflare_chrome,
+                        self.config.learning_ttl,
+                    )
+                    .await;
+            }
             if request.method == "GET" && cacheable(&result) {
                 self.store_cache(key, result.clone(), persistable).await;
             } else if request.method == "GET" {
@@ -431,25 +493,32 @@ impl Shared {
             self.evict_cache(key).await;
             return;
         }
-        let mut cache = self.cache.lock().await;
-        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(key) {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, value)| value.created)
-                .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
+        let now = Instant::now();
+        let half_ttl = self.config.learning_ttl / 2;
+        let already_fresh = {
+            let mut cache = write_sync(&self.cache);
+            let unchanged = cache.get(key).is_some_and(|existing| {
+                existing.response == response && existing.created.elapsed() < half_ttl
+            });
+            if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(key) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, value)| value.created)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
             }
-        }
-        cache.insert(
-            key.into(),
-            Cached {
-                response: response.clone(),
-                created: Instant::now(),
-            },
-        );
-        drop(cache);
-        if persistable {
+            cache.insert(
+                key.into(),
+                Cached {
+                    response: response.clone(),
+                    created: now,
+                },
+            );
+            unchanged
+        };
+        if persistable && !already_fresh {
             if safe_response(&response) {
                 self.persistence
                     .save_cache(key.to_owned(), response, self.config.learning_ttl)
@@ -461,14 +530,14 @@ impl Shared {
     }
 
     async fn evict_cache(&self, key: &str) {
-        self.cache.lock().await.remove(key);
-        self.persistence.evict_cache(key.to_owned()).await;
+        let existed = write_sync(&self.cache).remove(key).is_some();
+        if existed {
+            self.persistence.evict_cache(key.to_owned()).await;
+        }
     }
 
-    async fn record_network(&self, request: &FetchRequest, result: &FetchResult) {
-        let Ok(mut url) = Url::parse(&request.url) else {
-            return;
-        };
+    fn record_network(&self, request: &FetchRequest, parsed_url: &Url, result: &FetchResult) {
+        let mut url = parsed_url.clone();
         // Metadata is kept only in daemon memory. Never expose request headers,
         // query parameters, URL credentials or response bodies in search results.
         let _ = url.set_username("");
@@ -480,19 +549,19 @@ impl Shared {
             return;
         }
         let record = NetworkRecord {
-            url: url.to_string(),
+            url: String::from(url),
             method: request.method.clone(),
             status: result.status,
             tier: result.tier,
         };
-        let mut network = self.network.lock().await;
+        let mut network = lock_sync(&self.network);
         if network.len() == MAX_NETWORK_RECORDS {
             network.pop_front();
         }
         network.push_back(record);
     }
 
-    async fn network_search(
+    fn network_search(
         &self,
         url_contains: &str,
         limit: usize,
@@ -503,7 +572,7 @@ impl Shared {
                 "network search requires limit 1..100 and filter up to 1024 bytes",
             ));
         }
-        let records = self.network.lock().await;
+        let records = lock_sync(&self.network);
         Ok(records
             .iter()
             .rev()
@@ -553,7 +622,7 @@ impl Shared {
         result
     }
 
-    async fn status(&self, address: &str) -> Status {
+    fn status(&self, address: &str) -> Status {
         let (browsers_closed_idle, browser_idle_relaunches) = self.read_browser_idle_stats();
         Status {
             pid: std::process::id(),
@@ -561,8 +630,8 @@ impl Shared {
             requests: self.requests.load(Ordering::Relaxed),
             upstream_requests: self.upstream.load(Ordering::Relaxed),
             coalesced_requests: self.coalesced.load(Ordering::Relaxed),
-            cache_entries: self.cache.lock().await.len(),
-            learned_sites: self.active_learned_sites().await,
+            cache_entries: read_sync(&self.cache).len(),
+            learned_sites: self.active_learned_sites(),
             public_only: self.config.public_only,
             limitbreak: self.config.limitbreak.clone(),
             browsers_closed_idle,
@@ -744,17 +813,46 @@ pub fn sweep_stale_profiles() {
 }
 
 #[cfg(not(feature = "fetch-integration"))]
-fn challenge(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
-    text.contains("cf-chl-")
-        || text.contains("/cdn-cgi/challenge-platform/")
-        || (text.contains("<title>just a moment") && text.contains("cloudflare"))
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first_lo = first.to_ascii_lowercase();
+    let first_hi = first.to_ascii_uppercase();
+    let limit = haystack.len() - needle.len();
+    for i in 0..=limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+    }
+    false
 }
 
-#[derive(Serialize, Deserialize)]
+#[cfg(not(feature = "fetch-integration"))]
+fn challenge(body: &[u8]) -> bool {
+    let prefix = &body[..body.len().min(16 * 1024)];
+    contains_ascii_ignore_case(prefix, b"cf-chl-")
+        || contains_ascii_ignore_case(prefix, b"/cdn-cgi/challenge-platform/")
+        || (contains_ascii_ignore_case(prefix, b"<title>just a moment")
+            && contains_ascii_ignore_case(prefix, b"cloudflare"))
+}
+
+#[derive(Deserialize)]
 struct WireRequest {
     token: String,
     request: DaemonRequest,
+}
+
+#[derive(Serialize)]
+struct WireRequestRef<'a> {
+    token: &'a str,
+    request: &'a DaemonRequest,
 }
 
 pub struct DaemonServer {
@@ -952,6 +1050,7 @@ async fn serve(
             incoming = listener.accept() => {
                 if let Ok((socket, peer)) = incoming {
                     if !peer.ip().is_loopback() { continue; }
+                    let _ = socket.set_nodelay(true);
                     let state = state.clone();
                     let shared = shared.clone();
                     let shutdown = shutdown.clone();
@@ -972,60 +1071,96 @@ async fn handle(
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
 ) -> Result<(), DaemonError> {
-    let data = timeout(
-        shared.config.request_timeout,
-        read_frame(&mut socket, MAX_REQUEST_FRAME),
-    )
-    .await
-    .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??;
-    let mut stop_after_reply = false;
-    let response = match serde_json::from_slice::<WireRequest>(&data) {
-        Ok(wire) if constant_time_eq(wire.token.as_bytes(), state.token.as_bytes()) => match wire
-            .request
-        {
-            DaemonRequest::Status => DaemonResponse::Status(shared.status(&state.address).await),
-            DaemonRequest::Stop => {
-                // Sessions still open here are dropped when the process exits,
-                // after the runtime is gone, so their throwaway Chrome profiles
-                // never reach BrowserClient::shutdown. Remove this process's
-                // profiles before replying, while the paths are still valid.
-                sweep_own_profiles();
-                stop_after_reply = true;
-                DaemonResponse::Stopping
-            }
-            DaemonRequest::Fetch { request } => match shared.fetch(request).await {
-                Ok(reply) => DaemonResponse::Fetch(reply),
-                Err(err) => DaemonResponse::Error(err),
-            },
-            DaemonRequest::NetworkSearch {
-                url_contains,
-                limit,
-            } => match shared.network_search(&url_contains, limit).await {
-                Ok(records) => DaemonResponse::NetworkSearch(records),
-                Err(err) => DaemonResponse::Error(err),
-            },
-            DaemonRequest::Tool { name, arguments } => match shared.tool(&name, arguments).await {
-                Ok(result) => DaemonResponse::Tool(result),
-                Err(err) => DaemonResponse::Error(err),
-            },
-            DaemonRequest::AuthRelease { session } => DaemonResponse::AuthReleased {
-                session,
-                released: true,
-            },
-        },
-        Ok(_) => DaemonResponse::Error(DaemonError::new("unauthorized", "invalid local token")),
-        Err(_) => DaemonResponse::Error(DaemonError::new("parse", "invalid IPC request")),
-    };
-    let result = match write_frame(&mut socket, &response, MAX_REPLY_FRAME).await {
-        Err(err) if err.kind == "size" => {
-            write_frame(&mut socket, &DaemonResponse::Error(err), MAX_REPLY_FRAME).await
+    let mut reader = FrameReader::new();
+    let mut frame_buf = Vec::with_capacity(512);
+    let mut write_buf = Vec::with_capacity(1024);
+
+    loop {
+        let has_frame = timeout(
+            shared.config.request_timeout,
+            reader.read_frame(&mut socket, &mut frame_buf, MAX_REQUEST_FRAME),
+        )
+        .await
+        .map_err(|_| DaemonError::new("timeout", "IPC request timed out"))??;
+        if !has_frame {
+            return Ok(());
         }
-        result => result,
-    };
-    if stop_after_reply && result.is_ok() {
-        let _ = shutdown.send(true);
+        let mut stop_after_reply = false;
+        let mut close_after_reply = false;
+        let response = match serde_json::from_slice::<WireRequest>(&frame_buf) {
+            Ok(wire) if constant_time_eq(wire.token.as_bytes(), state.token.as_bytes()) => {
+                match wire.request {
+                    DaemonRequest::Status => DaemonResponse::Status(shared.status(&state.address)),
+                    DaemonRequest::Stop => {
+                        // Sessions still open here are dropped when the process exits,
+                        // after the runtime is gone, so their throwaway Chrome profiles
+                        // never reach BrowserClient::shutdown. Remove this process's
+                        // profiles before replying, while the paths are still valid.
+                        sweep_own_profiles();
+                        stop_after_reply = true;
+                        close_after_reply = true;
+                        DaemonResponse::Stopping
+                    }
+                    DaemonRequest::Fetch { request } => match shared.fetch(request).await {
+                        Ok(reply) => DaemonResponse::Fetch(reply),
+                        Err(err) => DaemonResponse::Error(err),
+                    },
+                    DaemonRequest::NetworkSearch {
+                        url_contains,
+                        limit,
+                    } => match shared.network_search(&url_contains, limit) {
+                        Ok(records) => DaemonResponse::NetworkSearch(records),
+                        Err(err) => DaemonResponse::Error(err),
+                    },
+                    DaemonRequest::Tool { name, arguments } => {
+                        match shared.tool(&name, arguments).await {
+                            Ok(result) => DaemonResponse::Tool(result),
+                            Err(err) => DaemonResponse::Error(err),
+                        }
+                    }
+                    DaemonRequest::AuthRelease { session } => DaemonResponse::AuthReleased {
+                        session,
+                        released: true,
+                    },
+                }
+            }
+            Ok(_) => {
+                close_after_reply = true;
+                DaemonResponse::Error(DaemonError::new("unauthorized", "invalid local token"))
+            }
+            Err(_) => {
+                close_after_reply = true;
+                DaemonResponse::Error(DaemonError::new("parse", "invalid IPC request"))
+            }
+        };
+        let result =
+            match write_frame_into(&mut socket, &response, &mut write_buf, MAX_REPLY_FRAME).await {
+                Err(err) if err.kind == "size" => {
+                    close_after_reply = true;
+                    write_frame_into(
+                        &mut socket,
+                        &DaemonResponse::Error(err),
+                        &mut write_buf,
+                        MAX_REPLY_FRAME,
+                    )
+                    .await
+                }
+                result => result,
+            };
+        if stop_after_reply && result.is_ok() {
+            let _ = shutdown.send(true);
+        }
+        result?;
+        if close_after_reply {
+            return Ok(());
+        }
+        if frame_buf.capacity() > MAX_RETAINED_BUF {
+            frame_buf = Vec::with_capacity(512);
+        }
+        if write_buf.capacity() > MAX_RETAINED_BUF {
+            write_buf = Vec::with_capacity(1024);
+        }
     }
-    result
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1149,8 +1284,17 @@ fn restrict_directory(path: &Path) -> Result<(), DaemonError> {
     Ok(())
 }
 
+struct PooledConn {
+    stream: TcpStream,
+    reader: FrameReader,
+    frame_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
 pub struct DaemonClient {
     state: StateFile,
+    addr: std::net::SocketAddr,
+    pool: SyncMutex<Vec<PooledConn>>,
 }
 
 impl DaemonClient {
@@ -1188,7 +1332,11 @@ impl DaemonClient {
                 "refusing non-loopback daemon address",
             ));
         }
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            addr,
+            pool: SyncMutex::new(Vec::new()),
+        })
     }
 
     /// `None` when there is no active daemon; callers may fall back to direct
@@ -1206,30 +1354,79 @@ impl DaemonClient {
         }
     }
 
-    async fn call(&self, request: DaemonRequest) -> Result<DaemonResponse, DaemonError> {
-        let mut socket = timeout(
-            Duration::from_secs(3),
-            TcpStream::connect(&self.state.address),
-        )
-        .await
-        .map_err(|_| DaemonError::new("timeout", "daemon connection timeout"))?
-        .map_err(io_err)?;
-        write_frame(
-            &mut socket,
-            &WireRequest {
-                token: self.state.token.clone(),
+    async fn connect_fresh(&self) -> Result<PooledConn, DaemonError> {
+        let stream = timeout(Duration::from_secs(3), TcpStream::connect(self.addr))
+            .await
+            .map_err(|_| DaemonError::new("timeout", "daemon connection timeout"))?
+            .map_err(io_err)?;
+        let _ = stream.set_nodelay(true);
+        Ok(PooledConn {
+            stream,
+            reader: FrameReader::new(),
+            frame_buf: Vec::with_capacity(1024),
+            write_buf: Vec::with_capacity(512),
+        })
+    }
+
+    async fn exchange(
+        &self,
+        conn: &mut PooledConn,
+        request: &DaemonRequest,
+    ) -> Result<DaemonResponse, DaemonError> {
+        write_frame_into(
+            &mut conn.stream,
+            &WireRequestRef {
+                token: &self.state.token,
                 request,
             },
+            &mut conn.write_buf,
             MAX_REQUEST_FRAME,
         )
         .await?;
-        let response = timeout(
+        let got = timeout(
             Duration::from_secs(70),
-            read_frame(&mut socket, MAX_REPLY_FRAME),
+            conn.reader
+                .read_frame(&mut conn.stream, &mut conn.frame_buf, MAX_REPLY_FRAME),
         )
         .await
         .map_err(|_| DaemonError::new("timeout", "daemon reply timeout"))??;
-        let response: DaemonResponse = serde_json::from_slice(&response).map_err(io_err)?;
+        if !got {
+            return Err(DaemonError::new("protocol", "unexpected end of IPC stream"));
+        }
+        serde_json::from_slice(&conn.frame_buf).map_err(io_err)
+    }
+
+    async fn call(&self, request: DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+        let is_stop = matches!(request, DaemonRequest::Stop);
+        let pooled = lock_sync(&self.pool).pop();
+        let (mut conn, response) = if let Some(mut conn) = pooled {
+            match self.exchange(&mut conn, &request).await {
+                Ok(resp) => (conn, resp),
+                Err(err) if err.kind == "io" || err.kind == "protocol" => {
+                    // Warm connection may have been closed while idle; retry once on a fresh socket.
+                    let mut fresh = self.connect_fresh().await?;
+                    let resp = self.exchange(&mut fresh, &request).await?;
+                    (fresh, resp)
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut fresh = self.connect_fresh().await?;
+            let resp = self.exchange(&mut fresh, &request).await?;
+            (fresh, resp)
+        };
+        if !is_stop && !matches!(response, DaemonResponse::Error(_)) {
+            if conn.frame_buf.capacity() > MAX_RETAINED_BUF {
+                conn.frame_buf = Vec::with_capacity(1024);
+            }
+            if conn.write_buf.capacity() > MAX_RETAINED_BUF {
+                conn.write_buf = Vec::with_capacity(512);
+            }
+            let mut pool = lock_sync(&self.pool);
+            if pool.len() < MAX_POOLED_CONNS {
+                pool.push(conn);
+            }
+        }
         if let DaemonResponse::Error(err) = response {
             return Err(err);
         }
@@ -1318,39 +1515,73 @@ impl DaemonClient {
     }
 }
 
-async fn read_frame(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, DaemonError> {
-    let mut data = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let n = stream.read(&mut buffer).await.map_err(io_err)?;
-        if n == 0 {
-            return Err(DaemonError::new("protocol", "unexpected end of IPC stream"));
+/// Reusable buffered line-frame reader avoiding per-request 64 KiB heap allocations.
+struct FrameReader {
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl FrameReader {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; IO_BUF_SIZE],
+            pos: 0,
+            filled: 0,
         }
-        if let Some(pos) = buffer[..n].iter().position(|&byte| byte == b'\n') {
-            if data.len() + pos > max {
-                return Err(frame_too_large(max));
+    }
+
+    /// Reads the next `\n`-delimited frame into `out`.
+    /// Returns `Ok(false)` on clean EOF at a frame boundary.
+    async fn read_frame(
+        &mut self,
+        stream: &mut TcpStream,
+        out: &mut Vec<u8>,
+        max: usize,
+    ) -> Result<bool, DaemonError> {
+        out.clear();
+        loop {
+            if self.pos < self.filled {
+                let avail = &self.buf[self.pos..self.filled];
+                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                    if out.len() + nl > max {
+                        return Err(frame_too_large(max));
+                    }
+                    out.extend_from_slice(&avail[..nl]);
+                    self.pos += nl + 1;
+                    return Ok(true);
+                }
+                if out.len() + avail.len() > max {
+                    return Err(frame_too_large(max));
+                }
+                out.extend_from_slice(avail);
+                self.pos = self.filled;
             }
-            data.extend_from_slice(&buffer[..pos]);
-            return Ok(data);
+            self.pos = 0;
+            self.filled = stream.read(&mut self.buf).await.map_err(io_err)?;
+            if self.filled == 0 {
+                if out.is_empty() {
+                    return Ok(false);
+                }
+                return Err(DaemonError::new("protocol", "unexpected end of IPC stream"));
+            }
         }
-        if data.len() + n > max {
-            return Err(frame_too_large(max));
-        }
-        data.extend_from_slice(&buffer[..n]);
     }
 }
 
-async fn write_frame<T: Serialize>(
+async fn write_frame_into<T: Serialize>(
     stream: &mut TcpStream,
     object: &T,
+    buf: &mut Vec<u8>,
     max: usize,
 ) -> Result<(), DaemonError> {
-    let data = serde_json::to_vec(object).map_err(io_err)?;
-    if data.len() > max {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, object).map_err(io_err)?;
+    if buf.len() > max {
         return Err(frame_too_large(max));
     }
-    stream.write_all(&data).await.map_err(io_err)?;
-    stream.write_all(b"\n").await.map_err(io_err)
+    buf.push(b'\n');
+    stream.write_all(buf).await.map_err(io_err)
 }
 
 fn frame_too_large(max: usize) -> DaemonError {
@@ -1413,12 +1644,11 @@ mod stale_state_tests {
 }
 
 impl Shared {
-    async fn active_learned_sites(&self) -> usize {
-        self.learning
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, r)| r.expires > Instant::now())
+    fn active_learned_sites(&self) -> usize {
+        let now = Instant::now();
+        read_sync(&self.learning)
+            .values()
+            .filter(|r| r.expires > now)
             .count()
     }
 

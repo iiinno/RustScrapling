@@ -629,12 +629,22 @@ impl SpiderRequest {
     /// when `include_headers` is set. `meta` is not part of the identity, just
     /// like upstream, where it is not a session kwarg.
     pub fn update_fingerprint(&self, options: FingerprintOptions) -> String {
-        let merged = self.merged_url();
-        let url = canonical_url(
-            merged.as_deref().unwrap_or(&self.url),
-            options.keep_fragments,
-        )
-        .unwrap_or_else(|| self.url.clone());
+        blake3::Hash::from_bytes(self.fingerprint_bytes(options))
+            .to_hex()
+            .to_string()
+    }
+
+    /// Compact 32-byte Blake3 request fingerprint avoiding hex `String` and
+    /// redundant URL allocations on the scheduler hot path.
+    pub(crate) fn fingerprint_bytes(&self, options: FingerprintOptions) -> [u8; 32] {
+        let merged = if self.params.is_empty() {
+            None
+        } else {
+            self.merged_url()
+        };
+        let raw_url = merged.as_deref().unwrap_or(&self.url);
+        let canonical = links::canonical_url_cow(raw_url, options.keep_fragments);
+        let url_str = canonical.as_deref().unwrap_or(&self.url);
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"rustscrapling-spider-fingerprint-v1\0");
         let mut field = |value: &[u8]| {
@@ -647,49 +657,61 @@ impl SpiderRequest {
         // crawler normalizes it when the request is validated, so no extra
         // normalization happens here.
         field(self.method.as_bytes());
-        field(url.as_bytes());
+        field(url_str.as_bytes());
         if options.include_kwargs {
-            // Upstream `include_kwargs`: every session kwarg except `data` and
-            // `json` (both already folded into the body), with keys lowercased
-            // and values in a stable JSON representation, sorted by key.
-            let mut kwargs: Vec<(String, String)> = Vec::new();
-            for (name, value) in &self.session_kwargs {
-                let name = name.to_ascii_lowercase();
-                if name == "data" || name == "json" {
-                    continue;
+            if self.session_kwargs.is_empty()
+                && self.cookies.is_empty()
+                && self.params.is_empty()
+                && self.headers.is_empty()
+            {
+                field(&0u64.to_le_bytes());
+            } else {
+                // Upstream `include_kwargs`: every session kwarg except `data` and
+                // `json` (both already folded into the body), with keys lowercased
+                // and values in a stable JSON representation, sorted by key.
+                let mut kwargs: Vec<(String, String)> = Vec::new();
+                for (name, value) in &self.session_kwargs {
+                    let name = name.to_ascii_lowercase();
+                    if name == "data" || name == "json" {
+                        continue;
+                    }
+                    kwargs.push((name, stable_value_repr(value)));
                 }
-                kwargs.push((name, stable_value_repr(value)));
-            }
-            if !self.cookies.is_empty() {
-                kwargs.push(("cookies".into(), stable_map_repr(&self.cookies)));
-            }
-            if !self.params.is_empty() {
-                kwargs.push(("params".into(), stable_map_repr(&self.params)));
-            }
-            if !self.headers.is_empty() {
-                kwargs.push(("headers".into(), stable_map_repr(&self.headers)));
-            }
-            kwargs.sort();
-            field(&(kwargs.len() as u64).to_le_bytes());
-            for (name, value) in &kwargs {
-                field(name.as_bytes());
-                field(value.as_bytes());
+                if !self.cookies.is_empty() {
+                    kwargs.push(("cookies".into(), stable_map_repr(&self.cookies)));
+                }
+                if !self.params.is_empty() {
+                    kwargs.push(("params".into(), stable_map_repr(&self.params)));
+                }
+                if !self.headers.is_empty() {
+                    kwargs.push(("headers".into(), stable_map_repr(&self.headers)));
+                }
+                kwargs.sort();
+                field(&(kwargs.len() as u64).to_le_bytes());
+                for (name, value) in &kwargs {
+                    field(name.as_bytes());
+                    field(value.as_bytes());
+                }
             }
         }
         if options.include_headers {
-            let mut headers: Vec<(String, &str)> = self
-                .headers
-                .iter()
-                .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
-                .collect();
-            headers.sort_unstable();
-            field(&(headers.len() as u64).to_le_bytes());
-            for (name, value) in &headers {
-                field(name.as_bytes());
-                field(value.as_bytes());
+            if self.headers.is_empty() {
+                field(&0u64.to_le_bytes());
+            } else {
+                let mut headers: Vec<(String, &str)> = self
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+                    .collect();
+                headers.sort_unstable();
+                field(&(headers.len() as u64).to_le_bytes());
+                for (name, value) in &headers {
+                    field(name.as_bytes());
+                    field(value.as_bytes());
+                }
             }
         }
-        hasher.finalize().to_hex().to_string()
+        *hasher.finalize().as_bytes()
     }
 
     /// Parser callback to run for the response.
@@ -2078,12 +2100,16 @@ fn eligible_link(
     if !host_allowed(spec, &parsed) {
         return false;
     }
-    let fingerprint = scheduler.fingerprint(&SpiderRequest::new(candidate));
+    let req = SpiderRequest::new(candidate);
+    let digest = req.fingerprint_bytes(scheduler.config().fingerprint);
+    if scheduler.has_seen_bytes(&digest) {
+        return false;
+    }
+    let fingerprint = blake3::Hash::from_bytes(digest).to_hex().to_string();
     let legacy = legacy_checkpoint_hash(candidate);
     !visited.contains(&fingerprint)
         && !legacy_visited.contains(&fingerprint)
         && !legacy_visited.contains(&legacy)
-        && !scheduler.has_seen(&fingerprint)
 }
 
 fn state_path(spec: &CrawlSpec) -> Option<PathBuf> {
