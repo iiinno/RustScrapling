@@ -468,12 +468,47 @@ pub(crate) enum PluginAction {
 
 #[derive(Subcommand)]
 pub(crate) enum SkillsAction {
-    /// Print the version-matched SKILL.md for AI coding agents.
+    /// List all binary-bundled skills with sizes, versions, and SHA-256 hashes.
+    List {
+        /// Emit machine-readable JSON metadata.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a version-matched bundled SKILL.md (defaults to `core`).
     #[command(alias = "print")]
     Get {
+        /// Optional bundled skill name (`core`, `research`, `memory`, `sources`).
+        name: Option<String>,
         /// Emit a minimal low-token version suited for agent system prompts.
         #[arg(long)]
         compact: bool,
+    },
+    /// Export bundled SKILL.md files to a local directory without overwriting modified files.
+    Install {
+        /// Target directory (defaults to ~/.config/rscr/skills).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Install only a single named skill instead of all bundled skills.
+        #[arg(long)]
+        name: Option<String>,
+        /// Overwrite locally modified skill files.
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON status per skill.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare installed local skill files against the binary-bundled versions.
+    Diff {
+        /// Target directory (defaults to ~/.config/rscr/skills).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Diff only a single named skill instead of all bundled skills.
+        #[arg(long)]
+        name: Option<String>,
+        /// Emit machine-readable JSON diff summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 

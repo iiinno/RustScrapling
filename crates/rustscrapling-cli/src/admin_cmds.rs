@@ -4,19 +4,14 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::ai_ergonomics;
 use crate::cli_args::{LearningAction, PluginAction, SkillsAction};
 use crate::network;
 use crate::policy;
 use crate::research;
+use crate::skills_bundle;
 
 pub(crate) fn run_skills(action: SkillsAction) -> Result<(), String> {
-    match action {
-        SkillsAction::Get { compact } => {
-            println!("{}", ai_ergonomics::render_skill_md(compact));
-            Ok(())
-        }
-    }
+    skills_bundle::run(action)
 }
 
 pub(crate) fn run_scrape(

@@ -285,88 +285,11 @@ pub fn maybe_print_help_json(raw: &[OsString], root: &clap::Command) -> bool {
     }
 }
 
-/// Render the bundled `SKILL.md` guide (full or `--compact` low-token form).
+/// Render the bundled default `SKILL.md` guide (full or `--compact` low-token form).
+#[allow(dead_code)]
 pub fn render_skill_md(compact: bool) -> String {
-    let ver = env!("CARGO_PKG_VERSION");
-    if compact {
-        return format!(
-            "# RustScrapling (`rscr`) v{ver} — Research-First Web & X CLI\n\
-1. Web research: `rscr research \"<q>\" --max-urls 6 --md` (uses `$RUSTXNG_ENDPOINT`; fetches & ranks cited Markdown).\n\
-2. X research (no login, auto-uses `$RUSTXNG_ENDPOINT`):\n\
-   - Bulk (20-50 posts): `rscr x search \"<q>\" --broad --posts-only --limit 25 --sort likes --md` (`--from @u`, `--since/--until YYYY-MM-DD`, `--lang ja`, `--exclude w`, `--min-likes N`).\n\
-   - Profile/thread/trends: `rscr x profile <handle> --md`; `rscr x read <url> --unroll --md`; `rscr x comments <url> --md`; `rscr x trends --md`.\n\
-3. Batch drill-down: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<terms>\" --md --max-chars 1500`.\n\
-4. Long docs: `rscr auto <URL> --query \"<terms>\" --md` or `--outline --md` -> `--section s1,s2 --md`.\n\
-5. Discipline: ALWAYS use `--md` & `--max-chars N` (`-o FILE`); NEVER pipe `| head`/`tail`/`grep`/`jq` or Python to merge/trim; never re-fetch a URL. Schema: `rscr <cmd> --help-json`."
-        );
-    }
-
-    format!(
-        "---\n\
-name: rustscrapling\n\
-version: {ver}\n\
-aliases: [rscr]\n\
-description: Research-first Rust web acquisition, provenance extraction, adaptive relocation, and AI research CLI.\n\
----\n\
-\n\
-# RustScrapling CLI (v{ver})\n\
-\n\
-Both `rustscrapling` and the short alias `rscr` behave identically.\n\
-\n\
-## Research-First AI Workflow\n\
-1. **Topic research (preferred)**: `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --md` — searches, fetches in parallel, deduplicates, ranks relevant passages, and prints cited Markdown plus additional un-fetched hits in one command (also reads `$RUSTXNG_ENDPOINT`). Run 2-3 focused queries instead of manually fetching and parsing search JSON.\n\
-2. **Batch drill-down**: `printf '%s\\n' U1 U2 | rscr auto --stdin --query \"<2-4 terms>\" --md --max-chars 1500` — fetch and filter multiple URLs in one turn instead of single-URL loops or `| grep` re-fetches.\n\
-3. **Structured navigation**: `rscr auto <URL> --query \"<2-4 terms>\" --md` for focused passages, or `--outline --md` followed by `--section <slug1,slug2> --md` for long docs/RFCs.\n\
-4. **Search JSON & link discovery**: `rscr auto <SEARCH_URL> --md --max-chars 2000` auto-formats RustXNG/SearXNG JSON as numbered Markdown links; `--fields url,markdown,links --max-chars 3000` returns content + links in one fetch.\n\
-\n\
-## Core Acquisition & Shorthands\n\
-- `rscr <URL> --md` (shorthand for `rustscrapling auto <URL> --format md`)\n\
-- `rscr auto <URL> -o page.json --max-chars 4000` (save full JSON, print compact receipt)\n\
-- `rscr get <URL> --format md|json` (HTTP only, fastest)\n\
-- `rscr fetch <URL> --md` (headless browser: Obscura by default, Chrome for WAF challenges)\n\
-- `rscr scrape <URL>` (Firecrawl v1 `/scrape`-compatible JSON)\n\
-- `rscr md <HTML_FILE|URL> --md` (strips invisible prompt-injection text automatically)\n\
-\n\
-## X (Twitter) Login-Free Research\n\
-- `rscr x search \"<query>\" --broad --posts-only --limit 30 --sort likes --md` (5-leg parallel RustXNG fan-out, 30-min disk hydration cache, skips dead public Nitter mirrors when `$RUSTXNG_ENDPOINT` is set; auto-enables `--broad` when `--limit > 10`)\n\
-- Filters: `--from @handle`, `--since YYYY-MM-DD`, `--until YYYY-MM-DD`, `--lang <code>`, `--exclude <word>`, `--min-likes <N>`, `--sort relevance|recent|likes|views`\n\
-- `rscr x profile <handle> --md` (FxEmbed profile metadata + hydrated local search timeline)\n\
-- `rscr x read <url|id> --unroll --md` (fast single-call `/2/thread` unroll with cycle-safe parent-walk fallback; 4-tier fallback including `vxtwitter`)\n\
-- `rscr x comments <url|id> --count 20 --md` (cursor-paginated conversation replies)\n\
-- `rscr x trends --limit 20 --md` (current X trending topics via FxEmbed v2)\n\
-\n\
-## Crawl, Provenance & Research\n\
-- `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --max-urls 6 --max-chars-per-url 1200 --md`\n\
-- `rscr research \"<query>\" --preset jp-news --provider-url <RUSTXNG_URL> --md` (Japanese news preset: `ja-JP`, `general,news`, primary-source preference, 25s timeout)\n\
-- `rscr research \"<query>\" --use-brain --md` (opt-in local brain: serve fresh cache offline, fetch missing/stale live)\n\
-- `rscr brain search \"<query>\" [--domain <d>] [--include-stale] --md|--json` (local BM25 search)\n\
-- `rscr brain stats` / `rscr brain purge --domain <d>|--topic <t>|--all` / `rscr brain index <file|url>`\n\
-- `rscr research \"<query>\" --expand --provider-url <RUSTXNG_URL> --max-urls 8 --md`\n\
-- `rscr verify \"<claim>\" --provider-url <RUSTXNG_URL> --md`\n\
-- `rscr research \"<query>\" --provider-url <RUSTXNG_URL> --warc <out.warc.gz>`\n\
-- `printf '%s\\n' U1 U2 ... | rscr dossier --stdin --max-tokens 4000 --md`\n\
-- `rscr crawl <spec.toml> -o pages.jsonl --warc <out.warc.gz>`\n\
-- `rscr replay <file.warc.gz> --format md|jsonl`\n\
-- `rscr ledger watch|sync|diff|log|verify ...` (Semantic Web-Git tracker with adaptive healing & SHA-256 provenance)\n\
-- `rscr official <edgar|egov|worldbank|edinet|estat> ... --md|--csv` (primary official filings, laws, stats)\n\
-\n\
-## Adaptive Selection & Calibration\n\
-- `rscr select <HTML> --css <SEL> --id <ID> --auto-save`\n\
-- `rscr relocate <HTML> --id <ID> --report --min-confidence 0.5 --audit-log audit.jsonl`\n\
-\n\
-## Auth, Sessions, Learning & Integration\n\
-- `rscr auth login|add|status|list|remove|logout`\n\
-- `rscr daemon start|stop|status` and `rscr session open|list|close`\n\
-- `rscr learning export|import|stats`\n\
-- `rscr vault add|set|list|status|remove|delete` (`--vault-profile` read-only) and `rscr plugin list|run`\n\
-- `rscr adapter learn --har <file.har>` and `rscr adapter list|show|check|run|remove` (HAR-to-API compiler with secret isolation & drift fallback)\n\
-- `rscr app learn|fetch|list|check|remove` (opt-in mobile app client adapters with vault secret isolation)\n\
-- `rscr mcp` (16 upstream-compatible tools over stdio or `--http`)\n\
-- `rscr <cmd> --help-json` (pretty-printed machine-readable schema, exit codes & error kinds)\n\
-- `rscr skills get --compact` (minimal low-token prompt version)\n\
-\n\
-## Structured Errors & Exit Codes\n\
-Errors emit `schema_version: 1` JSON on stderr with `retryable`, `suggested_action`, and optional secret-free `suggested_command`.\n\
-Exit codes: `0` ok, `1` other, `2` invalid arguments/request, `3` transient/retryable, `4` blocked/WAF, `5` auth/login required, `6` empty/insufficient render."
-    )
+    crate::skills_bundle::render_skill(None, compact)
+        .unwrap_or_default()
+        .trim_end_matches('\n')
+        .to_owned()
 }
