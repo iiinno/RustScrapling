@@ -857,3 +857,93 @@ fn network_brain_ledger_bench() {
     println!("net_soft404_500_ms:     {net_soft404_ms:.3}");
     println!("net_jsshell_50_ms:      {net_jsshell_ms:.3}");
 }
+
+#[test]
+fn network_bandit_planning_respects_tier_pins_and_graduation() {
+    use crate::brain::domain_ledger::{
+        BackendObservation, DomainLedger, FetchBackend, GraduationStage, OutcomeKind,
+    };
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+
+    let plain = Wrapper::parse_from(["test"]);
+    let pinned_chrome = Wrapper::parse_from(["test", "--chrome-path", "/usr/bin/chrome"]);
+    let pinned_obscura = Wrapper::parse_from(["test", "--obscura-path", "/usr/bin/obscura"]);
+
+    assert_eq!(
+        available_backends_for_options(FetchTier::Http, &plain.opts),
+        &[FetchBackend::Http]
+    );
+    assert_eq!(
+        available_backends_for_options(FetchTier::Browser, &pinned_chrome.opts),
+        &[FetchBackend::NativeChrome]
+    );
+    assert_eq!(
+        available_backends_for_options(FetchTier::Browser, &pinned_obscura.opts),
+        &[FetchBackend::Obscura]
+    );
+
+    let mut ledger = DomainLedger::default();
+    let t0 = 1_700_000_000u64;
+    let url = "https://target.example.com/page";
+
+    // Cold start selects Http fast path with zero prior history.
+    let cold = plan_backend_selection_with_ledger(&ledger, url, &plain.opts, FetchTier::Auto, t0);
+    assert_eq!(cold.primary, FetchBackend::Http);
+
+    // After Obscura baseline + faster NativeChrome successes, Auto promotes NativeChrome.
+    for i in 0..4 {
+        ledger.record_observation(
+            url,
+            BackendObservation {
+                backend: FetchBackend::Obscura,
+                outcome: OutcomeKind::EffectiveSuccess,
+                latency_ms: 1_800,
+                meaningful_chars: 4_000,
+                timestamp_secs: t0 + i,
+            },
+        );
+    }
+    for i in 0..4 {
+        ledger.record_observation(
+            url,
+            BackendObservation {
+                backend: FetchBackend::NativeChrome,
+                outcome: OutcomeKind::EffectiveSuccess,
+                latency_ms: 420,
+                meaningful_chars: 4_000,
+                timestamp_secs: t0 + 10 + i,
+            },
+        );
+    }
+    let graduated =
+        plan_backend_selection_with_ledger(&ledger, url, &plain.opts, FetchTier::Auto, t0 + 20);
+    assert_eq!(graduated.primary, FetchBackend::NativeChrome);
+    assert_eq!(
+        graduated.graduation.stage,
+        GraduationStage::GraduatedNative(FetchBackend::NativeChrome)
+    );
+
+    // Consecutive bot-wall regressions immediately demote to Obscura fallback.
+    for i in 0..2 {
+        ledger.record_observation(
+            url,
+            BackendObservation {
+                backend: FetchBackend::NativeChrome,
+                outcome: OutcomeKind::BotWallOrSoft404,
+                latency_ms: 350,
+                meaningful_chars: 0,
+                timestamp_secs: t0 + 30 + i,
+            },
+        );
+    }
+    let demoted =
+        plan_backend_selection_with_ledger(&ledger, url, &plain.opts, FetchTier::Auto, t0 + 50);
+    assert_eq!(demoted.primary, FetchBackend::Obscura);
+    assert!(demoted.graduation.demoted_to_obscura);
+}

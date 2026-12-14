@@ -5,6 +5,9 @@
 //! Zero runtime overhead when disabled: no directory or index files are created
 //! or read unless `--use-brain` is enabled or `rscr brain ...` is invoked.
 
+#[path = "domain_ledger.rs"]
+pub(crate) mod domain_ledger;
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -215,6 +218,7 @@ pub struct BrainMeta {
     pub max_docs: usize,
     pub max_bytes: u64,
     pub domain_ttls: BTreeMap<String, u64>,
+    pub domain_ledger: domain_ledger::DomainLedger,
 }
 
 impl Default for BrainMeta {
@@ -224,6 +228,7 @@ impl Default for BrainMeta {
             max_docs: DEFAULT_BRAIN_MAX_DOCS,
             max_bytes: DEFAULT_BRAIN_MAX_BYTES,
             domain_ttls: BTreeMap::new(),
+            domain_ledger: domain_ledger::DomainLedger::default(),
         }
     }
 }
@@ -235,13 +240,17 @@ impl BrainMeta {
             .iter()
             .map(|(k, v)| (k.clone(), json!(v)))
             .collect();
-        json!({
+        let mut obj = json!({
             "schema_version": 1,
             "default_ttl_secs": self.default_ttl_secs,
             "max_docs": self.max_docs,
             "max_bytes": self.max_bytes,
             "domain_ttls": Value::Object(domain_map),
-        })
+        });
+        if !self.domain_ledger.is_empty() {
+            obj["domain_bandit"] = self.domain_ledger.to_json();
+        }
+        obj
     }
 
     fn from_json(val: &Value) -> Self {
@@ -268,6 +277,9 @@ impl BrainMeta {
                     }
                 }
             }
+        }
+        if let Some(bandit) = val.get("domain_bandit") {
+            meta.domain_ledger = domain_ledger::DomainLedger::from_json(bandit);
         }
         meta
     }
@@ -1046,6 +1058,43 @@ impl BrainStore {
         self.total_bytes = total_bytes;
     }
 
+    /// Record a domain backend observation in the persistent brain ledger.
+    pub(crate) fn record_backend_observation(
+        &mut self,
+        domain_or_url: &str,
+        obs: domain_ledger::BackendObservation,
+    ) -> domain_ledger::GraduationDecision {
+        self.dirty.set(true);
+        self.meta
+            .domain_ledger
+            .record_observation(domain_or_url, obs)
+    }
+
+    /// Choose the optimal backend for a domain using the persisted bandit state.
+    #[allow(dead_code)]
+    pub(crate) fn choose_optimal_backend(
+        &self,
+        domain_or_url: &str,
+        available: &[domain_ledger::FetchBackend],
+        now_secs: u64,
+    ) -> domain_ledger::BackendSelection {
+        self.meta
+            .domain_ledger
+            .choose_optimal_backend(domain_or_url, available, now_secs)
+    }
+
+    /// Evaluate Obscura graduation status for a domain from the persisted ledger.
+    #[allow(dead_code)]
+    pub(crate) fn evaluate_obscura_graduation(
+        &self,
+        domain_or_url: &str,
+        now_secs: u64,
+    ) -> domain_ledger::GraduationDecision {
+        self.meta
+            .domain_ledger
+            .evaluate_obscura_graduation(domain_or_url, now_secs)
+    }
+
     /// Look up a URL in the local brain; returns `Some(doc)` only if present and fresh.
     pub(crate) fn get_fresh_by_url(
         &mut self,
@@ -1667,9 +1716,44 @@ pub(crate) fn index_cli_document(
         "metadata": doc.get("metadata").cloned().unwrap_or(Value::Null),
     });
 
+    let fetch_ms = doc
+        .pointer("/stages_ms/fetch_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let inferred_backend = if doc
+        .pointer("/source/via")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == "ssr_hydration")
+    {
+        domain_ledger::FetchBackend::Tier15Ssr
+    } else if doc
+        .get("tier")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("http"))
+    {
+        domain_ledger::FetchBackend::Http
+    } else if doc
+        .get("protocol")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.to_ascii_lowercase().contains("obscura"))
+    {
+        domain_ledger::FetchBackend::Obscura
+    } else {
+        domain_ledger::FetchBackend::NativeChrome
+    };
+    let meaningful_chars = body.chars().count();
+    let outcome = if doc.get("degraded").is_some() {
+        domain_ledger::OutcomeKind::ThinContent
+    } else if (200..300).contains(&status) && meaningful_chars >= 120 {
+        domain_ledger::OutcomeKind::EffectiveSuccess
+    } else {
+        domain_ledger::OutcomeKind::ThinContent
+    };
+    let domain_for_ledger = extract_domain(&url);
+
     let entry = BrainDocument {
         canonical_url: crate::research::canonicalize_url(&url),
-        domain: extract_domain(&url),
+        domain: domain_for_ledger.clone(),
         url,
         title,
         headings,
@@ -1687,6 +1771,16 @@ pub(crate) fn index_cli_document(
 
     let dir = resolve_brain_dir(brain_dir);
     let mut store = BrainStore::open_readonly(dir)?;
+    store.record_backend_observation(
+        &domain_for_ledger,
+        domain_ledger::BackendObservation {
+            backend: inferred_backend,
+            outcome,
+            latency_ms: fetch_ms,
+            meaningful_chars,
+            timestamp_secs: now,
+        },
+    );
     store.upsert_doc(entry);
     store.save_store()
 }
@@ -2520,5 +2614,54 @@ mod tests {
             "expected fast BM25 search, took {:.2}ms",
             res.elapsed_ms
         );
+    }
+
+    #[test]
+    fn brain_store_persists_domain_bandit_and_graduation_state() {
+        let dir = std::env::temp_dir().join(format!("rscr-brain-bandit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = BrainStore::open_readonly(dir.clone()).unwrap();
+        let t0 = 1_700_000_000u64;
+
+        for i in 0..4 {
+            store.record_backend_observation(
+                "https://docs.example.org/guide",
+                domain_ledger::BackendObservation {
+                    backend: domain_ledger::FetchBackend::Obscura,
+                    outcome: domain_ledger::OutcomeKind::EffectiveSuccess,
+                    latency_ms: 1_500,
+                    meaningful_chars: 3_000,
+                    timestamp_secs: t0 + i,
+                },
+            );
+        }
+        for i in 0..4 {
+            store.record_backend_observation(
+                "https://docs.example.org/guide",
+                domain_ledger::BackendObservation {
+                    backend: domain_ledger::FetchBackend::Http,
+                    outcome: domain_ledger::OutcomeKind::EffectiveSuccess,
+                    latency_ms: 110,
+                    meaningful_chars: 3_000,
+                    timestamp_secs: t0 + 10 + i,
+                },
+            );
+        }
+        store.save_store().unwrap();
+
+        let reloaded = BrainStore::open_readonly(dir.clone()).unwrap();
+        let dec = reloaded.evaluate_obscura_graduation("docs.example.org", t0 + 20);
+        assert_eq!(
+            dec.stage,
+            domain_ledger::GraduationStage::GraduatedNative(domain_ledger::FetchBackend::Http)
+        );
+        assert!(dec.promoted_over_obscura);
+        let sel = reloaded.choose_optimal_backend(
+            "docs.example.org",
+            &domain_ledger::FetchBackend::ALL,
+            t0 + 20,
+        );
+        assert_eq!(sel.primary, domain_ledger::FetchBackend::Http);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

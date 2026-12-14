@@ -21,7 +21,10 @@ pub(crate) use format::{emit_output, validate_and_extract, validate_extracted_co
 pub(crate) use options::{archive_header_line, refuse_browser_only_options};
 
 #[cfg(test)]
-use execute::{auto_http_fast_path_eligible, classify_auto_http_response, AutoHttpEscalation};
+use execute::{
+    auto_http_fast_path_eligible, available_backends_for_options, classify_auto_http_response,
+    plan_backend_selection_with_ledger, AutoHttpEscalation,
+};
 #[cfg(test)]
 use format::*;
 #[cfg(test)]
