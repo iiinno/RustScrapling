@@ -5,15 +5,17 @@
 //! junk-extension passes, and get_matching_blocks with the adjacency
 //! collapse.
 //!
-//! Performance notes (results are unchanged): the matcher borrows its
-//! sequences (no element clones - b2j keys are references), scratch
-//! buffers are allocated once per matcher and kept on the stack for
-//! small inputs via SmallVec, the per-row `j2len` dict is kept in flat
-//! buffers indexed by position in `b`, the b2j index uses a linear list
-//! for small inputs, identical sequences short-circuit in
-//! get_matching_blocks (CPython's algorithm yields one full-length
-//! block there too), and short string ratios use a dedicated
-//! zero-allocation matcher (tiny_ratio).
+//! Performance notes (results are unchanged):
+//! - The matcher borrows its sequences (no element clones - b2j keys are references).
+//! - `SeqMatchScratch` reuses DP row buffers, touched lists, recursion queues,
+//!   and an O(1) ASCII byte index across candidate comparisons without per-call
+//!   heap allocations.
+//! - Short slices (len 1, len 2x2) and ASCII strings (< 200 bytes) use
+//!   dedicated zero-allocation exact paths, with u128 character-set disjointness
+//!   checks and direct match-length accumulation (no block sorting needed for
+//!   `ratio()`).
+//! - `real_quick_ratio` and `quick_ratio` provide exact CPython upper bounds
+//!   for branch-and-bound pruning.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -21,6 +23,52 @@ use std::hash::Hash;
 use smallvec::SmallVec;
 
 type LinearIndex<'a, T> = SmallVec<[(&'a T, SmallVec<[usize; 16]>); 8]>;
+
+/// Reusable scratch buffers for `seq_ratio_with_scratch` and
+/// `str_ratio_with_scratch`, eliminating per-comparison heap allocations.
+pub struct SeqMatchScratch {
+    /// O(1) linked-list head per ASCII byte (0..128) for `b.len() < 200`.
+    /// Always kept reset to `u8::MAX` between calls.
+    ascii_head: [u8; 128],
+    ascii_next: [u8; 200],
+    ascii_rows: [[u8; 200]; 2],
+    ascii_touched: [[u8; 200]; 2],
+    /// Reusable DP rows and touched lists for general sequence comparisons.
+    rows: [Vec<usize>; 2],
+    touched: [Vec<usize>; 2],
+    /// Reusable subproblem stack for `get_matching_blocks` / `ratio`.
+    queue: Vec<(usize, usize, usize, usize)>,
+    /// Reusable char buffers for long non-ASCII strings.
+    chars_a: Vec<char>,
+    chars_b: Vec<char>,
+}
+
+impl Default for SeqMatchScratch {
+    fn default() -> Self {
+        Self {
+            ascii_head: [u8::MAX; 128],
+            ascii_next: [u8::MAX; 200],
+            ascii_rows: [[0; 200]; 2],
+            ascii_touched: [[0; 200]; 2],
+            rows: [Vec::new(), Vec::new()],
+            touched: [Vec::new(), Vec::new()],
+            queue: Vec::with_capacity(32),
+            chars_a: Vec::new(),
+            chars_b: Vec::new(),
+        }
+    }
+}
+
+/// Exact CPython `real_quick_ratio` upper bound from sequence lengths alone.
+#[inline]
+pub fn real_quick_ratio_len(la: usize, lb: usize) -> f64 {
+    let total = la + lb;
+    if total == 0 {
+        1.0
+    } else {
+        2.0 * la.min(lb) as f64 / total as f64
+    }
+}
 
 /// Index of b's elements. A linear list for small inputs (the common
 /// case in adaptive scoring: attribute values, tag paths), a hash map
@@ -35,6 +83,7 @@ enum B2J<'a, T> {
 }
 
 impl<'a, T: Eq + Hash> B2J<'a, T> {
+    #[inline]
     fn get(&self, key: &T) -> Option<&[usize]> {
         match self {
             B2J::Linear(entries) => entries
@@ -43,6 +92,47 @@ impl<'a, T: Eq + Hash> B2J<'a, T> {
                 .map(|(_, v)| v.as_slice()),
             B2J::Hashed(map) => map.get(key).map(|v| v.as_slice()),
         }
+    }
+}
+
+fn build_b2j<T: Eq + Hash>(b: &[T], autojunk: bool) -> B2J<'_, T> {
+    let purge_test = if autojunk && b.len() >= 200 {
+        Some(b.len() / 100 + 1)
+    } else {
+        None
+    };
+    if b.len() <= 256 {
+        let mut entries: LinearIndex<'_, T> = SmallVec::new();
+        for (i, elt) in b.iter().enumerate() {
+            match entries.iter_mut().find(|(k, _)| *k == elt) {
+                Some((_, idxs)) => idxs.push(i),
+                None => {
+                    let mut idxs = SmallVec::new();
+                    idxs.push(i);
+                    entries.push((elt, idxs));
+                }
+            }
+        }
+        if let Some(test) = purge_test {
+            entries.retain(|(_, idxs)| idxs.len() <= test);
+        }
+        return B2J::Linear(entries);
+    }
+    let mut map: HashMap<&T, Vec<usize>> = HashMap::new();
+    for (i, elt) in b.iter().enumerate() {
+        map.entry(elt).or_default().push(i);
+    }
+    if let Some(test) = purge_test {
+        map.retain(|_, idxs| idxs.len() <= test);
+    }
+    if map.len() <= 64 {
+        B2J::Linear(
+            map.into_iter()
+                .map(|(k, v)| (k, SmallVec::from_vec(v)))
+                .collect(),
+        )
+    } else {
+        B2J::Hashed(map)
     }
 }
 
@@ -65,57 +155,44 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
     }
 
     pub fn with_autojunk(a: &'a [T], b: &'a [T], autojunk: bool) -> Self {
-        let purge_test = if autojunk && b.len() >= 200 {
-            Some(b.len() / 100 + 1)
-        } else {
-            None
-        };
         let blen = b.len();
-        let mut matcher = SequenceMatcher {
+        let b2j = build_b2j(b, autojunk);
+        SequenceMatcher {
             a,
             b,
-            b2j: B2J::Linear(SmallVec::new()),
+            b2j,
             matching_blocks: None,
             scratch_rows: [SmallVec::from_elem(0, blen), SmallVec::from_elem(0, blen)],
             scratch_touched: [SmallVec::new(), SmallVec::new()],
-        };
-        // Small inputs: build the linear index directly (no hash map
-        // round-trip). The purge, when active, drops over-popular keys.
-        if b.len() <= 256 {
-            let mut entries: LinearIndex<'_, T> = SmallVec::new();
-            for (i, elt) in b.iter().enumerate() {
-                match entries.iter_mut().find(|(k, _)| *k == elt) {
-                    Some((_, idxs)) => idxs.push(i),
-                    None => {
-                        let mut idxs = SmallVec::new();
-                        idxs.push(i);
-                        entries.push((elt, idxs));
-                    }
+        }
+    }
+
+    /// Exact CPython `real_quick_ratio()` upper bound: `>= quick_ratio() >= ratio()`.
+    #[inline]
+    pub fn real_quick_ratio(&self) -> f64 {
+        real_quick_ratio_len(self.a.len(), self.b.len())
+    }
+
+    /// Exact CPython `quick_ratio()` upper bound: `>= ratio()`.
+    pub fn quick_ratio(&self) -> f64 {
+        let total = self.a.len() + self.b.len();
+        if total == 0 {
+            return 1.0;
+        }
+        let mut avail: HashMap<&T, usize> = HashMap::with_capacity(self.b.len().min(64));
+        for elt in self.b {
+            *avail.entry(elt).or_insert(0) += 1;
+        }
+        let mut matches = 0usize;
+        for elt in self.a {
+            if let Some(count) = avail.get_mut(elt) {
+                if *count > 0 {
+                    *count -= 1;
+                    matches += 1;
                 }
             }
-            if let Some(test) = purge_test {
-                entries.retain(|(_, idxs)| idxs.len() <= test);
-            }
-            matcher.b2j = B2J::Linear(entries);
-            return matcher;
         }
-        let mut map: HashMap<&T, Vec<usize>> = HashMap::new();
-        for (i, elt) in b.iter().enumerate() {
-            map.entry(elt).or_default().push(i);
-        }
-        if let Some(test) = purge_test {
-            map.retain(|_, idxs| idxs.len() <= test);
-        }
-        matcher.b2j = if map.len() <= 64 {
-            B2J::Linear(
-                map.into_iter()
-                    .map(|(k, v)| (k, SmallVec::from_vec(v)))
-                    .collect(),
-            )
-        } else {
-            B2J::Hashed(map)
-        };
-        matcher
+        2.0 * matches as f64 / total as f64
     }
 
     /// CPython's find_longest_match tests `bjunk` (elements rejected by
@@ -286,6 +363,129 @@ impl<'a, T: Eq + Hash> SequenceMatcher<'a, T> {
     }
 }
 
+/// Core ratio computation reusing `scratch` buffers and accumulating match
+/// lengths directly without building or sorting `matching_blocks`.
+fn seq_ratio_general<T: Eq + Hash>(a: &[T], b: &[T], scratch: &mut SeqMatchScratch) -> f64 {
+    let b2j = build_b2j(b, true);
+    let blen = b.len();
+    for row in &mut scratch.rows {
+        if row.len() < blen {
+            row.resize(blen, 0);
+        }
+    }
+    scratch.queue.clear();
+    scratch.queue.push((0, a.len(), 0, blen));
+    let mut matches = 0usize;
+
+    while let Some((alo, ahi, blo, bhi)) = scratch.queue.pop() {
+        let (mut besta, mut bestb, mut bestsize) = (alo, blo, 0usize);
+        let (rows_l, rows_r) = scratch.rows.split_at_mut(1);
+        let (tch_l, tch_r) = scratch.touched.split_at_mut(1);
+        let (mut cur, mut nxt) = (rows_l[0].as_mut_slice(), rows_r[0].as_mut_slice());
+        let (mut tcur, mut tnxt) = (&mut tch_l[0], &mut tch_r[0]);
+        tcur.clear();
+        tnxt.clear();
+
+        for (i, a_elt) in a.iter().enumerate().take(ahi).skip(alo) {
+            tnxt.clear();
+            if let Some(indices) = b2j.get(a_elt) {
+                for &j in indices {
+                    if j < blo {
+                        continue;
+                    }
+                    if j >= bhi {
+                        break;
+                    }
+                    let k = if j == 0 { 1 } else { cur[j - 1] + 1 };
+                    nxt[j] = k;
+                    tnxt.push(j);
+                    if k > bestsize {
+                        besta = i + 1 - k;
+                        bestb = j + 1 - k;
+                        bestsize = k;
+                    }
+                }
+            }
+            for &j in tcur.iter() {
+                cur[j] = 0;
+            }
+            std::mem::swap(&mut cur, &mut nxt);
+            std::mem::swap(&mut tcur, &mut tnxt);
+        }
+        for &j in tcur.iter() {
+            cur[j] = 0;
+        }
+        tcur.clear();
+
+        while besta > alo && bestb > blo && a[besta - 1] == b[bestb - 1] {
+            besta -= 1;
+            bestb -= 1;
+            bestsize += 1;
+        }
+        while besta + bestsize < ahi
+            && bestb + bestsize < bhi
+            && a[besta + bestsize] == b[bestb + bestsize]
+        {
+            bestsize += 1;
+        }
+
+        if bestsize > 0 {
+            matches += bestsize;
+            if alo < besta && blo < bestb {
+                scratch.queue.push((alo, besta, blo, bestb));
+            }
+            if besta + bestsize < ahi && bestb + bestsize < bhi {
+                scratch
+                    .queue
+                    .push((besta + bestsize, ahi, bestb + bestsize, bhi));
+            }
+        }
+    }
+
+    2.0 * matches as f64 / (a.len() + blen) as f64
+}
+
+/// Ratio of two sequences reusing `scratch`, with exact O(1)/zero-alloc
+/// fast paths for identical, empty, len-1, and 2x2 sequences.
+#[inline]
+pub fn seq_ratio_with_scratch<T: Eq + Hash>(
+    a: &[T],
+    b: &[T],
+    scratch: &mut SeqMatchScratch,
+) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    // Single-element fast paths (autojunk cannot fire when b.len() < 200).
+    if b.len() == 1 {
+        return if a.contains(&b[0]) {
+            2.0 / (a.len() + 1) as f64
+        } else {
+            0.0
+        };
+    }
+    if a.len() == 1 && b.len() < 200 {
+        return if b.contains(&a[0]) {
+            2.0 / (1 + b.len()) as f64
+        } else {
+            0.0
+        };
+    }
+    // 2x2 fast path (very common for element attribute value lists):
+    // Since a != b, matches cannot be 2; it is 1 iff any element overlaps.
+    if a.len() == 2 && b.len() == 2 {
+        return if a[0] == b[0] || a[0] == b[1] || a[1] == b[0] || a[1] == b[1] {
+            0.5
+        } else {
+            0.0
+        };
+    }
+    seq_ratio_general(a, b, scratch)
+}
+
 /// Ratio of two sequences, skipping the matcher construction entirely
 /// when they are identical (CPython yields one full-length block there).
 pub fn seq_ratio<T: Eq + Hash>(a: &[T], b: &[T]) -> f64 {
@@ -295,28 +495,181 @@ pub fn seq_ratio<T: Eq + Hash>(a: &[T], b: &[T]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
+    if b.len() == 1 {
+        return if a.contains(&b[0]) {
+            2.0 / (a.len() + 1) as f64
+        } else {
+            0.0
+        };
+    }
+    if a.len() == 1 && b.len() < 200 {
+        return if b.contains(&a[0]) {
+            2.0 / (1 + b.len()) as f64
+        } else {
+            0.0
+        };
+    }
+    if a.len() == 2 && b.len() == 2 {
+        return if a[0] == b[0] || a[0] == b[1] || a[1] == b[0] || a[1] == b[1] {
+            0.5
+        } else {
+            0.0
+        };
+    }
     SequenceMatcher::new(a, b).ratio()
+}
+
+/// Zero-allocation O(1)-indexed SequenceMatcher ratio for ASCII byte slices
+/// with `b.len() < 200` (autojunk can never trigger below 200 elements).
+fn ascii_ratio_with_scratch(a: &[u8], b: &[u8], scratch: &mut SeqMatchScratch) -> f64 {
+    debug_assert!(b.len() < 200);
+    if b.len() == 1 {
+        return if a.contains(&b[0]) {
+            2.0 / (a.len() + 1) as f64
+        } else {
+            0.0
+        };
+    }
+    if a.len() == 1 {
+        return if b.contains(&a[0]) {
+            2.0 / (1 + b.len()) as f64
+        } else {
+            0.0
+        };
+    }
+
+    // Fast u128 character-set disjointness check.
+    let mut mask_b = 0u128;
+    for &byte in b {
+        mask_b |= 1u128 << byte;
+    }
+    let mut any_common = false;
+    for &byte in a {
+        if (mask_b & (1u128 << byte)) != 0 {
+            any_common = true;
+            break;
+        }
+    }
+    if !any_common {
+        return 0.0;
+    }
+
+    // Populate O(1) linked-list index in reverse so traversal is ascending.
+    for j in (0..b.len()).rev() {
+        let byte = b[j] as usize;
+        scratch.ascii_next[j] = scratch.ascii_head[byte];
+        scratch.ascii_head[byte] = j as u8;
+    }
+
+    scratch.queue.clear();
+    scratch.queue.push((0, a.len(), 0, b.len()));
+    let mut matches = 0usize;
+
+    while let Some((alo, ahi, blo, bhi)) = scratch.queue.pop() {
+        let (mut besta, mut bestb, mut bestsize) = (alo, blo, 0usize);
+        let mut ci = 0usize;
+        let mut ntch = [0usize; 2];
+
+        for (i, &byte) in a.iter().enumerate().take(ahi).skip(alo) {
+            let ni = 1 - ci;
+            ntch[ni] = 0;
+            let mut j_u8 = scratch.ascii_head[byte as usize];
+            while j_u8 != u8::MAX {
+                let j = j_u8 as usize;
+                j_u8 = scratch.ascii_next[j];
+                if j < blo {
+                    continue;
+                }
+                if j >= bhi {
+                    break;
+                }
+                let k = if j == 0 {
+                    1u8
+                } else {
+                    scratch.ascii_rows[ci][j - 1] + 1
+                };
+                scratch.ascii_rows[ni][j] = k;
+                scratch.ascii_touched[ni][ntch[ni]] = j as u8;
+                ntch[ni] += 1;
+                if (k as usize) > bestsize {
+                    besta = i + 1 - k as usize;
+                    bestb = j + 1 - k as usize;
+                    bestsize = k as usize;
+                }
+            }
+            for &j in scratch.ascii_touched[ci].iter().take(ntch[ci]) {
+                scratch.ascii_rows[ci][j as usize] = 0;
+            }
+            ci = ni;
+        }
+        for &j in scratch.ascii_touched[ci].iter().take(ntch[ci]) {
+            scratch.ascii_rows[ci][j as usize] = 0;
+        }
+
+        while besta > alo && bestb > blo && a[besta - 1] == b[bestb - 1] {
+            besta -= 1;
+            bestb -= 1;
+            bestsize += 1;
+        }
+        while besta + bestsize < ahi
+            && bestb + bestsize < bhi
+            && a[besta + bestsize] == b[bestb + bestsize]
+        {
+            bestsize += 1;
+        }
+
+        if bestsize > 0 {
+            matches += bestsize;
+            if alo < besta && blo < bestb {
+                scratch.queue.push((alo, besta, blo, bestb));
+            }
+            if besta + bestsize < ahi && bestb + bestsize < bhi {
+                scratch
+                    .queue
+                    .push((besta + bestsize, ahi, bestb + bestsize, bhi));
+            }
+        }
+    }
+
+    // Restore ascii_head invariant (all u8::MAX).
+    for &byte in b {
+        scratch.ascii_head[byte as usize] = u8::MAX;
+    }
+
+    2.0 * matches as f64 / (a.len() + b.len()) as f64
 }
 
 /// Zero-allocation SequenceMatcher ratio for short char slices
 /// (autojunk can never trigger below 200 elements, and isjunk is always
-/// None, so only the non-junk extension passes can fire). Mirrors
-/// find_longest_match + get_matching_blocks exactly; the unit tests
-/// assert it agrees with the generic matcher on thousands of cases.
+/// None, so only the non-junk extension passes can fire). Uses compact `u8`
+/// buffers and direct match accumulation (no block sorting).
 fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
     const MAX: usize = 64;
     debug_assert!(a.len() <= MAX && b.len() <= MAX);
     if a == b {
         return 1.0;
     }
+    if b.len() == 1 {
+        return if a.contains(&b[0]) {
+            2.0 / (a.len() + 1) as f64
+        } else {
+            0.0
+        };
+    }
+    if a.len() == 1 {
+        return if b.contains(&a[0]) {
+            2.0 / (1 + b.len()) as f64
+        } else {
+            0.0
+        };
+    }
     // b2j: distinct chars of b (first-appearance order) + positions.
     let mut bkeys = ['\0'; MAX];
-    let mut bpos = [0usize; MAX];
-    let mut bstart = [0usize; MAX + 1];
+    let mut bpos = [0u8; MAX];
+    let mut bstart = [0u8; MAX + 1];
     let mut nkeys = 0usize;
     {
-        // Count occurrences per distinct key, lay positions out grouped.
-        let mut counts = [0usize; MAX];
+        let mut counts = [0u8; MAX];
         for &ch in b {
             match (0..nkeys).find(|&i| bkeys[i] == ch) {
                 Some(i) => counts[i] += 1,
@@ -327,7 +680,7 @@ fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
                 }
             }
         }
-        let mut off = 0usize;
+        let mut off = 0u8;
         for i in 0..nkeys {
             bstart[i] = off;
             off += counts[i];
@@ -336,28 +689,42 @@ fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
         bstart[nkeys] = off;
         for (j, &ch) in b.iter().enumerate() {
             let i = (0..nkeys).find(|&i| bkeys[i] == ch).unwrap();
-            bpos[bstart[i] + counts[i]] = j;
+            bpos[(bstart[i] + counts[i]) as usize] = j as u8;
             counts[i] += 1;
         }
     }
-    let find_indices = |ch: char| -> &[usize] {
+    let find_indices = |ch: char| -> &[u8] {
         match (0..nkeys).find(|&i| bkeys[i] == ch) {
-            Some(i) => &bpos[bstart[i]..bstart[i + 1]],
+            Some(i) => &bpos[bstart[i] as usize..bstart[i + 1] as usize],
             None => &[],
         }
     };
-    let longest = |alo: usize, ahi: usize, blo: usize, bhi: usize| -> (usize, usize, usize) {
+
+    let mut bufs = [[0u8; MAX]; 2];
+    let mut tch = [[0u8; MAX]; 2];
+    let mut stack = [(0u8, 0u8, 0u8, 0u8); 2 * MAX + 2];
+    let mut nstack = 0usize;
+    stack[nstack] = (0, a.len() as u8, 0, b.len() as u8);
+    nstack += 1;
+    let mut matches = 0usize;
+
+    while nstack > 0 {
+        nstack -= 1;
+        let (alo_u8, ahi_u8, blo_u8, bhi_u8) = stack[nstack];
+        let (alo, ahi, blo, bhi) = (
+            alo_u8 as usize,
+            ahi_u8 as usize,
+            blo_u8 as usize,
+            bhi_u8 as usize,
+        );
         let (mut besta, mut bestb, mut bestsize) = (alo, blo, 0usize);
-        // Ping-pong row buffers selected by index: swapping the arrays
-        // themselves would copy 512 bytes per row.
-        let mut bufs = [[0usize; MAX]; 2];
-        let mut tch = [[0usize; MAX]; 2];
         let mut ntch = [0usize; 2];
         let mut ci = 0usize;
         for (i, &ch) in a.iter().enumerate().take(ahi).skip(alo) {
             let ni = 1 - ci;
             ntch[ni] = 0;
-            for &j in find_indices(ch) {
+            for &j_u8 in find_indices(ch) {
+                let j = j_u8 as usize;
                 if j < blo {
                     continue;
                 }
@@ -366,18 +733,21 @@ fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
                 }
                 let k = if j == 0 { 1 } else { bufs[ci][j - 1] + 1 };
                 bufs[ni][j] = k;
-                tch[ni][ntch[ni]] = j;
+                tch[ni][ntch[ni]] = j_u8;
                 ntch[ni] += 1;
-                if k > bestsize {
-                    besta = i + 1 - k;
-                    bestb = j + 1 - k;
-                    bestsize = k;
+                if (k as usize) > bestsize {
+                    besta = i + 1 - k as usize;
+                    bestb = j + 1 - k as usize;
+                    bestsize = k as usize;
                 }
             }
             for &j in tch[ci].iter().take(ntch[ci]) {
-                bufs[ci][j] = 0;
+                bufs[ci][j as usize] = 0;
             }
             ci = ni;
+        }
+        for &j in tch[ci].iter().take(ntch[ci]) {
+            bufs[ci][j as usize] = 0;
         }
         while besta > alo && bestb > blo && a[besta - 1] == b[bestb - 1] {
             besta -= 1;
@@ -390,46 +760,24 @@ fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
         {
             bestsize += 1;
         }
-        (besta, bestb, bestsize)
-    };
-    // get_matching_blocks with an explicit stack.
-    let mut blocks = [(0usize, 0usize, 0usize); MAX + 1];
-    let mut nblocks = 0usize;
-    let mut stack = [(0usize, 0usize, 0usize, 0usize); 2 * MAX + 2];
-    let mut nstack = 0usize;
-    stack[nstack] = (0, a.len(), 0, b.len());
-    nstack += 1;
-    while nstack > 0 {
-        nstack -= 1;
-        let (alo, ahi, blo, bhi) = stack[nstack];
-        let (x, y, size) = longest(alo, ahi, blo, bhi);
-        if size > 0 {
-            blocks[nblocks] = (x, y, size);
-            nblocks += 1;
-            if alo < x && blo < y {
-                stack[nstack] = (alo, x, blo, y);
+        if bestsize > 0 {
+            matches += bestsize;
+            if alo < besta && blo < bestb {
+                stack[nstack] = (alo_u8, besta as u8, blo_u8, bestb as u8);
                 nstack += 1;
             }
-            if x + size < ahi && y + size < bhi {
-                stack[nstack] = (x + size, ahi, y + size, bhi);
+            if besta + bestsize < ahi && bestb + bestsize < bhi {
+                stack[nstack] = (
+                    (besta + bestsize) as u8,
+                    ahi_u8,
+                    (bestb + bestsize) as u8,
+                    bhi_u8,
+                );
                 nstack += 1;
             }
         }
     }
-    blocks[..nblocks].sort_unstable();
-    let (mut i1, mut j1, mut k1) = (0usize, 0usize, 0usize);
-    let mut matches = 0usize;
-    for &(ai, bj, size) in &blocks[..nblocks] {
-        if i1 + k1 == ai && j1 + k1 == bj {
-            k1 += size;
-        } else {
-            matches += k1;
-            i1 = ai;
-            j1 = bj;
-            k1 = size;
-        }
-    }
-    matches += k1;
+
     let length = a.len() + b.len();
     if length == 0 {
         1.0
@@ -438,8 +786,42 @@ fn tiny_ratio(a: &[char], b: &[char]) -> f64 {
     }
 }
 
+/// String similarity ratio reusing `scratch`, with zero-allocation ASCII fast
+/// path and reusable char buffers for Unicode strings.
+#[inline]
+pub fn str_ratio_with_scratch(a: &str, b: &str, scratch: &mut SeqMatchScratch) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if bb.len() < 200 {
+            return ascii_ratio_with_scratch(ab, bb, scratch);
+        }
+        return seq_ratio_general(ab, bb, scratch);
+    }
+    scratch.chars_a.clear();
+    scratch.chars_a.extend(a.chars());
+    scratch.chars_b.clear();
+    scratch.chars_b.extend(b.chars());
+    if scratch.chars_a.len() <= 64 && scratch.chars_b.len() <= 64 {
+        return tiny_ratio(&scratch.chars_a, &scratch.chars_b);
+    }
+    // Take ownership temporarily to avoid double-borrowing `scratch`.
+    let av = std::mem::take(&mut scratch.chars_a);
+    let bv = std::mem::take(&mut scratch.chars_b);
+    let r = seq_ratio_general(&av, &bv, scratch);
+    scratch.chars_a = av;
+    scratch.chars_b = bv;
+    r
+}
+
 /// Convenience for string inputs: Python compares sequences of code points,
-/// so convert to char vectors first.
+/// so convert to char vectors first (or bytes directly when both are ASCII).
 pub fn str_ratio(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
@@ -447,8 +829,29 @@ pub fn str_ratio(a: &str, b: &str) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    // Attribute values and element texts are short; keep the char
-    // sequences on the stack and use the allocation-free matcher.
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if bb.len() == 1 {
+            return if ab.contains(&bb[0]) {
+                2.0 / (ab.len() + 1) as f64
+            } else {
+                0.0
+            };
+        }
+        if ab.len() == 1 && bb.len() < 200 {
+            return if bb.contains(&ab[0]) {
+                2.0 / (1 + bb.len()) as f64
+            } else {
+                0.0
+            };
+        }
+        if bb.len() < 200 {
+            let mut scratch = SeqMatchScratch::default();
+            return ascii_ratio_with_scratch(ab, bb, &mut scratch);
+        }
+        return SequenceMatcher::new(ab, bb).ratio();
+    }
     let (ca, cb) = (a.chars().count(), b.chars().count());
     if ca <= 64 && cb <= 64 {
         let mut abuf = ['\0'; 64];
@@ -523,16 +926,52 @@ mod tests {
     }
 
     #[test]
-    fn seq_ratio() {
+    fn seq_ratio_basic() {
         let a = vec!["html".to_string(), "body".to_string(), "div".to_string()];
         let b = vec!["html".to_string(), "body".to_string(), "span".to_string()];
         assert_eq!(SequenceMatcher::new(&a, &b).ratio(), 2.0 * 2.0 / 6.0);
+        let mut scratch = SeqMatchScratch::default();
+        assert_eq!(
+            seq_ratio_with_scratch(&a, &b, &mut scratch),
+            2.0 * 2.0 / 6.0
+        );
     }
 
     #[test]
-    fn tiny_matches_generic() {
-        // Deterministic pseudo-random short strings: str_ratio (tiny
-        // stack matcher) must agree with the generic matcher everywhere.
+    fn quick_and_real_quick_bounds_hold() {
+        let mut state = 0x517CC1B727220A95u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet = ['a', 'b', 'c', 'd', 'e', ' '];
+        for _ in 0..1000 {
+            let la = (next() % 40) as usize;
+            let lb = (next() % 40) as usize;
+            let av: Vec<char> = (0..la)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let bv: Vec<char> = (0..lb)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let mut m = SequenceMatcher::new(&av, &bv);
+            let r = m.ratio();
+            let qr = m.quick_ratio();
+            let rqr = m.real_quick_ratio();
+            assert!(r <= qr + 1e-12, "ratio {r} > quick_ratio {qr}");
+            assert!(
+                qr <= rqr + 1e-12,
+                "quick_ratio {qr} > real_quick_ratio {rqr}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_and_scratch_match_generic() {
+        // Deterministic pseudo-random short & medium strings (ASCII and Unicode):
+        // str_ratio and str_ratio_with_scratch must agree with the generic matcher.
         let mut state = 0x243F6A8885A308D3u64;
         let mut next = move || {
             state ^= state << 13;
@@ -540,16 +979,46 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let alphabet = ['a', 'b', 'c', ' ', 'あ', '🙂', '\t', 'x'];
-        for _ in 0..4000 {
-            let la = (next() % 65) as usize;
-            let lb = (next() % 65) as usize;
-            let a: String = (0..la).map(|_| alphabet[(next() % 8) as usize]).collect();
-            let b: String = (0..lb).map(|_| alphabet[(next() % 8) as usize]).collect();
+        let unicode_alphabet = ['a', 'b', 'c', ' ', 'あ', '🙂', '\t', 'x'];
+        let ascii_alphabet = ['a', 'b', 'c', '0', '1', ' ', '-', '_'];
+        let mut scratch = SeqMatchScratch::default();
+        for trial in 0..4000 {
+            let use_ascii = trial % 2 == 0;
+            let max_len = if trial % 10 == 0 { 220 } else { 65 };
+            let la = (next() % max_len) as usize;
+            let lb = (next() % max_len) as usize;
+            let (a, b): (String, String) = if use_ascii {
+                (
+                    (0..la)
+                        .map(|_| ascii_alphabet[(next() % 8) as usize])
+                        .collect(),
+                    (0..lb)
+                        .map(|_| ascii_alphabet[(next() % 8) as usize])
+                        .collect(),
+                )
+            } else {
+                (
+                    (0..la)
+                        .map(|_| unicode_alphabet[(next() % 8) as usize])
+                        .collect(),
+                    (0..lb)
+                        .map(|_| unicode_alphabet[(next() % 8) as usize])
+                        .collect(),
+                )
+            };
             let av: Vec<char> = a.chars().collect();
             let bv: Vec<char> = b.chars().collect();
             let generic = SequenceMatcher::new(&av, &bv).ratio();
-            assert_eq!(str_ratio(&a, &b), generic, "mismatch for {a:?} vs {b:?}");
+            assert_eq!(
+                str_ratio(&a, &b),
+                generic,
+                "str_ratio mismatch for {a:?} vs {b:?}"
+            );
+            assert_eq!(
+                str_ratio_with_scratch(&a, &b, &mut scratch),
+                generic,
+                "scratch mismatch for {a:?} vs {b:?}"
+            );
         }
     }
 
