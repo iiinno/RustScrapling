@@ -11,8 +11,11 @@
 //! `rustscrapling_extract::rank::rank_paragraphs` (Okapi BM25 / IDF) over URL
 //! path tokens, anchor/link titles, and descriptions.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Read as _;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -274,9 +277,19 @@ async fn run_async(args: MapArgs, target_url: Url) -> Result<(), String> {
     let mut feed_seeds = Vec::new();
     let mut page_link_entries = Vec::new();
     if let Some((base, html)) = page_html.as_ref() {
-        feed_seeds = discover_feed_links_from_html(base, html);
-        page_link_entries =
-            extract_page_links(base, html, &effective_host, args.include_subdomains);
+        if let Ok(dom) = parse_html(html, &Html5Options::default()) {
+            feed_seeds = discover_feed_links_from_dom(base, &dom);
+            page_link_entries = extract_page_links_with_dom(
+                base,
+                html,
+                Some(&dom),
+                &effective_host,
+                args.include_subdomains,
+            );
+        } else {
+            page_link_entries =
+                extract_page_links(base, html, &effective_host, args.include_subdomains);
+        }
     }
     if feed_seeds.is_empty() {
         for path in DEFAULT_FALLBACK_FEEDS {
@@ -409,46 +422,272 @@ async fn fetch_optional(
     client.request(req).await.ok()
 }
 
+/// Fast identity hasher for pre-hashed 64-bit keys.
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() == 8 {
+            self.0 = u64::from_ne_bytes(bytes.try_into().unwrap());
+        } else {
+            let mut h = 0xcbf29ce484222325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            self.0 = h;
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+#[inline]
+fn hash_bytes_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    // Finalizer mix (Murmur3 fmix64) for strong avalanche across 64 bits.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^ (h >> 33)
+}
+
+#[inline]
+fn ignored_extensions_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| IGNORED_EXTENSIONS.iter().copied().collect())
+}
+
+#[inline]
 fn host_allowed(candidate_host: &str, target_host: &str, include_subdomains: bool) -> bool {
-    let cand = candidate_host.to_ascii_lowercase();
-    let target = target_host.to_ascii_lowercase();
-    if cand == target {
+    if candidate_host.eq_ignore_ascii_case(target_host) {
         return true;
     }
-    if include_subdomains {
-        return cand.ends_with(&format!(".{target}"));
+    if include_subdomains && candidate_host.len() > target_host.len() {
+        let prefix_len = candidate_host.len() - target_host.len();
+        return candidate_host.as_bytes()[prefix_len - 1] == b'.'
+            && candidate_host[prefix_len..].eq_ignore_ascii_case(target_host);
     }
-    // Allow matching with/without leading `www.`? Keep strict host matching so
-    // subdomains are excluded unless `--include-subdomains` is explicitly set.
+    // Keep strict host matching so subdomains are excluded unless
+    // `--include-subdomains` is explicitly set.
     false
 }
 
-fn has_ignored_extension(url: &Url) -> bool {
-    let last = url.path().rsplit('/').next().unwrap_or_default();
-    if !last.contains('.') {
+#[inline]
+fn has_ignored_extension_path(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or_default();
+    let bytes = last.as_bytes();
+    if !bytes.contains(&b'.') {
         return false;
     }
-    let lower = last.to_ascii_lowercase();
-    let parts: Vec<&str> = lower.split('.').collect();
-    for idx in 1..parts.len() {
-        if parts[idx].is_empty() {
-            continue;
+    let set = ignored_extensions_set();
+    let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
+    if !has_upper {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'.' {
+                let ext = &last[i + 1..];
+                if !ext.is_empty() && !ext.starts_with('.') && set.contains(ext) {
+                    return true;
+                }
+            }
         }
-        let ext = parts[idx..].join(".");
-        if IGNORED_EXTENSIONS.contains(&ext.as_str()) {
-            return true;
+        return false;
+    }
+    let mut stack_buf = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            let ext = &last[i + 1..];
+            if ext.is_empty() || ext.starts_with('.') {
+                continue;
+            }
+            if ext.len() <= stack_buf.len() {
+                for (dst, &src) in stack_buf[..ext.len()].iter_mut().zip(ext.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(lower_ext) = std::str::from_utf8(&stack_buf[..ext.len()]) {
+                    if set.contains(lower_ext) {
+                        return true;
+                    }
+                }
+            } else {
+                let lower = ext.to_ascii_lowercase();
+                if set.contains(lower.as_str()) {
+                    return true;
+                }
+            }
         }
     }
     false
 }
 
+#[inline]
+fn is_safe_canonical_host_byte(b: u8) -> bool {
+    matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.')
+}
+
+#[inline]
+fn is_safe_canonical_path_byte(b: u8) -> bool {
+    b > 0x20 && b < 0x7f && !matches!(b, b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}')
+}
+
+#[inline]
+fn is_safe_canonical_query_byte(b: u8) -> bool {
+    b > 0x20
+        && b < 0x7f
+        && !matches!(
+            b,
+            b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'&' | b'+'
+        )
+}
+
+/// Fast-path URL normalization & filtering for clean ASCII HTTP(S) URLs.
+/// Falls back to `Url::parse` + `canonical_url` for any complex or non-canonical URL.
 fn normalize_candidate_url(
     raw: &str,
     target_host: &str,
     include_subdomains: bool,
     ignore_query: bool,
 ) -> Option<String> {
-    let mut parsed = Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+
+    // Fast path: lowercase `https://` or `http://`
+    let after_scheme = if bytes.starts_with(b"https://") {
+        8
+    } else if bytes.starts_with(b"http://") {
+        7
+    } else {
+        return normalize_candidate_url_slow(
+            trimmed,
+            target_host,
+            include_subdomains,
+            ignore_query,
+        );
+    };
+
+    // Scan host up to `/`, `?`, `#`, or end.
+    let mut host_end = after_scheme;
+    while host_end < bytes.len() {
+        let b = bytes[host_end];
+        if b == b'/' || b == b'?' || b == b'#' {
+            break;
+        }
+        if !is_safe_canonical_host_byte(b) {
+            return normalize_candidate_url_slow(
+                trimmed,
+                target_host,
+                include_subdomains,
+                ignore_query,
+            );
+        }
+        host_end += 1;
+    }
+    if host_end == after_scheme {
+        return None;
+    }
+    let host = &trimmed[after_scheme..host_end];
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return normalize_candidate_url_slow(
+            trimmed,
+            target_host,
+            include_subdomains,
+            ignore_query,
+        );
+    }
+    if !host_allowed(host, target_host, include_subdomains) {
+        return None;
+    }
+
+    // Must have a path starting with `/` to stay on the fast path (otherwise Url::parse adds `/`).
+    if host_end >= bytes.len() || bytes[host_end] != b'/' {
+        return normalize_candidate_url_slow(
+            trimmed,
+            target_host,
+            include_subdomains,
+            ignore_query,
+        );
+    }
+
+    // Scan path up to `?`, `#`, or end.
+    let mut path_end = host_end;
+    let mut prev = 0u8;
+    while path_end < bytes.len() {
+        let b = bytes[path_end];
+        if b == b'?' || b == b'#' {
+            break;
+        }
+        if !is_safe_canonical_path_byte(b) || (prev == b'/' && b == b'.') {
+            return normalize_candidate_url_slow(
+                trimmed,
+                target_host,
+                include_subdomains,
+                ignore_query,
+            );
+        }
+        prev = b;
+        path_end += 1;
+    }
+    let path = &trimmed[host_end..path_end];
+    if has_ignored_extension_path(path) {
+        return None;
+    }
+
+    if path_end == bytes.len() {
+        return Some(trimmed.to_owned());
+    }
+
+    if ignore_query || bytes[path_end] == b'#' {
+        // Strip query (if ignore_query) and/or fragment directly.
+        return Some(trimmed[..path_end].to_owned());
+    }
+
+    // `bytes[path_end] == b'?'` and `!ignore_query`:
+    // Fast-path empty query (`?` or `?#`) or single clean query parameter (no `&`).
+    let mut query_end = path_end + 1;
+    while query_end < bytes.len() {
+        let b = bytes[query_end];
+        if b == b'#' {
+            break;
+        }
+        if !is_safe_canonical_query_byte(b) {
+            return normalize_candidate_url_slow(
+                trimmed,
+                target_host,
+                include_subdomains,
+                ignore_query,
+            );
+        }
+        query_end += 1;
+    }
+    if query_end == path_end + 1 {
+        // Empty query `?` collapses to path without `?`.
+        return Some(trimmed[..path_end].to_owned());
+    }
+    Some(trimmed[..query_end].to_owned())
+}
+
+fn normalize_candidate_url_slow(
+    trimmed: &str,
+    target_host: &str,
+    include_subdomains: bool,
+    ignore_query: bool,
+) -> Option<String> {
+    let mut parsed = Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
@@ -456,7 +695,7 @@ fn normalize_candidate_url(
     if !host_allowed(host, target_host, include_subdomains) {
         return None;
     }
-    if has_ignored_extension(&parsed) {
+    if has_ignored_extension_path(parsed.path()) {
         return None;
     }
     if ignore_query {
@@ -471,8 +710,11 @@ fn merge_and_deduplicate(
     include_subdomains: bool,
     ignore_query: bool,
 ) -> (Vec<MappedUrl>, SourceCounts) {
-    let mut entries: Vec<MappedUrl> = Vec::new();
-    let mut index_by_url: HashMap<String, usize> = HashMap::new();
+    let cap = candidates.len();
+    let mut entries: Vec<MappedUrl> = Vec::with_capacity(cap);
+    let mut index_by_hash: HashMap<u64, usize, BuildHasherDefault<IdentityU64Hasher>> =
+        HashMap::with_capacity_and_hasher(cap, BuildHasherDefault::default());
+    let mut hash_collisions: Vec<(u64, usize)> = Vec::new();
     let mut counts = SourceCounts::default();
 
     for cand in candidates {
@@ -481,7 +723,21 @@ fn merge_and_deduplicate(
         else {
             continue;
         };
-        if let Some(&idx) = index_by_url.get(&norm_url) {
+        let h = hash_bytes_64(norm_url.as_bytes());
+        let mut existing_idx = None;
+        if let Some(&idx) = index_by_hash.get(&h) {
+            if entries[idx].url == norm_url {
+                existing_idx = Some(idx);
+            } else {
+                for &(ch, cidx) in &hash_collisions {
+                    if ch == h && entries[cidx].url == norm_url {
+                        existing_idx = Some(cidx);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(idx) = existing_idx {
             let existing = &mut entries[idx];
             if existing.title.is_none() && cand.title.is_some() {
                 existing.title = cand.title;
@@ -495,7 +751,9 @@ fn merge_and_deduplicate(
             continue;
         }
         let idx = entries.len();
-        index_by_url.insert(norm_url.clone(), idx);
+        if let Some(prev) = index_by_hash.insert(h, idx) {
+            hash_collisions.push((h, prev));
+        }
         counts.bump(cand.source);
         entries.push(MappedUrl {
             url: norm_url,
@@ -512,60 +770,116 @@ fn merge_and_deduplicate(
 
 /// Build searchable text for a `MappedUrl` and rank/filter with Okapi BM25/IDF.
 fn rank_and_filter_entries(entries: Vec<MappedUrl>, query: &str) -> Vec<MappedUrl> {
-    let docs: Vec<String> = entries.iter().map(build_rank_document).collect();
+    let mut docs: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        docs.push(build_rank_document(entry));
+    }
     let ranked = rank_paragraphs(&docs, query);
-    let mut out = Vec::new();
+    let mut slots: Vec<Option<MappedUrl>> = entries.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(ranked.len());
     for item in ranked {
         if item.score <= 0.0 {
             continue;
         }
-        let mut entry = entries[item.index].clone();
-        entry.score = Some(item.score);
-        out.push(entry);
+        if let Some(mut entry) = slots[item.index].take() {
+            entry.score = Some(item.score);
+            out.push(entry);
+        }
     }
     out
 }
 
-fn build_rank_document(entry: &MappedUrl) -> String {
-    let mut parts = Vec::new();
-    if let Ok(parsed) = Url::parse(&entry.url) {
-        let path_tokens: String = parsed
-            .path()
-            .chars()
-            .map(|c| match c {
-                '/' | '-' | '_' | '.' => ' ',
-                other => other,
-            })
-            .collect();
-        let trimmed = path_tokens.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
+#[inline]
+fn split_url_path_and_query(url: &str) -> (&str, Option<&str>) {
+    let bytes = url.as_bytes();
+    let start = if let Some(pos) = url.find("://") {
+        pos + 3
+    } else {
+        return ("", None);
+    };
+    let rest = &bytes[start..];
+    let path_rel = match rest
+        .iter()
+        .position(|&b| b == b'/' || b == b'?' || b == b'#')
+    {
+        Some(p) => p,
+        None => return ("", None),
+    };
+    let path_start = start + path_rel;
+    let tail = &bytes[path_start..];
+    let hash_pos = tail.iter().position(|&b| b == b'#').unwrap_or(tail.len());
+    let no_frag = &url[path_start..path_start + hash_pos];
+    if let Some(q_pos) = no_frag.find('?') {
+        (&no_frag[..q_pos], Some(&no_frag[q_pos + 1..]))
+    } else {
+        (no_frag, None)
+    }
+}
+
+fn push_tokenized_trimmed(out: &mut String, input: &str, is_sep: impl Fn(u8) -> bool) {
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && (bytes[start].is_ascii_whitespace() || is_sep(bytes[start])) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && (bytes[end - 1].is_ascii_whitespace() || is_sep(bytes[end - 1])) {
+        end -= 1;
+    }
+    if start >= end {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    let slice = &input[start..end];
+    if slice.is_ascii() {
+        out.reserve(slice.len());
+        for &b in slice.as_bytes() {
+            out.push(if is_sep(b) { ' ' } else { b as char });
         }
-        if let Some(q) = parsed.query() {
-            let q_tokens: String = q
-                .chars()
-                .map(|c| match c {
-                    '&' | '=' | '+' | '-' | '_' | '%' => ' ',
-                    other => other,
-                })
-                .collect();
-            let q_trimmed = q_tokens.trim();
-            if !q_trimmed.is_empty() {
-                parts.push(q_trimmed.to_owned());
+    } else {
+        for c in slice.chars() {
+            if c.is_ascii() && is_sep(c as u8) {
+                out.push(' ');
+            } else {
+                out.push(c);
             }
         }
     }
+}
+
+fn build_rank_document(entry: &MappedUrl) -> String {
+    let (path, query) = split_url_path_and_query(&entry.url);
+    let cap = path.len()
+        + query.map_or(0, str::len)
+        + entry.title.as_deref().map_or(0, str::len)
+        + entry.description.as_deref().map_or(0, str::len)
+        + 4;
+    let mut out = String::with_capacity(cap);
+    push_tokenized_trimmed(&mut out, path, |b| matches!(b, b'/' | b'-' | b'_' | b'.'));
+    if let Some(q) = query {
+        push_tokenized_trimmed(&mut out, q, |b| {
+            matches!(b, b'&' | b'=' | b'+' | b'-' | b'_' | b'%')
+        });
+    }
     if let Some(title) = entry.title.as_deref() {
         if !title.is_empty() {
-            parts.push(title.to_owned());
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(title);
         }
     }
     if let Some(desc) = entry.description.as_deref() {
         if !desc.is_empty() {
-            parts.push(desc.to_owned());
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(desc);
         }
     }
-    parts.join(" ")
+    out
 }
 
 /// Parse `/llms.txt` or `/llms-full.txt` Markdown links and bare URLs.
@@ -699,24 +1013,31 @@ fn parse_robots_sitemaps(base_url: &str, text: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_raw: HashSet<&str> = HashSet::new();
+    let mut seen_resolved: HashSet<String> = HashSet::new();
     for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.len() < 8 {
+        let trimmed_start = raw_line.trim_start();
+        let bytes = trimmed_start.as_bytes();
+        // Fast reject: 95%+ of robots.txt lines do not start with `sitemap:` (case-insensitive).
+        if bytes.len() < 8
+            || !bytes[0].eq_ignore_ascii_case(&b's')
+            || !trimmed_start.as_bytes()[..8].eq_ignore_ascii_case(b"sitemap:")
+        {
             continue;
         }
-        let prefix = &line[..8];
-        if !prefix.eq_ignore_ascii_case("sitemap:") {
-            continue;
-        }
-        let value = line[8..].trim();
-        if value.is_empty() {
+        let rest = &trimmed_start[8..];
+        let before_comment = match rest.find('#') {
+            Some(pos) => &rest[..pos],
+            None => rest,
+        };
+        let value = before_comment.trim();
+        if value.is_empty() || !seen_raw.insert(value) {
             continue;
         }
         if let Ok(resolved) = base.join(value) {
             if matches!(resolved.scheme(), "http" | "https") {
                 let s = resolved.to_string();
-                if seen.insert(s.clone()) {
+                if seen_resolved.insert(s.clone()) {
                     out.push(s);
                 }
             }
@@ -844,28 +1165,178 @@ struct ParsedSitemap {
     urls: Vec<SitemapUrlEntry>,
 }
 
-fn parse_sitemap_xml(xml: &str) -> ParsedSitemap {
-    let mut parsed = ParsedSitemap::default();
-    let lower = xml.to_ascii_lowercase();
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0usize;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
 
-    if lower.contains("<sitemapindex") || lower.contains(":sitemapindex") {
-        for block in extract_xml_blocks(xml, "sitemap") {
-            if let Some(loc) = extract_xml_tag_text(block, "loc") {
-                if !loc.is_empty() {
-                    parsed.child_sitemaps.push(loc);
-                }
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8, from: usize) -> Option<usize> {
+    haystack[from..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|rel| from + rel)
+}
+
+#[inline]
+fn xml_tag_name_and_local(header_trimmed: &[u8]) -> (&[u8], &[u8]) {
+    let name_end = header_trimmed
+        .iter()
+        .position(|&b| b.is_ascii_whitespace() || b == b'/')
+        .unwrap_or(header_trimmed.len());
+    let raw_name = &header_trimmed[..name_end];
+    let local = match raw_name.iter().rposition(|&b| b == b':') {
+        Some(colon) => &raw_name[colon + 1..],
+        None => raw_name,
+    };
+    (raw_name, local)
+}
+
+/// Find the closing tag `</raw_name...>` (ASCII case-insensitive) starting at `from`.
+/// Returns `(close_tag_start, after_close_gt)`.
+#[inline]
+fn find_closing_tag(bytes: &[u8], raw_name: &[u8], from: usize) -> Option<(usize, usize)> {
+    let nlen = raw_name.len();
+    let mut pos = from;
+    while let Some(lt) = find_byte(bytes, b'<', pos) {
+        let after_lt = lt + 1;
+        if after_lt + 1 + nlen <= bytes.len()
+            && bytes[after_lt] == b'/'
+            && bytes[after_lt + 1..after_lt + 1 + nlen].eq_ignore_ascii_case(raw_name)
+        {
+            let after_name = after_lt + 1 + nlen;
+            if after_name < bytes.len()
+                && (bytes[after_name] == b'>' || bytes[after_name].is_ascii_whitespace())
+            {
+                let gt = find_byte(bytes, b'>', after_name)?;
+                return Some((lt, gt + 1));
             }
         }
+        pos = after_lt;
+    }
+    None
+}
+
+/// Single-pass scanner over a `<url>...</url>` block extracting `<loc>` and `<lastmod>`.
+#[inline]
+fn parse_url_block(block: &str) -> (Option<String>, Option<String>) {
+    let bytes = block.as_bytes();
+    let mut loc: Option<String> = None;
+    let mut lastmod: Option<String> = None;
+    let mut cursor = 0usize;
+
+    while let Some(open_start) = find_byte(bytes, b'<', cursor) {
+        let Some(open_end) = find_byte(bytes, b'>', open_start + 1) else {
+            break;
+        };
+        let header = bytes[open_start + 1..open_end].trim_ascii();
+        if header.is_empty() || matches!(header[0], b'/' | b'!' | b'?') || header.ends_with(b"/") {
+            cursor = open_end + 1;
+            continue;
+        }
+        let (raw_name, local) = xml_tag_name_and_local(header);
+        if loc.is_none() && local.eq_ignore_ascii_case(b"loc") {
+            if let Some((close_start, next_cursor)) =
+                find_closing_tag(bytes, raw_name, open_end + 1)
+            {
+                let text = clean_xml_text(&block[open_end + 1..close_start]);
+                if !text.is_empty() {
+                    loc = Some(text);
+                }
+                cursor = next_cursor;
+                if loc.is_some() && lastmod.is_some() {
+                    break;
+                }
+                continue;
+            }
+        } else if lastmod.is_none() && local.eq_ignore_ascii_case(b"lastmod") {
+            if let Some((close_start, next_cursor)) =
+                find_closing_tag(bytes, raw_name, open_end + 1)
+            {
+                let text = clean_xml_text(&block[open_end + 1..close_start]);
+                if !text.is_empty() {
+                    lastmod = Some(text);
+                }
+                cursor = next_cursor;
+                if loc.is_some() && lastmod.is_some() {
+                    break;
+                }
+                continue;
+            }
+        }
+        cursor = open_end + 1;
+    }
+    (loc, lastmod)
+}
+
+fn parse_sitemap_xml(xml: &str) -> ParsedSitemap {
+    let mut parsed = ParsedSitemap::default();
+    let bytes = xml.as_bytes();
+
+    let has_sitemapindex = find_ascii_ci(bytes, b"<sitemapindex").is_some()
+        || find_ascii_ci(bytes, b":sitemapindex").is_some();
+    let has_urlset =
+        find_ascii_ci(bytes, b"<urlset").is_some() || find_ascii_ci(bytes, b":urlset").is_some();
+
+    if has_urlset {
+        parsed.urls.reserve(xml.len() / 110);
     }
 
-    if lower.contains("<urlset") || lower.contains(":urlset") {
-        for block in extract_xml_blocks(xml, "url") {
-            if let Some(loc) = extract_xml_tag_text(block, "loc") {
-                if !loc.is_empty() {
-                    let lastmod = extract_xml_tag_text(block, "lastmod").filter(|s| !s.is_empty());
-                    parsed.urls.push(SitemapUrlEntry { loc, lastmod });
+    if has_sitemapindex || has_urlset {
+        let mut cursor = 0usize;
+        while let Some(open_start) = find_byte(bytes, b'<', cursor) {
+            let Some(open_end) = find_byte(bytes, b'>', open_start + 1) else {
+                break;
+            };
+            let header = bytes[open_start + 1..open_end].trim_ascii();
+            if header.is_empty()
+                || matches!(header[0], b'/' | b'!' | b'?')
+                || header.ends_with(b"/")
+            {
+                cursor = open_end + 1;
+                continue;
+            }
+            let (raw_name, local) = xml_tag_name_and_local(header);
+            if has_urlset && local.eq_ignore_ascii_case(b"url") {
+                if let Some((close_start, next_cursor)) =
+                    find_closing_tag(bytes, raw_name, open_end + 1)
+                {
+                    let (loc, lastmod) = parse_url_block(&xml[open_end + 1..close_start]);
+                    if let Some(loc) = loc {
+                        parsed.urls.push(SitemapUrlEntry { loc, lastmod });
+                    }
+                    cursor = next_cursor;
+                    continue;
+                }
+            } else if has_sitemapindex && local.eq_ignore_ascii_case(b"sitemap") {
+                if let Some((close_start, next_cursor)) =
+                    find_closing_tag(bytes, raw_name, open_end + 1)
+                {
+                    let (loc, _) = parse_url_block(&xml[open_end + 1..close_start]);
+                    if let Some(loc) = loc {
+                        parsed.child_sitemaps.push(loc);
+                    }
+                    cursor = next_cursor;
+                    continue;
                 }
             }
+            cursor = open_end + 1;
         }
     }
 
@@ -882,16 +1353,21 @@ fn parse_sitemap_xml(xml: &str) -> ParsedSitemap {
 }
 
 /// Discover RSS/Atom feed URLs from HTML `<link rel="alternate" type="...">` tags.
+#[allow(dead_code)]
 fn discover_feed_links_from_html(base_url: &str, html: &str) -> Vec<String> {
-    let Ok(base) = Url::parse(base_url) else {
+    let Ok(dom) = parse_html(html, &Html5Options::default()) else {
         return Vec::new();
     };
-    let Ok(dom) = parse_html(html, &Html5Options::default()) else {
+    discover_feed_links_from_dom(base_url, &dom)
+}
+
+fn discover_feed_links_from_dom(base_url: &str, dom: &Dom) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    walk_elements(&dom, dom.root, &mut |node_id| {
+    walk_elements(dom, dom.root, &mut |node_id| {
         let node = dom.node(node_id);
         if node.tag != "link" {
             return;
@@ -908,20 +1384,18 @@ fn discover_feed_links_from_html(base_url: &str, html: &str) -> Vec<String> {
         let Some(mime) = dom.attr(node_id, "type") else {
             return;
         };
-        let mime_lower = mime
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let is_feed = matches!(
-            mime_lower.as_str(),
-            "application/rss+xml" | "application/atom+xml" | "application/feed+json"
-        ) || (matches!(mime_lower.as_str(), "application/xml" | "text/xml")
-            && dom.attr(node_id, "href").is_some_and(|h| {
-                let hl = h.to_ascii_lowercase();
-                hl.contains("rss") || hl.contains("atom") || hl.contains("feed")
-            }));
+        let mime_base = mime.split(';').next().unwrap_or("").trim();
+        let is_feed = mime_base.eq_ignore_ascii_case("application/rss+xml")
+            || mime_base.eq_ignore_ascii_case("application/atom+xml")
+            || mime_base.eq_ignore_ascii_case("application/feed+json")
+            || ((mime_base.eq_ignore_ascii_case("application/xml")
+                || mime_base.eq_ignore_ascii_case("text/xml"))
+                && dom.attr(node_id, "href").is_some_and(|h| {
+                    let hb = h.as_bytes();
+                    find_ascii_ci(hb, b"rss").is_some()
+                        || find_ascii_ci(hb, b"atom").is_some()
+                        || find_ascii_ci(hb, b"feed").is_some()
+                }));
         if !is_feed {
             return;
         }
@@ -969,8 +1443,11 @@ fn parse_feed_xml(base_url: &str, xml: &str) -> Vec<RawCandidate> {
     let Ok(base) = Url::parse(base_url) else {
         return Vec::new();
     };
-    let lower = xml.to_ascii_lowercase();
-    if !(lower.contains("<rss") || lower.contains("<feed") || lower.contains("<rdf:rdf")) {
+    let bytes = xml.as_bytes();
+    if find_ascii_ci(bytes, b"<rss").is_none()
+        && find_ascii_ci(bytes, b"<feed").is_none()
+        && find_ascii_ci(bytes, b"<rdf:rdf").is_none()
+    {
         return Vec::new();
     }
 
@@ -1060,42 +1537,45 @@ fn extract_atom_entry_link(block: &str) -> Option<String> {
             continue;
         };
         let rel = extract_xml_attr(inner, "rel");
-        if rel.as_deref().is_none()
-            || rel
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("alternate"))
-        {
-            return Some(decode_xml_entities(&href));
+        if rel.is_none() || rel.is_some_and(|r| r.eq_ignore_ascii_case("alternate")) {
+            return Some(decode_xml_entities(href).into_owned());
         }
         if fallback.is_none() {
-            fallback = Some(decode_xml_entities(&href));
+            fallback = Some(decode_xml_entities(href).into_owned());
         }
     }
     fallback
 }
 
-fn extract_xml_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
-    let lower = tag_inner.to_ascii_lowercase();
-    let needle = format!("{}=", attr_name.to_ascii_lowercase());
+fn extract_xml_attr<'a>(tag_inner: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag_inner.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let nlen = name_bytes.len();
+    if nlen == 0 || bytes.len() <= nlen {
+        return None;
+    }
     let mut search_from = 0usize;
-    while let Some(pos) = lower[search_from..].find(&needle) {
-        let abs = search_from + pos;
-        let boundary_ok = abs == 0
-            || tag_inner.as_bytes()[abs - 1].is_ascii_whitespace()
-            || tag_inner.as_bytes()[abs - 1] == b':';
-        if !boundary_ok {
-            search_from = abs + needle.len();
+    while search_from + nlen < bytes.len() {
+        let Some(rel) = find_ascii_ci(&bytes[search_from..], name_bytes) else {
+            break;
+        };
+        let abs = search_from + rel;
+        let boundary_ok =
+            abs == 0 || bytes[abs - 1].is_ascii_whitespace() || bytes[abs - 1] == b':';
+        let eq_pos = abs + nlen;
+        if !boundary_ok || eq_pos >= bytes.len() || bytes[eq_pos] != b'=' {
+            search_from = abs + 1;
             continue;
         }
-        let after_eq = tag_inner[abs + needle.len()..].trim_start();
+        let after_eq = tag_inner[eq_pos + 1..].trim_start();
         let quote = after_eq.chars().next()?;
         if quote == '"' || quote == '\'' {
             let rest = &after_eq[quote.len_utf8()..];
             if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_owned());
+                return Some(&rest[..end]);
             }
         }
-        search_from = abs + needle.len();
+        search_from = eq_pos + 1;
     }
     None
 }
@@ -1105,6 +1585,16 @@ fn extract_xml_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
 fn extract_page_links(
     base_url: &str,
     html: &str,
+    target_host: &str,
+    include_subdomains: bool,
+) -> Vec<RawCandidate> {
+    extract_page_links_with_dom(base_url, html, None, target_host, include_subdomains)
+}
+
+fn extract_page_links_with_dom(
+    base_url: &str,
+    html: &str,
+    dom: Option<&Dom>,
     target_host: &str,
     include_subdomains: bool,
 ) -> Vec<RawCandidate> {
@@ -1119,40 +1609,44 @@ fn extract_page_links(
         return Vec::new();
     };
 
-    let anchor_map = collect_anchor_titles(base_url, html);
-    urls.into_iter()
-        .filter(|u| {
-            Url::parse(u)
-                .ok()
-                .and_then(|parsed| {
-                    parsed
-                        .host_str()
-                        .map(|h| host_allowed(h, target_host, include_subdomains))
-                })
-                .unwrap_or(false)
-        })
-        .map(|u| {
-            let title = anchor_map.get(&u).cloned();
-            RawCandidate {
-                url: u,
-                source: MapSource::PageLinks,
-                title,
-                description: None,
-                lastmod: None,
-            }
-        })
-        .collect()
+    let anchor_map = match dom {
+        Some(parsed) => collect_anchor_titles_from_dom(base_url, parsed),
+        None => match parse_html(html, &Html5Options::default()) {
+            Ok(parsed) => collect_anchor_titles_from_dom(base_url, &parsed),
+            Err(_) => HashMap::new(),
+        },
+    };
+    let mut out = Vec::with_capacity(urls.len());
+    for u in urls {
+        let allowed = Url::parse(&u)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .host_str()
+                    .map(|h| host_allowed(h, target_host, include_subdomains))
+            })
+            .unwrap_or(false);
+        if !allowed {
+            continue;
+        }
+        let title = anchor_map.get(&u).cloned();
+        out.push(RawCandidate {
+            url: u,
+            source: MapSource::PageLinks,
+            title,
+            description: None,
+            lastmod: None,
+        });
+    }
+    out
 }
 
-fn collect_anchor_titles(base_url: &str, html: &str) -> HashMap<String, String> {
+fn collect_anchor_titles_from_dom(base_url: &str, dom: &Dom) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(base) = Url::parse(base_url) else {
         return map;
     };
-    let Ok(dom) = parse_html(html, &Html5Options::default()) else {
-        return map;
-    };
-    walk_elements(&dom, dom.root, &mut |node_id| {
+    walk_elements(dom, dom.root, &mut |node_id| {
         let node = dom.node(node_id);
         if node.tag != "a" && node.tag != "area" {
             return;
@@ -1169,7 +1663,7 @@ fn collect_anchor_titles(base_url: &str, html: &str) -> HashMap<String, String> 
         if map.contains_key(&canon) {
             return;
         }
-        let text = collapse_whitespace(&collect_text(&dom, node_id));
+        let text = collapse_whitespace(&collect_text(dom, node_id));
         let label = if !text.is_empty() {
             text
         } else {
@@ -1219,47 +1713,48 @@ fn collect_text_into(dom: &Dom, id: NodeId, buf: &mut String) {
 }
 
 fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
-/// Extract inner XML slices for every `<[ns:]tag ...>...</[ns:]tag>` element.
+/// Extract inner XML slices for every `<[ns:]tag ...>...</[ns:]tag>` element (zero-alloc scan).
 fn extract_xml_blocks<'a>(xml: &'a str, local_tag: &str) -> Vec<&'a str> {
     let mut blocks = Vec::new();
-    let lower = xml.to_ascii_lowercase();
-    let target = local_tag.to_ascii_lowercase();
+    let bytes = xml.as_bytes();
+    let target = local_tag.as_bytes();
     let mut cursor = 0usize;
 
-    while let Some(open_rel) = lower[cursor..].find('<') {
-        let open_start = cursor + open_rel;
-        let Some(open_end_rel) = lower[open_start..].find('>') else {
+    while let Some(open_start) = find_byte(bytes, b'<', cursor) {
+        let Some(open_end) = find_byte(bytes, b'>', open_start + 1) else {
             break;
         };
-        let open_end = open_start + open_end_rel;
-        let tag_header = &lower[open_start + 1..open_end];
-        let trimmed = tag_header.trim();
-        if trimmed.starts_with('/') || trimmed.starts_with('!') || trimmed.starts_with('?') {
+        let header = bytes[open_start + 1..open_end].trim_ascii();
+        if header.is_empty() || matches!(header[0], b'/' | b'!' | b'?') || header.ends_with(b"/") {
             cursor = open_end + 1;
             continue;
         }
-        let raw_name = trimmed
-            .split(|c: char| c.is_ascii_whitespace() || c == '/')
-            .next()
-            .unwrap_or("");
-        let local = raw_name.rsplit(':').next().unwrap_or(raw_name);
-        if local != target || trimmed.ends_with('/') {
+        let (raw_name, local) = xml_tag_name_and_local(header);
+        if !local.eq_ignore_ascii_case(target) {
             cursor = open_end + 1;
             continue;
         }
-        let close_needle = format!("</{raw_name}");
-        if let Some(close_rel) = lower[open_end + 1..].find(&close_needle) {
-            let close_start = open_end + 1 + close_rel;
-            let content = &xml[open_end + 1..close_start];
-            blocks.push(content);
-            if let Some(close_gt) = lower[close_start..].find('>') {
-                cursor = close_start + close_gt + 1;
-            } else {
-                break;
-            }
+        if let Some((close_start, next_cursor)) = find_closing_tag(bytes, raw_name, open_end + 1) {
+            blocks.push(&xml[open_end + 1..close_start]);
+            cursor = next_cursor;
         } else {
             cursor = open_end + 1;
         }
@@ -1269,10 +1764,27 @@ fn extract_xml_blocks<'a>(xml: &'a str, local_tag: &str) -> Vec<&'a str> {
 }
 
 fn extract_xml_tag_text(xml: &str, local_tag: &str) -> Option<String> {
-    extract_xml_blocks(xml, local_tag)
-        .into_iter()
-        .next()
-        .map(clean_xml_text)
+    let bytes = xml.as_bytes();
+    let target = local_tag.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(open_start) = find_byte(bytes, b'<', cursor) {
+        let Some(open_end) = find_byte(bytes, b'>', open_start + 1) else {
+            break;
+        };
+        let header = bytes[open_start + 1..open_end].trim_ascii();
+        if header.is_empty() || matches!(header[0], b'/' | b'!' | b'?') || header.ends_with(b"/") {
+            cursor = open_end + 1;
+            continue;
+        }
+        let (raw_name, local) = xml_tag_name_and_local(header);
+        if local.eq_ignore_ascii_case(target) {
+            if let Some((close_start, _)) = find_closing_tag(bytes, raw_name, open_end + 1) {
+                return Some(clean_xml_text(&xml[open_end + 1..close_start]));
+            }
+        }
+        cursor = open_end + 1;
+    }
+    None
 }
 
 fn extract_all_xml_tag_texts(xml: &str, local_tag: &str) -> Vec<String> {
@@ -1282,6 +1794,7 @@ fn extract_all_xml_tag_texts(xml: &str, local_tag: &str) -> Vec<String> {
         .collect()
 }
 
+#[inline]
 fn clean_xml_text(raw: &str) -> String {
     let trimmed = raw.trim();
     let unwrapped = if let Some(after_start) = trimmed.strip_prefix("<![CDATA[") {
@@ -1292,16 +1805,70 @@ fn clean_xml_text(raw: &str) -> String {
     } else {
         trimmed
     };
-    decode_xml_entities(unwrapped).trim().to_owned()
+    match decode_xml_entities(unwrapped) {
+        Cow::Borrowed(s) => s.to_owned(),
+        Cow::Owned(s) => {
+            let trimmed_owned = s.trim();
+            if trimmed_owned.len() == s.len() {
+                s
+            } else {
+                trimmed_owned.to_owned()
+            }
+        }
+    }
 }
 
-fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
+/// Zero-alloc fast-path XML entity decoder: returns `Cow::Borrowed` when no `&` is present,
+/// and decodes all standard entities in a single pass otherwise.
+#[inline]
+fn decode_xml_entities(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first_amp) = bytes.iter().position(|&b| b == b'&') else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first_amp]);
+    let mut i = first_amp;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &bytes[i..];
+            if rest.starts_with(b"&amp;") {
+                out.push('&');
+                i += 5;
+                continue;
+            } else if rest.starts_with(b"&lt;") {
+                out.push('<');
+                i += 4;
+                continue;
+            } else if rest.starts_with(b"&gt;") {
+                out.push('>');
+                i += 4;
+                continue;
+            } else if rest.starts_with(b"&quot;") {
+                out.push('"');
+                i += 6;
+                continue;
+            } else if rest.starts_with(b"&apos;") {
+                out.push('\'');
+                i += 6;
+                continue;
+            } else if rest.starts_with(b"&#39;") {
+                out.push('\'');
+                i += 5;
+                continue;
+            }
+            out.push('&');
+            i += 1;
+        } else {
+            let next_amp = bytes[i..]
+                .iter()
+                .position(|&b| b == b'&')
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&s[i..next_amp]);
+            i = next_amp;
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn strip_html_tags(s: &str) -> String {
@@ -1504,5 +2071,107 @@ Sitemap: https://example.com/sitemap-index.xml
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].url, "https://example.com/docs/auth");
         assert!(ranked[0].score.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn map_crawler_bench_a_sitemap_50k() {
+        let mut xml = String::with_capacity(6 * 1024 * 1024);
+        xml.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+        );
+        for i in 0..50_000usize {
+            let url = match i % 20 {
+                0 => format!(
+                    "https://docs.example.com/guide/oauth2/authentication-flow-{i}?tab=api&amp;v=2"
+                ),
+                1 => format!("<![CDATA[https://docs.example.com/reference/streaming-api-{i}]]>"),
+                2 => format!("https://docs.example.com/assets/diagram-{i}.png"),
+                3 => format!("https://other.example.org/external/page-{i}"),
+                4 => format!(
+                    "https://docs.example.com/guide/section-{}/page-{}#top",
+                    i / 100,
+                    i % 50
+                ),
+                _ => format!(
+                    "https://docs.example.com/docs/section-{}/article-{i}",
+                    i % 200
+                ),
+            };
+            xml.push_str("  <url><loc>");
+            xml.push_str(&url);
+            xml.push_str("</loc><lastmod>2026-12-01</lastmod></url>\n");
+        }
+        xml.push_str("</urlset>\n");
+
+        let t0 = Instant::now();
+        let parsed = parse_sitemap_xml(&xml);
+        let t_parse = t0.elapsed();
+
+        let candidates: Vec<RawCandidate> = parsed
+            .urls
+            .into_iter()
+            .map(|entry| RawCandidate {
+                url: entry.loc,
+                source: MapSource::Sitemap,
+                title: None,
+                description: None,
+                lastmod: entry.lastmod,
+            })
+            .collect();
+
+        let t1 = Instant::now();
+        let (merged, counts) = merge_and_deduplicate(candidates, "docs.example.com", false, false);
+        let t_dedup = t1.elapsed();
+
+        let t2 = Instant::now();
+        let ranked = rank_and_filter_entries(merged, "oauth2 authentication streaming");
+        let t_rank = t2.elapsed();
+
+        let total = t_parse + t_dedup + t_rank;
+        println!(
+            "[BENCH-A sitemap 50k] xml_bytes={} sitemap_kept={} ranked={} | parse={:.2}ms dedup={:.2}ms rank={:.2}ms TOTAL={:.2}ms",
+            xml.len(),
+            counts.sitemap,
+            ranked.len(),
+            t_parse.as_secs_f64() * 1000.0,
+            t_dedup.as_secs_f64() * 1000.0,
+            t_rank.as_secs_f64() * 1000.0,
+            total.as_secs_f64() * 1000.0,
+        );
+        assert_eq!(counts.sitemap, 45_000);
+        assert_eq!(ranked.len(), 5_000);
+    }
+
+    #[test]
+    #[ignore]
+    fn map_crawler_bench_b1_robots_sitemaps() {
+        let mut robots = String::with_capacity(256 * 1024);
+        for i in 0..10_000usize {
+            match i % 10 {
+                0 => robots.push_str(&format!("User-agent: bot-{i}\n")),
+                1 => robots.push_str(&format!("Disallow: /private/section-{i}/\n")),
+                2 => robots.push_str(&format!("Allow: /public/section-{i}/\n")),
+                3 => robots.push_str(&format!(
+                    "Sitemap: https://docs.example.com/sitemaps/sitemap-{}.xml.gz # shard\n",
+                    i % 500
+                )),
+                _ => robots.push_str(&format!("Disallow: /tmp/cache-{i}\n")),
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut total_found = 0usize;
+        for _ in 0..20 {
+            let sitemaps = parse_robots_sitemaps("https://docs.example.com/robots.txt", &robots);
+            total_found += sitemaps.len();
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "[BENCH-B1 robots sitemaps x20 over 10k lines] total_found={} | elapsed={:.2}ms",
+            total_found,
+            elapsed.as_secs_f64() * 1000.0,
+        );
+        assert_eq!(total_found, 20 * 50);
     }
 }

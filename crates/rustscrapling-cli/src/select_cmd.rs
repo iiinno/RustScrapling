@@ -7,7 +7,7 @@ use rustscrapling_adaptive::{
 use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
 use rustscrapling_dom::libxml_backend::{parse_html as parse_libxml, CompatOptions};
 use rustscrapling_dom::serialize::outer_html;
-use rustscrapling_dom::{Dom, NodeId};
+use rustscrapling_dom::{Dom, NodeId, NodeKind};
 use rustscrapling_select::css::css;
 use rustscrapling_select::generate::{
     generate_css_selector, generate_full_css_selector, generate_full_xpath_selector,
@@ -73,27 +73,130 @@ enum ResultItem {
     Text(String),
 }
 
+#[cfg(test)]
 fn normalize_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
+#[cfg(test)]
+#[inline]
 fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
-    if max_chars == 0 {
+    if max_chars == 0 || s.len() <= max_chars {
         return (s.to_owned(), false);
     }
-    let mut chars = s.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    let truncated = chars.next().is_some();
-    (prefix, truncated)
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (s[..byte_idx].to_owned(), true),
+        None => (s.to_owned(), false),
+    }
+}
+
+#[inline]
+fn truncate_chars_owned(mut s: String, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 || s.len() <= max_chars {
+        return (s, false);
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => {
+            s.truncate(byte_idx);
+            (s, true)
+        }
+        None => (s, false),
+    }
+}
+
+/// Walk a DOM subtree and collect whitespace-normalized text directly into a single
+/// buffer, stopping immediately once `max_chars` characters (+1 overflow) are reached.
+fn collect_normalized_text_bounded(dom: &Dom, id: NodeId, max_chars: usize) -> (String, bool) {
+    let cap = if max_chars == 0 {
+        128
+    } else {
+        max_chars.min(256)
+    };
+    let mut out = String::with_capacity(cap);
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    fn walk(
+        dom: &Dom,
+        id: NodeId,
+        max_chars: usize,
+        out: &mut String,
+        count: &mut usize,
+        pending_space: &mut bool,
+        truncated: &mut bool,
+    ) {
+        if *truncated {
+            return;
+        }
+        let node = dom.node(id);
+        if node.kind == NodeKind::Text {
+            for ch in node.data.chars() {
+                if ch.is_whitespace() {
+                    if *count > 0 {
+                        *pending_space = true;
+                    }
+                } else {
+                    if *pending_space {
+                        if max_chars > 0 && *count >= max_chars {
+                            *truncated = true;
+                            return;
+                        }
+                        out.push(' ');
+                        *count += 1;
+                        *pending_space = false;
+                    }
+                    if max_chars > 0 && *count >= max_chars {
+                        *truncated = true;
+                        return;
+                    }
+                    out.push(ch);
+                    *count += 1;
+                }
+            }
+            return;
+        }
+        for &child in dom.children(id) {
+            walk(dom, child, max_chars, out, count, pending_space, truncated);
+            if *truncated {
+                return;
+            }
+        }
+    }
+
+    walk(
+        dom,
+        id,
+        max_chars,
+        &mut out,
+        &mut count,
+        &mut pending_space,
+        &mut truncated,
+    );
+    (out, truncated)
 }
 
 fn build_select_element(dom: &Dom, id: NodeId, opts: SelectRenderOptions) -> SelectElementMatch {
     let path = dom.element_path(id);
-    let normalized_text = normalize_whitespace(&dom.text_content(id));
-    let (text, text_truncated) = truncate_chars(&normalized_text, opts.text_max_chars);
+    let (text, text_truncated) = collect_normalized_text_bounded(dom, id, opts.text_max_chars);
     let (html, html_truncated) = if opts.include_html {
         let raw_html = outer_html(dom, id);
-        let (h, trunc) = truncate_chars(&raw_html, opts.html_max_chars);
+        let (h, trunc) = truncate_chars_owned(raw_html, opts.html_max_chars);
         (Some(h), trunc)
     } else {
         (None, false)
@@ -107,29 +210,141 @@ fn build_select_element(dom: &Dom, id: NodeId, opts: SelectRenderOptions) -> Sel
     }
 }
 
-fn select_element_json(m: &SelectElementMatch, include_schema_version: bool) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+fn push_select_element_json(
+    out: &mut String,
+    m: &SelectElementMatch,
+    include_schema_version: bool,
+) {
     if include_schema_version {
-        obj.insert("schema_version".to_owned(), json!(1));
+        out.push_str("{\"schema_version\":1,\"kind\":\"element\",\"path\":");
+    } else {
+        out.push_str("{\"kind\":\"element\",\"path\":");
     }
-    obj.insert("kind".to_owned(), json!("element"));
-    obj.insert("path".to_owned(), json!(m.path));
-    obj.insert("text".to_owned(), json!(m.text));
-    obj.insert(
-        "truncated".to_owned(),
-        json!(m.text_truncated || m.html_truncated),
-    );
+    push_json_str(out, &m.path);
+    out.push_str(",\"text\":");
+    push_json_str(out, &m.text);
+    out.push_str(",\"truncated\":");
+    out.push_str(if m.text_truncated || m.html_truncated {
+        "true"
+    } else {
+        "false"
+    });
     if let Some(html) = &m.html {
-        obj.insert("html".to_owned(), json!(html));
+        out.push_str(",\"html\":");
+        push_json_str(out, html);
     }
-    serde_json::Value::Object(obj)
+    out.push('}');
+}
+
+fn push_escaped_html(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
 }
 
 fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    push_escaped_html(&mut out, s);
+    out
+}
+
+fn push_md_backtick_escaped(out: &mut String, s: &str) {
+    if !s.as_bytes().contains(&b'`') {
+        out.push_str(s);
+        return;
+    }
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'`' {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            out.push_str("\\`");
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn estimate_render_capacity(items: &[ResultItem], format: OutputFormat) -> usize {
+    let mut total = 128usize;
+    let overhead = match format {
+        OutputFormat::Json | OutputFormat::Ndjson => 72,
+        OutputFormat::Html => 36,
+        OutputFormat::Text | OutputFormat::Md => 24,
+    };
+    for item in items {
+        total += overhead;
+        match item {
+            ResultItem::Element(p) | ResultItem::Text(p) => total += p.len(),
+            ResultItem::SelectElement(m) => {
+                total += m.path.len() + m.text.len();
+                if let Some(h) = &m.html {
+                    if matches!(format, OutputFormat::Json | OutputFormat::Ndjson) {
+                        total += h.len() + 16;
+                    }
+                }
+            }
+        }
+    }
+    total
 }
 
 fn render_items(
@@ -139,95 +354,137 @@ fn render_items(
     truncated: bool,
     format: OutputFormat,
 ) -> String {
-    let out = match format {
-        OutputFormat::Json => json!({
-            "schema_version": 1,
-            "command": command,
-            "parser": parser,
-            "truncated": truncated,
-            "results": items.iter().map(|item| match item {
-                ResultItem::Element(path) => json!({"kind": "element", "path": path}),
-                ResultItem::SelectElement(m) => select_element_json(m, false),
-                ResultItem::Text(value) => json!({"kind": "text", "value": value}),
-            }).collect::<Vec<_>>(),
-        })
-        .to_string(),
-        OutputFormat::Ndjson => items
-            .iter()
-            .map(|item| match item {
-                ResultItem::Element(path) => {
-                    json!({"schema_version": 1, "kind": "element", "path": path}).to_string()
+    let mut out = String::with_capacity(estimate_render_capacity(items, format));
+    match format {
+        OutputFormat::Json => {
+            out.push_str("{\"schema_version\":1,\"command\":");
+            push_json_str(&mut out, command);
+            out.push_str(",\"parser\":");
+            push_json_str(&mut out, parser);
+            out.push_str(",\"truncated\":");
+            out.push_str(if truncated { "true" } else { "false" });
+            out.push_str(",\"results\":[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
                 }
-                ResultItem::SelectElement(m) => select_element_json(m, true).to_string(),
-                ResultItem::Text(value) => {
-                    json!({"schema_version": 1, "kind": "text", "value": value}).to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        OutputFormat::Text => items
-            .iter()
-            .map(|item| match item {
-                ResultItem::Element(path) | ResultItem::Text(path) => path.clone(),
-                ResultItem::SelectElement(m) => {
-                    if m.text.is_empty() {
-                        m.path.clone()
-                    } else if m.text_truncated {
-                        format!("{}\t{}... [truncated]", m.path, m.text)
-                    } else {
-                        format!("{}\t{}", m.path, m.text)
-                    }
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        OutputFormat::Md => items
-            .iter()
-            .map(|item| match item {
-                ResultItem::Element(path) => format!("- `{}`", path.replace('`', "\\`")),
-                ResultItem::SelectElement(m) => {
-                    let escaped_path = m.path.replace('`', "\\`");
-                    if m.text.is_empty() {
-                        format!("- `{escaped_path}`")
-                    } else if m.text_truncated {
-                        format!("- `{escaped_path}`: {}... [truncated]", m.text)
-                    } else {
-                        format!("- `{escaped_path}`: {}", m.text)
-                    }
-                }
-                ResultItem::Text(value) => format!("- {}", value),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        OutputFormat::Html => {
-            let mut html = String::from("<ul>");
-            for item in items {
                 match item {
-                    ResultItem::Element(value) | ResultItem::Text(value) => {
-                        html.push_str("<li>");
-                        html.push_str(&escape_html(value));
-                        html.push_str("</li>");
+                    ResultItem::Element(path) => {
+                        out.push_str("{\"kind\":\"element\",\"path\":");
+                        push_json_str(&mut out, path);
+                        out.push('}');
                     }
-                    ResultItem::SelectElement(m) => {
-                        html.push_str("<li><code>");
-                        html.push_str(&escape_html(&m.path));
-                        html.push_str("</code>");
-                        if !m.text.is_empty() {
-                            html.push_str(": ");
-                            html.push_str(&escape_html(&m.text));
-                            if m.text_truncated {
-                                html.push_str("... [truncated]");
-                            }
-                        }
-                        html.push_str("</li>");
+                    ResultItem::SelectElement(m) => push_select_element_json(&mut out, m, false),
+                    ResultItem::Text(value) => {
+                        out.push_str("{\"kind\":\"text\",\"value\":");
+                        push_json_str(&mut out, value);
+                        out.push('}');
                     }
                 }
             }
-            html.push_str("</ul>");
-            html
+            out.push_str("]}\n");
         }
-    };
-    format!("{out}\n")
+        OutputFormat::Ndjson => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                match item {
+                    ResultItem::Element(path) => {
+                        out.push_str("{\"schema_version\":1,\"kind\":\"element\",\"path\":");
+                        push_json_str(&mut out, path);
+                        out.push('}');
+                    }
+                    ResultItem::SelectElement(m) => push_select_element_json(&mut out, m, true),
+                    ResultItem::Text(value) => {
+                        out.push_str("{\"schema_version\":1,\"kind\":\"text\",\"value\":");
+                        push_json_str(&mut out, value);
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        OutputFormat::Text => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                match item {
+                    ResultItem::Element(path) | ResultItem::Text(path) => out.push_str(path),
+                    ResultItem::SelectElement(m) => {
+                        out.push_str(&m.path);
+                        if !m.text.is_empty() {
+                            out.push('\t');
+                            out.push_str(&m.text);
+                            if m.text_truncated {
+                                out.push_str("... [truncated]");
+                            }
+                        }
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        OutputFormat::Md => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                match item {
+                    ResultItem::Element(path) => {
+                        out.push_str("- `");
+                        push_md_backtick_escaped(&mut out, path);
+                        out.push('`');
+                    }
+                    ResultItem::SelectElement(m) => {
+                        out.push_str("- `");
+                        push_md_backtick_escaped(&mut out, &m.path);
+                        out.push('`');
+                        if !m.text.is_empty() {
+                            out.push_str(": ");
+                            out.push_str(&m.text);
+                            if m.text_truncated {
+                                out.push_str("... [truncated]");
+                            }
+                        }
+                    }
+                    ResultItem::Text(value) => {
+                        out.push_str("- ");
+                        out.push_str(value);
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        OutputFormat::Html => {
+            out.push_str("<ul>");
+            for item in items {
+                match item {
+                    ResultItem::Element(value) | ResultItem::Text(value) => {
+                        out.push_str("<li>");
+                        push_escaped_html(&mut out, value);
+                        out.push_str("</li>");
+                    }
+                    ResultItem::SelectElement(m) => {
+                        out.push_str("<li><code>");
+                        push_escaped_html(&mut out, &m.path);
+                        out.push_str("</code>");
+                        if !m.text.is_empty() {
+                            out.push_str(": ");
+                            push_escaped_html(&mut out, &m.text);
+                            if m.text_truncated {
+                                out.push_str("... [truncated]");
+                            }
+                        }
+                        out.push_str("</li>");
+                    }
+                }
+            }
+            out.push_str("</ul>\n");
+        }
+    }
+    out
 }
 
 fn output_items(
@@ -254,7 +511,7 @@ fn output_items(
 
     let content = match opts.max_chars {
         None => full,
-        Some(limit) if full.chars().count() <= limit => full,
+        Some(limit) if full.len() <= limit || full.chars().count() <= limit => full,
         Some(limit) => {
             // Keep JSON/NDJSON records intact. Find the longest prefix of
             // results that fits; never slice in the middle of UTF-8 or JSON.
@@ -262,18 +519,15 @@ fn output_items(
             let mut high = items.len();
             while low < high {
                 let mid = low + (high - low).div_ceil(2);
-                if render_items(command, parser, &items[..mid], true, opts.format)
-                    .chars()
-                    .count()
-                    <= limit
-                {
+                let candidate = render_items(command, parser, &items[..mid], true, opts.format);
+                if candidate.len() <= limit || candidate.chars().count() <= limit {
                     low = mid;
                 } else {
                     high = mid - 1;
                 }
             }
             let shortened = render_items(command, parser, &items[..low], true, opts.format);
-            if shortened.chars().count() > limit {
+            if shortened.len() > limit && shortened.chars().count() > limit {
                 return Err(format!(
                     "--max-chars {limit} is too small for the output envelope"
                 ));
@@ -769,5 +1023,97 @@ mod tests {
             html_out,
             "<ul><li><code>/html/body/p</code>: abcd... [truncated]</li></ul>\n"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn map_crawler_bench_c_select_300kb() {
+        use std::time::Instant;
+
+        let mut html = String::with_capacity(320 * 1024);
+        html.push_str("<!doctype html><html><head><title>Bench</title></head><body><header><nav>");
+        for i in 0..20usize {
+            html.push_str(&format!("<a href=\"/nav/{i}\">Nav {i}</a>"));
+        }
+        html.push_str("</nav></header><main>");
+        for i in 0..1_200usize {
+            let tier = if i % 5 == 0 { "pro" } else { "std" };
+            html.push_str(&format!(
+                "<article class=\"card\" data-id=\"{i}\" data-tier=\"{tier}\">\
+                 <h2>  Article Title   #{i}\n\t  with   extra   whitespace  </h2>\
+                 <p class=\"summary\">Summary paragraph for item {i} with &amp; entities &lt;demo&gt; and \"quotes\" repeated for realistic sizing in DOM selection.</p>\
+                 <div class=\"meta\"><time>2026-12-01</time><span class=\"tag\">rust</span></div>\
+                 <a class=\"cta\" href=\"/item/{i}\">Read more {i}</a>\
+                 </article>\n"
+            ));
+        }
+        html.push_str("</main><footer><a href=\"/about\">About</a><a href=\"/privacy\">Privacy</a></footer></body></html>");
+        assert!(html.len() >= 300_000, "html len = {}", html.len());
+
+        let selectors = [
+            "article.card h2",
+            "article.card p.summary",
+            "article.card a.cta",
+            "article.card span.tag",
+            "article.card[data-tier=\"pro\"]",
+            "div.meta time",
+            "header nav a",
+            "footer a",
+        ];
+        let select_opts = SelectRenderOptions {
+            include_html: true,
+            text_max_chars: DEFAULT_SELECT_TEXT_MAX_CHARS,
+            html_max_chars: DEFAULT_SELECT_HTML_MAX_CHARS,
+        };
+
+        let t0 = Instant::now();
+        let dom = parse_html5(&html, &Html5Options::default()).unwrap();
+        let root = dom.document_element().unwrap();
+        let t_parse = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut all_items: Vec<ResultItem> = Vec::new();
+        for sel in selectors {
+            let matches = css(&dom, root, sel).unwrap();
+            for m in matches {
+                match m {
+                    Selection::Element(id) => {
+                        all_items.push(ResultItem::SelectElement(build_select_element(
+                            &dom,
+                            id,
+                            select_opts,
+                        )));
+                    }
+                    Selection::Text(t) => all_items.push(ResultItem::Text(t)),
+                }
+            }
+        }
+        let t_select_build = t1.elapsed();
+
+        let t2 = Instant::now();
+        let mut rendered_bytes = 0usize;
+        for fmt in [
+            OutputFormat::Json,
+            OutputFormat::Ndjson,
+            OutputFormat::Text,
+            OutputFormat::Md,
+            OutputFormat::Html,
+        ] {
+            rendered_bytes += render_items("select", "html5", &all_items, false, fmt).len();
+        }
+        let t_render = t2.elapsed();
+
+        let total = t_parse + t_select_build + t_render;
+        println!(
+            "[BENCH-C select 300KB x8 selectors] html_bytes={} matched_items={} rendered_bytes={} | parse={:.2}ms select+build={:.2}ms render_5fmts={:.2}ms TOTAL={:.2}ms",
+            html.len(),
+            all_items.len(),
+            rendered_bytes,
+            t_parse.as_secs_f64() * 1000.0,
+            t_select_build.as_secs_f64() * 1000.0,
+            t_render.as_secs_f64() * 1000.0,
+            total.as_secs_f64() * 1000.0,
+        );
+        assert_eq!(all_items.len(), 6_262);
     }
 }
