@@ -22,7 +22,9 @@ use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::transport::{BrowserError, CdpEvent};
-use crate::{BrowserPage, READY_LOAD_GRACE, THIN_PAGE_TEXT};
+#[cfg(test)]
+use crate::READY_LOAD_GRACE;
+use crate::{BrowserPage, THIN_PAGE_TEXT};
 
 /// Delay before the first probe while `Page.navigate` has not replied and no
 /// main-frame commit event was observed yet. Keeps fast Chrome navigations and
@@ -104,6 +106,7 @@ pub(crate) struct PendingNavTiming {
 }
 
 impl PendingNavTiming {
+    #[cfg(test)]
     pub(crate) const DEFAULT: Self = Self {
         probe_grace: PENDING_NAV_PROBE_GRACE,
         commit_probe_grace: READY_LOAD_GRACE,
@@ -525,17 +528,13 @@ fn handle_session_event(
 
 impl BrowserPage {
     async fn probe_pending_navigation(&self, timeout: Duration) -> ProbeAttempt {
-        let result = self
-            .raw_within(
-                "Runtime.evaluate",
-                json!({
-                    "expression": PROBE_EXPRESSION,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                }),
-                timeout,
-            )
-            .await;
+        let result = if self.capabilities().supports_isolated_world {
+            self.evaluate_isolated_raw_within(PROBE_EXPRESSION, false, timeout)
+                .await
+        } else {
+            self.evaluate_main_raw_within(PROBE_EXPRESSION, false, timeout)
+                .await
+        };
         classify_probe_result(result)
     }
 
@@ -550,10 +549,7 @@ impl BrowserPage {
         receiver: &mut broadcast::Receiver<CdpEvent>,
         allow_early_ready: bool,
     ) -> Result<PendingNavOutcome, BrowserError> {
-        let timing = PendingNavTiming {
-            allow_early_ready,
-            ..PendingNavTiming::DEFAULT
-        };
+        let timing = self.capabilities().pending_nav_timing(allow_early_ready);
         self.await_navigate_or_ready_with_timing(
             url,
             params,

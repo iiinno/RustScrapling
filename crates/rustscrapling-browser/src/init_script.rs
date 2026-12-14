@@ -14,6 +14,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::BrowserError;
 
@@ -25,9 +26,33 @@ pub const INIT_SCRIPT_CDP_METHOD: &str = "Page.addScriptToEvaluateOnNewDocument"
 
 /// A JavaScript file that passed upstream's validation (`_is_invalid_file_path`)
 /// and has been read into memory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Pre-serializes the CDP `params` JSON (`{"source":...}`) once at construction
+/// time so registering the script on every opened page avoids intermediate
+/// `serde_json::Value` maps and repeated JS string escaping.
+#[derive(Clone, Debug)]
 pub struct InitScript {
-    source: String,
+    source: Arc<str>,
+    cdp_params_json: Arc<str>,
+}
+
+impl PartialEq for InitScript {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for InitScript {}
+
+fn encode_cdp_params_json(source: &str) -> Arc<str> {
+    let mut buf = String::with_capacity(source.len() + 16);
+    buf.push_str(r#"{"source":"#);
+    // `serde_json::to_string` on `&str` always succeeds and emits a valid
+    // JSON string literal with exact escaping.
+    let escaped = serde_json::to_string(source).unwrap_or_else(|_| "\"\"".to_owned());
+    buf.push_str(&escaped);
+    buf.push('}');
+    Arc::from(buf)
 }
 
 impl InitScript {
@@ -52,21 +77,33 @@ impl InitScript {
                 path: shown.clone(),
                 reason: error.to_string(),
             })?;
-        Ok(Self { source })
+        Ok(Self::from_source(source))
     }
 
     /// Build a script from source the caller already holds. Callers that take a
     /// path from a user go through [`Self::from_path`] instead, so the same
     /// validation runs.
     pub fn from_source(source: impl Into<String>) -> Self {
+        let source = source.into();
+        let cdp_params_json = encode_cdp_params_json(&source);
         Self {
-            source: source.into(),
+            source: Arc::from(source),
+            cdp_params_json,
         }
     }
 
     /// The JavaScript registered in every new document.
+    #[inline]
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// Pre-serialized CDP `params` JSON (`{"source":"..."}`) for fast-path
+    /// `Page.addScriptToEvaluateOnNewDocument` framing without per-page
+    /// re-escaping or `serde_json::Value` heap allocations.
+    #[inline]
+    pub(crate) fn cdp_params_json(&self) -> &str {
+        &self.cdp_params_json
     }
 }
 
@@ -124,6 +161,8 @@ mod tests {
         std::fs::write(&path, "window.__init = 1;\n").unwrap();
         let script = InitScript::from_path(&path).expect("valid path");
         assert_eq!(script.source(), "window.__init = 1;\n");
+        let parsed: serde_json::Value = serde_json::from_str(script.cdp_params_json()).unwrap();
+        assert_eq!(parsed["source"], "window.__init = 1;\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 

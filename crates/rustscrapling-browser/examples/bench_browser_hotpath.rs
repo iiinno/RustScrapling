@@ -13,6 +13,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
+use rustscrapling_browser::bench_support::{
+    format_init_script_command, format_isolated_eval_command,
+};
 use rustscrapling_browser::nav_ready::{
     parse_nav_probe, NavProbe, NavReadinessTracker, PostCommitReadiness,
 };
@@ -21,8 +24,12 @@ use rustscrapling_browser::pre_extract::{
     select_unfold_accordion_candidate, select_unfold_tabs, AccordionCandidate, ConsentCandidate,
     ExpandCandidate, HarvestedTab, TabCandidate,
 };
-use rustscrapling_browser::{DestinationResolver, GuardResolving, NetGuard, SmartResourceFilter};
+use rustscrapling_browser::{
+    chrome_launch_args, upstream_launch_args, DestinationResolver, GuardResolving, InitScript,
+    LaunchOptions, NetGuard, SmartResourceFilter,
+};
 use serde_json::json;
+use std::path::Path;
 
 struct StaticPublicResolver;
 
@@ -425,10 +432,58 @@ async fn main() {
         b_elapsed.as_secs_f64() * 1e3,
         b_elapsed.as_secs_f64() * 1e6 / pre_iters as f64
     );
+    // --- (d1) Chrome launch flag assembly + feature switch merging (10,000 calls) ---
+    let mut launch_opts = LaunchOptions::new("/usr/bin/chromium");
+    launch_opts.extra_args = upstream_launch_args(true);
+    let profile_path = Path::new("/tmp/rustscrapling-bench-profile");
+    let launch_iters = 10_000usize;
+    let t0 = Instant::now();
+    let mut launch_checksum = 0usize;
+    for _ in 0..launch_iters {
+        let args = chrome_launch_args(black_box(&launch_opts), black_box(profile_path));
+        launch_checksum += args.len();
+    }
+    let d1_elapsed = t0.elapsed();
+
+    // --- (d2) Fast-path InitScript + Isolated World CDP JSON framing (10,000 calls) ---
+    let stealth_js = format!(
+        "(() => {{ Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }}); /* {} */ }})();",
+        "x".repeat(4096)
+    );
+    let init_script = InitScript::from_source(stealth_js);
+    let cdp_iters = 10_000usize;
+    let t0 = Instant::now();
+    let mut cdp_bytes = 0usize;
+    for i in 0..cdp_iters {
+        let f1 = format_init_script_command(
+            black_box(i as u64 + 1),
+            black_box(&init_script),
+            black_box(Some("S1")),
+        );
+        let f2 = format_isolated_eval_command(
+            black_box(i as u64 + 2),
+            black_box("document.readyState"),
+            black_box(7),
+            black_box(Some("S1")),
+        );
+        cdp_bytes += f1.len() + f2.len();
+    }
+    let d2_elapsed = t0.elapsed();
+
     println!(
         "(c)  nav_ready ({nav_iters}x, {} probes):             {:>8.3} ms  ({:.1} ns/probe, ready={ready_count})",
         nav_iters * probes.len() * 2,
         c_elapsed.as_secs_f64() * 1e3,
         c_elapsed.as_secs_f64() * 1e9 / (nav_iters * probes.len() * 2) as f64
+    );
+    println!(
+        "(d1) chrome_launch_args + merge ({launch_iters} calls):    {:>8.3} ms  ({:.2} us/call, chk={launch_checksum})",
+        d1_elapsed.as_secs_f64() * 1e3,
+        d1_elapsed.as_secs_f64() * 1e6 / launch_iters as f64
+    );
+    println!(
+        "(d2) CDP init_script+isolated framing ({cdp_iters}x2): {:>8.3} ms  ({:.2} us/pair, bytes={cdp_bytes})",
+        d2_elapsed.as_secs_f64() * 1e3,
+        d2_elapsed.as_secs_f64() * 1e6 / cdp_iters as f64
     );
 }

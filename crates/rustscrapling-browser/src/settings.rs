@@ -214,34 +214,70 @@ pub fn merge_feature_switches(args: &[String]) -> Vec<String> {
         "--disable-features=",
         "--disable-blink-features=",
     ];
-    let mut lists: Vec<Vec<String>> = vec![Vec::new(); MERGED.len()];
-    let mut out: Vec<String> = Vec::new();
-    let mut placed = [false; 3];
+    let mut lists: [Vec<&str>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut slots: [Option<usize>; 3] = [None; 3];
+    let mut seen_plain: Vec<&str> = Vec::with_capacity(args.len());
+    enum Entry<'a> {
+        Plain(&'a str),
+        Merged(usize),
+    }
+    let mut entries: Vec<Entry<'_>> = Vec::with_capacity(args.len());
+
     for arg in args {
-        if let Some(index) = MERGED.iter().position(|prefix| arg.starts_with(prefix)) {
-            for feature in arg[MERGED[index].len()..].split(',') {
+        let s = arg.as_str();
+        let merged_idx = if s.starts_with(MERGED[0]) {
+            Some(0)
+        } else if s.starts_with(MERGED[1]) {
+            Some(1)
+        } else if s.starts_with(MERGED[2]) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(index) = merged_idx {
+            let list = &mut lists[index];
+            for feature in s[MERGED[index].len()..].split(',') {
                 let feature = feature.trim();
-                if !feature.is_empty() && !lists[index].iter().any(|f| f == feature) {
-                    lists[index].push(feature.to_owned());
+                if !feature.is_empty() && !list.contains(&feature) {
+                    list.push(feature);
                 }
             }
-            if !placed[index] {
-                placed[index] = true;
-                out.push(MERGED[index].to_owned());
+            if slots[index].is_none() {
+                slots[index] = Some(entries.len());
+                entries.push(Entry::Merged(index));
             }
-        } else if !out.contains(arg) {
-            out.push(arg.clone());
+        } else if !seen_plain.contains(&s) {
+            seen_plain.push(s);
+            entries.push(Entry::Plain(s));
         }
     }
-    out.into_iter()
-        .filter_map(
-            |arg| match MERGED.iter().position(|prefix| arg == *prefix) {
-                Some(index) if lists[index].is_empty() => None,
-                Some(index) => Some(format!("{}{}", MERGED[index], lists[index].join(","))),
-                None => Some(arg),
-            },
-        )
-        .collect()
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Entry::Plain(s) => out.push(s.to_owned()),
+            Entry::Merged(index) => {
+                let list = &lists[index];
+                if list.is_empty() {
+                    continue;
+                }
+                let prefix = MERGED[index];
+                let total_len = prefix.len()
+                    + list.iter().map(|f| f.len()).sum::<usize>()
+                    + list.len().saturating_sub(1);
+                let mut combined = String::with_capacity(total_len);
+                combined.push_str(prefix);
+                for (i, feature) in list.iter().enumerate() {
+                    if i > 0 {
+                        combined.push(',');
+                    }
+                    combined.push_str(feature);
+                }
+                out.push(combined);
+            }
+        }
+    }
+    out
 }
 
 /// Upstream `disable_resources` types (font, image, media, beacon, object,
@@ -1075,11 +1111,14 @@ pub(crate) fn build_ua_override_params(
 impl BrowserPage {
     /// Apply locale/timezone/user-agent emulation and initial cookies.
     pub async fn apply_settings(&self, settings: &PageSettings) -> Result<(), BrowserError> {
+        let caps = self.capabilities();
         if let Some((width, height)) = settings.viewport {
             // The window resize goes first: Playwright does the same, because
             // `window.outerWidth`/`outerHeight` report the window, not the
             // emulated viewport, and the override must survive the resize.
-            self.align_window_with_screen(width, height).await;
+            if caps.supports_window_bounds {
+                self.align_window_with_screen(width, height).await;
+            }
             self.raw(
                 "Emulation.setDeviceMetricsOverride",
                 json!({"width": width, "height": height, "deviceScaleFactor": 1,
@@ -1096,7 +1135,9 @@ impl BrowserPage {
             .map_err(|error| {
                 BrowserError::InvalidArgument(format!("Invalid timezone ID '{timezone}': {error}"))
             })?;
-            self.verify_timezone(timezone).await?;
+            if caps.requires_timezone_verification {
+                self.verify_timezone(timezone).await?;
+            }
         }
         if let Some(locale) = &settings.locale {
             self.raw("Emulation.setLocaleOverride", json!({ "locale": locale }))
@@ -1147,7 +1188,9 @@ impl BrowserPage {
             self.raw("Emulation.setUserAgentOverride", params.clone())
                 .await?;
             self.monitor.lock().applied_user_agent = Some(agent);
-            self.override_child_frames(params).await;
+            if caps.supports_child_frame_auto_attach {
+                self.override_child_frames(params).await;
+            }
         }
         if !settings.cookies.is_empty() {
             self.set_cookies(&settings.cookies).await?;

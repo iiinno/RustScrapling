@@ -8,6 +8,7 @@
 
 mod actions;
 mod ad_domains;
+pub mod backend;
 pub mod cloudflare;
 pub mod init_script;
 pub mod installed;
@@ -27,6 +28,10 @@ pub use actions::{
     ActionError, BrowserAction, ElementState, LoadState, MouseButton, PointerTarget,
 };
 pub use ad_domains::{ad_domains, is_ad_domain, resolve_blocked_domains, AD_DOMAINS};
+pub use backend::{
+    BackendCapabilities, BrowserBackend, CHROME_PENDING_NAV_PROBE_GRACE, CHROME_THIN_PAGE_QUIET,
+    CHROME_UNRESPONSIVE_PROBE_LIMIT,
+};
 pub use cloudflare::{detect_cloudflare, solve_cloudflare, CloudflareChallenge};
 pub use init_script::{InitScript, InitScriptError, INIT_SCRIPT_CDP_METHOD};
 pub use net_guard::{
@@ -149,22 +154,37 @@ impl LaunchOptions {
 pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String> {
     let effective_profile = options.user_data_dir.as_deref().unwrap_or(profile);
     let persistent = options.user_data_dir.is_some();
-    let mut args = vec![
-        format!("--user-data-dir={}", effective_profile.display()),
-        "--remote-debugging-port=0".to_owned(),
-        "--no-first-run".to_owned(),
-        "--no-default-browser-check".to_owned(),
-        "--disable-background-networking".to_owned(),
-        window_size_switch().to_owned(),
-        "about:blank".to_owned(),
-    ];
+    let merged_extra = merge_feature_switches(&options.extra_args);
+    let mut args = Vec::with_capacity(11 + merged_extra.len());
+    args.push(format!("--user-data-dir={}", effective_profile.display()));
+    args.push("--remote-debugging-port=0".to_owned());
+    args.push("--no-first-run".to_owned());
+    args.push("--no-default-browser-check".to_owned());
+    args.push("--disable-background-networking".to_owned());
+    args.push(window_size_switch().to_owned());
+    args.push("about:blank".to_owned());
     if options.headless {
         args.push("--headless=new".to_owned());
     }
     if let Some(proxy) = &options.proxy {
         args.push(format!("--proxy-server={proxy}"));
     }
-    for arg in merge_feature_switches(&options.extra_args) {
+    let mut has_blink_automation = false;
+    let mut has_no_sandbox = false;
+    for arg in merged_extra {
+        if arg == "--enable-automation" {
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--no-first-run"
+                | "--no-default-browser-check"
+                | "--disable-background-networking"
+                | "about:blank"
+        ) || (options.headless && arg == "--headless=new")
+        {
+            continue;
+        }
         if persistent {
             if settings::is_throwaway_keychain_flag(&arg) {
                 continue;
@@ -173,9 +193,30 @@ pub fn chrome_launch_args(options: &LaunchOptions, profile: &Path) -> Vec<String
                 continue;
             }
         }
+        if arg == "--no-sandbox" {
+            has_no_sandbox = true;
+        }
+        if let Some(rest) = arg.strip_prefix("--disable-blink-features=") {
+            has_blink_automation = true;
+            if rest.split(',').any(|f| f.trim() == "AutomationControlled") {
+                args.push(arg);
+            } else {
+                let mut merged = String::with_capacity(arg.len() + ",AutomationControlled".len());
+                merged.push_str(&arg);
+                if !rest.is_empty() {
+                    merged.push(',');
+                }
+                merged.push_str("AutomationControlled");
+                args.push(merged);
+            }
+            continue;
+        }
         args.push(arg);
     }
-    if options.no_sandbox && !args.iter().any(|a| a == "--no-sandbox") {
+    if !has_blink_automation {
+        args.push("--disable-blink-features=AutomationControlled".to_owned());
+    }
+    if options.no_sandbox && !has_no_sandbox {
         args.push("--no-sandbox".to_owned());
     }
     args
@@ -390,6 +431,7 @@ impl OriginTracker {
 pub struct BrowserClient {
     connection: Arc<Connection>,
     endpoint: String,
+    backend: BrowserBackend,
     default_page: Mutex<Option<BrowserPage>>,
     owned_child: Option<Child>,
     owned_profile: Option<PathBuf>,
@@ -409,8 +451,7 @@ pub struct BrowserClient {
 
 mod content_wait;
 use content_wait::{
-    extension_reason, page_activity_snapshot, should_stop_embedded_turnstile_wait,
-    ACTIVE_EXTENSION_GRACE, MAX_ACTIVE_CONTENT_WAIT_MS,
+    page_activity_snapshot, should_stop_embedded_turnstile_wait, MAX_ACTIVE_CONTENT_WAIT_MS,
 };
 
 fn remaining_until(deadline: tokio::time::Instant) -> Duration {
@@ -421,14 +462,11 @@ fn remaining_until(deadline: tokio::time::Instant) -> Duration {
 /// Always keeps the full base `CONTENT_WAIT_MS` window for Obscura (D-048), then extends
 /// up to `MAX_ACTIVE_CONTENT_WAIT_MS` only while in-flight requests or recent DOM/text
 /// activity remain (without monkey-patching `setTimeout`).
+#[cfg(test)]
 pub(crate) fn should_extend_wait(elapsed: Duration, in_flight: bool, quiet: Duration) -> bool {
-    if elapsed >= Duration::from_millis(MAX_ACTIVE_CONTENT_WAIT_MS) {
-        return false;
-    }
-    if elapsed < Duration::from_millis(CONTENT_WAIT_MS) {
-        return true;
-    }
-    in_flight || quiet < ACTIVE_EXTENSION_GRACE
+    BrowserBackend::Obscura
+        .capabilities()
+        .should_extend_content_wait(elapsed, in_flight, quiet)
 }
 
 /// Apply the caller's post-load waits on the navigated page. Without any, a
@@ -531,10 +569,13 @@ async fn wait_after_load(
                         break;
                     }
                     let elapsed = started.elapsed();
-                    if !should_extend_wait(elapsed, in_flight, quiet) {
+                    let caps = page.capabilities();
+                    if !caps.should_extend_content_wait(elapsed, in_flight, quiet) {
                         break;
                     }
-                    if let Some(reason) = extension_reason(elapsed, in_flight, quiet) {
+                    if let Some(reason) =
+                        caps.content_wait_extension_reason(elapsed, in_flight, quiet)
+                    {
                         if logged_extension != Some(reason) {
                             logged_extension = Some(reason);
                             transport::trace(format_args!(
@@ -843,6 +884,7 @@ impl BrowserClient {
         Ok(Self {
             connection,
             endpoint,
+            backend: BrowserBackend::Chrome,
             default_page: Mutex::new(None),
             owned_child: Some(child),
             owned_profile: profile_guard.take(),
@@ -938,6 +980,7 @@ impl BrowserClient {
         Ok(Self {
             connection,
             endpoint,
+            backend: BrowserBackend::Obscura,
             default_page: Mutex::new(None),
             owned_child: Some(child),
             owned_profile: Some(profile),
@@ -958,6 +1001,16 @@ impl BrowserClient {
     /// a host listed in `RUSTSCRAPLING_CDP_ALLOWED_HOSTS` (Plan 7.1: external
     /// CDP connections only to allowed endpoints).
     pub async fn connect(ws_endpoint: &str) -> Result<Self, BrowserError> {
+        Self::connect_with_backend(ws_endpoint, BrowserBackend::External).await
+    }
+
+    /// Attach to a browser-level DevTools WebSocket endpoint with an explicit
+    /// [`BrowserBackend`] descriptor (e.g. [`BrowserBackend::Chrome`] for a
+    /// known remote Chrome instance to unlock Chrome fast paths).
+    pub async fn connect_with_backend(
+        ws_endpoint: &str,
+        backend: BrowserBackend,
+    ) -> Result<Self, BrowserError> {
         check_cdp_endpoint(
             ws_endpoint,
             std::env::var("RUSTSCRAPLING_CDP_ALLOWED_HOSTS")
@@ -969,6 +1022,7 @@ impl BrowserClient {
         Ok(Self {
             connection,
             endpoint: ws_endpoint.to_owned(),
+            backend,
             default_page: Mutex::new(None),
             owned_child: None,
             owned_profile: None,
@@ -978,6 +1032,18 @@ impl BrowserClient {
             recorded: tracker.origins,
             origin_tracker: tracker.task,
         })
+    }
+
+    /// Which browser backend this client is driving.
+    #[inline]
+    pub fn backend(&self) -> BrowserBackend {
+        self.backend
+    }
+
+    /// Static capability descriptor for this client's backend.
+    #[inline]
+    pub fn capabilities(&self) -> BackendCapabilities {
+        self.backend.capabilities()
     }
 
     /// Register `init_script` on every page this client opens, for a client
@@ -1059,6 +1125,7 @@ impl BrowserClient {
             .then(|| spawn_network_feed(&self.connection, session_id.clone(), &network));
         let page = BrowserPage {
             connection: self.connection.clone(),
+            backend: self.backend,
             main_frame: id.clone(),
             target_id: id,
             session_id,
@@ -1088,7 +1155,7 @@ impl BrowserClient {
         // that silently lost its script would look like success.
         if let Some(script) = &self.init_script {
             if let Err(error) = page
-                .raw(INIT_SCRIPT_CDP_METHOD, json!({ "source": script.source() }))
+                .raw_json_params(INIT_SCRIPT_CDP_METHOD, script.cdp_params_json())
                 .await
             {
                 // A page that lost the session's script must not be handed
@@ -1971,6 +2038,7 @@ fn abandoned_name(profile: &Path) -> std::path::PathBuf {
 
 pub struct BrowserPage {
     connection: Arc<Connection>,
+    backend: BrowserBackend,
     target_id: String,
     main_frame: String,
     monitor: Arc<actions::PageMonitor>,
@@ -3285,18 +3353,261 @@ impl BrowserPage {
         (records, documents)
     }
 
+    /// Which browser backend this page belongs to.
+    #[inline]
+    pub fn backend(&self) -> BrowserBackend {
+        self.backend
+    }
+
+    /// Static capability descriptor for this page's backend.
+    #[inline]
+    pub fn capabilities(&self) -> BackendCapabilities {
+        self.backend.capabilities()
+    }
+
+    pub(crate) async fn raw_params_within<P: Serialize + ?Sized>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        self.connection
+            .send_params(method, params, Some(&self.session_id), timeout)
+            .await
+    }
+
+    pub(crate) async fn raw_json_params(
+        &self,
+        method: &str,
+        params_json: &str,
+    ) -> Result<Value, BrowserError> {
+        self.connection
+            .send_raw_params(
+                method,
+                params_json,
+                Some(&self.session_id),
+                Duration::from_secs(20),
+            )
+            .await
+    }
+
+    /// Create or reuse a lightweight anonymous isolated world
+    /// (`Page.createIsolatedWorld` with empty `worldName` and zero injected
+    /// Playwright script) keyed by the current main-frame `loader_id`.
+    async fn isolated_probe_world(&self, timeout: Duration) -> Result<i64, BrowserError> {
+        let loader = {
+            let state = self.monitor.lock();
+            if let Some((cached_loader, id)) = &state.probe_world {
+                if *cached_loader == state.loader_id {
+                    return Ok(*id);
+                }
+            }
+            state.loader_id.clone()
+        };
+        #[derive(Serialize)]
+        struct CreateIsolatedWorldParams<'a> {
+            #[serde(rename = "frameId")]
+            frame_id: &'a str,
+            #[serde(rename = "worldName")]
+            world_name: &'a str,
+            #[serde(rename = "grantUniveralAccess")]
+            grant_universal_access: bool,
+        }
+        let created = self
+            .raw_params_within(
+                "Page.createIsolatedWorld",
+                &CreateIsolatedWorldParams {
+                    frame_id: &self.main_frame,
+                    world_name: "",
+                    grant_universal_access: true,
+                },
+                timeout,
+            )
+            .await?;
+        let id = created
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| BrowserError::Protocol("isolated world has no context id".into()))?;
+        self.monitor.lock().probe_world = Some((loader, id));
+        Ok(id)
+    }
+
+    fn clear_isolated_probe_world(&self) {
+        self.monitor.lock().probe_world = None;
+    }
+
+    #[inline]
+    fn is_stale_context_error(err: &BrowserError) -> bool {
+        match err {
+            BrowserError::Protocol(msg) => {
+                msg.contains("Cannot find context")
+                    || msg.contains("Execution context was destroyed")
+                    || msg.contains("Invalid execution context")
+                    || msg.contains("uniqueContextId")
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn evaluate_main_raw_within(
+        &self,
+        expression: &str,
+        await_promise: bool,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        #[derive(Serialize)]
+        struct EvaluateParams<'a> {
+            expression: &'a str,
+            #[serde(rename = "returnByValue")]
+            return_by_value: bool,
+            #[serde(rename = "awaitPromise")]
+            await_promise: bool,
+        }
+        self.raw_params_within(
+            "Runtime.evaluate",
+            &EvaluateParams {
+                expression,
+                return_by_value: true,
+                await_promise,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    /// Evaluate `expression` inside a cached anonymous isolated world
+    /// (`Page.createIsolatedWorld` + `Runtime.evaluate` with `contextId`),
+    /// falling back to main-world evaluation only if `Page.createIsolatedWorld`
+    /// is refused by the CDP server. Never sends `Runtime.enable`.
+    pub(crate) async fn evaluate_isolated_raw_within(
+        &self,
+        expression: &str,
+        await_promise: bool,
+        timeout: Duration,
+    ) -> Result<Value, BrowserError> {
+        #[derive(Serialize)]
+        struct IsolatedEvaluateParams<'a> {
+            expression: &'a str,
+            #[serde(rename = "contextId")]
+            context_id: i64,
+            #[serde(rename = "returnByValue")]
+            return_by_value: bool,
+            #[serde(rename = "awaitPromise")]
+            await_promise: bool,
+        }
+        for attempt in 0..2 {
+            let context_id = match self.isolated_probe_world(timeout).await {
+                Ok(id) => id,
+                Err(BrowserError::Protocol(_)) => {
+                    return self
+                        .evaluate_main_raw_within(expression, await_promise, timeout)
+                        .await;
+                }
+                Err(other) => return Err(other),
+            };
+            match self
+                .raw_params_within(
+                    "Runtime.evaluate",
+                    &IsolatedEvaluateParams {
+                        expression,
+                        context_id,
+                        return_by_value: true,
+                        await_promise,
+                    },
+                    timeout,
+                )
+                .await
+            {
+                Ok(value) => return Ok(value),
+                Err(err) if attempt == 0 && Self::is_stale_context_error(&err) => {
+                    self.clear_isolated_probe_world();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.evaluate_main_raw_within(expression, await_promise, timeout)
+            .await
+    }
+
+    /// Evaluate `expression` in an anonymous isolated world, unwrapping
+    /// `result.value` and falling back to main-world evaluation if the CDP
+    /// server does not implement `Page.createIsolatedWorld`.
+    pub(crate) async fn evaluate_isolated_or_fallback(
+        &self,
+        expression: &str,
+    ) -> Result<Value, BrowserError> {
+        let value = self
+            .evaluate_isolated_raw_within(expression, true, Duration::from_secs(20))
+            .await?;
+        if let Some(error) = value.get("exceptionDetails") {
+            return Err(BrowserError::Protocol(error.to_string()));
+        }
+        Ok(value
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    /// Stealth JavaScript evaluation inside a cached anonymous isolated world
+    /// (`Page.createIsolatedWorld` + `Runtime.evaluate` with `contextId`).
+    ///
+    /// Avoids enabling `Runtime.enable`, avoids touching main-world globals,
+    /// and isolates DOM/metadata probes from page-defined getter traps or
+    /// `Error.prepareStackTrace` detectors.
+    pub async fn evaluate_isolated(&self, expression: &str) -> Result<Value, BrowserError> {
+        #[derive(Serialize)]
+        struct IsolatedEvaluateParams<'a> {
+            expression: &'a str,
+            #[serde(rename = "contextId")]
+            context_id: i64,
+            #[serde(rename = "returnByValue")]
+            return_by_value: bool,
+            #[serde(rename = "awaitPromise")]
+            await_promise: bool,
+        }
+        let timeout = Duration::from_secs(20);
+        for attempt in 0..2 {
+            let context_id = self.isolated_probe_world(timeout).await?;
+            match self
+                .raw_params_within(
+                    "Runtime.evaluate",
+                    &IsolatedEvaluateParams {
+                        expression,
+                        context_id,
+                        return_by_value: true,
+                        await_promise: true,
+                    },
+                    timeout,
+                )
+                .await
+            {
+                Ok(value) => {
+                    if let Some(error) = value.get("exceptionDetails") {
+                        return Err(BrowserError::Protocol(error.to_string()));
+                    }
+                    return Ok(value
+                        .pointer("/result/value")
+                        .cloned()
+                        .unwrap_or(Value::Null));
+                }
+                Err(err) if attempt == 0 && Self::is_stale_context_error(&err) => {
+                    self.clear_isolated_probe_world();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(BrowserError::Protocol(
+            "isolated world context became stale after retry".into(),
+        ))
+    }
+
     /// Explicit JavaScript evaluation, never called from `get`/`source`.
     /// Runtime stays disabled: only the `Runtime.evaluate` command response
     /// (`exceptionDetails` / `result.value`) is used, and no Runtime event is
     /// subscribed, so `Runtime.enable` would only leak the domain to the page.
     pub async fn evaluate(&self, expression: &str) -> Result<Value, BrowserError> {
         let value = self
-            .raw(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression, "returnByValue": true, "awaitPromise": true
-                }),
-            )
+            .evaluate_main_raw_within(expression, true, Duration::from_secs(20))
             .await?;
         if let Some(error) = value.get("exceptionDetails") {
             return Err(BrowserError::Protocol(error.to_string()));
@@ -3884,6 +4195,58 @@ pub mod bench_support {
 
     pub fn is_unused_event_text(text: &str) -> bool {
         transport::is_unused_event_text(text)
+    }
+
+    pub fn format_cdp_command_raw_params(
+        id: u64,
+        method: &str,
+        params_json: &str,
+        session_id: Option<&str>,
+    ) -> String {
+        transport::format_cdp_command_raw_params(id, method, params_json, session_id)
+    }
+
+    pub fn format_init_script_command(
+        id: u64,
+        script: &crate::InitScript,
+        session_id: Option<&str>,
+    ) -> String {
+        transport::format_cdp_command_raw_params(
+            id,
+            crate::INIT_SCRIPT_CDP_METHOD,
+            script.cdp_params_json(),
+            session_id,
+        )
+    }
+
+    pub fn format_isolated_eval_command(
+        id: u64,
+        expression: &str,
+        context_id: i64,
+        session_id: Option<&str>,
+    ) -> String {
+        #[derive(serde::Serialize)]
+        struct IsolatedEval<'a> {
+            expression: &'a str,
+            #[serde(rename = "contextId")]
+            context_id: i64,
+            #[serde(rename = "returnByValue")]
+            return_by_value: bool,
+            #[serde(rename = "awaitPromise")]
+            await_promise: bool,
+        }
+        transport::format_cdp_command_params(
+            id,
+            "Runtime.evaluate",
+            &IsolatedEval {
+                expression,
+                context_id,
+                return_by_value: true,
+                await_promise: false,
+            },
+            session_id,
+        )
+        .unwrap_or_default()
     }
 
     pub fn parse_cdp_cookie(raw: &Value) -> Option<CdpCookie> {
