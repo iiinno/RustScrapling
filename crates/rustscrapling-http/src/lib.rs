@@ -779,11 +779,20 @@ impl HttpClient {
 
     /// Whether `host` is exempt from the internal-address verdict.
     fn internal_host_allowed(&self, host: &str) -> bool {
-        let host = guard::normalize_host(host);
+        if self.options.allowed_internal_hosts.is_empty() {
+            return false;
+        }
+        let normalized_owned;
+        let host_ref: &str = if guard::is_normalized_host(host) {
+            host
+        } else {
+            normalized_owned = guard::normalize_host(host);
+            &normalized_owned
+        };
         self.options
             .allowed_internal_hosts
             .iter()
-            .any(|allowed| guard::normalize_host(allowed) == host)
+            .any(|allowed| guard::normalize_host(allowed) == host_ref)
     }
 
     /// The addresses that passed the destination check for `host`, without
@@ -985,7 +994,7 @@ impl HttpClient {
 
     pub async fn request(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let deadline = tokio::time::Instant::now() + self.options.timeout;
-        let response = self.request_inner(request.clone(), false, deadline).await?;
+        let response = self.request_inner(&request, false, deadline).await?;
         if self.options.ip_family_failover && matches!(response.status, 403 | 429) {
             return self
                 .try_ip_family_failover(&request, response, deadline)
@@ -1094,7 +1103,7 @@ impl HttpClient {
         retry_req.url = url.to_string();
         match tokio::time::timeout_at(
             deadline,
-            alt_client.request_inner(retry_req, true, deadline),
+            alt_client.request_inner(&retry_req, true, deadline),
         )
         .await
         {
@@ -1110,10 +1119,12 @@ impl HttpClient {
 
     async fn request_inner(
         &self,
-        request: HttpRequest,
+        request: &HttpRequest,
         first_hop_checked: bool,
         deadline: tokio::time::Instant,
     ) -> Result<HttpResponse, HttpError> {
+        let initial_url = Url::parse(&request.url)
+            .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
         // A client that must refuse internal destinations validates every hop,
         // so it has to walk redirects itself even when only the first request is
         // covered by the policy (`follow_redirects=true` acts like `safe`).
@@ -1123,23 +1134,32 @@ impl HttpClient {
             || self.options.dns_over_https.is_some()
             || self.options.ip_family.is_some();
         if !(self.options.follow_redirects && guarded) {
-            return self.request_hop(request, first_hop_checked, deadline).await;
+            return self
+                .request_hop(request, &initial_url, first_hop_checked, deadline)
+                .await;
         }
         let limit = self.options.max_redirects.unwrap_or(100).min(100);
-        let mut request = request;
-        let origin = Url::parse(&request.url).ok();
+        let origin = initial_url.origin();
+        let mut current_url = initial_url;
+        let mut owned_request: Option<HttpRequest> = None;
         for hop in 0.. {
             remaining_until(deadline)?;
             // The first URL is checked by `request_hop` unless already pre-checked;
             // every later hop was checked by the walker below, so it is never resolved twice.
+            let active_request = owned_request.as_ref().unwrap_or(request);
             let response = self
-                .request_hop(request.clone(), first_hop_checked || hop > 0, deadline)
+                .request_hop(
+                    active_request,
+                    &current_url,
+                    first_hop_checked || hop > 0,
+                    deadline,
+                )
                 .await?;
             let location = response
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("location"))
-                .map(|(_, value)| value.clone());
+                .map(|(_, value)| value.as_str());
             let (true, Some(location)) = ((300..400).contains(&response.status), location) else {
                 return Ok(response);
             };
@@ -1149,9 +1169,7 @@ impl HttpClient {
                     format!("maximum of {limit} redirects exceeded"),
                 ));
             }
-            let current = Url::parse(&request.url)
-                .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
-            let next = current.join(location.trim()).map_err(|_| {
+            let next = current_url.join(location.trim()).map_err(|_| {
                 HttpError::new(ErrorKind::InvalidRequest, "invalid redirect Location")
             })?;
             validate_hop_url(&next, true)?;
@@ -1160,39 +1178,39 @@ impl HttpClient {
             tokio::time::timeout_at(deadline, self.check_hop(&next, true))
                 .await
                 .map_err(|_| deadline_timeout_error())??;
+            let req = owned_request.get_or_insert_with(|| request.clone());
             // 303 (and 301/302 for POST) switch to GET without a body.
-            let method = request.method.to_ascii_uppercase();
-            if response.status == 303 && method != "HEAD"
-                || matches!(response.status, 301 | 302) && method == "POST"
+            if (response.status == 303 && !req.method.eq_ignore_ascii_case("HEAD"))
+                || (matches!(response.status, 301 | 302) && req.method.eq_ignore_ascii_case("POST"))
             {
-                request.method = "GET".into();
-                request.body = None;
-                request.headers.retain(|name, _| {
+                req.method = "GET".into();
+                req.body = None;
+                req.headers.retain(|name, _| {
                     !name.eq_ignore_ascii_case("content-type")
                         && !name.eq_ignore_ascii_case("content-length")
                 });
             }
             // Never forward credentials to a different origin.
-            if origin.as_ref().map(Url::origin) != Some(next.origin()) {
-                request.headers.retain(|name, _| {
+            if origin != next.origin() {
+                req.headers.retain(|name, _| {
                     !name.eq_ignore_ascii_case("authorization")
                         && !name.eq_ignore_ascii_case("cookie")
                 });
             }
-            request.url = next.to_string();
+            req.url = next.to_string();
+            current_url = next;
         }
         unreachable!("redirect loop always returns")
     }
 
     async fn request_hop(
         &self,
-        request: HttpRequest,
+        request: &HttpRequest,
+        url: &Url,
         destination_checked: bool,
         deadline: tokio::time::Instant,
     ) -> Result<HttpResponse, HttpError> {
-        let url = Url::parse(&request.url)
-            .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid URL"))?;
-        validate_hop_url(&url, false)?;
+        validate_hop_url(url, false)?;
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| HttpError::new(ErrorKind::InvalidRequest, "invalid HTTP method"))?;
         // Policy for servers reachable by other machines (D-014): resolve once,
@@ -1200,7 +1218,7 @@ impl HttpClient {
         // and every redirect hop (D-023). A hop the walker already checked is
         // not resolved again (D-024).
         if !destination_checked {
-            tokio::time::timeout_at(deadline, self.check_hop(&url, false))
+            tokio::time::timeout_at(deadline, self.check_hop(url, false))
                 .await
                 .map_err(|_| deadline_timeout_error())??;
         }
@@ -1233,7 +1251,7 @@ impl HttpClient {
         // HTTP/3 failure, wreq negotiates HTTP/2 or HTTP/1.1 and the actual
         // negotiated version is always reflected in the response.
         let mut http3_attempted = false;
-        if self.options.protocol == Protocol::Http3Only && !quic::can_attempt(&self.options, &url) {
+        if self.options.protocol == Protocol::Http3Only && !quic::can_attempt(&self.options, url) {
             return Err(HttpError::new(
                 ErrorKind::UnsupportedProtocol,
                 "HTTP/3 only requires HTTPS and a direct, non-proxied connection",
@@ -1242,7 +1260,7 @@ impl HttpClient {
         if matches!(
             self.options.protocol,
             Protocol::Http3Preferred | Protocol::Http3Only
-        ) && quic::can_attempt(&self.options, &url)
+        ) && quic::can_attempt(&self.options, url)
         {
             http3_attempted = true;
             let remaining = remaining_until(deadline)?;
@@ -1252,7 +1270,7 @@ impl HttpClient {
                 quic::fetch(
                     &self.options,
                     &method,
-                    &url,
+                    url,
                     &headers,
                     request.body.as_deref(),
                     pinned.as_deref(),
@@ -1305,9 +1323,14 @@ impl HttpClient {
                 .proxy_rotator
                 .as_ref()
                 .map_or(0, ProxyRotator::next_index);
+            let attempt_headers = if attempt == max_attempts {
+                std::mem::take(&mut headers)
+            } else {
+                headers.clone()
+            };
             let mut builder = self.clients[index]
                 .request(method.clone(), url.as_str())
-                .headers(headers.clone())
+                .headers(attempt_headers)
                 .timeout(remaining);
             if let Some(ref body) = request.body {
                 builder = builder.body(body.clone());
@@ -1372,12 +1395,12 @@ impl HttpClient {
                         )
                         .with_status(status));
                     }
-                    let mut body = Vec::with_capacity(
-                        content_length
-                            .unwrap_or(0)
-                            .min(self.options.max_body_bytes as u64)
-                            .min(1024 * 1024) as usize,
-                    );
+                    let initial_cap = content_length
+                        .map(|len| {
+                            len.min(self.options.max_body_bytes as u64).min(1024 * 1024) as usize
+                        })
+                        .unwrap_or_else(|| self.options.max_body_bytes.min(64 * 1024));
+                    let mut body = Vec::with_capacity(initial_cap);
                     let mut stream = response.bytes_stream();
                     while let Some(chunk) =
                         tokio::time::timeout_at(deadline, stream.next())
@@ -1398,7 +1421,7 @@ impl HttpClient {
                     if let Some(trace) = &self.trace {
                         trace.request(metrics::Attempt {
                             method: request.method.as_str(),
-                            url: &url,
+                            url,
                             started,
                             sent,
                             headers_at,
@@ -1434,7 +1457,7 @@ impl HttpClient {
                     if let Some(trace) = &self.trace {
                         trace.request(metrics::Attempt {
                             method: request.method.as_str(),
-                            url: &url,
+                            url,
                             started,
                             sent,
                             headers_at: Instant::now(),

@@ -37,20 +37,45 @@ pub fn validate_header_coherence(
     expected_locale: Option<&str>,
     expected_mobile: Option<bool>,
 ) -> HeaderCoherenceReport {
-    let mut issues = Vec::new();
-    let find = |name: &str| -> Option<&str> {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.trim())
-            .filter(|v| !v.is_empty())
-    };
+    validate_header_coherence_iter(
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        expected_locale,
+        expected_mobile,
+    )
+}
 
-    let ua = find("user-agent");
-    let sec_ch_ua = find("sec-ch-ua");
-    let sec_ch_ua_platform = find("sec-ch-ua-platform");
-    let sec_ch_ua_mobile = find("sec-ch-ua-mobile");
-    let accept_language = find("accept-language");
+fn validate_header_coherence_iter<'a, I>(
+    headers: I,
+    expected_locale: Option<&str>,
+    expected_mobile: Option<bool>,
+) -> HeaderCoherenceReport
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut issues = Vec::new();
+    let mut ua: Option<&str> = None;
+    let mut sec_ch_ua: Option<&str> = None;
+    let mut sec_ch_ua_platform: Option<&str> = None;
+    let mut sec_ch_ua_mobile: Option<&str> = None;
+    let mut accept_language: Option<&str> = None;
+
+    for (k, v) in headers {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if ua.is_none() && k.eq_ignore_ascii_case("user-agent") {
+            ua = Some(trimmed);
+        } else if sec_ch_ua.is_none() && k.eq_ignore_ascii_case("sec-ch-ua") {
+            sec_ch_ua = Some(trimmed);
+        } else if sec_ch_ua_platform.is_none() && k.eq_ignore_ascii_case("sec-ch-ua-platform") {
+            sec_ch_ua_platform = Some(trimmed);
+        } else if sec_ch_ua_mobile.is_none() && k.eq_ignore_ascii_case("sec-ch-ua-mobile") {
+            sec_ch_ua_mobile = Some(trimmed);
+        } else if accept_language.is_none() && k.eq_ignore_ascii_case("accept-language") {
+            accept_language = Some(trimmed);
+        }
+    }
 
     if let Some(ua_val) = ua {
         let is_non_chromium = is_non_chromium_browser_ua(ua_val);
@@ -74,41 +99,51 @@ pub fn validate_header_coherence(
         } else {
             // 2. Sec-CH-UA major Chrome/Chromium/Edge version must match User-Agent major version.
             if let Some(ch_ua) = sec_ch_ua {
-                let brands = parse_sec_ch_ua_brands(ch_ua);
-                if let Some(chrome_major) = parse_ua_token_major(ua_val, "Chrome/") {
-                    let chromium_brand_matches = brands.iter().any(|(brand, ver)| {
-                        (brand.eq_ignore_ascii_case("Chromium")
-                            || brand.eq_ignore_ascii_case("Google Chrome"))
-                            && major_part(ver) == chrome_major
+                let chrome_major = parse_ua_token_major(ua_val, "Chrome/");
+                let edge_major = parse_ua_token_major(ua_val, "Edg/")
+                    .or_else(|| parse_ua_token_major(ua_val, "EdgA/"));
+                if chrome_major.is_some() || edge_major.is_some() {
+                    let mut chromium_brand_matches = false;
+                    let mut chromium_brand_mismatches = false;
+                    let mut edge_matches = false;
+                    for_each_sec_ch_ua_brand(ch_ua, |brand, ver| {
+                        let maj = major_part(ver);
+                        if let Some(cm) = chrome_major {
+                            if brand.eq_ignore_ascii_case("Chromium")
+                                || brand.eq_ignore_ascii_case("Google Chrome")
+                            {
+                                if maj == cm {
+                                    chromium_brand_matches = true;
+                                } else {
+                                    chromium_brand_mismatches = true;
+                                }
+                            }
+                        }
+                        if let Some(em) = edge_major {
+                            if brand.eq_ignore_ascii_case("Microsoft Edge") && maj == em {
+                                edge_matches = true;
+                            }
+                        }
                     });
-                    let chromium_brand_mismatches = brands.iter().any(|(brand, ver)| {
-                        (brand.eq_ignore_ascii_case("Chromium")
-                            || brand.eq_ignore_ascii_case("Google Chrome"))
-                            && major_part(ver) != chrome_major
-                    });
-                    if chromium_brand_mismatches || !chromium_brand_matches {
-                        issues.push(HeaderCoherenceIssue {
-                            code: "sec_ch_ua_version_mismatch".into(),
-                            message: format!(
-                                "Sec-CH-UA '{ch_ua}' does not match User-Agent Chrome major version {chrome_major}"
-                            ),
-                        });
+                    if let Some(cm) = chrome_major {
+                        if chromium_brand_mismatches || !chromium_brand_matches {
+                            issues.push(HeaderCoherenceIssue {
+                                code: "sec_ch_ua_version_mismatch".into(),
+                                message: format!(
+                                    "Sec-CH-UA '{ch_ua}' does not match User-Agent Chrome major version {cm}"
+                                ),
+                            });
+                        }
                     }
-                }
-                if let Some(edge_major) = parse_ua_token_major(ua_val, "Edg/")
-                    .or_else(|| parse_ua_token_major(ua_val, "EdgA/"))
-                {
-                    let edge_matches = brands.iter().any(|(brand, ver)| {
-                        brand.eq_ignore_ascii_case("Microsoft Edge")
-                            && major_part(ver) == edge_major
-                    });
-                    if !edge_matches {
-                        issues.push(HeaderCoherenceIssue {
-                            code: "sec_ch_ua_edge_version_mismatch".into(),
-                            message: format!(
-                                "Sec-CH-UA '{ch_ua}' does not match User-Agent Edge major version {edge_major}"
-                            ),
-                        });
+                    if let Some(em) = edge_major {
+                        if !edge_matches {
+                            issues.push(HeaderCoherenceIssue {
+                                code: "sec_ch_ua_edge_version_mismatch".into(),
+                                message: format!(
+                                    "Sec-CH-UA '{ch_ua}' does not match User-Agent Edge major version {em}"
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -241,12 +276,14 @@ pub fn validate_request_coherence(
     expected_locale: Option<&str>,
     expected_mobile: Option<bool>,
 ) -> HeaderCoherenceReport {
-    let pairs: Vec<(String, String)> = request
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    validate_header_coherence(&pairs, expected_locale, expected_mobile)
+    validate_header_coherence_iter(
+        request
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+        expected_locale,
+        expected_mobile,
+    )
 }
 
 /// Parse the major numeric version immediately following `token` (e.g. `"Chrome/"`).
@@ -292,8 +329,10 @@ fn is_non_chromium_browser_ua(ua: &str) -> bool {
         && !is_chromium_ua(ua)
 }
 
-fn parse_sec_ch_ua_brands(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+fn for_each_sec_ch_ua_brand<F>(raw: &str, mut f: F)
+where
+    F: FnMut(&str, &str),
+{
     for part in raw.split(',') {
         let mut segments = part.split(';');
         let Some(brand_raw) = segments.next() else {
@@ -311,12 +350,11 @@ fn parse_sec_ch_ua_brands(raw: &str) -> Vec<(String, String)> {
             {
                 let version = unquote_sf_string(val);
                 if !version.is_empty() {
-                    out.push((brand.to_owned(), version.to_owned()));
+                    f(brand, version);
                 }
             }
         }
     }
-    out
 }
 
 fn unquote_sf_string(raw: &str) -> &str {
