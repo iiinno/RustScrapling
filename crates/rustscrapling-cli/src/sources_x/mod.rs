@@ -38,6 +38,7 @@ mod parsers;
 mod render;
 #[cfg(test)]
 mod tests;
+pub(crate) mod yahoo_realtime;
 
 use commands::{run_comments, run_profile, run_read, run_search};
 use render::emit_output;
@@ -109,6 +110,9 @@ pub struct XCommonArgs {
     /// Override Syndication endpoint URL (env: RUSTSCRAPLING_X_SYNDICATION_URL).
     #[arg(long, global = true, value_name = "URL")]
     pub syndication_url: Option<String>,
+    /// Override Yahoo! Realtime Search base URL (env: RUSTSCRAPLING_YAHOO_REALTIME_BASE_URL).
+    #[arg(long, global = true, value_name = "URL")]
+    pub yahoo_realtime_url: Option<String>,
     /// Comma-separated Nitter instance base URLs overriding the built-in table
     /// (env: RUSTSCRAPLING_X_NITTER_INSTANCES).
     #[arg(long, global = true, value_name = "URLS")]
@@ -227,16 +231,25 @@ pub enum XAction {
         /// Exclude posts containing these case-insensitive keywords (repeatable or comma-separated).
         #[arg(long, value_name = "WORD", value_delimiter = ',')]
         exclude: Vec<String>,
+        /// Filter posts by media type (e.g. `image` sends `mtype=image` to Yahoo! Realtime Search).
+        #[arg(long, value_name = "TYPE")]
+        media: Option<String>,
         /// Broad high-volume discovery: fan out multiple parallel RustXNG query legs to gather 20-50+ unique posts.
         #[arg(long)]
         broad: bool,
     },
-    /// Fetch current X trending topics via FxEmbed v2 trends API (no login required).
+    /// Fetch current X trending topics via Yahoo! Realtime buzzTrend (for Japanese) or FxEmbed v2 trends API.
     #[command(alias = "trending")]
     Trends {
         /// Maximum number of trending topics to return.
         #[arg(long, alias = "count", default_value_t = 20)]
         limit: usize,
+        /// Filter trends by BCP-47 language code (e.g. `ja` routes to Yahoo! Realtime Search buzzTrend).
+        #[arg(long, value_name = "CODE")]
+        lang: Option<String>,
+        /// Region/country code (e.g. `jp` or `japan` routes to Yahoo! Realtime Search buzzTrend).
+        #[arg(long, value_name = "REGION")]
+        region: Option<String>,
     },
 }
 
@@ -244,6 +257,7 @@ pub enum XAction {
 pub(super) struct XConfig {
     pub(super) fx_base_url: String,
     pub(super) syndication_url: String,
+    pub(super) yahoo_realtime_base_url: String,
     pub(super) nitter_instances: Vec<String>,
     pub(super) nitter_explicit: bool,
     pub(super) cache_path: PathBuf,
@@ -265,6 +279,7 @@ pub enum ChannelFailureKind {
     NotFound,
     UpstreamError,
     RedirectBlocked,
+    SchemaDrift,
     Transport,
     Empty,
 }
@@ -278,6 +293,7 @@ impl ChannelFailureKind {
             Self::NotFound => "not_found",
             Self::UpstreamError => "upstream_error",
             Self::RedirectBlocked => "redirect_blocked",
+            Self::SchemaDrift => "schema_drift",
             Self::Transport => "transport",
             Self::Empty => "empty",
         }
@@ -288,6 +304,7 @@ impl ChannelFailureKind {
             Self::BotWall | Self::Forbidden | Self::RedirectBlocked => "blocked",
             Self::RateLimited => "rate_limited",
             Self::NotFound => "not_found",
+            Self::SchemaDrift => "parse_error",
             Self::UpstreamError | Self::Transport => "transport",
             Self::Empty => "empty",
         }
@@ -366,6 +383,8 @@ pub struct XPost {
     pub lang: Option<String>,
     pub in_reply_to_id: Option<String>,
     pub media_urls: Vec<String>,
+    pub mentions: Vec<String>,
+    pub hashtags: Vec<String>,
     pub quote: Option<Box<XPost>>,
     pub hydrated: Option<bool>,
     pub(super) author_profile: Option<XUserProfile>,
@@ -411,6 +430,12 @@ impl XPost {
         }
         if !self.media_urls.is_empty() {
             map.insert("media_urls".to_owned(), json!(self.media_urls));
+        }
+        if !self.mentions.is_empty() {
+            map.insert("mentions".to_owned(), json!(self.mentions));
+        }
+        if !self.hashtags.is_empty() {
+            map.insert("hashtags".to_owned(), json!(self.hashtags));
         }
         if let Some(q) = &self.quote {
             map.insert("quote".to_owned(), q.to_json());
@@ -501,6 +526,7 @@ pub(super) struct XSearchOptions<'a> {
     pub(super) from: Option<&'a str>,
     pub(super) lang: Option<&'a str>,
     pub(super) exclude: &'a [String],
+    pub(super) media: Option<&'a str>,
     pub(super) broad: bool,
 }
 
@@ -642,6 +668,15 @@ pub(super) fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
         .to_owned();
     validate_base_url(&syndication_url, "syndication_url")?;
 
+    let yahoo_realtime_base_url = common
+        .yahoo_realtime_url
+        .clone()
+        .or_else(|| env_non_empty("RUSTSCRAPLING_YAHOO_REALTIME_BASE_URL"))
+        .unwrap_or_else(|| yahoo_realtime::DEFAULT_YAHOO_REALTIME_BASE.to_owned())
+        .trim_end_matches('/')
+        .to_owned();
+    validate_base_url(&yahoo_realtime_base_url, "yahoo_realtime_base_url")?;
+
     let nitter_explicit = common.nitter_instances.is_some()
         || common.nitter_instances_file.is_some()
         || env_non_empty("RUSTSCRAPLING_X_NITTER_INSTANCES").is_some()
@@ -662,6 +697,7 @@ pub(super) fn resolve_config(common: &XCommonArgs) -> Result<XConfig, String> {
     Ok(XConfig {
         fx_base_url,
         syndication_url,
+        yahoo_realtime_base_url,
         nitter_instances,
         nitter_explicit,
         cache_path,
@@ -827,6 +863,7 @@ pub fn run(args: XArgs) -> Result<(), String> {
                 from,
                 lang,
                 exclude,
+                media,
                 broad,
             } => {
                 let opts = XSearchOptions {
@@ -843,11 +880,16 @@ pub fn run(args: XArgs) -> Result<(), String> {
                     from: from.as_deref(),
                     lang: lang.as_deref(),
                     exclude: exclude.as_slice(),
+                    media: media.as_deref(),
                     broad: *broad,
                 };
                 run_search(&cfg, query, &opts).await
             }
-            XAction::Trends { limit } => commands::run_trends(&cfg, *limit).await,
+            XAction::Trends {
+                limit,
+                lang,
+                region,
+            } => commands::run_trends(&cfg, *limit, lang.as_deref(), region.as_deref()).await,
         }
     })?;
 

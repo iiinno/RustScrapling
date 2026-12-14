@@ -3,6 +3,7 @@ use url::Url;
 use super::commands::*;
 use super::http_and_nitter::*;
 use super::parsers::*;
+use super::yahoo_realtime::*;
 use super::*;
 
 #[test]
@@ -389,6 +390,10 @@ fn test_cfg(fx_base: &str, syn_url: &str, nitter: Vec<String>) -> XConfig {
     XConfig {
         fx_base_url: fx_base.to_owned(),
         syndication_url: syn_url.to_owned(),
+        yahoo_realtime_base_url: format!(
+            "{}/yahoo-realtime-disabled",
+            fx_base.trim_end_matches('/')
+        ),
         nitter_instances: nitter,
         nitter_explicit: false,
         cache_path: std::env::temp_dir().join(format!("rscr-unit-x-{nanos}.json")),
@@ -545,6 +550,7 @@ fn search_embedded_extraction_parallel_hydration_filters_and_sorting() {
         from: None,
         lang: None,
         exclude: &[],
+        media: None,
         broad: false,
     };
     let res = rt
@@ -571,6 +577,7 @@ fn search_embedded_extraction_parallel_hydration_filters_and_sorting() {
         from: None,
         lang: None,
         exclude: &[],
+        media: None,
         broad: false,
     };
     let res_views = rt
@@ -700,6 +707,7 @@ fn broad_queries_deduplicate_and_filters_from_exclude_lang_until_work() {
         from: Some("@alice"),
         lang: Some("en"),
         exclude: &ex,
+        media: None,
         broad: true,
     };
     let res = rt
@@ -739,7 +747,7 @@ fn trends_endpoint_and_fast_v2_thread_unroll_work() {
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     let tr = rt
-        .block_on(run_trends(&cfg, 10))
+        .block_on(run_trends(&cfg, 10, None, None))
         .expect("trends should succeed");
     assert_eq!(tr["command"], "x.trends");
     assert_eq!(tr["trend_count"], 2);
@@ -752,4 +760,757 @@ fn trends_endpoint_and_fast_v2_thread_unroll_work() {
     assert_eq!(unrolled["thread_count"], 2);
     assert_eq!(unrolled["thread"][0]["id"], "501");
     assert_eq!(unrolled["thread"][1]["id"], "502");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #378: Yahoo! Realtime Search leg tests
+// ---------------------------------------------------------------------------
+
+fn wrap_next_data_html(next_data_json: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><html lang="ja"><head><title>Yahoo!リアルタイム検索</title></head><body><div id="__next"></div><script id="__NEXT_DATA__" type="application/json">{next_data_json}</script></body></html>"#
+    )
+}
+
+#[test]
+fn yahoo_realtime_next_data_extraction_and_japanese_routing_helpers() {
+    assert!(contains_japanese("沼津 ラーメン"));
+    assert!(contains_japanese("カタカナ"));
+    assert!(contains_japanese("ひらがな"));
+    assert!(!contains_japanese("Rust async tokio"));
+
+    assert!(is_japanese_search("沼津 ラーメン", None));
+    assert!(is_japanese_search("Rust async", Some("ja")));
+    assert!(is_japanese_search("Rust async", Some("ja-JP")));
+    assert!(!is_japanese_search("Rust async", None));
+    assert!(!is_japanese_search("Rust async", Some("en")));
+
+    assert!(is_japanese_trends(Some("ja"), None));
+    assert!(is_japanese_trends(None, Some("jp")));
+    assert!(is_japanese_trends(None, Some("Japan")));
+    assert!(!is_japanese_trends(Some("en"), Some("us")));
+    assert!(!is_japanese_trends(None, None));
+
+    let payload = r#"{
+        "props": {
+            "pageProps": {
+                "pageData": {
+                    "timeline": {
+                        "entry": [
+                            {
+                                "id": "200010001",
+                                "url": "https://x.com/numazu_fan/status/200010001",
+                                "displayText": "沼津港で朝ラーメン最高 #沼津 @ramen_jp",
+                                "createdAt": 1796950000,
+                                "likesCount": 128,
+                                "rtCount": 24,
+                                "replyCount": 6,
+                                "screenName": "numazu_fan",
+                                "name": "沼津ファン",
+                                "media": [{"item": {"mediaUrl": "https://pbs.twimg.com/media/numazu1.jpg"}}],
+                                "mentions": ["ramen_jp"],
+                                "hashtags": ["沼津"],
+                                "inReplyTo": "200010000"
+                            }
+                        ]
+                    },
+                    "pagination": {
+                        "params": {"p": "沼津 ラーメン", "rkf": "1"}
+                    }
+                }
+            }
+        }
+    }"#;
+    let html = wrap_next_data_html(payload);
+    let raw_json = extract_next_data_json(&html).expect("should extract __NEXT_DATA__");
+    assert!(raw_json.starts_with('{'));
+
+    let page = parse_yahoo_timeline_html(&html, "yahoo_realtime").expect("should parse timeline");
+    assert_eq!(page.posts.len(), 1);
+    let p = &page.posts[0];
+    assert_eq!(p.id, "200010001");
+    assert_eq!(p.url, "https://x.com/numazu_fan/status/200010001");
+    assert_eq!(p.text, "沼津港で朝ラーメン最高 #沼津 @ramen_jp");
+    assert_eq!(p.created_epoch, Some(1_796_950_000));
+    assert_eq!(p.likes, Some(128));
+    assert_eq!(p.retweets, Some(24));
+    assert_eq!(p.replies, Some(6));
+    assert_eq!(p.author_handle.as_deref(), Some("numazu_fan"));
+    assert_eq!(p.author_name.as_deref(), Some("沼津ファン"));
+    assert_eq!(
+        p.media_urls,
+        vec!["https://pbs.twimg.com/media/numazu1.jpg"]
+    );
+    assert_eq!(p.mentions, vec!["ramen_jp"]);
+    assert_eq!(p.hashtags, vec!["沼津"]);
+    assert_eq!(p.in_reply_to_id.as_deref(), Some("200010000"));
+    assert_eq!(p.hydrated, Some(true));
+    assert_eq!(page.oldest_tweet_id.as_deref(), Some("200010001"));
+    assert!(page
+        .pagination_params
+        .iter()
+        .any(|(k, v)| k == "rkf" && v == "1"));
+}
+
+#[test]
+fn yahoo_realtime_search_japanese_query_and_mtype_image_skips_fx_hydration() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let fx_hits = Arc::new(AtomicUsize::new(0));
+    let fx_hits_c = Arc::clone(&fx_hits);
+    let fx = mock_http::LocalMock::spawn(move |_path| {
+        fx_hits_c.fetch_add(1, Ordering::SeqCst);
+        (
+            500,
+            r#"{"error":"should not hydrate yahoo posts"}"#.to_owned(),
+        )
+    });
+
+    let yahoo = mock_http::LocalMock::spawn(|path| {
+        assert!(
+            path.contains("mtype=image"),
+            "expected mtype=image in request path, got: {path}"
+        );
+        let body = wrap_next_data_html(
+            r#"{
+                "props": {
+                    "pageProps": {
+                        "pageData": {
+                            "timeline": {
+                                "entry": [
+                                    {
+                                        "id": "30001",
+                                        "url": "https://x.com/shizuoka_dev/status/30001",
+                                        "displayText": "焼津の海鮮丼とRust開発",
+                                        "createdAt": 1796960000,
+                                        "likesCount": 75,
+                                        "rtCount": 11,
+                                        "replyCount": 3,
+                                        "screenName": "shizuoka_dev",
+                                        "name": "静岡開発者",
+                                        "media": [{"url": "https://pbs.twimg.com/media/yaizu.jpg"}],
+                                        "mentions": ["rust_jp"],
+                                        "hashtags": ["焼津", "Rust"]
+                                    },
+                                    {
+                                        "id": "30002",
+                                        "url": "https://x.com/yaizu_food/status/30002",
+                                        "displayText": "焼津さかなセンターの写真",
+                                        "createdAt": 1796955000,
+                                        "likesCount": 42,
+                                        "rtCount": 5,
+                                        "replyCount": 1,
+                                        "screenName": "yaizu_food",
+                                        "name": "焼津グルメ",
+                                        "media": [{"url": "https://pbs.twimg.com/media/fish.jpg"}]
+                                    }
+                                ]
+                            },
+                            "pagination": {"hasNext": false, "params": {}}
+                        }
+                    }
+                }
+            }"#,
+        );
+        (200, body)
+    });
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo.base_url);
+    cfg.wrap_untrusted = true;
+
+    let opts = XSearchOptions {
+        limit: 10,
+        provider_url: None,
+        no_local_search: true,
+        no_decompose: true,
+        no_hydrate: false,
+        posts_only: true,
+        sort: XSearchSort::Likes,
+        min_likes: None,
+        since: None,
+        until: None,
+        from: None,
+        lang: Some("ja"),
+        exclude: &[],
+        media: Some("image"),
+        broad: false,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt
+        .block_on(run_search(&cfg, "焼津", &opts))
+        .expect("Japanese search via Yahoo! Realtime should succeed");
+
+    assert_eq!(res["channel"], "yahoo_realtime");
+    assert_eq!(res["result_count"], 2);
+    assert_eq!(res["hydrated_count"], 2);
+    assert_eq!(
+        fx_hits.load(Ordering::SeqCst),
+        0,
+        "FxEmbed hydration must be skipped when Yahoo already provides full text + engagement"
+    );
+    assert_eq!(res["results"][0]["id"], "30001");
+    assert_eq!(res["results"][0]["likes"], 75);
+    assert_eq!(res["results"][0]["retweets"], 11);
+    assert_eq!(res["results"][0]["replies"], 3);
+    assert!(res["results"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("<<<RUSTSCRAPLING_UNTRUSTED_CONTENT"));
+
+    let md = super::render::render_markdown(&res);
+    assert!(md.contains("channel: `yahoo_realtime`"));
+    assert!(md.contains("likes: 75 | retweets: 11 | replies: 3"));
+}
+
+#[test]
+fn yahoo_realtime_profile_via_id_handle_query() {
+    let fx = mock_http::LocalMock::spawn(|path| {
+        match path {
+        "/rust_jp" => (
+            200,
+            r#"{"code":200,"user":{"screen_name":"rust_jp","name":"Rust JP","followers":5400,"tweets":320}}"#.to_owned(),
+        ),
+        p if p.starts_with("/2/profile/rust_jp/statuses") => (200, r#"{"statuses":[]}"#.to_owned()),
+        _ => (404, "{}".to_owned()),
+    }
+    });
+
+    let yahoo = mock_http::LocalMock::spawn(|path| {
+        assert!(
+            path.contains("ID%3Arust_jp") || path.contains("ID:rust_jp"),
+            "expected ID:rust_jp query, got: {path}"
+        );
+        let body = wrap_next_data_html(
+            r#"{
+                "props": {
+                    "pageProps": {
+                        "pageData": {
+                            "timeline": {
+                                "entry": [
+                                    {
+                                        "id": "40002",
+                                        "url": "https://x.com/rust_jp/status/40002",
+                                        "displayText": "Rust 勉強会のお知らせ",
+                                        "createdAt": 1796970000,
+                                        "likesCount": 90,
+                                        "rtCount": 30,
+                                        "replyCount": 4,
+                                        "screenName": "rust_jp",
+                                        "name": "Rust JP"
+                                    },
+                                    {
+                                        "id": "40001",
+                                        "url": "https://x.com/rust_jp/status/40001",
+                                        "displayText": "返信テスト",
+                                        "createdAt": 1796965000,
+                                        "likesCount": 5,
+                                        "rtCount": 0,
+                                        "replyCount": 1,
+                                        "screenName": "rust_jp",
+                                        "name": "Rust JP",
+                                        "inReplyTo": "39999"
+                                    }
+                                ]
+                            },
+                            "pagination": {"hasNext": false, "params": {}}
+                        }
+                    }
+                }
+            }"#,
+        );
+        (200, body)
+    });
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo.base_url);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // with_replies = false filters out 40001 (which has inReplyTo)
+    let res = rt
+        .block_on(run_profile(&cfg, "@rust_jp", 5, false, None, true))
+        .expect("profile via Yahoo! Realtime ID:<handle> should succeed");
+
+    assert_eq!(res["channel"], "yahoo_realtime_profile");
+    assert_eq!(res["profile"]["handle"], "rust_jp");
+    assert_eq!(res["profile"]["followers"], 5400);
+    assert_eq!(res["post_count"], 1);
+    assert_eq!(res["posts"][0]["id"], "40002");
+    assert_eq!(res["posts"][0]["likes"], 90);
+    let attempts = res["attempts"].as_array().unwrap();
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime_profile" && a["outcome"] == "ok"));
+}
+
+#[test]
+fn yahoo_realtime_trends_lang_ja_and_fallback() {
+    let fx = mock_http::LocalMock::spawn(|path| {
+        match path {
+        "/2/trends" => (
+            200,
+            r#"{"code":200,"trends":[{"name":"FallbackTrend","context":"Tech","tweet_count":5000}]}"#.to_owned(),
+        ),
+        _ => (404, "{}".to_owned()),
+    }
+    });
+
+    let yahoo_ok = mock_http::LocalMock::spawn(|_path| {
+        let body = wrap_next_data_html(
+            r#"{
+                "props": {
+                    "pageProps": {
+                        "pageData": {
+                            "buzzTrend": {
+                                "buzzTimestamp": 1796971200,
+                                "items": [
+                                    {
+                                        "query": "静岡マラソン",
+                                        "tweetCount": 18400,
+                                        "genre": "スポーツ",
+                                        "rankDiff": 3,
+                                        "rankUp": true,
+                                        "childBuzz": ["完走", "沿道応援"]
+                                    },
+                                    {
+                                        "query": "RustScrapling",
+                                        "tweetCount": 4200,
+                                        "genre": "テクノロジー",
+                                        "rankDiff": 1,
+                                        "rankUp": true,
+                                        "childBuzz": []
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }"#,
+        );
+        (200, body)
+    });
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_ok.base_url);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt
+        .block_on(run_trends(&cfg, 10, Some("ja"), None))
+        .expect("Japanese trends via Yahoo buzzTrend should succeed");
+
+    assert_eq!(res["channel"], "yahoo_realtime_trends");
+    assert_eq!(res["trend_count"], 2);
+    assert_eq!(res["buzz_timestamp"], 1_796_971_200);
+    assert_eq!(res["trends"][0]["query"], "静岡マラソン");
+    assert_eq!(res["trends"][0]["tweet_count"], 18400);
+    assert_eq!(res["trends"][0]["genre"], "スポーツ");
+    assert_eq!(res["trends"][0]["rank_diff"], 3);
+    assert_eq!(res["trends"][0]["rank_up"], true);
+    assert_eq!(res["trends"][0]["child_buzz"][0], "完走");
+
+    // Fallback test when Yahoo returns 503
+    let yahoo_fail = mock_http::LocalMock::spawn(|_path| (503, "Service Unavailable".to_owned()));
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_fail.base_url);
+    let fb = rt
+        .block_on(run_trends(&cfg, 10, Some("ja"), None))
+        .expect("trends should fall back to FxEmbed when Yahoo fails");
+    assert_eq!(fb["channel"], "fxembed_v2_trends");
+    assert_eq!(fb["trends"][0]["name"], "FallbackTrend");
+    let attempts = fb["attempts"].as_array().unwrap();
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime_trends" && a["outcome"] == "failed"));
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "fxembed_v2_trends" && a["outcome"] == "ok"));
+}
+
+#[test]
+fn yahoo_realtime_search_pagination_limit_50_with_oldest_tweet_id_and_dedup() {
+    let fx = mock_http::LocalMock::spawn(|_path| (404, "{}".to_owned()));
+
+    let yahoo = mock_http::LocalMock::spawn(|path| {
+        if path.contains("oldestTweetId=100001") {
+            assert!(
+                path.contains("rkf=1"),
+                "pagination.params must be preserved: {path}"
+            );
+            // Page 2: 5 overlapping IDs (100005..=100001) + 25 new IDs (99999..=99975)
+            let mut entries = Vec::new();
+            for id in (100001u64..=100005u64).rev() {
+                entries.push(json!({
+                    "id": id.to_string(),
+                    "displayText": format!("重複テスト {id}"),
+                    "createdAt": 1796900000 + id as i64,
+                    "likesCount": 10,
+                    "rtCount": 1,
+                    "replyCount": 0,
+                    "screenName": "dup_user",
+                    "name": "Dup"
+                }));
+            }
+            for id in (99976u64..=100000u64).rev() {
+                entries.push(json!({
+                    "id": id.to_string(),
+                    "displayText": format!("日本語ページ2 {id}"),
+                    "createdAt": 1796900000 + id as i64,
+                    "likesCount": 20,
+                    "rtCount": 2,
+                    "replyCount": 1,
+                    "screenName": format!("user_{id}"),
+                    "name": "Page2"
+                }));
+            }
+            let payload = json!({
+                "props": {
+                    "pageProps": {
+                        "pageData": {
+                            "timeline": { "entry": entries },
+                            "pagination": { "hasNext": false, "params": { "rkf": "1" } }
+                        }
+                    }
+                }
+            });
+            (200, wrap_next_data_html(&payload.to_string()))
+        } else {
+            // Page 1: 30 entries (100030..=100001), oldest is 100001
+            let mut entries = Vec::new();
+            for id in (100001u64..=100030u64).rev() {
+                entries.push(json!({
+                    "id": id.to_string(),
+                    "displayText": format!("日本語ページ1 {id}"),
+                    "createdAt": 1796900000 + id as i64,
+                    "likesCount": 30,
+                    "rtCount": 3,
+                    "replyCount": 1,
+                    "screenName": format!("user_{id}"),
+                    "name": "Page1"
+                }));
+            }
+            let payload = json!({
+                "props": {
+                    "pageProps": {
+                        "pageData": {
+                            "timeline": { "entry": entries },
+                            "pagination": { "hasNext": true, "params": { "rkf": "1" } }
+                        }
+                    }
+                }
+            });
+            (200, wrap_next_data_html(&payload.to_string()))
+        }
+    });
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo.base_url);
+
+    let opts = XSearchOptions {
+        limit: 50,
+        provider_url: None,
+        no_local_search: true,
+        no_decompose: true,
+        no_hydrate: true,
+        posts_only: true,
+        sort: XSearchSort::Recent,
+        min_likes: None,
+        since: None,
+        until: None,
+        from: None,
+        lang: None,
+        exclude: &[],
+        media: None,
+        broad: false,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt
+        .block_on(run_search(&cfg, "日本語", &opts))
+        .expect("paginated Yahoo search with --limit 50 should succeed");
+
+    assert_eq!(res["channel"], "yahoo_realtime");
+    assert_eq!(res["result_count"], 50);
+    let results = res["results"].as_array().unwrap();
+    let unique_ids: HashSet<&str> = results.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        50,
+        "all 50 returned posts must have unique IDs"
+    );
+    let attempts = res["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "expected 2 paginated Yahoo requests");
+    assert!(attempts[1]["target"]
+        .as_str()
+        .unwrap()
+        .contains("oldestTweetId=100001"));
+}
+
+#[test]
+fn yahoo_realtime_search_fallback_to_existing_legs_and_attempts_recorded() {
+    let fx = mock_http::LocalMock::spawn(|path| {
+        match path {
+        "/2/status/7701" => (
+            200,
+            r#"{"status":{"id":"7701","text":"日本語フォールバック成功","created_at":"2026-12-12T10:00:00Z","author":{"screen_name":"fb_user","name":"FB"},"likes":15,"lang":"ja"}}"#.to_owned(),
+        ),
+        _ => (404, "{}".to_owned()),
+    }
+    });
+
+    let local = mock_http::LocalMock::spawn(|_path| {
+        (
+            200,
+            r#"{"results":[{"url":"https://x.com/fb_user/status/7701","title":"FB","content":"日本語フォールバック成功"}]}"#.to_owned(),
+        )
+    });
+
+    let yahoo_429 = mock_http::LocalMock::spawn(|_path| (429, "Too Many Requests".to_owned()));
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_429.base_url);
+
+    let opts = XSearchOptions {
+        limit: 5,
+        provider_url: Some(&local.base_url),
+        no_local_search: false,
+        no_decompose: true,
+        no_hydrate: false,
+        posts_only: true,
+        sort: XSearchSort::Relevance,
+        min_likes: None,
+        since: None,
+        until: None,
+        from: None,
+        lang: Some("ja"),
+        exclude: &[],
+        media: None,
+        broad: false,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt
+        .block_on(run_search(&cfg, "日本語", &opts))
+        .expect("should fall back to local_search_site_x when Yahoo returns 429");
+
+    assert_eq!(res["channel"], "local_search_site_x");
+    assert_eq!(res["result_count"], 1);
+    assert_eq!(res["results"][0]["id"], "7701");
+
+    let attempts = res["attempts"].as_array().unwrap();
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime" && a["error_kind"] == "rate_limited"));
+    assert!(attempts
+        .iter()
+        .any(|a| a["channel"] == "local_search_site_x" && a["outcome"] == "ok"));
+}
+
+#[test]
+fn yahoo_realtime_empty_results_returns_typed_empty_error_never_fake_success() {
+    let fx = mock_http::LocalMock::spawn(|_path| (200, r#"{"results":[]}"#.to_owned()));
+    let yahoo_empty = mock_http::LocalMock::spawn(|_path| {
+        let body = wrap_next_data_html(
+            r#"{
+                "props": {
+                    "pageProps": {
+                        "pageData": {
+                            "timeline": { "entry": [] },
+                            "pagination": { "hasNext": false, "params": {} }
+                        }
+                    }
+                }
+            }"#,
+        );
+        (200, body)
+    });
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_empty.base_url);
+
+    let opts = XSearchOptions {
+        limit: 10,
+        provider_url: None,
+        no_local_search: true,
+        no_decompose: true,
+        no_hydrate: true,
+        posts_only: false,
+        sort: XSearchSort::Relevance,
+        min_likes: None,
+        since: None,
+        until: None,
+        from: None,
+        lang: Some("ja"),
+        exclude: &[],
+        media: None,
+        broad: false,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let err_str = rt
+        .block_on(run_search(&cfg, "存在しないクエリテスト", &opts))
+        .expect_err("empty Yahoo response must return typed empty error, never fake success");
+
+    let err_json: Value = serde_json::from_str(&err_str).expect("typed JSON error");
+    assert_eq!(err_json["error"]["kind"], "empty");
+    let attempts = err_json["error"]["attempts"].as_array().unwrap();
+    assert!(attempts.iter().any(|a| a["channel"] == "yahoo_realtime"
+        && a["outcome"] == "empty"
+        && a["error_kind"] == "empty"));
+}
+
+#[test]
+fn yahoo_realtime_schema_drift_and_bot_wall_classification() {
+    let fx_404 = mock_http::LocalMock::spawn(|_path| (404, "{}".to_owned()));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // 1. Missing __NEXT_DATA__ -> schema_drift (CLI error kind: parse_error)
+    let yahoo_no_next = mock_http::LocalMock::spawn(|_path| {
+        (
+            200,
+            "<html><body><p>Changed layout without Next data</p></body></html>".to_owned(),
+        )
+    });
+    let mut cfg = test_cfg(
+        &fx_404.base_url,
+        &format!("{}/syn", fx_404.base_url),
+        vec![],
+    );
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_no_next.base_url);
+    let opts = XSearchOptions {
+        limit: 5,
+        no_local_search: true,
+        no_decompose: true,
+        no_hydrate: true,
+        lang: Some("ja"),
+        ..Default::default()
+    };
+    let err_drift = rt
+        .block_on(run_search(&cfg, "テスト", &opts))
+        .expect_err("missing __NEXT_DATA__ must fail");
+    let drift_json: Value = serde_json::from_str(&err_drift).unwrap();
+    assert_eq!(drift_json["error"]["kind"], "parse_error");
+    assert!(drift_json["error"]["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime" && a["error_kind"] == "schema_drift"));
+
+    // 2. Missing expected JSON field (`timeline.entry`) -> schema_drift
+    let missing_field_html = wrap_next_data_html(r#"{"props":{"pageProps":{"pageData":{}}}}"#);
+    let fail = parse_yahoo_timeline_html(&missing_field_html, "yahoo_realtime").unwrap_err();
+    assert_eq!(fail.kind, ChannelFailureKind::SchemaDrift);
+
+    // 3. HTTP 403 -> forbidden (CLI error kind: blocked)
+    let yahoo_403 = mock_http::LocalMock::spawn(|_path| (403, "Forbidden".to_owned()));
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_403.base_url);
+    let err_403 = rt
+        .block_on(run_search(&cfg, "テスト", &opts))
+        .expect_err("403 must fail");
+    let json_403: Value = serde_json::from_str(&err_403).unwrap();
+    assert_eq!(json_403["error"]["kind"], "blocked");
+    assert!(json_403["error"]["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime" && a["error_kind"] == "forbidden"));
+
+    // 4. HTTP 429 -> rate_limited (CLI error kind: rate_limited)
+    let yahoo_429 = mock_http::LocalMock::spawn(|_path| (429, "Too Many Requests".to_owned()));
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_429.base_url);
+    let err_429 = rt
+        .block_on(run_search(&cfg, "テスト", &opts))
+        .expect_err("429 must fail");
+    let json_429: Value = serde_json::from_str(&err_429).unwrap();
+    assert_eq!(json_429["error"]["kind"], "rate_limited");
+    assert!(json_429["error"]["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime" && a["error_kind"] == "rate_limited"));
+
+    // 5. HTTP 200 Yahoo bot-wall page -> bot_wall (CLI error kind: blocked)
+    let yahoo_bot = mock_http::LocalMock::spawn(|_path| {
+        (
+            200,
+            "<html><body>ロボットによるアクセスが検出されました</body></html>".to_owned(),
+        )
+    });
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo_bot.base_url);
+    let err_bot = rt
+        .block_on(run_search(&cfg, "テスト", &opts))
+        .expect_err("bot wall must fail");
+    let json_bot: Value = serde_json::from_str(&err_bot).unwrap();
+    assert_eq!(json_bot["error"]["kind"], "blocked");
+    assert!(json_bot["error"]["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["channel"] == "yahoo_realtime" && a["error_kind"] == "bot_wall"));
+}
+
+#[test]
+fn yahoo_realtime_skipped_for_non_japanese_queries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let yahoo_hits = Arc::new(AtomicUsize::new(0));
+    let yahoo_hits_c = Arc::clone(&yahoo_hits);
+    let yahoo = mock_http::LocalMock::spawn(move |_path| {
+        yahoo_hits_c.fetch_add(1, Ordering::SeqCst);
+        (
+            500,
+            "should not be called for non-Japanese query".to_owned(),
+        )
+    });
+
+    let fx = mock_http::LocalMock::spawn(|path| {
+        match path {
+        "/2/status/8801" => (
+            200,
+            r#"{"status":{"id":"8801","text":"Rust async post","created_at":"2026-12-12T10:00:00Z","author":{"screen_name":"en_dev","name":"EN Dev"},"likes":33,"lang":"en"}}"#.to_owned(),
+        ),
+        _ => (404, "{}".to_owned()),
+    }
+    });
+
+    let local = mock_http::LocalMock::spawn(|_path| {
+        (
+            200,
+            r#"{"results":[{"url":"https://x.com/en_dev/status/8801","title":"EN Dev","content":"Rust async post"}]}"#.to_owned(),
+        )
+    });
+
+    let mut cfg = test_cfg(&fx.base_url, &format!("{}/syn", fx.base_url), vec![]);
+    cfg.yahoo_realtime_base_url = format!("{}/realtime/search", yahoo.base_url);
+
+    let opts = XSearchOptions {
+        limit: 5,
+        provider_url: Some(&local.base_url),
+        no_local_search: false,
+        no_decompose: true,
+        no_hydrate: false,
+        posts_only: true,
+        sort: XSearchSort::Relevance,
+        min_likes: None,
+        since: None,
+        until: None,
+        from: None,
+        lang: Some("en"),
+        exclude: &[],
+        media: None,
+        broad: false,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt
+        .block_on(run_search(&cfg, "Rust async", &opts))
+        .expect("non-Japanese search should succeed via existing legs");
+
+    assert_eq!(res["channel"], "local_search_site_x");
+    assert_eq!(
+        yahoo_hits.load(Ordering::SeqCst),
+        0,
+        "Yahoo! Realtime leg must not be invoked for non-Japanese queries"
+    );
 }
