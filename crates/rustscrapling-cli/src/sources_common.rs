@@ -9,6 +9,7 @@
 //! - Atomic TTL disk cache (`TtlFileCache`) and atomic file writes
 //! - Environment / URL / UTC timestamp / XML parsing helpers
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
@@ -31,45 +32,166 @@ pub const ESCAPED_START_PREFIX: &str = "<<<_ESCAPED_RUSTSCRAPLING_UNTRUSTED_CONT
 pub const ESCAPED_END_PREFIX: &str = "<<<_ESCAPED_END_RUSTSCRAPLING_UNTRUSTED_CONTENT";
 pub const UNTRUSTED_END_MARKER: &str = "<<<END_RUSTSCRAPLING_UNTRUSTED_CONTENT>>>";
 
+/// Lookup table of bytes that may start a forbidden control/BiDi sequence or `\r`:
+/// - `0x00..=0x1F` except `\n` (`0x0A`) and `\t` (`0x09`)
+/// - `0x7F` (DEL)
+/// - `0xC2` (UTF-8 lead for U+0080..=U+009F)
+/// - `0xD8` (UTF-8 lead for U+061C Arabic Letter Mark)
+/// - `0xE2` (UTF-8 lead for U+200B..=U+200F, U+202A..=U+202E, U+2066..=U+2069)
+/// - `0xEF` (UTF-8 lead for U+FEFF BOM)
+const STRIP_CANDIDATE_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 0x20 {
+        if b != b'\n' as usize && b != b'\t' as usize {
+            table[b] = true;
+        }
+        b += 1;
+    }
+    table[0x7F] = true;
+    table[0xC2] = true;
+    table[0xD8] = true;
+    table[0xE2] = true;
+    table[0xEF] = true;
+    table
+};
+
+/// Single-pass zero-allocation (when clean) control/BiDi stripper returning `Cow`.
+#[inline]
+pub(crate) fn strip_control_chars_cow(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Fast-path scan: avoid allocation entirely when input is clean.
+    while i < len {
+        let b = bytes[i];
+        if !STRIP_CANDIDATE_BYTE[b as usize] {
+            i += 1;
+            continue;
+        }
+        match b {
+            0x00..=0x1F | 0x7F => break,
+            0xC2 => {
+                if bytes[i + 1] <= 0x9F {
+                    break;
+                }
+                i += 2;
+            }
+            0xD8 => {
+                if bytes[i + 1] == 0x9C {
+                    break;
+                }
+                i += 2;
+            }
+            0xE2 => {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 == 0x80 && ((0x8B..=0x8F).contains(&b2) || (0xAA..=0xAE).contains(&b2)))
+                    || (b1 == 0x81 && (0xA6..=0xA9).contains(&b2))
+                {
+                    break;
+                }
+                i += 3;
+            }
+            0xEF => {
+                if bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF {
+                    break;
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if i == len {
+        return Cow::Borrowed(input);
+    }
+
+    // Slow path: copy clean spans with `push_str` and skip/normalize dirty bytes.
+    let mut out = String::with_capacity(len);
+    out.push_str(&input[..i]);
+    let mut last = i;
+
+    while i < len {
+        let b = bytes[i];
+        if !STRIP_CANDIDATE_BYTE[b as usize] {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\r' => {
+                out.push_str(&input[last..i]);
+                out.push('\n');
+                if i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                last = i;
+            }
+            0x00..=0x1F | 0x7F => {
+                out.push_str(&input[last..i]);
+                i += 1;
+                last = i;
+            }
+            0xC2 => {
+                if bytes[i + 1] <= 0x9F {
+                    out.push_str(&input[last..i]);
+                    i += 2;
+                    last = i;
+                } else {
+                    i += 2;
+                }
+            }
+            0xD8 => {
+                if bytes[i + 1] == 0x9C {
+                    out.push_str(&input[last..i]);
+                    i += 2;
+                    last = i;
+                } else {
+                    i += 2;
+                }
+            }
+            0xE2 => {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 == 0x80 && ((0x8B..=0x8F).contains(&b2) || (0xAA..=0xAE).contains(&b2)))
+                    || (b1 == 0x81 && (0xA6..=0xA9).contains(&b2))
+                {
+                    out.push_str(&input[last..i]);
+                    i += 3;
+                    last = i;
+                } else {
+                    i += 3;
+                }
+            }
+            0xEF => {
+                if bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF {
+                    out.push_str(&input[last..i]);
+                    i += 3;
+                    last = i;
+                } else {
+                    i += 3;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    out.push_str(&input[last..]);
+    Cow::Owned(out)
+}
+
 /// Strip C0/C1 control characters (preserving `\n` and `\t`), DEL, and
 /// invisible BiDi / zero-width prompt-injection smuggling characters,
 /// normalizing CRLF (`\r\n`) and lone CR (`\r`) to LF (`\n`).
 pub fn strip_control_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-            continue;
-        }
-        if ch == '\n' || ch == '\t' {
-            out.push(ch);
-            continue;
-        }
-        let code = ch as u32;
-        let is_forbidden = code < 0x20
-            || (0x7F..=0x9F).contains(&code)
-            || code == 0x061C
-            || (0x200B..=0x200F).contains(&code)
-            || (0x202A..=0x202E).contains(&code)
-            || (0x2066..=0x2069).contains(&code)
-            || code == 0xFEFF;
-        if !is_forbidden {
-            out.push(ch);
-        }
-    }
-    out
+    strip_control_chars_cow(input).into_owned()
 }
 
-/// Sanitize the `source="..."` attribute placed inside untrusted-content
-/// boundary markers so untrusted URLs/identifiers cannot break out of quotes
-/// or inject control/marker characters.
-pub fn sanitize_marker_attr(raw: &str) -> String {
-    let cleaned = strip_control_chars(raw);
-    let mut out = String::with_capacity(cleaned.len().min(256));
+fn sanitize_marker_attr_into(raw: &str, out: &mut String) {
+    let cleaned = strip_control_chars_cow(raw);
     for ch in cleaned.chars().take(256) {
         match ch {
             '"' => out.push_str("%22"),
@@ -79,58 +201,104 @@ pub fn sanitize_marker_attr(raw: &str) -> String {
             c => out.push(c),
         }
     }
+}
+
+/// Sanitize the `source="..."` attribute placed inside untrusted-content
+/// boundary markers so untrusted URLs/identifiers cannot break out of quotes
+/// or inject control/marker characters.
+#[allow(dead_code)]
+pub fn sanitize_marker_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    sanitize_marker_attr_into(raw, &mut out);
     out
 }
 
-/// Case-insensitively escape untrusted-content boundary markers inside payload
-/// text and return `(escaped_text, collision_count)`.
-pub fn escape_untrusted_markers(input: &str) -> (String, usize) {
+/// Zero-allocation (when clean) marker escaper using `find('<')` jumps.
+#[inline]
+pub(crate) fn escape_untrusted_markers_cow(input: &str) -> (Cow<'_, str>, usize) {
     let bytes = input.as_bytes();
     let start_pat = RAW_START_PREFIX.as_bytes();
     let end_pat = RAW_END_PREFIX.as_bytes();
+    let min_pat = start_pat.len().min(end_pat.len());
+    if bytes.len() < min_pat {
+        return (Cow::Borrowed(input), 0);
+    }
 
     let mut out = String::new();
     let mut last = 0usize;
-    let mut i = 0usize;
+    let mut pos = 0usize;
     let mut escaped = 0usize;
 
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].len() >= end_pat.len()
-                && bytes[i..i + end_pat.len()].eq_ignore_ascii_case(end_pat)
-            {
+    while let Some(rel) = input[pos..].find('<') {
+        let i = pos + rel;
+        let rem = &bytes[i..];
+        if rem.len() < min_pat {
+            break;
+        }
+        if rem[1] == b'<' && rem[2] == b'<' {
+            if rem.len() >= end_pat.len() && rem[..end_pat.len()].eq_ignore_ascii_case(end_pat) {
                 if escaped == 0 {
                     out.reserve(input.len() + 32);
                 }
                 out.push_str(&input[last..i]);
                 out.push_str(ESCAPED_END_PREFIX);
-                i += end_pat.len();
-                last = i;
+                pos = i + end_pat.len();
+                last = pos;
                 escaped += 1;
                 continue;
             }
-            if bytes[i..].len() >= start_pat.len()
-                && bytes[i..i + start_pat.len()].eq_ignore_ascii_case(start_pat)
+            if rem.len() >= start_pat.len()
+                && rem[..start_pat.len()].eq_ignore_ascii_case(start_pat)
             {
                 if escaped == 0 {
                     out.reserve(input.len() + 32);
                 }
                 out.push_str(&input[last..i]);
                 out.push_str(ESCAPED_START_PREFIX);
-                i += start_pat.len();
-                last = i;
+                pos = i + start_pat.len();
+                last = pos;
                 escaped += 1;
                 continue;
             }
         }
-        i += 1;
+        pos = i + 1;
     }
 
     if escaped == 0 {
-        return (input.to_owned(), 0);
+        return (Cow::Borrowed(input), 0);
     }
     out.push_str(&input[last..]);
-    (out, escaped)
+    (Cow::Owned(out), escaped)
+}
+
+/// Case-insensitively escape untrusted-content boundary markers inside payload
+/// text and return `(escaped_text, collision_count)`.
+pub fn escape_untrusted_markers(input: &str) -> (String, usize) {
+    let (cow, count) = escape_untrusted_markers_cow(input);
+    (cow.into_owned(), count)
+}
+
+/// Sanitize a `String` field in place with zero allocations when already clean.
+#[inline]
+pub(crate) fn sanitize_untrusted_in_place(field: &mut String) -> usize {
+    let cleaned = strip_control_chars_cow(field);
+    match cleaned {
+        Cow::Borrowed(_) => {
+            let (escaped, count) = escape_untrusted_markers_cow(field);
+            if let Cow::Owned(s) = escaped {
+                *field = s;
+            }
+            count
+        }
+        Cow::Owned(cleaned_str) => {
+            let (escaped, count) = escape_untrusted_markers_cow(&cleaned_str);
+            *field = match escaped {
+                Cow::Borrowed(_) => cleaned_str,
+                Cow::Owned(s) => s,
+            };
+            count
+        }
+    }
 }
 
 /// Sanitize `raw` and wrap it in `<<<RUSTSCRAPLING_UNTRUSTED_CONTENT ...>>>`.
@@ -141,22 +309,34 @@ pub fn wrap_untrusted(raw: &str, source: &str) -> (String, usize) {
 /// Sanitize `content` (stripping control/BiDi chars and escaping embedded
 /// boundary markers) and optionally wrap it in `<<<RUSTSCRAPLING_UNTRUSTED_CONTENT ...>>>`.
 pub fn sanitize_and_wrap_untrusted(content: &str, source: &str, wrap: bool) -> (String, usize) {
-    let cleaned = strip_control_chars(content);
-    let (escaped, count) = escape_untrusted_markers(&cleaned);
+    let cleaned = strip_control_chars_cow(content);
+    let (escaped, count) = escape_untrusted_markers_cow(&cleaned);
     if !wrap {
-        return (escaped, count);
+        let out = match escaped {
+            Cow::Owned(s) => s,
+            Cow::Borrowed(_) => cleaned.into_owned(),
+        };
+        return (out, count);
     }
-    let start_marker = format!(
-        "{RAW_START_PREFIX} source=\"{}\">>>",
-        sanitize_marker_attr(source)
-    );
-    let wrapped = if escaped.is_empty() {
-        format!("{start_marker}\n{UNTRUSTED_END_MARKER}")
-    } else if escaped.ends_with('\n') {
-        format!("{start_marker}\n{escaped}{UNTRUSTED_END_MARKER}")
-    } else {
-        format!("{start_marker}\n{escaped}\n{UNTRUSTED_END_MARKER}")
-    };
+    let escaped_str: &str = &escaped;
+    let cap = RAW_START_PREFIX.len()
+        + 14
+        + source.len().min(256)
+        + escaped_str.len()
+        + UNTRUSTED_END_MARKER.len()
+        + 2;
+    let mut wrapped = String::with_capacity(cap);
+    wrapped.push_str(RAW_START_PREFIX);
+    wrapped.push_str(" source=\"");
+    sanitize_marker_attr_into(source, &mut wrapped);
+    wrapped.push_str("\">>>\n");
+    if !escaped_str.is_empty() {
+        wrapped.push_str(escaped_str);
+        if !escaped_str.ends_with('\n') {
+            wrapped.push('\n');
+        }
+    }
+    wrapped.push_str(UNTRUSTED_END_MARKER);
     (wrapped, count)
 }
 
@@ -167,10 +347,8 @@ pub fn sanitize_and_wrap_untrusted(content: &str, source: &str, wrap: bool) -> (
 /// Returns true for local loopback hosts permitted to use plaintext `http://`
 /// during local mock testing.
 pub fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.trim().to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "[::1]"
-    )
+    let h = host.trim();
+    h == "127.0.0.1" || h == "::1" || h == "[::1]" || h.eq_ignore_ascii_case("localhost")
 }
 
 /// Enforce same-host, same-port, HTTPS-only redirects.
@@ -542,35 +720,43 @@ pub fn unix_secs_to_iso_utc(secs: i64) -> String {
 // Shared XML Block / Tag / Attribute / Entity Helpers
 // ---------------------------------------------------------------------------
 
-/// Decode standard named and numeric (`&#123;`, `&#x1F600;`) XML/HTML entities.
-pub fn decode_xml_entities(input: &str) -> String {
+/// Decode a single XML/HTML entity name (without leading `&` or trailing `;`).
+#[inline]
+pub(crate) fn decode_xml_entity_char(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "nbsp" => Some(' '),
+        s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+            .ok()
+            .and_then(char::from_u32),
+        s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+/// Zero-allocation (when no `&` is present) XML/HTML entity decoder.
+#[inline]
+pub(crate) fn decode_xml_entities_cow(input: &str) -> Cow<'_, str> {
+    let Some(first_amp) = input.find('&') else {
+        return Cow::Borrowed(input);
+    };
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    out.push_str(&input[..first_amp]);
+    let mut rest = &input[first_amp..];
     while let Some(idx) = rest.find('&') {
         out.push_str(&rest[..idx]);
         let after = &rest[idx + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            let decoded = match entity {
-                "amp" => Some("&".to_owned()),
-                "lt" => Some("<".to_owned()),
-                "gt" => Some(">".to_owned()),
-                "quot" => Some("\"".to_owned()),
-                "apos" | "#39" => Some("'".to_owned()),
-                "nbsp" => Some(" ".to_owned()),
-                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string()),
-                s if s.starts_with('#') => s[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string()),
-                _ => None,
-            };
-            if let Some(val) = decoded {
-                out.push_str(&val);
+        let search_bound = after.len().min(12);
+        if let Some(semi) = after.as_bytes()[..search_bound]
+            .iter()
+            .position(|&b| b == b';')
+        {
+            if let Some(ch) = decode_xml_entity_char(&after[..semi]) {
+                out.push(ch);
                 rest = &after[semi + 1..];
                 continue;
             }
@@ -579,7 +765,12 @@ pub fn decode_xml_entities(input: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
+}
+
+/// Decode standard named and numeric (`&#123;`, `&#x1F600;`) XML/HTML entities.
+pub fn decode_xml_entities(input: &str) -> String {
+    decode_xml_entities_cow(input).into_owned()
 }
 
 /// Strip surrounding `<![CDATA[...]]>` wrapper if present.
@@ -595,98 +786,158 @@ pub fn strip_cdata(s: &str) -> &str {
     }
 }
 
-/// Extract inner slices of all non-self-closing `<tag ...>...</tag>` blocks.
-pub fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut blocks = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find(&open_prefix) {
-        let start = pos + rel;
-        let after_name = start + open_prefix.len();
-        let next_ch = xml[after_name..].chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\n' | '\r' | '/')) {
-            pos = after_name;
-            continue;
+#[inline]
+fn is_xml_tag_delim(b: u8, allow_slash: bool) -> bool {
+    matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r') || (allow_slash && b == b'/')
+}
+
+/// Zero-allocation byte scanner for `<tag` followed by a valid XML tag delimiter.
+/// Searches directly for `tag` (Two-Way SIMD) rather than visiting every `<`.
+/// Returns `after_name` (byte offset immediately after `<tag`).
+#[inline]
+fn find_open_xml_tag(xml: &str, tag: &str, mut pos: usize, allow_slash: bool) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let tlen = tag.len();
+    if tlen == 0 || pos + 1 >= bytes.len() {
+        return None;
+    }
+    pos += 1;
+    while let Some(rel) = xml[pos..].find(tag) {
+        let name_start = pos + rel;
+        let after_name = name_start + tlen;
+        if bytes[name_start - 1] == b'<'
+            && after_name < bytes.len()
+            && is_xml_tag_delim(bytes[after_name], allow_slash)
+        {
+            return Some(after_name);
         }
+        pos = name_start + 1;
+    }
+    None
+}
+
+/// Zero-allocation byte scanner for `</tag>`. Searches directly for `tag` (Two-Way SIMD).
+/// Returns byte offset of `<`.
+#[inline]
+fn find_close_xml_tag(xml: &str, tag: &str, mut pos: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let tlen = tag.len();
+    if tlen == 0 || pos + 2 >= bytes.len() {
+        return None;
+    }
+    pos += 2;
+    while let Some(rel) = xml[pos..].find(tag) {
+        let name_start = pos + rel;
+        let name_end = name_start + tlen;
+        if bytes[name_start - 2] == b'<'
+            && bytes[name_start - 1] == b'/'
+            && name_end < bytes.len()
+            && bytes[name_end] == b'>'
+        {
+            return Some(name_start - 2);
+        }
+        pos = name_start + 1;
+    }
+    None
+}
+
+/// Extract up to `limit` inner slices of non-self-closing `<tag ...>...</tag>` blocks.
+pub(crate) fn extract_xml_blocks_limit<'a>(xml: &'a str, tag: &str, limit: usize) -> Vec<&'a str> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let close_len = tag.len() + 3; // "</" + tag + ">"
+    let mut blocks = Vec::with_capacity(limit.min(32));
+    let mut pos = 0usize;
+    while let Some(after_name) = find_open_xml_tag(xml, tag, pos, true) {
         let Some(gt_rel) = xml[after_name..].find('>') else {
             break;
         };
         let gt_pos = after_name + gt_rel;
-        if xml[..gt_pos].ends_with('/') {
+        if xml.as_bytes()[gt_pos - 1] == b'/' {
             pos = gt_pos + 1;
             continue;
         }
         let content_start = gt_pos + 1;
-        let Some(end_rel) = xml[content_start..].find(&close_tag) else {
+        let Some(close_pos) = find_close_xml_tag(xml, tag, content_start) else {
             break;
         };
-        blocks.push(&xml[content_start..content_start + end_rel]);
-        pos = content_start + end_rel + close_tag.len();
+        blocks.push(&xml[content_start..close_pos]);
+        if blocks.len() >= limit {
+            break;
+        }
+        pos = close_pos + close_len;
     }
     blocks
+}
+
+/// Extract inner slices of all non-self-closing `<tag ...>...</tag>` blocks.
+pub fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    extract_xml_blocks_limit(xml, tag, usize::MAX)
 }
 
 /// Extract the first `<tag>...</tag>` inner text from `block`, handling CDATA
 /// and decoding XML entities (for non-CDATA text).
 pub fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut pos = 0usize;
-    while let Some(rel) = block[pos..].find(&open_prefix) {
-        let start = pos + rel;
-        let after_name = start + open_prefix.len();
-        let next_ch = block[after_name..].chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\n' | '\r' | '/')) {
-            pos = after_name;
-            continue;
-        }
-        let gt_rel = block[after_name..].find('>')?;
-        let gt_pos = after_name + gt_rel;
-        if block[..gt_pos].ends_with('/') {
-            return Some(String::new());
-        }
-        let content_start = gt_pos + 1;
-        let end_rel = block[content_start..].find(&close_tag)?;
-        let raw = &block[content_start..content_start + end_rel];
-        let inner = strip_cdata(raw);
-        let decoded = if raw.trim().starts_with("<![CDATA[") {
-            inner.to_owned()
-        } else {
-            decode_xml_entities(inner)
-        };
-        return Some(decoded);
+    let after_name = find_open_xml_tag(block, tag, 0, true)?;
+    let gt_rel = block[after_name..].find('>')?;
+    let gt_pos = after_name + gt_rel;
+    if block.as_bytes()[gt_pos - 1] == b'/' {
+        return Some(String::new());
     }
-    None
+    let content_start = gt_pos + 1;
+    let close_pos = find_close_xml_tag(block, tag, content_start)?;
+    let raw = &block[content_start..close_pos];
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|v| v.strip_suffix("]]>"))
+    {
+        Some(inner.to_owned())
+    } else {
+        Some(decode_xml_entities(trimmed))
+    }
+}
+
+/// Zero-allocation helper to extract an attribute value (`attr="..."` or `attr='...'`)
+/// as a raw slice (double-quoted match takes precedence over single-quoted).
+#[inline]
+pub(crate) fn extract_xml_attr_raw<'a>(tag_str: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag_str.as_bytes();
+    let alen = attr.len();
+    let mut single_fallback: Option<&'a str> = None;
+    let mut pos = 0usize;
+    while let Some(rel) = tag_str[pos..].find(attr) {
+        let after_attr = pos + rel + alen;
+        if after_attr + 1 < bytes.len() && bytes[after_attr] == b'=' {
+            let q = bytes[after_attr + 1];
+            if q == b'"' {
+                let val_start = after_attr + 2;
+                if let Some(end) = tag_str[val_start..].find('"') {
+                    return Some(&tag_str[val_start..val_start + end]);
+                }
+            } else if q == b'\'' && single_fallback.is_none() {
+                let val_start = after_attr + 2;
+                if let Some(end) = tag_str[val_start..].find('\'') {
+                    single_fallback = Some(&tag_str[val_start..val_start + end]);
+                }
+            }
+        }
+        pos = after_attr;
+    }
+    single_fallback
 }
 
 /// Extract an attribute value (`attr="..."` or `attr='...'`) from an XML tag
 /// header string, decoding XML entities.
 pub fn extract_xml_attr(tag_str: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{attr}={quote}");
-        if let Some(idx) = tag_str.find(&needle) {
-            let after = &tag_str[idx + needle.len()..];
-            if let Some(end) = after.find(quote) {
-                return Some(decode_xml_entities(&after[..end]));
-            }
-        }
-    }
-    None
+    extract_xml_attr_raw(tag_str, attr).map(decode_xml_entities)
 }
 
 /// Find the first `<tag ...>` in `xml` carrying `attr` and return its value.
 pub fn extract_xml_tag_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-    let open_prefix = format!("<{tag}");
     let mut cursor = 0usize;
-    while let Some(rel_start) = xml[cursor..].find(&open_prefix) {
-        let start = cursor + rel_start;
-        let after_name = start + open_prefix.len();
-        let next_ch = xml[after_name..].chars().next();
-        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\n' | '\r')) {
-            cursor = after_name;
-            continue;
-        }
+    while let Some(after_name) = find_open_xml_tag(xml, tag, cursor, false) {
         let Some(open_end_rel) = xml[after_name..].find('>') else {
             break;
         };
@@ -873,19 +1124,45 @@ pub struct ExtractedPagePost {
     pub extraction_source: String,
 }
 
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+#[inline]
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
-    if n.len() > h.len() {
+    let nlen = n.len();
+    if nlen > h.len() {
         return None;
     }
-    for i in 0..=(h.len() - n.len()) {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+    let first = n[0];
+    // Fast path: when first byte is non-alphabetic ASCII (e.g. '<', '/', etc.),
+    // jump directly via stdlib's SIMD/memchr `str::find`.
+    if first < 0x80 && !first.is_ascii_alphabetic() {
+        let first_ch = first as char;
+        let mut pos = 0usize;
+        let max_start = h.len() - nlen;
+        while let Some(rel) = haystack[pos..].find(first_ch) {
+            let idx = pos + rel;
+            if idx > max_start {
+                return None;
+            }
+            if h[idx + 1..idx + nlen].eq_ignore_ascii_case(&n[1..]) {
+                return Some(idx);
+            }
+            pos = idx + 1;
+        }
+        return None;
+    }
+    let first_lo = first.to_ascii_lowercase();
+    let rest = &n[1..];
+    let limit = h.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        if (h[i] | 0x20) == first_lo && h[i + 1..i + nlen].eq_ignore_ascii_case(rest) {
             return Some(i);
         }
+        i += 1;
     }
     None
 }
@@ -927,10 +1204,7 @@ pub fn extract_json_ld_blocks(html: &str) -> Vec<Value> {
             break;
         };
         let body = html[body_start..body_start + close_rel].trim();
-        if open_tag
-            .to_ascii_lowercase()
-            .contains("application/ld+json")
-        {
+        if find_ascii_ci(open_tag, "application/ld+json").is_some() {
             if let Ok(val) = serde_json::from_str::<Value>(body) {
                 flatten_json_ld_value(val, &mut out);
             }
