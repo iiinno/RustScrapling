@@ -68,7 +68,7 @@ fn write_node(dom: &Dom, id: NodeId, out: &mut String) {
                 }
             }
             out.push('>');
-            let raw = node.tag == "script" || node.tag == "style";
+            let raw = node.tag.len() >= 5 && (node.tag == "script" || node.tag == "style");
             if raw {
                 for &child in &node.children {
                     write_raw(dom, child, out);
@@ -78,7 +78,7 @@ fn write_node(dom: &Dom, id: NodeId, out: &mut String) {
                     write_node(dom, child, out);
                 }
             }
-            if !is_void(&node.tag) {
+            if !node.children.is_empty() || !is_void(&node.tag) {
                 out.push_str("</");
                 out.push_str(&node.tag);
                 out.push('>');

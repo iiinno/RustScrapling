@@ -189,21 +189,45 @@ impl Dom {
                 return last;
             }
         }
-        let mut node = Node::new(NodeKind::Text);
-        node.data = DomStr::from_str_slice(data);
-        self.append_child(parent, node)
+        let id = self.push(Node {
+            kind: NodeKind::Text,
+            tag: Cow::Borrowed(""),
+            attrs: AttrList::new(),
+            data: DomStr::from_str_slice(data),
+            parent: Some(parent),
+            children: SmallVec::new(),
+            valueless_attrs: 0,
+        });
+        self.nodes[parent as usize].children.push(id);
+        id
     }
 
     pub fn add_comment(&mut self, parent: NodeId, data: &str) -> NodeId {
-        let mut node = Node::new(NodeKind::Comment);
-        node.data = DomStr::from_str_slice(data);
-        self.append_child(parent, node)
+        let id = self.push(Node {
+            kind: NodeKind::Comment,
+            tag: Cow::Borrowed(""),
+            attrs: AttrList::new(),
+            data: DomStr::from_str_slice(data),
+            parent: Some(parent),
+            children: SmallVec::new(),
+            valueless_attrs: 0,
+        });
+        self.nodes[parent as usize].children.push(id);
+        id
     }
 
     pub fn add_doctype(&mut self, parent: NodeId, data: &str) -> NodeId {
-        let mut node = Node::new(NodeKind::Doctype);
-        node.data = DomStr::from_str_slice(data);
-        self.append_child(parent, node)
+        let id = self.push(Node {
+            kind: NodeKind::Doctype,
+            tag: Cow::Borrowed(""),
+            attrs: AttrList::new(),
+            data: DomStr::from_str_slice(data),
+            parent: Some(parent),
+            children: SmallVec::new(),
+            valueless_attrs: 0,
+        });
+        self.nodes[parent as usize].children.push(id);
+        id
     }
 
     #[inline]
@@ -471,11 +495,17 @@ impl Dom {
         attrs: AttrList,
         valueless_attrs: u64,
     ) -> NodeId {
-        let mut node = Node::new(NodeKind::Element);
-        node.tag = tag;
-        node.attrs = attrs;
-        node.valueless_attrs = valueless_attrs;
-        self.append_child(parent, node)
+        let id = self.push(Node {
+            kind: NodeKind::Element,
+            tag,
+            attrs,
+            data: DomStr::new(),
+            parent: Some(parent),
+            children: SmallVec::new(),
+            valueless_attrs,
+        });
+        self.nodes[parent as usize].children.push(id);
+        id
     }
 
     #[inline]
@@ -484,10 +514,15 @@ impl Dom {
         tag: Cow<'static, str>,
         attrs: AttrList,
     ) -> NodeId {
-        let mut node = Node::new(NodeKind::Element);
-        node.tag = tag;
-        node.attrs = attrs;
-        self.push(node)
+        self.push(Node {
+            kind: NodeKind::Element,
+            tag,
+            attrs,
+            data: DomStr::new(),
+            parent: None,
+            children: SmallVec::new(),
+            valueless_attrs: 0,
+        })
     }
 
     /// Return a node's attributes as owned `(String, String)` pairs.
@@ -511,9 +546,17 @@ impl Dom {
                 return last;
             }
         }
-        let mut node = Node::new(NodeKind::Text);
-        node.data = DomStr::from(data);
-        self.append_child(parent, node)
+        let id = self.push(Node {
+            kind: NodeKind::Text,
+            tag: Cow::Borrowed(""),
+            attrs: AttrList::new(),
+            data: DomStr::from(data),
+            parent: Some(parent),
+            children: SmallVec::new(),
+            valueless_attrs: 0,
+        });
+        self.nodes[parent as usize].children.push(id);
+        id
     }
 }
 
@@ -609,6 +652,15 @@ pub(crate) fn intern_tag(tag: &str) -> Cow<'static, str> {
             return Cow::Owned(lower.to_owned());
         }
         Cow::Owned(tag.to_ascii_lowercase())
+    } else {
+        Cow::Owned(tag.to_owned())
+    }
+}
+
+#[inline]
+pub(crate) fn intern_tag_already_lower(tag: &str) -> Cow<'static, str> {
+    if let Some(s) = static_tag(tag) {
+        Cow::Borrowed(s)
     } else {
         Cow::Owned(tag.to_owned())
     }

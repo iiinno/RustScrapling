@@ -18,13 +18,16 @@
 
 use crate::{intern_attr, intern_tag, AttrList, Dom, DomStr, NodeId};
 use libxml::bindings::{
-    xmlAttr, xmlElementType, xmlElementType_XML_CDATA_SECTION_NODE,
-    xmlElementType_XML_COMMENT_NODE, xmlElementType_XML_DOCUMENT_TYPE_NODE,
-    xmlElementType_XML_DTD_NODE, xmlElementType_XML_ELEMENT_NODE, xmlElementType_XML_TEXT_NODE,
-    xmlNode,
+    htmlCreateMemoryParserCtxt, htmlCtxtUseOptions, htmlFreeParserCtxt, htmlParseDocument,
+    htmlParserOption_HTML_PARSE_COMPACT, htmlParserOption_HTML_PARSE_HUGE,
+    htmlParserOption_HTML_PARSE_NOBLANKS, htmlParserOption_HTML_PARSE_NOERROR,
+    htmlParserOption_HTML_PARSE_NOWARNING, htmlParserOption_HTML_PARSE_RECOVER, htmlTagLookup,
+    xmlChar, xmlCharEncoding_XML_CHAR_ENCODING_UTF8, xmlInitParser, xmlSAXHandler,
+    xmlSwitchEncoding, xmlSwitchEncodingName,
 };
-use libxml::parser::{Parser, ParserOptions};
-use std::ffi::CStr;
+use std::borrow::Cow;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::Once;
 
 /// HTML4 named entity lookup, also used by Python's `html.entities.name2codepoint`.
 pub fn html_entity_codepoint(name: &str) -> Option<u32> {
@@ -235,33 +238,254 @@ fn remove_nul_bytes(input: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
-    let parser = Parser::default_html();
-    let options = ParserOptions {
-        recover: true,
-        no_error: true,
-        no_warning: true,
-        no_blanks: true,
-        huge: opts.huge_tree,
-        compact: true,
-        encoding: opts.encoding.as_deref(),
-        ..Default::default()
-    };
-    let doc = parser
-        .parse_string_with_options(body, options)
-        .map_err(|e| format!("libxml2 parse failed: {e:?}"))?;
-    let mut dom = Dom::with_capacity((body.len() / 20).max(16));
-    unsafe {
-        let doc_ptr = doc.doc_ptr() as *mut xmlNode;
-        if !doc_ptr.is_null() {
-            let mut child = (*doc_ptr).children;
-            while !child.is_null() {
-                convert(child, dom.root, &mut dom, opts.keep_comments);
-                child = (*child).next;
-            }
+static LIBXML_INIT: Once = Once::new();
+
+struct SaxState {
+    dom: Dom,
+    /// `(node_id, self_drops_blanks, last_child_drops_blanks)` mirroring
+    /// libxml2's `areBlanks()` under `HTML_PARSE_NOBLANKS`.
+    stack: Vec<(NodeId, bool, bool)>,
+    max_depth: usize,
+    skipped_depth: usize,
+}
+
+#[inline]
+unsafe fn tag_drops_blanks(name_ptr: *const xmlChar, tag: &str) -> bool {
+    match tag {
+        // Common HTML4 elements that keep whitespace text nodes under HTML_PARSE_NOBLANKS.
+        "div" | "span" | "a" | "p" | "td" | "th" | "li" | "body" | "h1" | "h2" | "h3" | "h4"
+        | "h5" | "h6" | "strong" | "em" | "b" | "i" | "u" | "small" | "sub" | "sup" | "code"
+        | "pre" | "blockquote" | "form" | "label" | "button" | "input" | "textarea" | "option"
+        | "img" | "br" | "hr" | "meta" | "link" | "title" | "dd" | "dt" | "caption"
+        | "fieldset" | "legend" | "iframe" | "noscript" | "object" | "q" | "cite" | "abbr"
+        | "address" => false,
+        // HTML4 container/raw elements that drop blank text nodes under HTML_PARSE_NOBLANKS.
+        "html" | "head" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "colgroup" | "ul"
+        | "ol" | "dl" | "select" | "optgroup" | "frameset" | "script" | "style" => true,
+        // HTML5 elements absent from libxml2's HTML4 table (`htmlTagLookup == NULL`).
+        "article" | "section" | "header" | "footer" | "main" | "nav" | "aside" | "time"
+        | "figure" | "figcaption" | "picture" | "source" | "video" | "audio" | "canvas" | "svg"
+        | "path" | "template" | "slot" | "details" | "summary" | "dialog" | "mark" => true,
+        _ => htmlTagLookup(name_ptr).is_null(),
+    }
+}
+
+#[inline]
+fn is_xml_blank(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b == b' ' || b == b'\t' || b == b'\n' || b == b'\r')
+}
+
+unsafe extern "C" fn sax_internal_subset(
+    ctx: *mut c_void,
+    name: *const xmlChar,
+    _external_id: *const xmlChar,
+    _system_id: *const xmlChar,
+) {
+    if name.is_null() {
+        return;
+    }
+    let state = &mut *(ctx as *mut SaxState);
+    let name_str = cstr_to_cow(name.cast::<c_char>());
+    state.dom.add_doctype(state.dom.root, &name_str);
+}
+
+unsafe extern "C" fn sax_start_element(
+    ctx: *mut c_void,
+    name: *const xmlChar,
+    atts: *mut *const xmlChar,
+) {
+    let state = &mut *(ctx as *mut SaxState);
+    if state.skipped_depth > 0 || state.stack.len() >= state.max_depth {
+        state.skipped_depth += 1;
+        return;
+    }
+    let parent = state.stack.last().map_or(state.dom.root, |&(id, _, _)| id);
+    let tag_cow = cstr_to_cow(name.cast::<c_char>());
+    let tag = intern_tag(&tag_cow);
+    let self_drops = tag_drops_blanks(name, tag.as_ref());
+    let (attrs, valueless) = parse_sax_attrs(atts);
+    let id = state.dom.add_element_owned(parent, tag, attrs, valueless);
+    state.stack.push((id, self_drops, self_drops));
+}
+
+unsafe extern "C" fn sax_end_element(ctx: *mut c_void, _name: *const xmlChar) {
+    let state = &mut *(ctx as *mut SaxState);
+    if state.skipped_depth > 0 {
+        state.skipped_depth -= 1;
+        return;
+    }
+    if state.stack.len() > 1 {
+        let (_, child_drops, _) = state.stack.pop().unwrap();
+        if let Some(parent_entry) = state.stack.last_mut() {
+            parent_entry.2 = child_drops;
         }
     }
-    Ok(dom)
+}
+
+unsafe extern "C" fn sax_characters(ctx: *mut c_void, ch: *const xmlChar, len: c_int) {
+    if ch.is_null() || len <= 0 {
+        return;
+    }
+    let state = &mut *(ctx as *mut SaxState);
+    if state.skipped_depth > 0 {
+        return;
+    }
+    let (parent, drop_blanks) = state
+        .stack
+        .last()
+        .map_or((state.dom.root, true), |&(id, _, last_drops)| {
+            (id, last_drops)
+        });
+    let bytes = std::slice::from_raw_parts(ch, len as usize);
+    if drop_blanks && is_xml_blank(bytes) {
+        return;
+    }
+    if let Some(top) = state.stack.last_mut() {
+        top.2 = false;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => {
+            state.dom.add_text(parent, s);
+        }
+        Err(_) => {
+            let s = String::from_utf8_lossy(bytes);
+            state.dom.add_text_cow(parent, s);
+        }
+    }
+}
+
+unsafe extern "C" fn sax_comment(ctx: *mut c_void, value: *const xmlChar) {
+    if value.is_null() {
+        return;
+    }
+    let state = &mut *(ctx as *mut SaxState);
+    if state.skipped_depth > 0 {
+        return;
+    }
+    let parent = state.stack.last().map_or(state.dom.root, |&(id, _, _)| id);
+    if let Some(top) = state.stack.last_mut() {
+        top.2 = false;
+    }
+    let content = cstr_to_cow(value.cast::<c_char>());
+    state.dom.add_comment(parent, &content);
+}
+
+#[inline]
+unsafe fn parse_sax_attrs(atts: *mut *const xmlChar) -> (AttrList, u64) {
+    if atts.is_null() || (*atts).is_null() {
+        return (AttrList::new(), 0);
+    }
+    // Single-attribute fast path (very common in HTML).
+    let second_key = *atts.add(2);
+    if second_key.is_null() {
+        let k = intern_attr(&cstr_to_cow((*atts).cast::<c_char>()));
+        let v_ptr = *atts.add(1);
+        if v_ptr.is_null() {
+            return (vec![(k, DomStr::new())], 1);
+        }
+        return (
+            vec![(k, DomStr::from(cstr_to_cow(v_ptr.cast::<c_char>())))],
+            0,
+        );
+    }
+    let mut count = 2usize;
+    let mut scan = atts.add(4);
+    while !(*scan).is_null() {
+        count += 1;
+        scan = scan.add(2);
+    }
+    let mut out = AttrList::with_capacity(count);
+    let mut valueless = 0u64;
+    let mut cur = atts;
+    while !(*cur).is_null() {
+        let k = intern_attr(&cstr_to_cow((*cur).cast::<c_char>()));
+        let v_ptr = *cur.add(1);
+        cur = cur.add(2);
+        // libxml2 DOM keeps the first attribute when duplicates occur.
+        if out.iter().any(|(ek, _)| *ek == k) {
+            continue;
+        }
+        let v = if v_ptr.is_null() {
+            if out.len() < 64 {
+                valueless |= 1 << out.len();
+            }
+            DomStr::new()
+        } else {
+            DomStr::from(cstr_to_cow(v_ptr.cast::<c_char>()))
+        };
+        out.push((k, v));
+    }
+    (out, valueless)
+}
+
+fn parse_bytes(body: &[u8], opts: &CompatOptions) -> Result<Dom, String> {
+    LIBXML_INIT.call_once(|| unsafe {
+        xmlInitParser();
+    });
+    let len = c_int::try_from(body.len())
+        .map_err(|_| "libxml2 parse failed: input exceeds c_int::MAX".to_owned())?;
+
+    let mut sax: xmlSAXHandler = unsafe { std::mem::zeroed() };
+    sax.initialized = 1;
+    sax.internalSubset = Some(sax_internal_subset);
+    sax.startElement = Some(sax_start_element);
+    sax.endElement = Some(sax_end_element);
+    sax.characters = Some(sax_characters);
+    sax.cdataBlock = Some(sax_characters);
+    if opts.keep_comments {
+        sax.comment = Some(sax_comment);
+    }
+
+    let dom = Dom::with_capacity((body.len() / 24).max(16));
+    let root = dom.root;
+    let mut stack = Vec::with_capacity(64);
+    stack.push((root, true, true));
+    let mut state = SaxState {
+        dom,
+        stack,
+        max_depth: if opts.huge_tree { usize::MAX } else { 256 },
+        skipped_depth: 0,
+    };
+
+    let mut flags = (htmlParserOption_HTML_PARSE_RECOVER
+        | htmlParserOption_HTML_PARSE_NOERROR
+        | htmlParserOption_HTML_PARSE_NOWARNING
+        | htmlParserOption_HTML_PARSE_NOBLANKS
+        | htmlParserOption_HTML_PARSE_COMPACT) as c_int;
+    if opts.huge_tree {
+        flags |= htmlParserOption_HTML_PARSE_HUGE as c_int;
+    }
+
+    unsafe {
+        let ctxt = htmlCreateMemoryParserCtxt(body.as_ptr().cast::<c_char>(), len);
+        if ctxt.is_null() {
+            return Err("libxml2 parse failed: failed to create parser context".to_owned());
+        }
+        let orig_sax = (*ctxt).sax;
+        let orig_user_data = (*ctxt).userData;
+        (*ctxt).sax = &mut sax;
+        (*ctxt).userData = (&mut state as *mut SaxState).cast::<c_void>();
+
+        htmlCtxtUseOptions(ctxt, flags);
+
+        if let Some(enc) = opts.encoding.as_deref() {
+            if enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
+                xmlSwitchEncoding(ctxt, xmlCharEncoding_XML_CHAR_ENCODING_UTF8);
+            } else if let Ok(c_enc) = CString::new(enc) {
+                xmlSwitchEncodingName(ctxt, c_enc.as_ptr());
+            }
+        }
+
+        htmlParseDocument(ctxt);
+
+        (*ctxt).sax = orig_sax;
+        (*ctxt).userData = orig_user_data;
+        htmlFreeParserCtxt(ctxt);
+    }
+
+    Ok(state.dom)
 }
 
 /// Python `str.strip()`: Unicode whitespace plus the C0 file/group/record/
@@ -307,106 +531,12 @@ pub fn parse_html(input: &str, opts: &CompatOptions) -> Result<Dom, String> {
     parse_bytes(&remove_nul_bytes(input.as_bytes()), opts)
 }
 
-unsafe fn convert(node_ptr: *mut xmlNode, parent: NodeId, dom: &mut Dom, keep_comments: bool) {
-    let node_type: xmlElementType = (*node_ptr).type_;
-    if node_type == xmlElementType_XML_ELEMENT_NODE {
-        let tag_cow = cstr_to_cow((*node_ptr).name as *const i8);
-        let tag = intern_tag(&tag_cow);
-        let (attrs, valueless) = ordered_attrs(node_ptr);
-        let id = dom.add_element_owned(parent, tag, attrs, valueless);
-        let mut child = (*node_ptr).children;
-        while !child.is_null() {
-            convert(child, id, dom, keep_comments);
-            child = (*child).next;
-        }
-    } else if node_type == xmlElementType_XML_TEXT_NODE
-        || node_type == xmlElementType_XML_CDATA_SECTION_NODE
-    {
-        let ptr = (*node_ptr).content as *const i8;
-        if !ptr.is_null() && *ptr != 0 {
-            let content = cstr_to_cow(ptr);
-            dom.add_text_cow(parent, content);
-        }
-    } else if node_type == xmlElementType_XML_COMMENT_NODE {
-        if keep_comments {
-            let content = cstr_to_cow((*node_ptr).content as *const i8);
-            dom.add_comment(parent, &content);
-        }
-    } else if node_type == xmlElementType_XML_DOCUMENT_TYPE_NODE
-        || node_type == xmlElementType_XML_DTD_NODE
-    {
-        let name = cstr_to_cow((*node_ptr).name as *const i8);
-        dom.add_doctype(parent, &name);
-    }
-    // Other node kinds (processing instructions, entity refs) do not
-    // survive into the arena; Scrapling cannot select them either.
-}
-
-/// Attributes in document order, read from the libxml2 `xmlAttr` chain.
-/// The safe wrapper only exposes attributes as a hash map, which would
-/// lose the order that adaptive fingerprints depend on (Plan section 9.2).
 #[inline]
-unsafe fn ordered_attrs(node_ptr: *mut xmlNode) -> (AttrList, u64) {
-    let first_attr: *mut xmlAttr = (*node_ptr).properties;
-    if first_attr.is_null() {
-        return (AttrList::new(), 0);
-    }
-    if (*first_attr).next.is_null() {
-        let (name, value, is_valueless) = read_xml_attr(first_attr);
-        return (vec![(name, value)], u64::from(is_valueless));
-    }
-    let mut count = 2usize;
-    let mut scan = (*(*first_attr).next).next;
-    while !scan.is_null() {
-        count += 1;
-        scan = (*scan).next;
-    }
-    let mut out = AttrList::with_capacity(count);
-    let mut valueless = 0u64;
-    let mut attr = first_attr;
-    while !attr.is_null() {
-        let (name, value, is_valueless) = read_xml_attr(attr);
-        if is_valueless && out.len() < 64 {
-            valueless |= 1 << out.len();
-        }
-        out.push((name, value));
-        attr = (*attr).next;
-    }
-    (out, valueless)
-}
-
-#[inline]
-unsafe fn read_xml_attr(attr: *mut xmlAttr) -> (std::borrow::Cow<'static, str>, DomStr, bool) {
-    let name = intern_attr(&cstr_to_cow((*attr).name as *const i8));
-    let child = (*attr).children;
-    if child.is_null() {
-        (name, DomStr::new(), true)
-    } else if (*child).next.is_null() {
-        (
-            name,
-            DomStr::from(cstr_to_cow((*child).content as *const i8)),
-            false,
-        )
-    } else {
-        let mut v = String::new();
-        let mut c = child;
-        while !c.is_null() {
-            if !(*c).content.is_null() {
-                v.push_str(&cstr_to_cow((*c).content as *const i8));
-            }
-            c = (*c).next;
-        }
-        (name, DomStr::from_owned(v), false)
-    }
-}
-
-#[inline]
-unsafe fn cstr_to_cow<'a>(ptr: *const i8) -> std::borrow::Cow<'a, str> {
+unsafe fn cstr_to_cow<'a>(ptr: *const c_char) -> Cow<'a, str> {
     if ptr.is_null() {
-        return std::borrow::Cow::Borrowed("");
+        return Cow::Borrowed("");
     }
-    // `c_char` is unsigned (`u8`) on Linux aarch64 and signed (`i8`) on x86_64.
-    CStr::from_ptr(ptr.cast::<std::ffi::c_char>()).to_string_lossy()
+    CStr::from_ptr(ptr).to_string_lossy()
 }
 
 #[cfg(test)]
@@ -487,5 +617,37 @@ mod tests {
             .map(|(k, _)| k.as_ref())
             .collect();
         assert_eq!(names, vec!["z", "a", "m"]);
+    }
+
+    #[test]
+    fn sax_preserves_valueless_dedups_attrs_and_respects_keep_comments() {
+        let html = "<!DOCTYPE html><html><body><!-- c1 --><button class=\"a\" class=\"b\" disabled hidden>Go</button></body></html>";
+        let dom = parse_html(html, &CompatOptions::default()).unwrap();
+        assert!(!dom.nodes.iter().any(|n| n.kind == NodeKind::Comment));
+        assert!(dom
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Doctype && n.data == "html"));
+        let btn = dom
+            .descendants_or_self(dom.root)
+            .into_iter()
+            .find(|&n| dom.node(n).tag == "button")
+            .unwrap();
+        assert_eq!(dom.attr(btn, "class"), Some("a"));
+        assert_eq!(dom.node(btn).attrs.len(), 3);
+        assert_eq!(dom.node(btn).valueless_attrs, (1 << 1) | (1 << 2));
+
+        let dom_comments = parse_html(
+            html,
+            &CompatOptions {
+                keep_comments: true,
+                ..CompatOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(dom_comments
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Comment && n.data == " c1 "));
     }
 }
