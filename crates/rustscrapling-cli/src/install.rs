@@ -15,15 +15,18 @@
 pub(crate) mod auto_update;
 mod obscura;
 
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, ValueEnum};
+use futures_util::StreamExt;
 use rustscrapling_browser::installed::{browsers_dir, read_record, InstallRecord, CHROME_RECORD};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 const MANIFEST: &str = include_str!("chrome_for_testing.json");
 const KNOWN_GOOD: &str =
@@ -206,6 +209,92 @@ async fn fetch(url: &str, timeout: Duration, max_body: usize) -> Result<Vec<u8>,
     Ok(response.body)
 }
 
+/// Stream a large archive directly to `dest` while computing its SHA-256 digest
+/// and enforcing `max_body` without buffering the full archive in memory.
+async fn fetch_to_file(
+    url: &str,
+    dest: &Path,
+    timeout: Duration,
+    max_body: usize,
+) -> Result<(String, u64), Failure> {
+    let client = wreq::Client::builder()
+        .timeout(timeout)
+        .read_timeout(timeout)
+        .build()
+        .map_err(|e| {
+            fail(
+                "transport",
+                e.to_string(),
+                "Check network access and proxy settings",
+            )
+        })?;
+
+    let mut attempt = 0u32;
+    let response = loop {
+        let resp = client.get(url).send().await.map_err(|e| {
+            fail(
+                "transport",
+                format!("{url}: {e}"),
+                "Check network access and proxy settings",
+            )
+        })?;
+        let status = resp.status().as_u16();
+        if status == 200 {
+            break resp;
+        }
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+            continue;
+        }
+        return Err(fail(
+            "http_status",
+            format!("{url}: HTTP {status}"),
+            "The version or platform may not exist; check --version and --platform",
+        ));
+    };
+
+    let file = std::fs::File::create(dest).map_err(io_failure)?;
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, file);
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let max_bytes = max_body as u64;
+    let mut stream = response.bytes_stream();
+
+    let stream_result: Result<(), Failure> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| {
+                fail(
+                    "transport",
+                    format!("{url}: {e}"),
+                    "Check network access and proxy settings",
+                )
+            })?;
+            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            if total_bytes > max_bytes {
+                return Err(fail(
+                    "body_too_large",
+                    format!("{url}: response exceeded {max_body} bytes"),
+                    "Refusing to download an oversized archive",
+                ));
+            }
+            hasher.update(&chunk);
+            writer.write_all(&chunk).map_err(io_failure)?;
+        }
+        writer.flush().map_err(io_failure)?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_result {
+        drop(writer);
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+
+    Ok((hex(&hasher.finalize()), total_bytes))
+}
+
 /// `--sha256`, lowercased and checked for shape.
 fn user_digest(args: &InstallArgs) -> Result<Option<String>, Failure> {
     let digest = args.sha256.as_ref().map(|d| d.to_ascii_lowercase());
@@ -323,10 +412,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// SHA-256 and size of a downloaded archive against what was expected;
-/// returns the digest.
-fn verify(archive: &[u8], sha256: Option<&str>, size: Option<u64>) -> Result<String, Failure> {
-    let digest = hex(&Sha256::digest(archive));
+/// Validate a precomputed SHA-256 digest and byte size against expected values.
+fn verify_digest_and_size(
+    digest: &str,
+    actual_size: u64,
+    sha256: Option<&str>,
+    size: Option<u64>,
+) -> Result<String, Failure> {
     if let Some(expected) = sha256 {
         if digest != expected {
             return Err(fail(
@@ -337,15 +429,45 @@ fn verify(archive: &[u8], sha256: Option<&str>, size: Option<u64>) -> Result<Str
         }
     }
     if let Some(size) = size {
-        if archive.len() as u64 != size {
+        if actual_size != size {
             return Err(fail(
                 "checksum",
-                format!("size mismatch: expected {size}, got {}", archive.len()),
+                format!("size mismatch: expected {size}, got {actual_size}"),
                 "The download was altered; nothing was installed",
             ));
         }
     }
-    Ok(digest)
+    Ok(digest.to_owned())
+}
+
+/// Stream-hash a file on disk and verify its SHA-256 and byte size.
+#[allow(dead_code)]
+fn verify_file(path: &Path, sha256: Option<&str>, size: Option<u64>) -> Result<String, Failure> {
+    let mut reader = BufReader::with_capacity(
+        STREAM_BUF_BYTES,
+        std::fs::File::open(path).map_err(io_failure)?,
+    );
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_BUF_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).map_err(io_failure)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = hex(&hasher.finalize());
+    verify_digest_and_size(&digest, total, sha256, size)
+}
+
+/// SHA-256 and size of an in-memory archive against what was expected;
+/// returns the digest.
+#[cfg(test)]
+fn verify(archive: &[u8], sha256: Option<&str>, size: Option<u64>) -> Result<String, Failure> {
+    let digest = hex(&Sha256::digest(archive));
+    verify_digest_and_size(&digest, archive.len() as u64, sha256, size)
 }
 
 fn io_failure(error: std::io::Error) -> Failure {
@@ -374,11 +496,15 @@ fn copy_within(
     Ok(())
 }
 
-/// Unpack a zip archive into `destination`, writing at most `limit` bytes.
-fn extract(archive: &[u8], destination: &Path, limit: u64) -> Result<u64, Failure> {
+/// Unpack a zip archive from any seekable reader into `destination`, writing at most `limit` bytes.
+fn extract_reader<R: Read + Seek>(
+    reader: R,
+    destination: &Path,
+    limit: u64,
+) -> Result<u64, Failure> {
     let io = io_failure;
     let mut budget = limit;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(|e| {
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| {
         fail(
             "archive",
             e.to_string(),
@@ -444,6 +570,22 @@ fn extract(archive: &[u8], destination: &Path, limit: u64) -> Result<u64, Failur
         files += 1;
     }
     Ok(files)
+}
+
+/// Unpack a zip archive from disk via a buffered file reader (zero full-archive RAM buffering).
+fn extract_file(path: &Path, destination: &Path, limit: u64) -> Result<u64, Failure> {
+    let file = std::fs::File::open(path).map_err(io_failure)?;
+    extract_reader(
+        BufReader::with_capacity(STREAM_BUF_BYTES, file),
+        destination,
+        limit,
+    )
+}
+
+/// Unpack an in-memory zip archive into `destination`, writing at most `limit` bytes.
+#[cfg(test)]
+fn extract(archive: &[u8], destination: &Path, limit: u64) -> Result<u64, Failure> {
+    extract_reader(std::io::Cursor::new(archive), destination, limit)
 }
 
 /// Lexical normalization (no filesystem access) for symlink containment.
@@ -723,18 +865,26 @@ fn run_chrome(args: InstallArgs) -> Result<(), String> {
     let io = io_failure;
     std::fs::create_dir_all(&root).map_err(io)?;
     let staging = root.join(format!(".rustscrapling-install-{}", std::process::id()));
+    let archive_path = root.join(format!(".rustscrapling-archive-{}.zip", std::process::id()));
+    let _ = std::fs::remove_file(&archive_path);
     let result = (|| -> Result<(String, u64, Vec<String>, String), Failure> {
         eprintln!("Downloading {}", mirrored(&resolved.url));
-        let archive = runtime.block_on(fetch(
+        let (streamed_digest, streamed_size) = runtime.block_on(fetch_to_file(
             &mirrored(&resolved.url),
+            &archive_path,
             Duration::from_secs(900),
             MAX_ARCHIVE_BYTES,
         ))?;
-        let digest = verify(&archive, resolved.sha256.as_deref(), resolved.size)?;
+        let digest = verify_digest_and_size(
+            &streamed_digest,
+            streamed_size,
+            resolved.sha256.as_deref(),
+            resolved.size,
+        )?;
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).map_err(io)?;
-        let files = extract(&archive, &staging, MAX_EXTRACTED_BYTES)?;
-        drop(archive);
+        let files = extract_file(&archive_path, &staging, MAX_EXTRACTED_BYTES)?;
+        let _ = std::fs::remove_file(&archive_path);
         let staged_executable = staging.join(executable_relative(&platform));
         if !staged_executable.is_file() {
             return Err(fail(
@@ -767,6 +917,7 @@ fn run_chrome(args: InstallArgs) -> Result<(), String> {
     let (digest, files, missing, reported) = match result {
         Ok(values) => values,
         Err(failure) => {
+            let _ = std::fs::remove_file(&archive_path);
             let _ = std::fs::remove_dir_all(&staging);
             return Err(failure.into());
         }
@@ -864,6 +1015,40 @@ mod tests {
         assert_eq!(extract(&two, &dir, 8).ok(), Some(2));
         let error = extract(&two, &dir, 7).err().unwrap();
         assert_eq!(error.kind, "archive");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streaming_file_verify_and_extract_enforce_digest_and_limits() {
+        let dir = std::env::temp_dir().join(format!("rs-install-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let zip_bytes = archive(&[("chrome-linux64/chrome", b"#!/bin/sh\necho ok\n")]);
+        let zip_path = dir.join("archive.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let expected = hex(&Sha256::digest(&zip_bytes));
+        let verified = verify_file(&zip_path, Some(&expected), Some(zip_bytes.len() as u64))
+            .expect("verify_file should succeed on matching digest and size");
+        assert_eq!(verified, expected);
+
+        let bad_digest = verify_file(&zip_path, Some(&"0".repeat(64)), None)
+            .err()
+            .unwrap();
+        assert_eq!(bad_digest.kind, "checksum");
+
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        assert_eq!(
+            extract_file(&zip_path, &out_dir, MAX_EXTRACTED_BYTES).ok(),
+            Some(1)
+        );
+        assert!(out_dir.join("chrome-linux64/chrome").is_file());
+
+        let too_small = extract_file(&zip_path, &out_dir, 4).err().unwrap();
+        assert_eq!(too_small.kind, "archive");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

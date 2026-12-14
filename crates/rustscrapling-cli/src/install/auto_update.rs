@@ -10,8 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use super::obscura::extract_tar_gz;
-use super::{extract, fail, fetch, io_failure, verify, Failure, MAX_ARCHIVE_BYTES};
+use super::obscura::extract_tar_gz_file;
+use super::{
+    extract_file, fail, fetch, fetch_to_file, io_failure, verify_digest_and_size, Failure,
+    MAX_ARCHIVE_BYTES,
+};
 
 const DEFAULT_RELEASE_BASE: &str = "https://github.com/iiinno/RustScrapling/releases";
 /// Default throttle interval between update checks (24 hours).
@@ -455,12 +458,6 @@ pub(crate) async fn run_auto_update(config: &UpdateConfig) -> Result<UpdateOutco
         });
     }
 
-    let archive_url = format!("{base}/download/v{latest_version}/{archive_name}");
-    let archive = fetch(&archive_url, config.download_timeout, MAX_ARCHIVE_BYTES).await?;
-
-    // Strict SHA-256 verification before touching disk or extracting.
-    verify(&archive, Some(&expected_sha256), None)?;
-
     let bin_dir = config.current_exe.parent().ok_or_else(|| {
         fail(
             "io",
@@ -475,19 +472,49 @@ pub(crate) async fn run_auto_update(config: &UpdateConfig) -> Result<UpdateOutco
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
+    let archive_path = bin_dir.join(format!(
+        ".rustscrapling-update-archive-{}-{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_file(&archive_path);
+
+    let archive_url = format!("{base}/download/v{latest_version}/{archive_name}");
+    let (streamed_digest, streamed_size) = fetch_to_file(
+        &archive_url,
+        &archive_path,
+        config.download_timeout,
+        MAX_ARCHIVE_BYTES,
+    )
+    .await?;
+
+    // Strict SHA-256 verification before creating staging or extracting.
+    if let Err(err) = verify_digest_and_size(
+        &streamed_digest,
+        streamed_size,
+        Some(&expected_sha256),
+        None,
+    ) {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(err.into());
+    }
+
     let staging = bin_dir.join(format!(
         ".rustscrapling-update-{}-{}",
         std::process::id(),
         nanos
     ));
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(io_failure)?;
+    if let Err(err) = std::fs::create_dir_all(&staging).map_err(io_failure) {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(err.into());
+    }
 
     let extract_result = (|| -> Result<PathBuf, Failure> {
         if archive_name.ends_with(".zip") {
-            extract(&archive, &staging, MAX_UPDATE_EXTRACTED_BYTES)?;
+            extract_file(&archive_path, &staging, MAX_UPDATE_EXTRACTED_BYTES)?;
         } else {
-            extract_tar_gz(&archive, &staging, MAX_UPDATE_EXTRACTED_BYTES)?;
+            extract_tar_gz_file(&archive_path, &staging, MAX_UPDATE_EXTRACTED_BYTES)?;
         }
         let bin_name = binary_name_for_target(&config.target);
         let stem = archive_name
@@ -508,6 +535,7 @@ pub(crate) async fn run_auto_update(config: &UpdateConfig) -> Result<UpdateOutco
             ))
         }
     })();
+    let _ = std::fs::remove_file(&archive_path);
 
     let extracted_bin = match extract_result {
         Ok(path) => path,
