@@ -62,12 +62,23 @@ const STANDALONE_NAV_TOC_MIN_CHARS: usize = 1_500;
 
 impl Exclusions {
     pub(crate) fn new(dom: &Dom) -> Self {
-        Self::build(dom, true)
+        Self::new_with_order(dom).0
+    }
+
+    pub(crate) fn new_with_order(dom: &Dom) -> (Self, Vec<NodeId>) {
+        let order = dom.descendants_or_self(dom.root);
+        let excl = Self::build_with_order(dom, &order, true);
+        (excl, order)
     }
 
     fn build(dom: &Dom, exclude_toc: bool) -> Self {
+        let order = dom.descendants_or_self(dom.root);
+        Self::build_with_order(dom, &order, exclude_toc)
+    }
+
+    fn build_with_order(dom: &Dom, order: &[NodeId], exclude_toc: bool) -> Self {
         let mut wraps = vec![false; dom.nodes.len()];
-        for &id in dom.descendants_or_self(dom.root).iter().rev() {
+        for &id in order.iter().rev() {
             let own = matches!(dom.node(id).tag.as_ref(), "article" | "main")
                 || dom.attr(id, "role") == Some("main");
             wraps[id as usize] = own || dom.children(id).iter().any(|&child| wraps[child as usize]);
@@ -102,16 +113,27 @@ impl Exclusions {
             has_protected_tag: bool,
             has_form_control: bool,
             long_prose_paragraphs: usize,
+            is_prose_p: bool,
             subtree_end: usize,
         }
 
         let order = dom.descendants_or_self(root);
-        let mut order_index = vec![0usize; dom.nodes.len()];
+        let n_nodes = dom.nodes.len();
+        let mut order_index = vec![0usize; n_nodes];
+        let mut eff_excluded = vec![false; n_nodes];
         for (idx, &id) in order.iter().enumerate() {
             order_index[id as usize] = idx;
+            let parent_excl = if id == root {
+                false
+            } else {
+                dom.parent(id).is_some_and(|p| eff_excluded[p as usize])
+            };
+            eff_excluded[id as usize] = self.contains(id) || parent_excl;
         }
 
-        let mut metrics = vec![SubtreeMetrics::default(); dom.nodes.len()];
+        let mut scratch_text = String::with_capacity(256);
+        let mut scratch_stack = Vec::with_capacity(32);
+        let mut metrics = vec![SubtreeMetrics::default(); n_nodes];
         for &id in order.iter().rev() {
             let node = dom.node(id);
             let mut cur = SubtreeMetrics {
@@ -133,7 +155,7 @@ impl Exclusions {
 
             let is_excluded = self.contains(id);
             if !is_excluded && node.kind == NodeKind::Text {
-                cur.visible_chars = node.data.chars().filter(|c| !c.is_whitespace()).count();
+                cur.visible_chars = crate::structured::non_whitespace_chars(&node.data);
             }
 
             if !is_excluded && node.kind == NodeKind::Element {
@@ -167,10 +189,13 @@ impl Exclusions {
                 } else if node.tag == "p" {
                     let non_link = cur.visible_chars.saturating_sub(cur.link_chars);
                     let density = cur.link_chars as f64 / cur.visible_chars.max(1) as f64;
-                    if non_link >= 120 && density < 0.35 && !cur.has_form_control {
-                        let text = visible_text(dom, self, id);
-                        if boilerplate_categories(&text).is_empty() {
-                            cur.long_prose_paragraphs += 1;
+                    if non_link >= 80 && density < 0.35 && !cur.has_form_control {
+                        visible_text_into(dom, self, id, &mut scratch_text, &mut scratch_stack);
+                        if boilerplate_flags(&scratch_text) == 0 {
+                            cur.is_prose_p = true;
+                            if non_link >= 120 {
+                                cur.long_prose_paragraphs += 1;
+                            }
                         }
                     }
                 }
@@ -185,23 +210,11 @@ impl Exclusions {
         let mut first_prose_idx: Option<usize> = None;
         let mut last_prose_idx: Option<usize> = None;
         for (idx, &id) in order.iter().enumerate() {
-            if self.contains(id) || has_excluded_ancestor(dom, self, id, root) {
-                continue;
-            }
-            if dom.node(id).tag != "p" {
-                continue;
-            }
-            let m = metrics[id as usize];
-            let non_link = m.visible_chars.saturating_sub(m.link_chars);
-            let density = m.link_chars as f64 / m.visible_chars.max(1) as f64;
-            if non_link >= 80 && density < 0.35 && !m.has_form_control {
-                let text = visible_text(dom, self, id);
-                if boilerplate_categories(&text).is_empty() {
-                    if first_prose_idx.is_none() {
-                        first_prose_idx = Some(idx);
-                    }
-                    last_prose_idx = Some(idx);
+            if !eff_excluded[id as usize] && metrics[id as usize].is_prose_p {
+                if first_prose_idx.is_none() {
+                    first_prose_idx = Some(idx);
                 }
+                last_prose_idx = Some(idx);
             }
         }
 
@@ -213,7 +226,7 @@ impl Exclusions {
         let mut candidate_chars = 0usize;
         let mut covered_until: Option<usize> = None;
         for (idx, &id) in order.iter().enumerate() {
-            if id == root || self.contains(id) || has_excluded_ancestor(dom, self, id, root) {
+            if id == root || eff_excluded[id as usize] {
                 continue;
             }
             if covered_until.is_some_and(|end| idx <= end) {
@@ -247,13 +260,14 @@ impl Exclusions {
                 continue;
             }
 
-            let block_text = block_text_with_controls(dom, self, id);
-            let categories = boilerplate_categories(&block_text);
-            let has_cta_link = block_has_cta_link(dom, self, id);
+            block_text_with_controls_into(dom, self, id, &mut scratch_text, &mut scratch_stack);
+            let bp_flags = boilerplate_flags(&scratch_text);
+            let has_cta_link =
+                block_has_cta_link(dom, self, id, &mut scratch_text, &mut scratch_stack);
 
             // Require an explicit chrome cue (boilerplate keyword or embedded
             // form/button control) so plain link lists / feeds are never dropped.
-            if categories.is_empty() && !(m.has_form_control && non_link_chars <= 160) {
+            if bp_flags == 0 && !(m.has_form_control && non_link_chars <= 160) {
                 continue;
             }
 
@@ -264,9 +278,9 @@ impl Exclusions {
             let mut score: i32 = 0;
             let mut reasons: Vec<&'static str> = Vec::new();
 
-            if !categories.is_empty() {
+            if bp_flags != 0 {
                 score += 2;
-                reasons.extend(categories);
+                push_boilerplate_reasons(bp_flags, &mut reasons);
             }
             if m.has_form_control {
                 score += 3;
@@ -386,58 +400,94 @@ fn non_ws_chars(text: &str) -> usize {
     text.chars().filter(|c| !c.is_whitespace()).count()
 }
 
-fn contains_ascii_phrase(haystack_lower: &str, phrase: &str) -> bool {
+const BP_DONATION: u8 = 1 << 0;
+const BP_NEWSLETTER: u8 = 1 << 1;
+const BP_RELATED: u8 = 1 << 2;
+const BP_SHARE: u8 = 1 << 3;
+
+fn contains_ascii_phrase_icase(haystack: &str, phrase_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = phrase_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
     let mut start = 0;
-    while let Some(offset) = haystack_lower[start..].find(phrase) {
-        let idx = start + offset;
-        let before_ok = haystack_lower[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let after_idx = idx + phrase.len();
-        let after_ok = haystack_lower[after_idx..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
-        if before_ok && after_ok {
-            return true;
+    while start + nb.len() <= hb.len() {
+        if hb[start..start + nb.len()].eq_ignore_ascii_case(nb) {
+            let before_ok = haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let after_idx = start + nb.len();
+            let after_ok = haystack[after_idx..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if before_ok && after_ok {
+                return true;
+            }
         }
-        start = idx + 1;
+        // Advance to next UTF-8 char boundary
+        let ch_len = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        start += ch_len;
     }
     false
 }
 
-fn boilerplate_categories(text: &str) -> Vec<&'static str> {
-    let lower = text.to_lowercase();
-    let mut categories = Vec::new();
-    if contains_ascii_phrase(&lower, "donate")
-        || contains_ascii_phrase(&lower, "donation")
+fn boilerplate_flags(text: &str) -> u8 {
+    let mut flags = 0u8;
+    if contains_ascii_phrase_icase(text, "donate")
+        || contains_ascii_phrase_icase(text, "donation")
         || text.contains("ご寄付")
         || text.contains("寄付")
     {
-        categories.push("donation");
+        flags |= BP_DONATION;
     }
-    if contains_ascii_phrase(&lower, "subscribe")
-        || contains_ascii_phrase(&lower, "newsletter")
-        || contains_ascii_phrase(&lower, "sign up")
+    if contains_ascii_phrase_icase(text, "subscribe")
+        || contains_ascii_phrase_icase(text, "newsletter")
+        || contains_ascii_phrase_icase(text, "sign up")
         || text.contains("ニュースレター")
         || text.contains("登録")
     {
-        categories.push("newsletter_signup");
+        flags |= BP_NEWSLETTER;
     }
-    if contains_ascii_phrase(&lower, "related articles") || text.contains("関連記事") {
-        categories.push("related_articles");
+    if contains_ascii_phrase_icase(text, "related articles") || text.contains("関連記事") {
+        flags |= BP_RELATED;
     }
-    if contains_ascii_phrase(&lower, "share this") || text.contains("共有") {
-        categories.push("share_prompt");
+    if contains_ascii_phrase_icase(text, "share this") || text.contains("共有") {
+        flags |= BP_SHARE;
     }
-    categories
+    flags
+}
+
+fn push_boilerplate_reasons(flags: u8, reasons: &mut Vec<&'static str>) {
+    if flags & BP_DONATION != 0 {
+        reasons.push("donation");
+    }
+    if flags & BP_NEWSLETTER != 0 {
+        reasons.push("newsletter_signup");
+    }
+    if flags & BP_RELATED != 0 {
+        reasons.push("related_articles");
+    }
+    if flags & BP_SHARE != 0 {
+        reasons.push("share_prompt");
+    }
 }
 
 /// Collect visible text of a candidate block plus text/labels from embedded
 /// `<form>`/`<button>`/`<input>` controls (which `Exclusions::new` excludes).
-fn block_text_with_controls(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    let mut out = visible_text(dom, excluded, id);
+fn block_text_with_controls_into(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    out: &mut String,
+    stack: &mut Vec<TextFrame>,
+) {
+    visible_text_into(dom, excluded, id, out, stack);
     for desc in dom.descendants_or_self(id) {
         let node = dom.node(desc);
         if node.kind != NodeKind::Element {
@@ -447,23 +497,26 @@ fn block_text_with_controls(dom: &Dom, excluded: &Exclusions, id: NodeId) -> Str
             for child in dom.descendants_or_self(desc) {
                 let cnode = dom.node(child);
                 if cnode.kind == NodeKind::Text {
-                    out.push(' ');
-                    out.push_str(&cnode.data);
+                    push_normalized_ws(&cnode.data, out);
                 }
             }
         } else if node.tag == "input" {
             for attr in ["placeholder", "value", "aria-label"] {
                 if let Some(val) = dom.attr(desc, attr) {
-                    out.push(' ');
-                    out.push_str(val);
+                    push_normalized_ws(val, out);
                 }
             }
         }
     }
-    normalize(&out)
 }
 
-fn block_has_cta_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> bool {
+fn block_has_cta_link(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    scratch: &mut String,
+    stack: &mut Vec<TextFrame>,
+) -> bool {
     const ASCII_CTA: &[&str] = &[
         "donate",
         "donation",
@@ -485,16 +538,14 @@ fn block_has_cta_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> bool {
         if dom.node(desc).tag != "a" {
             continue;
         }
-        let text = visible_text(dom, excluded, desc);
-        let lower_text = text.to_lowercase();
+        visible_text_into(dom, excluded, desc, scratch, stack);
         let href = dom.attr(desc, "href").unwrap_or_default();
-        let lower_href = href.to_lowercase();
 
         if ASCII_CTA.iter().any(|kw| {
-            contains_ascii_phrase(&lower_text, kw) || contains_ascii_phrase(&lower_href, kw)
+            contains_ascii_phrase_icase(scratch, kw) || contains_ascii_phrase_icase(href, kw)
         }) || JP_CTA
             .iter()
-            .any(|kw| text.contains(kw) || href.contains(kw))
+            .any(|kw| scratch.contains(kw) || href.contains(kw))
         {
             return true;
         }
@@ -682,37 +733,88 @@ pub(crate) fn has_excluded_ancestor(
     }
 }
 
-pub(crate) fn visible_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    let mut result = String::new();
-    enum Frame {
-        Enter(NodeId),
-        Space,
+pub(crate) enum TextFrame {
+    Enter(NodeId),
+    Space,
+}
+
+#[inline]
+fn push_normalized_ws(chunk: &str, out: &mut String) {
+    for word in chunk.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
     }
-    let mut stack = vec![Frame::Enter(id)];
+}
+
+pub(crate) fn visible_text_into(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    out: &mut String,
+    stack: &mut Vec<TextFrame>,
+) {
+    out.clear();
+    stack.clear();
+    stack.push(TextFrame::Enter(id));
+    let mut need_space = false;
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Space => result.push(' '),
-            Frame::Enter(cur) => {
+            TextFrame::Space => {
+                if !out.is_empty() {
+                    need_space = true;
+                }
+            }
+            TextFrame::Enter(cur) => {
                 if excluded.contains(cur) {
                     continue;
                 }
                 let node = dom.node(cur);
                 if node.kind == NodeKind::Text {
-                    result.push_str(&node.data);
+                    let mut chars = node.data.chars();
+                    let starts_ws = chars.next().is_some_and(char::is_whitespace);
+                    let ends_ws = node
+                        .data
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
+                    if starts_ws && !out.is_empty() {
+                        need_space = true;
+                    }
+                    let mut pushed_any = false;
+                    for word in node.data.split_whitespace() {
+                        if need_space || pushed_any {
+                            out.push(' ');
+                        }
+                        out.push_str(word);
+                        need_space = false;
+                        pushed_any = true;
+                    }
+                    if ends_ws && !out.is_empty() {
+                        need_space = true;
+                    }
+                    continue;
                 }
-                if node.tag == "br" {
-                    result.push(' ');
+                if node.tag == "br" && !out.is_empty() {
+                    need_space = true;
                 }
                 if BLOCK_TAGS.contains(&node.tag.as_ref()) {
-                    stack.push(Frame::Space);
+                    stack.push(TextFrame::Space);
                 }
                 for &child in dom.children(cur).iter().rev() {
-                    stack.push(Frame::Enter(child));
+                    stack.push(TextFrame::Enter(child));
                 }
             }
         }
     }
-    normalize(&result)
+}
+
+pub(crate) fn visible_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
+    let mut out = String::with_capacity(64);
+    let mut stack = Vec::with_capacity(16);
+    visible_text_into(dom, excluded, id, &mut out, &mut stack);
+    out
 }
 
 pub(crate) fn normalize(text: &str) -> String {
@@ -727,25 +829,88 @@ pub(crate) fn normalize(text: &str) -> String {
 }
 
 pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
-    let mut result = String::with_capacity(256);
+    let mut out = String::with_capacity(2048);
     enum Frame {
         Enter(NodeId),
         Newline,
     }
-    let mut stack = vec![Frame::Enter(id)];
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Frame::Enter(id));
+    let mut need_newline = false;
+    let mut need_space = false;
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Newline => result.push('\n'),
+            Frame::Newline => {
+                if !out.is_empty() {
+                    need_newline = true;
+                    need_space = false;
+                }
+            }
             Frame::Enter(cur) => {
                 if excluded.contains(cur) {
                     continue;
                 }
                 let node = dom.node(cur);
                 if node.kind == NodeKind::Text {
-                    result.push_str(&node.data);
+                    let s = &node.data;
+                    let mut start = 0usize;
+                    let mut idx = 0usize;
+                    let bytes = s.as_bytes();
+                    while idx < bytes.len() {
+                        let ch = s[idx..].chars().next().unwrap();
+                        let ch_len = ch.len_utf8();
+                        if ch == '\n' || ch == '\r' {
+                            if start < idx {
+                                for word in s[start..idx].split_whitespace() {
+                                    if need_newline {
+                                        out.push('\n');
+                                        need_newline = false;
+                                    } else if need_space {
+                                        out.push(' ');
+                                    }
+                                    out.push_str(word);
+                                    need_space = true;
+                                }
+                            }
+                            if ch == '\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                                idx += 1;
+                            }
+                            if !out.is_empty() {
+                                need_newline = true;
+                                need_space = false;
+                            }
+                            start = idx + 1;
+                        }
+                        idx += ch_len;
+                    }
+                    if start < bytes.len() {
+                        let tail = &s[start..];
+                        let starts_ws = tail.chars().next().is_some_and(char::is_whitespace);
+                        let ends_ws = tail.chars().next_back().is_some_and(char::is_whitespace);
+                        if starts_ws && !out.is_empty() && !need_newline {
+                            need_space = true;
+                        }
+                        let mut pushed_any = false;
+                        for word in tail.split_whitespace() {
+                            if need_newline {
+                                out.push('\n');
+                                need_newline = false;
+                            } else if need_space || pushed_any {
+                                out.push(' ');
+                                need_space = false;
+                            }
+                            out.push_str(word);
+                            pushed_any = true;
+                        }
+                        if ends_ws && !out.is_empty() && !need_newline {
+                            need_space = true;
+                        }
+                    }
+                    continue;
                 }
-                if node.tag == "br" {
-                    result.push('\n');
+                if node.tag == "br" && !out.is_empty() {
+                    need_newline = true;
+                    need_space = false;
                 }
                 if BLOCK_TAGS.contains(&node.tag.as_ref()) {
                     stack.push(Frame::Newline);
@@ -754,21 +919,6 @@ pub(crate) fn plain_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String
                     stack.push(Frame::Enter(child));
                 }
             }
-        }
-    }
-    let mut out = String::with_capacity(result.len());
-    for line in result.lines() {
-        let mut first_word = true;
-        for word in line.split_whitespace() {
-            if first_word {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                first_word = false;
-            } else {
-                out.push(' ');
-            }
-            out.push_str(word);
         }
     }
     out
@@ -878,11 +1028,17 @@ fn safe_url_with_base(raw: &str, base: Option<&Url>) -> Option<String> {
     if raw.is_empty() || raw.chars().any(|c| c.is_control() || c == '\\') {
         return None;
     }
-    if let Ok(parsed) = Url::parse(raw) {
-        return (matches!(parsed.scheme(), "http" | "https")
-            && parsed.username().is_empty()
-            && parsed.password().is_none())
-        .then(|| parsed.to_string());
+    // Fast-path obvious relative URLs (`#...` or `/path` without `//`) to avoid a
+    // failing `Url::parse(raw)` call on every internal link.
+    let is_obvious_relative =
+        raw.starts_with('#') || (raw.starts_with('/') && !raw.starts_with("//"));
+    if !is_obvious_relative {
+        if let Ok(parsed) = Url::parse(raw) {
+            return (matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none())
+            .then(|| parsed.to_string());
+        }
     }
     // A protocol-relative reference is an absolute authority URL in a browser.
     // When there is no trusted page_url, the generic relative-reference path
@@ -987,8 +1143,21 @@ fn is_badge_only_link(
     id: NodeId,
     base_url: Option<&Url>,
 ) -> bool {
+    let children = dom.children(id);
+    if children.len() == 1 {
+        let child = children[0];
+        if !excluded.contains(child) {
+            let node = dom.node(child);
+            if node.kind == NodeKind::Element && node.tag == "img" {
+                return is_badge_or_tracking_img(dom, child, base_url);
+            }
+            if node.kind == NodeKind::Text {
+                return false;
+            }
+        }
+    }
     let mut saw_badge_img = false;
-    let mut stack: Vec<NodeId> = dom.children(id).iter().rev().copied().collect();
+    let mut stack: Vec<NodeId> = children.iter().rev().copied().collect();
     while let Some(child) = stack.pop() {
         if excluded.contains(child) {
             continue;
@@ -1029,8 +1198,19 @@ fn is_permalink_anchor_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> boo
     if !href_trimmed.starts_with('#') && !href_trimmed.contains('#') {
         return false;
     }
+    let children = dom.children(id);
+    // Fast path for the common case: a single text node child (zero Vec/String allocation).
+    if children.len() == 1 {
+        let child = children[0];
+        if !excluded.contains(child) {
+            let cnode = dom.node(child);
+            if cnode.kind == NodeKind::Text {
+                return is_permalink_text(cnode.data.trim(), href_trimmed);
+            }
+        }
+    }
     let mut text = String::new();
-    let mut stack: Vec<NodeId> = dom.children(id).iter().rev().copied().collect();
+    let mut stack: Vec<NodeId> = children.iter().rev().copied().collect();
     while let Some(child) = stack.pop() {
         if excluded.contains(child) {
             continue;
@@ -1047,21 +1227,34 @@ fn is_permalink_anchor_link(dom: &Dom, excluded: &Exclusions, id: NodeId) -> boo
             _ => {}
         }
     }
-    let trimmed = text.trim();
+    is_permalink_text(text.trim(), href_trimmed)
+}
+
+#[inline]
+fn is_permalink_text(trimmed: &str, href_trimmed: &str) -> bool {
     if matches!(trimmed, "¶" | "§" | "#" | "↑" | "↩" | "↩︎" | "🔗" | "⚓") {
         return true;
     }
     // Wikipedia / doc inline citation markers like `[1]`, `[14]` pointing to `#cite_note-...`
-    let href_lower = href_trimmed.to_ascii_lowercase();
-    (href_lower.contains("#cite_note")
-        || href_lower.contains("#fn")
-        || href_lower.contains("#footnote"))
-        && trimmed.starts_with('[')
-        && trimmed.ends_with(']')
-        && trimmed.len() <= 8
-        && trimmed[1..trimmed.len() - 1]
-            .chars()
-            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() <= 8 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        {
+            return contains_ascii_icase(href_trimmed, "#cite_note")
+                || contains_ascii_icase(href_trimmed, "#fn")
+                || contains_ascii_icase(href_trimmed, "#footnote");
+        }
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 /// True when an `<a>` inside an `<h1>`..`<h6>` heading is a self-anchor link
@@ -1191,8 +1384,39 @@ fn flatten_pre_text(dom: &Dom, excluded: &Exclusions, id: NodeId) -> String {
             }
         }
     }
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    normalized.trim_matches('\n').to_owned()
+    if raw.contains('\r') {
+        let mut normalized = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                normalized.push('\n');
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                normalized.push_str(&raw[start..i]);
+            }
+        }
+        let trimmed = normalized.trim_matches('\n');
+        if trimmed.len() == normalized.len() {
+            normalized
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        let trimmed = raw.trim_matches('\n');
+        if trimmed.len() == raw.len() {
+            raw
+        } else {
+            trimmed.to_owned()
+        }
+    }
 }
 
 /// Maximum open element nesting depth emitted by [`sanitized_html`] so
@@ -1211,7 +1435,7 @@ pub(crate) fn sanitized_html(
         matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
     });
     let base_url = parsed_base.as_ref();
-    let mut output = String::with_capacity(512);
+    let mut output = String::with_capacity(4096.max(dom.nodes.len() * 16));
     enum Frame<'a> {
         Enter(NodeId, usize),
         Close(&'a str),
@@ -1366,6 +1590,533 @@ pub(crate) fn sanitized_html(
         }
     }
     output
+}
+
+/// Single-pass iterative DOM-to-Markdown converter.
+///
+/// Mirrors `sanitized_html` + `htmd::convert` rules directly on `rustscrapling_dom::Dom`
+/// without serializing intermediate HTML or re-parsing with `html5ever`.
+pub(crate) fn dom_to_markdown(
+    dom: &Dom,
+    excluded: &Exclusions,
+    id: NodeId,
+    page_url: Option<&str>,
+) -> String {
+    let parsed_base = page_url.and_then(|url| Url::parse(url).ok()).filter(|b| {
+        matches!(b.scheme(), "http" | "https") && b.username().is_empty() && b.password().is_none()
+    });
+    let base_url = parsed_base.as_ref();
+
+    #[derive(Clone, Copy)]
+    enum ListKind {
+        Ul,
+        Ol(usize),
+    }
+
+    #[derive(Clone, Copy)]
+    struct TableState {
+        in_thead: bool,
+        emitted_header_sep: bool,
+        row_cols: usize,
+        row_is_th_only: bool,
+    }
+
+    struct MdWriter {
+        out: String,
+        pending_newlines: usize,
+        pending_space: bool,
+        blockquote_depth: usize,
+        inline_depth: usize,
+        code_depth: usize,
+        list_stack: Vec<ListKind>,
+        table: Option<TableState>,
+    }
+
+    impl MdWriter {
+        fn flush_breaks(&mut self) {
+            if self.out.is_empty() {
+                self.pending_newlines = 0;
+                self.pending_space = false;
+                return;
+            }
+            if self.pending_newlines > 0 {
+                let n = self.pending_newlines.min(2);
+                for _ in 0..n {
+                    self.out.push('\n');
+                    if self.blockquote_depth > 0 {
+                        for _ in 0..self.blockquote_depth {
+                            self.out.push_str("> ");
+                        }
+                    }
+                }
+                self.pending_newlines = 0;
+                self.pending_space = false;
+            } else if self.pending_space {
+                if !self.out.ends_with([' ', '\n']) {
+                    self.out.push(' ');
+                }
+                self.pending_space = false;
+            }
+        }
+
+        fn push_block_break(&mut self, n: usize) {
+            if self.inline_depth == 0 && !self.out.is_empty() {
+                self.pending_newlines = self.pending_newlines.max(n);
+                self.pending_space = false;
+            }
+        }
+
+        fn push_text(&mut self, raw: &str) {
+            if self.code_depth > 0 {
+                if raw.is_empty() {
+                    return;
+                }
+                self.flush_breaks();
+                self.out.push_str(raw);
+                return;
+            }
+            let starts_ws = raw.chars().next().is_some_and(char::is_whitespace);
+            let ends_ws = raw.chars().next_back().is_some_and(char::is_whitespace);
+            if starts_ws && self.pending_newlines == 0 && !self.out.is_empty() {
+                self.pending_space = true;
+            }
+            let mut wrote_any = false;
+            for word in raw.split_whitespace() {
+                if !wrote_any {
+                    self.flush_breaks();
+                } else {
+                    self.out.push(' ');
+                }
+                self.out.push_str(word);
+                wrote_any = true;
+            }
+            if ends_ws && self.pending_newlines == 0 && !self.out.is_empty() {
+                self.pending_space = true;
+            }
+        }
+    }
+
+    enum Frame<'a> {
+        Enter(NodeId, usize),
+        CloseBlock(usize),
+        CloseHeading,
+        CloseWrap(&'static str, usize, usize), // (close_marker, start_len_before_open, open_len)
+        CloseCode(usize, usize),
+        CloseLink(Option<String>, Option<&'a str>, usize, usize),
+        CloseQ,
+        CloseBlockquote,
+        CloseList,
+        CloseLi,
+        CloseTable,
+        CloseThead,
+        CloseTr,
+        CloseCell(usize), // start_len
+    }
+
+    let mut w = MdWriter {
+        out: String::with_capacity(4096.max(dom.nodes.len() * 12)),
+        pending_newlines: 0,
+        pending_space: false,
+        blockquote_depth: 0,
+        inline_depth: 0,
+        code_depth: 0,
+        list_stack: Vec::new(),
+        table: None,
+    };
+
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Frame::Enter(id, 0));
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::CloseBlock(n) => {
+                w.push_block_break(n);
+            }
+            Frame::CloseHeading => {
+                w.inline_depth = w.inline_depth.saturating_sub(1);
+                w.pending_space = false;
+                // If heading had no content after `# `, trim the `# ` prefix.
+                if w.out.ends_with("# ") {
+                    let trimmed = w.out.trim_end_matches('#').trim_end_matches(' ');
+                    let _ = trimmed;
+                }
+                w.push_block_break(2);
+            }
+            Frame::CloseWrap(marker, before_open, after_open) => {
+                if w.out.len() <= after_open {
+                    w.out.truncate(before_open);
+                } else {
+                    w.pending_space = false;
+                    w.out.push_str(marker);
+                }
+            }
+            Frame::CloseCode(before_open, after_open) => {
+                w.code_depth = w.code_depth.saturating_sub(1);
+                if w.out.len() <= after_open {
+                    w.out.truncate(before_open);
+                } else {
+                    w.out.push('`');
+                }
+            }
+            Frame::CloseLink(href, title, before_open, after_open) => {
+                if w.out.len() <= after_open {
+                    w.out.truncate(before_open);
+                } else if let Some(url) = href {
+                    w.pending_space = false;
+                    w.out.push_str("](");
+                    w.out.push_str(&url);
+                    if let Some(t) = title {
+                        w.out.push_str(" \"");
+                        for c in t.chars() {
+                            if c == '"' {
+                                w.out.push_str("\\\"");
+                            } else {
+                                w.out.push(c);
+                            }
+                        }
+                        w.out.push('"');
+                    }
+                    w.out.push(')');
+                }
+            }
+            Frame::CloseQ => {
+                w.out.push('"');
+            }
+            Frame::CloseBlockquote => {
+                w.blockquote_depth = w.blockquote_depth.saturating_sub(1);
+                w.push_block_break(2);
+            }
+            Frame::CloseList => {
+                w.list_stack.pop();
+                if w.list_stack.is_empty() {
+                    w.push_block_break(2);
+                } else {
+                    w.push_block_break(1);
+                }
+            }
+            Frame::CloseLi => {
+                w.push_block_break(1);
+            }
+            Frame::CloseTable => {
+                w.table = None;
+                w.push_block_break(2);
+            }
+            Frame::CloseThead => {
+                if let Some(t) = w.table.as_mut() {
+                    t.in_thead = false;
+                }
+            }
+            Frame::CloseTr => {
+                w.inline_depth = w.inline_depth.saturating_sub(1);
+                if let Some(t) = w.table.as_mut() {
+                    if t.row_cols > 0 {
+                        w.out.push('\n');
+                        if !t.emitted_header_sep && (t.in_thead || t.row_is_th_only) {
+                            w.out.push('|');
+                            for _ in 0..t.row_cols {
+                                w.out.push_str(" --- |");
+                            }
+                            w.out.push('\n');
+                            t.emitted_header_sep = true;
+                        } else if !t.emitted_header_sep {
+                            // First body row without thead: still emit separator after first row
+                            // if needed, or just mark emitted.
+                            t.emitted_header_sep = true;
+                        }
+                    }
+                    t.row_cols = 0;
+                    t.row_is_th_only = true;
+                }
+                w.pending_newlines = 0;
+                w.pending_space = false;
+            }
+            Frame::CloseCell(start_len) => {
+                w.inline_depth = w.inline_depth.saturating_sub(1);
+                // Replace any newlines inside cell with spaces
+                if w.out.len() > start_len && w.out[start_len..].contains('\n') {
+                    let fixed = w.out[start_len..].replace('\n', " ");
+                    w.out.truncate(start_len);
+                    w.out.push_str(fixed.trim());
+                }
+                w.out.push_str(" |");
+                w.pending_space = false;
+            }
+            Frame::Enter(cur, depth) => {
+                if excluded.contains(cur) {
+                    continue;
+                }
+                let node = dom.node(cur);
+                match node.kind {
+                    NodeKind::Text => {
+                        w.push_text(&node.data);
+                        continue;
+                    }
+                    NodeKind::Element => {}
+                    _ => continue,
+                }
+                let tag = node.tag.as_ref();
+                if tag == "pre" {
+                    let code = flatten_pre_text(dom, excluded, cur);
+                    if !code.is_empty() {
+                        w.push_block_break(2);
+                        w.flush_breaks();
+                        let mut max_run = 0usize;
+                        let mut run = 0usize;
+                        for b in code.bytes() {
+                            if b == b'`' {
+                                run += 1;
+                                max_run = max_run.max(run);
+                            } else {
+                                run = 0;
+                            }
+                        }
+                        let fence_len = (max_run + 1).max(3);
+                        for _ in 0..fence_len {
+                            w.out.push('`');
+                        }
+                        if let Some(lang) = code_language(dom, cur) {
+                            w.out.push_str(&lang);
+                        }
+                        w.out.push('\n');
+                        w.out.push_str(&code);
+                        if !code.ends_with('\n') {
+                            w.out.push('\n');
+                        }
+                        for _ in 0..fence_len {
+                            w.out.push('`');
+                        }
+                        w.push_block_break(2);
+                    }
+                    continue;
+                }
+                if tag == "img" {
+                    if is_badge_or_tracking_img(dom, cur, base_url) {
+                        continue;
+                    }
+                    if let Some(src) = dom
+                        .attr(cur, "src")
+                        .and_then(|s| safe_url_with_base(s, base_url))
+                    {
+                        let alt = dom.attr(cur, "alt").unwrap_or("");
+                        w.flush_breaks();
+                        w.out.push_str("![");
+                        w.out.push_str(alt);
+                        w.out.push_str("](");
+                        w.out.push_str(&src);
+                        if let Some(title) = dom.attr(cur, "title").filter(|t| !t.is_empty()) {
+                            w.out.push_str(" \"");
+                            w.out.push_str(title);
+                            w.out.push('"');
+                        }
+                        w.out.push(')');
+                    }
+                    continue;
+                }
+                if tag == "a" {
+                    if is_badge_only_link(dom, excluded, cur, base_url)
+                        || is_permalink_anchor_link(dom, excluded, cur)
+                    {
+                        continue;
+                    }
+                    if is_heading_self_anchor_link(dom, cur, base_url) {
+                        for &child in dom.children(cur).iter().rev() {
+                            stack.push(Frame::Enter(child, depth + 1));
+                        }
+                        continue;
+                    }
+                    let safe_href = dom
+                        .attr(cur, "href")
+                        .and_then(|h| safe_url_with_base(h, base_url));
+                    if let Some(href) = safe_href {
+                        w.flush_breaks();
+                        let before = w.out.len();
+                        w.out.push('[');
+                        let after = w.out.len();
+                        let title = dom.attr(cur, "title").filter(|t| !t.is_empty());
+                        stack.push(Frame::CloseLink(Some(href), title, before, after));
+                    }
+                    for &child in dom.children(cur).iter().rev() {
+                        stack.push(Frame::Enter(child, depth + 1));
+                    }
+                    continue;
+                }
+                if tag == "br" {
+                    if w.inline_depth > 0 {
+                        w.pending_space = true;
+                    } else if !w.out.is_empty() {
+                        w.out.push_str("  \n");
+                        w.pending_newlines = 0;
+                        w.pending_space = false;
+                    }
+                    continue;
+                }
+                if tag == "hr" {
+                    w.push_block_break(2);
+                    w.flush_breaks();
+                    w.out.push_str("---");
+                    w.push_block_break(2);
+                    continue;
+                }
+
+                // Depth cap matching sanitized_html
+                if depth >= MAX_HTML_NESTING_DEPTH {
+                    for &child in dom.children(cur).iter().rev() {
+                        stack.push(Frame::Enter(child, depth));
+                    }
+                    continue;
+                }
+
+                match tag {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = (tag.as_bytes()[1] - b'0') as usize;
+                        w.push_block_break(2);
+                        w.flush_breaks();
+                        for _ in 0..level {
+                            w.out.push('#');
+                        }
+                        w.out.push(' ');
+                        w.inline_depth += 1;
+                        stack.push(Frame::CloseHeading);
+                    }
+                    "p" | "div" | "section" | "article" | "main" | "figure" | "figcaption"
+                    | "details" | "summary" | "dl" | "dt" | "dd" => {
+                        w.push_block_break(2);
+                        stack.push(Frame::CloseBlock(2));
+                    }
+                    "blockquote" => {
+                        w.push_block_break(2);
+                        w.flush_breaks();
+                        w.blockquote_depth += 1;
+                        w.out.push_str("> ");
+                        stack.push(Frame::CloseBlockquote);
+                    }
+                    "ul" => {
+                        if w.list_stack.is_empty() {
+                            w.push_block_break(2);
+                        } else {
+                            w.push_block_break(1);
+                        }
+                        w.list_stack.push(ListKind::Ul);
+                        stack.push(Frame::CloseList);
+                    }
+                    "ol" => {
+                        if w.list_stack.is_empty() {
+                            w.push_block_break(2);
+                        } else {
+                            w.push_block_break(1);
+                        }
+                        let start = dom
+                            .attr(cur, "start")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        w.list_stack.push(ListKind::Ol(start));
+                        stack.push(Frame::CloseList);
+                    }
+                    "li" => {
+                        w.push_block_break(1);
+                        w.flush_breaks();
+                        let indent = w.list_stack.len().saturating_sub(1);
+                        for _ in 0..indent {
+                            w.out.push_str("  ");
+                        }
+                        match w.list_stack.last_mut() {
+                            Some(ListKind::Ol(n)) => {
+                                use std::fmt::Write;
+                                let _ = write!(w.out, "{}. ", *n);
+                                *n += 1;
+                            }
+                            _ => w.out.push_str("* "),
+                        }
+                        stack.push(Frame::CloseLi);
+                    }
+                    "strong" | "b" => {
+                        w.flush_breaks();
+                        let before = w.out.len();
+                        w.out.push_str("**");
+                        let after = w.out.len();
+                        stack.push(Frame::CloseWrap("**", before, after));
+                    }
+                    "em" | "i" => {
+                        w.flush_breaks();
+                        let before = w.out.len();
+                        w.out.push('*');
+                        let after = w.out.len();
+                        stack.push(Frame::CloseWrap("*", before, after));
+                    }
+                    "del" | "s" => {
+                        w.flush_breaks();
+                        let before = w.out.len();
+                        w.out.push_str("~~");
+                        let after = w.out.len();
+                        stack.push(Frame::CloseWrap("~~", before, after));
+                    }
+                    "code" | "kbd" | "samp" | "var" => {
+                        w.flush_breaks();
+                        let before = w.out.len();
+                        w.out.push('`');
+                        let after = w.out.len();
+                        w.code_depth += 1;
+                        stack.push(Frame::CloseCode(before, after));
+                    }
+                    "q" => {
+                        w.flush_breaks();
+                        w.out.push('"');
+                        stack.push(Frame::CloseQ);
+                    }
+                    "table" => {
+                        w.push_block_break(2);
+                        w.table = Some(TableState {
+                            in_thead: false,
+                            emitted_header_sep: false,
+                            row_cols: 0,
+                            row_is_th_only: true,
+                        });
+                        stack.push(Frame::CloseTable);
+                    }
+                    "thead" => {
+                        if let Some(t) = w.table.as_mut() {
+                            t.in_thead = true;
+                        }
+                        stack.push(Frame::CloseThead);
+                    }
+                    "tr" => {
+                        w.flush_breaks();
+                        w.inline_depth += 1;
+                        if let Some(t) = w.table.as_mut() {
+                            t.row_cols = 0;
+                            t.row_is_th_only = true;
+                        }
+                        w.out.push('|');
+                        stack.push(Frame::CloseTr);
+                    }
+                    "th" | "td" => {
+                        w.inline_depth += 1;
+                        if let Some(t) = w.table.as_mut() {
+                            t.row_cols += 1;
+                            if tag == "td" {
+                                t.row_is_th_only = false;
+                            }
+                        }
+                        w.out.push(' ');
+                        w.pending_space = false;
+                        w.pending_newlines = 0;
+                        let start_len = w.out.len();
+                        stack.push(Frame::CloseCell(start_len));
+                    }
+                    _ => {}
+                }
+
+                for &child in dom.children(cur).iter().rev() {
+                    stack.push(Frame::Enter(child, depth + 1));
+                }
+            }
+        }
+    }
+
+    while w.out.ends_with('\n') || w.out.ends_with(' ') {
+        w.out.pop();
+    }
+    w.out
 }
 
 #[cfg(test)]

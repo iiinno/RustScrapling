@@ -227,18 +227,23 @@ pub(crate) fn extract_json_ld_article_body(json_ld: &[Value]) -> Option<String> 
 }
 
 pub(crate) fn non_whitespace_chars(s: &str) -> usize {
-    s.chars().filter(|c| !c.is_whitespace()).count()
+    if s.is_ascii() {
+        s.bytes().filter(|b| !b.is_ascii_whitespace()).count()
+    } else {
+        s.chars().filter(|c| !c.is_whitespace()).count()
+    }
 }
 
 /// Extract source code lines embedded in a GitHub blob page's React payload
 /// (`<script type="application/json" data-target="react-app.embeddedData">`),
 /// returning the joined source text and optional language hint (#213).
 /// Bounded by [`MAX_STRUCTURED_BLOB_BYTES`] so oversized scripts are skipped.
-pub(crate) fn extract_github_blob_code(
+pub(crate) fn extract_github_blob_code_with_order(
     dom: &Dom,
+    order: &[rustscrapling_dom::NodeId],
     page_url: Option<&str>,
 ) -> Option<(String, String)> {
-    for id in dom.descendants_or_self(dom.root) {
+    for &id in order {
         let node = dom.node(id);
         if node.tag.as_ref() != "script" {
             continue;

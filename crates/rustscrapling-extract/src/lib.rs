@@ -108,10 +108,15 @@ pub fn extract(html: &str, options: ExtractOptions<'_>) -> Result<ExtractedPage,
 
 /// Extract from a previously parsed DOM, without changing the arena.
 pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPage, String> {
-    let mut excluded = sanitize::Exclusions::new(dom);
-    let metadata =
-        metadata::extract_metadata(dom, &excluded, options.page_url, options.content_language);
-    let selection = select_content_node(dom, &excluded);
+    let (mut excluded, order) = sanitize::Exclusions::new_with_order(dom);
+    let metadata = metadata::extract_metadata_with_order(
+        dom,
+        &excluded,
+        &order,
+        options.page_url,
+        options.content_language,
+    );
+    let selection = select_content_node(dom, &excluded, &order);
     let (mut root, mut stats) = (selection.root.unwrap_or(dom.root), selection.stats);
     let removed_chrome = excluded.filter_unmarked_chrome(dom, root);
     stats.removed_chrome_blocks = removed_chrome.removed_blocks;
@@ -126,27 +131,15 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
         }
     }
     let html = sanitize::sanitized_html(dom, &excluded, root, options.page_url);
-    let mut markdown = htmd::convert(&html).map_err(|err| format!("Markdown conversion: {err}"))?;
-    let headings = dom
-        .descendants_or_self(root)
-        .into_iter()
-        .filter(|&id| {
-            matches!(
-                dom.node(id).tag.as_ref(),
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            ) && !sanitize::has_excluded_ancestor(dom, &excluded, id, root)
-        })
-        .map(|id| sanitize::visible_text(dom, &excluded, id))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut paragraphs = rank::rank_paragraphs(
-        &collect_paragraphs(dom, &excluded, root),
-        options.query.unwrap_or_default(),
-    );
+    let mut markdown = sanitize::dom_to_markdown(dom, &excluded, root, options.page_url);
+    let (headings, raw_paragraphs) = collect_headings_and_paragraphs(dom, &excluded, root, &text);
+    let mut paragraphs = rank::rank_paragraphs(&raw_paragraphs, options.query.unwrap_or_default());
     // GitHub blob pages embed the source lines inside `react-app.embeddedData`
     // (`rawLines`) rather than in static HTML, leaving only a thin header/meta
     // shell without the file contents (#213).
-    if let Some((code, lang)) = structured::extract_github_blob_code(dom, options.page_url) {
+    if let Some((code, lang)) =
+        structured::extract_github_blob_code_with_order(dom, &order, options.page_url)
+    {
         let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
         let already_rendered = first_line.is_some_and(|line| text.contains(line));
         let dom_chars = structured::non_whitespace_chars(&text);
@@ -181,7 +174,33 @@ pub fn extract_dom(dom: &Dom, options: ExtractOptions<'_>) -> Result<ExtractedPa
 
 /// Convert the main article content to Markdown, omitting page chrome.
 pub fn markdown(html: &str) -> Result<String, String> {
-    Ok(extract(html, ExtractOptions::default())?.markdown)
+    let dom = parse_html(html, &Html5Options::default())?;
+    let (mut excluded, order) = sanitize::Exclusions::new_with_order(&dom);
+    let selection = select_content_node(&dom, &excluded, &order);
+    let mut root = selection.root.unwrap_or(dom.root);
+    let _ = excluded.filter_unmarked_chrome(&dom, root);
+    let mut text_if_needed: Option<String> = None;
+    if selection.stats.extracted_chars == 0
+        || structured::non_whitespace_chars(&sanitize::plain_text(&dom, &excluded, root)) == 0
+    {
+        if let Some(toc_root) = excluded.recover_standalone_toc(&dom) {
+            root = toc_root;
+        }
+    }
+    let mut md = sanitize::dom_to_markdown(&dom, &excluded, root, None);
+    if let Some((code, lang)) = structured::extract_github_blob_code_with_order(&dom, &order, None)
+    {
+        let text =
+            text_if_needed.get_or_insert_with(|| sanitize::plain_text(&dom, &excluded, root));
+        let first_line = code.lines().map(str::trim).find(|l| l.len() >= 8);
+        let already_rendered = first_line.is_some_and(|line| text.contains(line));
+        let dom_chars = structured::non_whitespace_chars(text);
+        let code_chars = structured::non_whitespace_chars(&code);
+        if !already_rendered && code_chars > dom_chars {
+            md = structured::fenced_code_markdown(&code, &lang);
+        }
+    }
+    Ok(md)
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -320,7 +339,11 @@ const LOW_RETENTION_MIN_REGION_CHARS: usize = 600;
 /// an `<article>`), fall back to the full `<main>` or `<body>` region.
 const LOW_RETENTION_THRESHOLD: f64 = 0.15;
 
-fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSelection {
+fn select_content_node(
+    dom: &Dom,
+    excluded: &sanitize::Exclusions,
+    order: &[NodeId],
+) -> ContentSelection {
     // Compute text, hyperlink and paragraph statistics once. Rewalking every
     // candidate would grow quadratically on large category/listing pages.
     #[derive(Clone, Copy, Default)]
@@ -329,8 +352,13 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
         link_chars: usize,
         paragraphs: usize,
     }
-    let order = dom.descendants_or_self(dom.root);
-    let mut stats = vec![Stats::default(); dom.nodes.len()];
+    let n_nodes = dom.nodes.len();
+    let mut eff_excluded = vec![false; n_nodes];
+    for &id in order {
+        let parent_excl = dom.parent(id).is_some_and(|p| eff_excluded[p as usize]);
+        eff_excluded[id as usize] = excluded.contains(id) || parent_excl;
+    }
+    let mut stats = vec![Stats::default(); n_nodes];
     for &id in order.iter().rev() {
         if excluded.contains(id) {
             continue;
@@ -338,7 +366,7 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
         let node = dom.node(id);
         let mut current = Stats::default();
         if node.kind == NodeKind::Text {
-            current.chars = node.data.chars().filter(|c| !c.is_whitespace()).count();
+            current.chars = crate::structured::non_whitespace_chars(&node.data);
         }
         for &child in dom.children(id) {
             current.chars += stats[child as usize].chars;
@@ -354,9 +382,9 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
         stats[id as usize] = current;
     }
     let mut best: Option<(NodeId, f64)> = None;
-    for &id in &order {
+    for &id in order {
         let node = dom.node(id);
-        if !node.is_element() || sanitize::has_excluded_ancestor(dom, excluded, id, dom.root) {
+        if !node.is_element() || eff_excluded[id as usize] {
             continue;
         }
         if !matches!(
@@ -421,7 +449,7 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
                 let node = dom.node(id);
                 stats[id as usize].chars * 5 >= body_stats.chars * 2
                     && (node.tag == "main" || dom.attr(id, "role") == Some("main"))
-                    && !sanitize::has_excluded_ancestor(dom, excluded, id, dom.root)
+                    && !eff_excluded[id as usize]
             })
             .max_by_key(|&id| stats[id as usize].chars)
             .unwrap_or(body_id);
@@ -466,42 +494,62 @@ fn select_content_node(dom: &Dom, excluded: &sanitize::Exclusions) -> ContentSel
     }
 }
 
-fn has_paragraph_ancestor(dom: &Dom, id: NodeId, root: NodeId) -> bool {
-    let mut cur = dom.parent(id);
-    while let Some(a) = cur {
-        if a == root {
-            return false;
-        }
-        if matches!(dom.node(a).tag.as_ref(), "p" | "li" | "blockquote") {
-            return true;
-        }
-        cur = dom.parent(a);
+fn collect_headings_and_paragraphs(
+    dom: &Dom,
+    excluded: &sanitize::Exclusions,
+    root: NodeId,
+    plain_text: &str,
+) -> (Vec<String>, Vec<String>) {
+    enum Frame {
+        Enter(NodeId, bool),
     }
-    false
-}
+    let mut headings = Vec::new();
+    let mut paragraphs = Vec::new();
+    let mut scratch_text = String::with_capacity(256);
+    let mut scratch_stack = Vec::with_capacity(32);
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Frame::Enter(root, false));
 
-fn collect_paragraphs(dom: &Dom, excluded: &sanitize::Exclusions, root: NodeId) -> Vec<String> {
-    let paragraphs: Vec<_> = dom
-        .descendants_or_self(root)
-        .into_iter()
-        .filter(|&id| {
-            matches!(dom.node(id).tag.as_ref(), "p" | "li" | "blockquote")
-                && !sanitize::has_excluded_ancestor(dom, excluded, id, root)
-                // Don't duplicate nested list items and quoted paragraphs.
-                && !has_paragraph_ancestor(dom, id, root)
-        })
-        .map(|id| sanitize::visible_text(dom, excluded, id))
-        .filter(|value| !value.is_empty())
-        .collect();
-    if !paragraphs.is_empty() {
-        return paragraphs;
+    while let Some(Frame::Enter(id, in_para)) = stack.pop() {
+        if excluded.contains(id) {
+            continue;
+        }
+        let node = dom.node(id);
+        if node.kind != NodeKind::Element {
+            continue;
+        }
+        let tag = node.tag.as_ref();
+        let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+        let is_para = matches!(tag, "p" | "li" | "blockquote");
+
+        if is_heading {
+            sanitize::visible_text_into(dom, excluded, id, &mut scratch_text, &mut scratch_stack);
+            if !scratch_text.is_empty() {
+                headings.push(scratch_text.clone());
+            }
+        }
+        if is_para && !in_para {
+            sanitize::visible_text_into(dom, excluded, id, &mut scratch_text, &mut scratch_stack);
+            if !scratch_text.is_empty() {
+                paragraphs.push(scratch_text.clone());
+            }
+        }
+
+        let child_in_para = in_para || (id != root && is_para);
+        for &child in dom.children(id).iter().rev() {
+            stack.push(Frame::Enter(child, child_in_para));
+        }
     }
-    let text = sanitize::plain_text(dom, excluded, root);
-    text.split('\n')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+
+    if paragraphs.is_empty() {
+        paragraphs = plain_text
+            .split('\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    (headings, paragraphs)
 }
 
 /// Detect whether extracted article text ends with a login/registration wall

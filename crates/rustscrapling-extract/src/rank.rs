@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -9,6 +9,19 @@ pub struct RankedParagraph {
     pub text: String,
     /// BM25 with k1=1.2, b=0.75. Zero when no query is supplied.
     pub score: f64,
+}
+
+#[inline]
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30ff
+            | 0x3400..=0x9fff
+            | 0xf900..=0xfaff
+            | 0xac00..=0xd7af
+            | 0x31f0..=0x31ff
+            | 0xff66..=0xff9f
+    )
 }
 
 /// Rank paragraphs with Okapi BM25. Japanese, Chinese and Korean text uses
@@ -24,102 +37,293 @@ pub fn rank_paragraphs(paragraphs: &[String], query: &str) -> Vec<RankedParagrap
             score: 0.0,
         })
         .collect();
-    let query_terms: BTreeSet<String> = tokenize(query).into_iter().collect();
-    if paragraphs.is_empty() || query_terms.is_empty() {
+    if paragraphs.is_empty() || query.trim().is_empty() {
         return result;
     }
-    let doc_terms: Vec<Vec<String>> = paragraphs.iter().map(|p| tokenize(p)).collect();
-    let doc_lengths: Vec<f64> = doc_terms.iter().map(|p| p.len() as f64).collect();
-    let avg_length = doc_lengths.iter().sum::<f64>() / doc_lengths.len() as f64;
-    if avg_length == 0.0 {
+
+    let query_raw = tokenize(query);
+    if query_raw.is_empty() {
         return result;
     }
-    let mut df = BTreeMap::<String, usize>::new();
-    for document in &doc_terms {
-        for term in document.iter().cloned().collect::<BTreeSet<_>>() {
-            *df.entry(term).or_default() += 1;
+    let mut query_terms: Vec<String> = Vec::with_capacity(query_raw.len());
+    let mut query_seen: HashSet<String> = HashSet::with_capacity(query_raw.len());
+    for t in query_raw {
+        if query_seen.insert(t.clone()) {
+            query_terms.push(t);
         }
     }
-    let count = paragraphs.len() as f64;
-    let norm_texts: Vec<String> = paragraphs.iter().map(|p| normalize_for_dedup(p)).collect();
-    let mut norm_counts = BTreeMap::<&str, usize>::new();
-    let mut max_non_ws_chars = 0usize;
-    let non_ws_lens: Vec<usize> = paragraphs
-        .iter()
-        .map(|p| {
-            let len = p.chars().filter(|c| !c.is_whitespace()).count();
-            if len > max_non_ws_chars {
-                max_non_ws_chars = len;
+    let q_len = query_terms.len();
+    let mut query_map: HashMap<&str, usize> = HashMap::with_capacity(q_len);
+    for (i, t) in query_terms.iter().enumerate() {
+        query_map.insert(t.as_str(), i);
+    }
+
+    let n_docs = paragraphs.len();
+    let mut doc_lengths = Vec::<usize>::with_capacity(n_docs);
+    let mut total_tokens = 0usize;
+    let mut df = vec![0usize; q_len];
+    // Sparse (q_idx, tf) entries per document.
+    let mut doc_tf_ranges = Vec::<(usize, usize)>::with_capacity(n_docs);
+    let mut sparse_tfs = Vec::<(usize, usize)>::with_capacity(n_docs * 2);
+
+    let mut word_buf = String::with_capacity(64);
+    let mut cur_tf = vec![0usize; q_len];
+
+    for p in paragraphs {
+        cur_tf.fill(0);
+        let doc_len = stream_tokenize_counts(p, &query_map, &mut word_buf, &mut cur_tf);
+        doc_lengths.push(doc_len);
+        total_tokens += doc_len;
+
+        let start = sparse_tfs.len();
+        for (q_idx, &freq) in cur_tf.iter().enumerate() {
+            if freq > 0 {
+                df[q_idx] += 1;
+                sparse_tfs.push((q_idx, freq));
             }
-            len
-        })
-        .collect();
-    for norm in &norm_texts {
-        if !norm.is_empty() {
-            *norm_counts.entry(norm.as_str()).or_default() += 1;
+        }
+        doc_tf_ranges.push((start, sparse_tfs.len()));
+    }
+
+    if total_tokens == 0 {
+        return result;
+    }
+    let avg_length = total_tokens as f64 / n_docs as f64;
+    let count = n_docs as f64;
+
+    let mut idfs = vec![0.0f64; q_len];
+    for (q_idx, &doc_freq) in df.iter().enumerate() {
+        let df_f = doc_freq as f64;
+        idfs[q_idx] = (1.0 + (count - df_f + 0.5) / (df_f + 0.5)).ln();
+    }
+
+    // Check if any document has positive BM25 score before computing dedup norms.
+    let mut any_positive = false;
+    for (idx, (&(start, end), &doc_len)) in doc_tf_ranges.iter().zip(&doc_lengths).enumerate() {
+        if start == end {
+            continue;
+        }
+        let length = doc_len as f64;
+        let norm_factor = 1.2 * (0.25 + 0.75 * length / avg_length);
+        let mut score = 0.0f64;
+        for &(q_idx, freq) in &sparse_tfs[start..end] {
+            let f = freq as f64;
+            score += idfs[q_idx] * (f * 2.2) / (f + norm_factor);
+        }
+        result[idx].score = score;
+        if score > 0.0 {
+            any_positive = true;
         }
     }
-    let mut seen_norms = BTreeSet::<&str>::new();
-    for (idx, ((doc, length), paragraph)) in doc_terms
-        .iter()
-        .zip(doc_lengths)
-        .zip(&mut result)
-        .enumerate()
-    {
-        let mut tf = BTreeMap::<&str, usize>::new();
-        for term in doc {
-            *tf.entry(term).or_default() += 1;
+
+    if any_positive {
+        let mut norm_texts = Vec::<String>::with_capacity(n_docs);
+        let mut non_ws_lens = Vec::<usize>::with_capacity(n_docs);
+        let mut norm_counts = HashMap::<String, usize>::with_capacity(n_docs);
+        let mut max_non_ws_chars = 0usize;
+
+        for p in paragraphs {
+            let (norm, non_ws) = normalize_for_dedup_and_len(p);
+            if non_ws > max_non_ws_chars {
+                max_non_ws_chars = non_ws;
+            }
+            non_ws_lens.push(non_ws);
+            if !norm.is_empty() {
+                *norm_counts.entry(norm.clone()).or_default() += 1;
+            }
+            norm_texts.push(norm);
         }
-        for query_term in &query_terms {
-            let freq = *tf.get(query_term.as_str()).unwrap_or(&0) as f64;
-            if freq == 0.0 {
-                continue;
-            }
-            let doc_freq = *df.get(query_term).unwrap_or(&0) as f64;
-            let idf = (1.0 + (count - doc_freq + 0.5) / (doc_freq + 0.5)).ln();
-            paragraph.score +=
-                idf * (freq * 2.2) / (freq + 1.2 * (0.25 + 0.75 * length / avg_length));
-        }
-        if paragraph.score > 0.0 {
-            if looks_like_citation(&paragraph.text) {
-                paragraph.score *= 0.15;
-            }
-            let non_ws = non_ws_lens[idx];
-            let norm = norm_texts[idx].as_str();
-            let dup_count = *norm_counts.get(norm).unwrap_or(&0);
-            // Repeated short lines (>=3x, <=80 chars) are typically PDF running headers/footers.
-            if non_ws <= 80 && dup_count >= 3 {
-                paragraph.score *= 0.05;
-            } else if !norm.is_empty() && !seen_norms.insert(norm) {
-                // Keep exact duplicates from crowding unique paragraphs out of top-K.
-                paragraph.score *= 0.08;
-            }
-            // Downweight lone 1-2 token fragments (e.g., standalone year "2023" or label)
-            // when the document has substantive prose paragraphs.
-            if doc.len() <= 2 && non_ws < 18 && max_non_ws_chars >= 30 {
-                paragraph.score *= 0.25;
+
+        let mut seen_norms = HashSet::<&str>::with_capacity(n_docs);
+        for (idx, paragraph) in result.iter_mut().enumerate() {
+            if paragraph.score > 0.0 {
+                if looks_like_citation(&paragraph.text) {
+                    paragraph.score *= 0.15;
+                }
+                let non_ws = non_ws_lens[idx];
+                let norm = norm_texts[idx].as_str();
+                let dup_count = *norm_counts.get(norm).unwrap_or(&0);
+                // Repeated short lines (>=3x, <=80 chars) are typically PDF running headers/footers.
+                if non_ws <= 80 && dup_count >= 3 {
+                    paragraph.score *= 0.05;
+                } else if !norm.is_empty() && !seen_norms.insert(norm) {
+                    // Keep exact duplicates from crowding unique paragraphs out of top-K.
+                    paragraph.score *= 0.08;
+                }
+                // Downweight lone 1-2 token fragments (e.g., standalone year "2023" or label)
+                // when the document has substantive prose paragraphs.
+                if doc_lengths[idx] <= 2 && non_ws < 18 && max_non_ws_chars >= 30 {
+                    paragraph.score *= 0.25;
+                }
             }
         }
     }
+
     result.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
     result
 }
 
-fn normalize_for_dedup(text: &str) -> String {
+/// Zero-allocation streaming tokenizer that counts total tokens and updates
+/// term frequencies only for terms present in `query_map`.
+fn stream_tokenize_counts(
+    input: &str,
+    query_map: &HashMap<&str, usize>,
+    word_buf: &mut String,
+    cur_tf: &mut [usize],
+) -> usize {
+    let mut total_tokens = 0usize;
+    let mut prev_cjk: Option<char> = None;
+    let mut cjk_run_len = 0usize;
+    let mut cjk_buf = [0u8; 8];
+
+    let flush_word = |word: &mut String, total: &mut usize, tf: &mut [usize]| {
+        if !word.is_empty() {
+            *total += 1;
+            if let Some(&q_idx) = query_map.get(word.as_str()) {
+                tf[q_idx] += 1;
+            }
+            word.clear();
+        }
+    };
+
+    let flush_single_cjk = |c: char, total: &mut usize, tf: &mut [usize], buf: &mut [u8; 8]| {
+        *total += 1;
+        let s = c.encode_utf8(buf);
+        if let Some(&q_idx) = query_map.get(&*s) {
+            tf[q_idx] += 1;
+        }
+    };
+
+    word_buf.clear();
+    for raw_c in input.chars() {
+        if raw_c.is_ascii() {
+            let c = raw_c.to_ascii_lowercase();
+            if cjk_run_len == 1 {
+                flush_single_cjk(prev_cjk.unwrap(), &mut total_tokens, cur_tf, &mut cjk_buf);
+            }
+            cjk_run_len = 0;
+            prev_cjk = None;
+            if c.is_ascii_alphanumeric() {
+                word_buf.push(c);
+            } else {
+                flush_word(word_buf, &mut total_tokens, cur_tf);
+            }
+        } else if is_cjk(raw_c) {
+            flush_word(word_buf, &mut total_tokens, cur_tf);
+            if let Some(prev) = prev_cjk {
+                total_tokens += 1;
+                let n1 = prev.encode_utf8(&mut cjk_buf[..4]).len();
+                let n2 = raw_c.encode_utf8(&mut cjk_buf[n1..n1 + 4]).len();
+                if let Ok(bigram) = std::str::from_utf8(&cjk_buf[..n1 + n2]) {
+                    if let Some(&q_idx) = query_map.get(bigram) {
+                        cur_tf[q_idx] += 1;
+                    }
+                }
+            }
+            prev_cjk = Some(raw_c);
+            cjk_run_len += 1;
+        } else {
+            for c in raw_c.to_lowercase() {
+                if is_cjk(c) {
+                    flush_word(word_buf, &mut total_tokens, cur_tf);
+                    if let Some(prev) = prev_cjk {
+                        total_tokens += 1;
+                        let n1 = prev.encode_utf8(&mut cjk_buf[..4]).len();
+                        let n2 = c.encode_utf8(&mut cjk_buf[n1..n1 + 4]).len();
+                        if let Ok(bigram) = std::str::from_utf8(&cjk_buf[..n1 + n2]) {
+                            if let Some(&q_idx) = query_map.get(bigram) {
+                                cur_tf[q_idx] += 1;
+                            }
+                        }
+                    }
+                    prev_cjk = Some(c);
+                    cjk_run_len += 1;
+                } else if c.is_alphanumeric() {
+                    if cjk_run_len == 1 {
+                        flush_single_cjk(
+                            prev_cjk.unwrap(),
+                            &mut total_tokens,
+                            cur_tf,
+                            &mut cjk_buf,
+                        );
+                    }
+                    cjk_run_len = 0;
+                    prev_cjk = None;
+                    word_buf.push(c);
+                } else {
+                    if cjk_run_len == 1 {
+                        flush_single_cjk(
+                            prev_cjk.unwrap(),
+                            &mut total_tokens,
+                            cur_tf,
+                            &mut cjk_buf,
+                        );
+                    }
+                    cjk_run_len = 0;
+                    prev_cjk = None;
+                    flush_word(word_buf, &mut total_tokens, cur_tf);
+                }
+            }
+        }
+    }
+    if cjk_run_len == 1 {
+        flush_single_cjk(prev_cjk.unwrap(), &mut total_tokens, cur_tf, &mut cjk_buf);
+    }
+    flush_word(word_buf, &mut total_tokens, cur_tf);
+    total_tokens
+}
+
+fn normalize_for_dedup_and_len(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len().min(128));
     let mut prev_space = true;
-    for ch in text.chars().flat_map(char::to_lowercase) {
-        if ch.is_whitespace() {
+    let mut non_ws = 0usize;
+    for raw_ch in text.chars() {
+        if raw_ch.is_ascii() {
+            let ch = raw_ch.to_ascii_lowercase();
+            if ch.is_ascii_whitespace() {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(ch);
+                prev_space = false;
+                non_ws += 1;
+            }
+        } else if raw_ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
             }
+        } else if is_cjk(raw_ch) {
+            non_ws += 1;
+            out.push(raw_ch);
+            prev_space = false;
         } else {
-            out.push(ch);
+            non_ws += 1;
+            for ch in raw_ch.to_lowercase() {
+                out.push(ch);
+            }
             prev_space = false;
         }
     }
-    out.trim().to_string()
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    (out, non_ws)
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 /// Detect academic bibliography / reference list lines that pack query keywords
@@ -127,19 +331,18 @@ fn normalize_for_dedup(text: &str) -> String {
 /// so BM25 ranks explanatory prose above citation lists.
 pub(crate) fn looks_like_citation(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 360 {
+    if trimmed.is_empty() || trimmed.len() > 360 * 4 || trimmed.chars().take(361).count() > 360 {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains(" et al.")
-        || lower.contains("doi:")
-        || lower.contains("doi.org/")
-        || lower.contains("pmid:")
-        || lower.contains("pmcid:")
-        || lower.contains("isbn ")
-        || lower.contains("archived from the original")
-        || lower.contains("retrieved on ")
-        || lower.contains(". retrieved ")
+    if contains_ascii_icase(trimmed, " et al.")
+        || contains_ascii_icase(trimmed, "doi:")
+        || contains_ascii_icase(trimmed, "doi.org/")
+        || contains_ascii_icase(trimmed, "pmid:")
+        || contains_ascii_icase(trimmed, "pmcid:")
+        || contains_ascii_icase(trimmed, "isbn ")
+        || contains_ascii_icase(trimmed, "archived from the original")
+        || contains_ascii_icase(trimmed, "retrieved on ")
+        || contains_ascii_icase(trimmed, ". retrieved ")
     {
         return true;
     }
@@ -170,7 +373,6 @@ fn ends_with_citation_date(text: &str) -> bool {
     if prefix.ends_with('(') {
         return true;
     }
-    let lower = prefix.to_ascii_lowercase();
     const MONTHS: &[&str] = &[
         "january",
         "february",
@@ -197,20 +399,15 @@ fn ends_with_citation_date(text: &str) -> bool {
         "nov",
         "dec",
     ];
-    let last_chunk = lower.rsplit(". ").next().unwrap_or(&lower);
+    let last_chunk = prefix.rsplit(". ").next().unwrap_or(prefix);
     MONTHS.iter().any(|m| {
         last_chunk
             .split(|c: char| !c.is_ascii_alphabetic())
-            .any(|w| w == *m)
+            .any(|w| w.eq_ignore_ascii_case(m))
     })
 }
 
 fn tokenize(input: &str) -> Vec<String> {
-    fn cjk(c: char) -> bool {
-        matches!(c as u32,
-            0x3040..=0x30ff | 0x3400..=0x9fff | 0xf900..=0xfaff |
-            0xac00..=0xd7af | 0x31f0..=0x31ff | 0xff66..=0xff9f)
-    }
     let mut output = Vec::new();
     let mut word = String::new();
     let mut asian = Vec::<char>::new();
@@ -229,7 +426,7 @@ fn tokenize(input: &str) -> Vec<String> {
         asian.clear();
     };
     for c in input.chars().flat_map(char::to_lowercase) {
-        if cjk(c) {
+        if is_cjk(c) {
             flush_word(&mut word, &mut output);
             asian.push(c);
         } else if c.is_alphanumeric() {

@@ -27,9 +27,21 @@ pub struct Metadata {
     pub page_count: Option<usize>,
 }
 
+#[cfg(test)]
 pub(crate) fn extract_metadata(
     dom: &Dom,
     excluded: &Exclusions,
+    page_url: Option<&str>,
+    content_language: Option<&str>,
+) -> Metadata {
+    let order = dom.descendants_or_self(dom.root);
+    extract_metadata_with_order(dom, excluded, &order, page_url, content_language)
+}
+
+pub(crate) fn extract_metadata_with_order(
+    dom: &Dom,
+    excluded: &Exclusions,
+    order: &[rustscrapling_dom::NodeId],
     page_url: Option<&str>,
     content_language: Option<&str>,
 ) -> Metadata {
@@ -41,7 +53,7 @@ pub(crate) fn extract_metadata(
     let mut canonical = None;
     let mut time_date = None;
 
-    for id in dom.descendants_or_self(dom.root) {
+    for &id in order {
         let node = dom.node(id);
         match node.tag.as_ref() {
             "html" => {
