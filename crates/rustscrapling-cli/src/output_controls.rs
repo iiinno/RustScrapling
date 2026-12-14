@@ -844,6 +844,390 @@ pub fn apply(
     Ok(formatted_override)
 }
 
+// ---------------------------------------------------------------------------
+// Structure-aware smart Markdown/text truncation
+// ---------------------------------------------------------------------------
+
+/// Result of structure-aware Markdown/text truncation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartTruncateResult {
+    pub text: String,
+    pub truncated: bool,
+    pub original_chars: usize,
+    pub kept_chars: usize,
+    pub omitted_chars: usize,
+    pub omitted_tokens: usize,
+    pub closed_code_fence: bool,
+}
+
+/// Format an integer with ASCII thousands separators (e.g. `12400` -> `"12,400"`).
+pub fn format_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces >= 4 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = rest.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    // CommonMark: backtick info strings cannot contain backticks (prevents inline ```code```).
+    if first == '`' && rest[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_fence_closer(line: &str, fence_char: char, min_len: usize) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces >= 4 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let count = rest.chars().take_while(|&c| c == fence_char).count();
+    count >= min_len && rest[count..].trim().is_empty()
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces >= 4 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    rest.as_bytes()
+        .get(hashes)
+        .is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
+fn is_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') && trimmed[1..].contains('|')
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// If `offset_in_line` falls strictly inside a Markdown `[label](url)` or
+/// `![alt](url)` span on `line`, return the byte offset of the start of that
+/// link (`[` or `!`) so the link is never sliced in half.
+fn adjust_cut_out_of_markdown_link(line: &str, offset_in_line: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let link_start =
+            if (bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[')) || bytes[i] == b'[' {
+                i
+            } else {
+                i += 1;
+                continue;
+            };
+        let open_bracket = if bytes[link_start] == b'!' {
+            link_start + 1
+        } else {
+            link_start
+        };
+        // Find matching ']' on this line.
+        let mut j = open_bracket + 1;
+        let mut close_bracket = None;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b']' {
+                close_bracket = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(cb) = close_bracket else {
+            i = open_bracket + 1;
+            continue;
+        };
+        if bytes.get(cb + 1) != Some(&b'(') {
+            i = cb + 1;
+            continue;
+        }
+        // Find matching ')' supporting balanced nested parens in URLs.
+        let mut k = cb + 2;
+        let mut depth = 1usize;
+        let mut close_paren = None;
+        while k < bytes.len() {
+            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                k += 2;
+                continue;
+            }
+            if bytes[k] == b'(' {
+                depth += 1;
+            } else if bytes[k] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_paren = Some(k);
+                    break;
+                }
+            }
+            k += 1;
+        }
+        let Some(cp) = close_paren else {
+            i = cb + 2;
+            continue;
+        };
+        let link_end = cp + 1;
+        if offset_in_line > link_start && offset_in_line < link_end {
+            return link_start;
+        }
+        i = link_end;
+    }
+    offset_in_line
+}
+
+/// Structure-aware Markdown/text truncation for `--max-chars` and token-budget
+/// limiting.
+///
+/// Guarantees:
+/// - `max_chars == 0` disables truncation and returns `input` untouched.
+/// - Never splits UTF-8 / CJK / emoji characters mid-scalar.
+/// - Never leaves an unclosed fenced code block (closes open `` ``` `` / `~~~`
+///   fences cleanly, or cuts before the fence if no code lines fit).
+/// - Never slices Markdown tables mid-row or Markdown links `[label](url)` mid-syntax.
+/// - Prefers section (`# ...`) and paragraph (`\n\n`) boundaries when within
+///   the trailing 40% of the budget.
+/// - Appends a crisp footer reporting omitted chars, estimated tokens, and
+///   `--max-chars 0` expansion instructions.
+pub fn smart_truncate_markdown(input: &str, max_chars: usize) -> SmartTruncateResult {
+    let original_chars = input.chars().count();
+    if max_chars == 0 || original_chars <= max_chars {
+        return SmartTruncateResult {
+            text: input.to_owned(),
+            truncated: false,
+            original_chars,
+            kept_chars: original_chars,
+            omitted_chars: 0,
+            omitted_tokens: 0,
+            closed_code_fence: false,
+        };
+    }
+
+    let raw_cut_byte = input
+        .char_indices()
+        .nth(max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(input.len());
+
+    // Line-by-line structural scan up through the line containing `raw_cut_byte`.
+    #[derive(Clone, Copy)]
+    struct FenceState {
+        ch: char,
+        len: usize,
+        open_line_start: usize,
+        open_line_end: usize,
+    }
+
+    let mut active_fence: Option<FenceState> = None;
+    let mut last_section_cut: Option<usize> = None;
+    let mut last_paragraph_cut: Option<usize> = None;
+    let mut prev_line_blank = false;
+    let mut prev_line_start: usize = 0;
+    let mut prev_line_text: &str = "";
+    let mut prev_prev_line_start: usize = 0;
+    let mut prev_prev_line_text: &str = "";
+
+    let mut cut_line_start = 0usize;
+    let mut cut_line_end = input.len();
+    let mut cut_line_text = "";
+    let mut in_fence_at_cut: Option<FenceState> = None;
+
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let next_nl = input[pos..].find('\n').map(|rel| pos + rel);
+        let line_end = next_nl.unwrap_or(input.len());
+        let line_with_nl_end = next_nl.map(|nl| nl + 1).unwrap_or(input.len());
+        let line = input[pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&input[pos..line_end]);
+
+        let crosses_cut = raw_cut_byte >= pos && raw_cut_byte <= line_with_nl_end;
+
+        // Track section and paragraph boundaries outside fenced code blocks.
+        if active_fence.is_none() && pos > 0 && pos <= raw_cut_byte {
+            if is_atx_heading(line) {
+                last_section_cut = Some(pos);
+            }
+            if prev_line_blank && !line.trim().is_empty() {
+                last_paragraph_cut = Some(pos);
+            }
+        }
+
+        // Update fence state for this line.
+        let mut closed_on_this_line = false;
+        if let Some(fence) = active_fence {
+            if is_fence_closer(line, fence.ch, fence.len) {
+                closed_on_this_line = true;
+                active_fence = None;
+            }
+        } else if let Some((ch, len)) = parse_fence_opener(line) {
+            active_fence = Some(FenceState {
+                ch,
+                len,
+                open_line_start: pos,
+                open_line_end: line_with_nl_end,
+            });
+        }
+
+        if crosses_cut {
+            cut_line_start = pos;
+            cut_line_end = line_end;
+            cut_line_text = line;
+            in_fence_at_cut = if closed_on_this_line {
+                None
+            } else {
+                active_fence
+            };
+            break;
+        }
+
+        prev_prev_line_start = prev_line_start;
+        prev_prev_line_text = prev_line_text;
+        prev_line_start = pos;
+        prev_line_text = line;
+        prev_line_blank = line.trim().is_empty();
+        pos = line_with_nl_end;
+    }
+
+    let min_preferred_cut = raw_cut_byte * 60 / 100;
+    let mut final_cut_byte = raw_cut_byte;
+    let mut closed_code_fence = false;
+    let mut closing_fence_str: Option<String> = None;
+
+    if let Some(fence) = in_fence_at_cut {
+        // Inside a fenced code block: never slice mid-line and always close the fence cleanly.
+        if raw_cut_byte <= fence.open_line_end || cut_line_start <= fence.open_line_end {
+            // No complete code line fits before the budget: drop the incomplete fence entirely.
+            final_cut_byte = fence.open_line_start;
+        } else {
+            // Cut at the end of the last complete line inside the fence and close it.
+            final_cut_byte = cut_line_start;
+            closed_code_fence = true;
+            closing_fence_str = Some(std::iter::repeat_n(fence.ch, fence.len).collect());
+        }
+    } else if is_table_row(cut_line_text) || is_table_separator(cut_line_text) {
+        // Never slice a Markdown table mid-row.
+        if raw_cut_byte < cut_line_end {
+            final_cut_byte = cut_line_start;
+            // Avoid leaving an orphan header + separator with 0 data rows.
+            if is_table_separator(prev_line_text) && is_table_row(prev_prev_line_text) {
+                final_cut_byte = prev_prev_line_start;
+            }
+        }
+    } else if let Some(sec_cut) = last_section_cut.filter(|&c| c >= min_preferred_cut && c > 0) {
+        final_cut_byte = sec_cut;
+    } else if let Some(para_cut) = last_paragraph_cut.filter(|&c| c >= min_preferred_cut && c > 0) {
+        final_cut_byte = para_cut;
+    } else {
+        // Ensure we never break a Markdown link `[label](url)` on the cut line.
+        let rel_offset = raw_cut_byte
+            .saturating_sub(cut_line_start)
+            .min(cut_line_text.len());
+        let adjusted_rel = adjust_cut_out_of_markdown_link(cut_line_text, rel_offset);
+        final_cut_byte = cut_line_start + adjusted_rel;
+
+        // Avoid chopping an ASCII word in half when a nearby space is available.
+        if adjusted_rel == rel_offset
+            && final_cut_byte > cut_line_start
+            && final_cut_byte < input.len()
+        {
+            let before_is_ascii_word = input[..final_cut_byte]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let after_is_ascii_word = input[final_cut_byte..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if before_is_ascii_word && after_is_ascii_word {
+                if let Some(ws_rel) = cut_line_text[..rel_offset].rfind(|c: char| c.is_whitespace())
+                {
+                    if rel_offset - ws_rel <= 40 {
+                        final_cut_byte = cut_line_start + ws_rel;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: if structural snap backed all the way up to 0 on a tiny budget,
+    // keep the raw UTF-8-safe prefix so we still deliver useful output.
+    if final_cut_byte == 0 && raw_cut_byte > 0 {
+        final_cut_byte = raw_cut_byte;
+        closed_code_fence = false;
+        closing_fence_str = None;
+    }
+
+    let kept_body = input[..final_cut_byte].trim_end_matches(['\n', '\r', ' ', '\t']);
+    let kept_chars = kept_body.chars().count();
+    let omitted_slice = &input[final_cut_byte..];
+    let omitted_chars = original_chars.saturating_sub(kept_chars);
+    let omitted_tokens = estimate_tokens(omitted_slice).max(usize::from(omitted_chars > 0));
+
+    let mut text = String::with_capacity(kept_body.len() + 96);
+    text.push_str(kept_body);
+    if let Some(closing) = closing_fence_str {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&closing);
+    }
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!(
+        "[... truncated {} chars (~{} tokens); pass --max-chars 0 for full output]",
+        format_thousands(omitted_chars),
+        format_thousands(omitted_tokens),
+    ));
+
+    SmartTruncateResult {
+        text,
+        truncated: true,
+        original_chars,
+        kept_chars,
+        omitted_chars,
+        omitted_tokens,
+        closed_code_fence,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,5 +1399,114 @@ Trailing paragraph after horizontal rule.
             .as_str()
             .unwrap()
             .contains("bogus_key"));
+    }
+
+    #[test]
+    fn smart_truncate_closes_open_fenced_code_blocks_cleanly() {
+        let md = "\
+# Example
+
+```rust
+fn alpha() -> usize { 1 }
+fn beta() -> usize { 2 }
+fn gamma() -> usize { 3 }
+fn delta() -> usize { 4 }
+```
+
+Afterwards.
+";
+        // Cut right in the middle of the fenced code block (after alpha & beta).
+        let res = smart_truncate_markdown(md, 80);
+        assert!(res.truncated);
+        assert!(res.closed_code_fence);
+        assert!(res.text.contains("```rust\nfn alpha()"));
+        // Fence count must be balanced (2 occurrences of ```).
+        assert_eq!(res.text.matches("```").count(), 2, "text:\n{}", res.text);
+        assert!(res.text.contains("pass --max-chars 0 for full output]"));
+    }
+
+    #[test]
+    fn smart_truncate_never_breaks_markdown_tables_mid_row() {
+        let md = "\
+# Pricing
+
+| Plan | Price | Notes |
+| --- | --- | --- |
+| Free | $0 | Starter tier |
+| Pro | $29 | Team features and priority support |
+| Enterprise | $199 | Dedicated cluster and SLA |
+";
+        // Budget lands mid-way through the Pro row.
+        let res = smart_truncate_markdown(md, 105);
+        assert!(res.truncated);
+        assert!(res.text.contains("| Free | $0 | Starter tier |"));
+        assert!(
+            !res.text.contains("| Pro | $29 | Team feat"),
+            "sliced mid-row:\n{}",
+            res.text
+        );
+        assert!(res.text.contains("[... truncated "));
+    }
+
+    #[test]
+    fn smart_truncate_never_breaks_markdown_links_mid_syntax() {
+        let md = "Read the full guide at [RustScrapling Documentation](https://example.com/docs/reference/smart-truncation) for more details and examples.";
+        // Budget lands right inside the URL of the link.
+        let res = smart_truncate_markdown(md, 62);
+        assert!(res.truncated);
+        assert!(
+            !res.text
+                .contains("[RustScrapling Documentation](https://example.com/docs"),
+            "broken link:\n{}",
+            res.text
+        );
+        assert!(res.text.starts_with("Read the full guide at"));
+    }
+
+    #[test]
+    fn smart_truncate_prefers_section_and_paragraph_boundaries() {
+        let md = "\
+# Intro
+
+First paragraph has enough context to establish the topic cleanly.
+
+## Details
+
+Second section begins here with additional details that exceed the budget.
+";
+        // Budget lands slightly into `## Details`, so snapping to the section boundary is within 40%.
+        let res = smart_truncate_markdown(md, 95);
+        assert!(res.truncated);
+        assert!(res.text.contains("First paragraph has enough context"));
+        assert!(
+            !res.text.contains("## Details"),
+            "should snap cleanly before section:\n{}",
+            res.text
+        );
+    }
+
+    #[test]
+    fn smart_truncate_handles_cjk_utf8_boundaries_and_unlimited_zero() {
+        let cjk = "日本語のテスト文章です。🦀マルチバイト文字の境界で絶対にパニックしないことを確認します。さらに長いテキストが続きます。";
+        let full = smart_truncate_markdown(cjk, 0);
+        assert!(!full.truncated);
+        assert_eq!(full.text, cjk);
+
+        let cut = smart_truncate_markdown(cjk, 18);
+        assert!(cut.truncated);
+        assert!(cut.text.contains("日本語"));
+        assert!(cut.text.contains("🦀"));
+        assert!(cut.omitted_chars > 0);
+        assert!(cut.omitted_tokens >= 1);
+        assert!(cut.text.contains("pass --max-chars 0 for full output]"));
+    }
+
+    #[test]
+    fn format_thousands_formats_large_numbers_crisply() {
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(1_000), "1,000");
+        assert_eq!(format_thousands(12_400), "12,400");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
     }
 }

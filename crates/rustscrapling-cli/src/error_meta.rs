@@ -31,6 +31,7 @@ pub const EXIT_AUTH_REQUIRED: u8 = 5;
 pub const EXIT_CONTENT_INSUFFICIENT: u8 = 6;
 
 const CANONICAL_BIN: &str = "rustscrapling";
+const SHORT_BIN: &str = "rscr";
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "auto",
@@ -48,12 +49,16 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "relocate",
     "selector-gen",
     "research",
+    "brain",
     "verify",
     "map",
     "dossier",
     "ledger",
     "crawl",
     "replay",
+    "media",
+    "social",
+    "official",
     "auth",
     "daemon",
     "session",
@@ -68,6 +73,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "app",
     "install",
     "doctor",
+    "persona",
+    "x",
 ];
 
 /// CLI flags that consume the following argv token as their value.
@@ -239,6 +246,7 @@ const SENSITIVE_VALUE_PREFIXES_EXACT: &[&str] = &[
 #[derive(Debug, Default)]
 struct InvocationContext {
     subcommand: Option<String>,
+    unknown_subcommand: Option<String>,
     nested_subcommand: Option<String>,
     target_url: Option<String>,
     timeout_secs: Option<u64>,
@@ -258,6 +266,8 @@ impl InvocationContext {
         } else {
             if KNOWN_SUBCOMMANDS.contains(&first) {
                 ctx.subcommand = Some(first.to_owned());
+            } else if !first.starts_with('-') {
+                ctx.unknown_subcommand = Some(first.to_owned());
             }
             if first == "extract" {
                 if let Some(nested) = raw_args
@@ -280,21 +290,22 @@ impl InvocationContext {
         };
 
         let is_extract = ctx.subcommand.as_deref() == Some("extract");
-        let accept_url_positional = matches!(
-            ctx.subcommand.as_deref(),
-            Some(
-                "auto"
-                    | "get"
-                    | "fetch"
-                    | "stealth"
-                    | "post"
-                    | "put"
-                    | "delete"
-                    | "md"
-                    | "scrape"
-                    | "extract"
-            )
-        );
+        let accept_url_positional = ctx.unknown_subcommand.is_some()
+            || matches!(
+                ctx.subcommand.as_deref(),
+                Some(
+                    "auto"
+                        | "get"
+                        | "fetch"
+                        | "stealth"
+                        | "post"
+                        | "put"
+                        | "delete"
+                        | "md"
+                        | "scrape"
+                        | "extract"
+                )
+            );
 
         let mut i = start_idx;
         let mut after_double_dash = false;
@@ -400,6 +411,8 @@ pub struct RecoveryMeta {
     pub retryable: bool,
     pub suggested_action: &'static str,
     pub suggested_command: Option<String>,
+    pub recovery_command: Option<String>,
+    pub human_hint: Option<String>,
 }
 
 fn looks_like_http_url(s: &str) -> bool {
@@ -409,10 +422,20 @@ fn looks_like_http_url(s: &str) -> bool {
 /// Static exit code mapping for an `error.kind` label.
 pub fn exit_code_for_kind(kind: &str) -> u8 {
     match kind {
-        "invalid_request" | "invalid_arguments" => EXIT_INVALID_ARGS,
-        "timeout" | "stage_timeout" | "rate_limited" | "dns" | "connection_reset"
-        | "unexpected_eof" | "proxy" | "auth_busy" | "transport" => EXIT_TRANSIENT,
-        "source_refused" | "blocked" | "blocked_by_policy" | "cert_pinned" => EXIT_BLOCKED,
+        "invalid_request" | "invalid_arguments" | "invalid_url" => EXIT_INVALID_ARGS,
+        "timeout"
+        | "stage_timeout"
+        | "rate_limited"
+        | "dns"
+        | "connection_reset"
+        | "unexpected_eof"
+        | "proxy"
+        | "auth_busy"
+        | "transport"
+        | "x_backend_unavailable" => EXIT_TRANSIENT,
+        "source_refused" | "blocked" | "blocked_by_policy" | "bot_wall" | "cert_pinned" => {
+            EXIT_BLOCKED
+        }
         "login_required"
         | "login_wall"
         | "auth_required"
@@ -422,6 +445,7 @@ pub fn exit_code_for_kind(kind: &str) -> u8 {
         | "needs_rendering"
         | "render_failed"
         | "thin"
+        | "soft_404"
         | "adapter_broken"
         | "app_adapter_broken"
         | "app_endpoint_gone"
@@ -436,11 +460,13 @@ pub fn exit_code_for_kind(kind: &str) -> u8 {
 fn base_meta_for_kind(kind: &str) -> (u8, bool, &'static str) {
     let code = exit_code_for_kind(kind);
     match kind {
-        "invalid_request" | "invalid_arguments" => (code, false, "fix_arguments"),
+        "invalid_request" | "invalid_arguments" | "invalid_url" => (code, false, "fix_arguments"),
         "timeout" | "stage_timeout" => (code, true, "increase_timeout"),
         "rate_limited" => (code, true, "wait_retry_after"),
         "dns" | "connection_reset" | "unexpected_eof" | "auth_busy" => (code, true, "retry"),
         "proxy" => (code, true, "check_proxy"),
+        "x_backend_unavailable" => (code, true, "check_x_backends"),
+        "bot_wall" => (code, false, "escalate_browser"),
         "source_refused" | "blocked" | "blocked_by_policy" => (code, false, "respect_block"),
         "login_required"
         | "login_wall"
@@ -448,10 +474,12 @@ fn base_meta_for_kind(kind: &str) -> (u8, bool, &'static str) {
         | "auth_consent_required"
         | "auth_scope" => (code, false, "auth_add"),
         "empty" | "needs_rendering" | "thin" => (code, false, "escalate_browser"),
-        "render_failed" => (code, true, "escalate_browser"),
-        "unavailable" | "browser_unavailable" | "browser_sandbox_unavailable" | "browser" => {
-            (code, false, "install_browser")
-        }
+        "soft_404" | "render_failed" => (code, true, "escalate_browser"),
+        "unavailable"
+        | "browser_missing"
+        | "browser_unavailable"
+        | "browser_sandbox_unavailable"
+        | "browser" => (code, false, "install_browser"),
         "transport" => (code, true, "retry"),
         "not_running" => (code, false, "start_daemon"),
         "unsupported" => (code, false, "fix_arguments"),
@@ -739,6 +767,54 @@ fn extract_suggested_command(ctx: &InvocationContext, safe_url: Option<&str>) ->
     }
 }
 
+fn to_short_recovery_command(cmd: &str) -> String {
+    if let Some(rest) = cmd.strip_prefix("rustscrapling ") {
+        format!("{SHORT_BIN} {rest}")
+    } else if let Some((prefix, rest)) = cmd.split_once(" && rustscrapling ") {
+        format!("{prefix} && {SHORT_BIN} {rest}")
+    } else {
+        cmd.to_owned()
+    }
+}
+
+fn build_human_hint(
+    kind: &str,
+    hint: &str,
+    recovery_command: Option<&str>,
+    typo_suggestion: Option<(&str, &str)>,
+) -> String {
+    if let Some((typo, matched)) = typo_suggestion {
+        return match recovery_command {
+            Some(cmd) => {
+                format!("Unknown subcommand `{typo}` — did you mean `{matched}`? Run: {cmd}")
+            }
+            None => format!("Unknown subcommand `{typo}` — did you mean `{matched}`?"),
+        };
+    }
+    let summary = match kind {
+        "bot_wall" => "Bot-wall challenge detected — escalate to browser rendering",
+        "soft_404" => "Soft-404 / thin placeholder detected — retry with browser rendering",
+        "timeout" | "stage_timeout" => "Request timed out — retry with a longer timeout budget",
+        "browser_missing" | "browser_unavailable" | "unavailable" => {
+            "Browser engine not installed — install the managed browser runtime"
+        }
+        "x_backend_unavailable" => "X/Twitter backend unavailable — probe configured backends",
+        "rate_limited" => "Rate limited by origin — back off or switch to low-load profile",
+        "auth_required"
+        | "login_required"
+        | "login_wall"
+        | "auth_consent_required"
+        | "auth_scope" => "Authentication required — authorize this domain in your local vault",
+        "invalid_url" => "Invalid URL — provide a valid http:// or https:// target",
+        _ if !hint.trim().is_empty() => hint.trim(),
+        _ => "Inspect the error details and retry",
+    };
+    match recovery_command {
+        Some(cmd) => format!("{summary}. Try: {cmd}"),
+        None => summary.to_owned(),
+    }
+}
+
 fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> RecoveryMeta {
     let kind = error_obj
         .get("kind")
@@ -766,13 +842,33 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
     let browser_already_tried = ctx.is_browser_command() || attempts_include_browser(error_obj);
     let retry_cmd = ctx.safe_retry_command();
     let bumped = bumped_timeout_secs_for(ctx.subcommand.as_deref(), ctx.timeout_secs);
+    let recovery_timeout = ctx
+        .timeout_secs
+        .map(|s| bumped_timeout_secs_for(ctx.subcommand.as_deref(), Some(s)))
+        .unwrap_or(30);
 
     let (mut exit_code, mut retryable, mut suggested_action) = base_meta_for_kind(kind);
 
+    let typo_suggestion: Option<(&str, &str)> = if matches!(
+        kind,
+        "invalid_request" | "invalid_arguments" | "invalid_url"
+    ) {
+        ctx.unknown_subcommand
+            .as_deref()
+            .and_then(|typo| crate::ai_ergonomics::did_you_mean_subcommand(typo).map(|m| (typo, m)))
+    } else {
+        None
+    };
+
     let suggested_command = match kind {
-        "invalid_request" | "invalid_arguments" => {
+        "invalid_request" | "invalid_arguments" | "invalid_url" => {
             if ctx.subcommand.as_deref() == Some("extract") {
                 Some(extract_suggested_command(ctx, safe_url.as_deref()))
+            } else if let Some((_, matched)) = typo_suggestion {
+                Some(match safe_url.as_deref() {
+                    Some(url) => format!("{CANONICAL_BIN} {matched} {}", shell_token(url)),
+                    None => format!("{CANONICAL_BIN} {matched} --help"),
+                })
             } else {
                 ctx.subcommand
                     .as_deref()
@@ -812,6 +908,8 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             .zip(safe_url.as_deref())
             .map(|(cmd, url)| format!("{CANONICAL_BIN} {cmd} {} --direct", shell_token(url))),
 
+        "x_backend_unavailable" => Some(format!("{CANONICAL_BIN} x doctor --probe")),
+
         "transport" => {
             if is_redirect_loop(message, hint) {
                 retryable = false;
@@ -838,6 +936,41 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         }
 
         "auth_busy" => Some(format!("{CANONICAL_BIN} auth status")),
+
+        "bot_wall" => {
+            if ctx.is_mutating_command() {
+                None
+            } else if browser_already_tried {
+                suggested_action = "use_stealth";
+                safe_url
+                    .as_deref()
+                    .map(|url| format!("{CANONICAL_BIN} stealth {}", shell_token(url)))
+            } else {
+                suggested_action = "escalate_browser";
+                safe_url
+                    .as_deref()
+                    .map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
+            }
+        }
+
+        "soft_404" => {
+            if ctx.is_mutating_command() {
+                None
+            } else if browser_already_tried {
+                suggested_action = "increase_timeout";
+                safe_url.as_deref().map(|url| {
+                    format!(
+                        "{CANONICAL_BIN} auto {} --timeout {recovery_timeout}",
+                        shell_token(url)
+                    )
+                })
+            } else {
+                suggested_action = "escalate_browser";
+                safe_url
+                    .as_deref()
+                    .map(|url| format!("{CANONICAL_BIN} fetch {}", shell_token(url)))
+            }
+        }
 
         "source_refused" | "blocked" => {
             if ctx.is_http_only_command() && !browser_already_tried && !ctx.is_mutating_command() {
@@ -908,6 +1041,14 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
             }
         }
 
+        "browser_missing" => {
+            if message.to_ascii_lowercase().contains("chrome") {
+                Some(format!("{CANONICAL_BIN} install chrome"))
+            } else {
+                Some(format!("{CANONICAL_BIN} install obscura"))
+            }
+        }
+
         "unavailable" | "browser_unavailable" => {
             if message.to_ascii_lowercase().contains("chrome") {
                 Some(format!("{CANONICAL_BIN} install chrome"))
@@ -936,17 +1077,90 @@ fn resolve_meta(error_obj: &Map<String, Value>, ctx: &InvocationContext) -> Reco
         _ => None,
     };
 
+    let recovery_command = match kind {
+        "timeout" | "stage_timeout" => {
+            if ctx.subcommand.as_deref() == Some("daemon") {
+                Some(format!("{SHORT_BIN} daemon status"))
+            } else {
+                retry_cmd.zip(safe_url.as_deref()).map(|(cmd, url)| {
+                    format!(
+                        "{SHORT_BIN} {cmd} {} --timeout {recovery_timeout}",
+                        shell_token(url)
+                    )
+                })
+            }
+        }
+        "browser_missing" => {
+            if message.to_ascii_lowercase().contains("chrome") {
+                Some(format!("{SHORT_BIN} install chrome"))
+            } else {
+                Some(format!("{SHORT_BIN} install obscura"))
+            }
+        }
+        "x_backend_unavailable" => Some(format!("{SHORT_BIN} x doctor --probe")),
+        "invalid_url" => {
+            if let Some(cmd) = suggested_command.as_deref() {
+                Some(to_short_recovery_command(cmd))
+            } else {
+                Some(format!("{SHORT_BIN} auto --help"))
+            }
+        }
+        "auth_required"
+        | "login_required"
+        | "login_wall"
+        | "auth_consent_required"
+        | "auth_scope" => match safe_host.as_deref() {
+            Some(host) => Some(format!("{SHORT_BIN} auth add {}", shell_token(host))),
+            None => Some(format!("{SHORT_BIN} auth status")),
+        },
+        _ => suggested_command.as_deref().map(to_short_recovery_command),
+    };
+
+    let human_hint = Some(build_human_hint(
+        kind,
+        hint,
+        recovery_command.as_deref(),
+        typo_suggestion,
+    ));
+
     RecoveryMeta {
         exit_code,
         retryable,
         suggested_action,
         suggested_command,
+        recovery_command,
+        human_hint,
     }
+}
+
+/// Format a concise, human-scannable stderr hint from a structured CLI error
+/// JSON envelope. Respects `use_color` so piped output stays 100% ANSI-free.
+#[allow(dead_code)]
+pub fn format_human_stderr_hint(error_envelope: &Value, use_color: bool) -> Option<String> {
+    let err = error_envelope.get("error")?.as_object()?;
+    let kind = err.get("kind").and_then(Value::as_str).unwrap_or("error");
+    let human_hint = err
+        .get("human_hint")
+        .and_then(Value::as_str)
+        .or_else(|| err.get("hint").and_then(Value::as_str))?;
+    let recovery = err.get("recovery_command").and_then(Value::as_str);
+
+    let badge = crate::ai_ergonomics::style_red(&format!("error[{kind}]"), use_color);
+    let mut out = format!("{badge}: {human_hint}");
+    if let Some(cmd) = recovery {
+        if !human_hint.contains(cmd) {
+            let label = crate::ai_ergonomics::style_dim("try:", use_color);
+            let styled_cmd = crate::ai_ergonomics::style_cyan(cmd, use_color);
+            out.push_str(&format!("\n  {label} {styled_cmd}"));
+        }
+    }
+    Some(out)
 }
 
 /// Format any CLI error (`Err(e)` from `run()`) into a `schema_version: 1` JSON
 /// string enriched with `retryable`, `suggested_action`, and optional
-/// `suggested_command`, returning the matching process [`ExitCode`].
+/// `suggested_command`, `recovery_command`, and `human_hint`, returning the
+/// matching process [`ExitCode`].
 ///
 /// Preserves every existing field on pre-encoded typed error envelopes (`kind`,
 /// `message`, `hint`, `status`, `final_url`, `attempts`, `deadline`,
@@ -981,6 +1195,8 @@ pub fn format_cli_error(raw_error: &str, raw_args: &[OsString]) -> (String, Exit
             retryable: false,
             suggested_action: "inspect_input",
             suggested_command: None,
+            recovery_command: None,
+            human_hint: None,
         });
 
     if let Some(err_obj) = doc.get_mut("error").and_then(Value::as_object_mut) {
@@ -993,6 +1209,16 @@ pub fn format_cli_error(raw_error: &str, raw_args: &[OsString]) -> (String, Exit
         if err_obj.get("suggested_command").is_none() {
             if let Some(cmd) = meta.suggested_command {
                 err_obj.insert("suggested_command".to_owned(), json!(cmd));
+            }
+        }
+        if err_obj.get("recovery_command").is_none() {
+            if let Some(cmd) = meta.recovery_command {
+                err_obj.insert("recovery_command".to_owned(), json!(cmd));
+            }
+        }
+        if err_obj.get("human_hint").is_none() {
+            if let Some(hint) = meta.human_hint {
+                err_obj.insert("human_hint".to_owned(), json!(hint));
             }
         }
     }
@@ -1019,12 +1245,14 @@ pub fn error_kinds_catalog() -> Value {
     const KINDS: &[&str] = &[
         "invalid_request",
         "invalid_arguments",
+        "invalid_url",
         "stage_timeout",
         "timeout",
         "rate_limited",
         "source_refused",
         "blocked",
         "blocked_by_policy",
+        "bot_wall",
         "login_required",
         "login_wall",
         "auth_required",
@@ -1035,11 +1263,14 @@ pub fn error_kinds_catalog() -> Value {
         "empty",
         "needs_rendering",
         "thin",
+        "soft_404",
         "render_failed",
         "unavailable",
+        "browser_missing",
         "browser_unavailable",
         "browser_sandbox_unavailable",
         "browser",
+        "x_backend_unavailable",
         "source_http",
         "http_status",
         "dns",
@@ -1546,5 +1777,154 @@ mod tests {
             explicit_out["error"]["suggested_command"],
             "rustscrapling auto https://gigazine.net/news/ --timeout 30"
         );
+    }
+
+    #[test]
+    fn recovery_commands_cover_all_common_failure_kinds() {
+        let cases: &[(&str, &[&str], &str, &str, u8)] = &[
+            (
+                "bot_wall",
+                &["rscr", "get", "https://example.com/protected"],
+                "rscr fetch https://example.com/protected",
+                "escalate_browser",
+                4,
+            ),
+            (
+                "soft_404",
+                &["rscr", "get", "https://example.com/app"],
+                "rscr fetch https://example.com/app",
+                "escalate_browser",
+                6,
+            ),
+            (
+                "timeout",
+                &["rscr", "auto", "https://example.com/slow"],
+                "rscr auto https://example.com/slow --timeout 30",
+                "increase_timeout",
+                3,
+            ),
+            (
+                "browser_missing",
+                &["rscr", "fetch", "https://example.com/spa"],
+                "rscr install obscura",
+                "install_browser",
+                1,
+            ),
+            (
+                "x_backend_unavailable",
+                &["rscr", "x", "search", "rust"],
+                "rscr x doctor --probe",
+                "check_x_backends",
+                3,
+            ),
+            (
+                "rate_limited",
+                &["rscr", "auto", "https://example.com/api"],
+                "rscr auto https://example.com/api --profile low-load",
+                "wait_retry_after",
+                3,
+            ),
+            (
+                "auth_required",
+                &["rscr", "auto", "https://app.example.com/private"],
+                "rscr auth add app.example.com",
+                "auth_add",
+                5,
+            ),
+            (
+                "invalid_url",
+                &["rscr", "auto", "not-a-url"],
+                "rscr auto --help",
+                "fix_arguments",
+                2,
+            ),
+        ];
+
+        for &(kind, argv, expected_cmd, expected_action, expected_code) in cases {
+            let err = json!({
+                "schema_version": 1,
+                "error": {
+                    "kind": kind,
+                    "message": format!("synthetic {kind}"),
+                    "hint": "default hint"
+                }
+            });
+            let (out, code) = enrich(err, argv);
+            assert_eq!(code, ExitCode::from(expected_code), "kind={kind}");
+            assert_eq!(
+                out["error"]["suggested_action"], expected_action,
+                "kind={kind}"
+            );
+            assert_eq!(
+                out["error"]["recovery_command"], expected_cmd,
+                "kind={kind} out={out}"
+            );
+            assert!(
+                out["error"]["human_hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains(expected_cmd)),
+                "human_hint should include recovery_command for {kind}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn bot_wall_escalates_to_stealth_when_browser_already_tried() {
+        let err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "bot_wall",
+                "message": "Bot challenge encountered in browser",
+                "hint": "Try stealth"
+            }
+        });
+        let (out, code) = enrich(err, &["rscr", "fetch", "https://example.com/wall"]);
+        assert_eq!(code, ExitCode::from(4));
+        assert_eq!(out["error"]["suggested_action"], "use_stealth");
+        assert_eq!(
+            out["error"]["recovery_command"],
+            "rscr stealth https://example.com/wall"
+        );
+    }
+
+    #[test]
+    fn invalid_arguments_with_subcommand_typo_emits_did_you_mean_recovery() {
+        let err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "invalid_arguments",
+                "message": "unrecognized subcommand 'fethc'",
+                "hint": "See --help"
+            }
+        });
+        let (out, code) = enrich(err, &["rscr", "fethc", "https://example.com/page"]);
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(
+            out["error"]["recovery_command"],
+            "rscr fetch https://example.com/page"
+        );
+        let hint = out["error"]["human_hint"].as_str().unwrap();
+        assert!(hint.contains("did you mean `fetch`"), "hint={hint}");
+    }
+
+    #[test]
+    fn format_human_stderr_hint_respects_color_toggle() {
+        let err = json!({
+            "schema_version": 1,
+            "error": {
+                "kind": "x_backend_unavailable",
+                "message": "No X backend responded",
+                "hint": "Run doctor"
+            }
+        });
+        let (out, _) = enrich(err, &["rscr", "x", "search", "rust"]);
+        let plain = format_human_stderr_hint(&out, false).expect("plain hint");
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("error[x_backend_unavailable]"));
+        assert!(plain.contains("rscr x doctor --probe"));
+
+        let colored = format_human_stderr_hint(&out, true).expect("colored hint");
+        assert!(colored.contains("\x1b[31m"));
+        assert!(colored.contains("rscr x doctor --probe"));
     }
 }
