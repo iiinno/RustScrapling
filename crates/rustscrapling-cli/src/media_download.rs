@@ -20,8 +20,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -378,6 +378,7 @@ impl Default for DownloadLimits {
 }
 
 impl DownloadLimits {
+    #[allow(dead_code)]
     pub fn to_json(&self) -> Value {
         json!({
             "max_bytes_per_file": self.max_bytes_per_file,
@@ -433,18 +434,23 @@ pub struct ImageCandidate {
     pub width_hint: Option<u32>,
     pub density_hint: Option<f32>,
     pub alt: Option<String>,
+    /// Lower-resolution `srcset` fallback URLs tried in order if the primary `url` fails.
+    pub fallback_urls: Vec<String>,
 }
 
 impl ImageCandidate {
     pub fn to_json(&self) -> Value {
-        json!({
-            "url": self.url,
-            "source": self.source.as_str(),
-            "score": self.score,
-            "width_hint": self.width_hint,
-            "density_hint": self.density_hint,
-            "alt": self.alt,
-        })
+        let mut obj = serde_json::Map::with_capacity(7);
+        obj.insert("url".to_owned(), json!(self.url));
+        obj.insert("source".to_owned(), json!(self.source.as_str()));
+        obj.insert("score".to_owned(), json!(self.score));
+        obj.insert("width_hint".to_owned(), json!(self.width_hint));
+        obj.insert("density_hint".to_owned(), json!(self.density_hint));
+        obj.insert("alt".to_owned(), json!(self.alt));
+        if !self.fallback_urls.is_empty() {
+            obj.insert("fallback_urls".to_owned(), json!(self.fallback_urls));
+        }
+        Value::Object(obj)
     }
 }
 
@@ -503,130 +509,312 @@ impl FailedImage {
 // Source URL Resolution (srcset / lazy-load / OGP / Twitter / img src)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-struct SrcsetEntry {
-    url: String,
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SrcsetEntryRef<'a> {
+    url: &'a str,
     width: Option<u32>,
     density: Option<f32>,
 }
 
-/// Parse an HTML `srcset` attribute into `(url, width, density)` entries,
-/// handling URLs that legitimately contain commas (such as CDN transform paths).
-fn parse_srcset(raw: &str) -> Vec<SrcsetEntry> {
-    let mut entries = Vec::new();
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
+/// Zero-allocation iterator over an HTML `srcset` attribute, yielding borrowed
+/// `(url, width, density)` slices while handling URLs containing commas.
+struct SrcsetIter<'a> {
+    raw: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
 
-    while i < len {
-        // Skip leading whitespace and stray commas.
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
+impl<'a> SrcsetIter<'a> {
+    #[inline]
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            bytes: raw.as_bytes(),
+            pos: 0,
         }
-        if i >= len {
-            break;
-        }
+    }
+}
 
-        // Read URL token (cannot contain ASCII whitespace; trailing comma ends entry if no descriptor).
-        let url_start = i;
-        while i < len && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut url_token = &raw[url_start..i];
-        let mut ended_with_comma = false;
-        if let Some(stripped) = url_token.strip_suffix(',') {
-            url_token = stripped;
-            ended_with_comma = true;
-        }
+impl<'a> Iterator for SrcsetIter<'a> {
+    type Item = SrcsetEntryRef<'a>;
 
-        let mut width: Option<u32> = None;
-        let mut density: Option<f32> = None;
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
 
-        if !ended_with_comma {
-            // Skip whitespace before optional descriptor.
-            while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len {
+            // Skip leading whitespace and stray commas.
+            while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
                 i += 1;
             }
-            if i < len && bytes[i] != b',' {
-                let desc_start = i;
-                while i < len && bytes[i] != b',' {
+            if i >= len {
+                self.pos = len;
+                return None;
+            }
+
+            // Read URL token (cannot contain ASCII whitespace; trailing comma ends entry if no descriptor).
+            let url_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut url_token = &self.raw[url_start..i];
+            let mut ended_with_comma = false;
+            if let Some(stripped) = url_token.strip_suffix(',') {
+                url_token = stripped;
+                ended_with_comma = true;
+            }
+
+            let mut width: Option<u32> = None;
+            let mut density: Option<f32> = None;
+
+            if !ended_with_comma {
+                while i < len && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                let desc = raw[desc_start..i].trim();
-                for part in desc.split_ascii_whitespace() {
-                    if let Some(w_str) = part.strip_suffix('w').or_else(|| part.strip_suffix('W')) {
-                        if let Ok(w) = w_str.parse::<u32>() {
-                            width = Some(w);
-                        }
-                    } else if let Some(x_str) =
-                        part.strip_suffix('x').or_else(|| part.strip_suffix('X'))
-                    {
-                        if let Ok(x) = x_str.parse::<f32>() {
-                            if x.is_finite() && x > 0.0 {
-                                density = Some(x);
+                if i < len && bytes[i] != b',' {
+                    let desc_start = i;
+                    while i < len && bytes[i] != b',' {
+                        i += 1;
+                    }
+                    let desc = self.raw[desc_start..i].trim();
+                    for part in desc.split_ascii_whitespace() {
+                        if let Some(w_str) =
+                            part.strip_suffix('w').or_else(|| part.strip_suffix('W'))
+                        {
+                            if let Ok(w) = w_str.parse::<u32>() {
+                                width = Some(w);
+                            }
+                        } else if let Some(x_str) =
+                            part.strip_suffix('x').or_else(|| part.strip_suffix('X'))
+                        {
+                            if let Ok(x) = x_str.parse::<f32>() {
+                                if x.is_finite() && x > 0.0 {
+                                    density = Some(x);
+                                }
                             }
                         }
                     }
                 }
+                if i < len && bytes[i] == b',' {
+                    i += 1;
+                }
             }
-            if i < len && bytes[i] == b',' {
-                i += 1;
+
+            self.pos = i;
+            let trimmed_url = url_token.trim();
+            if !trimmed_url.is_empty() {
+                return Some(SrcsetEntryRef {
+                    url: trimmed_url,
+                    width,
+                    density,
+                });
             }
         }
 
-        let trimmed_url = url_token.trim();
-        if !trimmed_url.is_empty() {
-            entries.push(SrcsetEntry {
-                url: trimmed_url.to_owned(),
-                width,
-                density,
-            });
-        }
+        self.pos = len;
+        None
     }
-
-    entries
 }
 
-/// Select the highest-resolution entry from a `srcset` attribute.
-fn pick_best_srcset_entry(raw: &str) -> Option<SrcsetEntry> {
-    let entries = parse_srcset(raw);
-    entries.into_iter().max_by(|a, b| {
-        let a_metric = srcset_rank_metric(a);
-        let b_metric = srcset_rank_metric(b);
-        a_metric
-            .partial_cmp(&b_metric)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
-}
+const MAX_SRCSET_FALLBACKS: usize = 3;
 
-fn srcset_rank_metric(entry: &SrcsetEntry) -> f64 {
-    if let Some(w) = entry.width {
+#[inline]
+fn srcset_rank_metric(width: Option<u32>, density: Option<f32>) -> f64 {
+    if let Some(w) = width {
         f64::from(w)
-    } else if let Some(x) = entry.density {
+    } else if let Some(x) = density {
         f64::from(x) * 1000.0
     } else {
         1.0
     }
 }
 
-fn resolve_http_url(base: &Url, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Zero-allocation `srcset` selection: returns the highest-resolution entry and
+/// up to `MAX_SRCSET_FALLBACKS` lower-resolution fallback URL slices in
+/// descending resolution order.
+fn pick_best_srcset_with_fallbacks<'a>(
+    raw: &'a str,
+) -> Option<(SrcsetEntryRef<'a>, [Option<&'a str>; MAX_SRCSET_FALLBACKS])> {
+    let mut best: Option<(f64, SrcsetEntryRef<'a>)> = None;
+    let mut fallbacks: [Option<(f64, &'a str)>; MAX_SRCSET_FALLBACKS] =
+        [None; MAX_SRCSET_FALLBACKS];
+
+    let insert_fallback = |fallbacks: &mut [Option<(f64, &'a str)>; MAX_SRCSET_FALLBACKS],
+                           metric: f64,
+                           url: &'a str| {
+        if fallbacks
+            .iter()
+            .any(|slot| slot.is_some_and(|(_, u)| u == url))
+        {
+            return;
+        }
+        for idx in 0..MAX_SRCSET_FALLBACKS {
+            match fallbacks[idx] {
+                None => {
+                    fallbacks[idx] = Some((metric, url));
+                    return;
+                }
+                Some((existing_metric, _)) if metric > existing_metric => {
+                    for shift in (idx + 1..MAX_SRCSET_FALLBACKS).rev() {
+                        fallbacks[shift] = fallbacks[shift - 1];
+                    }
+                    fallbacks[idx] = Some((metric, url));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    };
+
+    for entry in SrcsetIter::new(raw) {
+        let metric = srcset_rank_metric(entry.width, entry.density);
+        match best {
+            None => best = Some((metric, entry)),
+            Some((best_metric, best_entry)) if metric >= best_metric => {
+                // Match Iterator::max_by tie-breaking (later equal element wins).
+                if best_entry.url != entry.url {
+                    insert_fallback(&mut fallbacks, best_metric, best_entry.url);
+                }
+                best = Some((metric, entry));
+            }
+            Some((_, best_entry)) => {
+                if entry.url != best_entry.url {
+                    insert_fallback(&mut fallbacks, metric, entry.url);
+                }
+            }
+        }
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("blob:")
-        || lower.starts_with("about:")
-    {
-        return None;
+
+    let (_, best_entry) = best?;
+    let mut urls: [Option<&'a str>; MAX_SRCSET_FALLBACKS] = [None; MAX_SRCSET_FALLBACKS];
+    let mut out_idx = 0;
+    for (_, u) in fallbacks.into_iter().flatten() {
+        if u != best_entry.url && out_idx < MAX_SRCSET_FALLBACKS {
+            urls[out_idx] = Some(u);
+            out_idx += 1;
+        }
     }
-    let resolved = base.join(trimmed).ok()?;
-    if !matches!(resolved.scheme(), "http" | "https") || resolved.host_str().is_none() {
-        return None;
+    Some((best_entry, urls))
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+#[inline]
+fn is_simple_relative_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
     }
-    Some(resolved.into())
+    let mut prev_slash = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Reject scheme colons, queries, fragments, backslashes, percent-escapes,
+        // whitespace, control chars, non-ASCII, and reserved URL delimiters.
+        if !(b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-' | b'_' | b'.' | b'~' | b'@' | b'+' | b'=' | b','
+            ))
+        {
+            return false;
+        }
+        // Reject dot segments (`/./`, `/../`, leading `./`, `../`, trailing `/.`, `/..`).
+        if prev_slash && b == b'.' {
+            let next = bytes.get(i + 1).copied();
+            if matches!(next, None | Some(b'/')) {
+                return false;
+            }
+            if next == Some(b'.') && matches!(bytes.get(i + 2).copied(), None | Some(b'/')) {
+                return false;
+            }
+        }
+        prev_slash = b == b'/';
+        i += 1;
+    }
+    true
+}
+
+struct FastUrlBase {
+    url: Url,
+    origin_len: Option<usize>,
+    dir_len: Option<usize>,
+}
+
+impl FastUrlBase {
+    fn new(url: Url) -> Self {
+        let is_http = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+        if !is_http {
+            return Self {
+                url,
+                origin_len: None,
+                dir_len: None,
+            };
+        }
+        let s = url.as_str();
+        let scheme_end = url.scheme().len() + 3; // "http://" or "https://"
+        let path_start = s[scheme_end..].find('/').map(|rel| scheme_end + rel);
+        let origin_len = path_start;
+        let dir_len = if url.query().is_none() && url.fragment().is_none() {
+            path_start.and_then(|ps| s[ps..].rfind('/').map(|rel| ps + rel + 1))
+        } else {
+            None
+        };
+        Self {
+            url,
+            origin_len,
+            dir_len,
+        }
+    }
+
+    fn resolve_http_url(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if starts_with_ignore_ascii_case(trimmed, "data:")
+            || starts_with_ignore_ascii_case(trimmed, "javascript:")
+            || starts_with_ignore_ascii_case(trimmed, "blob:")
+            || starts_with_ignore_ascii_case(trimmed, "about:")
+        {
+            return None;
+        }
+
+        let bytes = trimmed.as_bytes();
+        // Fast path 1: root-relative simple path (`/static/img.png`, not `//...`).
+        if bytes[0] == b'/' && bytes.get(1) != Some(&b'/') {
+            if let Some(origin_len) = self.origin_len {
+                if is_simple_relative_path(&trimmed[1..]) {
+                    let prefix = &self.url.as_str()[..origin_len];
+                    let mut out = String::with_capacity(prefix.len() + trimmed.len());
+                    out.push_str(prefix);
+                    out.push_str(trimmed);
+                    return Some(out);
+                }
+            }
+        } else if !matches!(bytes[0], b'/' | b'.' | b'?' | b'#') {
+            // Fast path 2: simple relative path (`img/42.avif`) without scheme/query/fragment/dot-segments.
+            if let Some(dir_len) = self.dir_len {
+                if is_simple_relative_path(trimmed) {
+                    let prefix = &self.url.as_str()[..dir_len];
+                    let mut out = String::with_capacity(prefix.len() + trimmed.len());
+                    out.push_str(prefix);
+                    out.push_str(trimmed);
+                    return Some(out);
+                }
+            }
+        }
+
+        let resolved = self.url.join(trimmed).ok()?;
+        if !matches!(resolved.scheme(), "http" | "https") || resolved.host_str().is_none() {
+            return None;
+        }
+        Some(resolved.into())
+    }
 }
 
 fn compute_candidate_score(
@@ -670,183 +858,295 @@ pub fn extract_image_candidates_from_html(
         }
     })?;
 
-    // Honor `<base href="...">` if present.
-    let mut effective_base = page_base.clone();
-    for node in &dom.nodes {
-        if node.kind == NodeKind::Element && node.tag.as_ref() == "base" {
-            if let Some((_, href)) = node
-                .attrs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("href"))
-            {
-                if let Ok(joined) = page_base.join(href.trim()) {
-                    effective_base = joined;
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut dedup: HashMap<String, (usize, ImageCandidate)> = HashMap::new();
+    let mut effective_base = FastUrlBase::new(page_base.clone());
+    let mut base_seen = false;
+    let init_cap = (dom.nodes.len() / 6).clamp(16, 4096);
+    let mut dedup: HashMap<String, (usize, ImageCandidate)> = HashMap::with_capacity(init_cap);
     let mut order_counter = 0usize;
 
-    let mut record_candidate = |raw_url: &str,
-                                source: CandidateSource,
-                                width_hint: Option<u32>,
-                                density_hint: Option<f32>,
-                                alt: Option<String>| {
-        let Some(resolved) = resolve_http_url(&effective_base, raw_url) else {
-            return;
-        };
-        let score = compute_candidate_score(source, width_hint, density_hint);
-        let candidate = ImageCandidate {
-            url: resolved.clone(),
-            source,
-            score,
-            width_hint,
-            density_hint,
-            alt,
-        };
-        match dedup.get_mut(&resolved) {
-            Some((_, existing)) => {
-                if candidate.score > existing.score {
-                    let preserved_alt = existing.alt.clone();
-                    *existing = candidate;
-                    if existing.alt.is_none() {
-                        existing.alt = preserved_alt;
-                    }
-                } else if existing.alt.is_none() && candidate.alt.is_some() {
-                    existing.alt = candidate.alt;
-                }
-            }
-            None => {
-                let idx = order_counter;
-                order_counter += 1;
-                dedup.insert(resolved, (idx, candidate));
-            }
-        }
-    };
+    // Single-pass DOM scan; only restarts in the rare case where `<base href>`
+    // appears after an earlier candidate (e.g., `<meta og:image>` before `<base>`).
+    let mut pass = 0u8;
+    while pass < 2 {
+        let mut restart_for_late_base = false;
 
-    for node in &dom.nodes {
-        if node.kind != NodeKind::Element {
-            continue;
-        }
-        let tag = node.tag.as_ref();
-        match tag {
-            "meta" => {
-                let mut prop_or_name: Option<&str> = None;
-                let mut content: Option<&str> = None;
-                for (k, v) in &node.attrs {
-                    if k.eq_ignore_ascii_case("property") || k.eq_ignore_ascii_case("name") {
-                        prop_or_name = Some(v.as_ref());
-                    } else if k.eq_ignore_ascii_case("content") {
-                        content = Some(v.as_ref());
-                    }
-                }
-                if let (Some(key), Some(val)) = (prop_or_name, content) {
-                    let low = key.trim().to_ascii_lowercase();
-                    if low == "og:image" || low == "og:image:secure_url" || low == "og:image:url" {
-                        record_candidate(val, CandidateSource::OgImage, None, None, None);
-                    } else if low == "twitter:image" || low == "twitter:image:src" {
-                        record_candidate(val, CandidateSource::TwitterImage, None, None, None);
-                    }
-                }
+        for node in &dom.nodes {
+            if node.kind != NodeKind::Element {
+                continue;
             }
-            "source" => {
-                // `<picture><source srcset="...">`
-                for (k, v) in &node.attrs {
-                    if k.eq_ignore_ascii_case("srcset") || k.eq_ignore_ascii_case("data-srcset") {
-                        if let Some(best) = pick_best_srcset_entry(v.as_ref()) {
+            let tag = node.tag.as_ref();
+            match tag {
+                "base" if !base_seen => {
+                    if let Some((_, href)) = node
+                        .attrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("href"))
+                    {
+                        if let Ok(joined) = page_base.join(href.trim()) {
+                            effective_base = FastUrlBase::new(joined);
+                            base_seen = true;
+                            if order_counter > 0 && pass == 0 {
+                                dedup.clear();
+                                order_counter = 0;
+                                restart_for_late_base = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                "meta" => {
+                    let mut prop_or_name: Option<&str> = None;
+                    let mut content: Option<&str> = None;
+                    for (k, v) in &node.attrs {
+                        if k.eq_ignore_ascii_case("property") || k.eq_ignore_ascii_case("name") {
+                            prop_or_name = Some(v.as_ref());
+                        } else if k.eq_ignore_ascii_case("content") {
+                            content = Some(v.as_ref());
+                        }
+                    }
+                    if let (Some(key), Some(val)) = (prop_or_name, content) {
+                        let k_trim = key.trim();
+                        if k_trim.eq_ignore_ascii_case("og:image")
+                            || k_trim.eq_ignore_ascii_case("og:image:secure_url")
+                            || k_trim.eq_ignore_ascii_case("og:image:url")
+                        {
                             record_candidate(
-                                &best.url,
-                                CandidateSource::Srcset,
-                                best.width,
-                                best.density,
+                                &effective_base,
+                                &mut dedup,
+                                &mut order_counter,
+                                val,
+                                CandidateSource::OgImage,
                                 None,
+                                None,
+                                None,
+                                &[None; MAX_SRCSET_FALLBACKS],
+                            );
+                        } else if k_trim.eq_ignore_ascii_case("twitter:image")
+                            || k_trim.eq_ignore_ascii_case("twitter:image:src")
+                        {
+                            record_candidate(
+                                &effective_base,
+                                &mut dedup,
+                                &mut order_counter,
+                                val,
+                                CandidateSource::TwitterImage,
+                                None,
+                                None,
+                                None,
+                                &[None; MAX_SRCSET_FALLBACKS],
                             );
                         }
                     }
                 }
-            }
-            "img" => {
-                let mut alt: Option<String> = None;
-                let mut src: Option<&str> = None;
-                let mut srcset: Option<&str> = None;
-                let mut lazy: Option<&str> = None;
-                let mut width_attr: Option<u32> = None;
-
-                for (k, v) in &node.attrs {
-                    let k_low = k.to_ascii_lowercase();
-                    match k_low.as_str() {
-                        "alt" => {
-                            let t = v.trim();
-                            if !t.is_empty() {
-                                alt = Some(t.to_owned());
+                "source" => {
+                    // `<picture><source srcset="...">`
+                    for (k, v) in &node.attrs {
+                        if k.eq_ignore_ascii_case("srcset") || k.eq_ignore_ascii_case("data-srcset")
+                        {
+                            if let Some((best, fallbacks)) =
+                                pick_best_srcset_with_fallbacks(v.as_ref())
+                            {
+                                record_candidate(
+                                    &effective_base,
+                                    &mut dedup,
+                                    &mut order_counter,
+                                    best.url,
+                                    CandidateSource::Srcset,
+                                    best.width,
+                                    best.density,
+                                    None,
+                                    &fallbacks,
+                                );
                             }
                         }
-                        "width" => {
+                    }
+                }
+                "img" => {
+                    let mut alt: Option<&str> = None;
+                    let mut src: Option<&str> = None;
+                    let mut srcset: Option<&str> = None;
+                    let mut srcset_is_primary = false;
+                    let mut lazy: Option<&str> = None;
+                    let mut width_attr: Option<u32> = None;
+
+                    for (k, v) in &node.attrs {
+                        let k_str = k.as_ref();
+                        if k_str.eq_ignore_ascii_case("src") {
+                            src = Some(v.as_ref());
+                        } else if k_str.eq_ignore_ascii_case("srcset") {
+                            srcset = Some(v.as_ref());
+                            srcset_is_primary = true;
+                        } else if k_str.eq_ignore_ascii_case("data-srcset") {
+                            if !srcset_is_primary {
+                                srcset = Some(v.as_ref());
+                            }
+                        } else if k_str.eq_ignore_ascii_case("alt") {
+                            let t = v.trim();
+                            if !t.is_empty() {
+                                alt = Some(t);
+                            }
+                        } else if k_str.eq_ignore_ascii_case("width") {
                             if let Ok(w) = v.trim().trim_end_matches("px").parse::<u32>() {
                                 width_attr = Some(w);
                             }
-                        }
-                        "srcset" | "data-srcset" => {
-                            if srcset.is_none() || k_low == "srcset" {
-                                srcset = Some(v.as_ref());
+                        } else if lazy.is_none()
+                            && (k_str.eq_ignore_ascii_case("data-original")
+                                || k_str.eq_ignore_ascii_case("data-hi-res-src")
+                                || k_str.eq_ignore_ascii_case("data-full-src")
+                                || k_str.eq_ignore_ascii_case("data-src")
+                                || k_str.eq_ignore_ascii_case("data-lazy-src")
+                                || k_str.eq_ignore_ascii_case("data-url"))
+                        {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                lazy = Some(trimmed);
                             }
                         }
-                        "data-original" | "data-hi-res-src" | "data-full-src" | "data-src"
-                        | "data-lazy-src" | "data-url" => {
-                            if lazy.is_none() {
-                                let trimmed = v.trim();
-                                if !trimmed.is_empty() {
-                                    lazy = Some(trimmed);
-                                }
-                            }
-                        }
-                        "src" => {
-                            src = Some(v.as_ref());
-                        }
-                        _ => {}
                     }
-                }
 
-                let mut added_higher = false;
-                if let Some(ss) = srcset {
-                    if let Some(best) = pick_best_srcset_entry(ss) {
+                    let mut added_higher = false;
+                    if let Some(ss) = srcset {
+                        if let Some((best, fallbacks)) = pick_best_srcset_with_fallbacks(ss) {
+                            record_candidate(
+                                &effective_base,
+                                &mut dedup,
+                                &mut order_counter,
+                                best.url,
+                                CandidateSource::Srcset,
+                                best.width.or(width_attr),
+                                best.density,
+                                alt,
+                                &fallbacks,
+                            );
+                            added_higher = true;
+                        }
+                    }
+                    if let Some(lazy_url) = lazy {
                         record_candidate(
-                            &best.url,
-                            CandidateSource::Srcset,
-                            best.width.or(width_attr),
-                            best.density,
-                            alt.clone(),
+                            &effective_base,
+                            &mut dedup,
+                            &mut order_counter,
+                            lazy_url,
+                            CandidateSource::LazyAttr,
+                            width_attr,
+                            None,
+                            alt,
+                            &[None; MAX_SRCSET_FALLBACKS],
                         );
                         added_higher = true;
                     }
+                    if let Some(src_url) = src {
+                        let src_w = if added_higher { None } else { width_attr };
+                        record_candidate(
+                            &effective_base,
+                            &mut dedup,
+                            &mut order_counter,
+                            src_url,
+                            CandidateSource::ImgSrc,
+                            src_w,
+                            None,
+                            alt,
+                            &[None; MAX_SRCSET_FALLBACKS],
+                        );
+                    }
                 }
-                if let Some(lazy_url) = lazy {
-                    record_candidate(
-                        lazy_url,
-                        CandidateSource::LazyAttr,
-                        width_attr,
-                        None,
-                        alt.clone(),
-                    );
-                    added_higher = true;
-                }
-                if let Some(src_url) = src {
-                    // Always record `<img src>` as a fallback unless it is a data URI,
-                    // keeping higher-priority srcset/lazy entries ranked ahead of it.
-                    let src_w = if added_higher { None } else { width_attr };
-                    record_candidate(src_url, CandidateSource::ImgSrc, src_w, None, alt);
-                }
+                _ => {}
             }
-            _ => {}
         }
+
+        if !restart_for_late_base {
+            break;
+        }
+        pass += 1;
     }
 
     let mut ranked: Vec<(usize, ImageCandidate)> = dedup.into_values().collect();
     ranked.sort_by(|(idx_a, a), (idx_b, b)| b.score.cmp(&a.score).then_with(|| idx_a.cmp(idx_b)));
     Ok(ranked.into_iter().map(|(_, c)| c).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_candidate(
+    effective_base: &FastUrlBase,
+    dedup: &mut HashMap<String, (usize, ImageCandidate)>,
+    order_counter: &mut usize,
+    raw_url: &str,
+    source: CandidateSource,
+    width_hint: Option<u32>,
+    density_hint: Option<f32>,
+    alt: Option<&str>,
+    raw_fallbacks: &[Option<&str>; MAX_SRCSET_FALLBACKS],
+) {
+    let Some(resolved) = effective_base.resolve_http_url(raw_url) else {
+        return;
+    };
+    let score = compute_candidate_score(source, width_hint, density_hint);
+
+    if let Some((_, existing)) = dedup.get_mut(&resolved) {
+        if score > existing.score {
+            existing.source = source;
+            existing.score = score;
+            existing.width_hint = width_hint;
+            existing.density_hint = density_hint;
+            if let Some(a) = alt {
+                existing.alt = Some(a.to_owned());
+            }
+            if raw_fallbacks[0].is_some() {
+                let mut fbs = Vec::new();
+                for fb in raw_fallbacks.iter().flatten() {
+                    if let Some(fb_url) = effective_base.resolve_http_url(fb) {
+                        if fb_url != existing.url && !fbs.contains(&fb_url) {
+                            fbs.push(fb_url);
+                        }
+                    }
+                }
+                if !fbs.is_empty() {
+                    existing.fallback_urls = fbs;
+                }
+            }
+        } else {
+            if existing.alt.is_none() {
+                if let Some(a) = alt {
+                    existing.alt = Some(a.to_owned());
+                }
+            }
+            if existing.fallback_urls.is_empty() && raw_fallbacks[0].is_some() {
+                for fb in raw_fallbacks.iter().flatten() {
+                    if let Some(fb_url) = effective_base.resolve_http_url(fb) {
+                        if fb_url != existing.url && !existing.fallback_urls.contains(&fb_url) {
+                            existing.fallback_urls.push(fb_url);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let mut fallback_urls = Vec::new();
+    if raw_fallbacks[0].is_some() {
+        fallback_urls.reserve(MAX_SRCSET_FALLBACKS);
+        for fb in raw_fallbacks.iter().flatten() {
+            if let Some(fb_url) = effective_base.resolve_http_url(fb) {
+                if fb_url != resolved && !fallback_urls.contains(&fb_url) {
+                    fallback_urls.push(fb_url);
+                }
+            }
+        }
+    }
+
+    let idx = *order_counter;
+    *order_counter += 1;
+    let candidate = ImageCandidate {
+        url: resolved.clone(),
+        source,
+        score,
+        width_hint,
+        density_hint,
+        alt: alt.map(str::to_owned),
+        fallback_urls,
+    };
+    dedup.insert(resolved, (idx, candidate));
 }
 
 // ---------------------------------------------------------------------------
@@ -944,16 +1244,21 @@ pub fn detect_image_format(bytes: &[u8]) -> Result<DetectedImage, ImageDownloadE
         }
     }
 
-    // 8. Text-based inspection: distinguish SVG from HTML/JSON/plain-text errors.
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        let lower_prefix: String = trimmed
-            .chars()
-            .take(512)
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
+    // 8. Text-based inspection: distinguish SVG from HTML/JSON/plain-text errors
+    //    using a stack-allocated lowercase prefix buffer (zero heap allocation).
+    let trimmed_bytes = trim_leading_bom_and_ws(bytes);
+    if !trimmed_bytes.is_empty() {
+        let prefix_len = trimmed_bytes.len().min(512);
+        let mut lower_buf = [0u8; 512];
+        for (dst, &src) in lower_buf[..prefix_len]
+            .iter_mut()
+            .zip(&trimmed_bytes[..prefix_len])
+        {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower_prefix = &lower_buf[..prefix_len];
 
-        if looks_like_html(&lower_prefix) {
+        if looks_like_html_bytes(lower_prefix) && std::str::from_utf8(trimmed_bytes).is_ok() {
             return Err(ImageDownloadError::NotAnImage {
                 reason: "response body is HTML (likely an error, login, or interstitial page)"
                     .to_owned(),
@@ -961,24 +1266,33 @@ pub fn detect_image_format(bytes: &[u8]) -> Result<DetectedImage, ImageDownloadE
             });
         }
 
-        if looks_like_svg(&lower_prefix) {
-            let contains_script = svg_contains_script(trimmed);
-            let (width, height) = parse_svg_dimensions(trimmed);
-            return Ok(DetectedImage {
-                format: ImageFormat::Svg,
-                width,
-                height,
-                contains_script,
-            });
+        if looks_like_svg_bytes(lower_prefix) {
+            if let Ok(trimmed) = std::str::from_utf8(trimmed_bytes) {
+                let contains_script = svg_contains_script(trimmed);
+                let (width, height) = parse_svg_dimensions(trimmed);
+                return Ok(DetectedImage {
+                    format: ImageFormat::Svg,
+                    width,
+                    height,
+                    contains_script,
+                });
+            }
         }
 
-        if lower_prefix.starts_with('{') || lower_prefix.starts_with('[') {
+        if std::str::from_utf8(trimmed_bytes).is_ok() {
+            if lower_prefix[0] == b'{' || lower_prefix[0] == b'[' {
+                return Err(ImageDownloadError::NotAnImage {
+                    reason: "response body is JSON, not an image".to_owned(),
+                    detected_hint: Some("json".to_owned()),
+                });
+            }
+
             return Err(ImageDownloadError::NotAnImage {
-                reason: "response body is JSON, not an image".to_owned(),
-                detected_hint: Some("json".to_owned()),
+                reason: "response body is plain text, not an image".to_owned(),
+                detected_hint: Some("text".to_owned()),
             });
         }
-
+    } else if std::str::from_utf8(bytes).is_ok() {
         return Err(ImageDownloadError::NotAnImage {
             reason: "response body is plain text, not an image".to_owned(),
             detected_hint: Some("text".to_owned()),
@@ -1059,10 +1373,11 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
     let mut i = 2usize;
     let len = bytes.len();
     while i < len {
-        // Find next 0xFF marker prefix.
-        while i < len && bytes[i] != 0xFF {
-            i += 1;
-        }
+        // Find next 0xFF marker prefix via slice search.
+        let Some(rel) = bytes[i..].iter().position(|&b| b == 0xFF) else {
+            break;
+        };
+        i += rel;
         // Skip fill 0xFF bytes.
         while i < len && bytes[i] == 0xFF {
             i += 1;
@@ -1170,14 +1485,98 @@ fn is_avif_magic(bytes: &[u8]) -> bool {
     false
 }
 
+fn find_ispe_in_iso_bmff(bytes: &[u8], start: usize, end: usize, depth: u8) -> Option<(u32, u32)> {
+    if depth > 4 {
+        return None;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        let raw_size =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let box_type = &bytes[pos + 4..pos + 8];
+        let (header_len, box_size) = if raw_size == 1 {
+            if pos + 16 > end {
+                break;
+            }
+            let ext = u64::from_be_bytes([
+                bytes[pos + 8],
+                bytes[pos + 9],
+                bytes[pos + 10],
+                bytes[pos + 11],
+                bytes[pos + 12],
+                bytes[pos + 13],
+                bytes[pos + 14],
+                bytes[pos + 15],
+            ]);
+            let Ok(sz) = usize::try_from(ext) else {
+                break;
+            };
+            (16usize, sz)
+        } else if raw_size == 0 {
+            (8usize, end - pos)
+        } else {
+            (8usize, raw_size)
+        };
+
+        if box_size < header_len || pos.saturating_add(box_size) > end {
+            break;
+        }
+        let box_end = pos + box_size;
+
+        if box_type == b"ispe" && box_size == 20 && header_len == 8 {
+            let w = u32::from_be_bytes([
+                bytes[pos + 12],
+                bytes[pos + 13],
+                bytes[pos + 14],
+                bytes[pos + 15],
+            ]);
+            let h = u32::from_be_bytes([
+                bytes[pos + 16],
+                bytes[pos + 17],
+                bytes[pos + 18],
+                bytes[pos + 19],
+            ]);
+            return Some((w, h));
+        }
+
+        // Recurse into ISO BMFF container boxes (`meta` is a FullBox with 4B version/flags).
+        if box_type == b"meta" && pos + header_len + 4 <= box_end {
+            if let Some(dims) =
+                find_ispe_in_iso_bmff(bytes, pos + header_len + 4, box_end, depth + 1)
+            {
+                return Some(dims);
+            }
+        } else if matches!(box_type, b"iprp" | b"ipco") {
+            if let Some(dims) = find_ispe_in_iso_bmff(bytes, pos + header_len, box_end, depth + 1) {
+                return Some(dims);
+            }
+        }
+
+        pos = box_end;
+    }
+    None
+}
+
 fn parse_avif_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
-    // Best-effort scan for ISO BMFF `ispe` (Image Spatial Extents) box:
-    // [4B size]["ispe"][4B version/flags][4B width BE][4B height BE]
+    // Fast path: walk ISO BMFF box headers directly (O(boxes) instead of byte-by-byte).
     let scan_limit = bytes.len().min(65_536);
     if scan_limit < 20 {
         return (None, None);
     }
-    for i in 4..=scan_limit.saturating_sub(16) {
+    if let Some((w, h)) = find_ispe_in_iso_bmff(bytes, 0, scan_limit, 0) {
+        return (Some(w), Some(h));
+    }
+
+    // Fallback scan for non-standard/truncated container wrappers:
+    // [4B size]["ispe"][4B version/flags][4B width BE][4B height BE]
+    let limit = scan_limit.saturating_sub(16);
+    let mut i = 4usize;
+    while i <= limit {
+        let Some(rel) = bytes[i..=limit].iter().position(|&b| b == b'i') else {
+            break;
+        };
+        i += rel;
         if &bytes[i..i + 4] == b"ispe" {
             let box_size =
                 u32::from_be_bytes([bytes[i - 4], bytes[i - 3], bytes[i - 2], bytes[i - 1]]);
@@ -1193,6 +1592,7 @@ fn parse_avif_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
                 return (Some(w), Some(h));
             }
         }
+        i += 1;
     }
     (None, None)
 }
@@ -1240,64 +1640,130 @@ fn parse_ico_dimensions(bytes: &[u8], count: usize) -> (Option<u32>, Option<u32>
     }
 }
 
-fn looks_like_html(lower_prefix: &str) -> bool {
-    lower_prefix.starts_with("<!doctype html")
-        || lower_prefix.starts_with("<html")
-        || lower_prefix.starts_with("<head")
-        || lower_prefix.starts_with("<body")
-        || lower_prefix.starts_with("<title")
-        || lower_prefix.starts_with("<script")
-        || (lower_prefix.contains("<html")
-            && !lower_prefix.starts_with("<svg")
-            && !lower_prefix.starts_with("<!doctype svg"))
+#[inline]
+fn trim_leading_bom_and_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        bytes = rest;
+    }
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    &bytes[start..]
 }
 
-fn looks_like_svg(lower_prefix: &str) -> bool {
-    if let Some(rest) = lower_prefix.strip_prefix("<svg") {
-        return rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/');
+#[inline]
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
     }
-    if lower_prefix.starts_with("<?xml")
-        || lower_prefix.starts_with("<!doctype svg")
-        || lower_prefix.starts_with("<!--")
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn looks_like_html_bytes(lower_prefix: &[u8]) -> bool {
+    lower_prefix.starts_with(b"<!doctype html")
+        || lower_prefix.starts_with(b"<html")
+        || lower_prefix.starts_with(b"<head")
+        || lower_prefix.starts_with(b"<body")
+        || lower_prefix.starts_with(b"<title")
+        || lower_prefix.starts_with(b"<script")
+        || (bytes_contains(lower_prefix, b"<html")
+            && !lower_prefix.starts_with(b"<svg")
+            && !lower_prefix.starts_with(b"<!doctype svg"))
+}
+
+fn looks_like_svg_bytes(lower_prefix: &[u8]) -> bool {
+    if let Some(rest) = lower_prefix.strip_prefix(b"<svg") {
+        return rest
+            .first()
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+    }
+    if lower_prefix.starts_with(b"<?xml")
+        || lower_prefix.starts_with(b"<!doctype svg")
+        || lower_prefix.starts_with(b"<!--")
     {
-        return lower_prefix.contains("<svg");
+        return bytes_contains(lower_prefix, b"<svg");
     }
     false
 }
 
-/// Static inspection for active/executable content in SVG payloads.
+#[inline]
+fn starts_with_bytes_ignore_ascii_case(haystack: &[u8], lower_needle: &[u8]) -> bool {
+    haystack.len() >= lower_needle.len()
+        && haystack[..lower_needle.len()].eq_ignore_ascii_case(lower_needle)
+}
+
+/// Lookup table marking only the 5 trigger bytes for `svg_contains_script`:
+/// `1` = `<`, `2` = `j`/`J`, `3` = `o`/`O`.
+const SVG_SCAN_TRIGGER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'<' as usize] = 1;
+    t[b'j' as usize] = 2;
+    t[b'J' as usize] = 2;
+    t[b'o' as usize] = 3;
+    t[b'O' as usize] = 3;
+    t
+};
+
+/// Single-pass, zero-allocation static inspection for active/executable content
+/// in SVG payloads.
 ///
 /// Checks case-insensitively for `<script`, `<foreignObject`, `javascript:`,
 /// and inline `on*=` event handler attributes (`onload=`, `onerror=`, etc.).
 pub fn svg_contains_script(svg: &str) -> bool {
-    let lower = svg.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-
-    if contains_tag_token(bytes, b"<script") || contains_tag_token(bytes, b"<foreignobject") {
-        return true;
-    }
-    if lower.contains("javascript:") {
-        return true;
-    }
-
-    // Check for inline event handlers: whitespace or `/` followed by `on[a-z]+\s*=`.
+    let bytes = svg.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
-    while i + 4 < bytes.len() {
-        let is_boundary = bytes[i].is_ascii_whitespace() || bytes[i] == b'/';
-        if is_boundary && bytes[i + 1] == b'o' && bytes[i + 2] == b'n' {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            if j > i + 3 {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+
+    while i < len {
+        let kind = SVG_SCAN_TRIGGER[bytes[i] as usize];
+        if kind != 0 {
+            match kind {
+                1 => {
+                    let tail = &bytes[i + 1..];
+                    if starts_with_bytes_ignore_ascii_case(tail, b"script") {
+                        let next = tail.get(6).copied();
+                        if matches!(
+                            next,
+                            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+                        ) {
+                            return true;
+                        }
+                    } else if starts_with_bytes_ignore_ascii_case(tail, b"foreignobject") {
+                        let next = tail.get(13).copied();
+                        if matches!(
+                            next,
+                            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+                        ) {
+                            return true;
+                        }
+                    }
                 }
-                if j < bytes.len() && bytes[j] == b'=' {
-                    return true;
+                2 => {
+                    if starts_with_bytes_ignore_ascii_case(&bytes[i + 1..], b"avascript:") {
+                        return true;
+                    }
+                }
+                _ => {
+                    // `o`/`O` preceded by ASCII whitespace or `/` and followed by `n[a-zA-Z]+\s*=`.
+                    if i > 0
+                        && i + 3 < len
+                        && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/')
+                        && (bytes[i + 1] | 0x20) == b'n'
+                    {
+                        let mut j = i + 2;
+                        while j < len && bytes[j].is_ascii_alphabetic() {
+                            j += 1;
+                        }
+                        if j > i + 2 {
+                            while j < len && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if j < len && bytes[j] == b'=' {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1306,29 +1772,28 @@ pub fn svg_contains_script(svg: &str) -> bool {
     false
 }
 
-fn contains_tag_token(haystack: &[u8], needle: &[u8]) -> bool {
-    if haystack.len() < needle.len() {
-        return false;
+fn find_ascii_case_insensitive(haystack: &[u8], lower_needle: &[u8]) -> Option<usize> {
+    if lower_needle.is_empty() || haystack.len() < lower_needle.len() {
+        return None;
     }
-    let mut pos = 0usize;
-    while pos + needle.len() <= haystack.len() {
-        if &haystack[pos..pos + needle.len()] == needle {
-            let next = haystack.get(pos + needle.len()).copied();
-            if matches!(
-                next,
-                None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
-            ) {
-                return true;
-            }
+    let first = lower_needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - lower_needle.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + lower_needle.len()].eq_ignore_ascii_case(lower_needle)
+        {
+            return Some(i);
         }
-        pos += 1;
+        i += 1;
     }
-    false
+    None
 }
 
 fn parse_svg_dimensions(svg: &str) -> (Option<u32>, Option<u32>) {
-    let lower = svg.to_ascii_lowercase();
-    let Some(svg_start) = lower.find("<svg") else {
+    let Some(svg_start) = find_ascii_case_insensitive(svg.as_bytes(), b"<svg") else {
         return (None, None);
     };
     let rest = &svg[svg_start..];
@@ -1336,35 +1801,41 @@ fn parse_svg_dimensions(svg: &str) -> (Option<u32>, Option<u32>) {
         return (None, None);
     };
     let open_tag = &rest[..tag_end];
-    let w = extract_svg_attr(open_tag, "width").and_then(parse_svg_len);
-    let h = extract_svg_attr(open_tag, "height").and_then(parse_svg_len);
+    let w = extract_svg_attr(open_tag, b"width").and_then(parse_svg_len);
+    let h = extract_svg_attr(open_tag, b"height").and_then(parse_svg_len);
     if w.is_some() && h.is_some() {
         return (w, h);
     }
-    if let Some(vb) = extract_svg_attr(open_tag, "viewbox") {
-        let parts: Vec<f64> = vb
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f64>().ok())
-            .collect();
-        if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
+    if let Some(vb) = extract_svg_attr(open_tag, b"viewbox") {
+        let mut parts = [0.0f64; 4];
+        let mut count = 0usize;
+        for token in vb.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(v) = token.parse::<f64>() {
+                if count < 4 {
+                    parts[count] = v;
+                }
+                count += 1;
+            }
+        }
+        if count == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
             return (Some(parts[2].round() as u32), Some(parts[3].round() as u32));
         }
     }
     (w, h)
 }
 
-fn extract_svg_attr<'a>(open_tag: &'a str, name: &str) -> Option<&'a str> {
-    let lower = open_tag.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let target = name.as_bytes();
+fn extract_svg_attr<'a>(open_tag: &'a str, lower_name: &[u8]) -> Option<&'a str> {
+    let bytes = open_tag.as_bytes();
+    let nlen = lower_name.len();
     let mut i = 0usize;
-    while i + target.len() + 1 < bytes.len() {
+    while i + nlen + 1 < bytes.len() {
         if bytes[i].is_ascii_whitespace()
-            && bytes[i + 1..].starts_with(target)
-            && (i + 1 + target.len() < bytes.len())
+            && bytes[i + 1..i + 1 + nlen].eq_ignore_ascii_case(lower_name)
         {
-            let mut j = i + 1 + target.len();
+            let mut j = i + 1 + nlen;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -1376,7 +1847,7 @@ fn extract_svg_attr<'a>(open_tag: &'a str, name: &str) -> Option<&'a str> {
                 if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                     let quote = bytes[j];
                     let val_start = j + 1;
-                    if let Some(rel_end) = open_tag[val_start..].find(quote as char) {
+                    if let Some(rel_end) = bytes[val_start..].iter().position(|&b| b == quote) {
                         return Some(&open_tag[val_start..val_start + rel_end]);
                     }
                 }
@@ -1404,16 +1875,60 @@ fn parse_svg_len(raw: &str) -> Option<u32> {
 // Content-Hash Storage & Atomic No-Overwrite Persistence
 // ---------------------------------------------------------------------------
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn encode_sha256_hex_buf(digest: &[u8; 32]) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_LOWER[(b & 0x0F) as usize];
+    }
+    buf
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+    let digest: [u8; 32] = hasher.finalize().into();
+    let hex_buf = encode_sha256_hex_buf(&digest);
+    String::from_utf8(hex_buf.to_vec()).expect("hex digits are valid ASCII")
+}
+
+/// Verify whether an existing file at `dest` matches `expected_len` and
+/// `expected_sha256` without loading the entire file into heap memory.
+fn verify_existing_file_matches(
+    dest: &Path,
+    expected_len: usize,
+    expected_sha256: &str,
+) -> Result<bool, ImageDownloadError> {
+    let meta = fs::metadata(dest).map_err(|e| ImageDownloadError::Io {
+        path: dest.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    if meta.len() != expected_len as u64 {
+        return Ok(false);
     }
-    out
+
+    let mut file = File::open(dest).map_err(|e| ImageDownloadError::Io {
+        path: dest.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| ImageDownloadError::Io {
+            path: dest.to_path_buf(),
+            message: e.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let hex_buf = encode_sha256_hex_buf(&digest);
+    Ok(hex_buf.as_slice() == expected_sha256.as_bytes())
 }
 
 /// Atomically write `bytes` to `dest` via a sibling `.part.<pid>.<seq>` file
@@ -1429,7 +1944,7 @@ pub fn atomic_write_no_overwrite(
     expected_sha256: &str,
 ) -> Result<bool, ImageDownloadError> {
     if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
             fs::create_dir_all(parent).map_err(|e| ImageDownloadError::Io {
                 path: parent.to_path_buf(),
                 message: e.to_string(),
@@ -1437,13 +1952,10 @@ pub fn atomic_write_no_overwrite(
         }
     }
 
-    // Fast path: if destination already exists, check SHA-256 without writing a temp file.
+    // Fast path: if destination already exists, check length first and stream-hash
+    // without allocating a temp file or reading the full file into memory.
     if dest.exists() {
-        let existing = fs::read(dest).map_err(|e| ImageDownloadError::Io {
-            path: dest.to_path_buf(),
-            message: e.to_string(),
-        })?;
-        if sha256_hex(&existing) == expected_sha256 {
+        if verify_existing_file_matches(dest, bytes.len(), expected_sha256)? {
             return Ok(true);
         }
         return Err(ImageDownloadError::PathConflict {
@@ -1481,11 +1993,7 @@ pub fn atomic_write_no_overwrite(
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = fs::remove_file(&tmp_path);
-            let existing = fs::read(dest).map_err(|io_err| ImageDownloadError::Io {
-                path: dest.to_path_buf(),
-                message: io_err.to_string(),
-            })?;
-            if sha256_hex(&existing) == expected_sha256 {
+            if verify_existing_file_matches(dest, bytes.len(), expected_sha256)? {
                 Ok(true)
             } else {
                 Err(ImageDownloadError::PathConflict {
@@ -1497,11 +2005,7 @@ pub fn atomic_write_no_overwrite(
             // Fallback for filesystems without hard links: re-check existence before rename.
             if dest.exists() {
                 let _ = fs::remove_file(&tmp_path);
-                let existing = fs::read(dest).map_err(|io_err| ImageDownloadError::Io {
-                    path: dest.to_path_buf(),
-                    message: io_err.to_string(),
-                })?;
-                if sha256_hex(&existing) == expected_sha256 {
+                if verify_existing_file_matches(dest, bytes.len(), expected_sha256)? {
                     Ok(true)
                 } else {
                     Err(ImageDownloadError::PathConflict {
@@ -1621,6 +2125,71 @@ pub fn verify_and_store_image(
 // Manifest, Sidecar & Ledger Provenance Persistence
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn write_json_str<W: std::io::Write>(w: &mut W, s: &str) -> std::io::Result<()> {
+    serde_json::to_writer(w, s).map_err(std::io::Error::other)
+}
+
+#[inline]
+fn write_json_opt_str<W: std::io::Write>(w: &mut W, s: Option<&str>) -> std::io::Result<()> {
+    match s {
+        Some(v) => write_json_str(w, v),
+        None => w.write_all(b"null"),
+    }
+}
+
+#[inline]
+fn write_json_opt_u32<W: std::io::Write>(w: &mut W, v: Option<u32>) -> std::io::Result<()> {
+    match v {
+        Some(n) => write!(w, "{n}"),
+        None => w.write_all(b"null"),
+    }
+}
+
+fn write_downloaded_image_pretty<W: std::io::Write>(
+    w: &mut W,
+    img: &DownloadedImage,
+    indent: &str,
+) -> std::io::Result<()> {
+    let inner = format!("{indent}  ");
+    writeln!(w, "{{")?;
+    write!(w, "{inner}\"source_url\": ")?;
+    write_json_str(w, &img.source_url)?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"final_url\": ")?;
+    write_json_str(w, &img.final_url)?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"page_url\": ")?;
+    write_json_opt_str(w, img.page_url.as_deref())?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"fetched_at\": ")?;
+    write_json_str(w, &img.fetched_at)?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"format\": ")?;
+    write_json_str(w, img.format.as_str())?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"mime_type\": ")?;
+    write_json_str(w, img.format.mime_type())?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"width\": ")?;
+    write_json_opt_u32(w, img.width)?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"height\": ")?;
+    write_json_opt_u32(w, img.height)?;
+    writeln!(w, ",")?;
+    writeln!(w, "{inner}\"bytes\": {},", img.bytes)?;
+    write!(w, "{inner}\"sha256\": ")?;
+    write_json_str(w, &img.sha256)?;
+    writeln!(w, ",")?;
+    write!(w, "{inner}\"path\": ")?;
+    let path_str = img.path.to_string_lossy();
+    write_json_str(w, &path_str)?;
+    writeln!(w, ",")?;
+    writeln!(w, "{inner}\"deduplicated\": {},", img.deduplicated)?;
+    writeln!(w, "{inner}\"svg_has_script\": {}", img.svg_has_script)?;
+    write!(w, "{indent}}}")
+}
+
 pub fn write_image_sidecar(img: &DownloadedImage) -> Result<PathBuf, ImageDownloadError> {
     let file_name = img
         .path
@@ -1628,11 +2197,11 @@ pub fn write_image_sidecar(img: &DownloadedImage) -> Result<PathBuf, ImageDownlo
         .and_then(|s| s.to_str())
         .unwrap_or("image");
     let sidecar_path = img.path.with_file_name(format!("{file_name}.meta.json"));
-    let payload =
-        serde_json::to_vec_pretty(&img.to_json()).map_err(|e| ImageDownloadError::Io {
-            path: sidecar_path.clone(),
-            message: e.to_string(),
-        })?;
+    let mut payload = Vec::with_capacity(512);
+    write_downloaded_image_pretty(&mut payload, img, "").map_err(|e| ImageDownloadError::Io {
+        path: sidecar_path.clone(),
+        message: e.to_string(),
+    })?;
     atomic_write_bytes(&sidecar_path, &payload).map_err(|e| ImageDownloadError::Io {
         path: sidecar_path.clone(),
         message: e.to_string(),
@@ -1650,24 +2219,96 @@ pub fn write_manifest(
     let manifest_path = out_dir.join("manifest.json");
     let deduplicated_count = images.iter().filter(|i| i.deduplicated).count();
     let total_bytes: usize = images.iter().map(|i| i.bytes).sum();
-    let doc = json!({
-        "schema_version": 1,
-        "page_url": page_url,
-        "fetched_at": unix_secs_to_iso_utc(now_unix_secs() as i64),
-        "limits": limits.to_json(),
-        "summary": {
-            "downloaded": images.len(),
-            "deduplicated": deduplicated_count,
-            "failed": errors.len(),
-            "total_bytes": total_bytes,
-        },
-        "images": images.iter().map(DownloadedImage::to_json).collect::<Vec<_>>(),
-        "errors": errors.iter().map(FailedImage::to_json).collect::<Vec<_>>(),
-    });
-    let payload = serde_json::to_vec_pretty(&doc).map_err(|e| ImageDownloadError::Io {
-        path: manifest_path.clone(),
-        message: e.to_string(),
-    })?;
+    let fetched_at = unix_secs_to_iso_utc(now_unix_secs() as i64);
+
+    let mut payload = Vec::with_capacity(512 + images.len() * 420 + errors.len() * 200);
+    let ser_res = (|| -> std::io::Result<()> {
+        writeln!(&mut payload, "{{")?;
+        writeln!(&mut payload, "  \"schema_version\": 1,")?;
+        write!(&mut payload, "  \"page_url\": ")?;
+        write_json_str(&mut payload, page_url)?;
+        writeln!(&mut payload, ",")?;
+        write!(&mut payload, "  \"fetched_at\": ")?;
+        write_json_str(&mut payload, &fetched_at)?;
+        writeln!(&mut payload, ",")?;
+        writeln!(&mut payload, "  \"limits\": {{")?;
+        writeln!(
+            &mut payload,
+            "    \"max_bytes_per_file\": {},",
+            limits.max_bytes_per_file
+        )?;
+        writeln!(
+            &mut payload,
+            "    \"max_total_bytes\": {},",
+            limits.max_total_bytes
+        )?;
+        writeln!(
+            &mut payload,
+            "    \"max_dimension\": {},",
+            limits.max_dimension
+        )?;
+        writeln!(
+            &mut payload,
+            "    \"min_dimension\": {},",
+            limits.min_dimension
+        )?;
+        writeln!(
+            &mut payload,
+            "    \"max_concurrency\": {},",
+            limits.max_concurrency
+        )?;
+        writeln!(&mut payload, "    \"max_images\": {},", limits.max_images)?;
+        writeln!(
+            &mut payload,
+            "    \"reject_svg_scripts\": {}",
+            limits.reject_svg_scripts
+        )?;
+        writeln!(&mut payload, "  }},")?;
+        writeln!(&mut payload, "  \"summary\": {{")?;
+        writeln!(&mut payload, "    \"downloaded\": {},", images.len())?;
+        writeln!(
+            &mut payload,
+            "    \"deduplicated\": {},",
+            deduplicated_count
+        )?;
+        writeln!(&mut payload, "    \"failed\": {},", errors.len())?;
+        writeln!(&mut payload, "    \"total_bytes\": {}", total_bytes)?;
+        writeln!(&mut payload, "  }},")?;
+
+        if images.is_empty() {
+            writeln!(&mut payload, "  \"images\": [],")?;
+        } else {
+            writeln!(&mut payload, "  \"images\": [")?;
+            for (idx, img) in images.iter().enumerate() {
+                payload.extend_from_slice(b"    ");
+                write_downloaded_image_pretty(&mut payload, img, "    ")?;
+                if idx + 1 < images.len() {
+                    writeln!(&mut payload, ",")?;
+                } else {
+                    writeln!(&mut payload)?;
+                }
+            }
+            writeln!(&mut payload, "  ],")?;
+        }
+
+        if errors.is_empty() {
+            writeln!(&mut payload, "  \"errors\": []")?;
+        } else {
+            write!(&mut payload, "  \"errors\": ")?;
+            let err_vals: Vec<Value> = errors.iter().map(FailedImage::to_json).collect();
+            serde_json::to_writer_pretty(&mut payload, &err_vals).map_err(std::io::Error::other)?;
+            writeln!(&mut payload)?;
+        }
+        write!(&mut payload, "}}")
+    })();
+
+    if let Err(e) = ser_res {
+        return Err(ImageDownloadError::Io {
+            path: manifest_path,
+            message: e.to_string(),
+        });
+    }
+
     atomic_write_bytes(&manifest_path, &payload).map_err(|e| ImageDownloadError::Io {
         path: manifest_path.clone(),
         message: e.to_string(),
@@ -1679,12 +2320,14 @@ pub fn append_ledger_provenance(
     ledger_dir: &Path,
     images: &[DownloadedImage],
 ) -> Result<PathBuf, ImageDownloadError> {
-    fs::create_dir_all(ledger_dir).map_err(|e| ImageDownloadError::Io {
-        path: ledger_dir.to_path_buf(),
-        message: e.to_string(),
-    })?;
+    if !ledger_dir.is_dir() {
+        fs::create_dir_all(ledger_dir).map_err(|e| ImageDownloadError::Io {
+            path: ledger_dir.to_path_buf(),
+            message: e.to_string(),
+        })?;
+    }
     let log_path = ledger_dir.join("media_provenance.jsonl");
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
@@ -1692,32 +2335,46 @@ pub fn append_ledger_provenance(
             path: log_path.clone(),
             message: e.to_string(),
         })?;
+    let mut writer = BufWriter::with_capacity(16 * 1024, file);
     for img in images {
-        let record = json!({
-            "schema_version": 1,
-            "kind": "image_download",
-            "fetched_at": img.fetched_at,
-            "page_url": img.page_url,
-            "source_url": img.source_url,
-            "final_url": img.final_url,
-            "sha256": format!("sha256:{}", img.sha256),
-            "format": img.format.as_str(),
-            "width": img.width,
-            "height": img.height,
-            "bytes": img.bytes,
-            "path": img.path.display().to_string(),
-            "deduplicated": img.deduplicated,
-            "svg_has_script": img.svg_has_script,
-        });
-        let line = serde_json::to_string(&record).map_err(|e| ImageDownloadError::Io {
-            path: log_path.clone(),
-            message: e.to_string(),
-        })?;
-        writeln!(file, "{line}").map_err(|e| ImageDownloadError::Io {
-            path: log_path.clone(),
-            message: e.to_string(),
-        })?;
+        let write_line = (|| -> std::io::Result<()> {
+            writer
+                .write_all(b"{\"schema_version\":1,\"kind\":\"image_download\",\"fetched_at\":")?;
+            write_json_str(&mut writer, &img.fetched_at)?;
+            writer.write_all(b",\"page_url\":")?;
+            write_json_opt_str(&mut writer, img.page_url.as_deref())?;
+            writer.write_all(b",\"source_url\":")?;
+            write_json_str(&mut writer, &img.source_url)?;
+            writer.write_all(b",\"final_url\":")?;
+            write_json_str(&mut writer, &img.final_url)?;
+            writer.write_all(b",\"sha256\":\"sha256:")?;
+            writer.write_all(img.sha256.as_bytes())?;
+            writer.write_all(b"\",\"format\":")?;
+            write_json_str(&mut writer, img.format.as_str())?;
+            writer.write_all(b",\"width\":")?;
+            write_json_opt_u32(&mut writer, img.width)?;
+            writer.write_all(b",\"height\":")?;
+            write_json_opt_u32(&mut writer, img.height)?;
+            write!(writer, ",\"bytes\":{},\"path\":", img.bytes)?;
+            let path_str = img.path.to_string_lossy();
+            write_json_str(&mut writer, &path_str)?;
+            writeln!(
+                writer,
+                ",\"deduplicated\":{},\"svg_has_script\":{}}}",
+                img.deduplicated, img.svg_has_script
+            )
+        })();
+        if let Err(e) = write_line {
+            return Err(ImageDownloadError::Io {
+                path: log_path,
+                message: e.to_string(),
+            });
+        }
     }
+    writer.flush().map_err(|e| ImageDownloadError::Io {
+        path: log_path.clone(),
+        message: e.to_string(),
+    })?;
     Ok(log_path)
 }
 
@@ -1725,65 +2382,120 @@ pub fn append_ledger_provenance(
 // Async Download Execution & CLI Entrypoint
 // ---------------------------------------------------------------------------
 
-async fn fetch_single_image(
-    client: Arc<HttpClient>,
-    source_url: String,
-    page_url: Option<String>,
-    out_dir: PathBuf,
-    limits: Arc<DownloadLimits>,
-    total_bytes_used: Arc<AtomicUsize>,
+async fn try_fetch_url(
+    client: &HttpClient,
+    source_url: &str,
+    page_url: Option<&str>,
+    out_dir: &Path,
+    limits: &DownloadLimits,
+    total_bytes_used: &AtomicUsize,
     write_sidecar: bool,
 ) -> Result<DownloadedImage, FailedImage> {
-    let mut req = HttpRequest::new("GET", &source_url)
+    let mut req = HttpRequest::new("GET", source_url)
         .header("User-Agent", DEFAULT_USER_AGENT)
         .header(
             "Accept",
             "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.5",
         );
-    if let Some(ref referer) = page_url {
+    if let Some(referer) = page_url {
         req = req.header("Referer", referer);
     }
 
     let resp = client.request(req).await.map_err(|err| FailedImage {
-        source_url: source_url.clone(),
+        source_url: source_url.to_owned(),
         error: ImageDownloadError::Transport {
-            url: source_url.clone(),
+            url: source_url.to_owned(),
             message: err.message,
         },
     })?;
 
     if !(200..300).contains(&resp.status) {
         return Err(FailedImage {
-            source_url: source_url.clone(),
+            source_url: source_url.to_owned(),
             error: ImageDownloadError::HttpStatus {
-                url: source_url,
+                url: source_url.to_owned(),
                 status: resp.status,
             },
         });
     }
 
     let downloaded = verify_and_store_image(
-        &out_dir,
+        out_dir,
         &resp.body,
-        &source_url,
+        source_url,
         &resp.final_url,
-        page_url.as_deref(),
-        &limits,
-        &total_bytes_used,
+        page_url,
+        limits,
+        total_bytes_used,
     )
     .map_err(|error| FailedImage {
-        source_url: source_url.clone(),
+        source_url: source_url.to_owned(),
         error,
     })?;
 
     if write_sidecar {
         write_image_sidecar(&downloaded).map_err(|error| FailedImage {
-            source_url: source_url.clone(),
+            source_url: source_url.to_owned(),
             error,
         })?;
     }
 
     Ok(downloaded)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_single_image(
+    client: Arc<HttpClient>,
+    source_url: String,
+    fallback_urls: Vec<String>,
+    page_url: Arc<Option<String>>,
+    out_dir: Arc<PathBuf>,
+    limits: Arc<DownloadLimits>,
+    total_bytes_used: Arc<AtomicUsize>,
+    write_sidecar: bool,
+) -> Result<DownloadedImage, FailedImage> {
+    let primary_err = match try_fetch_url(
+        &client,
+        &source_url,
+        page_url.as_deref(),
+        &out_dir,
+        &limits,
+        &total_bytes_used,
+        write_sidecar,
+    )
+    .await
+    {
+        Ok(img) => return Ok(img),
+        Err(err) => err,
+    };
+
+    // Never bypass hard policy/budget errors with fallbacks.
+    if matches!(
+        primary_err.error,
+        ImageDownloadError::TotalSizeLimitExceeded { .. }
+            | ImageDownloadError::SvgScriptRejected
+            | ImageDownloadError::PathConflict { .. }
+    ) {
+        return Err(primary_err);
+    }
+
+    for fb_url in &fallback_urls {
+        if let Ok(img) = try_fetch_url(
+            &client,
+            fb_url,
+            page_url.as_deref(),
+            &out_dir,
+            &limits,
+            &total_bytes_used,
+            write_sidecar,
+        )
+        .await
+        {
+            return Ok(img);
+        }
+    }
+
+    Err(primary_err)
 }
 
 /// Entry point for `rscr images <URL>`.
@@ -1844,10 +2556,17 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
         )
     })?);
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| typed_error("transport", e.to_string(), "Check async runtime"))?;
+    let rt = if limits.max_concurrency > 1 && should_download {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(limits.max_concurrency.clamp(2, 4))
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }
+    .map_err(|e| typed_error("transport", e.to_string(), "Check async runtime"))?;
 
     let output = rt.block_on(async {
         let req = HttpRequest::new("GET", &args.url)
@@ -1873,11 +2592,8 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
         }
 
         // Case 1: Target URL itself returned a verified image directly.
-        if detect_image_format(&resp.body).is_ok() {
+        if let Ok(detected) = detect_image_format(&resp.body) {
             if !should_download {
-                let detected = detect_image_format(&resp.body).map_err(|e| {
-                    typed_error(e.kind(), e.to_string(), "Target response is not a valid image")
-                })?;
                 return Ok(json!({
                     "schema_version": 1,
                     "url": resp.final_url,
@@ -1896,6 +2612,7 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
                             width_hint: detected.width,
                             density_hint: None,
                             alt: None,
+                            fallback_urls: Vec::new(),
                         }.to_json()
                     ]
                 }));
@@ -1974,9 +2691,16 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
             }));
         }
 
+        if !out_dir.is_dir() {
+            fs::create_dir_all(&out_dir)
+                .map_err(|e| typed_error("io_error", e.to_string(), "Check output directory"))?;
+        }
+
         let selected: Vec<ImageCandidate> = candidates.into_iter().take(limits.max_images).collect();
         let semaphore = Arc::new(Semaphore::new(limits.max_concurrency));
         let total_bytes = Arc::new(AtomicUsize::new(0));
+        let shared_out_dir = Arc::new(out_dir.clone());
+        let shared_page_url = Arc::new(Some(resp.final_url.clone()));
         let mut handles = Vec::with_capacity(selected.len());
 
         for cand in selected {
@@ -1984,8 +2708,8 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
             let client = Arc::clone(&client);
             let limits = Arc::clone(&limits);
             let total_bytes = Arc::clone(&total_bytes);
-            let out_dir = out_dir.clone();
-            let page_url = Some(resp.final_url.clone());
+            let out_dir = Arc::clone(&shared_out_dir);
+            let page_url = Arc::clone(&shared_page_url);
             let write_sidecar = args.sidecar;
 
             handles.push(tokio::spawn(async move {
@@ -1993,6 +2717,7 @@ pub fn run(args: ImagesArgs) -> Result<(), String> {
                 fetch_single_image(
                     client,
                     cand.url,
+                    cand.fallback_urls,
                     page_url,
                     out_dir,
                     limits,
@@ -2670,5 +3395,164 @@ mod tests {
 
         let _ = fs::remove_dir_all(&out_dir);
         let _ = fs::remove_dir_all(&ledger_dir);
+    }
+
+    #[test]
+    fn srcset_retains_fallback_urls_and_downloads_fallback_when_primary_fails() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let html_extract = r#"
+            <html><body>
+              <img srcset="https://cdn.example.com/img-400.png 400w,
+                           https://cdn.example.com/img-1600.png 1600w,
+                           https://cdn.example.com/img-800.png 800w"
+                   alt="Hero">
+            </body></html>
+        "#;
+        let cands =
+            extract_image_candidates_from_html(html_extract, "https://example.com/post").unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].url, "https://cdn.example.com/img-1600.png");
+        assert_eq!(
+            cands[0].fallback_urls,
+            vec![
+                "https://cdn.example.com/img-800.png".to_owned(),
+                "https://cdn.example.com/img-400.png".to_owned(),
+            ]
+        );
+
+        // End-to-end mock HTTP: primary 1600w URL returns 404, 800w fallback succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let fallback_png = make_png(800, 600);
+        let fallback_png_srv = fallback_png.clone();
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
+                    "/page" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<html><body><img srcset=\"/hi.png 1600w, /med.png 800w\"></body></html>"
+                            .to_vec(),
+                    ),
+                    "/hi.png" => ("404 Not Found", "text/plain", b"missing".to_vec()),
+                    "/med.png" => ("200 OK", "image/png", fallback_png_srv.clone()),
+                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let out_dir = unique_temp_dir("srcset_fallback_e2e");
+        let args = ImagesArgs {
+            url: format!("http://{addr}/page"),
+            download: true,
+            out: Some(out_dir.clone()),
+            sidecar: false,
+            record_ledger: false,
+            ledger_store: None,
+            max_images: 5,
+            max_bytes: DEFAULT_MAX_BYTES_PER_FILE,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_dimension: DEFAULT_MAX_DIMENSION,
+            min_dimension: DEFAULT_MIN_DIMENSION,
+            concurrency: 2,
+            reject_svg_scripts: false,
+            timeout: 10,
+            direct: true,
+            proxy: None,
+            ca_bundle: None,
+        };
+
+        run(args).expect("fallback download succeeds");
+        let _ = server.join();
+
+        let manifest_raw = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest["summary"]["downloaded"], 1);
+        assert_eq!(manifest["summary"]["failed"], 0);
+        assert_eq!(
+            manifest["images"][0]["source_url"],
+            format!("http://{addr}/med.png")
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn single_pass_handles_late_base_tag_and_fast_path_urls() {
+        let html = r#"
+            <html>
+              <head>
+                <meta property="OG:IMAGE" content="og/card.png">
+                <base href="https://assets.example.com/v2/">
+              </head>
+              <body>
+                <img src="/root/logo.png" alt="Logo">
+                <img src="gallery/pic.jpg" alt="Pic">
+                <img src="../up/other.jpg" alt="Up">
+                <img src="DATA:image/png;base64,AAAA">
+              </body>
+            </html>
+        "#;
+        let cands = extract_image_candidates_from_html(html, "https://example.com/blog/index.html")
+            .unwrap();
+        let urls: Vec<&str> = cands.iter().map(|c| c.url.as_str()).collect();
+        assert!(urls.contains(&"https://assets.example.com/v2/og/card.png"));
+        assert!(urls.contains(&"https://assets.example.com/root/logo.png"));
+        assert!(urls.contains(&"https://assets.example.com/v2/gallery/pic.jpg"));
+        assert!(urls.contains(&"https://assets.example.com/up/other.jpg"));
+        assert_eq!(urls.len(), 4);
+    }
+
+    #[test]
+    fn svg_single_pass_scanner_edge_cases_and_atomic_length_mismatch_conflict() {
+        assert!(svg_contains_script("<svg><SCRIPT>alert(1)</SCRIPT></svg>"));
+        assert!(svg_contains_script(
+            "<svg><FoReIgNoBjEcT></FoReIgNoBjEcT></svg>"
+        ));
+        assert!(svg_contains_script(
+            "<svg><a href=\"JaVaScRiPt:alert(1)\"/></svg>"
+        ));
+        assert!(svg_contains_script("<svg/OnLoad = \"alert(1)\"/>"));
+        assert!(!svg_contains_script(
+            "<svg width=\"100\" height=\"50\"><g class=\"icon-layer\"><rect fill=\"orange\" stroke-linejoin=\"round\"/></g></svg>"
+        ));
+
+        let dir = unique_temp_dir("atomic_len_conflict");
+        let target = dir.join("conflict.png");
+        let a = make_png(32, 32);
+        let mut b = make_png(64, 64);
+        b.extend_from_slice(&[0u8; 128]);
+        let sha_a = sha256_hex(&a);
+        let sha_b = sha256_hex(&b);
+
+        assert!(!atomic_write_no_overwrite(&target, &a, &sha_a).unwrap());
+        assert!(atomic_write_no_overwrite(&target, &a, &sha_a).unwrap());
+        let err = atomic_write_no_overwrite(&target, &b, &sha_b).unwrap_err();
+        assert!(matches!(err, ImageDownloadError::PathConflict { .. }));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
