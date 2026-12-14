@@ -237,6 +237,16 @@ pub fn rewrite_alternate_url(
     };
     let path_only = parsed.path();
     let path_trimmed = path_only.trim_end_matches('/');
+    if template.contains("{path_trimmed}.json") || template.contains("{path_trimmed}.rss") {
+        let lower_path = path_trimmed.to_ascii_lowercase();
+        if lower_path.is_empty()
+            || lower_path.ends_with(".json")
+            || lower_path.ends_with(".rss")
+            || lower_path.ends_with(".xml")
+        {
+            return None;
+        }
+    }
     let path_with_query = match parsed.query() {
         Some(q) if !q.is_empty() => format!("{path_only}?{q}"),
         _ => path_only.to_owned(),
@@ -724,7 +734,25 @@ mod tests {
             None,
         )
         .expect("reddit json rewrite");
-        assert_eq!(json_url, "https://www.reddit.com/r/rust.json?t=week");
+        assert_eq!(json_url, "https://old.reddit.com/r/rust.json");
+
+        let json_trailing = rewrite_alternate_url(
+            &pb.spec.alternates[0],
+            "https://www.reddit.com/r/rust/",
+            None,
+        )
+        .expect("reddit json rewrite handles trailing slash");
+        assert_eq!(json_trailing, "https://old.reddit.com/r/rust.json");
+
+        // Already a JSON endpoint should not double-suffix.
+        assert_eq!(
+            rewrite_alternate_url(
+                &pb.spec.alternates[0],
+                "https://www.reddit.com/r/rust.json",
+                None
+            ),
+            None
+        );
 
         let rss_url = rewrite_alternate_url(
             &pb.spec.alternates[1],

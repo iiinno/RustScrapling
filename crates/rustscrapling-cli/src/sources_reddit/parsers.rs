@@ -828,3 +828,207 @@ pub(super) fn url_matches_reddit(url: &str, subreddit: Option<&str>) -> bool {
     }
     true
 }
+
+// ---------------------------------------------------------------------------
+// Reddit Official / old.reddit.com JSON Parser (Listing + Post/Comment Tree)
+// ---------------------------------------------------------------------------
+
+fn parse_reddit_json_post_data(data: &Value) -> Option<RawPost> {
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let id = data.get("id").and_then(Value::as_str).map(str::to_owned);
+    let subreddit = data
+        .get("subreddit")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            data.get("subreddit_name_prefixed")
+                .and_then(Value::as_str)
+                .map(|s| s.trim_start_matches("r/").to_owned())
+        });
+    let permalink = data
+        .get("permalink")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| match (subreddit.as_deref(), id.as_deref()) {
+            (Some(sub), Some(pid)) => Some(format!("/r/{sub}/comments/{pid}/")),
+            _ => None,
+        });
+    let url = data
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            permalink
+                .as_ref()
+                .map(|p| format!("https://www.reddit.com{p}"))
+        })
+        .unwrap_or_default();
+    if title.is_empty() && url.is_empty() {
+        return None;
+    }
+    let author = data
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let score = data.get("score").and_then(Value::as_i64);
+    let num_comments = data.get("num_comments").and_then(Value::as_u64);
+    let created_utc = data.get("created_utc").and_then(value_to_iso_utc);
+    let body = data
+        .get("selftext")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    Some(RawPost {
+        id,
+        title,
+        author,
+        subreddit,
+        url,
+        permalink,
+        score,
+        num_comments,
+        created_utc,
+        body,
+    })
+}
+
+pub(super) fn parse_reddit_listing_json(raw: &str) -> Result<Vec<RawPost>, ChannelFailure> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|e| {
+        ChannelFailure::new(
+            FailureKind::ParseError,
+            None,
+            format!("invalid Reddit listing JSON: {e}"),
+        )
+    })?;
+
+    let children = parsed
+        .pointer("/data/children")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ChannelFailure::new(
+                FailureKind::ParseError,
+                None,
+                "Reddit listing JSON missing `/data/children` array",
+            )
+        })?;
+
+    let mut posts = Vec::with_capacity(children.len());
+    for child in children {
+        if let Some(kind) = child.get("kind").and_then(Value::as_str) {
+            if kind != "t3" {
+                continue;
+            }
+        }
+        let Some(data) = child.get("data") else {
+            continue;
+        };
+        if let Some(post) = parse_reddit_json_post_data(data) {
+            posts.push(post);
+        }
+    }
+    Ok(posts)
+}
+
+fn collect_reddit_json_comments(
+    children: &[Value],
+    depth: usize,
+    limit: usize,
+    out: &mut Vec<RawComment>,
+) {
+    if depth >= 32 || out.len() >= limit {
+        return;
+    }
+    for child in children {
+        if out.len() >= limit {
+            break;
+        }
+        if child.get("kind").and_then(Value::as_str) != Some("t1") {
+            continue;
+        }
+        let Some(data) = child.get("data") else {
+            continue;
+        };
+        let body = data
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if body.is_empty() {
+            continue;
+        }
+        out.push(RawComment {
+            id: data.get("id").and_then(Value::as_str).map(str::to_owned),
+            parent_id: data
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            author: data
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            score: data.get("score").and_then(Value::as_i64),
+            created_utc: data.get("created_utc").and_then(value_to_iso_utc),
+            depth,
+            body,
+        });
+        if let Some(replies) = data
+            .pointer("/replies/data/children")
+            .and_then(Value::as_array)
+        {
+            collect_reddit_json_comments(replies, depth + 1, limit, out);
+        }
+    }
+}
+
+pub(super) fn parse_reddit_post_json(
+    raw: &str,
+    target: &PostTarget,
+    limit: usize,
+) -> Result<(Option<RawPost>, Vec<RawComment>), ChannelFailure> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|e| {
+        ChannelFailure::new(
+            FailureKind::ParseError,
+            None,
+            format!("invalid Reddit post JSON: {e}"),
+        )
+    })?;
+
+    let arr = parsed.as_array().ok_or_else(|| {
+        ChannelFailure::new(
+            FailureKind::ParseError,
+            None,
+            "Reddit post JSON expected top-level 2-element array",
+        )
+    })?;
+
+    let mut post = arr
+        .first()
+        .and_then(|v| v.pointer("/data/children/0/data"))
+        .and_then(parse_reddit_json_post_data);
+
+    if let Some(p) = post.as_mut() {
+        if p.id.is_none() {
+            p.id = Some(target.post_id.clone());
+        }
+        if p.subreddit.is_none() {
+            p.subreddit = target.subreddit.clone();
+        }
+    }
+
+    let mut comments = Vec::new();
+    if let Some(children) = arr
+        .get(1)
+        .and_then(|v| v.pointer("/data/children"))
+        .and_then(Value::as_array)
+    {
+        collect_reddit_json_comments(children, 0, limit, &mut comments);
+    }
+
+    Ok((post, comments))
+}

@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use rustscrapling_http::{ErrorKind, HttpClient, HttpOptions, HttpRequest, HttpResponse};
@@ -78,6 +79,11 @@ pub fn classify_bot_wall(
         }
     }
 
+    let trimmed = body.trim_start();
+    if status == 200 && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+
     let lower = body.to_ascii_lowercase();
     let looks_like_feed_or_listing = lower.contains("<feed")
         || lower.contains("<rss")
@@ -124,10 +130,68 @@ pub fn classify_bot_wall(
     None
 }
 
+pub(super) fn leg_budget(
+    deadline: tokio::time::Instant,
+    cap: Option<Duration>,
+) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(match cap {
+        Some(c) => remaining.min(c),
+        None => remaining,
+    })
+}
+
+pub(super) async fn run_with_budget<T, F>(
+    deadline: tokio::time::Instant,
+    cap: Option<Duration>,
+    fut: F,
+) -> Result<T, ChannelFailure>
+where
+    F: Future<Output = Result<T, ChannelFailure>>,
+{
+    let Some(budget) = leg_budget(deadline, cap) else {
+        return Err(ChannelFailure::new(
+            FailureKind::Skipped,
+            None,
+            "ladder deadline budget exhausted",
+        ));
+    };
+    match tokio::time::timeout(budget, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(ChannelFailure::new(
+            FailureKind::Transport,
+            None,
+            format!("leg timed out after {}ms budget", budget.as_millis()),
+        )),
+    }
+}
+
 pub(super) async fn fetch_checked(
     client: &HttpClient,
     url_str: &str,
     accept: &str,
+    max_redirects: usize,
+    max_body_bytes: usize,
+) -> Result<(HttpResponse, String), ChannelFailure> {
+    fetch_checked_with_ua(
+        client,
+        url_str,
+        accept,
+        DEFAULT_USER_AGENT,
+        max_redirects,
+        max_body_bytes,
+    )
+    .await
+}
+
+pub(super) async fn fetch_checked_with_ua(
+    client: &HttpClient,
+    url_str: &str,
+    accept: &str,
+    user_agent: &str,
     max_redirects: usize,
     max_body_bytes: usize,
 ) -> Result<(HttpResponse, String), ChannelFailure> {
@@ -142,7 +206,7 @@ pub(super) async fn fetch_checked(
     let mut current_url = initial_url.clone();
     for hop in 0..=max_redirects {
         let req = HttpRequest::get(current_url.as_str())
-            .header("User-Agent", DEFAULT_USER_AGENT)
+            .header("User-Agent", user_agent)
             .header("Accept", accept)
             .header("Accept-Language", "en-US,en;q=0.9");
 
@@ -303,8 +367,11 @@ pub(super) fn parse_instance_list(raw: &str) -> Vec<String> {
     out
 }
 
-pub(super) async fn probe_redlib_instances(cfg: &ResolvedConfig) -> Vec<RedlibInstanceHealth> {
-    if cfg.redlib_instances.is_empty() {
+pub(super) async fn probe_redlib_instances(
+    cfg: &ResolvedConfig,
+    max_budget: Duration,
+) -> Vec<RedlibInstanceHealth> {
+    if cfg.redlib_instances.is_empty() || max_budget.is_zero() {
         return Vec::new();
     }
 
@@ -317,8 +384,9 @@ pub(super) async fn probe_redlib_instances(cfg: &ResolvedConfig) -> Vec<RedlibIn
         }
     }
 
+    let effective_timeout = cfg.probe_timeout.min(max_budget);
     let Ok(probe_client) = build_http_client(
-        cfg.probe_timeout,
+        effective_timeout,
         256 * 1024.min(cfg.max_body_bytes),
         cfg.direct,
     ) else {
@@ -374,9 +442,28 @@ pub(super) async fn probe_redlib_instances(cfg: &ResolvedConfig) -> Vec<RedlibIn
     }
 
     let mut results = Vec::with_capacity(cfg.redlib_instances.len());
-    while let Some(joined) = set.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
+    let _ = tokio::time::timeout(max_budget, async {
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+    })
+    .await;
+    set.abort_all();
+    for base in &cfg.redlib_instances {
+        if !results.iter().any(|r| &r.base_url == base) {
+            results.push(RedlibInstanceHealth {
+                base_url: base.clone(),
+                healthy: false,
+                latency_ms: max_budget.as_millis() as u64,
+                status: None,
+                failure_kind: Some(FailureKind::Transport),
+                detail: Some(format!(
+                    "health probe timed out after {}ms budget",
+                    max_budget.as_millis()
+                )),
+            });
         }
     }
 

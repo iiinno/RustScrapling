@@ -312,44 +312,80 @@ pub(super) fn all_channels_failed_error(
     attempts: &[ChannelAttempt],
     elapsed_ms: u64,
 ) -> String {
-    let has_rate_limit = attempts
-        .iter()
-        .any(|a| matches!(a.failure_kind, Some(FailureKind::RateLimited)));
-    let has_bot_wall = attempts
-        .iter()
-        .any(|a| matches!(a.failure_kind, Some(FailureKind::BotWall(_))));
-    let has_transport = attempts
-        .iter()
-        .any(|a| matches!(a.failure_kind, Some(FailureKind::Transport)));
-    let all_empty = attempts
+    let non_skipped: Vec<&ChannelAttempt> = attempts
         .iter()
         .filter(|a| !matches!(a.failure_kind, Some(FailureKind::Skipped)))
-        .all(|a| matches!(a.failure_kind, Some(FailureKind::Empty)));
+        .collect();
+    let has_rate_limit = non_skipped
+        .iter()
+        .any(|a| matches!(a.failure_kind, Some(FailureKind::RateLimited)));
+    let has_bot_wall = non_skipped
+        .iter()
+        .any(|a| matches!(a.failure_kind, Some(FailureKind::BotWall(_))));
+    let has_transport = non_skipped
+        .iter()
+        .any(|a| matches!(a.failure_kind, Some(FailureKind::Transport)));
+    let all_empty = !non_skipped.is_empty()
+        && non_skipped
+            .iter()
+            .all(|a| matches!(a.failure_kind, Some(FailureKind::Empty)));
 
-    let (kind, hint) = if all_empty && !attempts.is_empty() {
+    let direct_blocked_or_429 = non_skipped.iter().any(|a| {
+        a.channel.starts_with("reddit_")
+            && matches!(
+                a.failure_kind,
+                Some(FailureKind::RateLimited)
+                    | Some(FailureKind::BotWall(_))
+                    | Some(FailureKind::HttpStatus(403))
+            )
+    });
+    let fallback_blocked_or_transport = non_skipped.iter().any(|a| {
+        !a.channel.starts_with("reddit_")
+            && matches!(
+                a.failure_kind,
+                Some(FailureKind::BotWall(_))
+                    | Some(FailureKind::Transport)
+                    | Some(FailureKind::HttpStatus(_))
+            )
+    });
+
+    let blocked_action = "Configure --provider-url (RustXNG/SearXNG), verify arctic_shift (RUSTSCRAPLING_ARCTIC_SHIFT_BASE), or use an authenticated browser session";
+
+    let (kind, hint, suggested_action): (&str, &str, Option<&str>) = if all_empty {
         (
             "empty",
             "All channels responded but returned 0 matching results; broaden the query or check subreddit name",
+            None,
+        )
+    } else if direct_blocked_or_429 && fallback_blocked_or_transport {
+        (
+            "blocked",
+            "Direct Reddit endpoints returned 429/403 and all fallback mirrors (Redlib/Arctic Shift/search) failed; configure --provider-url, check arctic_shift availability, or use an authenticated browser",
+            Some(blocked_action),
+        )
+    } else if has_bot_wall {
+        (
+            "blocked",
+            "Mirror channels hit bot walls (Gandalf/Anubis/Cloudflare); configure --provider-url, check arctic_shift, or use an authenticated browser",
+            Some(blocked_action),
         )
     } else if has_rate_limit {
         (
             "rate_limited",
             "Reddit/mirror channels returned HTTP 429; wait before retrying or configure --redlib-instances / --provider-url",
-        )
-    } else if has_bot_wall {
-        (
-            "blocked",
-            "Mirror channels hit bot walls (Gandalf/Anubis/Cloudflare); supply fresh --redlib-instances or --provider-url",
+            None,
         )
     } else if has_transport {
         (
             "transport",
             "All channels were unreachable or timed out; check network connectivity or increase --timeout",
+            None,
         )
     } else {
         (
             "blocked",
             "All Reddit mirror channels failed; inspect `attempts` for per-channel reasons",
+            Some(blocked_action),
         )
     };
 
@@ -374,7 +410,19 @@ pub(super) fn all_channels_failed_error(
     );
 
     let attempts_json: Vec<Value> = attempts.iter().map(ChannelAttempt::to_json).collect();
-    typed_error(kind, &message, hint, Some(Value::Array(attempts_json)))
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("kind".to_owned(), json!(kind));
+    err_obj.insert("message".to_owned(), json!(message));
+    err_obj.insert("hint".to_owned(), json!(hint));
+    if let Some(action) = suggested_action {
+        err_obj.insert("suggested_action".to_owned(), json!(action));
+    }
+    err_obj.insert("attempts".to_owned(), Value::Array(attempts_json));
+    json!({
+        "schema_version": 1,
+        "error": Value::Object(err_obj),
+    })
+    .to_string()
 }
 
 pub(super) fn typed_error(

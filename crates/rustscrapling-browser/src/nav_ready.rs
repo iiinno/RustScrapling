@@ -75,6 +75,22 @@ pub(crate) const STABLE_LOADING_PROBES: u32 = 4;
 /// resetting on genuine content growth).
 pub(crate) const STABLE_TEXT_MIN_TOLERANCE: u64 = 16;
 
+/// Minimum non-whitespace rendered text length required before a live-growing
+/// SPA/Reddit page stuck in `document.readyState === "loading"` can exit early
+/// via monotonic-growth or substantial-loading ceiling checks (#85).
+pub(crate) const GROWING_LOADING_TEXT_MIN: u64 = 1200;
+
+/// Consecutive probes with monotonically growing substantial text
+/// (`>= GROWING_LOADING_TEXT_MIN`, growing beyond the 5% stability tolerance)
+/// on the same non-challenge `href` required to exit early while
+/// `document.readyState === "loading"` (#85).
+pub(crate) const GROWING_LOADING_PROBES: u32 = 3;
+
+/// Maximum consecutive probes on the same non-challenge `href` with substantial
+/// text (`>= GROWING_LOADING_TEXT_MIN`) while stuck in `loading` before exiting
+/// early regardless of DOM churn (~6 s at 500 ms probe interval) (#85).
+pub(crate) const SUBSTANTIAL_LOADING_CEILING_PROBES: u32 = 12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingNavTiming {
     pub probe_grace: Duration,
@@ -231,6 +247,10 @@ pub(crate) struct NavReadinessTracker {
     stable_loading_href: Option<String>,
     stable_loading_anchor_len: u64,
     stable_loading_streak: u32,
+    growing_loading_href: Option<String>,
+    growing_loading_last_len: u64,
+    growing_loading_streak: u32,
+    substantial_loading_streak: u32,
 }
 
 impl NavReadinessTracker {
@@ -243,6 +263,10 @@ impl NavReadinessTracker {
         self.stable_loading_href = None;
         self.stable_loading_anchor_len = 0;
         self.stable_loading_streak = 0;
+        self.growing_loading_href = None;
+        self.growing_loading_last_len = 0;
+        self.growing_loading_streak = 0;
+        self.substantial_loading_streak = 0;
     }
 
     fn is_within_stability_tolerance(anchor: u64, current: u64) -> bool {
@@ -264,7 +288,47 @@ impl NavReadinessTracker {
             self.stable_loading_anchor_len = text_len;
             self.stable_loading_streak = 1;
         }
-        self.stable_loading_streak >= required_probes
+        if self.stable_loading_streak >= required_probes {
+            return true;
+        }
+
+        // Monotonic-growth & substantial-loading ceiling (#85): live-growing
+        // SPA/Reddit pages keep appending DOM nodes past the 5% stability
+        // tolerance while staying in `readyState === "loading"`. Once rendered
+        // text reaches GROWING_LOADING_TEXT_MIN on a non-challenge href, exit
+        // early after GROWING_LOADING_PROBES monotonic growths or after the
+        // substantial-loading ceiling (~6 s).
+        if text_len >= GROWING_LOADING_TEXT_MIN {
+            if self.growing_loading_href.as_deref() == Some(href) {
+                self.substantial_loading_streak = self.substantial_loading_streak.saturating_add(1);
+                if text_len > self.growing_loading_last_len
+                    && !Self::is_within_stability_tolerance(self.growing_loading_last_len, text_len)
+                {
+                    self.growing_loading_streak = self.growing_loading_streak.saturating_add(1);
+                    self.growing_loading_last_len = text_len;
+                } else if text_len < self.growing_loading_last_len {
+                    self.growing_loading_last_len = text_len;
+                    self.growing_loading_streak = 1;
+                }
+            } else {
+                self.growing_loading_href = Some(href.to_owned());
+                self.growing_loading_last_len = text_len;
+                self.growing_loading_streak = 1;
+                self.substantial_loading_streak = 1;
+            }
+            if self.growing_loading_streak >= GROWING_LOADING_PROBES
+                || self.substantial_loading_streak >= SUBSTANTIAL_LOADING_CEILING_PROBES
+            {
+                return true;
+            }
+        } else {
+            self.growing_loading_href = None;
+            self.growing_loading_last_len = 0;
+            self.growing_loading_streak = 0;
+            self.substantial_loading_streak = 0;
+        }
+
+        false
     }
 
     /// Observe a probe while `Page.navigate` is still pending. Returns `true`
@@ -1416,5 +1480,67 @@ mod tests {
             .expect("navigation with allow_early_ready=false must await Page.navigate ack");
         assert!(matches!(outcome, PendingNavOutcome::Acknowledged(_)));
         assert_eq!(count.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn monotonic_growth_loading_exits_early_on_growing_spa_dom() {
+        let mut tracker = NavReadinessTracker::default();
+        let make = |href: &str, text_len: u64| NavProbe {
+            href: href.into(),
+            ready_state: "loading".into(),
+            title: "r/rust".into(),
+            text_len,
+        };
+
+        // Live-growing Reddit/SPA DOM: each probe grows >5% so
+        // stable_loading_streak resets every time, but monotonic growth >= 1200
+        // triggers early readiness on probe 3.
+        assert!(!tracker.observe_pending(
+            &make("https://www.reddit.com/r/rust/", 1200),
+            "https://www.reddit.com/r/rust/",
+            None,
+            STABLE_LOADING_PROBES,
+        ));
+        assert!(!tracker.observe_pending(
+            &make("https://www.reddit.com/r/rust/", 1450),
+            "https://www.reddit.com/r/rust/",
+            None,
+            STABLE_LOADING_PROBES,
+        ));
+        assert!(tracker.observe_pending(
+            &make("https://www.reddit.com/r/rust/", 1750),
+            "https://www.reddit.com/r/rust/",
+            None,
+            STABLE_LOADING_PROBES,
+        ));
+
+        // Challenge page with growing text must still be rejected.
+        let mut challenge_tracker = NavReadinessTracker::default();
+        for len in [1200, 1500, 1900, 2400] {
+            assert!(!challenge_tracker.observe_pending(
+                &make("https://www.reddit.com/r/rust/?js_challenge=1", len),
+                "https://www.reddit.com/r/rust/",
+                None,
+                STABLE_LOADING_PROBES,
+            ));
+        }
+
+        // Oscillating substantial DOM (neither stable nor strictly growing)
+        // still exits at SUBSTANTIAL_LOADING_CEILING_PROBES.
+        let mut osc_tracker = NavReadinessTracker::default();
+        let mut triggered_at = None;
+        for i in 0..SUBSTANTIAL_LOADING_CEILING_PROBES {
+            let len = if i % 2 == 0 { 1600 } else { 1300 };
+            if osc_tracker.observe_pending(
+                &make("https://www.reddit.com/r/rust/", len),
+                "https://www.reddit.com/r/rust/",
+                None,
+                STABLE_LOADING_PROBES,
+            ) {
+                triggered_at = Some(i + 1);
+                break;
+            }
+        }
+        assert_eq!(triggered_at, Some(SUBSTANTIAL_LOADING_CEILING_PROBES));
     }
 }

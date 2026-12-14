@@ -195,3 +195,183 @@ fn parse_redlib_post_html_returns_none_for_empty_shell() {
     assert!(post.is_none());
     assert!(comments.is_empty());
 }
+
+#[test]
+fn reddit_listing_and_post_json_parsing() {
+    let listing = json!({
+        "kind": "Listing",
+        "data": {
+            "children": [
+                {
+                    "kind": "t3",
+                    "data": {
+                        "id": "j100",
+                        "title": "Rust 1.90 released",
+                        "author": "ferris",
+                        "subreddit": "rust",
+                        "permalink": "/r/rust/comments/j100/rust_190/",
+                        "url": "https://www.reddit.com/r/rust/comments/j100/rust_190/",
+                        "score": 512,
+                        "num_comments": 44,
+                        "created_utc": 1_765_426_200.0,
+                        "selftext": "Release highlights"
+                    }
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let posts = parse_reddit_listing_json(&listing).unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].id.as_deref(), Some("j100"));
+    assert_eq!(posts[0].title, "Rust 1.90 released");
+    assert_eq!(posts[0].score, Some(512));
+    assert_eq!(posts[0].num_comments, Some(44));
+    assert_eq!(
+        posts[0].created_utc.as_deref(),
+        Some("2025-12-11T04:10:00Z")
+    );
+
+    let thread = json!([
+        {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "p42",
+                            "title": "Thread Title",
+                            "author": "op",
+                            "subreddit": "rust",
+                            "score": 88,
+                            "selftext": "Body text",
+                            "created_utc": 1_765_426_200
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t1",
+                        "data": {
+                            "id": "c1",
+                            "parent_id": "t3_p42",
+                            "author": "alice",
+                            "score": 15,
+                            "body": "Top-level comment",
+                            "created_utc": 1_765_426_260,
+                            "replies": {
+                                "kind": "Listing",
+                                "data": {
+                                    "children": [
+                                        {
+                                            "kind": "t1",
+                                            "data": {
+                                                "id": "c2",
+                                                "parent_id": "t1_c1",
+                                                "author": "bob",
+                                                "score": 7,
+                                                "body": "Nested reply",
+                                                "created_utc": 1_765_426_320,
+                                                "replies": ""
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+    ])
+    .to_string();
+
+    let target = PostTarget {
+        subreddit: Some("rust".into()),
+        post_id: "p42".into(),
+    };
+    let (post, comments) = parse_reddit_post_json(&thread, &target, 10).unwrap();
+    assert_eq!(post.unwrap().title, "Thread Title");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0].depth, 0);
+    assert_eq!(comments[0].id.as_deref(), Some("c1"));
+    assert_eq!(comments[1].depth, 1);
+    assert_eq!(comments[1].id.as_deref(), Some("c2"));
+    assert_eq!(comments[1].parent_id.as_deref(), Some("t1_c1"));
+}
+
+#[test]
+fn all_channels_failed_classifies_direct_429_plus_blocked_mirrors_as_blocked() {
+    let attempts = vec![
+        ChannelAttempt::failed(
+            "reddit_rss",
+            Some("https://www.reddit.com".into()),
+            &ChannelFailure::new(FailureKind::RateLimited, Some(429), "HTTP 429"),
+            50,
+        ),
+        ChannelAttempt::failed(
+            "reddit_old_json",
+            Some("https://old.reddit.com".into()),
+            &ChannelFailure::new(FailureKind::RateLimited, Some(429), "HTTP 429"),
+            60,
+        ),
+        ChannelAttempt::failed(
+            "redlib",
+            Some("https://redlib.example".into()),
+            &ChannelFailure::new(
+                FailureKind::BotWall("gandalf".into()),
+                Some(307),
+                "Gandalf PoW",
+            ),
+            80,
+        ),
+        ChannelAttempt::failed(
+            "arctic_shift",
+            Some("https://arctic-shift.example".into()),
+            &ChannelFailure::new(FailureKind::Transport, None, "connection timeout"),
+            200,
+        ),
+    ];
+
+    let raw = all_channels_failed_error("subreddit r/rust", &attempts, 390);
+    let doc: Value = serde_json::from_str(&raw).expect("valid error JSON");
+    assert_eq!(doc["error"]["kind"], "blocked");
+    let action = doc["error"]["suggested_action"]
+        .as_str()
+        .expect("suggested_action present");
+    assert!(action.contains("--provider-url"));
+    assert!(action.contains("arctic_shift"));
+    assert!(action.contains("authenticated browser"));
+    assert_eq!(crate::error_meta::exit_code_for_kind("blocked"), 4);
+}
+
+#[test]
+fn reddit_playbook_json_has_valid_schema_and_prefers_old_reddit_json() {
+    let raw = include_str!("../../../../extensions/limitbreak/playbooks/reddit.playbook.json");
+    let doc: Value = serde_json::from_str(raw).expect("reddit.playbook.json must be valid JSON");
+    assert_eq!(doc["contract_version"], 1);
+    assert_eq!(doc["id"], "reddit");
+    assert_eq!(doc["domain_pattern"], "*.reddit.com");
+
+    let alternates = doc["alternates"]
+        .as_array()
+        .expect("alternates must be an array");
+    assert!(alternates.len() >= 3);
+    assert_eq!(alternates[0]["id"], "reddit_json");
+    assert_eq!(
+        alternates[0]["rewrite"],
+        "https://old.reddit.com{path_trimmed}.json"
+    );
+    assert_eq!(alternates[0]["format"], "json");
+    assert_eq!(alternates[1]["id"], "reddit_rss");
+    assert_eq!(alternates[1]["rewrite"], "{url}.rss");
+    assert_eq!(alternates[2]["id"], "reddit_old");
+    assert_eq!(alternates[2]["rewrite"], "https://old.reddit.com{path}");
+}

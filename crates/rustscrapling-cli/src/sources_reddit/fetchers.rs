@@ -1,9 +1,15 @@
 use rustscrapling_http::HttpClient;
 use url::Url;
 
-use super::http_and_health::fetch_checked;
+use super::http_and_health::{fetch_checked, fetch_checked_with_ua};
 use super::parsers::*;
+use super::render_and_cache::{
+    extract_permalink_from_url, extract_post_id_from_url, extract_subreddit_from_url,
+};
 use super::*;
+use crate::research::{
+    search_builtin_engines, BuiltinEngineSpec, SearchAttemptOutcome, SearchEngineChoice,
+};
 
 // ---------------------------------------------------------------------------
 // Channel Fetchers & Parsers
@@ -117,6 +123,88 @@ pub(super) fn build_redlib_post_url(base: &str, target: &PostTarget) -> String {
     }
 }
 
+pub(super) fn build_subreddit_json_url(
+    base: &str,
+    subreddit: &str,
+    sort: SubredditSort,
+    time: Option<TimeFilter>,
+    limit: usize,
+) -> String {
+    let mut url = format!(
+        "{base}/r/{subreddit}/{}.json?raw_json=1&limit={limit}",
+        sort.as_str()
+    );
+    if sort == SubredditSort::Top {
+        if let Some(t) = time {
+            url.push_str("&t=");
+            url.push_str(t.as_str());
+        }
+    }
+    url
+}
+
+pub(super) fn build_reddit_search_json_url(
+    base: &str,
+    query: &str,
+    subreddit: Option<&str>,
+    sort: SearchSort,
+    time: Option<TimeFilter>,
+    limit: usize,
+) -> String {
+    let mut url = match subreddit {
+        Some(sub) => format!("{base}/r/{sub}/search.json"),
+        None => format!("{base}/search.json"),
+    };
+    if let Ok(mut parsed) = Url::parse(&url) {
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.append_pair("q", query);
+            if subreddit.is_some() {
+                pairs.append_pair("restrict_sr", "1");
+            }
+            pairs.append_pair("sort", sort.as_str());
+            pairs.append_pair("limit", &limit.to_string());
+            pairs.append_pair("raw_json", "1");
+            if let Some(t) = time {
+                pairs.append_pair("t", t.as_str());
+            }
+        }
+        url = parsed.into();
+    }
+    url
+}
+
+pub(super) fn build_comments_json_url(base: &str, target: &PostTarget, limit: usize) -> String {
+    match &target.subreddit {
+        Some(sub) => format!(
+            "{base}/r/{sub}/comments/{}.json?raw_json=1&limit={limit}",
+            target.post_id
+        ),
+        None => format!(
+            "{base}/comments/{}.json?raw_json=1&limit={limit}",
+            target.post_id
+        ),
+    }
+}
+
+pub(super) fn build_arctic_shift_subreddit_url(
+    base: &str,
+    subreddit: &str,
+    limit: usize,
+) -> String {
+    let mut url = format!("{base}/api/posts/search");
+    if let Ok(mut parsed) = Url::parse(&url) {
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.append_pair("subreddit", subreddit);
+            pairs.append_pair("sort", "desc");
+            pairs.append_pair("limit", &limit.to_string());
+        }
+        url = parsed.into();
+    }
+    url
+}
+
 pub(super) fn build_arctic_shift_posts_url(
     base: &str,
     subreddit: &str,
@@ -135,6 +223,62 @@ pub(super) fn build_arctic_shift_posts_url(
         url = parsed.into();
     }
     url
+}
+
+pub(super) async fn fetch_reddit_json_posts(
+    client: &HttpClient,
+    url: &str,
+    cfg: &ResolvedConfig,
+    limit: usize,
+) -> Result<(u16, Vec<RawPost>), ChannelFailure> {
+    let (resp, text) = fetch_checked_with_ua(
+        client,
+        url,
+        "application/json,*/*;q=0.8",
+        REDDIT_JSON_USER_AGENT,
+        cfg.max_redirects,
+        cfg.max_body_bytes,
+    )
+    .await?;
+
+    let mut posts = parse_reddit_listing_json(&text)?;
+    posts.truncate(limit);
+    if posts.is_empty() {
+        return Err(ChannelFailure::new(
+            FailureKind::Empty,
+            Some(resp.status),
+            "Reddit JSON listing returned 0 posts",
+        ));
+    }
+    Ok((resp.status, posts))
+}
+
+pub(super) async fn fetch_reddit_comments_json(
+    client: &HttpClient,
+    url: &str,
+    target: &PostTarget,
+    cfg: &ResolvedConfig,
+    limit: usize,
+) -> Result<(u16, Option<RawPost>, Vec<RawComment>), ChannelFailure> {
+    let (resp, text) = fetch_checked_with_ua(
+        client,
+        url,
+        "application/json,*/*;q=0.8",
+        REDDIT_JSON_USER_AGENT,
+        cfg.max_redirects,
+        cfg.max_body_bytes,
+    )
+    .await?;
+
+    let (post, comments) = parse_reddit_post_json(&text, target, limit)?;
+    if post.is_none() && comments.is_empty() {
+        return Err(ChannelFailure::new(
+            FailureKind::Empty,
+            Some(resp.status),
+            "Reddit JSON post returned 0 post/comment entries",
+        ));
+    }
+    Ok((resp.status, post, comments))
 }
 
 pub(super) async fn fetch_reddit_rss_posts(
@@ -292,32 +436,34 @@ pub(super) async fn fetch_arctic_shift_post_and_comments(
         comments_url = parsed.into();
     }
 
-    let (resp, text) = fetch_checked(
+    let post_url = format!(
+        "{}/api/posts/ids?ids={}",
+        cfg.arctic_shift_base, target.post_id
+    );
+
+    let comments_fut = fetch_checked(
         client,
         &comments_url,
         "application/json,*/*;q=0.8",
         cfg.max_redirects,
         cfg.max_body_bytes,
-    )
-    .await?;
-
-    let mut comments = parse_arctic_shift_comments_json(&text)?;
-    comments.truncate(limit);
-
-    // Best-effort post metadata lookup
-    let post_url = format!(
-        "{}/api/posts/ids?ids={}",
-        cfg.arctic_shift_base, target.post_id
     );
-    let post = match fetch_checked(
+    let post_fut = fetch_checked(
         client,
         &post_url,
         "application/json,*/*;q=0.8",
         cfg.max_redirects,
         cfg.max_body_bytes,
-    )
-    .await
-    {
+    );
+
+    let (comments_res, post_res) = tokio::join!(comments_fut, post_fut);
+    let (resp, text) = comments_res?;
+
+    let mut comments = parse_arctic_shift_comments_json(&text)?;
+    comments.truncate(limit);
+
+    // Best-effort post metadata lookup (ran concurrently with comments)
+    let post = match post_res {
         Ok((_r, body)) => parse_arctic_shift_posts_json(&body)
             .ok()
             .and_then(|mut v| v.drain(..).next()),
@@ -364,25 +510,83 @@ pub(super) async fn fetch_site_search_posts(
         return Ok((provider_base.clone(), resp.status, posts));
     }
 
-    let html_url = build_html_search_url(&cfg.site_search_html_url, site_query);
-    let (resp, html) = fetch_checked(
-        client,
-        &html_url,
-        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        cfg.max_redirects,
-        cfg.max_body_bytes,
-    )
-    .await?;
-    let mut posts = parse_html_site_search(&html, subreddit);
-    posts.truncate(limit);
-    if posts.is_empty() {
-        return Err(ChannelFailure::new(
-            FailureKind::Empty,
-            Some(resp.status),
-            "site:reddit.com HTML search returned 0 matching Reddit URLs",
-        ));
+    if let Some(html_override) = &cfg.site_search_html_url_override {
+        let html_url = build_html_search_url(html_override, site_query);
+        let (resp, html) = fetch_checked(
+            client,
+            &html_url,
+            "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            cfg.max_redirects,
+            cfg.max_body_bytes,
+        )
+        .await?;
+        let mut posts = parse_html_site_search(&html, subreddit);
+        posts.truncate(limit);
+        if posts.is_empty() {
+            return Err(ChannelFailure::new(
+                FailureKind::Empty,
+                Some(resp.status),
+                "site:reddit.com HTML search returned 0 matching Reddit URLs",
+            ));
+        }
+        return Ok((html_override.clone(), resp.status, posts));
     }
-    Ok((cfg.site_search_html_url.clone(), resp.status, posts))
+
+    let specs = BuiltinEngineSpec::default_for(SearchEngineChoice::Auto);
+    match search_builtin_engines(client, &specs, site_query, None, limit.max(10)).await {
+        Ok(res) => {
+            let mut posts: Vec<RawPost> = res
+                .hits
+                .into_iter()
+                .filter(|hit| url_matches_reddit(&hit.url, subreddit))
+                .map(|hit| RawPost {
+                    id: extract_post_id_from_url(&hit.url),
+                    title: hit.title,
+                    author: None,
+                    subreddit: extract_subreddit_from_url(&hit.url)
+                        .or_else(|| subreddit.map(str::to_owned)),
+                    permalink: extract_permalink_from_url(&hit.url),
+                    url: hit.url,
+                    score: None,
+                    num_comments: None,
+                    created_utc: None,
+                    body: hit.snippet,
+                })
+                .collect();
+            posts.truncate(limit);
+            if posts.is_empty() {
+                return Err(ChannelFailure::new(
+                    FailureKind::Empty,
+                    Some(200),
+                    format!(
+                        "built-in multi-engine search ({}) returned 0 matching Reddit URLs",
+                        res.engine.as_str()
+                    ),
+                ));
+            }
+            Ok((format!("builtin:{}", res.engine.as_str()), 200, posts))
+        }
+        Err(err) => {
+            let any_blocked = err
+                .attempts
+                .iter()
+                .any(|a| a.outcome == SearchAttemptOutcome::Blocked);
+            let all_empty = !err.attempts.is_empty()
+                && err
+                    .attempts
+                    .iter()
+                    .all(|a| a.outcome == SearchAttemptOutcome::EmptyResults);
+            let status = err.attempts.iter().rev().find_map(|a| a.status);
+            let kind = if any_blocked {
+                FailureKind::BotWall("search_engine".to_owned())
+            } else if all_empty {
+                FailureKind::Empty
+            } else {
+                FailureKind::Transport
+            };
+            Err(ChannelFailure::new(kind, status, err.to_string()))
+        }
+    }
 }
 
 pub(super) fn build_json_search_url(provider_base: &str, query: &str) -> String {
