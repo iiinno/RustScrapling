@@ -30,21 +30,19 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
-use rustscrapling_dom::html5_backend::{parse_html as parse_html5, Html5Options};
-use rustscrapling_dom::{Dom, NodeId};
 use rustscrapling_http::{HttpClient, HttpOptions, HttpRequest, HttpResponse};
-use rustscrapling_select::css::css;
-use rustscrapling_select::Selection;
 use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::policy;
 use crate::sources_common::{
-    classify_status_kind, decode_response_text, decode_xml_entities, env_non_empty,
-    extract_structured_page_post, extract_xml_attr, extract_xml_blocks, extract_xml_tag,
-    is_loopback_host, resolve_base_url, response_header, strip_cdata, typed_error,
+    classify_status_kind, decode_response_text, decode_xml_entities, decode_xml_entities_cow,
+    decode_xml_entity_char, env_non_empty, extract_structured_page_post, extract_xml_attr_raw,
+    extract_xml_blocks_limit, extract_xml_tag, find_ascii_ci, is_loopback_host, resolve_base_url,
+    response_header, sanitize_untrusted_in_place, strip_cdata, typed_error,
     validate_redirect_target as common_validate_redirect_target, SourceErrorKind,
 };
+#[allow(unused_imports)]
 pub use crate::sources_common::{
     escape_untrusted_markers, sanitize_and_wrap_untrusted, strip_control_chars,
 };
@@ -445,52 +443,47 @@ struct SocialConfig {
 
 fn sanitize_single_item(item: &mut SocialItem, wrap: bool) -> usize {
     let mut collisions = 0usize;
-    let source = if item.url.is_empty() {
-        item.platform.as_str()
-    } else {
-        item.url.as_str()
-    };
-    let (wrapped_text, c1) = sanitize_and_wrap_untrusted(&item.text, source, wrap);
-    item.text = wrapped_text;
-    collisions += c1;
+    if wrap {
+        let source = if item.url.is_empty() {
+            item.platform.as_str()
+        } else {
+            item.url.as_str()
+        };
+        let (wrapped_text, c1) = sanitize_and_wrap_untrusted(&item.text, source, true);
+        item.text = wrapped_text;
+        collisions += c1;
 
-    if let Some(title) = item.title.take() {
-        let (wrapped_title, c2) = sanitize_and_wrap_untrusted(&title, source, wrap);
-        item.title = Some(wrapped_title);
-        collisions += c2;
+        if let Some(title) = item.title.take() {
+            let (wrapped_title, c2) = sanitize_and_wrap_untrusted(&title, source, true);
+            item.title = Some(wrapped_title);
+            collisions += c2;
+        }
+    } else {
+        collisions += sanitize_untrusted_in_place(&mut item.text);
+        if let Some(title) = item.title.as_mut() {
+            collisions += sanitize_untrusted_in_place(title);
+        }
     }
-    if let Some(author) = item.author.take() {
-        let (clean, c3) = escape_untrusted_markers(&strip_control_chars(&author));
-        item.author = Some(clean);
-        collisions += c3;
+    if let Some(author) = item.author.as_mut() {
+        collisions += sanitize_untrusted_in_place(author);
     }
-    if let Some(handle) = item.author_handle.take() {
-        let (clean, c4) = escape_untrusted_markers(&strip_control_chars(&handle));
-        item.author_handle = Some(clean);
-        collisions += c4;
+    if let Some(handle) = item.author_handle.as_mut() {
+        collisions += sanitize_untrusted_in_place(handle);
     }
     for tag in &mut item.tags {
-        let (clean, c5) = escape_untrusted_markers(&strip_control_chars(tag));
-        *tag = clean;
-        collisions += c5;
+        collisions += sanitize_untrusted_in_place(tag);
     }
     for media in &mut item.media {
-        if let Some(alt) = media.alt_text.take() {
-            let (clean, cm) = escape_untrusted_markers(&strip_control_chars(&alt));
-            media.alt_text = Some(clean);
-            collisions += cm;
+        if let Some(alt) = media.alt_text.as_mut() {
+            collisions += sanitize_untrusted_in_place(alt);
         }
     }
     if let Some(card) = item.card.as_mut() {
-        if let Some(t) = card.title.take() {
-            let (clean, ct) = escape_untrusted_markers(&strip_control_chars(&t));
-            card.title = Some(clean);
-            collisions += ct;
+        if let Some(t) = card.title.as_mut() {
+            collisions += sanitize_untrusted_in_place(t);
         }
-        if let Some(d) = card.description.take() {
-            let (clean, cd) = escape_untrusted_markers(&strip_control_chars(&d));
-            card.description = Some(clean);
-            collisions += cd;
+        if let Some(d) = card.description.as_mut() {
+            collisions += sanitize_untrusted_in_place(d);
         }
     }
     if let Some(quote) = item.quote.as_deref_mut() {
@@ -545,10 +538,46 @@ fn build_http_client(timeout: Duration, direct: bool) -> Result<HttpClient, Stri
     })
 }
 
+/// Bounded-memory, L1-cache-resident case-insensitive bot-wall marker scanner.
+/// Lowercases 8 KiB overlapping chunks in-place (avoiding full-body `to_ascii_lowercase()`
+/// allocations and skipping redundant UTF-8 re-validation) and searches all markers in L1 cache.
+fn find_bot_wall_marker(body: &str) -> Option<&'static str> {
+    const CHUNK: usize = 8 * 1024;
+    const OVERLAP: usize = 64; // > max BOT_WALL_MARKERS.len() (35)
+    let bytes = body.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut window = String::with_capacity(bytes.len().min(CHUNK));
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let mut end = (offset + CHUNK).min(bytes.len());
+        while end > offset && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        window.clear();
+        window.push_str(&body[offset..end]);
+        window.make_ascii_lowercase();
+        for &marker in BOT_WALL_MARKERS {
+            if window.contains(marker) {
+                return Some(marker);
+            }
+        }
+        if end == bytes.len() {
+            break;
+        }
+        let mut next_offset = end.saturating_sub(OVERLAP);
+        while next_offset < end && !body.is_char_boundary(next_offset) {
+            next_offset += 1;
+        }
+        offset = next_offset;
+    }
+    None
+}
+
 fn classify_response_error(resp: &HttpResponse, body: &str) -> Option<String> {
-    let lower = body.to_ascii_lowercase();
     for (k, v) in &resp.headers {
-        if k.eq_ignore_ascii_case("cf-mitigated") && v.to_ascii_lowercase().contains("challenge") {
+        if k.eq_ignore_ascii_case("cf-mitigated") && find_ascii_ci(v, "challenge").is_some() {
             return Some(typed_error(
                 "blocked",
                 format!("Bot-wall challenge detected (HTTP {})", resp.status),
@@ -556,18 +585,16 @@ fn classify_response_error(resp: &HttpResponse, body: &str) -> Option<String> {
             ));
         }
     }
-    if resp.status != 200 || lower.contains("<html") {
-        for marker in BOT_WALL_MARKERS {
-            if lower.contains(marker) {
-                return Some(typed_error(
-                    "blocked",
-                    format!(
-                        "Bot-wall detected (marker '{marker}', HTTP {})",
-                        resp.status
-                    ),
-                    "Try an alternate instance/mirror or retry later",
-                ));
-            }
+    if resp.status != 200 || find_ascii_ci(body, "<html").is_some() {
+        if let Some(marker) = find_bot_wall_marker(body) {
+            return Some(typed_error(
+                "blocked",
+                format!(
+                    "Bot-wall detected (marker '{marker}', HTTP {})",
+                    resp.status
+                ),
+                "Try an alternate instance/mirror or retry later",
+            ));
         }
     }
     if (200..=299).contains(&resp.status) {
@@ -672,89 +699,182 @@ async fn fetch_checked(
 // Text / HTML / XML Helpers
 // ---------------------------------------------------------------------------
 
+/// Find the closing `>` of an HTML/XML tag starting after `<`, respecting quoted attributes.
+#[inline]
+fn find_tag_close(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Single-pass HTML fragment text extractor (optionally collecting http/https `<a href>` links).
+fn html_fragment_to_text_impl(html: &str, mut collect_links: Option<&mut Vec<String>>) -> String {
+    if collect_links.is_none() && !html.contains('<') && !html.contains('&') {
+        return collapse_blank_lines(html.trim());
+    }
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut raw = String::with_capacity(len);
+    let mut pos = 0usize;
+
+    while pos < len {
+        let mut next = pos;
+        while next < len && bytes[next] != b'<' && bytes[next] != b'&' {
+            next += 1;
+        }
+        if next > pos {
+            raw.push_str(&html[pos..next]);
+        }
+        if next >= len {
+            break;
+        }
+        if bytes[next] == b'&' {
+            let after = &html[next + 1..];
+            let bound = after.len().min(12);
+            if let Some(semi) = after.as_bytes()[..bound].iter().position(|&b| b == b';') {
+                if let Some(ch) = decode_xml_entity_char(&after[..semi]) {
+                    raw.push(ch);
+                    pos = next + 1 + semi + 1;
+                    continue;
+                }
+            }
+            raw.push('&');
+            pos = next + 1;
+            continue;
+        }
+        let rest = &html[next..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            if let Some(end_rel) = after_comment.find("-->") {
+                pos = next + 4 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let Some(gt) = find_tag_close(html, next + 1) else {
+            raw.push_str(&html[next..]);
+            break;
+        };
+        let inside = &html[next + 1..gt];
+        let trimmed = inside.trim_start();
+        let is_close = trimmed.starts_with('/');
+        let name_part = if is_close {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        let name_end = name_part
+            .as_bytes()
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+            .unwrap_or(name_part.len());
+        let tag_name = &name_part[..name_end];
+
+        if !is_close {
+            if tag_name.eq_ignore_ascii_case("br") {
+                raw.push('\n');
+            } else if tag_name.eq_ignore_ascii_case("a") {
+                if let Some(links) = collect_links.as_deref_mut() {
+                    if let Some(href_raw) = extract_xml_attr_raw(&name_part[name_end..], "href") {
+                        let href = decode_xml_entities_cow(href_raw);
+                        if (href.starts_with("http://") || href.starts_with("https://"))
+                            && !links.iter().any(|l| l == href.as_ref())
+                        {
+                            links.push(href.into_owned());
+                        }
+                    }
+                }
+            } else if !inside.trim_end().ends_with('/') {
+                if tag_name.eq_ignore_ascii_case("script") {
+                    if let Some(end_rel) = find_ascii_ci(&html[gt + 1..], "</script>") {
+                        pos = gt + 1 + end_rel + "</script>".len();
+                        continue;
+                    }
+                } else if tag_name.eq_ignore_ascii_case("style") {
+                    if let Some(end_rel) = find_ascii_ci(&html[gt + 1..], "</style>") {
+                        pos = gt + 1 + end_rel + "</style>".len();
+                        continue;
+                    }
+                }
+            }
+        } else if tag_name.eq_ignore_ascii_case("p") {
+            raw.push_str("\n\n");
+        } else if tag_name.eq_ignore_ascii_case("li") || tag_name.eq_ignore_ascii_case("div") {
+            raw.push('\n');
+        }
+        pos = gt + 1;
+    }
+
+    collapse_blank_lines(raw.trim())
+}
+
 /// Convert short HTML fragments (Mastodon status content, RSS descriptions, Telegram messages)
 /// into clean plain text while preserving paragraph/line breaks.
 pub fn html_fragment_to_text(html: &str) -> String {
-    if !html.contains('<') && !html.contains('&') {
-        return collapse_blank_lines(html.trim());
-    }
-    let normalized = html
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</p>", "\n\n")
-        .replace("</li>", "\n")
-        .replace("</div>", "\n");
-    let Ok(dom) = parse_html5(&normalized, &Html5Options::default()) else {
-        return collapse_blank_lines(decode_xml_entities(&normalized).trim());
-    };
-    let Some(root) = dom.document_element() else {
-        return collapse_blank_lines(decode_xml_entities(&normalized).trim());
-    };
-    let text = dom.text_content(root);
-    collapse_blank_lines(text.trim())
+    html_fragment_to_text_impl(html, None)
 }
 
 fn collapse_blank_lines(input: &str) -> String {
-    let mut lines = Vec::new();
-    let mut prev_blank = false;
+    let mut out = String::with_capacity(input.len());
+    let mut has_any = false;
+    let mut pending_blank = false;
     for line in input.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            if !prev_blank && !lines.is_empty() {
-                lines.push(String::new());
-                prev_blank = true;
+            if has_any {
+                pending_blank = true;
             }
         } else {
-            lines.push(trimmed.to_owned());
-            prev_blank = false;
+            if has_any {
+                out.push('\n');
+                if pending_blank {
+                    out.push('\n');
+                }
+            }
+            out.push_str(trimmed);
+            has_any = true;
+            pending_blank = false;
         }
     }
-    while lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
+    out
 }
 
-fn extract_atom_link(block: &str) -> Option<String> {
-    let mut pos = 0usize;
-    let mut fallback = None;
-    while let Some(rel) = block[pos..].find("<link") {
-        let start = pos + rel;
-        let Some(gt_rel) = block[start..].find('>') else {
-            break;
-        };
-        let tag_str = &block[start..=start + gt_rel];
-        if let Some(href) = extract_xml_attr(tag_str, "href") {
-            let rel_attr = extract_xml_attr(tag_str, "rel");
-            if rel_attr.as_deref().is_none() || rel_attr.as_deref() == Some("alternate") {
-                return Some(href);
-            }
-            if fallback.is_none() {
-                fallback = Some(href);
-            }
-        }
-        pos = start + gt_rel + 1;
-    }
-    fallback
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 /// Validate that a feed response looks like RSS/Atom XML rather than an HTML
 /// soft-404 or error page.
 fn validate_rss_or_atom_xml(xml: &str, platform: &str) -> Result<(), String> {
-    let prefix: String = xml
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .chars()
-        .take(512)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let has_feed_root = prefix.contains("<rss")
-        || prefix.contains("<feed")
-        || prefix.contains("<rdf:rdf")
-        || prefix.contains("<channel>");
-    let is_html = prefix.starts_with("<!doctype html") || prefix.starts_with("<html");
-    if is_html || (!has_feed_root && !prefix.starts_with("<?xml")) {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
+    let end = trimmed
+        .char_indices()
+        .nth(512)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let prefix = &trimmed[..end];
+    let has_feed_root = find_ascii_ci(prefix, "<rss").is_some()
+        || find_ascii_ci(prefix, "<feed").is_some()
+        || find_ascii_ci(prefix, "<rdf:rdf").is_some()
+        || find_ascii_ci(prefix, "<channel>").is_some();
+    let is_html =
+        starts_with_ascii_ci(prefix, "<!doctype html") || starts_with_ascii_ci(prefix, "<html");
+    if is_html || (!has_feed_root && !starts_with_ascii_ci(prefix, "<?xml")) {
         return Err(typed_error(
             SourceErrorKind::ParseError.as_str(),
             format!(
@@ -782,20 +902,171 @@ fn ensure_non_empty(
     Ok(())
 }
 
+#[inline]
+fn decode_xml_raw_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|v| v.strip_suffix("]]>"))
+    {
+        inner.to_owned()
+    } else {
+        decode_xml_entities(trimmed)
+    }
+}
+
+/// Find the closing `</tag>` inside `block` starting at `content_start`, skipping over CDATA.
+#[inline]
+fn find_xml_tag_close_skip_cdata(block: &str, tag: &str, mut pos: usize) -> Option<usize> {
+    let bytes = block.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let tlen = tag_bytes.len();
+    while let Some(rel) = block[pos..].find('<') {
+        let lt = pos + rel;
+        let rem = &bytes[lt..];
+        if rem.starts_with(b"<![CDATA[") {
+            if let Some(cdata_end) = block[lt + 9..].find("]]>") {
+                pos = lt + 9 + cdata_end + 3;
+                continue;
+            }
+            return None;
+        }
+        if rem.len() > 2 + tlen
+            && rem[1] == b'/'
+            && &rem[2..2 + tlen] == tag_bytes
+            && rem[2 + tlen] == b'>'
+        {
+            return Some(lt);
+        }
+        pos = lt + 1;
+    }
+    None
+}
+
 /// Parse RSS 2.0 (`<item>`) or Atom (`<entry>`) feeds into unified `SocialItem` records.
 pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<SocialItem> {
-    let mut items = Vec::new();
-    let rss_blocks = extract_xml_blocks(xml, "item");
+    if limit == 0 {
+        return Vec::new();
+    }
+    let rss_blocks = extract_xml_blocks_limit(xml, "item", limit);
     if !rss_blocks.is_empty() {
-        for (idx, block) in rss_blocks.into_iter().take(limit).enumerate() {
-            let title = extract_xml_tag(block, "title")
-                .map(|s| s.trim().to_owned())
+        let mut items = Vec::with_capacity(rss_blocks.len());
+        for (idx, block) in rss_blocks.into_iter().enumerate() {
+            let mut title: Option<&str> = None;
+            let mut link: Option<&str> = None;
+            let mut guid: Option<&str> = None;
+            let mut note_creator: Option<&str> = None;
+            let mut dc_creator: Option<&str> = None;
+            let mut author_tag: Option<&str> = None;
+            let mut pub_date: Option<&str> = None;
+            let mut dc_date: Option<&str> = None;
+            let mut content_encoded: Option<&str> = None;
+            let mut description: Option<&str> = None;
+            let mut tags = Vec::new();
+
+            let bytes = block.as_bytes();
+            let mut pos = 0usize;
+            while let Some(rel) = block[pos..].find('<') {
+                let lt = pos + rel;
+                let rem = &block[lt..];
+                if let Some(after_cdata) = rem.strip_prefix("<![CDATA[") {
+                    if let Some(end) = after_cdata.find("]]>") {
+                        pos = lt + 9 + end + 3;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(after_comment) = rem.strip_prefix("<!--") {
+                    if let Some(end) = after_comment.find("-->") {
+                        pos = lt + 4 + end + 3;
+                        continue;
+                    }
+                    break;
+                }
+                if bytes.get(lt + 1) == Some(&b'/') {
+                    if let Some(gt) = block[lt + 2..].find('>') {
+                        pos = lt + 2 + gt + 1;
+                        continue;
+                    }
+                    break;
+                }
+                let Some(gt_rel) = block[lt + 1..].find('>') else {
+                    break;
+                };
+                let gt = lt + 1 + gt_rel;
+                let header = &block[lt + 1..gt];
+                let name_end = header
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+                    .unwrap_or(header.len());
+                let tag_name = &header[..name_end];
+                let self_closing = bytes[gt - 1] == b'/';
+                let content_start = gt + 1;
+
+                let is_interesting = matches!(
+                    tag_name,
+                    "title"
+                        | "link"
+                        | "guid"
+                        | "note:creatorName"
+                        | "dc:creator"
+                        | "author"
+                        | "pubDate"
+                        | "dc:date"
+                        | "content:encoded"
+                        | "description"
+                        | "category"
+                );
+                if !is_interesting {
+                    pos = content_start;
+                    continue;
+                }
+                let (raw_val, next_pos) = if self_closing {
+                    ("", content_start)
+                } else if let Some(close_pos) =
+                    find_xml_tag_close_skip_cdata(block, tag_name, content_start)
+                {
+                    (
+                        &block[content_start..close_pos],
+                        close_pos + tag_name.len() + 3,
+                    )
+                } else {
+                    pos = content_start;
+                    continue;
+                };
+                match tag_name {
+                    "title" if title.is_none() => title = Some(raw_val),
+                    "link" if link.is_none() => link = Some(raw_val),
+                    "guid" if guid.is_none() => guid = Some(raw_val),
+                    "note:creatorName" if note_creator.is_none() => note_creator = Some(raw_val),
+                    "dc:creator" if dc_creator.is_none() => dc_creator = Some(raw_val),
+                    "author" if author_tag.is_none() => author_tag = Some(raw_val),
+                    "pubDate" if pub_date.is_none() => pub_date = Some(raw_val),
+                    "dc:date" if dc_date.is_none() => dc_date = Some(raw_val),
+                    "content:encoded" if content_encoded.is_none() => {
+                        content_encoded = Some(raw_val)
+                    }
+                    "description" if description.is_none() => description = Some(raw_val),
+                    "category" if !self_closing => {
+                        let clean = decode_xml_entities(strip_cdata(raw_val)).trim().to_owned();
+                        if !clean.is_empty() && !tags.contains(&clean) {
+                            tags.push(clean);
+                        }
+                    }
+                    _ => {}
+                }
+                pos = next_pos;
+            }
+
+            let title = title
+                .map(|r| decode_xml_raw_value(r).trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let link = extract_xml_tag(block, "link")
-                .map(|s| s.trim().to_owned())
+            let link = link
+                .map(|r| decode_xml_raw_value(r).trim().to_owned())
                 .unwrap_or_default();
-            let guid = extract_xml_tag(block, "guid")
-                .map(|s| s.trim().to_owned())
+            let guid = guid
+                .map(|r| decode_xml_raw_value(r).trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     if !link.is_empty() {
@@ -804,26 +1075,20 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
                         format!("{platform}-{}", idx + 1)
                     }
                 });
-            let author = extract_xml_tag(block, "note:creatorName")
-                .or_else(|| extract_xml_tag(block, "dc:creator"))
-                .or_else(|| extract_xml_tag(block, "author"))
-                .map(|s| s.trim().to_owned())
+            let author = note_creator
+                .or(dc_creator)
+                .or(author_tag)
+                .map(|r| decode_xml_raw_value(r).trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let created_at = extract_xml_tag(block, "pubDate")
-                .or_else(|| extract_xml_tag(block, "dc:date"))
-                .map(|s| s.trim().to_owned())
+            let created_at = pub_date
+                .or(dc_date)
+                .map(|r| decode_xml_raw_value(r).trim().to_owned())
                 .filter(|s| !s.is_empty());
-            let raw_body = extract_xml_tag(block, "content:encoded")
-                .or_else(|| extract_xml_tag(block, "description"))
+            let raw_body = content_encoded
+                .or(description)
+                .map(decode_xml_raw_value)
                 .unwrap_or_default();
             let text = html_fragment_to_text(&raw_body);
-            let mut tags = Vec::new();
-            for cat in extract_xml_blocks(block, "category") {
-                let clean = decode_xml_entities(strip_cdata(cat)).trim().to_owned();
-                if !clean.is_empty() && !tags.contains(&clean) {
-                    tags.push(clean);
-                }
-            }
             items.push(SocialItem {
                 id: guid,
                 platform: platform.to_owned(),
@@ -843,16 +1108,120 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
     }
 
     // Fallback to Atom `<entry>`
-    let atom_blocks = extract_xml_blocks(xml, "entry");
-    for (idx, block) in atom_blocks.into_iter().take(limit).enumerate() {
-        let title = extract_xml_tag(block, "title")
-            .map(|s| s.trim().to_owned())
+    let atom_blocks = extract_xml_blocks_limit(xml, "entry", limit);
+    let mut items = Vec::with_capacity(atom_blocks.len());
+    for (idx, block) in atom_blocks.into_iter().enumerate() {
+        let mut title: Option<&str> = None;
+        let mut atom_link: Option<String> = None;
+        let mut atom_link_fallback: Option<String> = None;
+        let mut url_tag: Option<&str> = None;
+        let mut id_tag: Option<&str> = None;
+        let mut author_raw: Option<&str> = None;
+        let mut published: Option<&str> = None;
+        let mut updated: Option<&str> = None;
+        let mut content: Option<&str> = None;
+        let mut summary: Option<&str> = None;
+
+        let bytes = block.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = block[pos..].find('<') {
+            let lt = pos + rel;
+            let rem = &block[lt..];
+            if let Some(after_cdata) = rem.strip_prefix("<![CDATA[") {
+                if let Some(end) = after_cdata.find("]]>") {
+                    pos = lt + 9 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if let Some(after_comment) = rem.strip_prefix("<!--") {
+                if let Some(end) = after_comment.find("-->") {
+                    pos = lt + 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if bytes.get(lt + 1) == Some(&b'/') {
+                if let Some(gt) = block[lt + 2..].find('>') {
+                    pos = lt + 2 + gt + 1;
+                    continue;
+                }
+                break;
+            }
+            let Some(gt_rel) = block[lt + 1..].find('>') else {
+                break;
+            };
+            let gt = lt + 1 + gt_rel;
+            let header = &block[lt + 1..gt];
+            let name_end = header
+                .as_bytes()
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+                .unwrap_or(header.len());
+            let tag_name = &header[..name_end];
+            let self_closing = bytes[gt - 1] == b'/';
+            let content_start = gt + 1;
+
+            if tag_name == "link" {
+                if atom_link.is_none() {
+                    if let Some(href_raw) = extract_xml_attr_raw(&header[name_end..], "href") {
+                        let rel_raw = extract_xml_attr_raw(&header[name_end..], "rel");
+                        let rel_dec = rel_raw.map(decode_xml_entities_cow);
+                        if rel_dec.as_deref().is_none() || rel_dec.as_deref() == Some("alternate") {
+                            atom_link = Some(decode_xml_entities(href_raw));
+                        } else if atom_link_fallback.is_none() {
+                            atom_link_fallback = Some(decode_xml_entities(href_raw));
+                        }
+                    }
+                }
+                pos = content_start;
+                continue;
+            }
+
+            let is_interesting = matches!(
+                tag_name,
+                "title" | "url" | "id" | "author" | "published" | "updated" | "content" | "summary"
+            );
+            if !is_interesting {
+                pos = content_start;
+                continue;
+            }
+            let (raw_val, next_pos) = if self_closing {
+                ("", content_start)
+            } else if let Some(close_pos) =
+                find_xml_tag_close_skip_cdata(block, tag_name, content_start)
+            {
+                (
+                    &block[content_start..close_pos],
+                    close_pos + tag_name.len() + 3,
+                )
+            } else {
+                pos = content_start;
+                continue;
+            };
+            match tag_name {
+                "title" if title.is_none() => title = Some(raw_val),
+                "url" if url_tag.is_none() => url_tag = Some(raw_val),
+                "id" if id_tag.is_none() => id_tag = Some(raw_val),
+                "author" if author_raw.is_none() => author_raw = Some(raw_val),
+                "published" if published.is_none() => published = Some(raw_val),
+                "updated" if updated.is_none() => updated = Some(raw_val),
+                "content" if content.is_none() => content = Some(raw_val),
+                "summary" if summary.is_none() => summary = Some(raw_val),
+                _ => {}
+            }
+            pos = next_pos;
+        }
+
+        let title = title
+            .map(|r| decode_xml_raw_value(r).trim().to_owned())
             .filter(|s| !s.is_empty());
-        let link = extract_atom_link(block)
-            .or_else(|| extract_xml_tag(block, "url"))
+        let link = atom_link
+            .or(atom_link_fallback)
+            .or_else(|| url_tag.map(decode_xml_raw_value))
             .unwrap_or_default();
-        let id = extract_xml_tag(block, "id")
-            .map(|s| s.trim().to_owned())
+        let id = id_tag
+            .map(|r| decode_xml_raw_value(r).trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 if !link.is_empty() {
@@ -861,16 +1230,17 @@ pub fn parse_rss_or_atom_feed(xml: &str, platform: &str, limit: usize) -> Vec<So
                     format!("{platform}-{}", idx + 1)
                 }
             });
-        let author = extract_xml_tag(block, "author")
-            .and_then(|a| extract_xml_tag(&a, "name").or(Some(a)))
+        let author = author_raw
+            .and_then(|a| extract_xml_tag(a, "name").or_else(|| Some(decode_xml_raw_value(a))))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let created_at = extract_xml_tag(block, "published")
-            .or_else(|| extract_xml_tag(block, "updated"))
-            .map(|s| s.trim().to_owned())
+        let created_at = published
+            .or(updated)
+            .map(|r| decode_xml_raw_value(r).trim().to_owned())
             .filter(|s| !s.is_empty());
-        let raw_body = extract_xml_tag(block, "content")
-            .or_else(|| extract_xml_tag(block, "summary"))
+        let raw_body = content
+            .or(summary)
+            .map(decode_xml_raw_value)
             .unwrap_or_default();
         let text = html_fragment_to_text(&raw_body);
         items.push(SocialItem {
@@ -1151,7 +1521,7 @@ pub fn parse_bluesky_post_view(post: &Value) -> Option<SocialItem> {
         ("quoteCount", "quotes"),
     ] {
         if let Some(v) = post.get(src).and_then(Value::as_u64) {
-            metrics.insert(dst.to_owned(), json!(v));
+            metrics.insert(dst.to_owned(), Value::Number(v.into()));
         }
     }
 
@@ -1415,12 +1785,8 @@ async fn run_bluesky(cfg: &SocialConfig, action: &BlueskyAction) -> Result<Value
 
 pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
     // Unwrap pure boost/reblog wrapper when outer content is empty
-    let raw_outer_content = status
-        .get("content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if raw_outer_content.is_empty() {
+    let raw_html = status.get("content").and_then(Value::as_str).unwrap_or("");
+    if raw_html.trim().is_empty() {
         if let Some(reblog) = status.get("reblog").filter(|v| v.is_object()) {
             return parse_mastodon_status(reblog);
         }
@@ -1437,13 +1803,18 @@ pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
     let acct = account
         .and_then(|a| a.get("acct"))
         .and_then(Value::as_str)
-        .map(|s| format!("@{}", s.trim_start_matches('@')));
+        .map(|s| {
+            let trimmed = s.trim_start_matches('@');
+            let mut out = String::with_capacity(trimmed.len() + 1);
+            out.push('@');
+            out.push_str(trimmed);
+            out
+        });
     let display_name = account
         .and_then(|a| a.get("display_name"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let raw_html = status.get("content").and_then(Value::as_str).unwrap_or("");
     let text = html_fragment_to_text(raw_html);
     let title = status
         .get("spoiler_text")
@@ -1468,18 +1839,23 @@ pub fn parse_mastodon_status(status: &Value) -> Option<SocialItem> {
         ("replies_count", "replies"),
     ] {
         if let Some(v) = status.get(src).and_then(Value::as_u64) {
-            metrics.insert(dst.to_owned(), json!(v));
+            metrics.insert(dst.to_owned(), Value::Number(v.into()));
         }
     }
 
-    let mut tags = Vec::new();
-    if let Some(arr) = status.get("tags").and_then(Value::as_array) {
-        for t in arr {
-            if let Some(name) = t.get("name").and_then(Value::as_str) {
-                tags.push(name.to_owned());
+    let tags = status
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut out = Vec::with_capacity(arr.len());
+            for t in arr {
+                if let Some(name) = t.get("name").and_then(Value::as_str) {
+                    out.push(name.to_owned());
+                }
             }
-        }
-    }
+            out
+        })
+        .unwrap_or_default();
 
     let mut links = Vec::new();
     let mut card = None;
@@ -2124,91 +2500,264 @@ pub fn normalize_telegram_channel(raw: &str) -> Result<String, String> {
     Ok(clean.to_owned())
 }
 
-fn first_element_id(dom: &Dom, scope: NodeId, selector: &str) -> Option<NodeId> {
-    let matches = css(dom, scope, selector).ok()?;
-    matches.into_iter().find_map(|sel| match sel {
-        Selection::Element(id) => Some(id),
-        _ => None,
-    })
+#[inline]
+fn has_css_class(class_attr: &str, target: &str) -> bool {
+    class_attr.split_ascii_whitespace().any(|c| c == target)
+}
+
+/// Find the byte index of the matching closing `</tag_name>` starting at `content_start`
+/// (with initial nesting depth 1), returning `(inner_end, after_close_tag)`.
+fn find_matching_html_end(html: &str, tag_name: &str, content_start: usize) -> (usize, usize) {
+    let bytes = html.as_bytes();
+    let tlen = tag_name.len();
+    let mut depth = 1usize;
+    let mut pos = content_start;
+
+    while let Some(rel) = html[pos..].find('<') {
+        let lt = pos + rel;
+        let rest = &html[lt..];
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            if let Some(end_rel) = after_comment.find("-->") {
+                pos = lt + 4 + end_rel + 3;
+                continue;
+            }
+            return (html.len(), html.len());
+        }
+        let Some(gt) = find_tag_close(html, lt + 1) else {
+            return (html.len(), html.len());
+        };
+        let inside = &html[lt + 1..gt];
+        let trimmed = inside.trim_start();
+        let is_close = trimmed.starts_with('/');
+        let name_part = if is_close {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        if name_part.len() >= tlen
+            && name_part.as_bytes()[..tlen].eq_ignore_ascii_case(tag_name.as_bytes())
+            && (name_part.len() == tlen
+                || matches!(
+                    name_part.as_bytes()[tlen],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'/'
+                ))
+        {
+            if is_close {
+                depth -= 1;
+                if depth == 0 {
+                    return (lt, gt + 1);
+                }
+            } else if bytes[gt - 1] != b'/' {
+                depth += 1;
+            }
+        }
+        pos = gt + 1;
+    }
+    (html.len(), html.len())
 }
 
 pub fn parse_telegram_channel_html(html: &str, channel: &str, limit: usize) -> Vec<SocialItem> {
-    let Ok(dom) = parse_html5(html, &Html5Options::default()) else {
+    if limit == 0 || !html.contains("tgme_widget_message") {
         return Vec::new();
-    };
-    let Some(root) = dom.document_element() else {
-        return Vec::new();
-    };
-    let Ok(msg_nodes) = css(&dom, root, ".tgme_widget_message") else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
+    }
 
-    for sel in msg_nodes {
-        let Selection::Element(msg_id) = sel else {
+    // Pass 1: locate all `.tgme_widget_message` element spans without building a DOM.
+    let mut msg_spans: Vec<(&str, &str)> = Vec::new();
+    let bytes = html.as_bytes();
+    let mut scan = 0usize;
+    while let Some(rel) = html[scan..].find("tgme_widget_message") {
+        let hit = scan + rel;
+        let after_hit = hit + "tgme_widget_message".len();
+        let before_ok =
+            hit > 0 && matches!(bytes[hit - 1], b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'\r');
+        let after_ok = after_hit < bytes.len()
+            && matches!(
+                bytes[after_hit],
+                b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'\r'
+            );
+        if !before_ok || !after_ok {
+            scan = after_hit;
+            continue;
+        }
+        let Some(lt) = html[..hit].rfind('<') else {
+            scan = after_hit;
             continue;
         };
-        let data_post = dom.attr(msg_id, "data-post").unwrap_or("").to_owned();
-        let post_url = first_element_id(&dom, msg_id, "a.tgme_widget_message_date[href]")
-            .and_then(|id| dom.attr(id, "href"))
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if !data_post.is_empty() {
-                    format!("https://t.me/{data_post}")
-                } else {
-                    format!("https://t.me/s/{channel}")
-                }
-            });
+        let Some(gt) = find_tag_close(html, lt + 1) else {
+            break;
+        };
+        if gt < hit {
+            scan = after_hit;
+            continue;
+        }
+        let open_inside = &html[lt + 1..gt];
+        let trimmed = open_inside.trim_start();
+        if trimmed.starts_with('/') || trimmed.starts_with('!') {
+            scan = gt + 1;
+            continue;
+        }
+        let name_end = trimmed
+            .as_bytes()
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+            .unwrap_or(trimmed.len());
+        let tag_name = &trimmed[..name_end];
+        let attrs = &trimmed[name_end..];
+        if !extract_xml_attr_raw(attrs, "class")
+            .is_some_and(|c| has_css_class(c, "tgme_widget_message"))
+        {
+            scan = gt + 1;
+            continue;
+        }
+        let content_start = gt + 1;
+        let (inner_end, after_close) = if bytes[gt - 1] == b'/' {
+            (content_start, content_start)
+        } else {
+            find_matching_html_end(html, tag_name, content_start)
+        };
+        msg_spans.push((attrs, &html[content_start..inner_end]));
+        scan = after_close;
+    }
 
-        let author = first_element_id(&dom, msg_id, ".tgme_widget_message_owner_name")
-            .map(|id| dom.text_content(id).trim().to_owned())
-            .filter(|s| !s.is_empty());
+    if msg_spans.is_empty() {
+        return Vec::new();
+    }
 
-        let text = first_element_id(&dom, msg_id, ".tgme_widget_message_text")
-            .map(|id| collapse_blank_lines(&dom.text_content(id)))
+    // Telegram renders oldest->newest in DOM; iterate newest->oldest and stop at `limit`.
+    let author_handle = format!("@{channel}");
+    let mut items = Vec::with_capacity(limit.min(msg_spans.len()));
+
+    for (idx, (msg_attrs, inner)) in msg_spans.iter().enumerate().rev() {
+        if items.len() >= limit {
+            break;
+        }
+        let data_post = extract_xml_attr_raw(msg_attrs, "data-post")
+            .map(decode_xml_entities)
             .unwrap_or_default();
 
+        let mut post_url: Option<String> = None;
+        let mut author: Option<String> = None;
+        let mut text: Option<String> = None;
+        let mut created_at: Option<String> = None;
+        let mut views: Option<String> = None;
+        let mut links: Vec<String> = Vec::new();
+
+        let inner_bytes = inner.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = inner[pos..].find('<') {
+            let lt = pos + rel;
+            let rest = &inner[lt..];
+            if let Some(after_comment) = rest.strip_prefix("<!--") {
+                if let Some(end_rel) = after_comment.find("-->") {
+                    pos = lt + 4 + end_rel + 3;
+                    continue;
+                }
+                break;
+            }
+            let Some(gt) = find_tag_close(inner, lt + 1) else {
+                break;
+            };
+            let inside = &inner[lt + 1..gt];
+            let trimmed = inside.trim_start();
+            if trimmed.starts_with('/') || trimmed.starts_with('!') {
+                pos = gt + 1;
+                continue;
+            }
+            let name_end = trimmed
+                .as_bytes()
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+                .unwrap_or(trimmed.len());
+            let tag_name = &trimmed[..name_end];
+            let attrs = &trimmed[name_end..];
+            let self_closing = inner_bytes[gt - 1] == b'/';
+
+            if created_at.is_none() && tag_name.eq_ignore_ascii_case("time") {
+                if let Some(dt) = extract_xml_attr_raw(attrs, "datetime") {
+                    created_at = Some(decode_xml_entities(dt));
+                }
+                pos = gt + 1;
+                continue;
+            }
+
+            if let Some(class_val) = extract_xml_attr_raw(attrs, "class") {
+                if post_url.is_none()
+                    && tag_name.eq_ignore_ascii_case("a")
+                    && has_css_class(class_val, "tgme_widget_message_date")
+                {
+                    if let Some(href) = extract_xml_attr_raw(attrs, "href") {
+                        post_url = Some(decode_xml_entities(href));
+                    }
+                    pos = gt + 1;
+                    continue;
+                }
+                if author.is_none()
+                    && !self_closing
+                    && has_css_class(class_val, "tgme_widget_message_owner_name")
+                {
+                    let (end_pos, after_close) = find_matching_html_end(inner, tag_name, gt + 1);
+                    let extracted = html_fragment_to_text_impl(&inner[gt + 1..end_pos], None);
+                    if !extracted.is_empty() {
+                        author = Some(extracted);
+                    }
+                    pos = after_close;
+                    continue;
+                }
+                if text.is_none()
+                    && !self_closing
+                    && has_css_class(class_val, "tgme_widget_message_text")
+                {
+                    let (end_pos, after_close) = find_matching_html_end(inner, tag_name, gt + 1);
+                    let extracted =
+                        html_fragment_to_text_impl(&inner[gt + 1..end_pos], Some(&mut links));
+                    text = Some(extracted);
+                    pos = after_close;
+                    continue;
+                }
+                if views.is_none()
+                    && !self_closing
+                    && has_css_class(class_val, "tgme_widget_message_views")
+                {
+                    let (end_pos, after_close) = find_matching_html_end(inner, tag_name, gt + 1);
+                    let extracted = html_fragment_to_text_impl(&inner[gt + 1..end_pos], None);
+                    if !extracted.is_empty() {
+                        views = Some(extracted);
+                    }
+                    pos = after_close;
+                    continue;
+                }
+            }
+            pos = gt + 1;
+        }
+
+        let text = text.unwrap_or_default();
         if text.is_empty() && data_post.is_empty() {
             continue;
         }
 
-        let created_at = first_element_id(&dom, msg_id, "time[datetime]")
-            .and_then(|id| dom.attr(id, "datetime"))
-            .map(str::to_owned);
+        let post_url = post_url.unwrap_or_else(|| {
+            if !data_post.is_empty() {
+                format!("https://t.me/{data_post}")
+            } else {
+                format!("https://t.me/s/{channel}")
+            }
+        });
 
         let mut metrics = BTreeMap::new();
-        if let Some(views) = first_element_id(&dom, msg_id, ".tgme_widget_message_views")
-            .map(|id| dom.text_content(id).trim().to_owned())
-            .filter(|s| !s.is_empty())
-        {
-            metrics.insert("views".to_owned(), json!(views));
-        }
-
-        let mut links = Vec::new();
-        if let Ok(anchors) = css(&dom, msg_id, ".tgme_widget_message_text a[href]") {
-            for a_sel in anchors {
-                if let Selection::Element(a_id) = a_sel {
-                    if let Some(href) = dom.attr(a_id, "href") {
-                        if (href.starts_with("http://") || href.starts_with("https://"))
-                            && !links.iter().any(|l| l == href)
-                        {
-                            links.push(href.to_owned());
-                        }
-                    }
-                }
-            }
+        if let Some(v) = views {
+            metrics.insert("views".to_owned(), Value::String(v));
         }
 
         items.push(SocialItem {
             id: if data_post.is_empty() {
-                format!("{channel}/{}", items.len() + 1)
+                format!("{channel}/{}", idx + 1)
             } else {
                 data_post
             },
             platform: "telegram".to_owned(),
             url: post_url,
             author,
-            author_handle: Some(format!("@{channel}")),
+            author_handle: Some(author_handle.clone()),
             title: None,
             text,
             created_at,
@@ -2219,9 +2768,6 @@ pub fn parse_telegram_channel_html(html: &str, channel: &str, limit: usize) -> V
         });
     }
 
-    // Telegram renders oldest->newest in DOM; keep the newest `limit` messages (newest first).
-    items.reverse();
-    items.truncate(limit);
     items
 }
 
@@ -2347,28 +2893,30 @@ pub fn parse_hatena_jsonlite(
     let bookmarks = val
         .get("bookmarks")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut total_comments = 0usize;
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(limit.min(bookmarks.len()));
+    let eid_prefix = eid.as_deref().unwrap_or("entry");
     for bm in bookmarks {
-        let user = bm
-            .get("user")
-            .and_then(Value::as_str)
-            .unwrap_or("anonymous")
-            .to_owned();
-        let comment = bm
+        let comment_str = bm
             .get("comment")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .trim()
-            .to_owned();
-        if !comment.is_empty() {
+            .trim();
+        if !comment_str.is_empty() {
             total_comments += 1;
         } else if comments_only {
             continue;
         }
+        if items.len() >= limit {
+            continue;
+        }
+        let user_str = bm
+            .get("user")
+            .and_then(Value::as_str)
+            .unwrap_or("anonymous");
         let timestamp = bm
             .get("timestamp")
             .and_then(Value::as_str)
@@ -2377,27 +2925,30 @@ pub fn parse_hatena_jsonlite(
             .get("tags")
             .and_then(Value::as_array)
             .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
+                let mut out = Vec::with_capacity(arr.len());
+                for t in arr {
+                    if let Some(s) = t.as_str() {
+                        out.push(s.to_owned());
+                    }
+                }
+                out
             })
             .unwrap_or_default();
 
         let item_url = if let Some(ref e) = eid {
-            format!("https://b.hatena.ne.jp/entry/{e}/comment/{user}")
+            format!("https://b.hatena.ne.jp/entry/{e}/comment/{user_str}")
         } else {
             entry_url.clone()
         };
 
         items.push(SocialItem {
-            id: format!("{}:{}", eid.as_deref().unwrap_or("entry"), user),
+            id: format!("{eid_prefix}:{user_str}"),
             platform: "hatena".to_owned(),
             url: item_url,
-            author: Some(user.clone()),
-            author_handle: Some(format!("id:{user}")),
+            author: Some(user_str.to_owned()),
+            author_handle: Some(format!("id:{user_str}")),
             title: None,
-            text: comment,
+            text: comment_str.to_owned(),
             created_at: timestamp,
             tags,
             metrics: BTreeMap::new(),
@@ -2405,8 +2956,6 @@ pub fn parse_hatena_jsonlite(
             ..Default::default()
         });
     }
-
-    items.truncate(limit);
     Ok(HatenaEntrySummary {
         entry_title,
         entry_url,
