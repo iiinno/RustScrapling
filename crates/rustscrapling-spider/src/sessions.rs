@@ -16,9 +16,9 @@
 //! * `request.sid` selects the session, an empty `sid` means the default.
 
 use crate::{Fetcher, RequestFetchFuture, SpiderFetchError, SpiderParser, SpiderRequest};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The session id `Spider.configure_sessions` registers by default
 /// (upstream `manager.add("default", FetcherSession())`).
@@ -325,10 +325,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// * both are idempotent and thread-safe: a fetcher is built at most once.
 pub struct SessionSet {
     default_session_id: String,
+    default_index: usize,
     /// Registration order, with the spec a factory builds from.
     registrations: Vec<(String, SessionSpec)>,
+    /// O(1) lookup from session id to index in `registrations`/`slots`/`counts`.
+    index_by_id: HashMap<String, usize>,
     lazy: Vec<String>,
-    built: RwLock<BTreeMap<String, Arc<dyn Fetcher>>>,
+    /// Lock-free per-session warm fetcher slots aligned with `registrations`.
+    slots: Vec<OnceLock<Arc<dyn Fetcher>>>,
+    /// Serializes cold lazy/eager factory initialization per `SessionSet`.
+    init_lock: Mutex<()>,
     factory: Option<Arc<SessionFactory>>,
     started: Mutex<bool>,
     /// Lock-free per-session request counters aligned with `registrations`.
@@ -343,26 +349,36 @@ impl SessionSet {
         default_session_id: impl Into<String>,
     ) -> Result<Self, SessionError> {
         let default_session_id = default_session_id.into();
-        if !sessions.iter().any(|(id, _)| *id == default_session_id) {
+        let Some(default_index) = sessions
+            .iter()
+            .position(|(id, _)| *id == default_session_id)
+        else {
             return Err(SessionError::NotFound {
                 id: default_session_id,
                 available: sessions.into_iter().map(|(id, _)| id).collect(),
             });
-        }
-        let mut built = BTreeMap::new();
+        };
         let mut registrations = Vec::with_capacity(sessions.len());
+        let mut index_by_id = HashMap::with_capacity(sessions.len());
+        let mut slots = Vec::with_capacity(sessions.len());
         let mut counts = Vec::with_capacity(sessions.len());
-        for (id, fetcher) in sessions {
-            built.insert(id.clone(), fetcher);
+        for (idx, (id, fetcher)) in sessions.into_iter().enumerate() {
+            index_by_id.insert(id.clone(), idx);
+            let slot = OnceLock::new();
+            let _ = slot.set(fetcher);
+            slots.push(slot);
             // No factory, so the spec is never used; the kind is only a label.
             registrations.push((id, SessionSpec::static_session()));
             counts.push(AtomicUsize::new(0));
         }
         Ok(Self {
             default_session_id,
+            default_index,
             registrations,
+            index_by_id,
             lazy: Vec::new(),
-            built: RwLock::new(built),
+            slots,
+            init_lock: Mutex::new(()),
             factory: None,
             started: Mutex::new(false),
             counts,
@@ -384,21 +400,32 @@ impl SessionSet {
             .map_err(|error| error.to_string())?
             .to_owned();
         let mut registrations = Vec::with_capacity(manager.len());
+        let mut index_by_id = HashMap::with_capacity(manager.len());
+        let mut slots = Vec::with_capacity(manager.len());
         let mut counts = Vec::with_capacity(manager.len());
         let mut lazy = Vec::new();
-        for (id, spec) in manager.iter() {
+        let mut default_index = 0usize;
+        for (idx, (id, spec)) in manager.iter().enumerate() {
+            if id == default_session_id {
+                default_index = idx;
+            }
             if manager.is_lazy(id) {
                 lazy.push(id.to_owned());
             }
+            index_by_id.insert(id.to_owned(), idx);
             registrations.push((id.to_owned(), *spec));
+            slots.push(OnceLock::new());
             counts.push(AtomicUsize::new(0));
         }
         let factory: Arc<SessionFactory> = Arc::new(factory);
         Ok(Self {
             default_session_id,
+            default_index,
             registrations,
+            index_by_id,
             lazy,
-            built: RwLock::new(BTreeMap::new()),
+            slots,
+            init_lock: Mutex::new(()),
             factory: Some(factory),
             started: Mutex::new(false),
             counts,
@@ -422,14 +449,16 @@ impl SessionSet {
         self.lazy.iter().any(|lazy| lazy == id)
     }
 
-    /// Session ids whose fetcher has been built (started).
+    /// Session ids whose fetcher has been built (started), sorted by id.
     pub fn started_sessions(&self) -> Vec<String> {
-        self.built
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+        let mut started: Vec<String> = self
+            .registrations
+            .iter()
+            .zip(&self.slots)
+            .filter_map(|((id, _), slot)| slot.get().map(|_| id.clone()))
+            .collect();
+        started.sort();
+        started
     }
 
     /// Whether [`SessionSet::start`] ran to completion.
@@ -451,17 +480,11 @@ impl SessionSet {
             started: Vec::new(),
             deferred: self.lazy.clone(),
         };
-        for (id, _) in &self.registrations {
-            // Drop the guard before `build_one` takes it again.
-            let already_built = self
-                .built
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains_key(id);
-            if self.is_lazy(id) || already_built {
+        for (idx, (id, _)) in self.registrations.iter().enumerate() {
+            if self.is_lazy(id) || self.slots[idx].get().is_some() {
                 continue;
             }
-            self.build_one(id)?;
+            self.build_one_idx(idx)?;
             report.started.push(id.clone());
         }
         *started = true;
@@ -482,83 +505,69 @@ impl SessionSet {
         map
     }
 
-    fn build_one(&self, id: &str) -> Result<Arc<dyn Fetcher>, SpiderFetchError> {
+    fn build_one_idx(&self, idx: usize) -> Result<Arc<dyn Fetcher>, SpiderFetchError> {
+        let (id, spec) = &self.registrations[idx];
         let Some(factory) = &self.factory else {
-            return Err(SpiderFetchError::UnknownSession(id.to_owned()));
+            return Err(SpiderFetchError::UnknownSession(id.clone()));
         };
-        let Some(spec) = self
-            .registrations
-            .iter()
-            .find(|(name, _)| name == id)
-            .map(|(_, spec)| spec)
-        else {
-            return Err(SpiderFetchError::UnknownSession(id.to_owned()));
-        };
-        let mut built = self
-            .built
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = lock(&self.init_lock);
         // Another thread may have started the same session meanwhile.
-        if let Some(fetcher) = built.get(id) {
+        if let Some(fetcher) = self.slots[idx].get() {
             return Ok(Arc::clone(fetcher));
         }
         let fetcher = factory(id, *spec).map_err(SpiderFetchError::Backend)?;
-        built.insert(id.to_owned(), Arc::clone(&fetcher));
+        let _ = self.slots[idx].set(Arc::clone(&fetcher));
         Ok(fetcher)
     }
 
-    fn session_for(&self, sid: &str) -> Result<Arc<dyn Fetcher>, SpiderFetchError> {
-        let id = if sid.is_empty() {
-            self.default_session_id.as_str()
-        } else {
-            sid
-        };
-        if !self.registrations.iter().any(|(name, _)| name == id) {
-            return Err(SpiderFetchError::UnknownSession(id.to_owned()));
+    #[inline]
+    fn resolve_index(&self, sid: &str) -> Result<usize, SpiderFetchError> {
+        if sid.is_empty() {
+            return Ok(self.default_index);
         }
-        // Upstream `fetch` starts a `lazy` session on its first request; an
-        // already constructed set answers from `built` under a shared read lock.
-        if let Some(fetcher) = self
-            .built
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(id)
-        {
-            return Ok(Arc::clone(fetcher));
+        if self.registrations.len() <= 4 {
+            for (idx, (name, _)) in self.registrations.iter().enumerate() {
+                if name == sid {
+                    return Ok(idx);
+                }
+            }
+            return Err(SpiderFetchError::UnknownSession(sid.to_owned()));
         }
-        self.build_one(id)
+        self.index_by_id
+            .get(sid)
+            .copied()
+            .ok_or_else(|| SpiderFetchError::UnknownSession(sid.to_owned()))
     }
 
-    fn record(&self, sid: &str) {
-        let id = if sid.is_empty() {
-            self.default_session_id.as_str()
-        } else {
-            sid
-        };
-        if let Some(idx) = self.registrations.iter().position(|(name, _)| name == id) {
-            self.counts[idx].fetch_add(1, Ordering::Relaxed);
+    #[inline]
+    fn session_for_idx(&self, sid: &str) -> Result<(usize, Arc<dyn Fetcher>), SpiderFetchError> {
+        let idx = self.resolve_index(sid)?;
+        // Lock-free warm fast path via `OnceLock::get`.
+        if let Some(fetcher) = self.slots[idx].get() {
+            return Ok((idx, Arc::clone(fetcher)));
         }
+        let fetcher = self.build_one_idx(idx)?;
+        Ok((idx, fetcher))
     }
 }
 
 impl Fetcher for SessionSet {
     fn fetch<'a>(&'a self, url: &'a str) -> crate::FetchFuture<'a> {
         Box::pin(async move {
-            let page = self
-                .session_for("")
-                .map_err(|error| error.to_string())?
-                .fetch(url)
-                .await?;
-            self.record("");
+            let (idx, fetcher) = self
+                .session_for_idx("")
+                .map_err(|error| error.to_string())?;
+            let page = fetcher.fetch(url).await?;
+            self.counts[idx].fetch_add(1, Ordering::Relaxed);
             Ok(page)
         })
     }
 
     fn fetch_request<'a>(&'a self, request: &'a SpiderRequest) -> RequestFetchFuture<'a> {
         Box::pin(async move {
-            let fetcher = self.session_for(&request.sid)?;
+            let (idx, fetcher) = self.session_for_idx(&request.sid)?;
             let page = fetcher.fetch_request(request).await?;
-            self.record(&request.sid);
+            self.counts[idx].fetch_add(1, Ordering::Relaxed);
             Ok(page)
         })
     }
