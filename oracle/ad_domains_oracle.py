@@ -6,7 +6,7 @@ ad/tracker domains that `block_ads=True` unions into `blocked_domains`. The port
 carries the same data in two places, both regenerated from here:
 
   - `fixtures/oracle/ad_domains_v05.txt`   (one domain per line)
-  - `crates/rustscrapling-browser/src/ad_domains.rs` (`AD_DOMAINS`)
+  - `crates/rustscrapling-browser/src/ad_domains.rs` (`AD_DOMAINS_RAW` / `AD_DOMAINS`)
 
   python3 oracle/ad_domains_oracle.py --upstream /tmp/scrapling-v05-reference
   python3 oracle/ad_domains_oracle.py --upstream /tmp/scrapling-v05-reference --write
@@ -27,7 +27,7 @@ UPSTREAM_FILE = "scrapling/engines/toolbelt/ad_domains.py"
 FIXTURE = ROOT / "fixtures" / "oracle" / "ad_domains_v05.txt"
 RUST = ROOT / "crates" / "rustscrapling-browser" / "src" / "ad_domains.rs"
 
-HEADER = '''//! Upstream browser-fetcher `block_ads=True`: the built-in ad/tracker domain
+HEADER = """//! Upstream browser-fetcher `block_ads=True`: the built-in ad/tracker domain
 //! list (`scrapling/engines/toolbelt/ad_domains.py`, Scrapling v0.5).
 //!
 //! The data comes from Peter Lowe's ad and tracking server list
@@ -35,12 +35,14 @@ HEADER = '''//! Upstream browser-fetcher `block_ads=True`: the built-in ad/track
 //! apply the same union upstream's `PlaywrightConfig.__post_init__` builds.
 //! Upstream is BSD-3-Clause; see `NOTICE`.
 //!
-//! Regenerate with `python3 oracle/ad_domains_oracle.py --upstream <pin>
-//! --write`. `crates/rustscrapling-browser/tests/ad_domains.rs` compares this
-//! table with `fixtures/oracle/ad_domains_v05.txt` entry for entry.
+//! Stored as a single newline-delimited string literal (avoiding 3,526
+//! dynamic-linker relocations on every CLI startup) and materialized lazily on
+//! first access. `crates/rustscrapling-browser/tests/ad_domains.rs` compares
+//! this table with `fixtures/oracle/ad_domains_v05.txt` entry for entry.
 
-use std::collections::BTreeSet;
-'''
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{LazyLock, OnceLock};
+"""
 
 
 def git(path: pathlib.Path, *args: str) -> str:
@@ -64,7 +66,7 @@ def upstream_domains(clone: pathlib.Path) -> list[str]:
         raise SystemExit(f"no domains parsed from {UPSTREAM_FILE}")
     if len(set(domains)) != len(domains):
         raise SystemExit(f"{UPSTREAM_FILE} repeats a domain")
-    # resolve_blocked_domains returns AD_DOMAINS as-is when no extra domain is given.
+    # resolve_blocked_domains returns AD_DOMAINS_RAW lines as-is when no extra domain is given.
     if domains != sorted(domains):
         raise SystemExit(f"{UPSTREAM_FILE} is not sorted; resolve_blocked_domains relies on it")
     return domains
@@ -72,8 +74,11 @@ def upstream_domains(clone: pathlib.Path) -> list[str]:
 
 def rust_domains() -> list[str]:
     source = RUST.read_text(encoding="utf-8")
-    body = source.split("pub const AD_DOMAINS:", 1)[-1].split("];", 1)[0]
-    return re.findall(r'^\s*"([^"]+)",\s*$', body, re.MULTILINE)
+    marker = 'const AD_DOMAINS_RAW: &str = "\\\n'
+    if marker not in source:
+        return []
+    body = source.split(marker, 1)[1].split('\n";', 1)[0]
+    return [line for line in body.splitlines() if line]
 
 
 def render_fixture(domains: list[str]) -> str:
@@ -84,18 +89,30 @@ def render_rust(domains: list[str]) -> str:
     lines = HEADER.splitlines()
     lines += [
         "",
-        f"/// The {len(domains)} domains upstream blocks when `block_ads` is set.",
-        "/// `static`, not `const`: the table is read in place, never copied",
-        "/// (clippy::large_const_arrays).",
-        f"pub static AD_DOMAINS: [&str; {len(domains)}] = [",
+        'const AD_DOMAINS_RAW: &str = "\\',
     ]
-    lines += [f'    "{domain}",' for domain in domains]
+    lines += domains
     lines += [
-        "];",
+        '";',
+        "",
+        f"/// The {len(domains)} domains upstream blocks when `block_ads` is set, lazily split from",
+        "/// the single-literal table on first access to avoid startup relocations.",
+        "pub static AD_DOMAINS: LazyLock<Vec<&'static str>> =",
+        "    LazyLock::new(|| AD_DOMAINS_RAW.lines().collect());",
+        "",
+        "static AD_DOMAIN_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();",
         "",
         "/// The upstream list as a slice.",
         "pub fn ad_domains() -> &'static [&'static str] {",
         "    &AD_DOMAINS",
+        "}",
+        "",
+        "/// Fast O(1) membership test against the built-in ad/tracker domain list,",
+        "/// backed by a lazily initialized [`HashSet`].",
+        "pub fn is_ad_domain(domain: &str) -> bool {",
+        "    AD_DOMAIN_SET",
+        "        .get_or_init(|| AD_DOMAINS_RAW.lines().collect())",
+        "        .contains(domain)",
         "}",
         "",
         "/// Upstream `block_ads` semantics: the caller's `blocked_domains` are unioned",
@@ -116,11 +133,11 @@ def render_rust(domains: list[str]) -> str:
         "        return out;",
         "    }",
         "    if extra.is_empty() {",
-        "        // AD_DOMAINS is already sorted and deduplicated.",
-        "        return AD_DOMAINS.iter().map(|&d| d.to_owned()).collect();",
+        "        // AD_DOMAINS_RAW is already sorted and deduplicated.",
+        "        return AD_DOMAINS_RAW.lines().map(str::to_owned).collect();",
         "    }",
         "    let mut domains = BTreeSet::new();",
-        "    domains.extend(AD_DOMAINS.iter().map(|&d| d.to_owned()));",
+        "    domains.extend(AD_DOMAINS_RAW.lines().map(str::to_owned));",
         "    domains.extend(extra);",
         "    domains.into_iter().collect()",
         "}",
