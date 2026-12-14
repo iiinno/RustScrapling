@@ -556,7 +556,7 @@ pub struct HttpClient {
     /// so it can honor `Retry-After`, WAF classification, and AIMD backoff.
     suppress_rate_limit_retries: bool,
     /// Optional explicit TLS ↔ Chrome coherent fingerprint profile bound to this client.
-    coherent_profile: Option<CoherentFingerprintProfile>,
+    coherent_profile: Option<Arc<CoherentFingerprintProfile>>,
     /// Optional bounded browser-to-HTTP session handoff jar shared across clones.
     handoff_jar: Option<SessionHandoffJar>,
 }
@@ -768,7 +768,7 @@ impl HttpClient {
     /// the profile deterministically derived from `options.impersonate`.
     pub fn coherent_profile(&self) -> Option<CoherentFingerprintProfile> {
         if let Some(ref profile) = self.coherent_profile {
-            return Some(profile.clone());
+            return Some((**profile).clone());
         }
         self.options
             .impersonate
@@ -786,7 +786,7 @@ impl HttpClient {
         options.impersonate = Some(profile.impersonate_profile.clone());
         let mut client = Self::new(options)?;
         client.suppress_rate_limit_retries = self.suppress_rate_limit_retries;
-        client.coherent_profile = Some(profile);
+        client.coherent_profile = Some(Arc::new(profile));
         client.handoff_jar = self.handoff_jar.clone();
         Ok(client)
     }
