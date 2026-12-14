@@ -633,3 +633,344 @@ fn direct_research_fetch_dispatches_matching_fetch_handler() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn spawn_delayed_mock_search_server(
+    routes: Vec<(String, std::time::Duration, String, String)>,
+) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes = Arc::new(routes);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let routes = Arc::clone(&routes);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (delay, status, body) = routes
+                    .iter()
+                    .find(|(prefix, _, _, _)| path.starts_with(prefix.as_str()))
+                    .map(|(_, d, s, b)| (*d, s.as_str(), b.as_str()))
+                    .unwrap_or((std::time::Duration::ZERO, "404 Not Found", "not found"));
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.read(&mut [0u8; 1]);
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn quorum_early_completion_cancels_stalled_providers_and_preserves_quality() {
+    use std::time::{Duration, Instant};
+
+    let mojeek_html = r#"<html><body><ul class="results-standard">
+        <li><a class="title" href="https://alpha.example/one">Alpha One</a><p class="s">First quality hit.</p></li>
+        <li><a class="title" href="https://beta.example/two">Beta Two</a><p class="s">Second quality hit.</p></li>
+        <li><a class="title" href="https://gamma.example/three">Gamma Three</a><p class="s">Third quality hit.</p></li>
+        <li><a class="title" href="https://delta.example/four">Delta Four</a><p class="s">Fourth quality hit.</p></li>
+    </ul></body></html>"#;
+
+    let base = spawn_delayed_mock_search_server(vec![
+        (
+            "/ddg".to_string(),
+            Duration::from_millis(2500),
+            "200 OK".to_string(),
+            "<html><body></body></html>".to_string(),
+        ),
+        (
+            "/mojeek".to_string(),
+            Duration::from_millis(10),
+            "200 OK".to_string(),
+            mojeek_html.to_string(),
+        ),
+        (
+            "/bing".to_string(),
+            Duration::from_millis(2500),
+            "200 OK".to_string(),
+            "<html><body></body></html>".to_string(),
+        ),
+    ]);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = HttpClient::new(HttpOptions {
+        direct: true,
+        timeout: Duration::from_secs(5),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+    let specs = vec![
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Ddg,
+            endpoint: format!("{base}/ddg"),
+        },
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Mojeek,
+            endpoint: format!("{base}/mojeek"),
+        },
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Bing,
+            endpoint: format!("{base}/bing"),
+        },
+    ];
+    let policy = SearchQuorumPolicy {
+        min_unique_hits: 3,
+        quorum_grace: Duration::from_millis(60),
+        provider_timeout: Duration::from_millis(2000),
+        hedge_delay: Duration::from_millis(40),
+    };
+
+    let started = Instant::now();
+    let res = rt
+        .block_on(search_builtin_engines_with_policy(
+            &http, &specs, "rust", None, 6, policy,
+        ))
+        .expect("fast hedged provider should satisfy quorum");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "expected quorum early-exit well before stalled providers, took {elapsed:?}"
+    );
+    assert_eq!(res.engine, BuiltinSearchEngine::Mojeek);
+    assert_eq!(res.hits.len(), 4);
+    assert_eq!(res.hits[0].url, "https://alpha.example/one");
+    assert_eq!(res.hits[3].url, "https://delta.example/four");
+
+    let cancelled_count = res
+        .attempts
+        .iter()
+        .filter(|a| a.outcome == SearchAttemptOutcome::CancelledQuorum)
+        .count();
+    assert_eq!(cancelled_count, 2, "attempts: {:?}", res.attempts);
+    let meta = SearchMetadata {
+        engine: Some(res.engine.as_str().to_string()),
+        attempts: res.attempts,
+    };
+    assert!(meta.quorum_early_exit());
+    assert_eq!(meta.to_json()["quorum_early_exit"], true);
+}
+
+#[test]
+fn fast_empty_and_blocked_providers_still_await_slower_healthy_provider() {
+    use std::time::Duration;
+
+    let bing_html = r#"<html><body><ol id="b_results">
+        <li class="b_algo"><h2><a href="https://healthy.example/a">Healthy A</a></h2><div class="b_caption"><p>Good result A.</p></div></li>
+        <li class="b_algo"><h2><a href="https://healthy.example/b">Healthy B</a></h2><div class="b_caption"><p>Good result B.</p></div></li>
+    </ol></body></html>"#;
+
+    let base = spawn_delayed_mock_search_server(vec![
+        (
+            "/ddg".to_string(),
+            Duration::from_millis(5),
+            "403 Forbidden".to_string(),
+            "<html><body>Access Denied</body></html>".to_string(),
+        ),
+        (
+            "/mojeek".to_string(),
+            Duration::from_millis(10),
+            "200 OK".to_string(),
+            "<html><body><ul class=\"results-standard\"></ul></body></html>".to_string(),
+        ),
+        (
+            "/bing".to_string(),
+            Duration::from_millis(180),
+            "200 OK".to_string(),
+            bing_html.to_string(),
+        ),
+    ]);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = HttpClient::new(HttpOptions {
+        direct: true,
+        timeout: Duration::from_secs(5),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+    let specs = vec![
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Ddg,
+            endpoint: format!("{base}/ddg"),
+        },
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Mojeek,
+            endpoint: format!("{base}/mojeek"),
+        },
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Bing,
+            endpoint: format!("{base}/bing"),
+        },
+    ];
+    let policy = SearchQuorumPolicy {
+        min_unique_hits: 2,
+        quorum_grace: Duration::from_millis(40),
+        provider_timeout: Duration::from_millis(1500),
+        hedge_delay: Duration::from_millis(50),
+    };
+
+    let res = rt
+        .block_on(search_builtin_engines_with_policy(
+            &http, &specs, "rust", None, 5, policy,
+        ))
+        .expect("must await slower healthy provider when fast ones fail/empty");
+    assert_eq!(res.engine, BuiltinSearchEngine::Bing);
+    assert_eq!(res.hits.len(), 2);
+    assert_eq!(res.hits[0].url, "https://healthy.example/a");
+    assert_eq!(res.hits[1].url, "https://healthy.example/b");
+    assert_eq!(res.attempts.len(), 3);
+    assert_eq!(res.attempts[0].outcome, SearchAttemptOutcome::Blocked);
+    assert_eq!(res.attempts[1].outcome, SearchAttemptOutcome::EmptyResults);
+    assert_eq!(res.attempts[2].outcome, SearchAttemptOutcome::Ok);
+}
+
+#[test]
+fn fast_primary_meeting_quorum_skips_secondary_fanout() {
+    use std::time::{Duration, Instant};
+
+    let ddg_html = r#"<html><body>
+        <div class="result"><a class="result__a" href="https://p1.example/">P1</a><a class="result__snippet">S1</a></div>
+        <div class="result"><a class="result__a" href="https://p2.example/">P2</a><a class="result__snippet">S2</a></div>
+        <div class="result"><a class="result__a" href="https://p3.example/">P3</a><a class="result__snippet">S3</a></div>
+    </body></html>"#;
+
+    let base = spawn_delayed_mock_search_server(vec![
+        (
+            "/ddg".to_string(),
+            Duration::from_millis(5),
+            "200 OK".to_string(),
+            ddg_html.to_string(),
+        ),
+        (
+            "/mojeek".to_string(),
+            Duration::from_millis(2500),
+            "200 OK".to_string(),
+            "<html><body></body></html>".to_string(),
+        ),
+    ]);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = HttpClient::new(HttpOptions {
+        direct: true,
+        timeout: Duration::from_secs(5),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+    let specs = vec![
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Ddg,
+            endpoint: format!("{base}/ddg"),
+        },
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Mojeek,
+            endpoint: format!("{base}/mojeek"),
+        },
+    ];
+    let policy = SearchQuorumPolicy {
+        min_unique_hits: 3,
+        quorum_grace: Duration::from_millis(50),
+        provider_timeout: Duration::from_millis(2000),
+        hedge_delay: Duration::from_millis(200),
+    };
+
+    let started = Instant::now();
+    let res = rt
+        .block_on(search_builtin_engines_with_policy(
+            &http, &specs, "rust", None, 5, policy,
+        ))
+        .expect("primary should meet quorum alone");
+    assert!(started.elapsed() < Duration::from_millis(180));
+    assert_eq!(res.engine, BuiltinSearchEngine::Ddg);
+    assert_eq!(res.hits.len(), 3);
+    assert_eq!(res.attempts.len(), 1);
+    assert_eq!(res.attempts[0].engine, "ddg");
+}
+
+#[test]
+fn per_provider_timeout_bounds_all_stalling_providers() {
+    use std::time::{Duration, Instant};
+
+    let base = spawn_delayed_mock_search_server(vec![
+        (
+            "/ddg".to_string(),
+            Duration::from_millis(2000),
+            "200 OK".to_string(),
+            "<html><body></body></html>".to_string(),
+        ),
+        (
+            "/mojeek".to_string(),
+            Duration::from_millis(2000),
+            "200 OK".to_string(),
+            "<html><body></body></html>".to_string(),
+        ),
+    ]);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = HttpClient::new(HttpOptions {
+        direct: true,
+        timeout: Duration::from_secs(5),
+        ..HttpOptions::default()
+    })
+    .unwrap();
+    let specs = vec![
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Ddg,
+            endpoint: format!("{base}/ddg"),
+        },
+        BuiltinEngineSpec {
+            engine: BuiltinSearchEngine::Mojeek,
+            endpoint: format!("{base}/mojeek"),
+        },
+    ];
+    let policy = SearchQuorumPolicy {
+        min_unique_hits: 2,
+        quorum_grace: Duration::from_millis(40),
+        provider_timeout: Duration::from_millis(120),
+        hedge_delay: Duration::from_millis(30),
+    };
+
+    let started = Instant::now();
+    let err = rt
+        .block_on(search_builtin_engines_with_policy(
+            &http, &specs, "rust", None, 5, policy,
+        ))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "expected per-provider timeout to bound stalled providers"
+    );
+    assert_eq!(err.attempts.len(), 2);
+    assert_eq!(err.attempts[0].outcome, SearchAttemptOutcome::Timeout);
+    assert_eq!(err.attempts[1].outcome, SearchAttemptOutcome::Timeout);
+}

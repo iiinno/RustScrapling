@@ -20,7 +20,7 @@ pub use runner::run;
 pub use search_builtin::{
     build_search_endpoint_url, parse_provider_json, search_builtin_engines, BuiltinEngineSpec,
     CommandSearchProvider, SearchAttempt, SearchAttemptOutcome, SearchHit, SearchMetadata,
-    SearchProvider,
+    SearchProvider, DEFAULT_SEARCH_PROVIDER_TIMEOUT, DEFAULT_SEARCH_QUORUM_GRACE,
 };
 pub use url_select::canonicalize_url;
 

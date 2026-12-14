@@ -297,3 +297,233 @@ fn timeout_error_hint_is_proxy_aware_and_preserves_timeout_guidance() {
     let direct: Value = serde_json::from_str(&fetch_error_with_proxy_context(err, false)).unwrap();
     assert_eq!(direct["error"]["hint"], "increase --timeout");
 }
+
+#[test]
+fn auto_escalation_accepts_clean_http_responses_without_browser() {
+    let html_headers = vec![(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    )];
+
+    // 1. Rich HTML article (>1200 visible chars): fast-path accept without DOM extraction.
+    let long_prose =
+        "RustScrapling delivers deterministic high-speed content extraction. ".repeat(30);
+    let rich_html = format!(
+        "<!doctype html><html><head><title>Article</title></head><body><main><h1>Report</h1><p>{long_prose}</p><script src=\"/analytics.js\"></script></main></body></html>"
+    );
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            rich_html.as_bytes(),
+            "https://example.com/article"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 2. Clean normal HTML with prose above threshold (even with a script tag).
+    let medium_html = "<!doctype html><html><body><article><h1>Guide</h1><p>This guide explains how RustScrapling fetches static documentation pages over HTTP without needing a browser launch, keeping warm latency well below one second across standard web pages, API documentation, and technical articles.</p></article><script src=\"/app.js\"></script></body></html>";
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            medium_html.as_bytes(),
+            "https://example.com/guide"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 3. Short static HTML without executable scripts stays on HTTP.
+    let short_static = "<!doctype html><html><body><p>Hello static world.</p></body></html>";
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            short_static.as_bytes(),
+            "https://example.com/hi"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 4. Non-HTML JSON / Markdown responses always stay on HTTP.
+    let json_headers = vec![("content-type".to_string(), "application/json".to_string())];
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &json_headers,
+            br#"{"ok":true}"#,
+            "https://api.example.com/v1"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+
+    // 5. Definitive non-block 404 returns immediately on HTTP.
+    assert_eq!(
+        classify_auto_http_response(
+            404,
+            &html_headers,
+            b"<html><body><h1>Not Found</h1></body></html>",
+            "https://example.com/missing"
+        ),
+        AutoHttpEscalation::StayHttp
+    );
+}
+
+#[test]
+fn auto_escalation_triggers_browser_for_bot_walls_js_shells_and_empty_bodies() {
+    let html_headers = vec![(
+        "content-type".to_string(),
+        "text/html; charset=utf-8".to_string(),
+    )];
+
+    // 1. 403 Cloudflare bot-wall must escalate.
+    let cf_block = "<!doctype html><html><head><title>Just a moment...</title></head><body><div id=\"cf-chl-widget\">Checking your browser before accessing the site.</div></body></html>";
+    assert_eq!(
+        classify_auto_http_response(
+            403,
+            &html_headers,
+            cf_block.as_bytes(),
+            "https://protected.example/"
+        ),
+        AutoHttpEscalation::EscalateBrowser(FetchErrorKind::Blocked.as_str())
+    );
+
+    // 2. 429 anti-bot challenge and 200 Cloudflare interstitial must escalate.
+    let cf_429_headers = vec![
+        (
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ),
+        ("cf-mitigated".to_string(), "challenge".to_string()),
+    ];
+    assert_eq!(
+        classify_auto_http_response(
+            429,
+            &cf_429_headers,
+            b"<html><head><title>Just a moment...</title></head><body><div id=\"cf-chl-widget\">Checking your browser</div></body></html>",
+            "https://protected.example/"
+        ),
+        AutoHttpEscalation::EscalateBrowser(FetchErrorKind::Blocked.as_str())
+    );
+    assert!(matches!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            b"<html><head><title>Just a moment...</title></head><body><div id=\"cf-chl-widget\">Enable JavaScript and cookies to continue</div><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script></body></html>",
+            "https://protected.example/"
+        ),
+        AutoHttpEscalation::EscalateBrowser(_)
+    ));
+
+    // 3. 200 empty body must escalate.
+    assert_eq!(
+        classify_auto_http_response(200, &html_headers, b"", "https://empty.example/"),
+        AutoHttpEscalation::EscalateBrowser(FetchErrorKind::Empty.as_str())
+    );
+
+    // 4. 200 SPA JS-shell (empty root or thin chrome + executable script) must escalate.
+    let js_shell = "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div><script type=\"module\" src=\"/assets/index.js\"></script></body></html>";
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            js_shell.as_bytes(),
+            "https://spa.example/"
+        ),
+        AutoHttpEscalation::EscalateBrowser(FetchErrorKind::NeedsRendering.as_str())
+    );
+    let thin_chrome_shell = "<!doctype html><html><head><title>App</title></head><body><nav>Home Docs Pricing</nav><main><p>Loading...</p></main><script src=\"/app.js\"></script></body></html>";
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            thin_chrome_shell.as_bytes(),
+            "https://spa.example/dashboard"
+        ),
+        AutoHttpEscalation::EscalateBrowser("js_shell")
+    );
+
+    // 5. 200 meta-refresh client redirect must not be prematurely accepted as final HTML.
+    let meta_refresh = "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=https://example.com/real\"></head><body>Redirecting...</body></html>";
+    assert_eq!(
+        classify_auto_http_response(
+            200,
+            &html_headers,
+            meta_refresh.as_bytes(),
+            "https://example.com/go"
+        ),
+        AutoHttpEscalation::EscalateBrowser("client_redirect")
+    );
+}
+
+#[test]
+fn auto_fast_path_eligibility_respects_tier_and_browser_flags() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        opts: RequestOptions,
+    }
+
+    let plain = Wrapper::parse_from(["test"]).opts;
+    assert!(auto_http_fast_path_eligible(
+        FetchTier::Auto,
+        &plain,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        "https://example.com/"
+    ));
+    assert!(!auto_http_fast_path_eligible(
+        FetchTier::Browser,
+        &plain,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        "https://example.com/"
+    ));
+    assert!(!auto_http_fast_path_eligible(
+        FetchTier::Http,
+        &plain,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        "https://example.com/"
+    ));
+
+    for argv in [
+        &["test", "--unfold"][..],
+        &["test", "--network-idle"][..],
+        &["test", "--wait", "500"][..],
+        &["test", "--wait-selector", "main"][..],
+        &["test", "--cdp-url", "http://127.0.0.1:9222"][..],
+        &["test", "--warmup"][..],
+        &["test", "--archive-fallback"][..],
+    ] {
+        let parsed = Wrapper::parse_from(argv).opts;
+        assert!(
+            !auto_http_fast_path_eligible(
+                FetchTier::Auto,
+                &parsed,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                "https://example.com/"
+            ),
+            "expected fast path disabled for {argv:?}"
+        );
+    }
+}

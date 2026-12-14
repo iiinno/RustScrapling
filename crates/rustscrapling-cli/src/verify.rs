@@ -358,7 +358,8 @@ async fn execute_single_search(
     Ok((hits_out, meta))
 }
 
-/// Run all expanded research queries in parallel and round-robin merge hits.
+/// Run all expanded research queries in parallel with per-angle deadline budgets
+/// and quorum early-completion (#386), then round-robin merge hits.
 pub(crate) async fn run_expanded_search(
     cfg: &SearchConfig,
     http: &HttpClient,
@@ -366,13 +367,34 @@ pub(crate) async fn run_expanded_search(
     per_angle_limit: usize,
     total_limit: usize,
 ) -> Result<(MergedExpandedHits, SearchMetadata), String> {
+    let per_angle_timeout = Duration::from_secs(cfg.timeout.max(1))
+        .min(crate::research::DEFAULT_SEARCH_PROVIDER_TIMEOUT)
+        .max(Duration::from_secs(1));
+    let quorum_grace = crate::research::DEFAULT_SEARCH_QUORUM_GRACE;
+    let min_angles_for_quorum = expanded.len().min(2);
+    let quorum_url_target = total_limit.max(1);
+
     let mut join_set = JoinSet::new();
+    let mut in_flight: HashMap<usize, (QueryAngle, std::time::Instant)> = HashMap::new();
     for (idx, item) in expanded.iter().cloned().enumerate() {
         let cfg = cfg.clone();
         let http = http.clone();
+        let started = std::time::Instant::now();
+        in_flight.insert(idx, (item.angle, started));
         join_set.spawn(async move {
-            let res = execute_single_search(&cfg, &http, &item.query, per_angle_limit).await;
-            (idx, item.angle, res)
+            let res = match tokio::time::timeout(
+                per_angle_timeout,
+                execute_single_search(&cfg, &http, &item.query, per_angle_limit),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(format!(
+                    "expanded angle timed out after {}ms",
+                    per_angle_timeout.as_millis()
+                )),
+            };
+            (idx, item.angle, started.elapsed().as_millis() as u64, res)
         });
     }
 
@@ -382,17 +404,75 @@ pub(crate) async fn run_expanded_search(
         attempts: Vec::new(),
     };
     let mut errors: Vec<String> = Vec::new();
+    let mut unique_urls: HashSet<String> = HashSet::new();
+    let mut angles_with_hits: usize = 0;
+    let mut quorum_deadline: Option<tokio::time::Instant> = None;
 
-    while let Some(res) = join_set.join_next().await {
+    while !join_set.is_empty() {
+        let joined = if let Some(deadline) = quorum_deadline {
+            tokio::select! {
+                res = join_set.join_next() => res,
+                _ = tokio::time::sleep_until(deadline) => {
+                    join_set.abort_all();
+                    let mut cancelled: Vec<_> = in_flight.drain().collect();
+                    cancelled.sort_by_key(|(idx, _)| *idx);
+                    for (_, (angle, started)) in cancelled {
+                        combined_meta.attempts.push(SearchAttempt {
+                            engine: format!("expand[{}]", angle.as_str()),
+                            outcome: SearchAttemptOutcome::CancelledQuorum,
+                            status: None,
+                            hits: 0,
+                            reason: Some("cancelled after expanded candidate quorum reached".to_string()),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        });
+                    }
+                    break;
+                }
+            }
+        } else {
+            join_set.join_next().await
+        };
+
+        let Some(res) = joined else {
+            break;
+        };
         match res {
-            Ok((idx, angle, Ok((hits, meta)))) => {
+            Ok((idx, angle, _elapsed_ms, Ok((hits, meta)))) => {
+                in_flight.remove(&idx);
                 if combined_meta.engine.is_none() {
                     combined_meta.engine = meta.engine;
                 }
                 combined_meta.attempts.extend(meta.attempts);
+                if !hits.is_empty() {
+                    angles_with_hits += 1;
+                    for hit in &hits {
+                        unique_urls.insert(canonicalize_url(&hit.url));
+                    }
+                }
                 ordered.push((idx, angle, hits));
+                if quorum_deadline.is_none()
+                    && angles_with_hits >= min_angles_for_quorum
+                    && unique_urls.len() >= quorum_url_target
+                    && !join_set.is_empty()
+                {
+                    quorum_deadline = Some(tokio::time::Instant::now() + quorum_grace);
+                }
             }
-            Ok((_idx, angle, Err(err))) => {
+            Ok((idx, angle, elapsed_ms, Err(err))) => {
+                in_flight.remove(&idx);
+                let outcome = if err.contains("timed out") {
+                    SearchAttemptOutcome::Timeout
+                } else {
+                    SearchAttemptOutcome::NetworkError
+                };
+                combined_meta.attempts.push(SearchAttempt {
+                    engine: format!("expand[{}]", angle.as_str()),
+                    outcome,
+                    status: None,
+                    hits: 0,
+                    reason: Some(err.clone()),
+                    elapsed_ms,
+                });
                 errors.push(format!("{}: {err}", angle.as_str()));
             }
             Err(err) => {

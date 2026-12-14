@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustscrapling_extract::classify_source;
 use rustscrapling_extract::{SourceClassificationInput, WarcWriter};
@@ -18,9 +18,9 @@ use super::fetch::{
 };
 
 use super::search_builtin::{
-    build_search_endpoint_url, parse_provider_json, search_builtin_engines, BuiltinEngineSpec,
-    BuiltinSearchError, CommandSearchProvider, SearchAttempt, SearchAttemptOutcome, SearchHit,
-    SearchMetadata, SearchProvider,
+    build_search_endpoint_url, parse_provider_json, search_builtin_engines_with_policy,
+    BuiltinEngineSpec, BuiltinSearchError, CommandSearchProvider, SearchAttempt,
+    SearchAttemptOutcome, SearchHit, SearchMetadata, SearchProvider, SearchQuorumPolicy,
 };
 use super::url_select::{
     canonicalize_url, deduplicate_urls, host_of_url, select_diverse_urls, select_primary_hop_urls,
@@ -180,21 +180,48 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
         } else {
             if let Some(cmd) = &provider_cmd {
                 if filters.is_multilang() {
+                    let per_provider_budget = Duration::from_secs(args.timeout.max(1));
                     let mut cmd_set = JoinSet::new();
                     for (idx, lang) in filters.langs.iter().cloned().enumerate() {
                         let cmd_tpl = cmd.replace("{lang}", &lang);
                         let q = effective_query.clone();
-                        cmd_set.spawn_blocking(move || {
+                        cmd_set.spawn(async move {
                             let started = Instant::now();
-                            let provider = CommandSearchProvider {
-                                cmd_template: cmd_tpl,
+                            let task = tokio::task::spawn_blocking(move || {
+                                let provider = CommandSearchProvider {
+                                    cmd_template: cmd_tpl,
+                                };
+                                provider.search(&q, search_limit)
+                            });
+                            let (outcome, res) = match tokio::time::timeout(
+                                per_provider_budget,
+                                task,
+                            )
+                            .await
+                            {
+                                Ok(Ok(r)) => (SearchAttemptOutcome::NetworkError, r),
+                                Ok(Err(e)) => (
+                                    SearchAttemptOutcome::NetworkError,
+                                    Err(format!("search provider task failed: {e}")),
+                                ),
+                                Err(_) => (
+                                    SearchAttemptOutcome::Timeout,
+                                    Err(format!(
+                                        "provider_cmd timed out after {}ms",
+                                        per_provider_budget.as_millis()
+                                    )),
+                                ),
                             };
-                            let res = provider.search(&q, search_limit);
-                            (idx, lang, started.elapsed().as_millis() as u64, res)
+                            (idx, lang, started.elapsed().as_millis() as u64, outcome, res)
                         });
                     }
-                    type CommandSearchOutcome =
-                        (usize, String, u64, Result<Vec<SearchHit>, String>);
+                    type CommandSearchOutcome = (
+                        usize,
+                        String,
+                        u64,
+                        SearchAttemptOutcome,
+                        Result<Vec<SearchHit>, String>,
+                    );
                     let mut results: Vec<CommandSearchOutcome> = Vec::new();
                     while let Some(joined) = cmd_set.join_next().await {
                         match joined {
@@ -202,9 +229,9 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             Err(e) => return Err(format!("search provider task failed: {e}")),
                         }
                     }
-                    results.sort_by_key(|(idx, _, _, _)| *idx);
+                    results.sort_by_key(|(idx, _, _, _, _)| *idx);
                     let mut last_err = None;
-                    for (_, lang, elapsed_ms, res) in results {
+                    for (_, lang, elapsed_ms, err_outcome, res) in results {
                         match res {
                             Ok(hits) => {
                                 search_meta.engine = Some("provider_cmd".to_string());
@@ -223,7 +250,7 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                             Err(e) => {
                                 search_meta.attempts.push(SearchAttempt {
                                     engine: format!("provider_cmd[{lang}]"),
-                                    outcome: SearchAttemptOutcome::NetworkError,
+                                    outcome: err_outcome,
                                     status: None,
                                     hits: 0,
                                     reason: Some(e.clone()),
@@ -401,6 +428,10 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
             if candidate_urls.is_empty() || args.search_engine.is_some() {
                 let choice = args.search_engine.unwrap_or_default();
                 let specs = Arc::new(BuiltinEngineSpec::default_for(choice));
+                let quorum_policy = SearchQuorumPolicy::for_limit(
+                    search_limit,
+                    Duration::from_secs(args.timeout),
+                );
                 if filters.is_multilang() {
                     let http_arc = Arc::new(http.clone());
                     let mut builtin_set = JoinSet::new();
@@ -409,12 +440,13 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         let specs = Arc::clone(&specs);
                         let q = effective_query.clone();
                         builtin_set.spawn(async move {
-                            let res = search_builtin_engines(
+                            let res = search_builtin_engines_with_policy(
                                 &client,
                                 &specs,
                                 &q,
                                 Some(&lang),
                                 search_limit,
+                                quorum_policy,
                             )
                             .await;
                             (idx, lang, res)
@@ -455,12 +487,13 @@ pub fn run(mut args: ResearchArgs) -> Result<(), String> {
                         search_hits.extend(res.hits);
                     }
                 } else {
-                    match search_builtin_engines(
+                    match search_builtin_engines_with_policy(
                         &http,
                         &specs,
                         &effective_query,
                         args.language.as_deref(),
                         search_limit,
+                        quorum_policy,
                     )
                     .await
                     {
