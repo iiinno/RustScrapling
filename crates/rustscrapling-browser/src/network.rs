@@ -120,20 +120,6 @@ impl std::fmt::Debug for FilterOnlyUrl {
     }
 }
 
-/// Keep the raw URL only when it is an absolute http(s) URL of bounded length.
-/// Anything else (data:, file:, oversized) is filtered on the redacted URL, so
-/// a pathological URL can never grow the record or the regex input.
-fn filter_only_url(raw: &str) -> Option<FilterOnlyUrl> {
-    if raw.len() > 2048 {
-        return None;
-    }
-    let url = url::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    Some(FilterOnlyUrl(raw.to_owned()))
-}
-
 /// Upstream `max_recorded_requests` default (`_browsers/_validators.py`).
 /// `record_requests` is the on/off switch and is not a separate limit here:
 /// `capture_network`/`open_page(true)` plays that part.
@@ -153,6 +139,14 @@ pub(crate) const MAX_JS_EXCEPTIONS: usize = 16;
 
 pub(crate) struct NetworkCapture {
     pub(crate) records: VecDeque<NetworkRecord>,
+    /// Monotonic index of `records[0]`, allowing O(1) lookup from `record_index`.
+    pub(crate) record_base: usize,
+    /// Maps `request_id` -> absolute index in `records` (`idx - record_base`).
+    pub(crate) record_index: HashMap<String, usize>,
+    /// Running total of `record.request_body` bytes across `records`.
+    pub(crate) recorded_req_body_bytes: usize,
+    /// Running total of `record.body` bytes across `records`.
+    pub(crate) recorded_resp_body_bytes: usize,
     /// Ring capacity, upstream `max_recorded_requests`.
     pub(crate) max_records: usize,
     /// Document responses, oldest first. Cleared at the start of every
@@ -164,15 +158,20 @@ pub(crate) struct NetworkCapture {
     /// the status for the caller.
     pub(crate) navigation_url: Option<String>,
     /// Request-side data by CDP request id, bounded like the record list.
-    pub(crate) requests: VecDeque<RecordedRequest>,
+    pub(crate) requests: HashMap<String, RecordedRequest>,
+    /// FIFO eviction queue `(request_id, seq)` for `requests`.
+    pub(crate) request_order: VecDeque<(String, u64)>,
+    pub(crate) request_seq: u64,
     /// Bytes held by `requests` bodies, capped by `MAX_NETWORK_TOTAL_BODY_BYTES`.
     pub(crate) request_bytes: usize,
     /// Requests CDP flagged `hasPostData` without sending the body. Their body
     /// is fetched with `Network.getRequestPostData` on the next refresh.
     pub(crate) pending_request_bodies: VecDeque<String>,
+    pub(crate) pending_request_bodies_set: HashSet<String>,
     pub(crate) finished: HashSet<String>,
     pub(crate) sensitive: HashSet<String>,
     pub(crate) ready: VecDeque<String>,
+    pub(crate) ready_set: HashSet<String>,
     /// Currently in-flight tracked requests (data, script, stylesheet) so
     /// post-solve stillness knows about requests that started before
     /// `DOMContentLoaded`.
@@ -184,7 +183,7 @@ pub(crate) struct NetworkCapture {
 
 /// Request-side data from `Network.requestWillBeSent`.
 pub(crate) struct RecordedRequest {
-    request_id: String,
+    seq: u64,
     method: Option<String>,
     headers: BTreeMap<String, String>,
     body: Option<String>,
@@ -194,15 +193,23 @@ impl Default for NetworkCapture {
     fn default() -> Self {
         Self {
             records: VecDeque::new(),
+            record_base: 0,
+            record_index: HashMap::new(),
+            recorded_req_body_bytes: 0,
+            recorded_resp_body_bytes: 0,
             max_records: UPSTREAM_MAX_RECORDED_REQUESTS,
             documents: VecDeque::new(),
             navigation_url: None,
-            requests: VecDeque::new(),
+            requests: HashMap::new(),
+            request_order: VecDeque::new(),
+            request_seq: 0,
             request_bytes: 0,
             pending_request_bodies: VecDeque::new(),
+            pending_request_bodies_set: HashSet::new(),
             finished: HashSet::new(),
             sensitive: HashSet::new(),
             ready: VecDeque::new(),
+            ready_set: HashSet::new(),
             in_flight: HashMap::new(),
             js_exceptions: Vec::new(),
         }
@@ -210,29 +217,103 @@ impl Default for NetworkCapture {
 }
 
 impl NetworkCapture {
+    fn push_record(&mut self, record: NetworkRecord) {
+        if let Some(body) = &record.request_body {
+            self.recorded_req_body_bytes = self.recorded_req_body_bytes.saturating_add(body.len());
+        }
+        if let Some(body) = &record.body {
+            self.recorded_resp_body_bytes =
+                self.recorded_resp_body_bytes.saturating_add(body.len());
+        }
+        let abs_idx = self.record_base + self.records.len();
+        if let Some(id) = &record.request_id {
+            self.record_index.insert(id.clone(), abs_idx);
+        }
+        self.records.push_back(record);
+    }
+
+    fn record_by_id(&self, id: &str) -> Option<&NetworkRecord> {
+        let &abs_idx = self.record_index.get(id)?;
+        let rel = abs_idx.checked_sub(self.record_base)?;
+        self.records.get(rel)
+    }
+
+    fn record_by_id_mut(&mut self, id: &str) -> Option<&mut NetworkRecord> {
+        let &abs_idx = self.record_index.get(id)?;
+        let rel = abs_idx.checked_sub(self.record_base)?;
+        self.records.get_mut(rel)
+    }
+
+    fn remove_record_by_id(&mut self, id: &str) {
+        let Some(abs_idx) = self.record_index.remove(id) else {
+            return;
+        };
+        let Some(rel) = abs_idx.checked_sub(self.record_base) else {
+            return;
+        };
+        if let Some(removed) = self.records.remove(rel) {
+            if let Some(body) = &removed.request_body {
+                self.recorded_req_body_bytes =
+                    self.recorded_req_body_bytes.saturating_sub(body.len());
+            }
+            if let Some(body) = &removed.body {
+                self.recorded_resp_body_bytes =
+                    self.recorded_resp_body_bytes.saturating_sub(body.len());
+            }
+            // Only indices strictly after `abs_idx` shifted down by 1.
+            for idx in self.record_index.values_mut() {
+                if *idx > abs_idx {
+                    *idx -= 1;
+                }
+            }
+        }
+    }
+
+    fn remove_from_ready(&mut self, id: &str) {
+        if self.ready_set.remove(id) {
+            self.ready.retain(|ready| ready != id);
+        }
+    }
+
     /// Drop the oldest response and the per-request state only it owned.
     pub(crate) fn evict_oldest(&mut self) {
-        if let Some(old) = self
-            .records
-            .pop_front()
-            .and_then(|record| record.request_id)
-        {
-            self.finished.remove(&old);
-            self.sensitive.remove(&old);
-            self.ready.retain(|ready| ready != &old);
+        if let Some(evicted) = self.records.pop_front() {
+            self.record_base += 1;
+            if let Some(body) = &evicted.request_body {
+                self.recorded_req_body_bytes =
+                    self.recorded_req_body_bytes.saturating_sub(body.len());
+            }
+            if let Some(body) = &evicted.body {
+                self.recorded_resp_body_bytes =
+                    self.recorded_resp_body_bytes.saturating_sub(body.len());
+            }
+            if let Some(old) = evicted.request_id {
+                self.record_index.remove(&old);
+                self.finished.remove(&old);
+                self.sensitive.remove(&old);
+                self.remove_from_ready(&old);
+            }
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.records.clear();
+        self.record_base = 0;
+        self.record_index.clear();
+        self.recorded_req_body_bytes = 0;
+        self.recorded_resp_body_bytes = 0;
         self.documents.clear();
         self.navigation_url = None;
         self.requests.clear();
+        self.request_order.clear();
+        self.request_seq = 0;
         self.request_bytes = 0;
         self.pending_request_bodies.clear();
+        self.pending_request_bodies_set.clear();
         self.finished.clear();
         self.sensitive.clear();
         self.ready.clear();
+        self.ready_set.clear();
         self.in_flight.clear();
         self.js_exceptions.clear();
     }
@@ -293,11 +374,10 @@ impl NetworkCapture {
                             InFlightResource::Stylesheet => {}
                         }
                     }
-                    self.records
-                        .retain(|record| record.request_id.as_deref() != Some(id));
+                    self.remove_record_by_id(id);
                     self.finished.remove(id);
                     self.sensitive.remove(id);
-                    self.ready.retain(|ready| ready != id);
+                    self.remove_from_ready(id);
                 }
                 if let Some(id) = id {
                     if event
@@ -344,21 +424,17 @@ impl NetworkCapture {
                     document.resource_type = Some("Document".into());
                     self.documents.push_back(document);
                 }
-                self.records.push_back(record);
+                self.push_record(record);
             }
             "Network.loadingFinished" => {
                 let Some(id) = id else {
                     return;
                 };
                 self.in_flight.remove(id);
-                let Some(record) = self
-                    .records
-                    .iter()
-                    .rev()
-                    .find(|record| record.request_id.as_deref() == Some(id))
-                else {
+                let Some(record) = self.record_by_id(id) else {
                     return;
                 };
+                let eligible = eligible_api_body(record);
                 self.finished.insert(id.to_owned());
                 if event
                     .params
@@ -368,9 +444,7 @@ impl NetworkCapture {
                 {
                     return;
                 }
-                if eligible_api_body(record)
-                    && !self.sensitive.contains(id)
-                    && !self.ready.iter().any(|ready| ready == id)
+                if eligible && !self.sensitive.contains(id) && self.ready_set.insert(id.to_owned())
                 {
                     self.ready.push_back(id.to_owned());
                 }
@@ -379,13 +453,8 @@ impl NetworkCapture {
                 if let Some(id) = id {
                     self.in_flight.remove(id);
                     self.finished.insert(id.to_owned());
-                    self.ready.retain(|ready| ready != id);
-                    if let Some(record) = self
-                        .records
-                        .iter_mut()
-                        .rev()
-                        .find(|record| record.request_id.as_deref() == Some(id))
-                    {
+                    self.remove_from_ready(id);
+                    if let Some(record) = self.record_by_id_mut(id) {
                         record.failed = event
                             .params
                             .get("errorText")
@@ -401,7 +470,7 @@ impl NetworkCapture {
                 if let Some(id) = id {
                     self.attach_request(id, &mut record);
                 }
-                self.records.push_back(record);
+                self.push_record(record);
             }
             _ => {}
         }
@@ -433,21 +502,25 @@ impl NetworkCapture {
                 .and_then(Value::as_bool)
                 == Some(true)
             && self.pending_request_bodies.len() < self.max_records.max(1) * 4
-            && !self
-                .pending_request_bodies
-                .iter()
-                .any(|pending| pending == id)
+            && self.pending_request_bodies_set.insert(id.to_owned())
         {
             self.pending_request_bodies.push_back(id.to_owned());
         }
         let bytes = body.as_ref().map_or(0, |body| body.len());
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let seq = self.request_seq;
         let recorded = RecordedRequest {
-            request_id: id.to_owned(),
+            seq,
             method,
             headers: sanitized_request_headers(raw_headers),
             body,
         };
-        self.requests.push_back(recorded);
+        if let Some(prev) = self.requests.insert(id.to_owned(), recorded) {
+            self.request_bytes = self
+                .request_bytes
+                .saturating_sub(prev.body.map_or(0, |body| body.len()));
+        }
+        self.request_order.push_back((id.to_owned(), seq));
         self.request_bytes = self.request_bytes.saturating_add(bytes);
         self.trim_requests();
     }
@@ -455,26 +528,28 @@ impl NetworkCapture {
     /// Drop the oldest request-side entries past the count cap or the total
     /// body budget, so a POST flood cannot grow this ring without bound.
     fn trim_requests(&mut self) {
-        while self.requests.len() > self.max_records.max(1) * 4
-            || self.request_bytes > MAX_NETWORK_TOTAL_BODY_BYTES
-        {
-            let Some(dropped) = self.requests.pop_front() else {
+        let cap = self.max_records.max(1) * 4;
+        while self.requests.len() > cap || self.request_bytes > MAX_NETWORK_TOTAL_BODY_BYTES {
+            let Some((old_id, old_seq)) = self.request_order.pop_front() else {
                 break;
             };
-            self.request_bytes = self
-                .request_bytes
-                .saturating_sub(dropped.body.map_or(0, |body| body.len()));
+            if self
+                .requests
+                .get(&old_id)
+                .is_some_and(|entry| entry.seq == old_seq)
+            {
+                if let Some(dropped) = self.requests.remove(&old_id) {
+                    self.request_bytes = self
+                        .request_bytes
+                        .saturating_sub(dropped.body.map_or(0, |body| body.len()));
+                }
+            }
         }
     }
 
     /// Copy the request side of `id` onto the record its response produced.
     fn attach_request(&mut self, id: &str, record: &mut NetworkRecord) {
-        let Some(entry) = self
-            .requests
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.request_id == id)
-        else {
+        let Some(entry) = self.requests.get_mut(id) else {
             return;
         };
         record.method = entry.method.clone();
@@ -485,56 +560,43 @@ impl NetworkCapture {
             return;
         };
         self.request_bytes = self.request_bytes.saturating_sub(body.len());
-        if self
-            .recorded_request_body_bytes()
-            .saturating_add(body.len())
-            > MAX_NETWORK_TOTAL_BODY_BYTES
-        {
+        if self.recorded_req_body_bytes.saturating_add(body.len()) > MAX_NETWORK_TOTAL_BODY_BYTES {
             return;
         }
         record.request_body = Some(body);
     }
 
+    #[cfg(test)]
     pub(crate) fn recorded_request_body_bytes(&self) -> usize {
-        self.records
-            .iter()
-            .filter_map(|record| record.request_body.as_ref())
-            .map(String::len)
-            .sum()
+        self.recorded_req_body_bytes
     }
 
     pub(crate) fn take_pending_request_bodies(&mut self) -> Vec<String> {
+        self.pending_request_bodies_set.clear();
         self.pending_request_bodies.drain(..).collect()
     }
 
     /// The request's own `Content-Type`, needed to decide whether a body
     /// fetched after the fact can be shown as text.
     pub(crate) fn request_content_type(&self, id: &str) -> Option<String> {
-        self.requests
-            .iter()
-            .rev()
-            .find(|entry| entry.request_id == id)
-            .and_then(|entry| {
-                entry
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, value)| value.clone())
-            })
+        self.requests.get(id).and_then(|entry| {
+            entry
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.clone())
+        })
     }
 
     /// Attach a body fetched with `Network.getRequestPostData` to the ring and
     /// to the record the response already produced.
     pub(crate) fn store_request_body(&mut self, id: &str, body: String) {
-        let fits = self
-            .recorded_request_body_bytes()
-            .saturating_add(body.len())
-            <= MAX_NETWORK_TOTAL_BODY_BYTES;
+        let fits =
+            self.recorded_req_body_bytes.saturating_add(body.len()) <= MAX_NETWORK_TOTAL_BODY_BYTES;
         let stored = self
             .requests
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.request_id == id && entry.body.is_none())
+            .get_mut(id)
+            .filter(|entry| entry.body.is_none())
             .map(|entry| {
                 entry.body = Some(body.clone());
                 body.len()
@@ -546,14 +608,11 @@ impl NetworkCapture {
         if !fits {
             return;
         }
-        if let Some(record) = self
-            .records
-            .iter_mut()
-            .rev()
-            .find(|record| record.request_id.as_deref() == Some(id))
-        {
+        if let Some(record) = self.record_by_id_mut(id) {
             if record.request_body.is_none() {
+                let len = body.len();
                 record.request_body = Some(body);
+                self.recorded_req_body_bytes = self.recorded_req_body_bytes.saturating_add(len);
             }
         }
     }
@@ -569,6 +628,7 @@ impl NetworkCapture {
     }
 
     pub(crate) fn take_ready(&mut self) -> Vec<String> {
+        self.ready_set.clear();
         self.ready.drain(..).collect()
     }
 
@@ -576,25 +636,21 @@ impl NetworkCapture {
         if self.sensitive.contains(id) {
             return;
         }
-        let used: usize = self
-            .records
-            .iter()
-            .filter_map(|r| r.body.as_ref())
-            .map(String::len)
-            .sum();
         if body.len() > MAX_NETWORK_BODY_BYTES
-            || used.saturating_add(body.len()) > MAX_NETWORK_TOTAL_BODY_BYTES
+            || self.recorded_resp_body_bytes.saturating_add(body.len())
+                > MAX_NETWORK_TOTAL_BODY_BYTES
         {
             return;
         }
-        if let Some(record) = self
-            .records
-            .iter_mut()
-            .rev()
-            .find(|r| r.request_id.as_deref() == Some(id))
-        {
+        if let Some(record) = self.record_by_id_mut(id) {
             if record.failed.is_none() {
+                let old_len = record.body.as_ref().map_or(0, String::len);
+                let new_len = body.len();
                 record.body = Some(body);
+                self.recorded_resp_body_bytes = self
+                    .recorded_resp_body_bytes
+                    .saturating_sub(old_len)
+                    .saturating_add(new_len);
             }
         }
     }
@@ -607,7 +663,9 @@ pub(crate) fn record_network(event: &CdpEvent) -> NetworkRecord {
         .get("url")
         .or_else(|| request.get("url"))
         .and_then(Value::as_str);
-    let url = raw_url.map(redact_network_url).unwrap_or_default();
+    let (url, filter_url) = raw_url
+        .map(redact_and_filter_network_url)
+        .unwrap_or_else(|| (String::new(), None));
     let status = response
         .get("status")
         .and_then(Value::as_f64)
@@ -638,8 +696,8 @@ pub(crate) fn record_network(event: &CdpEvent) -> NetworkRecord {
                     ]
                     .iter()
                     .any(|allowed| key.eq_ignore_ascii_case(allowed))
-                        || key.to_ascii_lowercase().starts_with("x-akamai-")
-                        || key.to_ascii_lowercase().starts_with("x-px-");
+                        || starts_with_ascii_ignore_case(key, "x-akamai-")
+                        || starts_with_ascii_ignore_case(key, "x-px-");
                     if !is_allowed {
                         return None;
                     }
@@ -656,7 +714,7 @@ pub(crate) fn record_network(event: &CdpEvent) -> NetworkRecord {
         headers,
         request_headers: BTreeMap::new(),
         request_body: None,
-        filter_url: raw_url.and_then(filter_only_url),
+        filter_url,
         resource_type: event
             .params
             .get("type")
@@ -859,6 +917,52 @@ fn redacted_form_body(raw: &str) -> String {
     pairs.join("&")
 }
 
+fn redact_and_filter_network_url(raw: &str) -> (String, Option<FilterOnlyUrl>) {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return ("[redacted]".into(), None);
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return (format!("{}:[redacted]", url.scheme()), None);
+    }
+    let filter = (raw.len() <= 2048).then(|| FilterOnlyUrl(raw.to_owned()));
+    if !url.username().is_empty() {
+        let _ = url.set_username("");
+    }
+    if url.password().is_some() {
+        let _ = url.set_password(None);
+    }
+    if url.query().is_some() {
+        url.set_query(None);
+    }
+    if url.fragment().is_some() {
+        url.set_fragment(None);
+    }
+    const AUTH_SEGMENTS: [&[u8]; 8] = [
+        b"/auth/",
+        b"/oauth",
+        b"/token",
+        b"/login",
+        b"/signin",
+        b"/sign-in",
+        b"/password",
+        b"/session",
+    ];
+    let path_bytes = url.path().as_bytes();
+    if AUTH_SEGMENTS
+        .iter()
+        .any(|segment| contains_ascii_ignore_case(path_bytes, segment))
+    {
+        url.set_path("/[redacted-auth-path]");
+    }
+    let value = url.as_str();
+    let redacted = if value.len() > 2048 {
+        "[redacted:long-url]".into()
+    } else {
+        value.to_owned()
+    };
+    (redacted, filter)
+}
+
 pub(crate) fn redact_network_url(raw: &str) -> String {
     let Ok(mut url) = url::Url::parse(raw) else {
         return "[redacted]".into();
@@ -866,10 +970,18 @@ pub(crate) fn redact_network_url(raw: &str) -> String {
     if !matches!(url.scheme(), "http" | "https") {
         return format!("{}:[redacted]", url.scheme());
     }
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
+    if !url.username().is_empty() {
+        let _ = url.set_username("");
+    }
+    if url.password().is_some() {
+        let _ = url.set_password(None);
+    }
+    if url.query().is_some() {
+        url.set_query(None);
+    }
+    if url.fragment().is_some() {
+        url.set_fragment(None);
+    }
     const AUTH_SEGMENTS: [&[u8]; 8] = [
         b"/auth/",
         b"/oauth",

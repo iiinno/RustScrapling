@@ -1096,44 +1096,12 @@ impl CdpBackend {
             Ok(response) => response,
             Err(error) => return Err(classify_cdp_error(client, url, waf_vendor, error).await),
         };
-        let headers_vec: Vec<(String, String)> = response.headers.into_iter().collect();
-        let body_bytes = response.body.into_bytes();
-        let status = match response.status {
-            Some(status) => status,
-            None => {
-                if let Some(vendor) =
-                    rustscrapling_fetch::classify_waf_mid_response(None, &headers_vec, &body_bytes)
-                {
-                    return Err(waf_blocked_error(
-                        vendor,
-                        None,
-                        "CDP did not supply an HTTP status before WAF challenge",
-                    ));
-                }
-                return Err(FetchError::new(
-                    FetchErrorKind::Transport,
-                    "CDP did not supply an HTTP status for this navigation",
-                    "Enable network capture or inspect the page",
-                ));
-            }
-        };
-        // Strictly verify rendered content after Chrome finishes (#129): if
-        // the rendered page still matches a WAF block/challenge, never hand it
-        // back as a successful fetch.
-        if matches!(
-            self.source,
-            BrowserSource::Chrome(_) | BrowserSource::Endpoint(_)
-        ) {
-            if let Some(still_waf) = classify_waf(status, &headers_vec, &body_bytes) {
-                return Err(FetchError::new(
-                    FetchErrorKind::Blocked,
-                    format!("Source refused the request after Chrome strategy (WAF: {still_waf})"),
-                    "WAF challenge remained unresolved after Chrome escalation; verify manually",
-                )
-                .with_status(status)
-                .with_waf_vendor(still_waf));
-            }
-        }
+        let (status, headers_vec, body_bytes) = verify_browser_response(
+            &self.source,
+            response.status,
+            response.headers,
+            response.body,
+        )?;
         // Managed browser instances launched here hand over any recognized
         // WAF clearance cookies they hold for the page, for the fetcher to
         // replay over HTTP (D-049, #130). An attached browser (`--cdp-url`)
@@ -1153,62 +1121,135 @@ impl CdpBackend {
         } else {
             FetchTier::Browser
         };
-        // If CDP captured uncaught JS exceptions and the rendered page is
-        // empty, error-only, or thin, classify as `RenderFailed` so
-        // `BrowserLadder` can escalate to Chrome with the exception detail.
-        if (200..300).contains(&status) && !response.js_exceptions.is_empty() {
-            let input = rustscrapling_fetch::ContentInput::new(
-                status,
-                &headers_vec,
-                &body_bytes,
-                tier,
-                &response.final_url,
-            );
-            let unusable_or_thin = matches!(
-                input.defect().map(|e| e.kind),
-                Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
-            ) || !input.warnings().is_empty();
-            if unusable_or_thin {
-                return Err(FetchError::new(
-                    FetchErrorKind::RenderFailed,
-                    format!(
-                        "Browser render failed with uncaught exception: {}",
-                        response.js_exceptions[0]
-                    ),
-                    "Retry with another browser engine or inspect page JS errors",
-                )
-                .with_status(status));
-            }
-        }
-        // A page that is still a challenge or a refusal is returned with
-        // its status; the fetch policy judges it (`content_defect`).
-        Ok(
-            FetchResponse::new(status, response.final_url, headers_vec, body_bytes, tier)
-                .with_protocol("CDP")
-                .with_actions(
-                    response
-                        .actions
-                        .into_iter()
-                        .map(|a| PerformedAction {
-                            kind: match a.kind {
-                                rustscrapling_browser::PerformedActionKind::Consent => {
-                                    PerformedActionKind::Consent
-                                }
-                                rustscrapling_browser::PerformedActionKind::Expand => {
-                                    PerformedActionKind::Expand
-                                }
-                                rustscrapling_browser::PerformedActionKind::Scroll => {
-                                    PerformedActionKind::Scroll
-                                }
-                            },
-                            target: a.target,
-                        })
-                        .collect(),
-                )
-                .with_clearance(clearance)
-                .with_fingerprint(self.fingerprint.as_ref().map(|fp| fp.metadata())),
+        finalize_browser_response(
+            status,
+            response.final_url,
+            headers_vec,
+            body_bytes,
+            tier,
+            response.js_exceptions,
+            response.actions,
+            clearance,
+            self.fingerprint.as_ref(),
         )
     }
+}
+
+type VerifiedBrowserResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn verify_browser_response(
+    source: &BrowserSource,
+    status: Option<u16>,
+    headers: std::collections::BTreeMap<String, String>,
+    body: String,
+) -> Result<VerifiedBrowserResponse, FetchError> {
+    let headers_vec: Vec<(String, String)> = headers.into_iter().collect();
+    let body_bytes = body.into_bytes();
+    let status = match status {
+        Some(status) => status,
+        None => {
+            if let Some(vendor) =
+                rustscrapling_fetch::classify_waf_mid_response(None, &headers_vec, &body_bytes)
+            {
+                return Err(waf_blocked_error(
+                    vendor,
+                    None,
+                    "CDP did not supply an HTTP status before WAF challenge",
+                ));
+            }
+            return Err(FetchError::new(
+                FetchErrorKind::Transport,
+                "CDP did not supply an HTTP status for this navigation",
+                "Enable network capture or inspect the page",
+            ));
+        }
+    };
+    // Strictly verify rendered content after Chrome finishes (#129): if
+    // the rendered page still matches a WAF block/challenge, never hand it
+    // back as a successful fetch.
+    if matches!(
+        source,
+        BrowserSource::Chrome(_) | BrowserSource::Endpoint(_)
+    ) {
+        if let Some(still_waf) = classify_waf(status, &headers_vec, &body_bytes) {
+            return Err(FetchError::new(
+                FetchErrorKind::Blocked,
+                format!("Source refused the request after Chrome strategy (WAF: {still_waf})"),
+                "WAF challenge remained unresolved after Chrome escalation; verify manually",
+            )
+            .with_status(status)
+            .with_waf_vendor(still_waf));
+        }
+    }
+    Ok((status, headers_vec, body_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_browser_response(
+    status: u16,
+    final_url: String,
+    headers_vec: Vec<(String, String)>,
+    body_bytes: Vec<u8>,
+    tier: FetchTier,
+    js_exceptions: Vec<String>,
+    actions: Vec<rustscrapling_browser::PerformedAction>,
+    clearance: Option<Clearance>,
+    fingerprint: Option<&rustscrapling_fetch::FingerprintProfile>,
+) -> Result<FetchResponse, FetchError> {
+    // If CDP captured uncaught JS exceptions and the rendered page is
+    // empty, error-only, or thin, classify as `RenderFailed` so
+    // `BrowserLadder` can escalate to Chrome with the exception detail.
+    if (200..300).contains(&status) && !js_exceptions.is_empty() {
+        let input = rustscrapling_fetch::ContentInput::new(
+            status,
+            &headers_vec,
+            &body_bytes,
+            tier,
+            &final_url,
+        );
+        let unusable_or_thin = matches!(
+            input.defect().map(|e| e.kind),
+            Some(FetchErrorKind::Empty | FetchErrorKind::RenderFailed)
+        ) || !input.warnings().is_empty();
+        if unusable_or_thin {
+            return Err(FetchError::new(
+                FetchErrorKind::RenderFailed,
+                format!(
+                    "Browser render failed with uncaught exception: {}",
+                    js_exceptions[0]
+                ),
+                "Retry with another browser engine or inspect page JS errors",
+            )
+            .with_status(status));
+        }
+    }
+    // A page that is still a challenge or a refusal is returned with
+    // its status; the fetch policy judges it (`content_defect`).
+    Ok(
+        FetchResponse::new(status, final_url, headers_vec, body_bytes, tier)
+            .with_protocol("CDP")
+            .with_actions(
+                actions
+                    .into_iter()
+                    .map(|a| PerformedAction {
+                        kind: match a.kind {
+                            rustscrapling_browser::PerformedActionKind::Consent => {
+                                PerformedActionKind::Consent
+                            }
+                            rustscrapling_browser::PerformedActionKind::Expand => {
+                                PerformedActionKind::Expand
+                            }
+                            rustscrapling_browser::PerformedActionKind::Scroll => {
+                                PerformedActionKind::Scroll
+                            }
+                        },
+                        target: a.target,
+                    })
+                    .collect(),
+            )
+            .with_clearance(clearance)
+            .with_fingerprint(fingerprint.map(|fp| fp.metadata())),
+    )
 }
 
 impl BrowserBackend for CdpBackend {
@@ -1391,11 +1432,31 @@ fn waf_blocked_error(
         }).with_optional_status(status).with_waf_vendor(vendor)
 }
 
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    let limit = haystack.len() - needle.len();
+    for i in 0..=limit {
+        if haystack[i].to_ascii_lowercase() == first_lower
+            && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detect CDP / browser redirect-loop failures such as
 /// `CDP error -32000: Network error: Too many redirects` or `ERR_TOO_MANY_REDIRECTS` (#285).
 pub(crate) fn is_redirect_loop_error(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("too many redirects") || lower.contains("err_too_many_redirects")
+    let bytes = detail.as_bytes();
+    contains_ascii_ignore_case(bytes, b"too many redirects")
+        || contains_ascii_ignore_case(bytes, b"err_too_many_redirects")
 }
 
 /// Derive a safe same-resource canonical URL to retry once when browser
@@ -1471,17 +1532,13 @@ async fn classify_cdp_error(
         rustscrapling_browser::BrowserError::Blocked(message) => {
             let observed = client.last_observed_document(url).await;
             let (status, vendor) = observed
-                .as_ref()
                 .map(|doc| {
-                    let headers: Vec<(String, String)> = doc
-                        .headers
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
+                    let status = doc.status;
+                    let headers: Vec<(String, String)> = doc.headers.into_iter().collect();
                     let body = doc.body.as_deref().unwrap_or("").as_bytes();
                     (
-                        doc.status,
-                        rustscrapling_fetch::classify_waf_mid_response(doc.status, &headers, body),
+                        status,
+                        rustscrapling_fetch::classify_waf_mid_response(status, &headers, body),
                     )
                 })
                 .unwrap_or((None, None));
@@ -1500,16 +1557,13 @@ async fn classify_cdp_error(
         | rustscrapling_browser::BrowserError::Io(_)
         | rustscrapling_browser::BrowserError::Protocol(_) => {
             if let Some(doc) = client.last_observed_document(url).await {
-                let headers: Vec<(String, String)> = doc
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+                let status = doc.status;
+                let headers: Vec<(String, String)> = doc.headers.into_iter().collect();
                 let body = doc.body.as_deref().unwrap_or("").as_bytes();
                 if let Some(vendor) =
-                    rustscrapling_fetch::classify_waf_mid_response(doc.status, &headers, body)
+                    rustscrapling_fetch::classify_waf_mid_response(status, &headers, body)
                 {
-                    return waf_blocked_error(vendor, doc.status, &error.to_string());
+                    return waf_blocked_error(vendor, status, &error.to_string());
                 }
             }
             failed(&format!("CDP navigation failed: {error}"))
@@ -1547,10 +1601,10 @@ fn browser_waf_config(vendor: WafVendor) -> (WafChallengeVendor, WafSolveStrateg
 }
 
 fn infer_waf_vendor_from_message(message: &str) -> Option<WafVendor> {
-    let lower = message.to_ascii_lowercase();
+    let bytes = message.as_bytes();
     WafVendor::ALL
         .into_iter()
-        .find(|vendor| lower.contains(vendor.as_str()))
+        .find(|vendor| contains_ascii_ignore_case(bytes, vendor.as_str().as_bytes()))
 }
 
 /// Recognized WAF clearance cookies `client` holds for `page_url`, with the

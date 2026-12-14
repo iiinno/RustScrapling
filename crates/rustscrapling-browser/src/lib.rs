@@ -1363,15 +1363,16 @@ impl BrowserClient {
     /// needs a document. Used by the MCP fallback when the engine has no
     /// storage domains.
     pub async fn save_cookies(&self) -> Result<BrowserState, BrowserError> {
-        let result = self
+        let mut result = self
             .connection
             .send("Storage.getCookies", json!({}), None)
             .await?;
-        let cookies = result
-            .get("cookies")
-            .and_then(Value::as_array)
-            .map(|cookies| cookies.iter().map(playwright_cookie).collect())
-            .unwrap_or_default();
+        let cookies = match result.as_object_mut().and_then(|o| o.remove("cookies")) {
+            Some(Value::Array(cookies)) => {
+                cookies.into_iter().map(playwright_cookie_owned).collect()
+            }
+            _ => Vec::new(),
+        };
         Ok(BrowserState {
             cookies,
             origins: Vec::new(),
@@ -1801,25 +1802,26 @@ impl std::fmt::Debug for CdpCookie {
 }
 
 fn parse_cdp_cookie(raw: &Value) -> Option<CdpCookie> {
-    let domain = raw.get("domain").and_then(Value::as_str)?.to_owned();
-    let name = raw.get("name").and_then(Value::as_str)?.to_owned();
-    let value = raw
+    let obj = raw.as_object()?;
+    let domain = obj.get("domain").and_then(Value::as_str)?.to_owned();
+    let name = obj.get("name").and_then(Value::as_str)?.to_owned();
+    let value = obj
         .get("value")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let path = raw
+    let path = obj
         .get("path")
         .and_then(Value::as_str)
         .filter(|p| !p.is_empty())
         .unwrap_or("/")
         .to_owned();
-    let secure = raw.get("secure").and_then(Value::as_bool).unwrap_or(false);
-    let is_session = raw.get("session").and_then(Value::as_bool).unwrap_or(false);
+    let secure = obj.get("secure").and_then(Value::as_bool).unwrap_or(false);
+    let is_session = obj.get("session").and_then(Value::as_bool).unwrap_or(false);
     let expires = if is_session {
         None
     } else {
-        raw.get("expires")
+        obj.get("expires")
             .and_then(Value::as_f64)
             .filter(|e| e.is_finite() && *e > 0.0)
     };
@@ -1838,20 +1840,46 @@ fn parse_cdp_cookie(raw: &Value) -> Option<CdpCookie> {
 /// writes none of them, and `partitionKey` is the top-level site as a string
 /// rather than CDP's object.
 fn playwright_cookie(cookie: &Value) -> Value {
-    let mut normalized = serde_json::Map::new();
+    let Some(obj) = cookie.as_object() else {
+        return Value::Object(serde_json::Map::new());
+    };
+    let mut normalized = serde_json::Map::with_capacity(9);
     for field in [
         "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite",
     ] {
-        if let Some(value) = cookie.get(field) {
+        if let Some(value) = obj.get(field) {
             normalized.insert(field.to_owned(), value.clone());
         }
     }
-    if let Some(top_level_site) = cookie
+    if let Some(top_level_site) = obj
         .get("partitionKey")
         .and_then(|partition| partition.get("topLevelSite"))
         .and_then(Value::as_str)
     {
-        normalized.insert("partitionKey".to_owned(), json!(top_level_site));
+        normalized.insert(
+            "partitionKey".to_owned(),
+            Value::String(top_level_site.to_owned()),
+        );
+    }
+    Value::Object(normalized)
+}
+
+fn playwright_cookie_owned(cookie: Value) -> Value {
+    let Value::Object(mut obj) = cookie else {
+        return Value::Object(serde_json::Map::new());
+    };
+    let mut normalized = serde_json::Map::with_capacity(9);
+    for field in [
+        "name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite",
+    ] {
+        if let Some(value) = obj.remove(field) {
+            normalized.insert(field.to_owned(), value);
+        }
+    }
+    if let Some(Value::Object(mut partition)) = obj.remove("partitionKey") {
+        if let Some(top_level_site @ Value::String(_)) = partition.remove("topLevelSite") {
+            normalized.insert("partitionKey".to_owned(), top_level_site);
+        }
     }
     Value::Object(normalized)
 }
@@ -3406,40 +3434,39 @@ pub fn detect_block(
     // scripts it embeds. This is the "return the page when it has content"
     // rule upstream follows by never inspecting the body at all. Challenge
     // pages carry a few hundred characters at most.
-    if visible_text_chars(body) >= MIN_BLOCK_PAGE_TEXT {
+    if has_at_least_visible_text_chars(body, MIN_BLOCK_PAGE_TEXT) {
         return None;
     }
-    let lower = body.to_ascii_lowercase();
+    let body_bytes = body.as_bytes();
+    let has = |needle: &[u8]| network::contains_ascii_ignore_case(body_bytes, needle);
     // A Cloudflare-protected site injects `/cdn-cgi/challenge-platform/`
     // scripts (Bot Fight Mode's jsd/main.js) into ordinary pages, and any form
     // can embed Turnstile. Those URLs alone are not evidence of an
     // interstitial: upstream only looks at the challenge's own cType field and
     // returns the page. The markers below belong to the challenge document.
     let ctype = [
-        "ctype: 'non-interactive'",
-        "ctype: 'managed'",
-        "ctype: 'interactive'",
+        b"ctype: 'non-interactive'".as_slice(),
+        b"ctype: 'managed'".as_slice(),
+        b"ctype: 'interactive'".as_slice(),
     ]
     .iter()
-    .any(|needle| lower.contains(needle));
+    .any(|needle| has(needle));
     if ctype
-        || lower.contains("_cf_chl_opt")
-        || (lower.contains("<title>just a moment") && lower.contains("cloudflare"))
-        || lower.contains("checking your browser before accessing")
+        || has(b"_cf_chl_opt")
+        || (has(b"<title>just a moment") && has(b"cloudflare"))
+        || has(b"checking your browser before accessing")
         || (status == Some(403)
             && headers.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("server")
-                    && value.to_ascii_lowercase().contains("cloudflare")
+                    && network::contains_ascii_ignore_case(value.as_bytes(), b"cloudflare")
             }))
     {
         return Some(BlockKind::CloudflareChallenge);
     }
-    let captcha_widget = lower.contains("g-recaptcha")
-        || lower.contains("h-captcha")
-        || lower.contains("hcaptcha.com/1/api.js");
-    let captcha_prompt = lower.contains("verify you are human")
-        || lower.contains("please verify you are a human")
-        || lower.contains("checking if the site connection is secure");
+    let captcha_widget = has(b"g-recaptcha") || has(b"h-captcha") || has(b"hcaptcha.com/1/api.js");
+    let captcha_prompt = has(b"verify you are human")
+        || has(b"please verify you are a human")
+        || has(b"checking if the site connection is secure");
     if captcha_widget && captcha_prompt {
         return Some(BlockKind::Captcha);
     }
@@ -3451,44 +3478,89 @@ pub fn detect_block(
 /// "Checking your browser...", a Ray ID); real content is far longer.
 const MIN_BLOCK_PAGE_TEXT: usize = 500;
 
-/// Count non-whitespace characters outside tags and `script`/`style` bodies.
-/// Entities are counted as written: this only has to separate an interstitial
-/// from a real document, not to reproduce the extractor.
-fn visible_text_chars(html: &str) -> usize {
-    let lower = html.to_ascii_lowercase();
+/// Zero-allocation bounded visible-text counter: stops as soon as `limit`
+/// non-whitespace characters are observed outside tags and `<script>`/`<style>`
+/// bodies.
+fn count_visible_text_chars(html: &str, limit: usize) -> usize {
     let bytes = html.as_bytes();
-    let mut count = 0;
-    let mut index = 0;
+    let mut count = 0usize;
+    let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'<' {
-            let rest = &lower[index..];
-            let closing = if rest.starts_with("<script") {
-                Some("</script")
-            } else if rest.starts_with("<style") {
-                Some("</style")
-            } else {
-                None
-            };
+            let rest = &bytes[index..];
+            let closing: Option<&[u8]> =
+                if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"<script") {
+                    Some(b"</script")
+                } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"<style") {
+                    Some(b"</style")
+                } else {
+                    None
+                };
             if let Some(closing) = closing {
-                index = rest
-                    .find(closing)
-                    .map(|end| index + end + closing.len())
-                    .and_then(|after| lower[after..].find('>').map(|end| after + end + 1))
-                    .unwrap_or(bytes.len());
+                let mut j = 1usize;
+                let mut found_end = None;
+                while j + closing.len() <= rest.len() {
+                    if let Some(rel) = rest[j..].iter().position(|&b| b == b'<') {
+                        j += rel;
+                        if j + closing.len() <= rest.len()
+                            && rest[j..j + closing.len()].eq_ignore_ascii_case(closing)
+                        {
+                            let after = j + closing.len();
+                            if let Some(gt) = rest[after..].iter().position(|&b| b == b'>') {
+                                found_end = Some(index + after + gt + 1);
+                            }
+                            break;
+                        }
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                index = found_end.unwrap_or(bytes.len());
                 continue;
             }
-            if let Some(end) = rest.find('>') {
+            if let Some(end) = rest.iter().position(|&b| b == b'>') {
                 index += end + 1;
                 continue;
             }
         }
-        let ch = html[index..].chars().next().expect("index is a boundary");
-        if !ch.is_whitespace() {
-            count += 1;
+        // Scan text run up to the next `<` (or end of document).
+        let text_end = bytes[index..]
+            .iter()
+            .position(|&b| b == b'<')
+            .map_or(bytes.len(), |rel| index + rel);
+        let chunk = &bytes[index..text_end];
+        if chunk.is_ascii() {
+            for &b in chunk {
+                if !b.is_ascii_whitespace() {
+                    count += 1;
+                    if count >= limit {
+                        return count;
+                    }
+                }
+            }
+        } else {
+            for ch in html[index..text_end].chars() {
+                if !ch.is_whitespace() {
+                    count += 1;
+                    if count >= limit {
+                        return count;
+                    }
+                }
+            }
         }
-        index += ch.len_utf8();
+        index = text_end;
     }
     count
+}
+
+fn has_at_least_visible_text_chars(html: &str, min_chars: usize) -> bool {
+    count_visible_text_chars(html, min_chars) >= min_chars
+}
+
+#[cfg(test)]
+fn visible_text_chars(html: &str) -> usize {
+    count_visible_text_chars(html, usize::MAX)
 }
 
 /// A launched browser (Chrome, or Obscura and, on Linux, its workers) must not
@@ -3792,6 +3864,59 @@ const CHROME_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[doc(hidden)]
 pub mod nav_ready;
+
+#[doc(hidden)]
+pub mod bench_support {
+    use crate::{actions, network, settings, transport, CdpCookie, CdpEvent};
+    use serde_json::Value;
+
+    pub fn build_playwright_bootstrap(frame_seq: u64) -> std::borrow::Cow<'static, str> {
+        actions::build_playwright_bootstrap(frame_seq)
+    }
+
+    pub fn build_ua_override_params(
+        agent: &str,
+        accept_language: Option<&str>,
+        own_metadata: bool,
+    ) -> Value {
+        settings::build_ua_override_params(agent, accept_language, own_metadata)
+    }
+
+    pub fn is_unused_event_text(text: &str) -> bool {
+        transport::is_unused_event_text(text)
+    }
+
+    pub fn parse_cdp_cookie(raw: &Value) -> Option<CdpCookie> {
+        crate::parse_cdp_cookie(raw)
+    }
+
+    pub fn playwright_cookie(raw: &Value) -> Value {
+        crate::playwright_cookie(raw)
+    }
+
+    #[derive(Default)]
+    pub struct NetworkCaptureBench {
+        inner: network::NetworkCapture,
+    }
+
+    impl NetworkCaptureBench {
+        pub fn observe(&mut self, event: &CdpEvent) {
+            self.inner.observe(event);
+        }
+
+        pub fn record_count(&self) -> usize {
+            self.inner.records.len()
+        }
+
+        pub fn document_count(&self) -> usize {
+            self.inner.documents.len()
+        }
+
+        pub fn clear(&mut self) {
+            self.inner.clear();
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

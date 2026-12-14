@@ -725,12 +725,16 @@ impl ClientHints {
     /// `metadata` minus `brands` and `fullVersionList`, which Chrome then
     /// fills from the launched build itself.
     fn metadata_without_brands(&self) -> Value {
-        let mut metadata = self.metadata();
-        if let Some(fields) = metadata.as_object_mut() {
-            fields.remove("brands");
-            fields.remove("fullVersionList");
-        }
-        metadata
+        json!({
+            "platform": self.platform,
+            "platformVersion": self.platform_version.as_str(),
+            "architecture": self.architecture,
+            "bitness": self.bitness,
+            "model": "",
+            "mobile": self.mobile,
+            "wow64": false,
+            "formFactors": ["Desktop"],
+        })
     }
 }
 
@@ -766,28 +770,51 @@ fn parse_brands(header: &str) -> Option<Vec<Brand>> {
 /// The `platform` a User-Agent names, with the `platformVersion` Chrome reports
 /// for it. Every table row's `Sec-CH-UA-Platform` has to agree with this name;
 /// the version comes from the User-Agent's own token where there is one.
-fn platform_hints(user_agent: &str) -> Option<(&'static str, String)> {
+fn platform_hints_cow(user_agent: &str) -> Option<(&'static str, std::borrow::Cow<'static, str>)> {
+    use std::borrow::Cow;
     if let Some(rest) = user_agent.split("Windows NT ").nth(1) {
-        let token: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
+        let len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        let token = &rest[..len];
         let major = token.split('.').next().unwrap_or_default();
+        if major.is_empty() {
+            return None;
+        }
         // `Windows NT 10.0` is Windows 10/11, which Chrome reports as `10.0.0`.
-        return (!major.is_empty()).then(|| ("Windows", format!("{major}.0.0")));
+        let version = if major == "10" {
+            Cow::Borrowed("10.0.0")
+        } else {
+            Cow::Owned(format!("{major}.0.0"))
+        };
+        return Some(("Windows", version));
     }
     if let Some(rest) = user_agent.split("Mac OS X ").nth(1) {
-        let token: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '_')
-            .collect();
+        let len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'_')
+            .count();
+        let token = &rest[..len];
+        if token.is_empty() {
+            return None;
+        }
         // The token is frozen at `10_15_7` for macOS 11 and later; Chrome
         // reports the dotted form, which is what the token can prove.
-        return (!token.is_empty()).then(|| ("macOS", token.replace('_', ".")));
+        let version = if token == "10_15_7" {
+            Cow::Borrowed("10.15.7")
+        } else {
+            Cow::Owned(token.replace('_', "."))
+        };
+        return Some(("macOS", version));
     }
     user_agent
         .contains("Linux")
-        .then(|| ("Linux", LINUX_PLATFORM_VERSION.to_owned()))
+        .then_some(("Linux", Cow::Borrowed(LINUX_PLATFORM_VERSION)))
+}
+
+fn platform_hints(user_agent: &str) -> Option<(&'static str, String)> {
+    platform_hints_cow(user_agent).map(|(plat, ver)| (plat, ver.into_owned()))
 }
 
 /// Chrome's `architecture`: every identity here is an x86-64 desktop, which the
@@ -825,6 +852,7 @@ fn architecture(user_agent: &str) -> &'static str {
 /// evidence here, so the brands carry its `Chrome/{major}` token and the
 /// table's GREASE brand; a non-Chromium User-Agent (the table's Firefox and
 /// Safari rows included) has no Client Hints at all.
+#[cfg(test)]
 fn client_hints_for(user_agent: &str) -> Option<ClientHints> {
     if let Some(entry) = FINGERPRINTS
         .iter()
@@ -904,6 +932,146 @@ pub fn navigator_languages_for_accept_language(accept_language: &str) -> Vec<Str
     out
 }
 
+struct CachedFingerprintMeta {
+    user_agent: &'static str,
+    platform: Option<&'static str>,
+    metadata_full: Option<Value>,
+    metadata_without_brands: Option<Value>,
+}
+
+fn cached_fingerprint_meta() -> &'static [CachedFingerprintMeta] {
+    static CACHE: std::sync::OnceLock<Vec<CachedFingerprintMeta>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        FINGERPRINTS
+            .iter()
+            .map(|entry| {
+                let hints = entry.client_hints();
+                CachedFingerprintMeta {
+                    user_agent: entry.user_agent,
+                    platform: navigator_platform(entry.user_agent),
+                    metadata_full: hints.as_ref().map(ClientHints::metadata),
+                    metadata_without_brands: hints
+                        .as_ref()
+                        .map(ClientHints::metadata_without_brands),
+                }
+            })
+            .collect()
+    })
+}
+
+fn build_unlisted_ua_metadata(user_agent: &str, own_metadata: bool) -> Option<Value> {
+    let rest = user_agent.split("Chrome/").nth(1)?;
+    let major_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if major_len == 0 {
+        return None;
+    }
+    let major = &rest[..major_len];
+    let (platform, platform_version) = platform_hints_cow(user_agent)?;
+    let arch = architecture(user_agent);
+    if own_metadata {
+        let mut map = serde_json::Map::with_capacity(8);
+        map.insert("platform".into(), Value::String(platform.into()));
+        map.insert(
+            "platformVersion".into(),
+            Value::String(platform_version.into_owned()),
+        );
+        map.insert("architecture".into(), Value::String(arch.into()));
+        map.insert("bitness".into(), Value::String("64".into()));
+        map.insert("model".into(), Value::String(String::new()));
+        map.insert("mobile".into(), Value::Bool(false));
+        map.insert("wow64".into(), Value::Bool(false));
+        map.insert(
+            "formFactors".into(),
+            Value::Array(vec![Value::String("Desktop".into())]),
+        );
+        return Some(Value::Object(map));
+    }
+    let full_major = format!("{major}.0.0.0");
+    let full_grease = format!("{}.0.0.0", GREASE_BRAND.1);
+    let make_brand = |name: &str, ver: &str| {
+        let mut b = serde_json::Map::with_capacity(2);
+        b.insert("brand".into(), Value::String(name.into()));
+        b.insert("version".into(), Value::String(ver.into()));
+        Value::Object(b)
+    };
+    let mut map = serde_json::Map::with_capacity(10);
+    map.insert(
+        "brands".into(),
+        Value::Array(vec![
+            make_brand("Google Chrome", major),
+            make_brand("Chromium", major),
+            make_brand(GREASE_BRAND.0, GREASE_BRAND.1),
+        ]),
+    );
+    map.insert(
+        "fullVersionList".into(),
+        Value::Array(vec![
+            make_brand("Google Chrome", &full_major),
+            make_brand("Chromium", &full_major),
+            make_brand(GREASE_BRAND.0, &full_grease),
+        ]),
+    );
+    map.insert("platform".into(), Value::String(platform.into()));
+    map.insert(
+        "platformVersion".into(),
+        Value::String(platform_version.into_owned()),
+    );
+    map.insert("architecture".into(), Value::String(arch.into()));
+    map.insert("bitness".into(), Value::String("64".into()));
+    map.insert("model".into(), Value::String(String::new()));
+    map.insert("mobile".into(), Value::Bool(false));
+    map.insert("wow64".into(), Value::Bool(false));
+    map.insert(
+        "formFactors".into(),
+        Value::Array(vec![Value::String("Desktop".into())]),
+    );
+    Some(Value::Object(map))
+}
+
+pub(crate) fn build_ua_override_params(
+    agent: &str,
+    effective_accept_language: Option<&str>,
+    own_metadata: bool,
+) -> Value {
+    let mut params = serde_json::Map::with_capacity(4);
+    params.insert("userAgent".into(), Value::String(agent.to_owned()));
+    if let Some(accept_language) = effective_accept_language {
+        params.insert(
+            "acceptLanguage".into(),
+            Value::String(accept_language.to_owned()),
+        );
+    }
+    if let Some(cached) = cached_fingerprint_meta()
+        .iter()
+        .find(|entry| entry.user_agent == agent)
+    {
+        if let Some(platform) = cached.platform {
+            params.insert("platform".into(), Value::String(platform.into()));
+        }
+        let metadata = if own_metadata {
+            cached.metadata_without_brands.as_ref()
+        } else {
+            cached.metadata_full.as_ref()
+        };
+        if let Some(metadata) = metadata {
+            params.insert("userAgentMetadata".into(), metadata.clone());
+        }
+        return Value::Object(params);
+    }
+    if let Some(platform) = navigator_platform(agent) {
+        params.insert("platform".into(), Value::String(platform.into()));
+    }
+    // An override without metadata empties `navigator.userAgentData`
+    // entirely, which is itself a mismatch signal (D-0xx). Playwright
+    // sends the metadata for the same reason (crPage
+    // `_updateUserAgent`). A caller's own agent takes the table's
+    // brands; the launched build's own agent keeps its own.
+    if let Some(metadata) = build_unlisted_ua_metadata(agent, own_metadata) {
+        params.insert("userAgentMetadata".into(), metadata);
+    }
+    Value::Object(params)
+}
+
 impl BrowserPage {
     /// Apply locale/timezone/user-agent emulation and initial cookies.
     pub async fn apply_settings(&self, settings: &PageSettings) -> Result<(), BrowserError> {
@@ -975,26 +1143,7 @@ impl BrowserPage {
                     .unwrap_or_default()
                     .to_owned(),
             };
-            let mut params = json!({ "userAgent": agent });
-            if let Some(accept_language) = effective_accept_language {
-                params["acceptLanguage"] = accept_language.into();
-            }
-            if let Some(platform) = navigator_platform(&agent) {
-                params["platform"] = platform.into();
-            }
-            // An override without metadata empties `navigator.userAgentData`
-            // entirely, which is itself a mismatch signal (D-0xx). Playwright
-            // sends the metadata for the same reason (crPage
-            // `_updateUserAgent`). A caller's own agent takes the table's
-            // brands; the launched build's own agent keeps its own.
-            let metadata = if own_metadata {
-                client_hints_for(&agent).map(|hints| hints.metadata_without_brands())
-            } else {
-                client_hints_for(&agent).map(|hints| hints.metadata())
-            };
-            if let Some(metadata) = metadata {
-                params["userAgentMetadata"] = metadata;
-            }
+            let params = build_ua_override_params(&agent, effective_accept_language, own_metadata);
             self.raw("Emulation.setUserAgentOverride", params.clone())
                 .await?;
             self.monitor.lock().applied_user_agent = Some(agent);

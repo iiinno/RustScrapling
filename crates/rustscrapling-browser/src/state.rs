@@ -101,11 +101,13 @@ pub fn parse_state(bytes: &[u8]) -> Result<BrowserState, BrowserError> {
         ));
     }
     let data: Value = serde_json::from_slice(bytes).map_err(|_| invalid_json())?;
-    parse_state_value(&data)
+    parse_state_value(data, bytes.len())
 }
 
-fn parse_state_value(data: &Value) -> Result<BrowserState, BrowserError> {
-    let object = data.as_object().ok_or_else(invalid_json)?;
+fn parse_state_value(data: Value, input_bytes: usize) -> Result<BrowserState, BrowserError> {
+    let Value::Object(mut object) = data else {
+        return Err(invalid_json());
+    };
     for key in object.keys() {
         if !matches!(key.as_str(), "cookies" | "origins" | "version") {
             return Err(invalid_json());
@@ -121,31 +123,41 @@ fn parse_state_value(data: &Value) -> Result<BrowserState, BrowserError> {
             ));
         }
     }
-    let cookies = match object.get("cookies") {
+    let cookies = match object.remove("cookies") {
         None => Vec::new(),
-        Some(Value::Array(items)) => items.clone(),
+        Some(Value::Array(items)) => items,
         Some(_) => return Err(invalid_json()),
     };
-    let origins = match object.get("origins") {
+    if cookies.len() > MAX_STATE_COOKIES {
+        return Err(too_large("cookie"));
+    }
+    let origins = match object.remove("origins") {
         None => Vec::new(),
         Some(Value::Array(items)) => {
             if items.len() > MAX_STATE_ORIGINS {
                 return Err(too_large("browser state origin"));
             }
             items
-                .iter()
+                .into_iter()
                 .map(parse_origin)
                 .collect::<Result<Vec<_>, _>>()?
         }
         Some(_) => return Err(invalid_json()),
     };
     let state = BrowserState { cookies, origins };
-    validate_state(&state)?;
+    // Compact re-serialization cannot expand valid JSON by more than 3x
+    // (worst-case float literal `1e5` -> `100000.0` is <2.7x), so inputs
+    // under MAX_STATE_BYTES / 3 are guaranteed within the 4 MiB budget.
+    if input_bytes > MAX_STATE_BYTES / 3 {
+        check_state_size(&state)?;
+    }
     Ok(state)
 }
 
-fn parse_origin(value: &Value) -> Result<BrowserOriginState, BrowserError> {
-    let object = value.as_object().ok_or_else(invalid_json)?;
+fn parse_origin(value: Value) -> Result<BrowserOriginState, BrowserError> {
+    let Value::Object(mut object) = value else {
+        return Err(invalid_json());
+    };
     for key in object.keys() {
         if !matches!(
             key.as_str(),
@@ -154,53 +166,61 @@ fn parse_origin(value: &Value) -> Result<BrowserOriginState, BrowserError> {
             return Err(invalid_json());
         }
     }
-    let origin = object
-        .get("origin")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid_json)?;
+    let origin = match object.remove("origin") {
+        Some(Value::String(origin)) => origin,
+        _ => return Err(invalid_json()),
+    };
     if origin.is_empty() || origin.len() > MAX_ORIGIN_BYTES || origin.chars().any(char::is_control)
     {
         return Err(invalid_origin());
     }
     // Playwright writes `localStorage`/`indexedDB`; older Rust files used
     // `local_storage`. Both spellings of one field at once is a mistake.
-    let local_storage = match (object.get("localStorage"), object.get("local_storage")) {
+    let local_storage = match (
+        object.remove("localStorage"),
+        object.remove("local_storage"),
+    ) {
         (Some(_), Some(_)) => return Err(invalid_json()),
         (Some(items), None) | (None, Some(items)) => parse_local_storage(items)?,
         (None, None) => Vec::new(),
     };
-    let indexed_db = match (object.get("indexedDB"), object.get("indexed_db")) {
+    let indexed_db = match (object.remove("indexedDB"), object.remove("indexed_db")) {
         (Some(_), Some(_)) => return Err(invalid_json()),
-        (Some(databases), None) | (None, Some(databases)) => parse_indexed_db(databases)?,
+        (Some(databases), None) | (None, Some(databases)) => parse_indexed_db_owned(databases)?,
         (None, None) => Vec::new(),
     };
     Ok(BrowserOriginState {
-        origin: origin.to_owned(),
+        origin,
         local_storage,
         indexed_db,
     })
 }
 
-fn parse_local_storage(value: &Value) -> Result<Vec<LocalStorageItem>, BrowserError> {
-    let items = value.as_array().ok_or_else(invalid_json)?;
+fn parse_local_storage(value: Value) -> Result<Vec<LocalStorageItem>, BrowserError> {
+    let Value::Array(items) = value else {
+        return Err(invalid_json());
+    };
     if items.len() > MAX_LOCAL_STORAGE_ITEMS {
         return Err(too_large("localStorage item"));
     }
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
-        let object = item.as_object().ok_or_else(invalid_json)?;
-        if object.len() != 2 || !object.contains_key("name") || !object.contains_key("value") {
+        let Value::Object(mut object) = item else {
+            return Err(invalid_json());
+        };
+        if object.len() != 2 {
             return Err(invalid_json());
         }
-        let name = object["name"].as_str().ok_or_else(invalid_json)?;
-        let value = object["value"].as_str().ok_or_else(invalid_json)?;
+        let Some(Value::String(name)) = object.remove("name") else {
+            return Err(invalid_json());
+        };
+        let Some(Value::String(value)) = object.remove("value") else {
+            return Err(invalid_json());
+        };
         if name.len() > MAX_LOCAL_STORAGE_NAME_BYTES {
             return Err(too_large("localStorage item"));
         }
-        parsed.push(LocalStorageItem {
-            name: name.to_owned(),
-            value: value.to_owned(),
-        });
+        parsed.push(LocalStorageItem { name, value });
     }
     Ok(parsed)
 }
@@ -208,8 +228,15 @@ fn parse_local_storage(value: &Value) -> Result<Vec<LocalStorageItem>, BrowserEr
 /// Check Playwright's `indexedDB` structure without interpreting the values:
 /// this build restores JSON-representable records only, so an encoded value is
 /// a typed refusal rather than a silent drop.
-fn parse_indexed_db(value: &Value) -> Result<Vec<Value>, BrowserError> {
-    let databases = value.as_array().ok_or_else(invalid_json)?;
+fn parse_indexed_db_owned(value: Value) -> Result<Vec<Value>, BrowserError> {
+    let Value::Array(databases) = value else {
+        return Err(invalid_json());
+    };
+    validate_indexed_db_slice(&databases)?;
+    Ok(databases)
+}
+
+fn validate_indexed_db_slice(databases: &[Value]) -> Result<(), BrowserError> {
     if databases.len() > MAX_INDEXED_DB_DATABASES {
         return Err(too_large("IndexedDB database"));
     }
@@ -308,7 +335,7 @@ fn parse_indexed_db(value: &Value) -> Result<Vec<Value>, BrowserError> {
             }
         }
     }
-    Ok(databases.clone())
+    Ok(())
 }
 
 fn keys_within(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
@@ -333,20 +360,43 @@ fn check_key_path(store: &serde_json::Map<String, Value>) -> Result<(), BrowserE
     Ok(())
 }
 
-fn check_state_size(state: &BrowserState) -> Result<(), BrowserError> {
-    let length = serde_json::to_vec(state).map_err(|_| invalid_json())?.len();
-    if length > MAX_STATE_BYTES {
-        return Err(BrowserError::InvalidArgument(
-            "browser state exceeds 4 MiB".into(),
-        ));
-    }
-    Ok(())
+struct CountingWriter {
+    count: usize,
+    limit: usize,
+    exceeded: bool,
 }
 
-/// The limits upstream itself enforces at runtime (4096 cookies) plus the
-/// bounds this build keeps for its own writes and before a restore mutates
-/// anything.
-pub fn validate_state(state: &BrowserState) -> Result<(), BrowserError> {
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("state size limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_state_size(state: &BrowserState) -> Result<(), BrowserError> {
+    let mut writer = CountingWriter {
+        count: 0,
+        limit: MAX_STATE_BYTES,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, state) {
+        Ok(()) => Ok(()),
+        Err(_) if writer.exceeded => Err(BrowserError::InvalidArgument(
+            "browser state exceeds 4 MiB".into(),
+        )),
+        Err(_) => Err(invalid_json()),
+    }
+}
+
+fn validate_state_structure(state: &BrowserState) -> Result<(), BrowserError> {
     if state.cookies.len() > MAX_STATE_COOKIES {
         return Err(too_large("cookie"));
     }
@@ -366,9 +416,17 @@ pub fn validate_state(state: &BrowserState) -> Result<(), BrowserError> {
             }
         }
         if !origin.indexed_db.is_empty() {
-            parse_indexed_db(&Value::Array(origin.indexed_db.clone()))?;
+            validate_indexed_db_slice(&origin.indexed_db)?;
         }
     }
+    Ok(())
+}
+
+/// The limits upstream itself enforces at runtime (4096 cookies) plus the
+/// bounds this build keeps for its own writes and before a restore mutates
+/// anything.
+pub fn validate_state(state: &BrowserState) -> Result<(), BrowserError> {
+    validate_state_structure(state)?;
     check_state_size(state)
 }
 
@@ -464,7 +522,7 @@ pub async fn read_state_file(path: &Path) -> Result<BrowserState, BrowserError> 
 /// (`create_new` refuses to overwrite or follow a symlink into existing
 /// credentials), 0600 on Unix and at most 4 MiB.
 pub async fn write_state_file(path: &Path, state: &BrowserState) -> Result<(), BrowserError> {
-    validate_state(state)?;
+    validate_state_structure(state)?;
     let json =
         serde_json::to_vec_pretty(state).map_err(|error| BrowserError::Io(error.to_string()))?;
     if json.len() > MAX_STATE_BYTES {
