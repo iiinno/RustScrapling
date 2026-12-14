@@ -45,7 +45,7 @@ pub(super) fn build_listing_payload(
         };
         total_collisions += c1 + c2;
 
-        items.push(json!({
+        let mut item = json!({
             "id": p.id,
             "title": wrapped_title,
             "author": p.author.as_deref().map(strip_control_chars),
@@ -56,7 +56,9 @@ pub(super) fn build_listing_payload(
             "num_comments": p.num_comments,
             "created_utc": p.created_utc,
             "body": wrapped_body,
-        }));
+        });
+        attach_enriched_post_fields(&mut item, p);
+        items.push(item);
     }
 
     let freshness = newest_timestamp(&timestamps);
@@ -110,7 +112,7 @@ pub(super) fn build_post_payload(
             wrap_untrusted(&p.body, &source_id)
         };
         total_collisions += c1 + c2;
-        json!({
+        let mut post_obj = json!({
             "id": p.id.as_deref().unwrap_or(&target.post_id),
             "title": wrapped_title,
             "author": p.author.as_deref().map(strip_control_chars),
@@ -120,7 +122,9 @@ pub(super) fn build_post_payload(
             "score": p.score,
             "created_utc": p.created_utc,
             "body": wrapped_body,
-        })
+        });
+        attach_enriched_post_fields(&mut post_obj, p);
+        post_obj
     });
 
     let mut comments_json = Vec::with_capacity(comments.len());
@@ -134,7 +138,7 @@ pub(super) fn build_post_payload(
                 .unwrap_or_else(|| format!("reddit:{channel}:comment:{idx}"));
         let (wrapped_body, col) = wrap_untrusted(&c.body, &source_id);
         total_collisions += col;
-        comments_json.push(json!({
+        let mut cobj = json!({
             "id": c.id,
             "parent_id": c.parent_id,
             "author": c.author.as_deref().map(strip_control_chars),
@@ -142,7 +146,9 @@ pub(super) fn build_post_payload(
             "created_utc": c.created_utc,
             "depth": c.depth,
             "body": wrapped_body,
-        }));
+        });
+        attach_enriched_comment_fields(&mut cobj, c);
+        comments_json.push(cobj);
     }
 
     let freshness = newest_timestamp(&timestamps);
@@ -171,6 +177,66 @@ pub(super) fn build_post_payload(
         "comments": comments_json,
         "attempts": attempts_json,
     })
+}
+
+fn attach_enriched_post_fields(target: &mut Value, p: &RawPost) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    if let Some(flair) = p.flair.as_deref() {
+        obj.insert("flair".into(), json!(strip_control_chars(flair)));
+    }
+    if let Some(ratio) = p.upvote_ratio {
+        obj.insert("upvote_ratio".into(), json!(ratio));
+    }
+    if let Some(awards) = p.awards {
+        obj.insert("awards".into(), json!(awards));
+    }
+    if p.is_nsfw == Some(true) {
+        obj.insert("is_nsfw".into(), json!(true));
+    }
+    if p.is_spoiler == Some(true) {
+        obj.insert("is_spoiler".into(), json!(true));
+    }
+    if p.is_stickied == Some(true) {
+        obj.insert("is_stickied".into(), json!(true));
+    }
+    if let Some(domain) = p.domain.as_deref() {
+        obj.insert("domain".into(), json!(strip_control_chars(domain)));
+    }
+    if let Some(media_url) = p.media_url.as_deref() {
+        obj.insert("media_url".into(), json!(strip_control_chars(media_url)));
+    }
+    if let Some(crosspost) = p.crosspost_parent.as_deref() {
+        obj.insert(
+            "crosspost_parent".into(),
+            json!(strip_control_chars(crosspost)),
+        );
+    }
+}
+
+fn attach_enriched_comment_fields(target: &mut Value, c: &RawComment) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    if let Some(flair) = c.author_flair.as_deref() {
+        obj.insert("author_flair".into(), json!(strip_control_chars(flair)));
+    }
+    if let Some(awards) = c.awards {
+        obj.insert("awards".into(), json!(awards));
+    }
+    if c.is_submitter == Some(true) {
+        obj.insert("is_submitter".into(), json!(true));
+    }
+    if let Some(dist) = c.distinguished.as_deref() {
+        obj.insert("distinguished".into(), json!(strip_control_chars(dist)));
+    }
+    if c.stickied == Some(true) {
+        obj.insert("stickied".into(), json!(true));
+    }
+    if let Some(controversiality) = c.controversiality {
+        obj.insert("controversiality".into(), json!(controversiality));
+    }
 }
 
 pub(super) fn mark_cache_hit(payload: &mut Value, elapsed_ms: u64) {

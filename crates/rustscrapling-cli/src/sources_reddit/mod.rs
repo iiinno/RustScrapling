@@ -53,6 +53,11 @@ pub(super) const REDDIT_JSON_USER_AGENT: &str = concat!(
 pub(super) const PRIMARY_LEG_BUDGET: Duration = Duration::from_millis(3_500);
 pub(super) const ARCTIC_SHIFT_LEG_BUDGET: Duration = Duration::from_millis(3_500);
 pub(super) const REDLIB_LEG_BUDGET: Duration = Duration::from_millis(3_000);
+/// Hedged racing delay before launching the secondary Reddit leg in parallel when
+/// the primary leg has not yet responded.
+pub(super) const PRIMARY_HEDGE_DELAY: Duration = Duration::from_millis(250);
+/// Hedged racing delay between top-ranked Redlib mirrors.
+pub(super) const REDLIB_HEDGE_DELAY: Duration = Duration::from_millis(180);
 
 /// Built-in default public Redlib instances.
 /// Source: https://github.com/redlib-org/redlib-instances (`instances.json`).
@@ -383,6 +388,15 @@ pub(super) struct RawPost {
     pub(super) num_comments: Option<u64>,
     pub(super) created_utc: Option<String>,
     pub(super) body: String,
+    pub(super) flair: Option<String>,
+    pub(super) upvote_ratio: Option<f64>,
+    pub(super) awards: Option<u64>,
+    pub(super) is_nsfw: Option<bool>,
+    pub(super) is_spoiler: Option<bool>,
+    pub(super) is_stickied: Option<bool>,
+    pub(super) domain: Option<String>,
+    pub(super) media_url: Option<String>,
+    pub(super) crosspost_parent: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -394,6 +408,12 @@ pub(super) struct RawComment {
     pub(super) created_utc: Option<String>,
     pub(super) depth: usize,
     pub(super) body: String,
+    pub(super) author_flair: Option<String>,
+    pub(super) awards: Option<u64>,
+    pub(super) is_submitter: Option<bool>,
+    pub(super) distinguished: Option<String>,
+    pub(super) stickied: Option<bool>,
+    pub(super) controversiality: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

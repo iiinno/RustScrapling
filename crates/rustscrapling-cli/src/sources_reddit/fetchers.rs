@@ -551,6 +551,7 @@ pub(super) async fn fetch_site_search_posts(
                     num_comments: None,
                     created_utc: None,
                     body: hit.snippet,
+                    ..RawPost::default()
                 })
                 .collect();
             posts.truncate(limit);

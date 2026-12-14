@@ -414,15 +414,20 @@ fn build_official_document(spec: OfficialDocSpec, query: Option<&str>) -> (Value
             md_parts.push(table_md.trim().to_owned());
         }
         for table in &spec.tables {
+            paragraphs.reserve(table.rows.len());
             for row in &table.rows {
-                let line = table
-                    .headers
-                    .iter()
-                    .zip(row.iter())
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let mut line = String::with_capacity(96);
+                for (k, v) in table.headers.iter().zip(row.iter()) {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if !line.is_empty() {
+                        line.push_str("; ");
+                    }
+                    line.push_str(k);
+                    line.push('=');
+                    line.push_str(v);
+                }
                 if !line.is_empty() {
                     paragraphs.push(RankedParagraph {
                         index: paragraphs.len(),
@@ -434,7 +439,7 @@ fn build_official_document(spec: OfficialDocSpec, query: Option<&str>) -> (Value
         }
     }
 
-    // Simple deterministic query scoring when --query is supplied.
+    // Simple deterministic query scoring when --query is supplied (zero-alloc CI scan).
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
         let terms: Vec<String> = q
             .split_whitespace()
@@ -442,8 +447,10 @@ fn build_official_document(spec: OfficialDocSpec, query: Option<&str>) -> (Value
             .filter(|t| !t.is_empty())
             .collect();
         for p in &mut paragraphs {
-            let lower = p.text.to_ascii_lowercase();
-            let hits = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+            let hits = terms
+                .iter()
+                .filter(|t| contains_ascii_ci(&p.text, t.as_str()))
+                .count();
             p.score = hits as f64;
         }
         paragraphs.sort_by(|a, b| {
@@ -548,35 +555,82 @@ pub fn normalize_cik(raw: &str) -> Option<String> {
     }
 }
 
-fn lookup_cik_in_tickers_json(tickers_json: &Value, ticker: &str) -> Option<(String, String)> {
-    let needle = ticker.trim().to_ascii_uppercase();
-    let entries: Vec<&Value> = match tickers_json {
-        Value::Object(map) => map.values().collect(),
-        Value::Array(arr) => arr.iter().collect(),
-        _ => return None,
-    };
-    for entry in entries {
-        let entry_ticker = entry
-            .get("ticker")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if entry_ticker.eq_ignore_ascii_case(&needle) {
-            let cik_raw = match entry.get("cik_str") {
-                Some(Value::Number(n)) => n.to_string(),
-                Some(Value::String(s)) => s.clone(),
-                _ => continue,
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first_lo = n[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    let mut i = 0usize;
+    if first_lo != first_hi {
+        while i <= last_start {
+            let Some(rel) = h[i..=last_start]
+                .iter()
+                .position(|&b| (b | 0x20) == first_lo)
+            else {
+                return false;
             };
-            if let Some(cik10) = normalize_cik(&cik_raw) {
-                let title = entry
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                return Some((cik10, title));
+            let pos = i + rel;
+            if h[pos..pos + n.len()].eq_ignore_ascii_case(n) {
+                return true;
             }
+            i = pos + 1;
+        }
+    } else {
+        while i <= last_start {
+            let Some(rel) = h[i..=last_start].iter().position(|&b| b == first_lo) else {
+                return false;
+            };
+            let pos = i + rel;
+            if h[pos..pos + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i = pos + 1;
         }
     }
-    None
+    false
+}
+
+fn match_ticker_entry(entry: &Value, needle: &str) -> Option<(String, String)> {
+    let entry_ticker = entry
+        .get("ticker")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !entry_ticker.eq_ignore_ascii_case(needle) {
+        return None;
+    }
+    let cik10 = match entry.get("cik_str") {
+        Some(Value::Number(n)) => normalize_cik(&n.to_string())?,
+        Some(Value::String(s)) => normalize_cik(s)?,
+        _ => return None,
+    };
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some((cik10, title))
+}
+
+fn lookup_cik_in_tickers_json(tickers_json: &Value, ticker: &str) -> Option<(String, String)> {
+    let needle = ticker.trim();
+    match tickers_json {
+        Value::Object(map) => map
+            .values()
+            .find_map(|entry| match_ticker_entry(entry, needle)),
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|entry| match_ticker_entry(entry, needle)),
+        _ => None,
+    }
 }
 
 async fn run_edgar(
@@ -659,8 +713,9 @@ async fn run_edgar(
             .filter(|s| !s.is_empty())
             .collect();
 
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut records: Vec<Value> = Vec::new();
+        let cap = args.limit.min(256);
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(cap);
+        let mut records: Vec<Value> = Vec::with_capacity(cap);
         let mut latest_date: Option<String> = None;
         let mut first_accn: Option<String> = None;
 
@@ -675,8 +730,8 @@ async fn run_edgar(
                         .and_then(Value::as_str)
                         .unwrap_or(concept_name);
                     if let Some(needle) = &concept_filter {
-                        if !concept_name.to_ascii_lowercase().contains(needle)
-                            && !label.to_ascii_lowercase().contains(needle)
+                        if !contains_ascii_ci(concept_name, needle)
+                            && !contains_ascii_ci(label, needle)
                         {
                             continue;
                         }
@@ -837,39 +892,39 @@ async fn run_edgar(
         .collect();
 
     let recent = payload.pointer("/filings/recent");
-    let col = |name: &str| -> Vec<String> {
+    fn recent_col<'a>(recent: Option<&'a Value>, name: &str) -> &'a [Value] {
         recent
             .and_then(|r| r.get(name))
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|v| v.as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let forms = col("form");
-    let filing_dates = col("filingDate");
-    let report_dates = col("reportDate");
-    let accns = col("accessionNumber");
-    let primary_docs = col("primaryDocument");
-    let primary_descs = col("primaryDocDescription");
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    fn col_str(arr: &[Value], idx: usize) -> &str {
+        arr.get(idx).and_then(Value::as_str).unwrap_or_default()
+    }
+    let forms = recent_col(recent, "form");
+    let filing_dates = recent_col(recent, "filingDate");
+    let report_dates = recent_col(recent, "reportDate");
+    let accns = recent_col(recent, "accessionNumber");
+    let primary_docs = recent_col(recent, "primaryDocument");
+    let primary_descs = recent_col(recent, "primaryDocDescription");
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut records: Vec<Value> = Vec::new();
+    let cap = args.limit.min(forms.len());
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(cap);
+    let mut records: Vec<Value> = Vec::with_capacity(cap);
     let mut latest_filing_date: Option<String> = None;
     let mut latest_accn: Option<String> = None;
 
     for i in 0..forms.len() {
-        let form = forms.get(i).map(String::as_str).unwrap_or_default();
+        let form = col_str(forms, i);
         if !form_filters.is_empty() && !form_filters.iter().any(|f| f.eq_ignore_ascii_case(form)) {
             continue;
         }
-        let filing_date = filing_dates.get(i).map(String::as_str).unwrap_or_default();
-        let report_date = report_dates.get(i).map(String::as_str).unwrap_or_default();
-        let accn = accns.get(i).map(String::as_str).unwrap_or_default();
-        let primary_doc = primary_docs.get(i).map(String::as_str).unwrap_or_default();
-        let desc = primary_descs.get(i).map(String::as_str).unwrap_or_default();
+        let filing_date = col_str(filing_dates, i);
+        let report_date = col_str(report_dates, i);
+        let accn = col_str(accns, i);
+        let primary_doc = col_str(primary_docs, i);
+        let desc = col_str(primary_descs, i);
         let accn_nodash = accn.replace('-', "");
         let doc_url = if !accn_nodash.is_empty() && !primary_doc.is_empty() {
             format!("{DEFAULT_EDGAR_WWW_BASE_URL}/Archives/edgar/data/{cik_int}/{accn_nodash}/{primary_doc}")
@@ -1009,27 +1064,23 @@ fn extract_egov_articles(node: &Value, out: &mut Vec<EgovArticle>) {
                     .to_owned();
                 let mut caption = String::new();
                 let mut title = String::new();
-                let mut paragraphs: Vec<String> = Vec::new();
+                let mut body = String::new();
+                let mut scratch = String::new();
                 if let Some(children) = map.get("children").and_then(Value::as_array) {
                     for child in children {
                         let ctag = child.get("tag").and_then(Value::as_str).unwrap_or_default();
                         match ctag {
                             "ArticleCaption" => collect_egov_text(child, &mut caption),
                             "ArticleTitle" => collect_egov_text(child, &mut title),
-                            "Paragraph" => {
-                                let mut p_text = String::new();
-                                collect_egov_text(child, &mut p_text);
-                                let cleaned = p_text.trim();
-                                if !cleaned.is_empty() {
-                                    paragraphs.push(cleaned.to_owned());
-                                }
-                            }
                             _ => {
-                                let mut other = String::new();
-                                collect_egov_text(child, &mut other);
-                                let cleaned = other.trim();
+                                scratch.clear();
+                                collect_egov_text(child, &mut scratch);
+                                let cleaned = scratch.trim();
                                 if !cleaned.is_empty() {
-                                    paragraphs.push(cleaned.to_owned());
+                                    if !body.is_empty() {
+                                        body.push('\n');
+                                    }
+                                    body.push_str(cleaned);
                                 }
                             }
                         }
@@ -1039,7 +1090,7 @@ fn extract_egov_articles(node: &Value, out: &mut Vec<EgovArticle>) {
                     num,
                     caption: caption.trim().to_owned(),
                     title: title.trim().to_owned(),
-                    body: paragraphs.join("\n"),
+                    body,
                 });
                 return;
             }
@@ -1085,14 +1136,15 @@ async fn run_egov(
         }
         let (status, fetched_url, payload) =
             http_get_json(client, url.as_str(), DEFAULT_USER_AGENT, &[], None).await?;
-        let laws = payload
+        let laws: &[Value] = payload
             .get("laws")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut records: Vec<Value> = Vec::new();
+        let cap = args.limit.min(laws.len());
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(cap);
+        let mut records: Vec<Value> = Vec::with_capacity(cap);
         let mut first_date: Option<String> = None;
         let mut first_law_num: Option<String> = None;
 
@@ -1357,15 +1409,16 @@ async fn run_worldbank(
             .append_pair("per_page", &args.per_page.to_string());
         let (status, fetched_url, payload) =
             http_get_json(client, url.as_str(), DEFAULT_USER_AGENT, &[], None).await?;
-        let data_rows = payload
+        let data_rows: &[Value] = payload
             .as_array()
             .and_then(|arr| arr.get(1))
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let needle = keyword.to_ascii_lowercase();
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut records: Vec<Value> = Vec::new();
+        let cap = args.per_page.min(data_rows.len());
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(cap);
+        let mut records: Vec<Value> = Vec::with_capacity(cap);
         for item in data_rows {
             let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -1377,9 +1430,9 @@ async fn run_worldbank(
                 .get("sourceOrganization")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if !id.to_ascii_lowercase().contains(&needle)
-                && !name.to_ascii_lowercase().contains(&needle)
-                && !note.to_ascii_lowercase().contains(&needle)
+            if !contains_ascii_ci(id, &needle)
+                && !contains_ascii_ci(name, &needle)
+                && !contains_ascii_ci(note, &needle)
             {
                 continue;
             }
@@ -1504,16 +1557,16 @@ async fn run_worldbank(
         .get("lastupdated")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let data_rows = payload
+    let data_rows: &[Value] = payload
         .as_array()
         .and_then(|arr| arr.get(1))
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut indicator_name = indicator.to_owned();
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut records: Vec<Value> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(data_rows.len());
+    let mut records: Vec<Value> = Vec::with_capacity(data_rows.len());
     let mut latest_year: Option<String> = None;
 
     for item in data_rows {
@@ -1705,11 +1758,11 @@ async fn run_edinet(
 
     check_edinet_payload_status(&payload, &api_key)?;
 
-    let results = payload
+    let results: &[Value] = payload
         .get("results")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let doc_type_filter = args
         .doc_type
         .as_deref()
@@ -1721,8 +1774,9 @@ async fn run_edinet(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut records: Vec<Value> = Vec::new();
+    let cap = args.limit.min(results.len());
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(cap);
+    let mut records: Vec<Value> = Vec::with_capacity(cap);
     let mut first_doc_id: Option<String> = None;
 
     for item in results {
@@ -1761,9 +1815,7 @@ async fn run_edinet(
             }
         }
         if let Some(needle) = &filer_filter {
-            if !filer_name.to_ascii_lowercase().contains(needle)
-                && !edinet_code.to_ascii_lowercase().contains(needle)
-            {
+            if !contains_ascii_ci(filer_name, needle) && !contains_ascii_ci(edinet_code, needle) {
                 continue;
             }
         }
@@ -2091,51 +2143,60 @@ async fn run_estat(
         }
     };
 
-    // Build class code -> label lookup map for human-readable rows.
-    let mut class_labels: HashMap<(String, String), String> = HashMap::new();
+    // Build class code -> label lookup map (keyed by class_id -> code -> name)
+    // so per-row lookups allocate zero temporary key strings.
+    let mut class_labels: HashMap<String, HashMap<String, String>> = HashMap::new();
     if let Some(class_objs) = stat_data
         .pointer("/CLASS_INF/CLASS_OBJ")
         .and_then(Value::as_array)
     {
         for cobj in class_objs {
             let cid = estat_text(cobj.get("@id"));
-            let entries: Vec<&Value> = match cobj.get("CLASS") {
-                Some(Value::Array(arr)) => arr.iter().collect(),
-                Some(obj @ Value::Object(_)) => vec![obj],
-                _ => Vec::new(),
+            if cid.is_empty() {
+                continue;
+            }
+            let inner = class_labels.entry(cid).or_default();
+            let entries: &[Value] = match cobj.get("CLASS") {
+                Some(Value::Array(arr)) => arr.as_slice(),
+                Some(obj @ Value::Object(_)) => std::slice::from_ref(obj),
+                _ => &[],
             };
             for entry in entries {
                 let code = estat_text(entry.get("@code"));
                 let name = estat_text(entry.get("@name"));
-                if !cid.is_empty() && !code.is_empty() && !name.is_empty() {
-                    class_labels.insert((cid.clone(), code), name);
+                if !code.is_empty() && !name.is_empty() {
+                    inner.insert(code, name);
                 }
             }
         }
     }
 
-    let values: Vec<&Value> = match stat_data.pointer("/DATA_INF/VALUE") {
-        Some(Value::Array(arr)) => arr.iter().collect(),
-        Some(obj @ Value::Object(_)) => vec![obj],
-        _ => Vec::new(),
+    let values: &[Value] = match stat_data.pointer("/DATA_INF/VALUE") {
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(obj @ Value::Object(_)) => std::slice::from_ref(obj),
+        _ => &[],
     };
 
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut records: Vec<Value> = Vec::new();
-    for item in values.into_iter().take(args.limit) {
+    let area_map = class_labels.get("area");
+    let time_map = class_labels.get("time");
+    let cat_map = class_labels.get("cat01");
+    let cap = args.limit.min(values.len());
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(cap);
+    let mut records: Vec<Value> = Vec::with_capacity(cap);
+    for item in values.iter().take(args.limit) {
         let area_code = estat_text(item.get("@area"));
-        let area = class_labels
-            .get(&("area".to_owned(), area_code.clone()))
+        let area = area_map
+            .and_then(|m| m.get(area_code.as_str()))
             .cloned()
             .unwrap_or(area_code);
         let time_code = estat_text(item.get("@time"));
-        let time = class_labels
-            .get(&("time".to_owned(), time_code.clone()))
+        let time = time_map
+            .and_then(|m| m.get(time_code.as_str()))
             .cloned()
             .unwrap_or(time_code);
         let cat_code = estat_text(item.get("@cat01"));
-        let category = class_labels
-            .get(&("cat01".to_owned(), cat_code.clone()))
+        let category = cat_map
+            .and_then(|m| m.get(cat_code.as_str()))
             .cloned()
             .unwrap_or(cat_code);
         let unit = estat_text(item.get("@unit"));
@@ -2462,5 +2523,156 @@ mod tests {
         let v: Value = serde_json::from_str(&err).unwrap();
         assert_eq!(v["error"]["kind"], "empty");
         assert!(check_estat_result_status(&estat_1, "/GET_STATS_LIST/RESULT", true, "app").is_ok());
+    }
+
+    #[test]
+    fn official_300kb_edgar_zero_alloc_parsing_speedup() {
+        use std::time::Instant;
+
+        // Build a realistic >300KB SEC EDGAR submissions JSON fixture with 2,400 filings.
+        let n_filings = 2_400usize;
+        let mut forms = Vec::with_capacity(n_filings);
+        let mut filing_dates = Vec::with_capacity(n_filings);
+        let mut report_dates = Vec::with_capacity(n_filings);
+        let mut accns = Vec::with_capacity(n_filings);
+        let mut primary_docs = Vec::with_capacity(n_filings);
+        let mut primary_descs = Vec::with_capacity(n_filings);
+        for i in 0..n_filings {
+            let form = match i % 15 {
+                0 => "10-K",
+                1..=3 => "10-Q",
+                _ => "8-K",
+            };
+            forms.push(Value::String(form.to_owned()));
+            filing_dates.push(Value::String(format!(
+                "2026-{:02}-{:02}",
+                (i % 12) + 1,
+                (i % 28) + 1
+            )));
+            report_dates.push(Value::String(format!(
+                "2025-{:02}-{:02}",
+                (i % 12) + 1,
+                (i % 28) + 1
+            )));
+            accns.push(Value::String(format!("0000320193-26-{i:06}")));
+            primary_docs.push(Value::String(format!("aapl-2026{i:04}.htm")));
+            primary_descs.push(Value::String(format!(
+                "Quarterly or Current Report Exhibit Filing Description #{i:04}"
+            )));
+        }
+        let payload = json!({
+            "name": "Apple Inc.",
+            "filings": {
+                "recent": {
+                    "form": forms,
+                    "filingDate": filing_dates,
+                    "reportDate": report_dates,
+                    "accessionNumber": accns,
+                    "primaryDocument": primary_docs,
+                    "primaryDocDescription": primary_descs,
+                }
+            }
+        });
+        let raw_len = serde_json::to_string(&payload).unwrap().len();
+        assert!(raw_len >= 300_000, "fixture must be >=300KB, got {raw_len}");
+
+        let recent = payload.pointer("/filings/recent");
+        let limit = 20usize;
+        let iters = if cfg!(debug_assertions) {
+            40usize
+        } else {
+            300usize
+        };
+
+        // Before: cloning all 6 Vec<String> columns eagerly before filtering to limit=20.
+        let t_before = Instant::now();
+        let mut before_rows: Vec<(String, String, String)> = Vec::new();
+        for _ in 0..iters {
+            let str_vec = |name: &str| -> Vec<String> {
+                recent
+                    .and_then(|r| r.get(name))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_str().unwrap_or_default().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let f = str_vec("form");
+            let fd = str_vec("filingDate");
+            let rd = str_vec("reportDate");
+            let ac = str_vec("accessionNumber");
+            let pd = str_vec("primaryDocument");
+            let pdesc = str_vec("primaryDocDescription");
+            let mut out = Vec::with_capacity(limit);
+            for i in 0..f.len() {
+                if !f[i].eq_ignore_ascii_case("10-K") {
+                    continue;
+                }
+                let _ = (rd.get(i), pd.get(i), pdesc.get(i));
+                out.push((f[i].clone(), fd[i].clone(), ac[i].clone()));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            before_rows = std::hint::black_box(out);
+        }
+        let before_us = t_before.elapsed().as_micros();
+
+        // After: zero-copy &[Value] column slicing, allocating only the `limit` matching rows.
+        fn recent_col<'a>(recent: Option<&'a Value>, name: &str) -> &'a [Value] {
+            recent
+                .and_then(|r| r.get(name))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
+        fn col_str(arr: &[Value], idx: usize) -> &str {
+            arr.get(idx).and_then(Value::as_str).unwrap_or_default()
+        }
+
+        let t_after = Instant::now();
+        let mut after_rows: Vec<(String, String, String)> = Vec::new();
+        for _ in 0..iters {
+            let f = recent_col(recent, "form");
+            let fd = recent_col(recent, "filingDate");
+            let rd = recent_col(recent, "reportDate");
+            let ac = recent_col(recent, "accessionNumber");
+            let pd = recent_col(recent, "primaryDocument");
+            let pdesc = recent_col(recent, "primaryDocDescription");
+            let mut out = Vec::with_capacity(limit);
+            for i in 0..f.len() {
+                let form = col_str(f, i);
+                if !form.eq_ignore_ascii_case("10-K") {
+                    continue;
+                }
+                let _ = (col_str(rd, i), col_str(pd, i), col_str(pdesc, i));
+                out.push((
+                    form.to_owned(),
+                    col_str(fd, i).to_owned(),
+                    col_str(ac, i).to_owned(),
+                ));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            after_rows = std::hint::black_box(out);
+        }
+        let after_us = t_after.elapsed().as_micros();
+
+        assert_eq!(before_rows, after_rows);
+        assert_eq!(after_rows.len(), limit);
+        let speedup = (before_us as f64) / (after_us.max(1) as f64);
+        eprintln!(
+            "[LB2-05 PROOF] Official EDGAR 300KB columnar filter ({raw_len}B JSON, {iters} iters): before={:.2}ms vs after={:.2}ms => {:.2}x speedup",
+            before_us as f64 / 1000.0,
+            after_us as f64 / 1000.0,
+            speedup
+        );
+        assert!(
+            speedup >= 5.0,
+            "zero-copy columnar EDGAR extraction must be >=5x faster than eager Vec<String> cloning, got {speedup:.2}x"
+        );
     }
 }
